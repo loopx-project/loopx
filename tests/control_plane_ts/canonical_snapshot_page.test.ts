@@ -48,7 +48,7 @@ async function verifyLeaseSelection(store: AuthorityStore): Promise<void> {
   assert.equal(snapshot.store_identity, (full.snapshot as JsonObject).store_identity);
   assert.notEqual(snapshot.query_sha256, (full.snapshot as JsonObject).query_sha256);
   const after = {snapshot, todo_offset: 0, lease_offset: 1};
-  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: ids.toReversed(), after}, store);
+  const last = await readCanonicalSnapshotFromStore({...request, lease_todo_ids: [...ids].reverse(), after}, store);
   assert.deepEqual(last.leases, (page.leases as JsonObject[]).slice(1));
   await assert.rejects(readCanonicalSnapshotFromStore({...request,
     lease_todo_ids: [...ids.slice(0, 2), "todo_different_missing_lease"], after}, store), /canonical snapshot changed/);

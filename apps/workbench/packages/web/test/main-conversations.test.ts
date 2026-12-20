@@ -47,7 +47,7 @@ test('Goal picker offers the localized permission boundary and only enables supp
     id, available: id !== 'full_access', sandboxed: id === 'workspace_auto', isDefault: id === 'workspace_auto',
   })) };
   try {
-    for (const [locale, fullLabel] of [['zh', '完全访问（无沙盒）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
+    for (const [locale, fullLabel] of [['zh', '完全访问（无沙箱）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
       setLocale(locale);
       assert.equal(defaultGoalPermission(capability), 'workspace_auto');
       assert.equal(permissionCopy('full_access', capability).label, fullLabel);
@@ -1151,8 +1151,9 @@ test('dispatch dock separates host calls from Core, discloses gaps, and opens on
   assert.ok(rows().every(row => row.findAll(node => node.props.className === 'wb-dock-item-main').length === 1));
   const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
   assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
+  // A host call without conversationId still has a resolved parent-thread destination.
   assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
-    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
+    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 1);
   assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
   row('dispatched').findByType('button').props.onClick();
   click('wb-pill-in-progress');

@@ -108,6 +108,9 @@ def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> No
 
 
 def test_lifecycle_only_registry_cannot_supply_runtime_context_strategy(tmp_path: Path) -> None:
+    from argparse import Namespace
+    from loopx.cli_commands.turn_host_request import resolve_turn_plan_configs
+
     registry = tmp_path / "registry.json"
     auto = {"mode": "auto"}
     source = {
@@ -119,6 +122,12 @@ def test_lifecycle_only_registry_cannot_supply_runtime_context_strategy(tmp_path
     assert resolve_context_strategy_config(
         registry_path=registry, goal_id="g1", decision={"context_strategy": auto}
     ) == {"mode": "off", "enabled": False}
+    args = Namespace(goal_id="g1")
+    strategy, config = resolve_turn_plan_configs(args, registry, {"context_strategy": auto})
+    assert strategy["mode"] == "off" and not config["active"]
+    # Missing optional policy still permits the ordinary decision fallback.
+    fallback, _ = resolve_turn_plan_configs(args, tmp_path / "absent.json", {"context_strategy": auto})
+    assert fallback["mode"] == "auto"
 
 
 def test_parse_proposal_zero_extra_call_variants() -> None:

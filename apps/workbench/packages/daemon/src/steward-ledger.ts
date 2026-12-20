@@ -670,7 +670,7 @@ export class StewardLedgerService {
         role: 'worker',
         hostObservedState: thread?.status ?? latestTask?.status ?? 'idle',
         requestIds: [...reqIds],
-        todoIds: [],
+        todoIds: parsed.todoId ? this.deps.store.threadTodoIds(tid) : [],
       });
     }
 

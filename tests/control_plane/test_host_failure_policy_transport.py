@@ -7,7 +7,7 @@ import pytest
 
 from loopx.control_plane.turn_driver.host_failure import (
     BuiltInHostError, build_host_failure_record, host_failure_retry_available,
-    classify_host_runner_exception, normalize_host_failure_record,
+    normalize_host_failure_record,
 )
 
 
@@ -117,10 +117,8 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
     from contextlib import nullcontext
     from pathlib import Path
 
-    from loopx.chat.ark_ma_chat_adapter import ArkMaChatAdapter
     from loopx.chat.oar_chat_adapter import OarChatAdapter
-    from loopx.chat_agent import CodexChatTimeoutError
-    from loopx.control_plane.turn_driver.ark_ma_http_transport import ArkMaClientError
+    from loopx.chat.agent import CodexChatTimeoutError
     from loopx.control_plane.turn_driver.executor import _host_result_stage, _run_host_runner
     from loopx.control_plane.turn_driver.journal_store import (
         load_turn_journal,
@@ -161,13 +159,13 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
                     "identity": identity,
                 },
             },
-            "host": {"kind": "ark-managed-agent", "executable": "built-in"},
+            "host": {"kind": "oar", "executable": "built-in"},
         }
         journal = {
             "schema_version": "loopx_turn_journal_v0",
             "turn_key": turn_key,
             "goal_id": "goal-host-failure",
-            "host": {"kind": "ark-managed-agent", "executable": "built-in"},
+            "host": {"kind": "oar", "executable": "built-in"},
             "status": "in_progress",
             "completed_phases": [],
             "plan": plan,
@@ -196,50 +194,6 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
         assert reloaded is not None
         record = normalize_host_failure_record(reloaded["host_failure"])
         return reloaded, record, host_failure_retry_available(record)
-
-    class _ScriptedArkClient:
-        def __init__(self, events):
-            self._events = events
-
-        def send_turn_events(self, **_kwargs):
-            return list(self._events)
-
-    def run_ark_error(name: str, error_type: str, message: str):
-        adapter = ArkMaChatAdapter(
-            work_dir=tmp_path,
-            ark_agent_id="agent-fixture",
-            session_id="sesn-fixture",
-            client=_ScriptedArkClient(
-                [
-                    {
-                        "type": "session.error",
-                        "error": {"type": error_type, "message": message},
-                    }
-                ]
-            ),
-        )
-        adapter._launch_guard = nullcontext
-        return run_and_read_journal(name, lambda _req: adapter.start_turn("hello", None))
-
-    reloaded, record, retryable = run_ark_error("a", "model_request_failed_error", "private-provider-sentinel")
-    assert reloaded["reason"] == "CodexChatAgentError:ark_ma_session_error:model_request_failed_error"
-    assert record["kind"] == "provider_overloaded" and retryable is True
-    assert "private-provider-sentinel" not in json.dumps(reloaded)
-
-    reloaded, record, retryable = run_ark_error("b", "rate_limit_error", "private-rate-limit")
-    assert reloaded["reason"] == "CodexChatAgentError:ark_ma_session_error:rate_limit_error"
-    assert record["kind"] == "rate_limited" and retryable is True
-
-    # Compound error.type with closing paren must never match via prefix regex.
-    reloaded, record, retryable = run_ark_error("c", "rate_limit_error): unknown", "private-compound")
-    assert reloaded["reason"] == "CodexChatAgentError:ark_ma_session_error"
-    assert record["kind"] == "unknown" and retryable is False
-    assert "private-compound" not in json.dumps(reloaded)
-
-    reloaded, record, retryable = run_ark_error("d", "authentication_error", "secret-key-leak")
-    assert reloaded["reason"] == "CodexChatAgentError:ark_ma_session_error:authentication_error"
-    assert record["kind"] == "auth_failed" and retryable is False
-    assert "secret-key-leak" not in json.dumps(reloaded)
 
     # Scripted OarChatAdapter: unconfirmed aborts must NEVER inherit retryable cause;
     # confirmed timeout and OAR loopx_failure=rate_limited must remain retryable.
@@ -350,22 +304,6 @@ def test_host_runner_classifies_chat_agent_errors_and_persists_journal_readback(
     obs_timeout = _run_host_runner({}, runner=lambda _req: (_ for _ in ()).throw(timeout_err))
     assert obs_timeout["failure_kind"] == "executor_timeout"
     assert "private-timeout-detail" not in obs_timeout["reason"]
-
-    try:
-        try:
-            raise ArkMaClientError("private-http-detail", failure_kind="executor_timeout")
-        except ArkMaClientError as cause:
-            raise CodexChatAgentError(
-                "Ark Managed Agent turn failed: private-http-detail",
-                error_code="ark_ma_turn_failed",
-                failure_kind=cause.failure_kind,
-                gate=None,
-            ) from cause
-    except CodexChatAgentError as chained:
-        reason, kind = classify_host_runner_exception(chained)
-        assert reason == "CodexChatAgentError:ark_ma_turn_failed"
-        assert kind == "executor_timeout"
-        assert "private-http-detail" not in reason
 
     obs_generic = _run_host_runner(
         {},

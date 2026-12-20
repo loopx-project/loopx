@@ -11,7 +11,7 @@ from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
 
-from ...chat_store import (
+from ...chat.store import (
     _atomic_write_json as _atomic_write_json,
     _read_json as _read_json,
 )
@@ -73,14 +73,8 @@ from .original_conversation_requests import (
 )
 
 
-def _host_ref(session: BindingPayloadView) -> str:
-    return host_ref(session)
-
-
-def _host_audiences(
-    store: BindingSessionStoreProtocol, session: BindingPayloadView
-) -> list[str]:
-    return host_audiences(store, session)
+_host_ref = host_ref
+_host_audiences = host_audiences
 
 
 class ChatConversationBindings:
@@ -148,16 +142,7 @@ class ChatConversationBindings:
         # An unreadable existing grant is not an empty configuration to overwrite.
         return as_binding_state(_read_json(self.path))
 
-    @staticmethod
-    def _core(
-        operation: str,
-        params: BindingPayloadView,
-        *,
-        large_local_snapshot: bool = False,
-    ) -> BindingPayload:
-        return core_effect(
-            operation, params, large_local_snapshot=large_local_snapshot
-        )
+    _core = staticmethod(core_effect)
 
     def configure(
         self,

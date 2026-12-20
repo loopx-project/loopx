@@ -59,9 +59,30 @@
 
 在“分叉与交接 → 交接”中新建接手对话时，默认带走协作成员；取消勾选则让团队留在原对话。正在运行的协作轮次需要先结束，再进行手动席位转移。自动交接仍在接手轮次成功领取工作时转移席位。旧凭据会提示接手后的对话位置，不能继续操作已转移的协作。
 
+## Goal 子 Agent 层级与只读实时预览
+
+当 Goal 中的具体 LoopX Agent（包括已托管席位与普通绑定会话）通过宿主机异步派发子 Agent（例如 Antigravity `invoke_subagent` 或 Codex `spawn_agent`）时，左侧栏会将该「子 Agent」缩进挂载在对应父级 LoopX Agent 行正下方，而不再平铺混在 Goal 底部或“历史会话”下方。
+
+在左侧栏父级 Agent 下方的子条目、Goal 概览卡片的“协同执行”或主对话底部协作栏点击任一子 Agent 条目：若已观测到子会话 `conversationId`，直接展开 `SubagentPeek` 只读实时预览抽屉（复用 `AgentPanelFrame` 与 `ThreadView` 展示任务提示、工具步骤与进展输出，运行中自动轮询刷新，不可读时提示重试）；若子会话尚未生成独立 `conversationId`，则自动选中并打开所属父级 Agent 会话，绝不误跳回 Goal 默认概览页。
+
+![桌面上的 Goal 子 Agent 对话阅读](images/goal-subagent-desktop.png)
+
+![手机上的 Goal 子 Agent 对话阅读](images/goal-subagent-phone.png)
+
+<details>
+<summary>修复前：点击子 Agent 退回 Goal 概览页</summary>
+
+修复前（`442014e88`），宿主机原生子 Agent 缺少本地会话目标，左侧栏点击会落回 Goal 默认概览页，“协同执行”条目也无法直接打开子 Agent 对话。
+
+![修复前桌面点击子 Agent 落回 Goal 概览](images/goal-subagent-before-desktop.png)
+
+![修复前手机点击子 Agent 落回 Goal 概览](images/goal-subagent-before-phone.png)
+
+</details>
+
 ## 验证与来源
 
-`coordination.test.ts` 覆盖批量回报、用户消息优先、未读上限、重启恢复及交接；`coordination.spec.mjs`、`collaboration-preview.spec.mjs`、`overview-dock.spec.mjs`、`overview-panel.spec.mjs`、`overview-adaptive.spec.mjs` 和 `preview-notes.spec.mjs` 从真实页面入口验证桌面、手机宽度和亮暗主题。指南图片来自构建后的 Workbench、隔离 daemon 和测试 agent，不代表真实模型服务或已部署版本；手机为浏览器仿真。
+`coordination.test.ts` 覆盖批量回报、用户消息优先、未读上限、重启恢复及交接；`subagent-navigation.test.ts`、`agy-subagents.test.ts` 和 `codex-subagents.test.ts` 覆盖宿主机子 Agent 只读历史接口、父子归属校验及侧栏/协同执行/底部协作栏跳转；`coordination.spec.mjs`、`collaboration-preview.spec.mjs`、`overview-dock.spec.mjs`、`overview-panel.spec.mjs`、`overview-adaptive.spec.mjs` 和 `preview-notes.spec.mjs` 从真实页面入口验证桌面、手机宽度和亮暗主题。指南图片来自构建后的 Workbench、隔离 daemon 和测试 agent，不代表真实模型服务或已部署版本；手机为浏览器仿真。
 
 主要迁入 Calli 的 `edf2708`、`2ee2853`、`26ad76d`、`556dc46`、`f1f7150`、`fc8fe24`，以远端 `cb2b6d6` 为核对版本；授权声明见 [第三方声明](../THIRD_PARTY_NOTICES.md)。现有成员直聊、远程成员和引用消息能力继续沿用，不另建协作系统。
 

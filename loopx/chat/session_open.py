@@ -6,7 +6,7 @@ executor runs the conversation. Each channel resolves that itself through its
 own owner, so an entry point can never disagree with the readback the same
 channel publishes:
 
-* the steward channel resolves through :func:`chat_manager.open_manager_session`
+* the steward channel resolves through :func:`loopx.chat.manager.open_manager_session`
   -- its explicit configuration, else its shipped default -- and its transcript
   is one conversation across whatever executor it currently resolves;
 * a Goal-scoped channel runs on ``DEFAULT_GOAL_AGENT_ID`` when the caller makes
@@ -54,11 +54,10 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
-from .ark_ma_reattach import ark_ma_reattach_target
-from ..chat_agent import CodexChatAgentError, agent_endpoint_error
+from .agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
-from ..chat_manager import (
+from .manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
@@ -69,7 +68,7 @@ from ..chat_manager import (
     steward_machine_defaults,
 )
 from .providers import ClaudeCodeAdapter, direct_model_from_environment
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     TERMINAL_TURN_STATES,
     _opaque_id,
@@ -80,14 +79,13 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
-from .ark_ma_chat_adapter import ARK_MA_CHAT_AGENT_ID, ArkMaChatAdapter
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
-    from ..chat_action_store import ChatActionStore
-    from ..chat_runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
-    from ..chat_store import ChatSessionStore
+    from ..control_plane.collaboration.action_store import ChatActionStore
+    from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
+    from .store import ChatSessionStore
 
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
@@ -214,7 +212,7 @@ def read_exact_original_session(
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
     from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
+    from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
     require_regular_session_paths(controller.store, session_id)
@@ -366,9 +364,8 @@ def goal_creation_display_message(store: ChatSessionStore, *, session_id: str, c
 
 def _supports_live_model_id(adapter: object) -> bool:
     from .oar_chat_adapter import OarChatAdapter
-    from .ark_ma_chat_adapter import ArkMaChatAdapter
 
-    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter, ArkMaChatAdapter)) or (
+    return isinstance(adapter, (ACPStdioAdapter, CodexAppServerAdapter, OarChatAdapter)) or (
         getattr(adapter, "adapter_kind", None) == "antigravity_ls"
     )
 
@@ -621,7 +618,7 @@ class ChatSessionLifecycleMixin:
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
             # Both DSH engines use the same managed profile and operator credential.
-            from .. import chat_runtime as _runtime
+            from . import runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
             profile = managed_execution_profile(operator_environ)
@@ -644,16 +641,6 @@ class ChatSessionLifecycleMixin:
             return self._start_acp_adapter(
                 command=kiro_cli_chat_command(self.kiro_cli_bin), work_dir=work_dir,
                 resume_thread_id=resume_thread_id, execution_mode=execution_mode, agent_config=agent_config)
-        if agent_id == ARK_MA_CHAT_AGENT_ID:
-            return ArkMaChatAdapter.start(
-                work_dir=work_dir,
-                resume_thread_id=resume_thread_id,
-                context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
-                managed_agent_id=managed_agent_id,
-                runtime_root=self.coordination_runtime_root,
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 600.0,
-                tool_receipt_dir=self.store.root / "ark-ma-tool-receipts",
-            )
         endpoint = self.endpoint_registry.get(agent_id)
         if endpoint is not None:
             return self._start_acp_adapter(
@@ -1022,7 +1009,7 @@ class ChatSessionLifecycleMixin:
         accepted_turn_id: str | None = None,
         goal_commit: ManagedSessionGoalCommit | None = None,
     ) -> ChatRuntimeAdapter:
-        from .. import chat_runtime as _runtime
+        from . import runtime as _runtime
 
         commit = goal_commit or nullcontext
         session_id = str(session["session_id"])
@@ -1573,7 +1560,6 @@ class ChatSessionLifecycleMixin:
                     adapter_healthy
                     or _has_unconfirmed_oar_abort_turn(current, active)
                     or self._has_live_turn_worker(session, active)
-                    or (ark_ma_reattach_target(self, session, active) is not None)
                 )
             with goal_commit():
                 session, active_turn_preserved = self.store.prepare_managed_session_resume(

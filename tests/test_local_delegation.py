@@ -315,7 +315,7 @@ def wait(service, operation="analysis-1"):
 def test_confirmed_wake_reaches_native_acceptance_through_real_delegation_and_turn(sqlite_service, mcp_profile):
     """Real detached worker/CLI/Turn; synthetic native transport, no model/effect."""
     from examples import operation_action_fixtures as fixtures
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
     from loopx.cli import build_parser
     from loopx.control_plane.collaboration.operation_wake import dispatch_confirmed_operation_wake
     from loopx.control_plane.turn_driver.codex_cli import load_codex_cli_session

@@ -232,7 +232,7 @@ def test_http_queue_pins_source_revision_but_rechecks_inputs_and_authority(ordin
 def test_real_chat_entrypoint_composes_one_store_controller_and_return_service(
     tmp_path, monkeypatch, installed, journal_override,
 ):
-    import loopx.chat_server as chat
+    import loopx.chat.server as chat
     import loopx.chat.endpoint_catalog as endpoints
     from loopx.cli import build_parser
     from loopx.cli_commands.support_control_chat import chat_server_options
@@ -360,7 +360,7 @@ def test_account_settings_control_registry_owner_with_separate_conversation_stor
     from urllib.error import HTTPError
     from urllib.request import Request
 
-    import loopx.chat_server as chat
+    import loopx.chat.server as chat
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] /

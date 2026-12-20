@@ -79,9 +79,15 @@ def _build_archive(root: Path, revision: str, staging: Path) -> Path:
         cwd=root,
         text=True,
     ).strip()
+    loopx_lark_entries = subprocess.check_output(
+        ["git", "ls-tree", "--name-only", revision, "packages/loopx-lark"],
+        cwd=root,
+        text=True,
+    ).strip()
     archive_paths = [
         *RUNTIME_SOURCE_PATHS,
         *(["apps/workbench"] if workbench_entries else []),
+        *(["packages/loopx-lark"] if loopx_lark_entries else []),
         *npm_inputs,
     ]
     subprocess.run(

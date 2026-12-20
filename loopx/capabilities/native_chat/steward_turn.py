@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeAdapter
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeAdapter
+    from ...chat.store import ChatSessionStore
 
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
@@ -69,6 +69,7 @@ from .steward_turn_context import (
     apply_steward_user_actions,
     governance_replan_context,
     normalize_steward_actions,
+    resolve_steward_validation_context,
     steward_followup_context,
 )
 from .steward_turn_execution import execute_steward_turn
@@ -973,11 +974,12 @@ class StewardTurnHost:
     ) -> dict[str, object]:
         return governance_replan_context(self, actor, authority)
 
-    @staticmethod
     def _normalize_steward_actions(
-        candidate: Mapping[str, object], context: Mapping[str, object]
+        self, candidate: Mapping[str, object], context: Mapping[str, object]
     ) -> dict[str, object]:
-        return normalize_steward_actions(candidate, context)
+        override = getattr(self, "_validation_context", None)
+        effective = override if isinstance(override, Mapping) and not isinstance(as_mapping(context.get("context_delegation")).get("targets"), list) else context
+        return normalize_steward_actions(candidate, effective)
 
     def _apply_steward_user_actions(
         self, actor: Mapping[str, object], actions: Sequence[Mapping[str, str]], turn_instance_id: str
@@ -995,17 +997,23 @@ class StewardTurnHost:
     ) -> dict[str, object]:
         """Run in the original Chat worker, through all native settlement owners."""
         self.handoff_allowed = None
-        return execute_steward_turn(
-            self,
-            session_id=session_id,
-            turn_id=turn_id,
-            adapter=adapter,
-            event_sink=event_sink,
-            context=context,
-            normalize_advancement=_normalize_steward_advancement_kernel_candidate,
-            normalize_report=_normalize_report_kernel_candidate,
-            is_replan_deferral=_is_zero_effect_replan_selection_deferral,
+        self._validation_context: dict[str, object] | None = resolve_steward_validation_context(
+            self, session_id=session_id, turn_id=turn_id, adapter=adapter, context=context,
         )
+        try:
+            return execute_steward_turn(
+                self,
+                session_id=session_id,
+                turn_id=turn_id,
+                adapter=adapter,
+                event_sink=event_sink,
+                context=context,
+                normalize_advancement=_normalize_steward_advancement_kernel_candidate,
+                normalize_report=_normalize_report_kernel_candidate,
+                is_replan_deferral=_is_zero_effect_replan_selection_deferral,
+            )
+        finally:
+            self._validation_context = None
 
 
 _DEFAULT_REPORT_FAILURE_OBSERVATION = StewardTurnHost.report_failure_observation

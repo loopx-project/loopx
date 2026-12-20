@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
@@ -55,10 +55,29 @@ def _local_managed(session: Mapping[str, object]) -> bool:
             and (project is None or isinstance(project, Mapping) and project.get("audience") == "local_owner"))
 
 
-def supports_steering_images(session: Mapping[str, object]) -> bool:
-    """Image steering has a stricter transport contract than starting a turn."""
-    return (_local_managed(session) and session.get("agent_id") == "codex"
-            and session.get("adapter_kind") == "codex_app_server")
+def supports_steering_images(
+    session: Mapping[str, object],
+    controller: ChatRuntimeController | None = None,
+) -> bool:
+    """Image steering requires Codex app-server or a live image-steerable OAR session."""
+    from .oar_chat_adapter import OarChatAdapter
+
+    if (_local_managed(session) and session.get("agent_id") == "codex"
+            and session.get("adapter_kind") == "codex_app_server"):
+        return True
+    if controller is None:
+        return False
+    runtime = managed_image_runtime(session)
+    if not runtime:
+        return False
+    with controller.lock:
+        adapter = controller.adapters.get(str(session.get("session_id")))
+    return bool(
+        isinstance(adapter, OarChatAdapter)
+        and adapter.runtime_id == runtime
+        and adapter.accepts_steering_images
+        and adapter.healthcheck()
+    )
 
 
 def managed_image_runtime(session: Mapping[str, object]) -> str | None:
@@ -84,7 +103,7 @@ def local_image_capabilities(
 
     if controller is None:
         return {}
-    if supports_steering_images(session):
+    if supports_steering_images(session, controller):
         return {"steering_images": True, "input_images": True}
     runtime = managed_image_runtime(session)
     if not runtime:

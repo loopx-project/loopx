@@ -11,7 +11,7 @@ import {projectCanonicalTodoFields, readTodo, TODO_READ_REQUEST} from "../../loo
 import {readTodoRuntime} from "../../loopx/control_plane/todos/read_transport.ts";
 import {projectCanonicalQuotaBatch, readCanonicalTodoProjection, verifyCanonicalTodoAuthorityWitness} from "../../loopx/control_plane/todos/read_transaction.ts";
 import {goalRolloutEventLogPath} from "../../loopx/control_plane/rollout_receipt_log.ts";
-import {readAgent, readScope} from "../../loopx/control_plane/todos/read_codec.ts";
+import {readAgent, readResume, readScope} from "../../loopx/control_plane/todos/read_codec.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {openLocalAuthorityStore, selectLocalSqliteAuthority} from "../../loopx/control_plane/coordination/local_authority_provider.ts";
 import {engageLegacyCoordinationWriterFence} from "../../loopx/control_plane/coordination/legacy_writer_fence.ts";
@@ -39,6 +39,19 @@ test("optional read metadata preserves legacy booleans and validates supplied to
   assert.deepEqual(readScope("direction:action:tree"), {
     schema_version: "decision_scope_v0", kind: "direction", granularity: "action", scope_key: "tree",
   });
+});
+
+test("readResume keeps persisted wire tokens that quota uses as resume gates", () => {
+  assert.equal(readResume("todo_done:todo_dependency"), "todo_done:todo_dependency");
+  assert.equal(readResume("pr_merged:#41"), "pr_merged:#41");
+  assert.equal(readResume("unknown_kind:foo"), "unknown_kind:foo");
+  assert.equal(readResume("pr_merged:#0"), "pr_merged:#0");
+  assert.equal(readResume("pr_merged:owner/repo#0"), "pr_merged:owner/repo#0");
+  assert.equal(readResume("waiting_kind:foo#bar"), "waiting_kind:foo#bar");
+  assert.equal(readResume("custom_kind:foo/bar"), "custom_kind:foo/bar");
+  assert.equal(readResume("kind:" + "a".repeat(97)), "kind:" + "a".repeat(97));
+  assert.equal(readResume("resume_at:not-a-timestamp"), null);
+  assert.equal(readResume("waiting:foo bar"), null);
 });
 
 test("an objective revision remains visible without acceptance checks", async () => {

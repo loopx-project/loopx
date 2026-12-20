@@ -25,8 +25,8 @@ from typing import Any
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -1299,7 +1299,7 @@ if (failure === "checkout") {
             str(repository), commit, failure or "",
         ],
         cwd=REPO_ROOT,
-        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+        env={**os.environ, "LC_ALL": "C", "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
              "GIT_INDEX_FILE": str(tmp_path / "other-index")},
         capture_output=True,
         text=True,

@@ -761,3 +761,146 @@ test('missing or unbuilt Workbench emits typed error_code over CLI JSON', t => {
   assert.equal(broken.ok, false);
   assert.equal(broken.error_code, 'workbench_build_required');
 });
+
+test('managed Core receives explicit runtimeRoot before chat, retains ownership across restarts, and stops cleanly', async t => {
+  const dir = mkdtempSync(join(process.platform === 'darwin' ? '/tmp' : tmpdir(), 'wb-rt-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const state = join(dir, 'st');
+  mkdirSync(state, { recursive: true });
+  const app = workbenchBuild(dir);
+  const envFile = join(dir, '.env');
+  writeFileSync(envFile, '');
+  const registry = join(dir, 'project-registry.json');
+  const runtimeA = join(dir, 'runtime-a');
+  const runtimeB = join(dir, 'runtime-b');
+  mkdirSync(runtimeA, { recursive: true });
+  mkdirSync(runtimeB, { recursive: true });
+  writeFileSync(registry, JSON.stringify({ schema_version: '0.1', common_runtime_root: runtimeB, goals: [] }));
+
+  const capturedFile = join(dir, 'core-captured.json');
+  const pidFile = join(dir, 'core.pid');
+  const fakeCore = join(dir, 'fake-core');
+  writeFileSync(fakeCore, [
+    `#!${process.execPath}`,
+    "const { createServer } = require('node:http');",
+    "const { writeFileSync } = require('node:fs');",
+    "const argv = process.argv.slice(2);",
+    "const portIndex = argv.indexOf('--port');",
+    "const port = Number(argv[portIndex + 1]);",
+    `writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+    `writeFileSync(${JSON.stringify(capturedFile)}, JSON.stringify({ argv, registry: process.env.LOOPX_REGISTRY ?? null }));`,
+    "const server = createServer((_req, res) => { res.writeHead(200); res.end('ok'); });",
+    "server.listen(port, '127.0.0.1');",
+    "process.on('SIGTERM', () => { server.close(() => process.exit(0)); setTimeout(() => process.exit(0), 50).unref(); });",
+  ].join('\n'), { mode: 0o700 });
+
+  const corePort = await allocateLoopbackPort();
+  const launch = await prepareLaunch(state, {
+    action: 'start',
+    sourceRoot: dir,
+    appDir: app,
+    envFile,
+    registry,
+    runtimeRoot: runtimeA,
+    withCore: true,
+    corePort,
+  }, true);
+  assert.equal(launch.env.LOOPX_WORKBENCH_LOOPX_REGISTRY, registry);
+  assert.equal(launch.env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT, runtimeA);
+  assert.equal(launch.preferences.runtimeRoot, runtimeA);
+
+  // Mock a running Workbench lifecycle socket so `--with-core` attaches and launches managed Core.
+  const socketPath = join(state, 'lifecycle.sock');
+  let wbRunning = true;
+  const lifecycle = createHttpServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.method === 'GET' && req.url === '/status') {
+      res.end(JSON.stringify({
+        ok: true,
+        service: 'loopx-workbench',
+        instance_id: 'inst-rt-test',
+        state: wbRunning ? 'running' : 'stopping',
+        pid: process.pid,
+        parent_pid: 0,
+        url: 'http://127.0.0.1:8796',
+        app_dir: realpathSync(app),
+        oar_session_owner: 'core',
+        core: { url: `http://127.0.0.1:${corePort}`, reachable: existsSync(pidFile) },
+      }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/access') {
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && req.url === '/stop') {
+      wbRunning = false;
+      res.end(JSON.stringify({ ok: true, state: 'stopping', instance_id: 'inst-rt-test' }));
+      setImmediate(() => {
+        lifecycle.close();
+        rmSync(socketPath, { force: true });
+      });
+      return;
+    }
+    res.end(JSON.stringify({ ok: false }));
+  });
+  await new Promise<void>(ready => lifecycle.listen(socketPath, ready));
+  t.after(() => { try { lifecycle.close(); } catch {} });
+
+  writeFileSync(join(state, 'launch.json'), JSON.stringify({
+    appDir: realpathSync(app),
+    appDirPinned: true,
+    envFile,
+    port: 8796,
+    corePort,
+    registry,
+    runtimeRoot: runtimeA,
+    sourceRoot: dir,
+    pythonExecutable: fakeCore,
+    oarHostEnv: oarHostEnvironment(process.env),
+  }));
+
+  const started = await workbench({
+    action: 'start',
+    stateDir: state,
+    sourceRoot: dir,
+    appDir: app,
+    envFile,
+    registry,
+    runtimeRoot: runtimeA,
+    pythonExecutable: fakeCore,
+    withCore: true,
+    corePort,
+  });
+  assert.equal(started.ok, true, JSON.stringify(started));
+  assert.deepEqual(started.core, { url: `http://127.0.0.1:${corePort}`, reachable: true, managed: true });
+
+  const captured = JSON.parse(readFileSync(capturedFile, 'utf8')) as { argv: string[]; registry: string | null };
+  assert.equal(captured.registry, registry);
+  const chatIdx = captured.argv.indexOf('chat');
+  assert.ok(chatIdx > 2, JSON.stringify(captured.argv));
+  assert.deepEqual(captured.argv.slice(0, chatIdx + 1), ['-m', 'loopx.entrypoint', `--runtime-root=${runtimeA}`, 'chat']);
+
+  // Conflicting runtimeRoot while running must fail closed instead of silently pointing at runtimeB.
+  await assert.rejects(
+    workbench({
+      action: 'start',
+      stateDir: state,
+      sourceRoot: dir,
+      appDir: app,
+      envFile,
+      registry,
+      runtimeRoot: runtimeB,
+      pythonExecutable: fakeCore,
+      withCore: true,
+      corePort,
+    }),
+    /Stop it before changing launch options/,
+  );
+
+  const pid = Number(readFileSync(pidFile, 'utf8').trim());
+  const stopped = await workbench({ action: 'stop', stateDir: state, sourceRoot: dir });
+  assert.equal(stopped.ok, true, JSON.stringify(stopped));
+  assert.equal(existsSync(join(state, 'core.json')), false);
+  await waitUntilExited(pid);
+});

@@ -16,7 +16,7 @@ from typing import Any
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json, public_chat_turn
+from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
 from ...file_lock import exclusive_file_lock
 from ...turn_identity import MANAGED_OPERATION_ID_RE
@@ -473,7 +473,6 @@ MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
     "agy-cli": "oar",
     "pi": "oar",
     "opencode": "oar",
-    "ark-managed-agent": "ark-managed-agent",
 }
 
 
@@ -490,8 +489,6 @@ def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
         and adapter_kind == "oar_runtime"
     ):
         return "oar"
-    if agent_id == "ark-managed-agent" and executor_id == "ark-managed-agent" and adapter_kind == "ark_managed_agent":
-        return "ark-managed-agent"
     return "codex-app-server"
 
 
@@ -499,13 +496,13 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
     """Compose the existing Core route; unbound channels retain their old path."""
-    from ...chat_manager import is_manager_channel
+    from ...chat.manager import is_manager_channel
     route = {"goal_id": goal_id, "goal_instance_id": goal_instance_id, "channel_id": channel_id}
     if managed_agent_id is None:
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
             or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
-        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, opencode, or ark-managed-agent)")
+        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, or opencode)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -671,7 +668,7 @@ class ManagedSessionTurn:
         reply_routes: Sequence[str] | None = None,
         if_session_updated_at: str | None = None,
     ) -> dict[str, Any]:
-        from ...extensions.lark.joined_chat_speak_policy import JOINED_CHAT_WILDCARD_ROUTE
+        from ...extensions.managed_delivery import JOINED_CHAT_WILDCARD_ROUTE
 
         if type(continue_goal) is not bool:
             raise ValueError("continue_goal must be a boolean")
@@ -1179,13 +1176,13 @@ class ManagedSessionTurn:
             if fresh != basis:
                 raise ValueError("the observed original task or its acceptance changed")
             return
-        # Write-authorized undeclared turns may update Todo lifecycle state directly
-        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
+        # Write-authorized undeclared turns may update Todo lifecycle state,
+        # priority tags (`[P0]` -> `[P2]`), and progress wording directly via
+        # LoopX CLI (aligned with `loopx quota`); still guard immutable task
         # identity and acceptance declaration fields against drift or tampering.
         immutable_keys = (
             "todo_id",
             "role",
-            "text",
             "plan",
             "completion_validation_required",
             "completion_validation_sha256",

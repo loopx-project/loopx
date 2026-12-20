@@ -321,7 +321,7 @@ export function unquoteJsonScalar(value: unknown): string {
   return value;
 }
 
-function agyToolKind(name: string): string {
+export function agyToolKind(name: string): string {
   switch (name) {
     case 'run_command':
     case 'manage_task':
@@ -342,7 +342,7 @@ function agyToolKind(name: string): string {
   }
 }
 
-function agyToolTitle(name: string, args: Record<string, unknown>): string {
+export function agyToolTitle(name: string, args: Record<string, unknown>): string {
   for (const key of ['CommandLine', 'Path', 'Query', 'Pattern', 'query', 'Role', 'toolSummary']) {
     const val = unquoteJsonScalar(args[key]);
     if (val.trim()) return val.trim();

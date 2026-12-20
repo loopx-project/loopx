@@ -153,7 +153,9 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
         names = [str(choice) for choice in choices]
         close = difflib.get_close_matches(str(value), names, n=3)
-        if len(names) > _INLINE_CHOICE_LIMIT:
+        if not names:
+            detail = f"see: {self._hint_prog()} --help"
+        elif len(names) > _INLINE_CHOICE_LIMIT:
             if getattr(action, "_loopx_root_commands", False):
                 detail = f"{len(names)} choices; see: {self._hint_prog()} commands --registered"
             else:
@@ -423,22 +425,22 @@ def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
     return 2
 
 
-def _command_argv(argv: list[str]) -> list[str]:
+def _global_prefix_length(argv: list[str]) -> int:
     index = 0
     while index < len(argv):
         value = argv[index]
         if value in GLOBAL_OPTIONS_WITH_VALUE:
-            if index + 1 >= len(argv):
-                return []
             index += 2
-            continue
-        if value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
+        elif value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
             index += 1
-            continue
-        if value.startswith("-"):
-            return []
-        return argv[index:]
-    return []
+        else:
+            break
+    return min(index, len(argv))
+
+
+def _command_argv(argv: list[str]) -> list[str]:
+    index = _global_prefix_length(argv)
+    return [] if index == len(argv) or argv[index].startswith("-") else argv[index:]
 
 
 def _top_level_command(argv: list[str]) -> str | None:
@@ -1414,7 +1416,7 @@ def _registered_root_command_names(available_commands: frozenset[str] | None) ->
 
 def _available_selected_commands() -> frozenset[str]:
     from .capabilities.agent_turn_recall.catalog_entry import agent_turn_recall_installed
-    from .capabilities.benchmark_toolkit.catalog_entry import benchmark_toolkit_installed
+    from .capabilities.benchmark_catalog.catalog_entry import benchmark_toolkit_installed
     from .capabilities.deep_research.catalog_entry import research_workflows_installed
     from .capabilities.issue_fix.catalog_entry import issue_fix_workflow_installed
     from .capabilities.pr_review_queue.catalog_entry import pull_request_review_installed
@@ -1438,8 +1440,8 @@ def _select_full_install_command(command: str | None) -> bool:
         return False
     if not _standalone_core():
         return True
-    # Presets ship in Core, but their CLI requires the complete split installation.
-    if command == "preset":
+    # Both Core commands require the complete CLI compatibility installation.
+    if command in {"preset", "upgrade-plan"}:
         from .python_install_owner import split_cli_compatibility_ready
 
         return split_cli_compatibility_ready()
@@ -1456,6 +1458,7 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
     """Inspect whether the optional Workspace wheel is installed and matches Core."""
     from .python_install_owner import (
         WORKSPACE_DISTRIBUTION,
+        WORKSPACE_NATIVE_CHAT_MODULES,
         inspect_builtin_capability_distribution,
     )
 
@@ -1463,27 +1466,37 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_manager",
-            "loopx.chat_runtime",
             "loopx.chat_server",
-            "loopx.chat_store",
             "loopx.dashboard_launcher",
+            "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
-            "loopx.capabilities.native_chat.session_calendar_tasks",
-            "loopx.capabilities.native_chat.steward_managed_mode",
-            "loopx.capabilities.native_chat.steward_monitor",
-            "loopx.capabilities.native_chat.steward_reports",
-            "loopx.capabilities.native_chat.steward_turn",
+            "loopx.attached_session",
+            "loopx.attached_session_api",
+            "loopx.cli_commands.worker_bridge",
+            *WORKSPACE_NATIVE_CHAT_MODULES,
             "loopx.extensions.lark.steward_reports",
+            "loopx.presentation.codex_attached_api",
+            "loopx.presentation.configuration_api",
+            "loopx.presentation.explore_results_api",
+            "loopx.presentation.goal_amendment_api",
+            "loopx.presentation.goal_direction_api",
+            "loopx.presentation.request_control_api",
             "loopx.presentation.research_analysis_api",
             "loopx.presentation.runtime_workspace",
         ),
         builtin_cli_present=builtin_cli_present,
         resources=(
+            "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
+            "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
+            "loopx/chat/session_open.py",
+            "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )
@@ -1571,8 +1584,13 @@ def main(argv: list[str] | None = None) -> int:
         # Keep version local. Only a complete installation can render the full command list.
         parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
         commands.metavar = "COMMAND"
+        # Stop at the first unbound option. Otherwise the empty registrar
+        # rejects the following command before argparse reports the option.
+        prefix = _global_prefix_length(raw_argv)
+        if prefix < len(raw_argv):
+            commands.required = False
         try:
-            parser.parse_args(raw_argv)
+            parser.parse_args(raw_argv[:prefix + 1])
         except _SelectedParseRejected as exc:
             return _run_full_cli(raw_argv, rejection=exc)
         return 0
@@ -1602,7 +1620,7 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
         register_machine_configuration_commands(subparsers, add_subcommand_format)
         return _dispatch_selected(parse_cli_args(parser, raw_argv), raw_argv)
     if command == "benchmark" and _standalone_core():
-        from .capabilities.benchmark_toolkit.catalog_entry import (
+        from .capabilities.benchmark_catalog.catalog_entry import (
             BENCHMARK_TOOLKIT_INSTALL_HINT, benchmark_toolkit_installed,
         )
 

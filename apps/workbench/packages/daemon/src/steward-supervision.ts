@@ -4,7 +4,7 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { HttpError } from './errors.js';
+import { errorHttpStatus, HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
 import type { MainWakeSignal } from './steward-main-wake.js';
@@ -483,12 +483,12 @@ const AUTH_EXPIRED_RE =
   /oauth.{0,32}(?:expired|revoked|invalid|required|re-?login|re-?auth)|(?:expired|revoked|invalid).{0,24}(?:oauth|refresh[_ -]?token|session|credentials?)|token.{0,24}(?:expired|revoked)|invalid_grant|auth[_ -]?expired|login[_ -]?required|not logged in|please run \/login|failed to authenticate|re-?(?:login|authenticate|authorize)|7[- ]?day.{0,24}(?:oauth|auth|token|login)/i;
 
 const PERMANENT_ERROR_RE =
-  /invalid api key|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+  /invalid api key|\b(?:unauthorized|forbidden)\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed/i;
 
 const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
 
 const TRANSIENT_ERROR_RE =
-  /\b(?:408|429|500|502|503|504|529)\b|rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
+  /rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
 
 /**
  * Rule-first turn error classification mirroring Persona Core:
@@ -501,14 +501,15 @@ export function classifyTurnError(errorText: string): TurnErrorClassification {
   if (AUTH_EXPIRED_RE.test(clean)) {
     return { kind: 'auth_expired', throttled: false, reason: clip(clean, 160) };
   }
-  if (PERMANENT_ERROR_RE.test(clean)) {
+  const status = errorHttpStatus(clean);
+  if ((status !== undefined && [400, 401, 403, 413].includes(status)) || PERMANENT_ERROR_RE.test(clean)) {
     return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
   }
   if (USAGE_LIMIT_RE.test(clean)) {
     return { kind: 'usage_limit', throttled: true, reason: clip(clean, 160) };
   }
-  if (TRANSIENT_ERROR_RE.test(clean)) {
-    const throttled = /\b429\b|rate[_ -]?limit|too many requests/i.test(clean);
+  if ((status !== undefined && [408, 429, 500, 502, 503, 504, 529].includes(status)) || TRANSIENT_ERROR_RE.test(clean)) {
+    const throttled = status === 429 || /rate[_ -]?limit|too many requests/i.test(clean);
     return { kind: 'transient', throttled, reason: clip(clean, 160) };
   }
   return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
@@ -2590,6 +2591,7 @@ export class StewardSupervisionService {
       }
     }
 
+    let dispatched: { summary: string; commit: () => void; checkResponse: () => void } | null = null;
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
@@ -2665,21 +2667,31 @@ export class StewardSupervisionService {
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
             }, assertReworkActive, task);
-            assertReworkActive();
-            this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-            sup.rework_count = round;
-            sup.escalated_at = null;
-            sup.review_status = 'rework_requested';
-            sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
-            sup.last_findings_json = JSON.stringify(findings);
-            sup.updated_at = nowIso;
-            this.upsertTaskSup(sup);
-            this.logEvent('review_rework_sent', sup.last_summary, {
-              taskId: task.id,
-              threadId,
-              turnId: sent.turnId ?? latestTurnId,
-            });
+            // Admission ran immediately before turn.started. A later parent rebind must
+            // block the response without erasing the already dispatched round.
+            if (!sent.turnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== sent.turnId) {
+              assertReworkActive();
+            }
+            const reworkSummary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+            const commit = () => {
+              if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
+              this.assertTaskReviewLifecycle(task.id);
+              this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
+              sup.rework_count = round;
+              sup.escalated_at = null;
+              sup.review_status = 'rework_requested';
+              sup.last_summary = reworkSummary;
+              sup.last_reviewed_turn_id = latestTurnId;
+              sup.last_findings_json = JSON.stringify(findings);
+              sup.updated_at = nowIso;
+              this.upsertTaskSup(sup);
+              this.logEvent('review_rework_sent', reworkSummary, {
+                taskId: task.id,
+                threadId,
+                turnId: sent.turnId ?? latestTurnId,
+              });
+            };
+            dispatched = { summary: reworkSummary, commit, checkResponse: assertReworkActive };
           } catch (err) {
             assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
@@ -2751,7 +2763,7 @@ export class StewardSupervisionService {
       verdict,
       blockingCount: findings.filter((f) => f.severity === 'blocking').length,
       findings,
-      summary: sup.last_summary ?? summary,
+      summary: dispatched?.summary ?? sup.last_summary ?? summary,
       gitEvidence,
       closeout,
       reviewerThreadId,
@@ -2796,6 +2808,13 @@ export class StewardSupervisionService {
           catch { console.warn('Steward accepted task memory projection failed', task.id); }
         }
       }
+    } else if (dispatched) {
+      const { commit, checkResponse } = dispatched;
+      this.opts.store.transaction(() => {
+        commit();
+        persistReviewRecord();
+      });
+      checkResponse();
     } else persistReviewRecord();
 
     return reviewRecord;
@@ -3014,13 +3033,19 @@ export class StewardSupervisionService {
       Boolean(task && this.opts.dispatch.isTaskParentClosed(task));
   }
 
-  private assertTaskReviewActive(taskId: string): void {
+  private assertTaskReviewLifecycle(taskId: string): StewardTaskRecord {
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
     if (task.supervisionFenced || task.promotedGoalId !== null ||
       (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) throw new HttpError(409, 'task_supervision_fenced');
     if (this.getTaskSup(taskId)?.review_status === 'dismissed_by_owner') throw new HttpError(409, 'task_review_dismissed');
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+    return task;
+  }
+
+  private assertTaskReviewActive(taskId: string): void {
+    const task = this.assertTaskReviewLifecycle(taskId);
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
   }
 
   /** Check the displayed report before any owner action, including rework budget changes. */

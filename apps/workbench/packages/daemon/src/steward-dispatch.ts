@@ -348,6 +348,72 @@ const MAX_PLAN_TASKS = 8;
 const THREAD_HANDOFF_ORDER = 'created_at DESC, rowid DESC';
 // Exclude pending reservations from interruption, interaction and result routing.
 const STARTED_TASK = '(started_at IS NOT NULL OR last_turn_id IS NOT NULL)';
+
+/** Pure SQL scope predicate shared by dispatch supervision and gated retrieval hints. */
+function buildTaskScopeFilter(input: {
+  goalId?: string | null;
+  parentThreadId?: string | null;
+  goalInstanceId?: string | null;
+}): { where: string[]; args: Array<string | null> } {
+  const goalId = input.goalId?.trim() || null;
+  const parentThreadId = input.parentThreadId?.trim() || null;
+  const goalInstanceId = input.goalInstanceId ?? null;
+  const where: string[] = [];
+  const args: Array<string | null> = [];
+  if (parentThreadId) {
+    where.push('parent_thread_id = ?');
+    args.push(parentThreadId);
+    // Other channels never record a Main binding. IS also matches two legacy nulls.
+    where.push(`(json_extract(return_route_json, '$.channel') IS NOT 'main_conversation'
+      OR json_extract(return_route_json, '$.goalInstanceId') IS ?)`);
+    args.push(goalInstanceId);
+  }
+  if (goalId) {
+    where.push(parentThreadId ? '(parent_goal_id = ? OR parent_goal_id IS NULL)' : 'parent_goal_id = ?');
+    args.push(goalId);
+  }
+  return { where, args };
+}
+
+/**
+ * Query live current-handoff child task rows (`id`, `thread_id`) for the given Main/Goal scope.
+ * Shared across `StewardDispatch` and `ContextReferences.gatedRetrievalHints`.
+ */
+function scopedChildTaskRows(
+  db: Store['db'],
+  scope: { goalId?: string | null; parentThreadId?: string | null; goalInstanceId?: string | null },
+): Array<{ id: string; thread_id: string | null }> {
+  const { where, args } = buildTaskScopeFilter(scope);
+  if (!where.length) return [];
+  const hasStewardTasks = Boolean(
+    db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='steward_tasks'").get(),
+  );
+  if (!hasStewardTasks) return [];
+  return db
+    .prepare(`
+      SELECT id, thread_id FROM steward_tasks AS task
+      WHERE ${where.join(' AND ')} AND (thread_id IS NULL OR id = (
+        SELECT id FROM steward_tasks WHERE thread_id = task.thread_id ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1
+      ))
+    `)
+    .all(...args) as Array<{ id: string; thread_id: string | null }>;
+}
+
+/**
+ * Query live current-handoff child task IDs and thread IDs for the given Main/Goal scope.
+ */
+export function queryScopedStewardChildren(
+  db: Store['db'],
+  scope: { goalId?: string | null; parentThreadId?: string | null; goalInstanceId?: string | null },
+): { taskIds: Set<string>; threadIds: Set<string> } {
+  const taskIds = new Set<string>();
+  const threadIds = new Set<string>();
+  for (const row of scopedChildTaskRows(db, scope)) {
+    taskIds.add(row.id);
+    if (row.thread_id) threadIds.add(row.thread_id);
+  }
+  return { taskIds, threadIds };
+}
 const MAX_DONE_WHEN = 6;
 
 function canonicalPath(input: string): string {
@@ -1560,22 +1626,7 @@ export class StewardDispatchService {
   // history and supervision scoped to the dispatch lifetime. Only a Goal-only
   // query aggregates across conversations.
   private taskScopeFilter(input: { goalId?: string | null; parentThreadId?: string | null }) {
-    const { goalId, parentThreadId, goalInstanceId } = this.resolveMainScope(input);
-    const where: string[] = [];
-    const args: Array<string | null> = [];
-    if (parentThreadId) {
-      where.push('parent_thread_id = ?');
-      args.push(parentThreadId);
-      // Other channels never record a Main binding. IS also matches two legacy nulls.
-      where.push(`(json_extract(return_route_json, '$.channel') IS NOT 'main_conversation'
-        OR json_extract(return_route_json, '$.goalInstanceId') IS ?)`);
-      args.push(goalInstanceId);
-    }
-    if (goalId) {
-      where.push(parentThreadId ? '(parent_goal_id = ? OR parent_goal_id IS NULL)' : 'parent_goal_id = ?');
-      args.push(goalId);
-    }
-    return { where, args };
+    return buildTaskScopeFilter(this.resolveMainScope(input));
   }
   goalTasks(goalId: string, opts?: { parentThreadId?: string | null }): StewardTaskRecord[] {
     const parentThreadId = opts?.parentThreadId ?? undefined;
@@ -1638,22 +1689,7 @@ export class StewardDispatchService {
   // Read the live ownership set once, without the history page limit. A continued
   // thread can have many receipts, but only its current handoff can act on it.
   scopeChildren(scope: { goalId?: string | null; parentThreadId?: string | null }) {
-    const { where, args } = this.taskScopeFilter(scope);
-    const taskIds = new Set<string>();
-    const threadIds = new Set<string>();
-    if (where.length) {
-      const rows = this.deps.store.db.prepare(`
-        SELECT id, thread_id FROM steward_tasks AS task
-        WHERE ${where.join(' AND ')} AND (thread_id IS NULL OR id = (
-          SELECT id FROM steward_tasks WHERE thread_id = task.thread_id ORDER BY ${THREAD_HANDOFF_ORDER} LIMIT 1
-        ))
-      `).all(...args) as Array<{ id: string; thread_id: string | null }>;
-      for (const row of rows) {
-        taskIds.add(row.id);
-        if (row.thread_id) threadIds.add(row.thread_id);
-      }
-    }
-    return { taskIds, threadIds };
+    return queryScopedStewardChildren(this.deps.store.db, this.resolveMainScope(scope));
   }
 
   /** A separate user Turn in the same thread cannot stand in for a task report. */

@@ -6,7 +6,7 @@ import subprocess
 import time
 from typing import Protocol, cast
 
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .antigravity_cascade import _is_detached_background_task_step
 
 ProofObject = dict[str, object]

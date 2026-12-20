@@ -13,7 +13,7 @@ import time
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.hosts import chat_rollout
 from loopx.release_manifest import release_runtime_identity
 from loopx.runtime_activation import RuntimeActivationDeferred
@@ -83,7 +83,7 @@ from pathlib import Path
 sys.path.insert(0, {str(Path(__file__).resolve().parents[1])!r})
 os.environ["LOOPX_RELEASE_ROOT"] = {str(version)!r}
 from loopx.hosts import chat_rollout
-from loopx.chat_server import serve_chat
+from loopx.chat.server import serve_chat
 if chat_rollout.BINDING in os.environ:
     chat_rollout.serve_supervised('127.0.0.1', {port}, root=Path({str(version)!r}))
 else:
@@ -98,7 +98,7 @@ else:
         import time
         threading.Thread(target=simulate_worker_loss, daemon=True).start()
     if {late_failure and name == "second"!r}:
-        from loopx.chat_runtime import ChatRuntimeController
+        from loopx.chat.runtime import ChatRuntimeController
         def fail(_):
             raise RuntimeError("injected start failure")
         ChatRuntimeController.resume_creation_requests = fail

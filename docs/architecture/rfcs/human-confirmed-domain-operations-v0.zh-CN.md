@@ -62,8 +62,8 @@ value-discovery evaluator 的权限。本文不注册新的内置 finance capabi
 
 | 当前代码 | 已核实边界 |
 | --- | --- |
-| `loopx/chat_action_store.py` | 请求摘要、幂等、带状态检查的提案；仅支持内置 Goal/Todo 动作；当前 `failed` 可重试 |
-| `loopx/chat_actions.py` | 校验和应用内置动作；调用本地 API 不能证明用户确认了金融操作 |
+| `loopx/control_plane/collaboration/action_store.py` | 请求摘要、幂等、带状态检查的提案；仅支持内置 Goal/Todo 动作；当前 `failed` 可重试 |
+| `loopx/chat/actions.py` | 校验和应用内置动作；调用本地 API 不能证明用户确认了金融操作 |
 | `loopx/extensions/lark/event_collector.py` | 当前 collector 选择 `im.message.receive_v1`；文字监听就绪不等于卡片回调就绪 |
 | `loopx/capabilities/manager_context/roundtrip.py` | 原会话回传、回执持久化与传输重试；上下文委托不授予交易权限 |
 | `deprecated/dashboard/src/data/chat.ts` | 与现有聊天动作详情和控件配套的 typed-action schema |
@@ -153,7 +153,7 @@ adapter 将凭据保存在单独配置的私有凭据设施中，返回标准化
 
 首个实现必须作为一个跨入口完整切片共同审阅：
 
-- 只在 `loopx/chat_action_store.py` 和 `loopx/chat_actions.py` 背后的规范
+- 只在 `loopx/control_plane/collaboration/action_store.py` 和 `loopx/chat/actions.py` 背后的规范
   typed-action 权威中扩展垂域无关的操作信封；
 - 在 `loopx/extensions/lark/event_collector.py` 的文字监听路径旁增加独立、
   经认证的 `card.action.trigger` 消费者，保持现有 WebSocket 监督和回调确认契约；

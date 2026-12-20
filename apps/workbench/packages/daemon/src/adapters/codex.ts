@@ -25,7 +25,14 @@ import { configDirectory, findSessionFile, quoteArg } from './session-location.j
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
-import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
+import {
+  CodexLiveSubagentStore,
+  mergeObservedCodexSubagents,
+  observeCodexSubagentsFromDisk,
+  projectCodexCollabEnd,
+  projectCodexCollabStart,
+  readCodexSubagentHistory,
+} from './codex-subagents.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -1274,6 +1281,11 @@ export class CodexAppServerAdapter implements AgentAdapter {
     // Live rows still identify those children during rotation. They cannot
     // settle any child last observed only in the unavailable disk snapshot.
     return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
+  }
+
+  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
+    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    return readCodexSubagentHistory(configDir, conversationId, opts);
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

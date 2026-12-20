@@ -670,7 +670,7 @@ def test_shared_host_fails_closed_without_profile_evidence() -> None:
 
     assert result["result_kind"] == "wait"
     assert result["classification"] == "missing_host_execution_evidence"
-    assert "work_evidence and validation_evidence" in result["next_action"]
+    assert "work_evidence" in result["next_action"]
     verdict = validate_loopx_turn_host_result(_turn_plan(request), result)
     assert verdict["ok"], verdict["errors"]
 
@@ -679,11 +679,11 @@ def test_shared_host_fails_closed_without_profile_evidence() -> None:
     ("change", "expected_error"),
     [
         ({"work_evidence": "artifact:change"}, "work_evidence must be an array"),
-        ({"validation_evidence": [""]}, "validation_evidence must contain"),
+        ({"work_evidence": [""]}, "work_evidence must contain"),
         ({"work_evidence": ["x" * 241]}, "work_evidence items"),
         (
-            {"validation_evidence": [f"check:{index}" for index in range(9)]},
-            "validation_evidence must contain at most 8 items",
+            {"work_evidence": [f"artifact:{index}" for index in range(9)]},
+            "work_evidence must contain at most 8 items",
         ),
         (
             {"work_evidence": ["/Users/example/private.txt"]},
@@ -831,7 +831,7 @@ def test_stop_candidates_cannot_declare_work_or_validation_evidence(kind: str) -
 
     verdict = validate_loopx_turn_host_result(_turn_plan(_signed_request()), result)
     assert not verdict["ok"]
-    assert "work/validation evidence" in " ".join(verdict["errors"])
+    assert "work evidence" in " ".join(verdict["errors"])
 
 
 @pytest.mark.parametrize(("kind", "with_profile", "evidence"), [
@@ -906,14 +906,18 @@ def test_codex_material_evidence_keeps_profile_and_legacy_rules(kind, with_profi
         value.pop(field)
     else:
         value[field] = evidence
-    if with_profile and (evidence is None or evidence == "missing"):
+    if with_profile and field == "work_evidence" and (evidence is None or evidence == "missing"):
         with pytest.raises(BuiltInHostError, match="codex_material_result_missing_evidence"):
             normalize_codex_result(request, value)
         return
     adapted = normalize_codex_result(request, value)
     assert adapted == value
     verdict = validate_loopx_turn_host_result(_turn_plan(request), adapted)
-    expected = evidence is None or evidence == "missing" or isinstance(evidence, list) and bool(evidence)
+    expected = (
+        True
+        if field == "validation_evidence"
+        else (evidence is None or evidence == "missing" or isinstance(evidence, list) and bool(evidence))
+    )
     assert verdict["ok"] is expected, verdict["errors"]
 
 
@@ -1020,7 +1024,7 @@ def test_nontext_candidate_fields_reach_the_executor_without_coercion(field, val
     adapted = turn_host_adapter.build_result(request, {**valid, field: value})
     assert type(adapted[field]) is type(value) and adapted[field] == value
     # The generic host route must reject the same raw JSON type even without
-    # the shared DSH/Ark adapter. A transport cannot repair malformed meaning.
+    # the shared DSH adapter. A transport cannot repair malformed meaning.
     direct = {**turn_host_adapter.build_result(request, valid), field: value}
     for result in (adapted, direct):
         verdict = validate_loopx_turn_host_result(_turn_plan(request), result)

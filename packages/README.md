@@ -23,9 +23,6 @@ Current co-located distributions, in directory order:
 - [`dsh-loopx-plugin`](dsh-loopx-plugin/README.md): the DeepSeek Harness
   plugin, an independently versioned npm package that drives `loopx` through
   its CLI without importing LoopX Python;
-- [`loopx-ark-turn`](loopx-ark-turn/README.md): an optional host for one
-  LoopX-governed work unit on Ark Managed Agents (Python distribution, no
-  `extension.toml`; selected with `turn run-once --host generic-cli`);
 - [`loopx-capability-agent-turn-recall`](loopx-capability-agent-turn-recall/README.md):
   optional wheel supplying the built-in Agent Turn Recall command and
   implementation for a matching standalone `loopx-core` installation;
@@ -81,7 +78,9 @@ Current co-located distributions, in directory order:
   package and contract tests. It is a teaching distribution, not a default
   capability or catalog entry;
 - [`loopx-workspace`](loopx-workspace/README.md) adds local Chat and Dashboard
-  to the matching Core environment.
+  to the matching Core environment;
+- [`openviking-turn-memory`](openviking-turn-memory/README.md) provides optional
+  turn recall and capture through the `loopx-openviking-turn-memory` distribution.
 
 Not every distribution is an extension: a package without `extension.toml`
 installs through its own Python or npm lifecycle and never enters

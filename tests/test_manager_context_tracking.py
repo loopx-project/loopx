@@ -25,6 +25,14 @@ from loopx.capabilities.manager_context.tracking import query, record_read
 from loopx.control_plane.collaboration.links import link
 from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 from loopx.cli_commands.manager_inbox import handle_manager_inbox
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "manager-context-tracking-runtime"):
+        yield
 
 
 @pytest.fixture
@@ -35,7 +43,7 @@ def fixture(tmp_path):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("hours", [None, 2])
 def test_followup_marks_one_original_request_across_on_demand_and_scheduled_reads(tmp_path, monkeypatch, provider, hours):
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
     from loopx.capabilities.manager_context import tracking
     from loopx.capabilities.native_chat.steward_monitor_signals import collect_signal_monitor
     from loopx.capabilities.native_chat.steward_monitor import write_steward_monitor_scope
@@ -43,7 +51,6 @@ def test_followup_marks_one_original_request_across_on_demand_and_scheduled_read
     from loopx.control_plane.effect_runtime import effect_runtime_result
     from loopx.control_plane.collaboration.inbox import normalize_handoff
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider=provider)
     session = {"session_id": "manager-session", "channel_id": "manager"}
     binding = "a" * 24
@@ -162,9 +169,8 @@ def test_multi_request_followthrough_stays_on_original_route_and_checks_live_gat
     from loopx.capabilities.manager_context import tracking
     from loopx.capabilities.manager_context.execution import handoff_response
     from loopx.control_plane.collaboration.inbox import normalize_handoff
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, _ = promoted_create_fixture(tmp_path, provider="sqlite")
     target = {"goal_id": "goal-a", "agent_id": "agent-a"}
     channel = "manager" if origin == "web" else "manager.external." + "a" * 24
@@ -527,11 +533,10 @@ def test_external_handoff_keeps_links_without_reading_receiver_private_work(fixt
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_cli_links_generated_core_id_and_reads_live_state(tmp_path, monkeypatch, provider):
     from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime, promoted_create_fixture,
+        initialize_canonical_authority, promoted_create_fixture,
     )
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, root, state = promoted_create_fixture(tmp_path, provider=provider)
     data = json.loads(registry.read_text())
     data["goals"][0]["coordination"]["registered_agents"].append("agent-b")
@@ -1151,7 +1156,7 @@ def test_query_bounds_registry_loads_and_lifecycle_rpcs_across_many_entries(tmp_
 
 
 def _revise_handoff(root, registry):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.collaboration.request_control_source import execute_request_control
 
     store = ChatSessionStore(root)
@@ -1205,9 +1210,8 @@ def test_followup_waits_for_current_revision(tmp_path, monkeypatch, provider):
     from loopx.control_plane.collaboration import request_control_source
     from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
     from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
     registry = tmp_path / "source.json"
     _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)
@@ -1274,9 +1278,8 @@ def test_revised_partial_return_resets_followup_clock(tmp_path, monkeypatch, pro
     from loopx.capabilities.manager_context.roundtrip import drain, report
     from loopx.control_plane.collaboration import inbox, request_control_source
     from loopx.control_plane.goals.acceptance import transition_goal_acceptance_lifecycle
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+    from tests.control_plane.canonical_authority_fixture import promoted_create_fixture
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, root, _ = promoted_create_fixture(tmp_path, provider=provider, registered_agents=["worker"])
     registry = tmp_path / "source.json"
     _write_source_registry(registry, [("goal-a", "ginst_" + "a" * 32)], runtime_root=root)

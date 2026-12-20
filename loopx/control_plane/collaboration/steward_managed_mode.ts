@@ -14,11 +14,17 @@ import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
-import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
+import {
+  boundConversationExecutorMatches,
+  goalAgentConversationIdentity,
+  qualifiedFlexibleStewardPoolSession,
+  resolveConversationScope,
+} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
+import {quotaCooldownSeconds} from "../quota/run_decision.ts";
 import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
 import {canonicalWriteScope} from "../work_items/write_scope_codec.ts";
@@ -447,7 +453,6 @@ function managedEndpoint(agent: unknown) {
   if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
     return {host: "oar", adapter: "oar_runtime"} as const;
   }
-  if (agent === "ark-managed-agent") return {host: agent, adapter: "ark_managed_agent"} as const;
   return null;
 }
 
@@ -587,19 +592,37 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
+  const effects = jsonObject(event?.effects);
+  const validEffects = effects !== null && Object.keys(effects).length === 4
+    && effects.host_invoked === true && typeof effects.state_written === "boolean"
+    && effects.scheduler_acknowledged === false && effects.quota_spent === false;
   return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
     && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
     && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
     && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && isDeepStrictEqual(event.effects, {
-      host_invoked: true, state_written: true, scheduler_acknowledged: false, quota_spent: false,
-    })
+    && validEffects
     && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-      "agent_selection", "error_code", "selection_required", "turn_instance_id"].includes(k))
-    && (event.error_code === undefined && event.selection_required === undefined && event.turn_instance_id === undefined
+      "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id"].includes(k))
+    && ((event.error_code === undefined || event.error_code === "quota_exhausted")
+        && event.selection_required === undefined && event.turn_instance_id === undefined
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);
+}
+
+/** Provider quota exhaustion during unbound selection can consume the single
+ * pre-commit retry before quota resets. Allow one bounded admission retry once
+ * the cooldown elapses and both attempts are verified unbound on the same request. */
+function quotaSelectionRecovery(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
+  const source = jsonObject(basis.selection_source);
+  const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
+  const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
+  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
+  return basis.selection_quota_recovery === true && !!source && prior.status === "completed"
+    && source.session_id === session.session_id && source.origin === "native_loopx"
+    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
+    && isDeepStrictEqual(source.loopx_request, {...request, turn_instance_id: instance})
+    && end !== null && start !== null && end < start;
 }
 
 /** The first selection on a new executor can itself fail before
@@ -626,11 +649,14 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
+  const oarInputRefusal = request.host === "oar" && basis.oar_prestart_refusal === true
+    && result?.error_code === "input_too_large"
+    && typeof prior?.upstream_turn_id === "string" && prior.upstream_turn_id.length > 0;
   if (session.continue_goal !== true || request.work_kind !== "native_turn"
       || request.creation_request !== undefined || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
-      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
       || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
@@ -644,7 +670,10 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     const receiver = operation.endsWith(".precommit-retry");
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
-      && (receiver ? sameRequest && receiverSelection(session, request, prior, basis) : basis.selection_source === undefined)
+      && (receiver
+        ? sameRequest && (receiverSelection(session, request, prior, basis)
+          || quotaSelectionRecovery(session, request, prior, basis))
+        : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
       && unboundSelection(prior, request, basis, moved);
   }
   if (!sameRequest && !moved) {
@@ -707,17 +736,19 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (refused) {
     if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
+    const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
+      && typeof result.resume_turn_key === "string"
+      && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
+      && (result.resume_turn_key == null || plannedLockTimeoutKey)
+      && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
-  if (!codex) return false;
   const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
   const eligibility = jsonObject(receipt?.commit_eligibility);
   const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
-  return basis.obligation != null && basis.journal === "zero_write"
-    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+  const zeroWriteHostFailure = basis.journal === "zero_write"
     && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
     && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
@@ -725,12 +756,125 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && lineage?.replan_obligation_id === basis.obligation
     && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
     && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+  if (oarInputRefusal) {
+    const matchesWork = basis.obligation != null
+      ? lineage?.replan_obligation_id === basis.obligation
+      : (request.registered_watch === undefined && request.advancement_choices === undefined
+        && typeof request.todo_id === "string" && !!request.todo_id
+        && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.test(operation)
+        && lineage?.todo_id === request.todo_id && lineage?.replan_obligation_id == null);
+    return sameRequest && prior.automatic_advancement === true && zeroWriteHostFailure && matchesWork
+      && isDeepStrictEqual(inspection?.recorded_effects, {
+        host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false,
+      })
+      && isDeepStrictEqual(inspection?.effects, []);
+  }
+  if (!codex) return false;
+  return basis.obligation != null && zeroWriteHostFailure
+    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+    && lineage?.replan_obligation_id === basis.obligation;
+}
+
+function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
+  const failureKind = jsonObject(result.host_failure)?.kind;
+  return result.status === "failed" && result.result_kind === "host_failure"
+    && (failureKind === "quota_exhausted"
+      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
+}
+
+/** Multi-wave quota-exhausted recovery for zero-write bound advancements and
+ * unbound choice selections. Non-quota and partial-effect failures remain
+ * strictly fail-closed; cooldown and backoff are verified here in TS. */
+function quotaRecoveryAttempt(
+  session: JsonObject,
+  request: JsonObject,
+  basis: JsonObject,
+): {allowed: boolean; next_eligible_at_ms?: number} {
+  const prior = jsonObject(basis.prior);
+  const response = jsonObject(prior?.response);
+  const result = jsonObject(response?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  const actor = requireJsonObject(request.actor, "managed actor");
+  const instance = String(request.turn_instance_id);
+  const operation = instance.slice("managed-session.".length);
+  if (session.continue_goal !== true || session.status !== "ready" || session.active_turn_id != null
+      || request.work_kind !== "native_turn" || request.creation_request !== undefined
+      || request.registered_watch !== undefined || request.idle_delegation !== undefined
+      || !instance.startsWith("managed-session.")
+      || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true
+      || !isDeepStrictEqual(prior.loopx_request, request)) {
+    return {allowed: false};
+  }
+  const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
+  const quotaAttempt = typeof basis.quota_attempt === "number" && Number.isSafeInteger(basis.quota_attempt)
+    && basis.quota_attempt >= 1 ? basis.quota_attempt : null;
+  if (completedMicros === null || nowMs === null || quotaAttempt === null) {
+    return {allowed: false};
+  }
+  // A .quota-retry.<N> attempt can transiently fail before model dispatch
+  // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
+  const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
+  if (basis.pre_dispatch_recovery === true) {
+    const quotaSlotPattern = /^advancement\.(?:choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?\.quota-retry\.[1-9][0-9]*$/u;
+    const validTarget = request.advancement_choices !== undefined
+      ? request.todo_id === null
+      : typeof request.todo_id === "string" && !!request.todo_id;
+    const preDispatchQualified = validTarget && quotaSlotPattern.test(operation)
+      && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
+      && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
+      && prior.first_event_at === null && basis.journal === "absent";
+    if (!preDispatchQualified) return {allowed: false};
+    const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
+    const dueMs = Number(completedMicros / 1000n) + backoffSeconds * 1000;
+    if (nowMs < dueMs) return {allowed: false, next_eligible_at_ms: dueMs};
+    return {allowed: true};
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
+      || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
+      || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
+      || !effects || effects.state_written !== false || effects.quota_spent !== false
+      || effects.scheduler_acknowledged !== false) {
+    return {allowed: false};
+  }
+  let qualified = false;
+  if (request.advancement_choices !== undefined) {
+    const choicePattern = /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
+    const event = jsonObject(basis.selection_event);
+    qualified = request.todo_id === null && choicePattern.test(operation) && basis.journal === "absent"
+      && unboundSelection(prior, request, basis, false)
+      && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
+  } else if (typeof request.todo_id === "string" && !!request.todo_id) {
+    const boundPattern = /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry|\.admission-retry|\.precommit-retry\.admission-retry|\.quota-retry\.[1-9][0-9]*)?$/u;
+    const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
+    const eligibility = jsonObject(receipt?.commit_eligibility);
+    const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
+    qualified = boundPattern.test(operation) && isQuotaExhaustedHostFailure(result)
+      && result.quota_slot_spend_count === 0 && result.agent_selection == null
+      && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+      && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed"
+      && receipt.result_kind === "host_failure" && receipt.failed_phase === "host_execute"
+      && isDeepStrictEqual(receipt.completed_phases, [])
+      && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+      && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === request.todo_id
+      && basis.journal === "zero_write"
+      && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+      && inspection.journal_consistent === true && inspection.journal_status === "failed"
+      && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
+      && isDeepStrictEqual(inspection.completed_phases, [])
+      && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
+  }
+  if (!qualified) return {allowed: false};
+  const cooldownSeconds = quotaCooldownSeconds(result, quotaAttempt);
+  const dueMs = Number(completedMicros / 1000n) + cooldownSeconds * 1000;
+  if (nowMs < dueMs) return {allowed: false, next_eligible_at_ms: dueMs};
+  return {allowed: true};
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
@@ -816,7 +960,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
     if (request.work_kind !== "native_turn"
-        || (expectedHost !== "codex-app-server" && expectedHost !== "ark-managed-agent")
+        || expectedHost !== "codex-app-server"
         || actor.agent_id === AGENT_ID
         || request.creation_request !== undefined || request.advancement_choices !== undefined
         || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
@@ -954,8 +1098,17 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     return {resume_progress: resolution !== null, ...resolution};
   }
   if (params.continuation_retry !== undefined) {
+    const retry = requireJsonObject(params.continuation_retry, "prior attempt");
+    if (retry.quota_recovery === true) {
+      if (turn || params.workspace_repair !== undefined) return {retry_allowed: false};
+      const outcome = quotaRecoveryAttempt(session, request, retry);
+      return {
+        retry_allowed: outcome.allowed,
+        ...(outcome.next_eligible_at_ms === undefined ? {} : {next_eligible_at_ms: outcome.next_eligible_at_ms}),
+      };
+    }
     return {retry_allowed: !turn && params.workspace_repair === undefined
-      && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
+      && retryBeforeStart(session, request, retry)};
   }
   if (params.workspace_repair !== undefined) {
     if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
@@ -1089,9 +1242,10 @@ export function observeStewardNativeExecutor(params: JsonObject): JsonObject {
   const binding = requireJsonObject(params.binding, "steward binding");
   const session = requireJsonObject(params.session, "original steward Session");
   const supported = (session.agent_id === "codex" && (binding.executor_endpoint_id === "codex"
-    || boundConversationExecutorMatches(binding, session)))
-    || (binding.executor_endpoint_id === "codex" && session.agent_id === "antigravity"
-      && boundConversationExecutorMatches(binding, session));
+    || qualifiedFlexibleStewardPoolSession(binding, session)))
+    || (session.agent_id === "antigravity"
+      && (binding.executor_endpoint_id === "codex" || binding.executor_endpoint_id === "antigravity")
+      && qualifiedFlexibleStewardPoolSession({...binding, executor_endpoint_id: "codex"}, session));
   return {execution_available: supported, ...(!supported ? {execution_error_code: "unsupported_executor"} : {})};
 }
 
@@ -1477,6 +1631,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     const allowedFilterKeys = new Set([
       "exclude_drafts",
       "exclude_conflicting",
+      "exclude_architecture_frozen",
       "effective_verdicts",
       "required_approver_declarations",
       "author_mode",
@@ -1490,7 +1645,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
       }
     }
     const nextFilter: JsonObject = {};
-    for (const boolKey of ["exclude_drafts", "exclude_conflicting"] as const) {
+    for (const boolKey of ["exclude_drafts", "exclude_conflicting", "exclude_architecture_frozen"] as const) {
       if (rawFilter[boolKey] !== undefined) {
         if (typeof rawFilter[boolKey] !== "boolean") {
           throw new EffectRuntimeRequestError(`pr_filter.${boolKey} must be a boolean`);
@@ -1878,10 +2033,146 @@ function classifyStalledBucket(stalledAgeMicros: bigint, authorReplyBypass: bool
   return "under_24h";
 }
 
+const ARCHITECTURE_FREEZE_TAG = "[架构膨胀/撞车冻结]";
+const STEWARD_BLOAT_MIN_ADDITIONS = 1500;
+const STEWARD_BLOAT_MAX_DEL_ADD_RATIO = 0.15;
+
+function extractPrModuleRoots(item: JsonObject): string[] {
+  const roots = new Set<string>();
+  const rawFiles: string[] = [];
+  for (const field of ["files", "changed_files", "key_files", "module_roots"]) {
+    const val = item[field];
+    if (!Array.isArray(val)) continue;
+    for (const entry of val) {
+      if (typeof entry === "string" && entry.trim()) rawFiles.push(entry.trim());
+      else if (entry && typeof entry === "object" && typeof (entry as JsonObject).path === "string") {
+        rawFiles.push(String((entry as JsonObject).path).trim());
+      }
+    }
+  }
+  for (const raw of rawFiles) {
+    const norm = raw.replaceAll("\\", "/").replace(/^\/+/, "");
+    const parts = norm.split("/");
+    if (parts[0] === "packages" && parts.length >= 2 && parts[1] !== "README.md") {
+      roots.add(`packages/${parts[1]}`);
+    } else if (parts[0] === "apps" && parts[1] === "workbench" && parts[2] === "packages" && parts.length >= 6 && parts[4] === "src") {
+      const seg = parts[5];
+      if (!seg.includes(".")) roots.add(`apps/workbench/packages/${parts[3]}/src/${seg}`);
+    } else if (parts[0] === "loopx" && (parts[1] === "control_plane" || parts[1] === "capabilities" || parts[1] === "extensions") && parts.length >= 3) {
+      const seg = parts[2];
+      if (!seg.includes(".")) roots.add(`loopx/${parts[1]}/${seg}`);
+    }
+  }
+  return [...roots].sort();
+}
+
+export function detectStewardPrArchitectureAlerts(rawItems: readonly unknown[]): {
+  alerts: JsonObject[];
+  frozenPrKeys: Set<string>;
+} {
+  const alertsByKey = new Map<string, {
+    repository: string;
+    number: number;
+    headRefOid: string | null;
+    additions: number;
+    deletions: number;
+    del_add_ratio: number;
+    reasons: Set<string>;
+    overlapping_modules: Set<string>;
+    colliding_prs: Set<number>;
+  }>();
+  const moduleToPrs = new Map<string, Array<{ repo: string; number: number; key: string }>>();
+
+  const parsedItems: Array<{ item: JsonObject; repo: string; number: number; key: string; additions: number; deletions: number }> = [];
+  for (const raw of rawItems) {
+    const item = jsonObject(raw);
+    if (!item || item.isDraft === true) continue;
+    const state = typeof item.state === "string" ? item.state.toUpperCase() : "OPEN";
+    if (state !== "OPEN") continue;
+    const num = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+    if (num === null) continue;
+    const repo = itemRepositorySlug(item);
+    const key = repo ? `${repo}#${num}` : `#${num}`;
+    const scale = jsonObject(item.scale);
+    const additions = typeof item.additions === "number" ? item.additions : (typeof scale?.additions === "number" ? scale.additions : 0);
+    const deletions = typeof item.deletions === "number" ? item.deletions : (typeof scale?.deletions === "number" ? scale.deletions : 0);
+    parsedItems.push({ item, repo, number: num, key, additions, deletions });
+    for (const modRoot of extractPrModuleRoots(item)) {
+      const scopedMod = repo ? `${repo}:${modRoot}` : modRoot;
+      const list = moduleToPrs.get(scopedMod) ?? [];
+      list.push({ repo, number: num, key });
+      moduleToPrs.set(scopedMod, list);
+    }
+  }
+
+  function ensureAlert(entry: typeof parsedItems[number]) {
+    let record = alertsByKey.get(entry.key);
+    if (!record) {
+      const ratio = entry.additions > 0 ? Number((entry.deletions / entry.additions).toFixed(4)) : 1;
+      record = {
+        repository: entry.repo,
+        number: entry.number,
+        headRefOid: typeof entry.item.headRefOid === "string" ? entry.item.headRefOid
+          : (typeof entry.item.head_oid === "string" ? entry.item.head_oid : null),
+        additions: entry.additions,
+        deletions: entry.deletions,
+        del_add_ratio: ratio,
+        reasons: new Set<string>(),
+        overlapping_modules: new Set<string>(),
+        colliding_prs: new Set<number>(),
+      };
+      alertsByKey.set(entry.key, record);
+    }
+    return record;
+  }
+
+  const byKey = new Map(parsedItems.map(p => [p.key, p]));
+  for (const entry of parsedItems) {
+    const ratio = entry.additions > 0 ? entry.deletions / entry.additions : 1;
+    if (entry.additions > STEWARD_BLOAT_MIN_ADDITIONS && ratio < STEWARD_BLOAT_MAX_DEL_ADD_RATIO) {
+      ensureAlert(entry).reasons.add("architecture_bloat_pure_additive");
+    }
+  }
+
+  for (const [scopedMod, owners] of moduleToPrs.entries()) {
+    if (owners.length < 2) continue;
+    const modName = scopedMod.includes(":") ? scopedMod.split(":", 2)[1] : scopedMod;
+    for (const owner of owners) {
+      const entry = byKey.get(owner.key);
+      if (!entry) continue;
+      const alert = ensureAlert(entry);
+      alert.reasons.add("in_flight_module_collision");
+      alert.overlapping_modules.add(modName);
+      for (const peer of owners) {
+        if (peer.number !== owner.number) alert.colliding_prs.add(peer.number);
+      }
+    }
+  }
+
+  const alerts: JsonObject[] = [...alertsByKey.values()]
+    .sort((a, b) => a.repository.localeCompare(b.repository) || a.number - b.number)
+    .map(rec => ({
+      ...(rec.repository ? { repository: rec.repository } : {}),
+      number: rec.number,
+      headRefOid: rec.headRefOid,
+      freeze_tag: ARCHITECTURE_FREEZE_TAG,
+      additions: rec.additions,
+      deletions: rec.deletions,
+      del_add_ratio: rec.del_add_ratio,
+      reasons: [...rec.reasons].sort(),
+      overlapping_modules: [...rec.overlapping_modules].sort(),
+      colliding_pr_numbers: [...rec.colliding_prs].sort((a, b) => a - b),
+      recommended_action: "freeze_routine_review_nudge_and_escalate_for_architectural_convergence",
+    }));
+
+  return { alerts, frozenPrKeys: new Set(alertsByKey.keys()) };
+}
+
 function filterScopedRepositoryItems(
   rawItems: unknown[],
   filter: JsonObject | null,
   observedAtValue: unknown,
+  frozenPrKeys: ReadonlySet<string> = new Set(),
 ): { items: JsonObject[]; observationIncomplete: boolean } {
   const hours = jsonObject(filter?.min_stalled_hours_by_verdict);
   const byVerdict = hours && new Map(Object.entries(hours).map(
@@ -1907,6 +2198,11 @@ function filterScopedRepositoryItems(
     const item = jsonObject(rawItem);
     if (!item) continue;
     if (filter?.exclude_drafts === true && item.isDraft === true) continue;
+    if (filter?.exclude_architecture_frozen === true && typeof item.number === "number") {
+      const repoSlug = itemRepositorySlug(item);
+      const itemKey = repoSlug ? `${repoSlug}#${item.number}` : `#${item.number}`;
+      if (frozenPrKeys.has(itemKey)) continue;
+    }
     if (authorMode !== null && authors !== null) {
       const login = prAuthorLogin(item);
       if (authorMode === "include" && (!login || !authors.has(login))) continue;
@@ -2110,11 +2406,15 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   }
   const usesStalledAgeFilter = prFilter?.min_stalled_hours !== undefined
     || prFilter?.min_stalled_hours_by_verdict !== undefined;
+  const architectureFreeze = rawRepoItems !== null
+    ? detectStewardPrArchitectureAlerts(rawRepoItems)
+    : { alerts: [] as JsonObject[], frozenPrKeys: new Set<string>() };
   const scopedResult = signalScope !== null && rawRepoItems !== null
     ? filterScopedRepositoryItems(
       rawRepoItems,
       prFilter,
       params.observed_at ?? repo?.observed_at,
+      architectureFreeze.frozenPrKeys,
     )
     : null;
   if (scopedResult?.observationIncomplete) {
@@ -2173,6 +2473,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
+    ...(architectureFreeze.alerts.length > 0 ? { architecture_freeze_alerts: architectureFreeze.alerts } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
     ...(delegationEval !== null ? {
       delegation_buckets: delegationEval.buckets,
@@ -2246,8 +2547,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && Array.isArray(validation.effects) && validation.effects.length === 0;
   const hostSupported =
     params.host === "codex-app-server"
-    || params.host === "oar"
-    || params.host === "ark-managed-agent";
+    || params.host === "oar";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -2259,23 +2559,9 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   }
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
-  const arkMa = params.host === "ark-managed-agent";
   if (params.registered_watch !== undefined) {
-    if ((!codex && !arkMa) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+    if (!codex || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
       throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
-    }
-    if (arkMa) {
-      const paths = actor.workspace_path.startsWith("/") ? posix : win32;
-      if (!paths.isAbsolute(actor.workspace_path)) {
-        throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
-      }
-      return {
-        type: "remote_managed_sandbox",
-        sandboxEnforced: true,
-        readOnlyEnforced: false,
-        workspacePath: paths.resolve(actor.workspace_path),
-        admittedWriteScope: "read_only_advisory",
-      };
     }
     return readonly;
   }
@@ -2312,10 +2598,8 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
     const access = {workspacePath: workspace, readOnlyEnforced: false,
       admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
-    return params.host === "oar"
-      ? {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
-        oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false}
-      : {...access, type: "remote_managed_sandbox", sandboxEnforced: true};
+    return {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false};
   }
 
   // Match absolute scopes only at the registered root from admission.

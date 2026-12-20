@@ -19,8 +19,8 @@ from pathlib import Path
 import sqlite3
 from typing import Any
 
+from ..turn_execution_config import read_turn_goal_policy
 from ...control_plane.capability_hooks import TurnContextHookRegistration
-from ...control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 from ...control_plane.quota.codex_session_usage import (
     CodexSessionUsageError,
     read_captured_codex_session_usage,
@@ -114,6 +114,7 @@ def resolve_context_strategy_config(
     cli_json: Mapping[str, Any] | None = None,
     registry_path: Path | None = None,
     goal_id: str | None = None,
+    goal_policy: Mapping[str, Any] | None = None,
     decision: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Resolve effective context-strategy mode, honoring explicit ``off`` overrides."""
@@ -134,25 +135,14 @@ def resolve_context_strategy_config(
     if cli_mode == "auto":
         return {"mode": "auto", "enabled": True}
 
-    # Check Goal policy in registry when CLI flags are omitted.
-    if registry_path is not None and goal_id and registry_path.is_file():
-        try:
-            registry = load_registry(registry_path)
-            goal = next(
-                (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
-                None,
-            )
-            policy = _as_dict(_as_dict(goal).get("policy"))
-            goal_cs = _as_dict(policy.get("context_strategy"))
-            if goal_cs.get("mode") == "off" or goal_cs.get("enabled") is False:
-                return {"mode": "off", "enabled": False}
-            if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
-                return {**goal_cs, "mode": "auto", "enabled": True}
-        except ProjectRegistryProtocolError:
-            return {"mode": "off", "enabled": False}
-        except (OSError, TypeError, ValueError):
-            # Preserve the decision fallback when optional Goal policy cannot be read.
-            pass
+    policy = goal_policy if goal_policy is not None else read_turn_goal_policy(registry_path, goal_id)
+    if policy is None:
+        return {"mode": "off", "enabled": False}
+    goal_cs = _as_dict(policy.get("context_strategy"))
+    if goal_cs.get("mode") == "off" or goal_cs.get("enabled") is False:
+        return {"mode": "off", "enabled": False}
+    if goal_cs.get("mode") == "auto" or goal_cs.get("enabled") is True:
+        return {**goal_cs, "mode": "auto", "enabled": True}
 
     if isinstance(decision, Mapping):
         dec_cs = _as_dict(decision.get("context_strategy"))

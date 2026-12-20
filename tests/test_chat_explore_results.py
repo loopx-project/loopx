@@ -13,11 +13,19 @@ from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
     explore_result_log_path,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
     encode_metadata_value,
     format_todo_metadata_line,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-explore-results-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -76,10 +84,9 @@ def test_ninth_link_readback_pagination_scope_failure_and_recovery(tmp_path, mon
         + " -->\n",
         encoding="utf-8",
     )
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     active, archived, _ = parse_todo_source(state.read_text())
     rows = active['agent'] + archived
     for row in rows:
@@ -170,9 +177,8 @@ def test_saved_findings_survive_unavailable_task_associations(tmp_path, monkeypa
     from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.presentation import explore_results_api
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "active.md"
@@ -253,7 +259,7 @@ def test_saved_findings_survive_unavailable_task_associations(tmp_path, monkeypa
 
 @pytest.mark.parametrize("use_local_snapshot", [False, True], ids=["inline", "local-snapshot"])
 def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, monkeypatch, use_local_snapshot):
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.work_items import yardstick_decision as transport
@@ -262,7 +268,6 @@ def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, mo
     fixture_path = legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "smoke/research-verification-fixture.py"
     fixture = run_path(str(fixture_path))
     goal_id = fixture["GOAL"]
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = (tmp_path / name for name in ("runtime", "registry.json", "active.md"))
     state.write_text("# Synthetic research history\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [
@@ -389,11 +394,10 @@ def test_server_source_snapshot_keeps_legacy_capture_wire_shape(tmp_path, provid
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_path, monkeypatch, provider):
     """Recorded method deviations remain visible without certifying benefit."""
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.extensions.lark.presentation.explore_record_values import _finding_record_values
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "active.md"
     state.write_text("# Read-only feedback\n")
     runtime = tmp_path / "runtime"

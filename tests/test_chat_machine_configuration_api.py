@@ -133,7 +133,7 @@ def test_machine_configuration_uses_generic_chat_routes() -> None:
 
 
 def test_real_chat_http_catalog_and_machine_write_boundary(tmp_path: Path) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_root = tmp_path
@@ -262,7 +262,7 @@ def test_real_chat_http_invalid_namespace_has_safe_repair_path(
     replacement: dict[str, Any],
     private_marker: str,
 ) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     path = tmp_path / "machine" / "configuration.json"
     path.parent.mkdir(parents=True)
@@ -391,7 +391,7 @@ def test_goal_closeout_http_update_cannot_write_a_command(tmp_path: Path) -> Non
 
 
 def test_goal_closeout_real_http_rejects_a_command_update(tmp_path: Path) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_root = tmp_path
@@ -437,7 +437,6 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
     response = handler.responses[0]
     assert response["status"] == "absent"
     assert response["available_namespaces"] == [
-        "ark_managed_agent",
         "change_quality_qualification",
         "codex_chat",
         "context_delivery",
@@ -558,7 +557,6 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
     # Machine-only capabilities are the ones a Goal cannot override: the
     # manager profile, native host defaults, steward executor and storage target.
     machine_only = {
-        "ark_managed_agent",
         "manager_runtime",
         "steward_executor",
         "steward_memory",
@@ -590,7 +588,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
             assert item["machine_namespace"] == capability_id
             expected_writable = (
                 []
-                if capability_id in {"ark_managed_agent", "turn_memory", "verify_tree_packs"}
+                if capability_id in {"turn_memory", "verify_tree_packs"}
                 else ["machine"]
             )
             assert item["configuration_editor"]["writable_scopes"] == expected_writable
@@ -1045,7 +1043,7 @@ def test_public_api_update_preserves_provider_private_namespace_state(
 
 
 def test_explore_machine_mode_uses_real_http_preview_apply_and_readback(tmp_path: Path) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_root = tmp_path
     server.verbose = False
@@ -1086,7 +1084,7 @@ def test_explore_machine_mode_uses_real_http_preview_apply_and_readback(tmp_path
 
 
 def test_steward_executor_endpoint_models_round_trip_through_machine_api(tmp_path: Path) -> None:
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
     server.runtime_root = tmp_path

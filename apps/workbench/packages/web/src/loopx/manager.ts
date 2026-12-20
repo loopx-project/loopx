@@ -1,6 +1,7 @@
 import { isArtifact, relationships, type Recheck } from './artifact-flow';
 import { isSquadReport } from './squad-performance';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
+import { STEWARD_NOISE_STATUS_LABELS, stripStewardStatusActorPrefix } from '../i18n/steward-status-noise';
 import { loopxApiPath } from './host-url';
 
 /**
@@ -1032,17 +1033,22 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
 export async function sendManagerTurn(
   token: string | undefined, sessionId: string, text: string, clientTurnId: string,
-  signal?: AbortSignal, attachments?: ChatImage[],
-): Promise<{ turnId: string; eventsPath: string }> {
-  const accepted = await call<{ turn_id?: string; events_url?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
+  signal?: AbortSignal, attachments?: ChatImage[], options?: { delivery?: 'queue' },
+): Promise<{ turnId: string; eventsPath: string; status?: string }> {
+  const accepted = await call<{ turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
     method: 'POST', signal,
     body: JSON.stringify({
       message: text, client_turn_id: clientTurnId,
+      ...(options?.delivery ? { delivery: options.delivery } : {}),
       ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
     }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
-  return { turnId: accepted.turn_id, eventsPath: proxyPathOfCorePath(accepted.events_url) };
+  return {
+    turnId: accepted.turn_id,
+    eventsPath: proxyPathOfCorePath(accepted.events_url),
+    ...(typeof accepted.status === 'string' ? { status: accepted.status } : {}),
+  };
 }
 
 /** Ask the running turn to stop. The stream then carries the interrupted turn's terminal event. */
@@ -1121,9 +1127,25 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
   let startedAt: string | undefined;
   let endedAt: string | undefined;
   let completed = false;
+  let terminalKind = '';
   let partial = false;
+  let sawStructuredStep = false;
   let summary: ManagerEvent['stepOutcomes'];
   let pending = '';
+  const legacyPhases: Array<{ title: string; count: number }> = [];
+  const pushLegacyPhase = (rawLabel: string) => {
+    const clean = rawLabel.trim().replace(/\s+/g, ' ');
+    const key = clean.replace(/[.。…]+$/g, '').trim().toLowerCase();
+    if (!key || STEWARD_NOISE_STATUS_LABELS.has(key)) return;
+    const title = stripStewardStatusActorPrefix(clean).slice(0, 160);
+    if (!title) return;
+    const last = legacyPhases.at(-1);
+    if (last && last.title === title) {
+      last.count += 1;
+    } else if (legacyPhases.length < LIVE_WORK_LIMIT) {
+      legacyPhases.push({ title, count: 1 });
+    }
+  };
   const workWindow = new WorkStepWindow(2048);
   await streamManagerEvents(token, path, {
     signal,
@@ -1135,18 +1157,39 @@ export async function readManagerWork(token: string | undefined, sessionId: stri
         if (remaining > 0) pending += event.payload.text.slice(0, remaining);
       }
       if (event.kind === 'answer.final') pending = '';
-      if (event.kind === 'agent.phase' && recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
-        if (pending.length > WORK_NOTE_LIMIT) partial = true;
-        pending = '';
+      if (event.kind === 'agent.phase') {
+        if (event.payload.step && typeof event.payload.step === 'object') {
+          sawStructuredStep = true;
+          if (recordManagerWorkStep(actions, event.payload.step, pending, workWindow)) {
+            if (pending.length > WORK_NOTE_LIMIT) partial = true;
+            pending = '';
+          }
+        } else if (!sawStructuredStep && typeof event.payload.label === 'string') {
+          pushLegacyPhase(event.payload.label);
+        }
+      } else if (!sawStructuredStep && event.kind === 'manager.evidence_read' && typeof event.payload.view === 'string') {
+        pushLegacyPhase(event.payload.view);
       }
       if (TERMINAL_KINDS.has(event.kind)) {
         completed = true;
+        terminalKind = event.kind;
         endedAt = event.createdAt;
         summary = event.stepOutcomes;
       }
     },
   });
   if (!completed || signal.aborted) throw new Error('Incomplete turn history');
+  if (!sawStructuredStep && !actions.size && !summary?.count && legacyPhases.length > 0) {
+    legacyPhases.forEach((entry, index) => {
+      recordManagerWorkStep(actions, {
+        id: `phase-${index + 1}`,
+        kind: 'tool',
+        state: terminalKind === 'turn.failed' && index === legacyPhases.length - 1 ? 'failed' : 'completed',
+        title: entry.title,
+        ...(entry.count > 1 ? { count: entry.count } : {}),
+      }, '', workWindow);
+    });
+  }
   const steps = [...actions.values()];
   const commandsAndTools = workActions(steps);
   if (steps.length || !summary?.count) summary = undefined;

@@ -432,7 +432,7 @@ raise SystemExit(main())
 
     # The native Markdown opening must preserve a result whose delivery
     # still needs verification, even after consuming an unrelated peer reply.
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(runtime)
     parent = store.create_session(goal_id="loopx-manager", agent_id="codex",

@@ -139,7 +139,7 @@ def test_misattributed_delivery_cannot_contribute_to_a_squad(monkeypatch,tmp_pat
 
 
 def test_history_requires_the_original_session_and_only_projects_same_named_completed_starts(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path)
     source = {}

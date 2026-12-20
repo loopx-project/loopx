@@ -12,12 +12,12 @@ import hashlib
 import json
 from pathlib import Path
 
-from loopx.chat_action_store import (
+from loopx.control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ChatActionStore,
 )
-from loopx.chat_actions import ChatActionService
+from loopx.chat.actions import ChatActionService
 
 GOAL_ID = "goal-operation-fixture"
 OPERATOR_ID = "ou_authorized_fixture"

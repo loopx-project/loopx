@@ -21,7 +21,7 @@ def bind_initial_worktree(store: Any, row: dict[str, Any], reserved_session: str
                           checkout: tuple[Path, str, str]) -> None:
     """Bind the verified directory to its reserved member before the first record is published."""
     from ...chat.endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     if (not reserved_session or row["session_id"] != reserved_session or not row.get("managed_agent_id")
             or row["session_mode"] != CHAT_SESSION_MODE_MANAGED

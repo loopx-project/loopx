@@ -1356,8 +1356,10 @@ export async function executeCoordinationTodoTerminalLifecycle(
     );
   }
 
-  const terminalDecisionReceipt = authority.authority_mode === "delegated_orchestration_override"
-    ? {...authority, authority_reason: input.authority_reason} : authority;
+  const terminalDecisionReceipt = (
+    authority.authority_mode === "delegated_orchestration_override" ||
+    authority.authority_mode === "owner_confirmed_unclaimed_override"
+  ) ? {...authority, authority_reason: input.authority_reason} : authority;
 
   if (authority.outcome === "no_change" && (edit === null || !edit.changed) && terminalUpgradeReceipt === null) {
     const existingSuccessorIds = Array.isArray(todo.successor_todo_ids)

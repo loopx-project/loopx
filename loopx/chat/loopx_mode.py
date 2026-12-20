@@ -1087,7 +1087,7 @@ class ChatLoopXMode:
                         or not isinstance(arguments["document"], dict)):
                     raise ValueError("prepare_check requires only a stable operation_id and document")
                 from ..control_plane.goals.acceptance_actions import prepare_acceptance_check
-                from ..chat_action_store import ActionConflictError
+                from ..control_plane.collaboration.action_store import ActionConflictError
 
                 try:
                     result = prepare_acceptance_check(
@@ -1287,9 +1287,9 @@ def pump_delegation_wakes(
     limit: int = 20,
 ) -> list[dict[str, Any]]:
     """One restart-safe tick; returns the receipts it changed."""
-    # Imported here: chat_runtime imports this module, and collaboration_mcp
+    # Imported here: chat.runtime imports this module, and collaboration_mcp
     # is already a lazy dependency of LoopXMode.
-    from ..chat_runtime import ChatTurnAcceptanceUnavailableError
+    from .runtime import ChatTurnAcceptanceUnavailableError
     from ..collaboration_mcp import execution_row_path, record_wake, wake_receipt
     from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError
 

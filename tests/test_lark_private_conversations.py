@@ -18,6 +18,14 @@ from loopx.capabilities.native_chat.external_conversations import ChatExternalCo
 from loopx.extensions.lark.conversation_identity import identity_ref, lark_private_source, observe_lark_conversation_identity
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations
 from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDiscovery
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "lark-private-conversations-runtime"):
+        yield
 
 
 
@@ -174,9 +182,9 @@ def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_pat
     from pathlib import Path
     from test_native_steward_private import steward
     from test_chat_manager_model_adoption import configure
-    from loopx.chat_manager import manager_executor_allocation
-    import loopx.chat_manager as manager_module
-    import loopx.chat_runtime as runtime_module
+    from loopx.chat.manager import manager_executor_allocation
+    import loopx.chat.manager as manager_module
+    import loopx.chat.runtime as runtime_module
     from loopx.capabilities.native_chat import external_conversations, antigravity_adapter
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -251,7 +259,7 @@ def test_original_worker_continues_proven_unstarted_argon_quota_on_codex(tmp_pat
             # A later ordinary source is observed without creating model work.
             later = deepcopy(original)
             later.update(request_ref="e" * 24, created_at=(datetime.now().astimezone() + timedelta(seconds=1)).isoformat())
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
             _atomic_write_json(transport.core.root / f"{later['request_ref']}.json", later)
             if fault == "later-source-after-discovery":
                 before_discovery = len(scans)
@@ -698,7 +706,7 @@ def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeh
         assert ("图片尚未核验送达" in str(out)) == (not images_delivered and not stopped and not closed)
         if fault in ("corrupt_readback", "legacy_cached_readback"):
             io.corrupt_download = False
-            from loopx.chat_store import _atomic_write_json
+            from loopx.chat.store import _atomic_write_json
             restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
                                                   runner=media, cli_bin="lark-cli")
             writes = list(provider.writes)
@@ -766,8 +774,8 @@ def assert_recovered_reply_waits_for_original_source(transport, provider, path, 
 def test_original_worker_recovers_native_result_without_replay(tmp_path, language_server, monkeypatch, case):  # noqa: F811
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
-    from loopx.chat_store import _read_json
+    from loopx.chat.agent import CodexChatAgentError
+    from loopx.chat.store import _read_json
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
     monkeypatch.setenv("LOOPX_MANAGER_REASONING_EFFORT", "high")
@@ -900,7 +908,7 @@ def test_antigravity_attachment_turn_adopts_verified_native_result_without_repla
     from test_lark_private_images import image_runner
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.control_plane import effect_runtime
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -979,7 +987,7 @@ def test_active_original_reply_does_not_wait_for_older_native_result_probes(tmp_
     from concurrent.futures import ThreadPoolExecutor
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     import time
 
     monkeypatch.setenv("LOOPX_MANAGER_MODEL", "gemini-4-argon-high")
@@ -1096,7 +1104,7 @@ def test_delivered_quota_failure_stays_pending_across_restart_without_replaying(
 @pytest.mark.parametrize("command", ["stop"])
 @pytest.mark.parametrize("error_code", ["response_timeout"])
 def test_delivered_timeout_stays_pending_without_replaying_and_honors_stop(fast_ordinary, monkeypatch, command, error_code):
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
     starts = []
@@ -1141,7 +1149,7 @@ def test_original_steward_quota_recovery_uses_its_api_pool_not_subscription(tmp_
     from test_chat_manager_model_adoption import configure
     from loopx.capabilities.native_chat import codex_auth, external_conversations
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
-    from loopx import chat_manager
+    from loopx.chat import manager as chat_manager
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "packages/loopx-codex-provider-routing/src"))
     from loopx_codex_provider_routing.native import NativeAccounts
@@ -1533,7 +1541,7 @@ def test_completed_group_queue_keeps_a_stopped_host_stopped(fast_ordinary):
 
 
 def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(fast_ordinary, monkeypatch):
-    from loopx.chat_runtime import CodexAppServerAdapter
+    from loopx.chat.runtime import CodexAppServerAdapter
     store, runtime, provider, transport = connect_group(fast_ordinary)
     original = CodexAppServerAdapter.start_turn
 
@@ -1542,7 +1550,7 @@ def test_group_model_handoff_cannot_read_or_dispatch_to_a_private_goal(fast_ordi
             "goal_id": "private-work", "agent_id": "private-agent", "brief": "read private state"}}
 
     monkeypatch.setattr(CodexAppServerAdapter, "start_turn", untrusted_response)
-    monkeypatch.setattr("loopx.chat_runtime.apply_context_handoff",
+    monkeypatch.setattr("loopx.chat.runtime.apply_context_handoff",
         lambda *_, **__: pytest.fail("workspace Chat must reject before any private Goal read or dispatch"))
     with closing(runtime):
         root = provider.topic("untrusted-handoff", "Explain this public project")
@@ -1643,7 +1651,7 @@ def test_group_raw_provenance_preserves_rendered_media_and_original_topic(fast_o
 def test_http_group_setup_observes_membership_reads_back_selection_and_rejects_widening(
     fast_ordinary, monkeypatch, owner_ready, response_form,
 ):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     from loopx.extensions.lark.cli_resolution import LarkCliResolution
     import loopx.chat.lark_api as api
 
@@ -2049,8 +2057,8 @@ def test_private_steward_app_recovers_queued_steering_after_restart(tmp_path, mo
 
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.capabilities.native_chat.queued_admission import steer_queued_web_turn
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from test_native_steward_private import steward
 
     fixture = steward.__wrapped__(tmp_path)
@@ -2431,7 +2439,7 @@ def test_private_setup_companion_verifies_each_app_and_redacts_subjects(fast_ord
 
 
 def test_http_settings_load_while_delivery_is_slow_and_reject_revoked_diagnostics(fast_ordinary, monkeypatch):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, runtime, provider, transport = connect(fast_ordinary)
     bindings = transport.bindings
@@ -2670,7 +2678,7 @@ def test_slow_reply_readback_does_not_hold_independent_stop_or_other_app(fast_or
 
 
 def test_private_discovery_skips_unchanged_bodies_but_not_new_work_or_core_checks(tmp_path, monkeypatch):
-    from loopx.chat_store import _atomic_write_json
+    from loopx.chat.store import _atomic_write_json
     from loopx.extensions.lark import private_conversations as private
 
     clock, checks, reads = [100.0], [], []
@@ -3044,7 +3052,7 @@ def test_resolve_private_steward_lane_auto_forks_when_antigravity_lobby_cascade_
     tmp_path, monkeypatch, case: str
 ) -> None:
     from loopx.capabilities.native_chat import antigravity_adapter
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.extensions.lark.private_topic_lanes import resolve_private_steward_lane
 
     store = ChatSessionStore(tmp_path / "runtime")

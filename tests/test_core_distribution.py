@@ -98,7 +98,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     ):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
-    assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
+    assert not any((staged / "loopx").glob("chat_*.py"))
     package = staged / "loopx"
     assert {file.name for file in (package / "capabilities/benchmark_toolkit").iterdir()} == {
         "README.md", "catalog_entry.py", "four_arm_contract.py",
@@ -115,7 +115,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         "steward_turn_recovery.py",
     ):
         assert not (package / "capabilities/native_chat" / name).exists()
-    for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
+    for name in ("entrypoint.py", "control_plane/collaboration/action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
                  "hosts/zcode_goal_mode/images/native-error-mobile.png",
                  "hosts/zcode_goal_mode/images/native-quota-desktop.png",
@@ -325,7 +325,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
         server.shutdown()
         worker.join(timeout=5)
 assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
-assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat.agent' not in sys.modules
 assert 'loopx.chat' not in sys.modules
 """
     checked = subprocess.run(
@@ -389,6 +389,11 @@ def _command(python, arguments):
         source += f"loaded_report_modules = set({report_modules!r}).intersection(sys.modules);"
         source += "assert not loaded_report_modules, sorted(loaded_report_modules);"
         source += "assert 'loopx.capabilities.change_quality.receipt' not in sys.modules;"
+    # Both fixture stores leave VerifyTree packs unconfigured. Inspection still
+    # needs their public descriptor, but neither path should load pack execution.
+    if any(arguments[i:i + 2] in (["turn", "run-once"], ["capability", "inspect"])
+           for i in range(len(arguments) - 1)):
+        source += "assert 'loopx.capabilities.machine_configuration.verify_tree_packs' not in sys.modules;"
     return [python, "-I", "-c", source + "raise SystemExit(code)", json.dumps(arguments)]
 
 
@@ -673,6 +678,22 @@ def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tm
     assert inbox("reply", *reply_args) == preview
 
 
+def test_installed_core_distinguishes_entry_commands_from_provider_readiness(core_python, tmp_path):
+    catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path).stdout)
+    records = {item["id"]: item for item in catalog["capabilities"]}
+    detail = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+                             tmp_path).stdout)["capability"]
+    for item in (records["material-lifecycle"], detail, records["decision-context"]):
+        assert item["provider_state"]["ready"] is True
+        assert item["entry_command_unavailable_reason"] == "not_installed"
+        assert "ordinary LoopX installation" in item["next_real_step"]
+    args = shlex.split(detail["entry_command"])[1:]
+    assert "standalone core" in _run(core_python, args, tmp_path, expected=2).stderr
+    for name in ("performance-diagnosis", "repository-change-window", "public-safe-outbound"):
+        assert "entry_command_unavailable_reason" not in records[name]
+    assert not list(tmp_path.iterdir())
+
+
 def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):
     catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path,
                              environment={"PATH": str(tmp_path)}).stdout)
@@ -915,8 +936,8 @@ def test_installed_core_agent_onboard_lists_types_and_previews_setup(core_python
 
 def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_path, without_node):
     from loopx.skill_install_readback import (
-        ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
         PACKAGED_HOST_SKILL_IDS,
+        REQUIRED_HOST_SKILL_IDS,
         SKILL_INSTALL_READBACK_FILENAME,
     )
 
@@ -948,7 +969,7 @@ def test_installed_core_delivers_workflow_skills_without_node(core_python, tmp_p
     assert repeated["entry"]["status"] == "unchanged"
 
     removed = workflow("--uninstall")
-    assert set(removed["result"]["removed"]) == set(ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS)
+    assert set(removed["result"]["removed"]) == set(REQUIRED_HOST_SKILL_IDS)
     assert not (skills / SKILL_INSTALL_READBACK_FILENAME).exists()
     assert not registry.exists() and not runtime.exists()
 

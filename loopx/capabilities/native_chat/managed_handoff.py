@@ -12,11 +12,11 @@ from ...attached_session import managed_session_goal_commit
 from ...chat.oar_chat_adapter import OarChatAdapter
 from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
 from ...chat.session_open import SessionLaunch, admitted_executor, require_regular_session_paths
-from ...chat_store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore, _opaque_id, utc_now
+from ...chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore, _opaque_id, utc_now
 from . import managed_subscription
 from .codex_adapter import CodexAppServerAdapter
 from .machine_defaults import codex_profile_home, load_codex_chat_defaults
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from .managed_worktree import observed_worktree
 from .model_settings import normalize_agent_model_id, normalize_agent_reasoning_effort, normalize_session_model_settings
 from .steward_managed_mode import registered_managed_session_identity

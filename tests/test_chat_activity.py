@@ -129,8 +129,8 @@ def test_observed_output_is_throttled_and_never_retained_or_promoted_to_completi
 
 
 def test_native_output_progress_is_source_bound_and_clean_before_persisted_replay(monkeypatch, tmp_path):
-    from loopx import chat_agent
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat import agent as chat_agent
+    from loopx.chat.store import ChatSessionStore
     from loopx.presentation import codex_activity
 
     # Timing/coalescing is covered above; this exercises actual stdio routing,
@@ -308,8 +308,8 @@ def test_step_redaction_preserves_urls_relative_paths_and_project_path_boundarie
 
 
 def test_private_step_text_is_clean_before_real_transport_store_and_reopened_replay(monkeypatch, tmp_path):
-    from loopx import chat_agent
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat import agent as chat_agent
+    from loopx.chat.store import ChatSessionStore
 
     cases = [
         _command("curl --token 'example value' https://example.test/notes"),
@@ -376,3 +376,269 @@ for raw in sys.stdin:
         assert "example value" not in logs and "/opt/example" not in logs and "/etc/example" not in logs
     finally:
         session.close()
+
+
+def test_oar_activity_steps_project_redacted_commands_files_tools_and_safe_reasoning():
+    from loopx.presentation.codex_activity import OarActivitySteps, public_activity_event, terminal_step_outcome
+
+    now = 10.0
+    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
+
+    # 1. Opening reasoning token waits one interval before flashing text, then closes with redacted summary.
+    r_events = activity.consume({
+        "kind": "reasoning",
+        "content": {"kind": "text", "text": "Inspecting /work/project/src/app.py and /etc/passwd --token 'secret-999'"},
+    })
+    assert len(r_events) == 1
+    phase_kind, r_step = r_events[0]
+    assert phase_kind == "reasoning" and r_step["kind"] == "reasoning" and r_step["state"] == "running"
+    assert r_step["title"] == "" and "detail" not in r_step
+    assert "secret-999" not in json.dumps(public_activity_event({"kind": "agent.phase", "payload": {"step": r_step}}))
+
+    # 2. Tool call started -> tool_call_input -> tool_call_ended keeps pinned kind/id and redacts secrets & paths.
+    now = 11.25
+    started = activity.consume({"kind": "tool_call_started", "callId": "call-cmd-1", "tool": "run_command"})
+    assert [row[0] for row in started] == ["reasoning", "tool"]
+    r_done = started[0][1]
+    assert r_done["state"] == "completed" and r_done["duration_ms"] == 1250
+    assert r_done["reasoning_summary"] is True
+    assert r_done["title"] == "Inspecting src/app.py and [local-path] --token ***"
+    assert "secret-999" not in json.dumps(r_done) and "/etc/passwd" not in json.dumps(r_done)
+    replayed = public_activity_event({"kind": "agent.phase", "payload": {"step": r_done}})
+    assert replayed["payload"]["step"]["detail"] == "Inspecting src/app.py and [local-path] --token ***"
+    assert started[1][1]["kind"] == "command" and started[1][1]["state"] == "running"
+
+    updated = activity.consume({
+        "kind": "tool_call_input",
+        "callId": "call-cmd-1",
+        "input": {"CommandLine": "pytest /work/project/tests/test_app.py --token 'secret-12345' /etc/private"},
+    })
+    assert len(updated) == 1
+    assert updated[0][1]["id"] == started[1][1]["id"]
+    assert updated[0][1]["kind"] == "command"
+    assert "tests/test_app.py" in updated[0][1]["title"]
+    assert "secret-12345" not in json.dumps(updated) and "/etc/private" not in json.dumps(updated)
+    assert "***" in updated[0][1]["title"] and "[local-path]" in updated[0][1]["title"]
+
+    now = 13.75
+    ended = activity.consume({"kind": "tool_call_ended", "callId": "call-cmd-1", "result": "failed", "exitCode": 2})
+    assert len(ended) == 1
+    cmd_done = ended[0][1]
+    assert cmd_done["state"] == "failed" and cmd_done["exit_code"] == 2 and cmd_done["duration_ms"] == 2500
+    assert terminal_step_outcome(cmd_done) == {"id": "call-cmd-1", "kind": "command", "state": "failed", "exit_code": 2}
+
+    # 3. File edit tool omits raw Content/Replacement while projecting relative project file paths.
+    activity.consume({"kind": "tool_call_started", "callId": "call-edit-1", "tool": "edit_file",
+                      "input": {"Path": "/work/project/src/view.tsx", "Replacement": "PRIVATE_BODY_DO_NOT_LOG"}})
+    now = 14.0
+    edit_done = activity.consume({
+        "kind": "tool_call_ended",
+        "callId": "call-edit-1",
+        "result": "ok",
+        "fileChanges": [{"path": "/work/project/src/view.tsx", "kind": "modify"}],
+    })[0][1]
+    assert edit_done["kind"] == "file_change" and edit_done["state"] == "completed"
+    assert edit_done["title"] == "src/view.tsx" and edit_done["count"] == 1
+    assert "PRIVATE_BODY_DO_NOT_LOG" not in json.dumps(edit_done)
+
+    # 4. Unconfirmed turn failure leaves in-flight tool steps uncompleted instead of faking completion.
+    activity.consume({"kind": "tool_call_started", "callId": "call-open", "tool": "read_file",
+                      "input": {"Path": "/work/project/README.md"}})
+    assert activity.finish_turn(completed=False) == []
+
+
+def test_oar_activity_steps_decodes_json_string_inputs_summaries_and_progress_ticks():
+    from loopx.presentation.codex_activity import OarActivitySteps
+
+    now = 20.0
+    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
+
+    # 1. ACP JSON-stringified `run_command` input projects `toolSummary` title + redacted `CommandLine` detail.
+    cmd_started = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-cmd-1",
+        "tool": "run_command",
+        "input": json.dumps({
+            "CommandLine": "/bin/zsh -lc 'pytest /work/project/tests/test_oar.py --api-key secret-key /opt/private'",
+            "WaitMsBeforeAsync": 5000,
+            "toolSummary": "Run OAR activity tests in /work/project/tests",
+        }),
+    })
+    assert len(cmd_started) == 1
+    cmd_step = cmd_started[0][1]
+    assert cmd_step["kind"] == "command" and cmd_step["verb"] == "run"
+    assert cmd_step["title"] == "Run OAR activity tests in tests"
+    assert cmd_step["detail"] == "pytest tests/test_oar.py --api-key *** [local-path]"
+
+    # `tool_call_progress` updates duration without losing custom summary/detail or leaking output.
+    now = 20.0 + ACTIVITY_UPDATE_INTERVAL_SEC
+    progress = activity.consume({
+        "kind": "tool_call_progress",
+        "callId": "acp-cmd-1",
+        "output": "SENSITIVE_STDOUT_NEVER_STORED",
+    })
+    assert len(progress) == 1
+    assert progress[0][1]["title"] == "Run OAR activity tests in tests"
+    assert progress[0][1]["detail"] == "pytest tests/test_oar.py --api-key *** [local-path]"
+    assert progress[0][1]["duration_ms"] == int(ACTIVITY_UPDATE_INTERVAL_SEC * 1000)
+    assert "SENSITIVE_STDOUT_NEVER_STORED" not in json.dumps(progress)
+
+    now += 1.0
+    cmd_ended = activity.consume({"kind": "tool_call_ended", "callId": "acp-cmd-1", "result": "ok", "exitCode": 0})[0][1]
+    assert cmd_ended["title"] == "Run OAR activity tests in tests"
+    assert cmd_ended["detail"] == "pytest tests/test_oar.py --api-key *** [local-path]"
+    assert cmd_ended["state"] == "completed" and cmd_ended["exit_code"] == 0
+
+    # 2. ACP JSON-stringified `read_file` with line bounds projects `verb="read"` and relative path.
+    read_step = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-read-1",
+        "tool": "read_file",
+        "input": json.dumps({"Path": "/work/project/loopx/chat.py", "StartLine": 40, "EndLine": 90}),
+    })[0][1]
+    assert read_step["kind"] == "command" and read_step["verb"] == "read"
+    assert read_step["title"] == "loopx/chat.py"
+    assert read_step["detail"] == "read_file loopx/chat.py L40-L90"
+    activity.consume({"kind": "tool_call_ended", "callId": "acp-read-1", "result": "ok"})
+
+    # 3. ACP JSON-stringified `find_by_name`, `grep_search`, and `edit_file` (without `fileChanges` on end).
+    list_step = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-list-1",
+        "tool": "find_by_name",
+        "input": json.dumps({"SearchDirectory": "/work/project/apps", "Pattern": "*.tsx"}),
+    })[0][1]
+    assert list_step["verb"] == "list" and list_step["title"] == "apps/*.tsx"
+    activity.consume({"kind": "tool_call_ended", "callId": "acp-list-1", "result": "ok"})
+
+    grep_step = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-grep-1",
+        "tool": "grep_search",
+        "input": json.dumps({"Query": "OarActivitySteps", "SearchPath": "/work/project/loopx"}),
+    })[0][1]
+    assert grep_step["verb"] == "search" and grep_step["title"] == "OarActivitySteps"
+    assert grep_step["detail"] == "grep_search OarActivitySteps loopx"
+    activity.consume({"kind": "tool_call_ended", "callId": "acp-grep-1", "result": "ok"})
+
+    activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-edit-1",
+        "tool": "edit_file",
+        "input": json.dumps({
+            "Path": "/work/project/loopx/presentation/codex_activity.py",
+            "Target": "OLD_SECRET",
+            "Replacement": "NEW_SECRET",
+        }),
+    })
+    edit_ended = activity.consume({"kind": "tool_call_ended", "callId": "acp-edit-1", "result": "ok"})[0][1]
+    assert edit_ended["kind"] == "file_change"
+    assert edit_ended["title"] == "loopx/presentation/codex_activity.py"
+    assert "OLD_SECRET" not in json.dumps(edit_ended) and "NEW_SECRET" not in json.dumps(edit_ended)
+
+    # 4. Codex OAR native item shapes: plain command/search strings & JSON-array fileChange inputs.
+    codex_cmd = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "cx-cmd",
+        "tool": "commandExecution",
+        "input": "git -C /work/project status -s",
+    })[0][1]
+    assert codex_cmd["kind"] == "command" and codex_cmd["title"] == "git -C . status -s"
+    activity.consume({"kind": "tool_call_ended", "callId": "cx-cmd", "result": "ok", "exitCode": 0})
+
+    codex_files = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "cx-files",
+        "tool": "fileChange",
+        "input": json.dumps([{"path": "/work/project/a.py"}, {"path": "/work/project/b.py"}]),
+    })[0][1]
+    assert codex_files["kind"] == "file_change" and codex_files["count"] == 2
+    assert codex_files["title"] == "a.py" and codex_files["detail"] == "a.py\nb.py"
+    activity.consume({"kind": "tool_call_ended", "callId": "cx-files", "result": "ok"})
+
+    codex_search = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "cx-web",
+        "tool": "webSearch",
+        "input": "loopx oar projection",
+    })[0][1]
+    assert codex_search["kind"] == "search" and codex_search["title"] == "loopx oar projection"
+    activity.consume({"kind": "tool_call_ended", "callId": "cx-web", "result": "ok"})
+
+    # 5. Generic/MCP tool JSON input keeps safe fields while stripping credential & prompt/body keys.
+    tool_step = activity.consume({
+        "kind": "tool_call_started",
+        "callId": "acp-tool-1",
+        "tool": "invoke_subagent",
+        "input": json.dumps({
+            "TypeName": "research",
+            "Role": "Activity Auditor",
+            "Prompt": "PRIVATE_SUBAGENT_PROMPT",
+            "api_key": "raw-api-key-value",
+            "accessToken": "raw-access-token",
+            "password": "raw-password",
+        }),
+    })[0][1]
+    assert tool_step["kind"] == "tool" and tool_step["title"] == "invoke_subagent"
+    assert "TypeName: research" in tool_step["detail"] and "Role: Activity Auditor" in tool_step["detail"]
+    serialized_tool = json.dumps(tool_step)
+    for forbidden in ("PRIVATE_SUBAGENT_PROMPT", "raw-api-key-value", "raw-access-token", "raw-password"):
+        assert forbidden not in serialized_tool
+
+
+def test_oar_activity_steps_streams_redacted_reasoning_summaries_and_handles_message_boundaries():
+    from loopx.presentation.codex_activity import OarActivitySteps
+
+    now = 50.0
+    activity = OarActivitySteps(protected_paths=["/work/project"], clock=lambda: now)
+
+    # Leading generic boilerplate alone emits no `reasoning_summary`, then real chunks stream cleanly.
+    first = activity.consume({
+        "kind": "reasoning",
+        "messageId": "thought-1",
+        "content": {"kind": "text", "text": "I'm thinking through how to approach this.\n\n"},
+    })
+    assert len(first) == 1 and first[0][1]["title"] == "" and "reasoning_summary" not in first[0][1]
+
+    now += 0.5
+    assert activity.consume({
+        "kind": "reasoning",
+        "messageId": "thought-1",
+        "content": {"kind": "text", "text": "**Root cause**\nChecking /work/project/loopx/chat.py "},
+    }) == []
+
+    now += REASONING_UPDATE_INTERVAL_SEC
+    live = activity.consume({
+        "kind": "reasoning",
+        "messageId": "thought-1",
+        "content": {"kind": "text", "text": "and /var/private/secret.txt with " + GITHUB_TOKEN},
+    })
+    assert len(live) == 1
+    live_step = live[0][1]
+    assert live_step["id"] == "thought-1" and live_step["state"] == "running"
+    assert live_step["reasoning_summary"] is True
+    assert live_step["title"] == "Root cause"
+    assert "loopx/chat.py" in live_step["detail"]
+    assert "[local-path]" in live_step["detail"] and GITHUB_TOKEN not in live_step["detail"]
+
+    # Switching to a distinct `messageId` closes `thought-1` and opens `thought-2` (redacted/encrypted).
+    now += 1.0
+    rotated = activity.consume({
+        "kind": "reasoning",
+        "messageId": "thought-2",
+        "content": {"kind": "redacted"},
+    })
+    assert [step["id"] for _, step in rotated] == ["thought-1", "thought-2"]
+    assert rotated[0][1]["state"] == "completed" and rotated[0][1]["reasoning_summary"] is True
+    assert rotated[1][1]["state"] == "running" and "reasoning_summary" not in rotated[1][1]
+
+    now += 2.0
+    closed = activity.finish_turn(completed=True)
+    assert len(closed) == 1
+    assert closed[0][1] == {
+        "id": "thought-2",
+        "kind": "reasoning",
+        "state": "completed",
+        "title": "",
+        "duration_ms": 2000,
+    }
