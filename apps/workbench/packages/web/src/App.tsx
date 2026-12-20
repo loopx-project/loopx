@@ -179,7 +179,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canContinueLaunch, canContinueLaunchPermission, defaultGoalPermission, goalOf, hasLinkedReceiver, isReviewedLaunchLimits, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canContinueLaunch, canContinueLaunchPermission, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, isReviewedLaunchLimits, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -768,7 +768,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [modelsByAgent, setModelsByAgent] = useState<Record<string, ModelOption[]>>(() => (keepThreads ? cachedModels(hostId) ?? {} : {}));
   const draftCaps = agents.find(agent => agent.id === draftAgent)?.capabilities;
   const goalCap = goalCaps.find(cap => cap.agent === draftAgent);
-  const draftGoalLevel: GoalPermission = draftGoalPermission && goalCap?.permissions.find(p => p.id === draftGoalPermission)?.available ? draftGoalPermission : defaultGoalPermission(goalCap);
+  const chosenLevel = draftGoalPermission && goalCap?.permissions.some(p => p.id === draftGoalPermission && p.available)
+    ? draftGoalPermission : undefined;
   /** An agent the Goal answer says can carry a Goal. */
   const goalAgent = useCallback((agent: AgentInfo) => goalCaps.some((cap) => cap.agent === agent.id && cap.available), [goalCaps]);
   /**
@@ -1556,6 +1557,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     onOpenAccess: () => openSettings('access'),
   };
   const launchLimits = ownerView ? goalCap?.managedLaunch : undefined;
+  const draftLevel = (objective?: string, hasMedia = false, cap = goalCap) => chosenLevel ?? defaultGoalPermission(cap,
+    ownerView && draftContinue && objective !== undefined ? { objective, hasMedia } : undefined);
   const reviewedLimits = ownerView ? goalCap?.reviewedLaunch : undefined;
   const checkingReceiver = Boolean(localView && authKindRead.loading && (managed || binding?.managedLaunch));
   // Directory recovery and native source traces are owner-only. The reader also
@@ -2812,6 +2815,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const createGoalNow = async (text: string, pictures: PreparedImage[], videos: PreparedVideo[], created: (threadId: string) => void) => {
     const images: LaunchImage[] = pictures.map(image => ({ data: image.data, mimeType: image.mimeType }));
     try {
+      const draftGoalLevel = draftLevel(text, !!(images.length || videos.length));
       const automatic = draftContinue && canContinueLaunch(launchLimits, draftGoalLevel, !!(images.length || videos.length), text);
       const { done } = await createGoalFromComposer({ api, token, launch: { agent: draftAgent, cwd: draftCwd, permission: draftGoalLevel,
         objective: text, executionOwner: automatic ? 'core_turn' : undefined },
@@ -2847,6 +2851,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       // in the composer are the submission: the Goal is created at once. An agent the core does not take is changed in the
       // dialog, so it opens for that.
       if (!id && draftMain && !draftTeam) {
+        const hasMedia = !!(images.length || videos.length);
+        const draftGoalLevel = draftLevel(text, hasMedia);
+        if (!chosenLevel && goalCap?.loopDefault) {
+          const fresh = (await fetchGoalCapabilities(token, undefined, hostId)).find(cap => cap.agent === draftAgent);
+          if (!fresh?.available || fresh.loopDefault !== goalCap.loopDefault || fresh.managedDefaultOnly !== goalCap.managedDefaultOnly
+            || draftLevel(text, hasMedia, fresh) !== draftGoalLevel) {
+            capabilities.retry();
+            throw new Error(t('loopx.controller.profile.launch.review_changed'));
+          }
+        }
         // A native executor without an enforced sandbox requires an explicit
         // confirmation in the review dialog whenever auto-continue is enabled.
         if (goalCap && (!goalCap.available || (ownerView && draftContinue && canContinueLaunch(goalCap.reviewedLaunch,
@@ -3431,6 +3445,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setGoalOrigin(null);
     setGoalRequest(null);
     setDraftGoalPermission(null);
+    if (ownerView) capabilities.retry();
     setDraftContinue(true);
     setDraftMain(true);
     const preferredCwd = opts.cwd ?? (draftCwd || roots[0]?.path || '');
@@ -3816,6 +3831,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             .finally(() => setChangingGoalPermission(false));
         }} />
     ) : !selected && draftMain ? (() => {
+      const draftGoalLevel = draftLevel(text, hasMedia);
       const continueLimits = launchLimits ?? reviewedLimits;
       const continueAvailable = canContinueLaunch(continueLimits, draftGoalLevel, hasMedia, text);
       const continueReason = !canContinueLaunchPermission(continueLimits, draftGoalLevel)
@@ -5212,7 +5228,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
                   <LoopStarters launchLimits={draftContinue ? launchLimits : undefined} reviewedLimits={draftContinue ? reviewedLimits : undefined} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
-                    permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftGoalLevel}
+                    permissionFor={prefill => prefill.initialPermission && goalCap?.permissions.find(p => p.id === prefill.initialPermission)?.available ? prefill.initialPermission : draftLevel()}
                     onCreated={created => {
                       if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });
                       else setCreatedLoop({ ...created, nonce: Date.now() });
@@ -5825,7 +5841,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
         directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} />}
       {pendingGoal && (
-        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} initialCapabilities={goalCaps} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftGoalLevel} prefill={pendingGoal} text={pendingGoal.text}
+        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} initialCapabilities={goalCaps} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftLevel()} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
           agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}

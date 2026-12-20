@@ -8,6 +8,7 @@ import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot }
 import { getLoopxHostId } from '../loopx/host-url';
 import { IconCheck, IconChevron } from './icons';
 import { SettingsSection, usePageDraft } from './PageNavigation';
+import { notifyLoopDefaultsChanged } from '../loopx/launch';
 import { applyMachineNamespace } from '../loopx/manager';
 import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import { permissionLabel } from './HandoffPicker';
@@ -66,25 +67,26 @@ function LocalLoopDefault({ token, source, onSaved }: { token?: string; source: 
     setBusy(true);
     try {
       const saved = await applyMachineNamespace(token, 'managed_loop', {
-        schema_version: 'managed_loop_defaults_v1', permission_mode: next, confirm_unrestricted: full,
+        schema_version: 'managed_loop_defaults_v1', permission_mode: next, confirm_unrestricted: full, all_supported_executors: true,
       }, AbortSignal.timeout(30_000), { hostId: null, revision: current.revision });
       const observed = await readStewardModel(token, null);
-      if (!saved || observed.loop?.mode !== next || getLoopxHostId()) throw new Error();
+      if (!saved || observed.loop?.mode !== next || observed.loop.codexOnly || getLoopxHostId()) throw new Error();
       onSaved(observed);
+      notifyLoopDefaultsChanged();
       setNext(undefined);
     } catch { setFailed(true); }
     finally { setBusy(false); }
   };
   return <>
-    <Field label={t('loopx.switch.default')} options={modes.map(value => ({ value, label: permissionLabel(value) }))}
+    <Field label={t('loopx.switch.default')} note={current.codexOnly ? t('loopx.switch.codexOnly') : undefined} options={modes.map(value => ({ value, label: permissionLabel(value) }))}
       value={current.mode} disabled={busy} select={value => {
         setFailed(false);
-        setNext(modes.find(item => item === value && item !== current.mode));
+        setNext(modes.find(item => item === value && (current.codexOnly || item !== current.mode)));
       }} />
     {next && <Dialog title={t('loopx.switch.default')} danger={full} confirmDisabled={busy || failed}
       confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} cancelDisabled={busy}
       onConfirm={save} onCancel={() => setNext(undefined)}>
-      <strong>{permissionLabel(current.mode)} → {permissionLabel(next)}</strong>
+      <strong>{next === current.mode ? permissionLabel(next) : permissionLabel(current.mode) + ' → ' + permissionLabel(next)}</strong>
       <p>{t('loopx.switch.newOnly')}</p>
       {full && <p>{t('loopx.switch.fullNote')}</p>}
       {failed && <p role="alert">{t('loopx.switch.changed')}</p>}
