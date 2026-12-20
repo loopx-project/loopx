@@ -166,6 +166,17 @@ def test_source_profile_ignores_foreign_pythonpath(bare_python: Path, tmp_path: 
     assert Path(result.stdout.strip()).resolve() == ROOT / "loopx/__init__.py"
 
 
+def test_chat_action_fixture_preserves_selected_import_path(bare_python: Path, tmp_path: Path) -> None:
+    result = launch(
+        "import runpy; before = list(sys.path); "
+        f"fixture = runpy.run_path({str(ROOT / 'examples/loopx-chat-actions-smoke.py')!r}); "
+        "assert sys.path == before, 'Fixture changed the selected package search path'; "
+        "assert callable(fixture['write_registry_fixture'])",
+        environment(bare_python, tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_real_workspace_backend_http_from_bare_python(bare_python: Path, tmp_path: Path) -> None:
     assert NODE is not None
     code = f"""
