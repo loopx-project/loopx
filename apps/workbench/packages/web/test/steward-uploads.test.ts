@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { ReactElement } from 'react';
 import {
-  parseManagerHistory, sendManagerTurn, uploadStewardFile, type ChatUpload,
+  ManagerError, parseManagerHistory, sendManagerTurn, uploadStewardFile, type ChatUpload,
 } from '../src/loopx/manager.js';
 
 const upload: ChatUpload = {
@@ -52,6 +52,30 @@ test('uploadStewardFile sends raw bytes, encoded filename and content type', asy
   assert.equal(headers.get('Content-Type'), 'text/plain');
   assert.equal(headers.get('Authorization'), 'Bearer tok');
   assert.equal(body, file);
+});
+
+test('uploadStewardFile preserves the merged Core upload error contract (413/403/404 codes)', async t => {
+  // Mirrors loopx/chat/steward_uploads.py + daemon proxy.ts in #11853: the client
+  // must surface the exact status/error_code so the UI can classify too-large,
+  // owner-gated and missing-session/upload failures consistently.
+  const cases = [
+    { status: 413, errorCode: 'steward_upload_too_large', body: { ok: false, error: 'upload exceeds the 25MB limit', error_code: 'steward_upload_too_large' } },
+    { status: 403, errorCode: 'steward_upload_owner', body: { ok: false, error: 'local-owner Steward access required', error_code: 'steward_upload_owner' } },
+    { status: 404, errorCode: 'http_404', body: { ok: false, error: 'upload was not found' } },
+  ] as const;
+  let index = 0;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const current = cases[index++]!;
+    return new Response(JSON.stringify(current.body), { status: current.status, headers: { 'Content-Type': 'application/json' } });
+  });
+  for (const expected of cases) {
+    await assert.rejects(
+      () => uploadStewardFile('tok', 's1', new File(['abc'], 'a.txt', { type: 'text/plain' })),
+      (cause: unknown) => cause instanceof ManagerError
+        && cause.status === expected.status
+        && cause.code === expected.errorCode,
+    );
+  }
 });
 
 test('steward + menu uses the canonical anchored rows and closes before opening image or file pickers', async ctx => {
@@ -133,6 +157,7 @@ for (const deferred of [false, true]) test('file-only submission keeps the next 
   const posted: { message: string; uploads: string[]; client_turn_id: string }[] = [];
   let accept!: (value: Response) => void;
   let uploads = 0;
+  let releaseFirst!: () => void;
   ctx.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
     const path = new URL(input, 'http://localhost').pathname;
     if (path.endsWith('/sessions')) return json({ session_id: 's1' });
@@ -140,6 +165,7 @@ for (const deferred of [false, true]) test('file-only submission keeps the next 
     if (path.endsWith('/uploads')) {
       const file = init.body as File;
       const id = (++uploads).toString().repeat(32);
+      if (deferred && file.name === 'first.txt') await new Promise<void>(resolve => { releaseFirst = resolve; });
       return json({ upload: { ...upload, id, name: file.name, download_url: '/api/chat/sessions/s1/uploads/' + id } });
     }
     if (path.endsWith('/turns')) {
@@ -164,10 +190,16 @@ for (const deferred of [false, true]) test('file-only submission keeps the next 
   const names = () => ui.root.findAllByProps({ className: 'steward-file-chips' })
     .flatMap(row => row.findAllByProps({ className: 'steward-file-name' }).map(item => item.children.join('')));
   await add('first.txt');
-  assert.equal(uploads, deferred ? 0 : 1);
+  await add('fast.txt');
+  assert.equal(uploads, deferred ? 0 : 2);
   await send();
-  assert.equal(uploads, 1);
-  assert.deepEqual(posted[0]?.uploads, ['1'.repeat(32)]);
+  if (deferred) {
+    assert.equal(uploads, 2, 'the second transfer starts while the first waits');
+    assert.equal(posted.length, 0);
+    await act(async () => releaseFirst());
+  }
+  assert.equal(uploads, 2, 'one request per file, including a fast second file');
+  assert.deepEqual(posted[0]?.uploads, ['1'.repeat(32), '2'.repeat(32)]);
   assert.equal(posted[0]?.message, '');
   await add('later.txt');
   await act(async () => { accept(json({ turn_id: 't1', events_url: '/api/chat/sessions/s1/turns/t1/events' })); });
@@ -186,12 +218,17 @@ test('a hidden sender cancels its upload and a late receipt cannot replace the r
   const requests: { signal: AbortSignal; resolve: (response: Response) => void }[] = [];
   const turns: { uploads: string[]; client_turn_id: string }[] = [];
   let session = 's1';
+  let denied = 0;
   const json = (body: unknown) => new Response(JSON.stringify(body));
   const receipt = (id: string) => json({ upload: { ...upload, id, download_url: '/api/chat/sessions/' + session + '/uploads/' + id } });
   ctx.mock.method(globalThis, 'fetch', async (input: string, init: RequestInit) => {
     const path = new URL(input, 'http://localhost').pathname;
     if (path.endsWith('/sessions')) return json({ session_id: session });
     if (path.endsWith('/sessions/' + session)) return json({ session: { session_id: session }, messages: [] });
+    if (path.endsWith('/uploads') && (init.body as File).name === 'bad.txt') {
+      denied++;
+      return new Response('', { status: 403 });
+    }
     if (path.endsWith('/uploads')) return new Promise<Response>(resolve => {
       requests.push({ signal: init.signal!, resolve });
     });
@@ -214,10 +251,14 @@ test('a hidden sender cancels its upload and a late receipt cannot replace the r
   };
   await act(async () => {
     const input = ui.root.findAllByProps({ type: 'file' }).find(node => !node.props.accept)!;
-    input.props.onChange({ target: { files: [new File(['content'], 'doc.txt')], value: '' } });
+    input.props.onChange({ target: { files: [new File(['content'], 'doc.txt'), new File(['refused'], 'bad.txt')], value: '' } });
   });
   await reopen();
   assert.equal(requests[0]!.signal.aborted, true);
+  assert.equal(denied, 1, 'reopening the same session does not silently retry a rejection');
+  const deniedRow = ui.root.findByProps({ className: 'steward-file-chip is-draft status-error' });
+  assert.equal(deniedRow.findByProps({ className: 'steward-file-retry' }).props.disabled, false);
+  await act(async () => deniedRow.findByProps({ className: 'steward-file-remove' }).props.onClick());
   assert.equal(requests.length, 2);
   await act(async () => requests[1]!.resolve(new Response('', { status: 403 })));
   await send();
