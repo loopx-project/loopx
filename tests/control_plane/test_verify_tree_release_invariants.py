@@ -1393,71 +1393,64 @@ def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     subprocess.run(["git", "commit", "-m", "init fixture"], cwd=project, check=True, capture_output=True)
     initialize_canonical_source_fixture(runtime, GOAL, state_path=state, provider=provider)
 
-    def run_guard(turn_id: str) -> dict[str, Any]:
-        from tests.control_plane.test_dated_vision_wait_cli import read_cli_policy_payload
+    def run_guard(turn_id: str, *, fresh: bool) -> dict[str, Any]:
+        from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
+
+        args = (
+            "quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT,
+            "--turn-instance-id", turn_id,
+        )
+        if not fresh:
+            code, payload = run_json_cli_inprocess(
+                *args, registry_path=registry, runtime_root=runtime, cwd=project,
+                env_overrides={"LOOPX_USAGE_PING": "0"},
+            )
+            assert code == 0, payload
+            return read_cli_policy_payload(json.dumps(payload), returncode=code)
 
         proc = subprocess.run(
-            [
-                sys.executable,
-                "-m",
-                "loopx.entrypoint",
-                "--registry",
-                str(registry),
-                "--runtime-root",
-                str(runtime),
-                "--format",
-                "json",
-                "quota",
-                "should-run",
-                "--codex-app",
-                "--goal-id",
-                GOAL,
-                "--agent-id",
-                AGENT,
-                "--turn-instance-id",
-                turn_id,
-            ],
+            [sys.executable, "-m", "loopx.entrypoint", "--registry", str(registry),
+             "--runtime-root", str(runtime), "--format", "json", *args],
             cwd=project,
             env={**os.environ, "PYTHONPATH": str(REPO_ROOT), "LOOPX_USAGE_PING": "0"},
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=90,
+            capture_output=True, text=True, timeout=90,
         )
-        payload = read_cli_policy_payload(proc.stdout, returncode=proc.returncode)
-        assert proc.returncode == 0, (payload, proc.stderr)
-        return payload
+        assert proc.returncode == 0, proc.stderr
+        return read_cli_policy_payload(proc.stdout, returncode=proc.returncode)
 
-    # Wake 1: first-time workspace_guard behaves cleanly as a workspace relocation prompt.
-    wake1 = run_guard(f"ws-bounce-1-{provider}")
-    assert wake1["effective_action"] == "agent_workspace_repair", wake1
-    assert wake1["workspace_repair_allowed"] is True
-    assert wake1["normal_delivery_allowed"] is False
-    assert wake1["workspace_guard"]["current_workspace"] == "canonical_checkout"
-    assert wake1["heartbeat_receipt"]["stall_observation"] == "not_applicable"
-    assert "workspace_guard_stall" not in wake1
-
-    # Wake 2: second bounce records observable bounce state without tripping threshold=2 yet.
-    wake2 = run_guard(f"ws-bounce-2-{provider}")
-    assert wake2["effective_action"] == "agent_workspace_repair", wake2
-    assert wake2["workspace_repair_allowed"] is True
-    assert wake2["workspace_guard_stall"]["detected"] is False
-    assert wake2["workspace_guard_stall"]["consecutive_bounces"] == 1
-    assert wake2["heartbeat_receipt"]["stall_observation"] == "workspace_guard_bounce_observed"
-
-    # Wake 3: >= 2 consecutive bounces trip workspace_guard_stall and escalate to autonomous replan
-    # while keeping workspace_guard intact and all delivery/repo-edit lanes closed.
-    wake3 = run_guard(f"ws-bounce-3-{provider}")
-    assert wake3["effective_action"] == "autonomous_replan_required", wake3
-    assert wake3["should_run"] is True
-    assert wake3["normal_delivery_allowed"] is False
-    assert wake3["recovery_delivery_allowed"] is False
-    assert wake3["workspace_repair_allowed"] is False
-    assert wake3["workspace_guard"]["current_workspace"] == "canonical_checkout"
-    assert wake3["workspace_guard_stall"]["detected"] is True
-    assert wake3["workspace_guard_stall"]["consecutive_bounces"] == 2
-    assert wake3["heartbeat_receipt"]["stall_observation"] == "workspace_guard_stall_escalated"
-    assert wake3["autonomous_replan_obligation"]["triggers"][0]["kind"] == "workspace_guard_stall"
+    trace = REPO_ROOT / "docs/architecture/rfcs/verify-tree-workspace-replay.json"
+    steps = json.loads(trace.read_text(encoding="utf-8"))
+    assert [step["turn"] for step in steps] == ["A", "A", "B", "C"]
+    events = rollout_event_log_path(runtime, GOAL)
+    for index, step in enumerate(steps):
+        # Cross a process boundary for the retry and the escalation. The
+        # original interpreter must also see the retry before deciding B.
+        turn = step["turn"]
+        decision = run_guard(turn, fresh=index in (1, 3))
+        assert decision["effective_action"] == step["action"], step
+        assert decision["normal_delivery_allowed"] is False
+        assert decision["workspace_repair_allowed"] is step["repair"]
+        assert decision["workspace_guard"]["current_workspace"] == "canonical_checkout"
+        assert decision["heartbeat_receipt"]["stall_observation"] == step["observation"]
+        if step["prior"]:
+            stall = decision["workspace_guard_stall"]
+            assert stall["consecutive_bounces"] == len(step["prior"])
+            assert stall["bounce_turn_ids"] == step["prior"]
+            assert stall["detected"] is (turn == "C")
+        else:
+            assert "workspace_guard_stall" not in decision
+        if turn == "C":
+            assert decision["should_run"] is True
+            assert decision["recovery_delivery_allowed"] is False
+            trigger = decision["autonomous_replan_obligation"]["triggers"][0]
+            assert trigger["kind"] == "workspace_guard_stall"
+            assert trigger["bounce_turn_ids"] == step["prior"]
+        receipts = load_rollout_events(events)
+        assert not any(row["event_kind"] == "quota_spend" for row in receipts)
+        assert any(
+            row["event_kind"] == "quota_should_run" and row["run_id"] == turn
+            and row["status"] == step["action"] for row in receipts
+        ), step
 
 
 def test_verify_tree_rejects_one_sided_subsystem_links() -> None:
