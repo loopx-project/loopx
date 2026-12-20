@@ -1232,6 +1232,141 @@ test('the steward compares checked deliveries, scopes follow-ups and quotes only
   assert.equal(await composer.inputValue(), '请重点核对金额');
 });
 
+test('squad templates carry reviewed methods into a new Goal only after checking its own roster', async t => {
+  const page = await browser.newPage({viewport: {width: 1376, height: 924}});
+  t.after(() => page.close());
+  const goals = await Promise.all([launch('春季运费核验'), launch('年末运费核验')]);
+  const roster = ['lead','edge','split'];
+  const members = roster.slice(1).map(id => ({id, agent_id: id, todo_id: 'test-' + id}));
+  const saved = [];
+  const launches = [];
+  const methods = {edge:'检查优惠后的包邮门槛。', split:'用同一小计分别测试一行和两行商品。'};
+  let shortRoster = true;
+  let changed = false;
+  for (const [i, scope] of goals.entries()) {
+    fakeCore.state.goals.get(scope.goalId).members = roster;
+    const session = 'coord-' + scope.goalId;
+    const snapshot = {
+      ok: true, session_id: session, enabled: !i, paused: false, conversation_busy: false,
+      recovery_required: false, registered_agents: roster,
+      native: !i ? {status:'complete', tokensUsed:43201} : {status:'absent'},
+      settings: {execution_config:'bindings.json', ...(!i && {agent_id:'lead',token_budget:90000})},
+      members: !i ? members : [],
+      deliveries: !i ? members.map(m => ({operation_id:'return-' + m.id, agent_id:m.id, status:'accepted'})) : [],
+    };
+    await page.route('**/api/chat/sessions/' + session + '/loopx', async route => {
+      const req = route.request();
+      const respond = json => route.fulfill({json});
+      if (req.method() === 'GET') return respond(snapshot);
+      const body = req.postDataJSON();
+      if (body.operation === 'read') {
+        const row = snapshot.deliveries.find(r => r.operation_id === body.operation_id);
+        return respond({ok:true, ...row, artifacts:[{ref:'output.json',text:JSON.stringify({
+          lesson:methods[row.agent_id], finding:'not shared', role:row.agent_id,
+        })}]});
+      }
+      if (body.operation === 'set_lesson_paused') {
+        assert.equal(body.agent_id, 'split');
+        saved[0].paused_agents = body.paused ? ['split'] : [];
+        return respond({ok:true,session_id:session,squads:saved});
+      }
+      if (body.operation.endsWith('_squads') || body.operation.endsWith('_squad')) {
+        if (body.operation === 'save_squad') {
+          assert.deepEqual(Object.keys(body).sort(), ['members','name','operation']);
+          saved.push({id:'a'.repeat(64), source_goal:'spring', coordinator:'lead', budget:90000,
+            name:body.name, members:body.members});
+        }
+        if (body.operation === 'delete_squad') saved.splice(0);
+        return respond({ok:true,session_id:session,squads:saved});
+      }
+      if (body.operation === 'configure') {
+        Object.assign(snapshot.settings,body.settings);
+        snapshot.members = shortRoster ? members.slice(0,1) : changed
+          ? [{...members[0],todo_id:'updated-edge'}, members[1]] : members;
+      } else if (body.operation === 'start') {
+        if (!changed) {
+          changed = true;
+          return route.fulfill({status:409,json:{error:'bindings changed'}});
+        }
+        launches.push(body);
+        Object.assign(snapshot, {enabled:true,native:{status:'complete'},squad_name:saved[0].name,squad_id:saved[0].id});
+      } else assert.fail(body.operation);
+      return respond(snapshot);
+    });
+  }
+  const button = name => page.getByRole('button',{name,exact:true});
+  const open = async i => {
+    await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goals[i].goalId) + '/steward');
+    await page.getByRole('button', {name:/团队协作/}).click();
+    await button('管家带队').click();
+    await button('战队模板').click();
+  };
+  await openUi(page,daemon);
+  await open(0);
+  await button('从当前战队创建').click();
+  await page.getByLabel('战队名称').fill('运费核验组');
+  await page.getByLabel('edge · 成员职责').fill('门槛核验');
+  await page.getByLabel('split · 成员职责').fill('合单核验');
+  await button('从已通过的交付中提取经验').click();
+  await page.getByText(/已提取 2 条建议/).waitFor();
+  const field = page.getByLabel('edge · 下次复用的检查方法');
+  assert.equal(await field.inputValue(), methods.edge);
+  assert.equal(saved.length, 0);
+  const edited = '分别测试优惠后实付比门槛少一分、恰好达标和多一分。';
+  await field.fill(edited);
+  await button('确认保存模板').click();
+  await page.getByText(/模板已保存/).waitFor();
+  assert.equal(saved[0].members[0].lesson, edited);
+  assert.doesNotMatch(JSON.stringify(saved), /not shared|bindings.json|todo_id/);
+  await open(1);
+  await button('管理经验').click();
+  await page.locator('.gl-action').filter({hasText:'split'}).getByRole('button',{name:'停用这条经验'}).click();
+  await button('确认停用').click();
+  await button('恢复这条经验').waitFor();
+  await button('载入战队').click();
+  const selected = page.locator('.gs-selected');
+  await selected.getByText(edited).waitFor();
+  await selected.getByText(/本轮不会传递/).waitFor();
+  assert.doesNotMatch(await selected.innerText(),/用同一小计/);
+  await button('保存协调员并核对成员').click();
+  await selected.getByRole('alert').waitFor();
+  assert.ok(await button('启动带队').isDisabled());
+  shortRoster = false;
+  await button('取消载入').click();
+  await button('split').click();
+  await button('保存协调员并核对成员').click();
+  await page.locator('.gt-roles').waitFor();
+  await button('战队模板').click();
+  await button('载入战队').click();
+  await button('保存协调员并核对成员').click();
+  await page.setViewportSize({width:390,height:844});
+  await button('启动带队').waitFor();
+  assert.equal(launches.length, 0);
+  assert.ok(await page.locator('.gt-board').evaluate(el => el.scrollWidth <= el.clientWidth));
+  await button('启动带队').click();
+  await page.locator('.gt-run > [role=alert]').waitFor();
+  await button('刷新').click();
+  await page.getByText('edge · test-edge').waitFor();
+  await button('重新核对任务').click();
+  await page.getByText('edge · updated-edge').waitFor();
+  assert.equal(launches.length,0);
+  await button('启动带队').click();
+  await page.locator('.gs-applied').waitFor();
+  assert.equal(launches.length,1);
+  assert.equal(launches[0].squad_id,saved[0].id);
+  assert.deepEqual(launches[0].paused_agents,['split']);
+  assert.deepEqual(launches[0].settings,{agent_id:'lead',token_budget:90000});
+  assert.doesNotMatch(JSON.stringify(launches), /lesson|members|workspace/);
+  await button('战队模板').click();
+  await button('删除').click();
+  await button('取消').click();
+  assert.equal(saved.length,1);
+  await button('删除').click();
+  await button('删除').click();
+  await page.getByText(/先保存协调员/).waitFor();
+  assert.equal(saved.length,0);
+});
+
 test('artifact lineage previews the exact downstream branch and rechecks only a confirmed assignment', async t => {
   const page = await browser.newPage({viewport:{width:1376,height:924}});
   t.after(() => page.close());

@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { redactRawPathsInText } from '../loopx/scope-paths';
-import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode } from '../loopx/manager';
+import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode, type Squad } from '../loopx/manager';
 import { IconFiles, IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { sameRoster } from '../loopx/squad';
+import { SquadLibrary } from './SquadLibrary';
 import { ArtifactFlow } from './ArtifactFlow';
 import { CompareDeliveries } from './CompareDeliveries';
 import { LoopCycleIcon } from './LoopCycleIcon';
@@ -94,6 +96,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
   token?: string; session: string; sync: () => void;
 }) {
   const [mode, setMode] = useState<LeadMode>();
+  const [squad, setSquad] = useState<Squad>();
   const [agent, setAgent] = useState('');
   const [budget, setBudget] = useState('');
   const [error, setError] = useState('');
@@ -125,6 +128,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
       if (!background && !action) setRevision(n => n + 1);
       if (action?.operation === 'start' || data.executing) {
         setFlow(false);
+        setSquad(undefined);
         setConfigureAgain(false);
       }
       setMode(data);
@@ -158,14 +162,24 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
   const [flow, setFlow] = useState(false);
   const [configureAgain, setConfigureAgain] = useState(false);
   const setup = !active && (!finished || configureAgain);
+  const mismatch = squad && prepared && !sameRoster(squad, mode);
+  const choose = (item?: Squad) => {
+    setSquad(item);
+    if (!item) return;
+    setConfigureAgain(true);
+    setAgent(item.coordinator);
+    setBudget(String(item.budget));
+  };
   const start = () => {
-    if (!mode || !valid || mode.busy || pending || error) return;
+    if (!mode || !valid || mode.busy || pending || error || mismatch) return;
     const settings = {agent_id:agent, token_budget:amount};
     if (!prepared) { void read({operation:'configure',settings}); return; }
     const operation = resume ? 'resume' : 'start';
-    const key = JSON.stringify([session,operation,settings]);
+    const template = operation === 'start' && squad
+      ? {squad_id:squad.id, paused_agents:squad.paused_agents} : {};
+    const key = JSON.stringify([session,operation,settings,template]);
     if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
-    void read({operation,operation_id:retry.current.id,settings});
+    void read({operation,operation_id:retry.current.id,settings,...template});
   };
   const canTrace = mode && (finished || mode.status === 'blocked') && !active && !mode.recovery;
   if (flow && mode && canTrace) return <>
@@ -190,12 +204,17 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
           <span>{mode.used.toLocaleString()} / {mode.budget?.toLocaleString()} tokens</span></div>
         <progress max={mode.budget || 1} value={mode.used}/>
       </div>}
+      {mode.squadName && !setup && <div>
+        <p className="gs-applied"><strong>{t('loopx.squad.applied')} · {mode.squadName}</strong></p>
+      </div>}
+      {!active && !resume && <SquadLibrary token={token} session={session} mode={mode} selected={squad}
+        onChoose={choose} disabled={pending || mode.busy || !!error}/>}
       {mode.recovery && <p role="alert">{t('loopx.lead.recovery')}</p>}
       {setup && <>
       <p>{t('loopx.lead.hint')}</p>
       <div className="gt-targets">
         {mode.agents.map(id => <button type="button" key={id} aria-pressed={agent===id}
-          disabled={pending || mode.busy || resume} onClick={() => setAgent(id)}>{id}</button>)}
+          disabled={pending || mode.busy || resume || !!squad} onClick={() => setAgent(id)}>{id}</button>)}
       </div>
       <label>{t('loopx.lead.budget')}
         <input type="number" min="1" max="2147483647" placeholder="100000" value={budget}
@@ -221,7 +240,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
         : !setup ? <div className="gt-stop"><span>{t('loopx.lead.doneHint')}</span>
             <button type="button" className="gt-toggle" onClick={() => setConfigureAgain(true)}>{t('loopx.lead.new')}</button></div>
         : <button type="button" className="gt-primary" onClick={start}
-            disabled={!valid || !!error || pending || mode.busy || (resume && amount <= mode.used)}>
+            disabled={!valid || !!error || !!mismatch || pending || mode.busy || (resume && amount <= mode.used)}>
             {t(!prepared ? 'loopx.lead.configure' : resume ? 'loopx.lead.resume' : 'loopx.lead.start')}<IconArrowRight size={16}/>
           </button>}
     </>)}

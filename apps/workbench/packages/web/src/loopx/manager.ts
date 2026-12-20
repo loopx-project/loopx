@@ -1282,6 +1282,8 @@ export function parseSseFrame(frame: string): ManagerEvent | null {
 /** Chat execution belongs to the original local Codex Goal session. The browser
  * selects a registered requester, never worker commands or a workspace. */
 export interface LeadMode {
+  squadName?: string;
+  squadId?: string;
   enabled: boolean;
   paused: boolean;
   busy: boolean;
@@ -1298,7 +1300,7 @@ export interface LeadMode {
 }
 export type LeadAction =
   | {operation: 'configure'; settings: {agent_id: string; token_budget: number}}
-  | {operation: 'start' | 'resume'; operation_id: string; recheck?: Recheck; settings: {agent_id: string; token_budget: number}}
+  | {operation: 'start' | 'resume'; operation_id: string; recheck?: Recheck; squad_id?: string; paused_agents?: string[]; settings: {agent_id: string; token_budget: number}}
   | {operation: 'pause'};
 
 export function parseLeadMode(raw: unknown, session: string): LeadMode {
@@ -1320,6 +1322,8 @@ export function parseLeadMode(raw: unknown, session: string): LeadMode {
   return {
     enabled: data.enabled, paused: data.paused, busy: data.conversation_busy, recovery: data.recovery_required,
     executing: !!data.active_turn_id,
+    squadId: typeof data.squad_id === 'string' ? data.squad_id : undefined,
+    squadName: typeof data.squad_name === 'string' ? data.squad_name : undefined,
     configured: typeof settings.execution_config === 'string' && !!settings.execution_config,
     coordinator: typeof settings.agent_id === 'string' ? settings.agent_id : null,
     budget: typeof settings.token_budget === 'number' ? settings.token_budget : null,
@@ -1347,6 +1351,31 @@ export async function readLeadResult(token: string | undefined, session: string,
   const historical = lineage && result.status === 'unavailable' && Array.isArray(result.historical)
     ? result.historical.filter(isArtifact) : undefined;
   return {...(historical && {historical}), artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
+}
+
+export interface SquadMember {agent_id: string; role: string; lesson: string}
+export interface Squad {
+  paused_agents?: string[];
+  id: string; name: string; coordinator: string; source_goal: string; budget: number; members: SquadMember[];
+}
+type SquadAction = {operation: 'list_squads'} | {operation: 'delete_squad'; squad_id: string}
+  | {operation: 'set_lesson_paused'; squad_id: string; agent_id: string; paused: boolean}
+  | {operation: 'save_squad'; name: string; members: SquadMember[]};
+
+export async function squadLibrary(token: string | undefined, session: string, action: SquadAction, signal: AbortSignal): Promise<Squad[]> {
+  const data = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST', signal, body:JSON.stringify(action)}, null));
+  if (data.ok !== true || data.session_id !== session || !Array.isArray(data.squads) ||
+    !data.squads.every(s => s && typeof s.id === 'string' && typeof s.name === 'string'
+      && typeof s.coordinator === 'string' && typeof s.source_goal === 'string' && Number.isSafeInteger(s.budget)
+      && Array.isArray(s.members)
+      && (s.paused_agents === undefined || (Array.isArray(s.paused_agents) &&
+        s.paused_agents.every((id: unknown) => typeof id === 'string' && s.members.some((m: SquadMember) => m?.agent_id === id && m.lesson))))
+      && s.members.every((m: SquadMember) => m && typeof m.agent_id === 'string'
+        && typeof m.role === 'string' && typeof m.lesson === 'string'))) {
+    throw new ManagerError(502, 'invalid_squads', 'Invalid squad library');
+  }
+  return data.squads;
 }
 
 export async function previewRecheck(token:string|undefined, session:string, selection:Recheck,

@@ -230,3 +230,27 @@
 
 .gc-delta { color:var(--wb-accent); margin-inline-start:8px; font-size:12px; white-space:nowrap; font-weight:600; }
 .steward-composer .note-quote[data-multiline=true] { white-space:pre-wrap; overflow-wrap:anywhere; }
+
+.gs-library { margin:14px 0; }
+.gs-library > .gt-toggle[aria-expanded=true], .gs-selected { background:var(--active); }
+.gs-panel, .gs-selected { margin-top:10px; padding:14px; background:var(--surface-2); border-radius:var(--radius-lg); overflow-wrap:anywhere; }
+.gs-panel .gs-bar, .gs-item .gs-bar { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; }
+.gs-panel .gt-primary { width:auto; margin:0; }
+.gs-panel .gt-toggle { background:var(--surface); }
+.gs-panel .gt-toggle:hover { background:var(--hover); }
+.gs-panel .gs-bar { font-size:13px; }
+.gs-panel label { margin:0 0 10px; }
+.gs-panel label input, .gs-editor textarea { min-width:0; flex:1; color:var(--text); background:var(--surface); }
+.gs-editor { padding-top:12px; }
+.gs-editor label strong { min-width:4em; overflow-wrap:anywhere; }
+.gs-editor textarea { box-sizing:border-box; width:100%; padding:10px; border:1px solid var(--border-strong); border-radius:var(--radius-sm); resize:vertical; font:inherit; line-height:1.5; }
+.gs-item { border-top:1px solid var(--border); padding-top:12px; margin-top:12px; }
+.gs-item small, .gs-panel p { color:var(--muted); font-size:13px; }
+.gs-selected { border:1px solid var(--wb-accent); }
+.gs-selected > div:not(.gs-bar) { padding-top:12px; }
+.gs-selected p { margin:4px 0; white-space:pre-wrap; }
+.gs-selected > p { margin-top:12px; font-size:13px; }
+.gs-applied strong, .gs-selected .gs-bar strong { color:var(--wb-accent); }
+.gl-action { padding:12px; margin:8px 0; border:1px solid var(--border); border-radius:var(--radius-sm); background:var(--surface); }
+.gl-action .gt-toggle { display:inline-flex; margin-inline-end:8px; }
+.gt-run .gl-action div p { font-size:14px; white-space:pre-wrap; overflow-wrap:anywhere; color:var(--text); }
