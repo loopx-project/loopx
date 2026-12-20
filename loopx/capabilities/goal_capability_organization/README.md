@@ -66,9 +66,15 @@ call, installation, configuration mutation, order, signing or transfer.
 
 ### Trial feedback through the same planning entry
 
-Trial proposals now return `trial_basis_digest`. After its original owner records
-the outcome, the caller can attach optional `trial_feedback` to the same candidate
-in `--capability-candidate-json`, for example:
+Save the proposal's scope, gap and `trial_basis_digest`. If two versions share
+the same capability and references, use the selected `candidate_revision` in
+the proposal. Leave it absent when the original candidate had no revision.
+Only supply public-safe revision identifiers.
+
+For a later read, recheck applicability and enabled state with the original
+owner. Keep the selected version, configuration, effect and rollback references
+together. Once the owner records a result, attach `trial_feedback` to that
+candidate in `--capability-candidate-json` using the original digest.
 
 ```json
 {"outcome_ref":"owner/outcome-v1","trial_basis_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","status":"failed"}
