@@ -541,6 +541,7 @@ def test_write_authorized_managed_employee_executes_undeclared_todo_and_blocks_u
         assert native["effects"]["quota_spent"] is True
         assert native["validation"]["status"] == "passed"
         assert native["validation"]["validator_kind"] == "undeclared_progress_boundary"
+        assert "approved Goal write scope" not in native["validation"]["summary"]
     else:
         # Unvalidated closeout MUST still fail closed without an independent completion validator.
         assert native["status"] != "committed", native
