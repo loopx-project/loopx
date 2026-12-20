@@ -1926,6 +1926,7 @@ def _writeback_guard_fixture(
             "semantic_replan_guard": None,
             "heartbeat_receipt": None,
             "supersede_event": None,
+            "successor_supersede_writeback": False,
             "identity": SimpleNamespace(
                 value=SimpleNamespace(turn_instance_id="turn-1"),
             ),
