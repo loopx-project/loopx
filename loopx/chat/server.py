@@ -8,6 +8,8 @@ from ..control_plane.goals.acceptance_http import GoalAcceptanceRequestMixin
 import json
 import mimetypes
 import os
+import select
+import socket
 import time
 import uuid
 from collections.abc import Callable, Mapping
@@ -970,6 +972,11 @@ class ChatRequestHandler(
             steer = controller.steer_active_turn
             if local:
                 from ..capabilities.native_chat.queued_admission import steer_web_turn
+                def disconnected() -> bool:
+                    readable, _, _ = select.select([self.connection], [], [], 0)
+                    return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
+
+                controller.wait_for_web_steering_start(session_id, turn_id, ingress_id, disconnected=disconnected)
                 steer = partial(steer_web_turn, controller)
             turn, created = steer(
                 session_id=session_id, expected_turn_id=turn_id,

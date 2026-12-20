@@ -168,6 +168,7 @@ class _TurnEventBuffer:
         self.metadata_checkpoint_interval_sec = metadata_checkpoint_interval_sec
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
+        self.steering_wakeup = threading.Event()
         self.closed = False
         self.last_checkpoint_at = time.monotonic()
         turn = store.load_turn(session_id, turn_id) or {}
@@ -250,6 +251,7 @@ class _TurnEventBuffer:
             if self.closed:
                 return
             self.closed = True
+        self.steering_wakeup.set()
         self.stop_event.set()
         self.flush_thread.join(timeout=max(1.0, self.event_flush_interval_sec * 4))
         with self.lock:
@@ -555,6 +557,40 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
+
+    def wait_for_web_steering_start(
+        self, session_id: str, turn_id: str, ingress_id: str, *, disconnected: Callable[[], bool],
+        timeout_sec: float = 600,
+    ) -> None:
+        """Wait for the local worker, before ingress admission or any delivery lock.
+
+        A managed Turn includes context preparation before the adapter starts.
+        The event is only a hint. Normal admission still rechecks the session,
+        binding, exact Turn, receipt and native identity before delivery.
+        """
+        key = (session_id, turn_id)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            with self.lock:
+                done = self.turn_done_events.get(key)
+                buffer = self.turn_event_buffers.get(key)
+            if done is None or done.is_set() or self.store.steering_receipt(session_id, ingress_id) is not None:
+                return
+            session = self.store.load_session(session_id) or {}
+            if session.get("session_mode") != CHAT_SESSION_MODE_MANAGED or session.get("active_turn_id") != turn_id:
+                return
+            turn = self.store.load_turn(session_id, turn_id) or {}
+            if turn.get("upstream_turn_id") or turn.get("status") not in {"queued", "starting", "running"}:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or disconnected():
+                raise RuntimeError("live_steering_turn_not_started")
+            if buffer is None:
+                done.wait(min(remaining, 0.05))
+            elif buffer.steering_wakeup.wait(min(remaining, 1.0)):
+                if disconnected():
+                    raise RuntimeError("live_steering_turn_not_started")
+                return
 
     def _require_steering_session(self, session_id: str) -> dict[str, Any]:
         session = self._load_open_session(session_id)
@@ -992,6 +1028,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     expected_statuses={"starting", "running", "interrupting"},
                     upstream_turn_id=payload["upstream_turn_id"],
                 )
+                event_buffer.steering_wakeup.set()
             if kind == "agent.model_config":
                 self.store.update_session(session_id, agent_model_id=payload.get("model_id"),
                     **({"agent_reasoning_effort": payload["agent_reasoning_effort"]} if "agent_reasoning_effort" in payload else {}))
