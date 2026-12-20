@@ -69,8 +69,10 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
   const input = requireJsonObject(value, "canonical snapshot request");
   const ref = Object.hasOwn(input, "goal_ref") ? parseWireExactGoalRef(input.goal_ref, "snapshot goal_ref") : null;
   const leaseOnly = Object.hasOwn(input, "lease_todo_ids");
+  const omitConfirmed = Object.hasOwn(input, "omit_confirmed_todos");
   check(hasExactAuthorityKeys(input, ["schema_version", "runtime_root", "goal_id", "include_leases", "projection_readback", "after",
-    ...(ref ? ["goal_ref"] : []), ...(leaseOnly ? ["lease_todo_ids"] : [])]) &&
+    ...(ref ? ["goal_ref"] : []), ...(leaseOnly ? ["lease_todo_ids"] : []),
+    ...(omitConfirmed ? ["omit_confirmed_todos"] : [])]) &&
     input.schema_version === CANONICAL_SNAPSHOT_PAGE_REQUEST && typeof input.include_leases === "boolean",
   "canonical_snapshot_request_invalid", "invalid canonical snapshot request");
   const selectedLeaseIds = input.lease_todo_ids;
@@ -83,6 +85,9 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
     "canonical_snapshot_request_invalid", "exact Goal snapshots require a matching read-only Todo request");
   const after = decodePosition(input.after);
   const readback = input.projection_readback === null ? null : decodeProjectionReadback(input.projection_readback);
+  check(!omitConfirmed || (input.omit_confirmed_todos === true && readback !== null &&
+    !input.include_leases && !ref && !leaseOnly),
+    "canonical_snapshot_request_invalid", "row omission requires a projection confirmation without leases or Goal selection");
   const source = authorityStoreSourceAuthority(store);
   const base = {schema_version: CANONICAL_SNAPSHOT_PAGE_RESULT, source_authority: source,
     decision_read_from_provider: true, legacy_fallback_used: false};
@@ -109,7 +114,8 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
       "canonical_snapshot_changed", "canonical Todo lifetime is unavailable or has changed");
   }
   const query = canonicalAuthoritySha256({goal_id: goal, ...(ref ? {goal_ref: ref} : {}), include_leases: input.include_leases, projection_readback: readback,
-    ...(leaseSelection === null ? {} : {lease_todo_ids: [...leaseSelection].sort()})});
+    ...(leaseSelection === null ? {} : {lease_todo_ids: [...leaseSelection].sort()}),
+    ...(omitConfirmed ? {omit_confirmed_todos: true} : {})});
   // Fail before expensive projection work when a continuation is already stale.
   if (after !== null) check(after.snapshot.goal_id === goal && after.snapshot.store_identity === identity.store_identity &&
     after.snapshot.provider_revision === head.provider_revision && after.snapshot.cursor === head.cursor &&
@@ -127,10 +133,16 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
   const {projection, todoReadModel: readModel, leaseIndex: leases, acceptance, oracleObservationBasis, projectWorkGuards} = collection;
   // Validate the full canonical source first. Only the transported rows and
   // Todo-specific metadata are scoped to this read.
-  const todoIds = leaseOnly ? [] : projection.todo_ids;
+  const confirmation = readback === null ? null : confirmProjectionReadback(readback, head.provider_revision);
+  // A durable matching projection needs only its source proof. A stale result
+  // retains the complete snapshot for the existing retry owner, including when
+  // its attempt bound or pinned target ends this call with pending delivery.
+  const omitTodos = omitConfirmed && confirmation !== null && confirmation.status !== "pending";
+  const metadataOnly = leaseOnly || omitTodos;
+  const todoIds = metadataOnly ? [] : projection.todo_ids;
   const allLeaseIds = leases?.lease_todo_ids ?? [];
   const leaseIds = leaseSelection === null ? allLeaseIds : allLeaseIds.filter(id => leaseSelection.has(id));
-  const hasChecks = !leaseOnly && configuredGoalChecks(acceptance);
+  const hasChecks = !metadataOnly && configuredGoalChecks(acceptance);
   const snapshot: Snapshot = {goal_id: goal, store_identity: identity.store_identity,
     provider_revision: head.provider_revision, cursor: head.cursor, query_sha256: query,
     todo_count: todoIds.length, lease_count: leaseIds.length};
@@ -141,10 +153,10 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
     "canonical_snapshot_changed", "store incarnation changed while loading the snapshot");
   const todoStart = after?.todo_offset ?? 0, leaseStart = after?.lease_offset ?? 0;
   const metadata = {todo_read_model: readModel,
-    ...(!leaseOnly && (hasChecks || acceptance.outcome_requirements || acceptance.goal_objective) ? {goal_acceptance_contract: acceptance} : {}),
-    ...(leaseOnly || oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
+    ...(!metadataOnly && (hasChecks || acceptance.outcome_requirements || acceptance.goal_objective) ? {goal_acceptance_contract: acceptance} : {}),
+    ...(metadataOnly || oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
     handoff_mode: head.head.handoff_mode ?? "legacy",
-    ...(readback === null ? {} : {projection_readback: confirmProjectionReadback(readback, head.provider_revision)})};
+    ...(confirmation === null ? {} : {projection_readback: confirmation})};
   function result(chosenTodos: readonly string[], chosenLeases: readonly string[], guards: JsonObject): JsonObject {
     const todoEnd = todoStart + chosenTodos.length, leaseEnd = leaseStart + chosenLeases.length;
     return {...base, status: "page", snapshot, metadata,

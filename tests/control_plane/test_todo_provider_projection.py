@@ -79,6 +79,9 @@ def _authority_read(**kwargs) -> dict[str, object]:
             "status": "delivered" if witness["changed"] else "current",
         "next_action": "finish",
         }
+    if kwargs.get("omit_confirmed_todos"):
+        assert "projection_readback" in kwargs
+        result["todos"] = []
     return result
 
 
@@ -303,6 +306,9 @@ def test_canonical_todo_multi_rpc_wrappers_share_effect_runtime_request_scope_an
                 "todos": sample_todos,
                 **({"projection_readback": projection_readback} if projection_readback else {}),
             }
+            if params.get("omit_confirmed_todos"):
+                assert projection_readback is not None
+                read_payload["todos"] = []
             if "snapshot" in method:
                 return single_snapshot_page(read_payload, goal_id="goal-a")
             return read_payload

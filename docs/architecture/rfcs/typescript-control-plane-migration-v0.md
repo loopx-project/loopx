@@ -4,7 +4,7 @@
 - Supersedes / closes: none
 - Proposed by: LoopX maintainers
 - Date: 2026-08-15
-- Last revised: 2026-12-19
+- Last revised: 2026-12-20
 - Scope: an incremental, replacement-first migration of the LoopX control-plane
   core from Python to TypeScript without maintaining two semantic
   implementations
@@ -14,6 +14,23 @@
   English version are semantic mirrors. A difference between them is a defect.
 
 ---
+
+### Todo Markdown confirmation omits repeated rows (2026-12-20)
+
+After durable Markdown readback, the existing canonical snapshot request opts
+into `omit_confirmed_todos`. The TypeScript snapshot owner still validates the
+complete provider source and reuses `confirmProjectionReadback`; only matching
+`delivered`/`current` results omit transported Todo rows. Source identity,
+revision, cursor and full read-model population remain. Every `pending` result
+retains the complete retry source, including pinned and attempt-bound finishes.
+Python validates this explicit proof without adding a confirmation policy.
+Ordinary reads, Markdown content, transaction ownership and retry bounds stay
+unchanged; no RPC, cache, dependency or persisted format is added. The private
+request extension requires matching Python/TS versions and rejects old owners
+without fallback. File/SQLite production RPC, CLI replay, concurrent revision
+advance and malformed-source tests cover the slice. Provider reads and complete
+source validation still run twice; reduced transport does not establish lower
+whole-task cost, latency, installed-platform or real-model qualification.
 
 ### Primary-action instruction selection converges in TypeScript (2026-10-27)
 

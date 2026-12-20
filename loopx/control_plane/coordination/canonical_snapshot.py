@@ -27,6 +27,7 @@ def read_canonical_snapshot(
     timeout: float,
     lease_todo_ids: set[str] | None = None,
     goal_ref: Mapping[str, str] | None = None,
+    omit_confirmed_todos: bool = False,
 ) -> dict[str, Any]:
     """Read all pages at one revision, or return a typed failure without rows."""
     lease_selection = (
@@ -59,6 +60,7 @@ def read_canonical_snapshot(
                     else None,
                     "after": after,
                     **lease_selection,
+                    **({"omit_confirmed_todos": True} if omit_confirmed_todos else {}),
                     **({"goal_ref": dict(goal_ref)} if goal_ref is not None else {}),
                 },
                 timeout=timeout,
