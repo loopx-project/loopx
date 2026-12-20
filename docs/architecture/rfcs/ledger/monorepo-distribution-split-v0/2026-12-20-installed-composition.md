@@ -172,11 +172,8 @@ repository-change-window cases, including real Git hook install/refusal/removal,
 linked worktrees and ledger behavior. Payload and loaded-module origins were
 verified; this mixed-revision assembly is not the earlier three-PR combination.
 
-This reduces default entry loading, not complete-distribution or whole-task
-cost, and is not a TS transaction cutover. Providers still load when requested;
-no CLI, policy, dependency or persisted format changes. The next acceptance work
-remains installation and code gaps; real-model execution is deferred at the
-user's request.
+This reduces default entry loading; providers still load on request. CLI, policy,
+dependencies and persisted formats are unchanged. Global qualification limits below apply.
 
 ## Cold dependency install and supported Python entry
 
@@ -429,12 +426,9 @@ passed. The remaining three risk checks pass in targeted runs; final bilingual,
 diff and public-boundary checks cover the delivered docs. These are checks
 completed across runs, not a passing aggregate premerge receipt.
 
-This is local installed-composition evidence. Actual Python, Node, File/SQLite
-stores, process termination and independent validators are exercised; host
-output and injected faults are synthetic. No real model, rendered App/IM
-journey, public package publication, merge or complete RFC acceptance is
-claimed. The earlier optional-package and ordinary-installation results retain
-their original revisions and scopes.
+Python, Node, File/SQLite, process termination and validators are real; host output
+and faults are synthetic. This section supplies no rendered App/IM evidence;
+earlier optional-package and ordinary-installation results retain their own scope.
 
 ## Core runtime and minimal-dependency boundary
 
@@ -793,41 +787,42 @@ synthetic; storage HTTP/typed owners are real. Fresh contexts had reset final
 mobile captures to desktop; restored 390px/overflow checks pass both providers.
 Original mislabeled captures remain recorded.
 
-## Installed cadence and monitor readback
+## Installed cadence, acceptance and retained-history journeys
 
-At #11671 `8f775b26fa`, cadence save/admission and monitor parent/nested CLI
-reuse the origin owner. Both installed missing-package probes borrowed checkout
-before repair. The final source/installed/HTTP suite passes 42 cases, including
-parent/child origin equality; two unrelated research-history cases stay excluded.
-Unchanged Core + Workspace passes original browser assertions: cadence duplicate
-submit commits once, explicit reductions retain intent, inheritance/peer scopes
-stay separate, stale CAS writes fail, unverified readback requires refresh, and
-the waiting timestamp matches the owner. The original App timers are unchanged.
-Monitor CLI→HTTP→drawer readback passes exact responsibility, interval/UTC/expiry,
-unknown missing fields and zero schedule writes in both languages and viewports.
-Storage/typed owners are real; discovery, future monitor data and partial-response
-faults are synthetic. No model, collector or scheduler executes. Audit observes
-752 installed Python files, no checkout product execution and 6,349 unchanged
-payloads; browser minimum free is 2,296,127,488 bytes under the same 2 GiB floor.
+These #11671 slices reuse the isolated origin owner and existing typed owners;
+Core/Workspace's 6,349 payloads stay unchanged. Test helpers load explicitly,
+without distributing testing in Core. Real Chrome/HTTP/SQLite or File journeys
+retain their original assertions; model transport, discovery, future monitor data and
+injected faults are scripted. Scenario captures remain retained and inspected.
 
-## Installed independent acceptance and witness export
+| Revision | Origin regression | Installed product Python files | Successful browser stage / minimum free |
+| --- | --- | --- | --- |
+| `8f775b26fa` | 42 passed; two research-history cases excluded; parent/child origin equality; two missing-install probes borrowed checkout before repair | 752; no checkout product execution | 45.274s / 2,296,127,488 bytes |
+| `92b4f84da0` | Two focused cases pass; missing-install borrowing and absent testing import reproduced before repair | 763; explicit source canary helper separately allowed | 40.906s / 2,286,755,840 bytes |
+| `2a14b33150` | Two focused cases pass; bare-source import failed before repair | 724; no checkout product execution | 28.727s / 2,236,796,928 bytes |
 
-At #11671 `92b4f84da0`, the oracle backend and CLI reuse the isolated origin owner;
-canary/canonical fixtures load explicitly without distributing testing in Core.
-Missing-install checkout borrowing and the absent testing import reproduce before
-repair; both focused source/installed origin cases pass afterward. Earlier 42-case
-results retain `8f775b26fa`. Original assertions pass on real SQLite/HTTP/CLI:
-preparation does not execute, one adoption checks the result, export preserves
-exact source/input/output versions, changed output invalidates green without
-execution, failed checks recover, invalid configuration is refused and removal works.
-Desktop/390px, keyboard and reduced motion pass. The smoke now opens the existing
-collapsed evidence panel before export and jointly awaits click/response failures.
-Initial startup timeout, hidden-button failure and diagnostic port collision remain
-recorded; a startup-only diagnostic was bounded at 50 seconds. Final journey: 40.906s,
-763 installed Python files, zero checkout product execution except the explicit
-source canary test helper, and 6,349 unchanged payloads. Minimum free: 2,286,755,840
-bytes under the unchanged 2 GiB floor. Captures were retained and inspected.
-Model/tool transport is scripted; the independent checker executes real local files.
+Cadence duplicate submit commits once; explicit reductions, inheritance/peer
+isolation, stale CAS refusal, refresh after unverified readback and owner waiting
+timestamps pass. App timers stay unchanged. Monitor CLI→HTTP→drawer reads exact
+responsibility, interval/UTC/expiry and unknown missing fields with zero schedule
+writes in both languages/viewports. No collector or scheduler executes.
+
+Independent acceptance preserves prepare-without-execution, one adoption/check,
+exact source/input/output witness export, stale-output invalidation without execution,
+checker failure/recovery, invalid configuration refusal and removal. Desktop/390px,
+keyboard and reduced motion pass. The smoke opens the existing collapsed evidence
+panel before export and jointly awaits click/response failures. Initial startup
+timeout, hidden-button failure and diagnostic port collision remain recorded;
+a startup-only diagnostic stopped at 50 seconds. The checker reads real files.
+
+Retained history searches and paginates all 85 SQLite records, ignores late search
+responses, preserves rows/query through 503 recovery, and serves cached pages while
+another Goal's read is held. Remote saved-query/owner changes only filter their loaded
+snapshot: no local history request, state mutation, apply or model Turn. Desktop/390px
+captures were inspected. Initial shared-server startup hit the unchanged 20-second
+limit; the original journey then passed with diagnostic tracing. A separate 7.173s
+startup sampled installed runtime-fingerprint path resolution at 5s; this identifies
+work in progress, not the cause of the earlier timeout. All stages retain the 2 GiB floor.
 
 ## Remaining acceptance
 
