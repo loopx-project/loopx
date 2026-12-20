@@ -5227,3 +5227,83 @@
 @media (prefers-reduced-motion: reduce) {
   .wb-dispatch-row .is-live, .wb-sup-pill .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
 }
+
+/* Managed auto-continue: one quiet topbar capsule, with emerald reserved for
+   "waiting for the next turn" and blue for an executing turn. */
+:root {
+  --loopx-autocontinue: #047857;
+  --loopx-autocontinue-bg: color-mix(in srgb, #059669 10%, var(--surface));
+  --loopx-autocontinue-border: color-mix(in srgb, #059669 28%, var(--border));
+  --loopx-running: #2563eb;
+}
+:root[data-theme='dark'] {
+  --loopx-autocontinue: #34d399;
+  --loopx-autocontinue-bg: color-mix(in srgb, #34d399 12%, var(--surface));
+  --loopx-autocontinue-border: color-mix(in srgb, #34d399 30%, var(--border));
+  --loopx-running: #60a5fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --loopx-autocontinue: #34d399;
+    --loopx-autocontinue-bg: color-mix(in srgb, #34d399 12%, var(--surface));
+    --loopx-autocontinue-border: color-mix(in srgb, #34d399 30%, var(--border));
+    --loopx-running: #60a5fa;
+  }
+}
+.goal-reader-tools, .managed-thread-header-tools { align-items: center; gap: 4px; }
+.managed-thread-header-tools { display: flex; flex: none; }
+.managed-thread-header-tools:empty { display: none; }
+.managed-header-autocontinue {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 30px; padding: 4px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill); background: color-mix(in srgb, var(--surface-2) 62%, transparent);
+  color: var(--muted); font: inherit; font-size: 11px; font-weight: 620; line-height: 1;
+  white-space: nowrap; cursor: pointer;
+  transition: background .16s ease, color .16s ease, border-color .16s ease, transform .12s ease;
+}
+.managed-header-autocontinue:hover:not(:disabled) { transform: translateY(-1px); color: var(--text); }
+.managed-header-autocontinue:active:not(:disabled) { transform: scale(.975); }
+.managed-header-autocontinue:focus-visible { outline: 2px solid var(--loopx-running); outline-offset: 2px; }
+.managed-header-autocontinue:disabled { opacity: .58; cursor: default; }
+.managed-header-autocontinue.is-autocontinue {
+  color: var(--loopx-autocontinue); background: var(--loopx-autocontinue-bg);
+  border-color: var(--loopx-autocontinue-border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface) 45%, transparent);
+}
+.managed-header-autocontinue.is-running {
+  color: var(--loopx-running); background: color-mix(in srgb, var(--loopx-running) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--loopx-running) 26%, var(--border));
+}
+.managed-header-auto-infinity { font-size: 15px; font-weight: 700; line-height: 1; }
+.managed-header-auto-pulse {
+  width: 5px; height: 5px; flex: none; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--loopx-running) 13%, transparent);
+  animation: managed-auto-pulse 1.55s ease-in-out infinite;
+}
+@keyframes managed-auto-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .42; } }
+
+.thread-row-loop.is-autocontinue {
+  width: 12px; height: 14px; color: var(--loopx-autocontinue);
+  font-size: 15px; font-weight: 700; line-height: 1; opacity: 1;
+}
+.thread-note.is-autocontinue, .wb-dispatch-state.is-autocontinue {
+  color: var(--loopx-autocontinue); font-weight: 620;
+}
+.wb-managed-chip.is-autocontinue {
+  color: var(--loopx-autocontinue); background: var(--loopx-autocontinue-bg);
+  border-color: var(--loopx-autocontinue-border);
+}
+.loop-goal-autocontinue {
+  flex: none; margin-inline-start: 2px; color: var(--loopx-autocontinue);
+  font-size: 13px; font-weight: 700; line-height: 1;
+}
+.loop-goal-autocontinue[hidden] { display: none; }
+@media (max-width: 640px) {
+  .managed-header-autocontinue { min-height: 29px; padding: 4px 8px; gap: 4px; font-size: 10.5px; }
+  .managed-header-auto-infinity { font-size: 14px; }
+  .goal-reader-tools { gap: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .managed-header-auto-pulse { animation: none; }
+  .managed-header-autocontinue:hover:not(:disabled) { transform: none; }
+}

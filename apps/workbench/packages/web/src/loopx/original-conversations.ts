@@ -186,6 +186,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     ...(row.managed_permission != null && { requiredMode: observedPermission(row) }),
     activeTurnId: typeof row.active_turn_id === 'string' && row.active_turn_id.trim() ? row.active_turn_id.trim() : null,
     status: typeof row.status === 'string' ? row.status : null,
+    ...(row.continue_goal === true ? { continueGoal: true } : {}),
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
     ...(validSubscriptionSlot(row.subscription_slot)
@@ -242,7 +243,6 @@ export async function readManagedDirectory(
   const rows = result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
     const parsed = parseOriginalRow(row, goalId, agentId, instance);
-    if (sessionId && sessionId === parsed.sessionId && row.continue_goal === true) parsed.continueGoal = true;
     const permission = row.managed_permission;
     if (sessionId && sessionId === parsed.sessionId && object(permission)
       && permission.required_mode === 'unrestricted_explicit') {
@@ -270,6 +270,7 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
 export async function managedSidebarSessions(
   goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
+  onObserved?: (sessions: OriginalConversation[]) => void,
 ) {
   // A member can exhaust its own request, never the time budget of a sibling.
   const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
@@ -281,13 +282,14 @@ export async function managedSidebarSessions(
   for (const item of index.sessions) {
     if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
         || (members && !members.includes(item.managed_agent_id))
-        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);
     candidates.set(item.managed_agent_id, ids);
   }
   const rows: OriginalConversation[] = [];
+  const observed: OriginalConversation[] = [];
   for (const [agentId, ids] of candidates) {
     signal.throwIfAborted();
     const request = requestSignal();
@@ -296,9 +298,14 @@ export async function managedSidebarSessions(
     if (request.aborted) continue;
     const verified = current.filter(row => ids.delete(row.sessionId));
     if (!verified.length) continue;
-    rows.push(...verified);
+    observed.push(...verified);
+    // Bound threads stay single rows in the tree, but their Core continuation
+    // state still has to be observable for the leaf and Goal-level indicators.
+    rows.push(...verified.filter(row => !bound.has(row.sessionId)));
+    onObserved?.(observed.slice());
     onVerified?.(rows.slice());
   }
+  if (!observed.length) onObserved?.([]);
   return rows;
 }
 

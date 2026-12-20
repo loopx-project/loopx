@@ -5,6 +5,7 @@ import {
   OriginalTaskDeclined,
   formatManagedOriginalLabel,
   originalConversations, managedSidebarSessions,
+  readManagedDirectory,
   originalHistory,
   probeOriginalConversations,
   readOriginalHistory,
@@ -51,6 +52,21 @@ test('selecting a sibling verifies its registration and requests only its histor
   assert.deepEqual((await originalHistory(target, undefined, signal)).map(row => row.text), ['Only the selected history']);
   assert.deepEqual(reads, ['/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer&session_id=second',
     '/api/loopx/api/chat/sessions/second']);
+});
+
+test('the managed directory preserves continue_goal on every row, not only the selected session', async t => {
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ...directory,
+    sessions: [
+      { ...session, session_id: 'auto', continue_goal: true },
+      { ...session, session_id: 'paused', continue_goal: false },
+      { ...session, session_id: 'legacy' },
+    ],
+  }));
+  const { rows } = await readManagedDirectory('goal', 'writer', undefined, signal);
+  assert.deepEqual(rows.map(row => [row.sessionId, row.continueGoal]), [
+    ['auto', true], ['paused', undefined], ['legacy', undefined],
+  ]);
 });
 
 test('an older Core can reject the selector, but access errors do not widen the directory request', async t => {
@@ -1038,6 +1054,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   let failNextAdvance = false;
   const encoder = new TextEncoder();
   const posts: { url: string; body: Record<string, unknown> }[] = [];
+  const continued: Array<{ sessionId: string; continueGoal: boolean }> = [];
 
   const liveSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
   const doneSession = { ...session, updated_at: '2026-12-08T10:01:00Z', transcript_revision: 'rev2' };
@@ -1133,6 +1150,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
       token: 'tok',
       directReader: true,
       active: true,
+      onContinueGoalChanged: (sessionId, continueGoal) => continued.push({ sessionId, continueGoal }),
     }));
     await flush();
     await flush();
@@ -1155,13 +1173,24 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(routeTags), /group_a/);
   assert.match(textOf(routeTags), /group_b/);
   const toggleBtn = () => ui.root.findByProps({ 'data-managed-continue': 'true' });
+  const headerBtn = () => ui.root.findByProps({ 'data-managed-header-autocontinue': 'true' });
   assert.equal(toggleBtn().props['aria-checked'], true);
+  assert.equal(headerBtn().props['aria-checked'], true);
+  assert.match(String(headerBtn().props.className), /is-autocontinue/);
+  continued.length = 0;
 
   // Toggle auto-continue OFF then ON: preserves reply_routes ['group_a', 'group_b'].
   await act(async () => { toggleBtn().props.onClick(); await flush(); });
   assert.equal(toggleBtn().props['aria-checked'], false);
-  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(headerBtn().props['aria-checked'], false);
+  assert.match(String(headerBtn().props.className), /is-paused/);
+  await act(async () => { headerBtn().props.onClick(); await flush(); });
   assert.equal(toggleBtn().props['aria-checked'], true);
+  assert.equal(headerBtn().props['aria-checked'], true);
+  assert.deepEqual(continued, [
+    { sessionId: 'second', continueGoal: false },
+    { sessionId: 'second', continueGoal: true },
+  ]);
   const reenablePost = posts.at(-1)!;
   assert.deepEqual(reenablePost.body, { agent_id: 'writer', continue_goal: true, reply_routes: ['group_a', 'group_b'] });
 
@@ -1770,8 +1799,11 @@ test('the sidebar projects only verified unrepresented receivers and reads no tr
     requests.push(url);
     return Response.json(requests.length === 1 ? index : directory);
   });
-  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], new Set(['first']), 'owner', signal);
+  const observed: string[][] = [];
+  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], new Set(['first']), 'owner', signal,
+    undefined, sessions => observed.push(sessions.map(row => row.sessionId)));
   assert.deepEqual(rows.map(row => [row.sessionId, row.agentId, row.instance]), [['second', 'writer', 'lifetime']]);
+  assert.deepEqual(observed.at(-1), ['first', 'second'], 'bound rows provide continuation state without becoming duplicate leaves');
   assert.deepEqual(requests, ['/api/loopx/api/chat/sessions?goal_id=goal',
     '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer']);
 });
@@ -1830,8 +1862,10 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
     ] });
   });
   const board = parseLoopxStatus({ run_history: { goals: [{ id: 'goal', coordination: { registered_agents: [] } }] } });
+  let sidebarDirectory!: NonNullable<ReturnType<typeof useManagedSidebar>>;
   function List({ token, loaded }: { token?: string; loaded?: boolean }) {
     const originals = useManagedSidebar(token, loaded ? board.goals : undefined, []);
+    if (originals) sidebarDirectory = originals;
     return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
   }
   let ui!: ReturnType<typeof create>;
@@ -1840,6 +1874,10 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
   assert.equal(requests.length, 0);
   await act(async () => ui.update(React.createElement(List, { token: 'owner' })));
   assert.deepEqual(ui.root.findByType('ol').children, ['second']);
+  await act(async () => { sidebarDirectory.updateContinueGoal('second', true); });
+  assert.equal(sidebarDirectory.sessionById.get('second')?.continueGoal, true);
+  await act(async () => { sidebarDirectory.updateContinueGoal('second', false); });
+  assert.equal(sidebarDirectory.sessionById.get('second')?.continueGoal, false);
   assert.ok(requests.every(url => !/(deleted|linked|stopped|session_id=)/.test(url)));
   await act(async () => ui.update(React.createElement(List, { token: 'owner', loaded: true })));
   assert.deepEqual(ui.root.findByType('ol').children, []);

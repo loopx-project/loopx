@@ -43,6 +43,7 @@ export interface GoalDetailPanelProps extends GoalConversationActions, GoalDispa
   onBack?: () => void;
   onBrowseFiles: (threadId: string) => void;
   onOpenManagedSession?: () => void;
+  onContinueGoalChanged?: (sessionId: string, continueGoal: boolean) => void;
   onChanged: () => void;
 }
 
@@ -81,6 +82,7 @@ export function GoalDetailPanel({
   onBrowseFiles,
   onOpenConversation,
   onOpenManagedSession,
+  onContinueGoalChanged,
   onChanged,
 }: GoalDetailPanelProps) {
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
@@ -233,6 +235,7 @@ export function GoalDetailPanel({
                 cadenceThreadId={cadenceThreadId}
                 onOpenCadenceThread={onOpenCadenceThread}
                 headerSlot={goalTools}
+                onContinueGoalChanged={onContinueGoalChanged}
                 onRenameGoal={missing ? undefined : onRenameGoal}
                 surfaceApi={surfaceApi}
                 surfaceEvent={surfaceEvent}

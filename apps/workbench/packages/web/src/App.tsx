@@ -1217,6 +1217,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     : null;
   const onGoals = view === 'goals' && !selectedId && !readerGoalId && goalReaderAvailable;
   const [goalTools, setGoalTools] = useState<HTMLDivElement | null>(null);
+  const [threadManagedTools, setThreadManagedTools] = useState<HTMLDivElement | null>(null);
   const readerGoal = readerGoalId ? loopxStatus?.goals.find(goal => goal.goalId === readerGoalId) : undefined;
   const inGoalSteward = Boolean(readerGoalId && goalRequest?.section === 'steward');
   const goalDraft = inGoalSteward && goalRequest?.stewardDraft?.hostId === hostId ? goalRequest.stewardDraft : undefined;
@@ -4406,7 +4407,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             pending: loopxRead.loading && !loopxStatus,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
-            selectedGoalId: readerGoalId, originals,
+            selectedGoalId: readerGoalId, originals, managedSessions: originals?.sessionById,
             selectedOriginal: goalRequest?.section === 'conversations' ? goalRequest.original?.sessionId : undefined,
             openOriginal: original => openGoalDetailReader(original.goalId, 'conversations', { original }),
             openPage: openGoalsPage,
@@ -4665,6 +4666,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               : null;
             return (
             <div className={`topbar-actions${onSteward ? ' steward-actions' : ''}`}>
+              <div className="managed-thread-header-tools" ref={setThreadManagedTools} />
               {selectedBoundGoalId && goalReaderAvailable && (
                 <button
                   type="button"
@@ -4985,7 +4987,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 hostSubagents={hostSubagentsByGoal.get(readerGoalId)} onOpenThread={pick} onOpenSubagent={openSubagentPeek} token={token} onOpenTaskSession={openTaskConversation} />}
               {loopxRead.failure && <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>}
               {openingOriginal ? <OriginalConversations original={openingOriginal} agents={[openingOriginal.agentId]}
-                token={token} goalId={readerGoalId} goalStopped />
+                token={token} goalId={readerGoalId} goalStopped headerSlot={goalTools}
+                onContinueGoalChanged={originals?.updateContinueGoal} />
                 : loopxRead.failure ? null
                 : update?.goalId && startupPending.current && authKindRead.loading ? <p role="status">{t('common.loading')}</p>
                 : !readerGoal ? <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>
@@ -4998,7 +5001,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                     section={goalRequest?.section ?? null}
                     agents={sidebarAgents} onNewConversation={newConversation(readerGoal)}
                     onSelectConversation={thread => openGoalBoundThread(readerGoalId, thread)}
-                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
+                    directReader readOnlySession={readOnlySession} headerSlot={goalTools} onContinueGoalChanged={originals?.updateContinueGoal} onRenameGoal={openRenameGoal} onChanged={goalsChanged} goalTurns={goalTurns}
                     onAskSteward={draft => openGoalDetailReader(readerGoalId, 'steward', { stewardDraft: { hostId, text: draft } })}
                     cadenceThreadId={goalRequest?.cadenceContext?.api === api ? goalRequest.cadenceContext.threadId : undefined}
                     onOpenCadenceThread={thread => openCadenceThread(readerGoalId, thread)}
@@ -5046,9 +5049,11 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
-          {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver} />}
+          {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
+            headerSlot={threadManagedTools} onContinueGoalChanged={originals?.updateContinueGoal} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
+              headerSlot={threadManagedTools} onContinueGoalChanged={originals?.updateContinueGoal}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined} />
           </div>}
@@ -5697,6 +5702,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   }
                 : undefined
             }
+            onContinueGoalChanged={originals?.updateContinueGoal}
             onChanged={goalsChanged}
           />
           </GoalItemActions.Provider>

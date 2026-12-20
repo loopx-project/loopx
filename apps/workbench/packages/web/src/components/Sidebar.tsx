@@ -89,6 +89,8 @@ interface Props {
     active?: boolean;
     selectedGoalId?: string | null;
     originals?: ReadonlyMap<string, readonly SidebarOriginal[]>;
+    /** Core state for bound sessions whose single visible row is a local thread. */
+    managedSessions?: ReadonlyMap<string, SidebarOriginal>;
     selectedOriginal?: string;
     openOriginal?: (row: SidebarOriginal) => void;
     goals: readonly (Pick<LoopxGoal, 'goalId' | 'title' | 'activationState' | 'registeredAgents' | 'hostTurns' | 'subagentActivity' | 'hostWorkerObservations'> & { status?: string | null })[];
@@ -526,14 +528,19 @@ export function Sidebar({
     const handoff = thread.loopx?.handoff;
     const launch = thread.loopx?.managedLaunch;
     const managed = handoff ? handoff.phase === 'completed' : launch?.confirmed === true && !!launch.sessionId;
+    const managedSessionId = handoff?.sessionId ?? launch?.sessionId;
+    const managedSession = managedSessionId ? directory?.managedSessions?.get(managedSessionId) : undefined;
+    const managedContinue = managedSession?.continueGoal === true;
     const detail = query && !managed ? preview : null;
     const back = snoozed(thread);
     const parentDone = Boolean(thread.doneAt) && !inDone;
     const loopRow = isLoopxRow(thread);
     const childList = loopRow ? (dispatchedChildren?.get(thread.id) ?? []) : [];
     const isWaiting = mark === 'waiting' || childList.some((c) => c.waiting);
-    const isRunning = !isWaiting && (thread.status === 'running' || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
+    const isRunning = !isWaiting && (thread.status === 'running' || Boolean(managedSession?.activeTurnId)
+      || runningHostThreads.has(thread.id) || childList.some((c) => c.status === 'running'));
     const dotTone = isWaiting ? 'waiting' : mark === 'error' ? 'error' : isRunning ? 'running' : 'idle';
+    const showAutoContinue = managed && managedContinue && !isRunning && !isWaiting;
     const rightMeta = offline ? (
       <span className="thread-status-tag is-muted">{offline}</span>
     ) : isWaiting ? (
@@ -553,6 +560,9 @@ export function Sidebar({
     <div
       key={thread.id}
       data-thread-id={thread.id}
+      data-managed-session={managed ? managedSessionId : undefined}
+      data-continue-goal={managed ? (managedContinue ? 'true' : 'false') : undefined}
+      data-loop-state={managed ? (isWaiting ? 'waiting' : isRunning ? 'running' : showAutoContinue ? 'autocontinue' : 'paused') : undefined}
       className={`thread-row${thread.id === selectedId ? ' active' : ''}${mark === 'unread' || isWaiting ? ' attention' : ''}`}
       onContextMenu={(e) => {
         e.preventDefault();
@@ -565,6 +575,8 @@ export function Sidebar({
           <span className="thread-head">
             {loopRow && (dotTone === 'running' || dotTone === 'waiting') ? (
               <span className={`thread-row-loop is-${dotTone}`} aria-hidden="true"><LooMark size={10} /></span>
+            ) : showAutoContinue ? (
+              <span className="thread-row-loop is-autocontinue" aria-hidden="true">∞</span>
             ) : (
               <span className={`thread-row-dot is-${dotTone}`} aria-hidden="true" />
             )}
@@ -572,7 +584,9 @@ export function Sidebar({
             {parentDone && <span className="thread-note parent-done">{t('sidebar.parentDone')}</span>}
             {flat && on?.label && <span className="thread-host" title={on.label}>{on.label}</span>}
             {handoff || managed
-              ? <span className="thread-note">{t(managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}</span>
+              ? <span className={`thread-note${showAutoContinue ? ' is-autocontinue' : ''}`}>
+                {t(showAutoContinue ? 'sidebar.autoContinueShort' : managed ? 'loopx.handoff.managed' : 'loopx.handoff.incomplete')}
+              </span>
               : flat && !byGoal && <span className="thread-dir">{folderName(projectDir(thread).cwd)}</span>}
           </span>
           {detail && <span className="thread-preview">{detail}</span>}
@@ -1082,7 +1096,13 @@ export function Sidebar({
       }
       unmountedDispatches.push(entry);
     }
-    const running = !mergedModel && (allOriginals.some(row => row.activeTurnId) || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
+    const observedGoalSessions = [...(directory?.managedSessions?.values() ?? [])]
+      .filter(row => row.goalId === group.goalId);
+    const goalAutoContinue = allOriginals.some(row => row.continueGoal === true)
+      || observedGoalSessions.some(row => row.continueGoal === true);
+    const running = !mergedModel && (allOriginals.some(row => row.activeTurnId)
+      || observedGoalSessions.some(row => row.activeTurnId)
+      || dispatchSummary?.liveCount || groupThreads.some(th => th.status === 'running'));
     const open = isOpen(group.key);
     const active = group.available && directory?.selectedGoalId === group.goalId && !directory?.selectedSubagentId;
     const need = !mergedModel && needsYouGoals.has(group.goalId) && !group.items.every(item => item.thread.loopxInfo?.missing);
@@ -1098,7 +1118,8 @@ export function Sidebar({
       : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
     const renameReason = reason ?? (!onRenameGoal ? t('sidebar.goalReadOnly') : undefined);
     return (
-      <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}>
+      <section key={group.key} className="thread-group loop-goal" aria-label={title} data-loop-goal={group.goalId}
+        data-goal-autocontinue={goalAutoContinue ? 'true' : undefined}>
         <div className="loop-goal-heading">
           <button className="loop-goal-toggle" type="button" aria-expanded={open}
             aria-label={t(open ? 'sidebar.collapseGoal' : 'sidebar.expandGoal', title)} onClick={() => toggle(group.key)}>
@@ -1110,6 +1131,9 @@ export function Sidebar({
             <span>{title}</span>
             {need && <span className="sidebar-ws-dot is-waiting" role="img" aria-label={t('sidebar.statusGroup.need')} />}
             {!need && !!running && <span className="sidebar-ws-dot is-running" role="img" aria-label={t('status.running')} />}
+            {goalAutoContinue && <span className="loop-goal-autocontinue" data-goal-autocontinue-badge="true"
+              hidden={Boolean(need || running)} role="img" aria-label={t('sidebar.autoContinueGroup')}
+              title={t('sidebar.autoContinueGroup')}>∞</span>}
             <span className="loop-goal-count">{group.items.length + sidebarOriginals.length}</span>
           </button>
           {!compact && directory && !group.hostId && !hostId && (
@@ -1197,17 +1221,23 @@ export function Sidebar({
             return <>
               {sidebarOriginals.map(row => {
                 const nestedChildren = (!query || byGoal) ? subagentsByOriginalSession.get(row.sessionId) : undefined;
+                const originalRunning = Boolean(row.activeTurnId);
+                const originalAutoContinue = !originalRunning && row.continueGoal === true;
+                const originalState = originalRunning ? 'running' : originalAutoContinue ? 'autocontinue' : 'paused';
                 return <Fragment key={row.sessionId}>
                   <button type="button" className="loop-goal-dispatch-row"
                     data-testid="sidebar-original-row"
+                    data-managed-session={row.sessionId}
+                    data-continue-goal={row.continueGoal === true ? 'true' : 'false'}
+                    data-loop-state={originalState}
                     data-agent-id={row.agentId}
                     aria-current={directory?.selectedOriginal === row.sessionId ? 'page' : undefined}
                     title={[row.agentId, row.executorId, row.modelId].filter(Boolean).join(' · ')}
                     onClick={() => directory?.openOriginal?.(row)}>
-                    <span className={`wb-managed-chip${row.activeTurnId ? ' is-live' : ''}`} aria-hidden="true">∞</span>
+                    <span className={`wb-managed-chip${originalRunning ? ' is-live' : ''}${originalAutoContinue ? ' is-autocontinue' : ''}`} aria-hidden="true">∞</span>
                     <span className="wb-dispatch-name">{formatManagedOriginalLabel(row, agents)}</span>
-                    <span className={`wb-dispatch-state${row.activeTurnId ? ' is-live' : ''}`}>
-                      {t(row.activeTurnId ? 'status.running' : 'loopx.handoff.managed')}
+                    <span className={`wb-dispatch-state${originalRunning ? ' is-live' : ''}${originalAutoContinue ? ' is-autocontinue' : ''}`}>
+                      {t(originalRunning ? 'status.running' : originalAutoContinue ? 'sidebar.autoContinueShort' : 'loopx.handoff.managed')}
                     </span>
                   </button>
                   {nestedChildren && nestedChildren.length > 0 && (

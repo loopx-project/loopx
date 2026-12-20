@@ -424,10 +424,36 @@ type ReceiverAccess = {
   replySlot?: HTMLDivElement | null;
 };
 
+type ManagedHeaderAccess = {
+  headerSlot?: HTMLElement | null;
+  onContinueGoalChanged?: (sessionId: string, continueGoal: boolean) => void;
+};
+
 const isLinked = (access?: ReceiverAccess) => Boolean(access?.readOnly || access?.operatorLinkId);
 
+function HeaderAutoContinue({ checked, running, busy, onToggle }: {
+  checked: boolean; running: boolean; busy: boolean; onToggle: () => void;
+}) {
+  const label = running && !checked
+    ? t('loopx.original.headerRunning')
+    : checked ? t('loopx.original.autoContinue') : t('loopx.original.headerPaused');
+  const action = checked ? t('loopx.original.disableAutoContinue') : t('loopx.original.enableAutoContinue');
+  const state = running ? 'running' : checked ? 'autocontinue' : 'paused';
+  return <button type="button" role="switch" aria-checked={checked} aria-busy={busy || undefined}
+    aria-label={`${label} · ${action}`} title={action} disabled={busy}
+    className={`managed-header-autocontinue is-${state}`}
+    data-managed-header-autocontinue="true"
+    data-continue-goal={checked ? 'true' : 'false'}
+    data-managed-state={state}
+    onClick={onToggle}>
+    {running && <span className="managed-header-auto-pulse" aria-hidden="true" />}
+    <span className="managed-header-auto-infinity" aria-hidden="true">∞</span>
+    <span className="managed-header-auto-label">{label}</span>
+  </button>;
+}
+
 function AgentConversations({
-  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null,
+  handoffs, initial, restoreKey, onOpened, source, goalId, agentId, token, binding, directReader, access, goalStopped = false, active = true, externalThreads = [], initialLaunch = null, headerSlot, onContinueGoalChanged,
 }: {
   handoffs?: AgentHandoff[];
   initial?: OriginalConversation;
@@ -444,7 +470,7 @@ function AgentConversations({
   token?: string;
   externalThreads?: HostTurnThread[];
   initialLaunch?: InitialAgentLaunch | null;
-}) {
+} & ManagedHeaderAccess) {
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
   const handedOff = useRef<OriginalConversation | null>(null);
@@ -506,6 +532,8 @@ function AgentConversations({
     : null;
   const activeRef = useRef(active);
   activeRef.current = active;
+  const continueGoalChangedRef = useRef(onContinueGoalChanged);
+  continueGoalChangedRef.current = onContinueGoalChanged;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
   activeTurnRef.current = activeTurn;
   const activeTurnId = activeTurn?.turnId;
@@ -842,6 +870,7 @@ function AgentConversations({
         const next = await inspectManagedTurn(selected, token, ctrl.signal);
         if (ctrl.signal.aborted) return;
         setControl(next);
+        if (next) continueGoalChangedRef.current?.(selected.sessionId, next.continueGoal);
         if (next?.continueGoal) {
           setStartContinueError(curr => (curr && curr.sessionId === selected.sessionId && !curr.requiresReview ? null : curr));
         }
@@ -998,6 +1027,7 @@ function AgentConversations({
         replyRoute: updated.replyRoute,
         replyRoutes: updated.replyRoutes,
       }));
+      continueGoalChangedRef.current?.(sessionId, updated.continueGoal);
     } catch (cause) {
       if (!signal.aborted && actionGenRef.current === gen) {
         setControlError({
@@ -1322,7 +1352,12 @@ function AgentConversations({
       />
     }
   </>;
+  const headerAutoContinue = active && view.kind === 'history' && selected && canManage && control ? (
+    <HeaderAutoContinue checked={control.continueGoal} running={Boolean(activeTurn)} busy={controlBusy}
+      onToggle={() => void handleToggleContinue()} />
+  ) : null;
   return <div className="goal-files-reader">
+    {headerSlot && headerAutoContinue ? createPortal(headerAutoContinue, headerSlot) : headerAutoContinue}
     {executorHandoff.reviewDialog && (typeof document !== 'undefined' && document.body
       ? createPortal(executorHandoff.reviewDialog, document.body)
       : executorHandoff.reviewDialog)}
@@ -1436,7 +1471,7 @@ function AgentConversations({
 }
 
 // If Core lost the first reply, expose its session chooser without automatically resubmitting.
-export function LaunchedConversation({ binding, token, active, onOpened, ...access }: ReceiverAccess & {
+export function LaunchedConversation({ binding, token, active, onOpened, headerSlot, onContinueGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   binding: GoalBinding; token: string; active: boolean;
 }) {
@@ -1445,12 +1480,13 @@ export function LaunchedConversation({ binding, token, active, onOpened, ...acce
   if (!agentId || isLinked(access) && !sessionId?.trim()) return null;
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, instance, agentId, sessionId])} binding={binding} access={access} directReader active={active} goalId={goalId} agentId={agentId} token={token}
+      headerSlot={headerSlot} onContinueGoalChanged={onContinueGoalChanged}
       initial={sessionId ? { goalId, agentId, instance, sessionId, updatedAt: null } : undefined} />
   </section>;
 }
 
 /** A completed handoff opens the exact Core session in its existing thread slot. */
-export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, ...access }: ReceiverAccess & {
+export function ManagedConversation({ handoff, threadId, token, active, onOpened, onSource, headerSlot, onContinueGoalChanged, ...access }: ReceiverAccess & ManagedHeaderAccess & {
   onOpened?: () => void;
   threadId?: string;
   handoff: AgentHandoff; token: string; active: boolean; onSource?: () => void;
@@ -1476,11 +1512,12 @@ export function ManagedConversation({ handoff, threadId, token, active, onOpened
   const initial = { goalId, agentId, instance: goalInstanceId, sessionId: handoff.sessionId, updatedAt: null };
   return <section className="thread attached-history" aria-label={t('loopx.handoff.managed')}>
     <AgentConversations onOpened={onOpened} key={JSON.stringify([goalId, goalInstanceId, agentId, handoff.sessionId])} initial={initial} access={access} source={{ cadence: linked ? null : cadence, onSource }} handoffs={[handoff]} directReader active={active}
+      headerSlot={headerSlot} onContinueGoalChanged={onContinueGoalChanged}
       goalId={goalId} agentId={agentId} token={token} />
   </section>;
 }
 
-export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void }) {
+export function OriginalConversations({ original, handoffs, goalId, agents, token, binding, directReader, active = true, hostTurns, goalStopped = false, onAgentsChanged, headerSlot, onContinueGoalChanged }: { original?: OriginalConversation; handoffs?: AgentHandoff[]; directReader?: boolean; active?: boolean; binding?: GoalBinding | null; goalId: string; agents?: string[]; token?: string; hostTurns?: HostTurnObservation | null; goalStopped?: boolean; onAgentsChanged?: () => void } & ManagedHeaderAccess) {
   const [selection, setSelection] = useState<{ original?: OriginalConversation; id: string } | null>(null);
   const navigation = useContext(VisibleOriginal);
   const [restore, setRestore] = useState(() => directReader && active && !original && navigation?.pending.current
@@ -1772,6 +1809,7 @@ export function OriginalConversations({ original, handoffs, goalId, agents, toke
       restoreKey={!selection && !original ? restore?.key : undefined}
       key={JSON.stringify([host, goalId, binding?.goalInstanceId, agent, token, original?.sessionId])}
       handoffs={handoffs} directReader={directReader} goalStopped={goalStopped} active={active} binding={binding}
+      headerSlot={headerSlot} onContinueGoalChanged={onContinueGoalChanged}
       goalId={goalId} agentId={agent} token={token} externalThreads={externalThreads} initialLaunch={initialLaunch} />}
   </>;
 }
