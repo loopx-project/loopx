@@ -1053,6 +1053,9 @@ export interface Schedule {
   description: string;
   nextRunAt: string | null;
   lastRun: ScheduleRun | null;
+  /** A later skip may be the latest receipt while a previous run is still active. */
+  activeRun?: ScheduleRun | null;
+  reachedLimit?: 'maxRuns' | 'endAt' | null;
   /** Why this cannot run as-is: a broken expression, a gone agent, a gone thread. */
   problem: string | null;
   createdAt: string;

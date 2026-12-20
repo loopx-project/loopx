@@ -11760,7 +11760,6 @@ div.file-card:hover { background: var(--surface); }
 
 .sched-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .sched-card { display: flex; align-items: center; gap: 6px; padding: 10px 8px 10px 2px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); }
-.sched-card.off .sched-open { opacity: 0.55; }
 .sched-main { flex: 1; min-width: 0; }
 .sched-open { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 8px 10px; border: 0; background: none; font: inherit; text-align: left; border-radius: var(--radius-sm); cursor: pointer; }
 .sched-open:hover { background: var(--hover); }
@@ -11768,7 +11767,8 @@ div.file-card:hover { background: var(--surface); }
 .sched-freq { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
 .sched-freq .agent-mark { flex: none; color: var(--muted); }
 .sched-agent-name { flex: none; }
-.sched-meta { font-size: 12px; color: var(--faint); }
+.sched-meta { font-size: 12px; color: var(--text); text-wrap: balance; word-break: keep-all; overflow-wrap: anywhere; }
+.sched-main > .link { min-height: 44px; padding: 8px 10px; }
 .sched-problem { font-size: 12px; color: var(--warn); }
 .sched-side { display: flex; align-items: center; gap: 6px; padding-right: 6px; flex: none; }
 
@@ -11832,7 +11832,6 @@ div.file-card:hover { background: var(--surface); }
   .sched-page { padding: 20px 14px 48px; }
   .sched-head { flex-direction: column; }
   .sched-card { padding: 8px 6px 8px 0; }
-  .sched-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* Usage and runtime diagnostics are a document-style page, not a floating panel. */
@@ -15665,7 +15664,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .sched-index .sched-sub { display: none; }
 .sched-index .sched-head > button { margin-top: 16px; }
 .sched-filters { display: flex; gap: 4px; margin: 8px 0 22px; }
-.sched-filters button { flex: 1; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
+.sched-filters button { flex: 1 1 auto; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
 .sched-filters button[aria-pressed='true'] { background: var(--active); color: var(--text); }
 .sched-layout .sched-card { flex-wrap: wrap; padding: 12px; margin-bottom: 10px; border-radius: var(--radius-lg); background: var(--surface); }
 .sched-layout .sched-card.selected { border-color: var(--border-strong); background: var(--active); }
