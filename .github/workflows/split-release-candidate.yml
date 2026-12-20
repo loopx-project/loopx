@@ -198,6 +198,8 @@ jobs:
           if payload.get("read_boundary", {}).get("release_mutation_invoked"):
               raise SystemExit("Release qualification refusal mutated the release")
           PY
+          "$install_dir/bin/loopx" --help > /dev/null
+          "$install_dir/bin/loopx" --version > /dev/null
       - name: Save the verified split candidate for review
         uses: actions/upload-artifact@v7
         with:

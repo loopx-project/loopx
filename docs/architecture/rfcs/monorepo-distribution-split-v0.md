@@ -963,10 +963,11 @@ repeated effects.
 
 The metapackage installation step verifies the compatibility CLI: `loopx canary
 release-qualification` is present and refuses an unreadable manifest without
-invoking release mutation. These qualify deterministic Core first-task/recovery,
-minimal off-state, Standard and Workspace installation journeys on a split
-candidate; mid-turn native interruption, real-model Sessions, full R1, full R2
-and public release remain open.
+invoking release mutation, and the installed `loopx` entrypoint serves `--help`
+and `--version`. These qualify deterministic Core first-task/recovery, minimal
+off-state, Standard and Workspace installation journeys on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1, full R2 and public
+release remain open.
 
 ## 10. Operational contract
 
