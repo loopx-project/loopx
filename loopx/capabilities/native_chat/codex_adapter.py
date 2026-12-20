@@ -1285,11 +1285,12 @@ class CodexAppServerAdapter:
 
     def start_native_task_turn(
         self, message: str, event_sink: EventSink | None, policy: JsonDict, *,
+        attachments: list[JsonDict] | None = None,
         on_usage_observed: Callable[[JsonMap], None] | None = None,
         on_task_completed: Callable[[str, JsonMap | None], None] | None = None,
     ) -> JsonDict:
         """Transport one Core-admitted Task through its existing launch fence."""
-        return self.session.send(message, on_event=event_sink, _native_task=True,
+        return self.session.send(message, attachments=attachments or None, on_event=event_sink, _native_task=True,
                                  sandbox_policy=deepcopy(policy), turn_start_guard=self.session._launch_guard,
                                  on_usage_observed=on_usage_observed,
                                  on_task_completed=on_task_completed)

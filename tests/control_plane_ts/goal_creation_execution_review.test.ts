@@ -43,6 +43,8 @@ test("a named member is confined to host-owned creation with no competing execut
     permission: "workspace_write_on_confirmation", heartbeat: {enabled: false}};
   assert.deepEqual(normalizeGoalCreationExecution(host),
     {managed_agent_id: "cart-reviewer", permission: host.permission});
+  assert.deepEqual(normalizeGoalCreationExecution({...host, agent_id: "codex", permission: "read_only"}),
+    {managed_agent_id: "cart-reviewer", permission: "read_only"});
   assert.equal(goalCreationExecutionReview(host)?.requested, false);
   for (const changed of [{agent_id: ""}, {open_session: true}, {permission: "read_only"}, {native_token_budget: 1},
     {heartbeat: {enabled: true}}, {start_execution: true}, {managed_agent_id: null}, {managed_agent_id: "Bad Member"},

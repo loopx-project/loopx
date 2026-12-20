@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { Api } from '../src/api';
-import { canContinueLaunch, canContinueLaunchPermission, isReviewedLaunchLimits } from '../src/loopx/launch';
+import { canLaunchManagedGoal, canLaunchManagedGoalPermission, launchGoalCapability, uploadLaunchFiles, type GoalAgentCapability } from '../src/loopx/launch';
 import { setLocale, t } from '../src/i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from '../src/loopx/discovery';
 import { goalDraftInput, type GoalDraftInput, type GoalDraftResult } from '../src/loopx/goal-draft';
@@ -106,10 +106,19 @@ function core(draft: (input: unknown) => Promise<GoalDraftResult> | GoalDraftRes
   const calls: Array<{ url: string; body: Record<string, unknown> | undefined }> = [];
   let schedule: Record<string, unknown>;
   const fetch_ = async (input: unknown, init?: RequestInit) => {
-    const url = String(input), body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
     calls.push({ url, body });
+    if (url.includes('/api/loopx/launch/uploads/')) return Response.json({ id: 'staged-media-1' });
     if (url.endsWith('/api/loopx/goal-draft')) return Response.json(await draft(body));
-    if (url.endsWith('/launch/preview')) return Response.json({ executionOwner: body?.executionOwner, proposalId: `proposal-${String(body?.objective).length}`, title: `Title: ${String(body?.title)}` });
+    if (url.endsWith('/launch/preview')) {
+      return Response.json({
+        executionOwner: body?.executionOwner ?? 'core_turn',
+        ...(body?.continueGoal === false ? { continueGoal: false } : {}),
+        proposalId: `proposal-${String(body?.objective).length}`,
+        title: `Title: ${String(body?.title)}`,
+      });
+    }
     if (url.endsWith('/launch/apply')) return options.apply === 'denied' ? Response.json({ error: 'Apply denied' }, { status: 403 }) : Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
     if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default' });
     if (url.endsWith('/api/schedules')) {
@@ -140,8 +149,26 @@ test('one click asks the model first, then creates the Goal with its texts and i
   assert.equal(created.scheduleError, undefined);
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/goal-draft', '/api/loopx/launch/preview', '/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test']);
   assert.deepEqual(h.drafts()[0], goalDraftInput(candidate, '/draft'));
-  assert.deepEqual(h.calls[1].body, { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only', objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' });
-  assert.deepEqual(h.calls[2].body, { proposalId: 'proposal-34', agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high' });
+  assert.deepEqual(h.calls[1].body, {
+    agent: 'draft-agent',
+    cwd: '/candidate-workspace',
+    permission: 'read_only',
+    executionOwner: 'core_turn',
+    continueGoal: false,
+    objective: 'Concrete objective for the project',
+    title: 'Synthetic launch task',
+    completion: 'Concrete completion',
+    boundary: 'Concrete boundary',
+  });
+  assert.deepEqual(h.calls[2].body, {
+    proposalId: 'proposal-34',
+    agent: 'draft-agent',
+    permission: 'read_only',
+    executionOwner: 'core_turn',
+    continueGoal: false,
+    model: 'model-x',
+    effort: 'high',
+  });
   assert.deepEqual(h.calls[4].body, { name: 'Title: Synthetic launch task', agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
     enabled: false, prompt: 'Model prompt', cron: '0 9 * * 1-5', maxRuns: 5, endAt: null });
   assert.deepEqual(h.calls[5].body, { enabled: true });
@@ -165,7 +192,17 @@ test('when the model is unavailable, fails or answers unusably, the static draft
     assert.equal(created.title, `Title: ${candidate.title}`);
     assert.equal(created.cadence, '每个工作日 10:00 · 最多 20 次');
     assert.equal(created.scheduleError, undefined);
-    assert.deepEqual(h.calls[0].body, { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only', objective: candidate.objective, title: candidate.title, completion: candidate.completion, boundary: candidate.boundary });
+    assert.deepEqual(h.calls[0].body, {
+      agent: 'draft-agent',
+      cwd: '/candidate-workspace',
+      permission: 'read_only',
+      executionOwner: 'core_turn',
+      continueGoal: false,
+      objective: candidate.objective,
+      title: candidate.title,
+      completion: candidate.completion,
+      boundary: candidate.boundary,
+    });
     assert.deepEqual(h.calls[3].body, { name: `Title: ${candidate.title}`, agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
       enabled: false, prompt: candidate.schedule!.prompt, cron: '0 10 * * mon-fri', maxRuns: 20, endAt: null });
     assert.equal(calls.length, 1);
@@ -217,7 +254,13 @@ test('a Goal that cannot be created fails the click; a Goal whose schedule canno
   context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => String(input).endsWith('/goal-draft') ? Response.json({ error: 'offline' }, { status: 503 }) : h.fetch_(input as never, init));
   const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', model: null, effort: null });
   assert.equal(created.generatedBy, 'rules');
-  assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${candidate.objective.length}`, agent: 'draft-agent', permission: 'read_only' });
+  assert.deepEqual(h.calls[1].body, {
+    proposalId: `proposal-${candidate.objective.length}`,
+    agent: 'draft-agent',
+    permission: 'read_only',
+    executionOwner: 'core_turn',
+    continueGoal: false,
+  });
 });
 
 test('a click whose confirmation did not finish keeps its proposal: the next click confirms the same one, so one Goal and one schedule', async context => {
@@ -251,7 +294,15 @@ test('a click whose confirmation did not finish keeps its proposal: the next cli
   assert.equal(second.scheduleError, undefined);
   assert.deepEqual(h.calls.slice(3).map(call => call.url), ['/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test'], 'no second draft, no second review, one schedule');
   assert.deepEqual(applies.map(call => call.proposalId), ['proposal-34', 'proposal-34'], 'the same proposal is confirmed');
-  assert.deepEqual(applies[1], { proposalId: 'proposal-34', agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high' });
+  assert.deepEqual(applies[1], {
+    proposalId: 'proposal-34',
+    agent: 'draft-agent',
+    permission: 'read_only',
+    executionOwner: 'core_turn',
+    continueGoal: false,
+    model: 'model-x',
+    effort: 'high',
+  });
   assert.deepEqual(h.calls[5].body, { name: 'Title: Synthetic launch task', agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
     enabled: false, prompt: 'Model prompt', cron: '0 9 * * 1-5', maxRuns: 5, endAt: null }, 'the schedule is the one of the first click');
 });
@@ -266,7 +317,12 @@ test('a kept proposal the daemon no longer knows is reviewed again from the same
       reviews++;
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
       h.calls.push({ url, body });
-      return Response.json({ proposalId: `proposal-${reviews}-${String(body.objective).length}`, title: `Title: ${String(body.title)}` });
+      return Response.json({
+        executionOwner: 'core_turn',
+        ...(body.continueGoal === false ? { continueGoal: false } : {}),
+        proposalId: `proposal-${reviews}-${String(body.objective).length}`,
+        title: `Title: ${String(body.title)}`,
+      });
     }
     if (url.endsWith('/launch/apply')) {
       const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
@@ -279,7 +335,7 @@ test('a kept proposal the daemon no longer knows is reviewed again from the same
     return h.fetch_(input as never, init);
   };
   context.mock.method(globalThis, 'fetch', fetch_);
-  const attempt = { launch: { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only' as const, objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' },
+  const attempt = { launch: { agent: 'draft-agent', cwd: '/candidate-workspace', permission: 'read_only' as const, executionOwner: 'core_turn' as const, continueGoal: false, objective: 'Concrete objective for the project', title: 'Synthetic launch task', completion: 'Concrete completion', boundary: 'Concrete boundary' },
     proposalId: 'proposal-gone', title: 'Title: Synthetic launch task', schedule: { cron: '0 9 * * 1-5', prompt: 'Model prompt', maxRuns: 5, endAt: null }, generatedBy: 'model' as const };
   const created = await createLoopOneClick({ ...input, api: h.api, token: 'test-token', retry: attempt });
   assert.deepEqual(confirms, ['proposal-gone', 'proposal-1-34'], 'the kept proposal first, then the one reviewed again');
@@ -339,8 +395,8 @@ test('a Goal from the composer is reviewed and confirmed at once, with the agent
   const pictures = [{ data: 'data:image/png;base64,AAAA', mimeType: 'image/png' }];
   const created = await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer, model: 'model-x', effort: 'high', images: pictures });
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply'], 'no draft, no schedule, nothing else');
-  assert.deepEqual(h.calls[0].body, composer, 'the words as typed are what is reviewed');
-  assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only', model: 'model-x', effort: 'high', images: pictures });
+  assert.deepEqual(h.calls[0].body, { ...composer, executionOwner: 'core_turn' }, 'the words as typed are reviewed on Core managed_runtime');
+  assert.deepEqual(h.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only', executionOwner: 'core_turn', model: 'model-x', effort: 'high', images: pictures });
   assert.equal(created.done.threadId, 'thread-test');
   assert.equal(created.done.goalId, 'goal-test');
   assert.equal(created.done.scheduleError, undefined);
@@ -349,7 +405,16 @@ test('a Goal from the composer is reviewed and confirmed at once, with the agent
   const plain = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', plain.fetch_);
   await createGoalFromComposer({ api: plain.api, token: 'test-token', launch: composer });
-  assert.deepEqual(plain.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only' });
+  assert.deepEqual(plain.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only', executionOwner: 'core_turn' });
+
+  // Videos/files attached in the composer stream into staging first and attach stagedUploads on confirmation.
+  const media = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', media.fetch_);
+  const videoFile = new File([new Uint8Array([0, 0, 0, 24])], 'demo.mp4', { type: 'video/mp4' });
+  await createGoalFromComposer({ api: media.api, token: 'test-token', launch: { ...composer, objective: '长文本描述\n'.repeat(250) }, videos: [videoFile] });
+  assert.match(media.calls[0]!.url, /\/api\/loopx\/launch\/uploads\/[0-9a-f-]+\/videos$/);
+  assert.equal(media.calls[1]!.body?.executionOwner, 'core_turn');
+  assert.deepEqual((media.calls[2]!.body?.stagedUploads as { videos?: string[] })?.videos, ['staged-media-1']);
 });
 
 test('a send whose confirmation did not finish keeps its proposal: the next send of the same words confirms that one, so one Goal; edited words or another agent, permission or directory review anew', async context => {
@@ -392,55 +457,79 @@ test('a refused send ends the attempt: nothing is kept for the next send, and th
   assert.deepEqual(h.calls.map(call => call.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply']);
 });
 
-const launchLimits = { maxLength: 1000, detailOverhead: 22 };
-
-test('the managed choice survives review and confirmation, but not an edited destination', async context => {
+test('all composer and capability launches stay on Core managed_runtime across long prompts, permissions, and OAR executors', async context => {
   const h = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', h.fetch_);
-  const launch = { ...composer, permission: 'workspace_auto' as const, executionOwner: 'core_turn' as const };
+  const launch = { ...composer, permission: 'full_access' as const, objective: 'X'.repeat(2500) };
   const result = await createGoalFromComposer({ api: h.api, token: 'test-token', launch });
   assert.deepEqual(h.calls.map(call => call.body?.executionOwner), ['core_turn', 'core_turn']);
-  await createGoalFromComposer({ api: h.api, token: 'test-token', launch: { ...launch, executionOwner: undefined }, retry: result.attempt });
+  await createGoalFromComposer({ api: h.api, token: 'test-token', launch: { ...launch, continueGoal: false }, retry: result.attempt });
   assert.equal(h.calls.length, 4);
-  assert.equal(h.calls.at(-1)?.body?.executionOwner, undefined);
-  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', false, 'a'.repeat(1000)), true);
-  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', false, 'a'.repeat(1001)), false);
-  assert.equal(canContinueLaunch(launchLimits, 'workspace_auto', true, 'photo'), false);
-  assert.equal(canContinueLaunch(launchLimits, 'full_access', false, 'task'), false);
-  assert.equal(canContinueLaunch(launchLimits, 'read_only', false, 'task'), false);
-  assert.equal(canContinueLaunch(undefined, 'workspace_auto', false, 'task'), false);
-  // Reviewed OAR executors (agy/pi/opencode) allow both workspace_auto and full_access, while still rejecting read_only, media, and oversized drafts.
-  for (const executorId of ['agy-cli', 'pi', 'opencode']) {
-    const reviewedLimits = { ...launchLimits, executorId };
-    assert.equal(isReviewedLaunchLimits(reviewedLimits), true);
-    assert.equal(canContinueLaunchPermission(reviewedLimits, 'workspace_auto'), true);
-    assert.equal(canContinueLaunchPermission(reviewedLimits, 'full_access'), true);
-    assert.equal(canContinueLaunchPermission(reviewedLimits, 'read_only'), false);
-    assert.equal(canContinueLaunch(reviewedLimits, 'workspace_auto', false, 'task'), true);
-    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', false, 'a'.repeat(1000)), true);
-    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', false, 'a'.repeat(1001)), false);
-    assert.equal(canContinueLaunch(reviewedLimits, 'full_access', true, 'photo'), false);
-    assert.equal(canContinueLaunch(reviewedLimits, 'read_only', false, 'task'), false);
+  assert.equal(h.calls.at(-1)?.body?.executionOwner, 'core_turn');
+  assert.equal(h.calls.at(-1)?.body?.continueGoal, false);
+
+  const codexCap: GoalAgentCapability = {
+    agent: 'codex',
+    goalAgentId: 'codex',
+    available: true,
+    managedLaunch: { subscriptions: true, fullAccess: true },
+    permissions: [
+      { id: 'read_only', available: true },
+      { id: 'workspace_auto', available: true, isDefault: true, sandboxed: true },
+      { id: 'full_access', available: true },
+    ],
+  };
+  assert.equal(canLaunchManagedGoal(codexCap), true);
+  assert.equal(canLaunchManagedGoalPermission({ ...codexCap, managedLaunch: {} }, 'full_access'), false);
+  for (const perm of ['read_only', 'workspace_auto', 'full_access'] as const) {
+    assert.equal(canLaunchManagedGoalPermission(codexCap, perm), true);
   }
-  assert.equal(isReviewedLaunchLimits(launchLimits), false);
-  assert.equal(isReviewedLaunchLimits({ ...launchLimits, executorId: '   ' }), false);
-  assert.equal(canContinueLaunch({ ...launchLimits, executorId: '' }, 'full_access', false, 'task'), false);
+
+  for (const [agent, executorId] of [['agy', 'agy-cli'], ['claude', 'claude-code'], ['pi', 'pi'], ['opencode', 'opencode']] as const) {
+    const oarCap: GoalAgentCapability = {
+      agent,
+      goalAgentId: executorId,
+      available: true,
+      reviewedLaunch: { executorId },
+      permissions: [
+        { id: 'read_only', available: true },
+        { id: 'workspace_auto', available: true, isDefault: true },
+        { id: 'full_access', available: true },
+      ],
+    };
+    assert.equal(canLaunchManagedGoal(oarCap), true);
+    assert.equal(canLaunchManagedGoalPermission(oarCap, 'workspace_auto'), true);
+    assert.equal(canLaunchManagedGoalPermission(oarCap, 'full_access'), true);
+    assert.equal(canLaunchManagedGoalPermission(oarCap, 'read_only'), false);
+    const projected = launchGoalCapability(oarCap)!;
+    assert.equal(projected.permissions.find(p => p.id === 'read_only')?.available, false);
+  }
+
+  const namedAccountCap: GoalAgentCapability = {
+    agent: 'codex-work',
+    goalAgentId: 'codex',
+    available: true,
+    permissions: [{ id: 'workspace_auto', available: true }],
+  };
+  assert.equal(canLaunchManagedGoal(namedAccountCap), false);
+  assert.equal(launchGoalCapability(namedAccountCap)?.available, false);
+
+  assert.equal(await uploadLaunchFiles('tok', []), undefined);
 });
 
-test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfirm when reviewedLimits is active, keeping scheduled starters one-click', async context => {
+test('LoopStarters routes all starters and discovery candidates to GoalConfirm when reviewedLaunch is active, and runs 100% managed_runtime one-click otherwise', async context => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { LoopStarters } = await import('../src/components/LoopStarters');
   Object.assign(globalThis, { React });
   const unscheduled = { ...candidate, id: 'cand-unscheduled', schedule: null, suggestedPermission: undefined };
   const scheduled = { ...candidate, id: 'cand-scheduled', suggestedPermission: 'workspace_auto' as const };
-  const readOnlyUnscheduled = { ...candidate, id: 'cand-readonly', schedule: null, suggestedPermission: 'read_only' as const };
-  const tooLongUnscheduled = { ...candidate, id: 'cand-long', schedule: null, suggestedPermission: 'workspace_auto' as const, objective: 'x'.repeat(1001) };
+  const longUnscheduled = { ...candidate, id: 'cand-long', schedule: null, suggestedPermission: 'workspace_auto' as const, objective: 'x'.repeat(1800) };
   const h = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', h.fetch_);
   const status = {
     id: 'scan-1', state: 'ready' as const, cwd: '/home/me/work', steps: [],
-    candidates: [unscheduled, scheduled, readOnlyUnscheduled, tooLongUnscheduled],
+    candidates: [unscheduled, scheduled, longUnscheduled],
   };
   const api = {
     ...h.api,
@@ -451,11 +540,11 @@ test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfi
   } as unknown as Api;
   const customized: Array<Record<string, unknown>> = [];
   const created: Array<Record<string, unknown>> = [];
-  const reviewedLimits = { executorId: 'agy-cli', maxLength: 1000, detailOverhead: 22 };
+  const reviewedLaunch = { executorId: 'agy-cli' };
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
   const renderStarters = (props: Partial<React.ComponentProps<typeof LoopStarters>> = {}) => React.createElement(LoopStarters, {
     api, cwd: '/home/me/work', token: 'test-token', agent: 'agy', model: null, effort: null,
-    reviewedLimits,
+    reviewedLaunch,
     permissionFor: prefill => prefill.initialPermission ?? 'full_access',
     onCreated: item => { created.push(item as unknown as Record<string, unknown>); },
     onCustomize: prefill => { customized.push(prefill as unknown as Record<string, unknown>); },
@@ -464,48 +553,30 @@ test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfi
   let ui!: ReturnType<typeof create>;
   await act(async () => { ui = create(renderStarters()); await flush(); });
   context.after(() => act(() => ui.unmount()));
-  // Open discovery panel and expand all 4 candidates.
   await act(async () => { ui.root.findByProps({ className: 'loop-starter-card loop-starter-discover' }).props.onClick(); await flush(); });
-  const moreBtn = ui.root.findAllByProps({ className: 'loop-discovery-action' }).find(btn => String(btn.children.join('')).includes('1'));
-  if (moreBtn) await act(async () => { moreBtn.props.onClick(); await flush(); });
   const createBtns = () => ui.root.findAllByProps({ className: 'loop-discovery-create' });
-  assert.equal(createBtns().length, 4);
+  assert.equal(createBtns().length, 3);
 
-  // 1. Unscheduled candidate with full_access (resolved from composer) routes to onCustomize (GoalConfirm) with resolved initialPermission.
+  // 1. Under reviewedLaunch (unsandboxed OAR), both discovery candidates and starter templates route to GoalConfirm for explicit disclosure.
   await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
   assert.equal(customized.length, 1);
   assert.equal(customized[0]!.text, unscheduled.objective);
   assert.equal(customized[0]!.initialPermission, 'full_access');
-  assert.equal(h.calls.length, 0, 'reviewed candidate must not silently downgrade via one-click create');
 
-  // 2. Scheduled candidate still uses one-click create directly (unchanged).
   await act(async () => { createBtns()[1]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 1);
+  assert.equal(customized.length, 2);
 
-  // 3. Unscheduled read_only candidate is ineligible for reviewed auto-continue -> goes straight to one-click local create.
-  h.calls.length = 0;
-  await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 2);
-
-  // 4. Unscheduled candidate exceeding maxLength is ineligible -> goes straight to one-click local create.
-  await act(async () => { createBtns()[3]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 3);
-
-  // 5. When reviewedLimits is undefined (e.g. draftContinue=false or non-owner), unscheduled candidate goes straight to one-click create.
-  await act(async () => { ui.update(renderStarters({ reviewedLimits: undefined })); await flush(); });
-  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 4);
-
-  // 6. Scheduled starter template pills remain one-click even when reviewedLimits is set.
-  await act(async () => { ui.update(renderStarters({ reviewedLimits })); await flush(); });
   const templateCard = ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
   await act(async () => { templateCard.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 5);
+  assert.equal(customized.length, 3);
+  assert.equal(h.calls.length, 0, 'unsandboxed OAR never launches without GoalConfirm disclosure');
+
+  // 2. For sandboxed Codex (reviewedLaunch=undefined), all candidates (including >1000-char prompts) and starter templates create one-click on Core managed_runtime.
+  await act(async () => { ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined })); await flush(); });
+  await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
+  assert.equal(created.length, 1);
+  assert.equal(h.calls[0]?.body?.executionOwner, 'core_turn');
+  assert.equal((h.calls[0]?.body?.objective as string).length, 1800);
 });
 
 test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {
@@ -516,15 +587,16 @@ test('an old daemon that ignores the managed destination cannot confirm a local 
   assert.equal(calls, 1);
 });
 
-test('a bounded schedule keeps one dispatcher when the launcher defaults to continuous work', async context => {
+test('a bounded schedule keeps one dispatcher on Core managed_runtime by setting continueGoal=false when scheduled', async context => {
   const h = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', h.fetch_);
   for (const scheduled of [true, false]) {
     h.calls.length = 0;
     const row = scheduled ? candidate : { ...candidate, schedule: null };
-    await createLoopOneClick({ ...input, source: { ...input.source, row }, permission: 'workspace_auto', launchLimits, api: h.api, token: 'test-token' });
-    const route = h.calls.filter(c => c.url.includes('/launch/')).map(c => c.body?.executionOwner);
-    assert.deepEqual(route, scheduled ? [undefined, undefined] : ['core_turn', 'core_turn']);
+    await createLoopOneClick({ ...input, source: { ...input.source, row }, permission: 'workspace_auto', api: h.api, token: 'test-token' });
+    const launchCalls = h.calls.filter(c => c.url.includes('/launch/'));
+    assert.deepEqual(launchCalls.map(c => c.body?.executionOwner), ['core_turn', 'core_turn']);
+    assert.deepEqual(launchCalls.map(c => c.body?.continueGoal), scheduled ? [false, false] : [undefined, undefined]);
     assert.equal(h.calls.some(c => c.url.endsWith('/schedules')), scheduled);
   }
 });

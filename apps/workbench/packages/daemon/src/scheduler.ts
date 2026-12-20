@@ -453,6 +453,19 @@ export class Scheduler {
     const text = s.prompt.replace(/\{\{date\}\}/g, localDate(at, s.timezone));
     try {
       const runId = randomUUID();
+      if (this.manager.loopx?.hasManagedLaunchReceiver?.(threadId)) {
+        const current = this.schedule(s.id);
+        if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
+        if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
+        if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
+        const { turnId } = await this.manager.loopx.runScheduledManagedTurn!(threadId, runId);
+        const runCount = (current.runCount ?? 0) + 1;
+        const finishedAt = new Date().toISOString();
+        this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
+        this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'done', threadId, newThread,
+          turnId, startedAt: now, finishedAt, message: null });
+        return { status: 'running' };
+      }
       const started = await this.manager.startTurn(threadId, { text, scheduled: true }, undefined, false, undefined, turnId => {
         // startTurn invokes this inside the same transaction as turn.started. A failed commit
         // rolls back both the reservation and run row; errors after a committed start still count.
@@ -539,7 +552,9 @@ export class Scheduler {
   }
 
   private checkTarget({ mode, threadId, enabled }: ScheduleRecord): void {
-    if (enabled && mode === 'same' && threadId) this.manager.requireSourceAvailable(threadId);
+    if (enabled && mode === 'same' && threadId && !this.manager.loopx?.hasManagedLaunchReceiver?.(threadId)) {
+      this.manager.requireSourceAvailable(threadId);
+    }
   }
 
   async create(input: Record<string, unknown>): Promise<ScheduleView> {

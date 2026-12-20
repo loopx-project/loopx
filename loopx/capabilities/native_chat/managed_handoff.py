@@ -9,7 +9,7 @@ from typing import Any
 
 from ...attached_session import managed_session_goal_commit
 from ...chat.oar_chat_adapter import OarChatAdapter
-from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+from ...chat.endpoint_catalog import MANAGED_OAR_RUNTIME_BY_AGENT_ID
 from ...chat.session_open import SessionLaunch, admitted_executor, require_regular_session_paths
 from ...chat.store import CHAT_SESSION_MODE_MANAGED, ChatSessionStore, _opaque_id, utc_now
 from . import managed_subscription
@@ -51,7 +51,7 @@ def _confirm(launch: SessionLaunch, target: Any, checkout: Path) -> None:
     # Adapters attest the native side of the same launch. A shadow endpoint
     # or a mismatched working directory cannot receive this conversation.
     if launch.unrestricted:
-        spec = OAR_CHAT_RUNTIME_BY_AGENT_ID[launch.endpoint["agent_id"]]
+        spec = MANAGED_OAR_RUNTIME_BY_AGENT_ID[launch.endpoint["agent_id"]]
         bound = (isinstance(target, OarChatAdapter) and target.work_dir == checkout
                  and target.permission_mode == "unrestricted_explicit" and target.runtime_id == spec["runtime_id"])
     else:

@@ -149,12 +149,12 @@ test('discovery API preserves authenticated methods, cwd encoding, payloads and 
   }
 });
 
-test('preview sends title, objective, acceptance, boundary and permission together', async context => {
+test('preview sends title, objective, acceptance, boundary and permission together on Core managed_runtime', async context => {
   let sent: unknown;
-  context.mock.method(globalThis, 'fetch', async (_: unknown, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return Response.json({ proposalId: 'preview-test' }); });
+  context.mock.method(globalThis, 'fetch', async (_: unknown, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return Response.json({ proposalId: 'preview-test', executionOwner: 'core_turn' }); });
   const input = { agent: 'test-agent', cwd: '/workspace', permission: 'read_only' as const, title: 'Edited title', objective: 'Edited objective', completion: 'Edited acceptance', boundary: 'Edited boundary' };
   await previewGoal('test-token', input);
-  assert.deepEqual(sent, input);
+  assert.deepEqual(sent, { ...input, executionOwner: 'core_turn' });
 });
 
 test('initialization is read-only; opening supersedes stale GET and always POSTs, including cached results', async () => {

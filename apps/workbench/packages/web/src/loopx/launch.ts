@@ -2,6 +2,7 @@ import { knownPermission, type HandoffDestination, type TransferSelection } from
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
+import { isSupportedVideo } from '../videos';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
 export type GoalPermission = LoopxBinding['permission'];
@@ -58,10 +59,11 @@ export const goalOf = (thread: object | null | undefined): GoalBinding | null =>
 
 export interface GoalAgentCapability {
   goalAgentId?: string | null;
-  managedLaunch?: { maxLength: number; detailOverhead: number; fullAccess?: boolean };
+  // maxLength bounds only the legacy Codex full-access default, never the launch itself.
+  managedLaunch?: { subscriptions?: boolean; fullAccess?: boolean; maxLength?: number };
   loopDefault?: GoalPermission;
   managedDefaultOnly?: boolean;
-  reviewedLaunch?: { executorId: string; maxLength: number; detailOverhead: number };
+  reviewedLaunch?: { executorId: string };
   agent: string;
   available: boolean;
   reason?: string;
@@ -222,54 +224,97 @@ export function selectableGoalWorkspaces(workspaces: readonly GoalWorkspace[]): 
   return coreGranted.length > 0 ? coreGranted : withPath;
 }
 
-export type ContinueLaunchLimits =
-  | NonNullable<GoalAgentCapability['managedLaunch']>
-  | NonNullable<GoalAgentCapability['reviewedLaunch']>;
-
-export function isReviewedLaunchLimits(
-  limits: ContinueLaunchLimits | undefined,
-): limits is NonNullable<GoalAgentCapability['reviewedLaunch']> {
-  return Boolean(limits && 'executorId' in limits && typeof limits.executorId === 'string' && limits.executorId.trim());
+export function canLaunchManagedGoal(cap: GoalAgentCapability | undefined): boolean {
+  return Boolean(cap && cap.available && (cap.managedLaunch || cap.reviewedLaunch));
 }
 
-/**
- * Reviewed OAR executors run without a sandbox and support both workspace_auto and full_access.
- * Codex requires an explicit owner-capable launcher and a verified receiver before activation.
- */
-export function canContinueLaunchPermission(
-  limits: ContinueLaunchLimits | undefined,
+export function canLaunchManagedGoalPermission(
+  cap: GoalAgentCapability | undefined,
   permission: GoalPermission,
 ): boolean {
-  if (!limits) return false;
-  if (permission === 'workspace_auto') return true;
-  return permission === 'full_access' && (isReviewedLaunchLimits(limits) || limits.fullAccess === true);
+  if (!cap || !canLaunchManagedGoal(cap)) return false;
+  if (!cap.permissions.some(p => p.id === permission && p.available)) return false;
+  if (cap.reviewedLaunch) return permission === 'workspace_auto' || permission === 'full_access';
+  return Boolean(cap.managedLaunch && (permission !== 'full_access' || cap.managedLaunch.fullAccess === true));
 }
 
-// Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
-export function canContinueLaunch(limits: ContinueLaunchLimits | undefined, permission: GoalPermission,
-    hasMedia: boolean, objective: string, ...details: string[]) {
-  if (!limits || !canContinueLaunchPermission(limits, permission) || hasMedia) return false;
-  return details.reduce((n, text) => n + (text.trim() ? text.trim().length + limits.detailOverhead : 0),
-    objective.trim().length) <= limits.maxLength;
+/** Project a GoalAgentCapability for New Loop creation (100% Core managed_runtime). */
+export function launchGoalCapability(cap: GoalAgentCapability | undefined): GoalAgentCapability | undefined {
+  if (!cap) return undefined;
+  if (!canLaunchManagedGoal(cap)) {
+    return { ...cap, available: false, reason: cap.reason ?? t('loopx.goal.noManagedLaunch') };
+  }
+  if (!cap.reviewedLaunch) return cap;
+  return {
+    ...cap,
+    permissions: cap.permissions.map(p =>
+      p.id === 'read_only' ? { ...p, available: false, reason: 'read_only_unavailable' } : p,
+    ),
+  };
 }
 
 interface ReviewedLaunch {
   managedAgentId?: string;
   unrestrictedExecutor?: string;
+  subscriptionSlot?: string;
+  continueGoal?: boolean;
   model?: string | null;
   effort?: string | null;
 }
 
+export interface StagedLaunchUploads {
+  stagingId: string;
+  videos: string[];
+}
+
+export async function uploadLaunchFiles(
+  token: string | undefined,
+  files: readonly File[],
+  signal?: AbortSignal,
+): Promise<StagedLaunchUploads | undefined> {
+  if (!files.length) return undefined;
+  const stagingId = crypto.randomUUID();
+  const videos = await Promise.all(
+    files.map(async (file) => {
+      const isVideo = isSupportedVideo(file);
+      const res = await fetch(
+        loopxApiPath(`/api/loopx/launch/uploads/${stagingId}/${isVideo ? 'videos' : 'files'}`),
+        {
+          method: 'POST',
+          signal,
+          headers: {
+            Authorization: `Bearer ${token ?? ''}`,
+            'Content-Type': file.type || 'application/octet-stream',
+            'X-File-Name': encodeURIComponent(file.name),
+          },
+          body: file,
+        },
+      );
+      const json = (await res.json().catch(() => ({}))) as { id?: string; error?: string; code?: string };
+      if (!res.ok || typeof json.id !== 'string' || !json.id.trim()) {
+        throw new LoopxError(formatLoopxErrorMessage(json.error ?? `HTTP ${res.status}`, json.code), res.status, json.code);
+      }
+      return json.id;
+    }),
+  );
+  return { stagingId, videos };
+}
+
 export interface LaunchInput extends ReviewedLaunch { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
 export async function previewGoal(token: string | undefined, input: LaunchInput, signal?: AbortSignal) {
-  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
-  const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', input, signal);
-  if (preview.managedAgentId !== input.managedAgentId
-      || (input.executionOwner && preview.executionOwner !== input.executionOwner)
-      || (input.unrestrictedExecutor && (getLoopxHostId() || !preview.goalId || preview.unrestrictedExecutor !== input.unrestrictedExecutor
-        || preview.agent !== input.agent || preview.goalAgent !== input.unrestrictedExecutor
-        || preview.permission !== input.permission || !preview.proposalId
-        || (preview.model ?? null) !== (input.model ?? null) || (preview.effort ?? null) !== (input.effort ?? null)))) {
+  if ((input.unrestrictedExecutor || input.subscriptionSlot) && getLoopxHostId()) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
+  const request: LaunchInput = { ...input, executionOwner: 'core_turn' };
+  const preview = await call<GoalPreview>(token, '/api/loopx/launch/preview', request, signal);
+  if (preview.managedAgentId !== request.managedAgentId
+      || preview.subscriptionSlot !== request.subscriptionSlot
+      || (preview.continueGoal ?? true) !== (request.continueGoal ?? true)
+      || preview.executionOwner !== 'core_turn'
+      || (request.unrestrictedExecutor && (getLoopxHostId() || !preview.goalId || preview.unrestrictedExecutor !== request.unrestrictedExecutor
+        || preview.agent !== request.agent || preview.goalAgent !== request.unrestrictedExecutor
+        || preview.permission !== request.permission || !preview.proposalId
+        || (preview.model ?? null) !== (request.model ?? null) || (preview.effort ?? null) !== (request.effort ?? null)))) {
     throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
   }
   return preview;
@@ -281,19 +326,26 @@ export interface ApplyInput extends ReviewedLaunch {
   agent: string;
   permission: GoalPermission;
   text?: string;
-  /** Pictures the Goal starts with. An agent that reads them gets them as pictures; one that cannot gets their stored paths in the text. */
+  /** Pictures the Goal starts with. Vision models receive native multimodal attachments; non-vision models receive stored paths. */
   images?: LaunchImage[];
+  /** Pre-staged videos/files adopted into the managed Goal conversation before Turn 1 starts. */
+  stagedUploads?: StagedLaunchUploads;
 }
 
 export interface LaunchImage { data: string; mimeType: string }
 export async function applyGoal(token: string | undefined, input: ApplyInput) {
-  if (input.unrestrictedExecutor && getLoopxHostId()) throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  if ((input.unrestrictedExecutor || input.subscriptionSlot) && getLoopxHostId()) {
+    throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');
+  }
   const done = await call<{ threadId: string; goalId: string; managedAgentId?: string; turnId?: string | null; reused?: boolean; delivery?: 'uncertain' }>(
-    token, '/api/loopx/launch/apply', { ...input, model: input.model ?? undefined, effort: input.effort ?? undefined });
+    token,
+    '/api/loopx/launch/apply',
+    { ...input, executionOwner: 'core_turn', model: input.model ?? undefined, effort: input.effort ?? undefined },
+  );
   if (input.managedAgentId && done?.managedAgentId !== input.managedAgentId) {
     throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
   }
-  if (input.unrestrictedExecutor && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
+  if ((input.unrestrictedExecutor || input.subscriptionSlot) && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
       || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
     throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
   }
@@ -317,7 +369,7 @@ export function coreAutoContinueUpgrade(
   if (activationState !== 'active') return null;
   const cap = goalCaps?.find((c) => c.agent === agent);
   if (!cap) return null;
-  if (cap.managedLaunch && binding.permission === 'workspace_auto') {
+  if (cap.managedLaunch && (binding.permission === 'workspace_auto' || binding.permission === 'full_access')) {
     return { kind: 'managed' };
   }
   if (cap.reviewedLaunch && cap.reviewedLaunch.executorId === binding.goalAgentId
@@ -435,7 +487,8 @@ export function defaultGoalPermission(cap: GoalAgentCapability | undefined,
     managed?: { objective: string; hasMedia: boolean }): GoalPermission {
   if (cap?.available && cap.loopDefault && !getLoopxHostId()
     && (!cap.managedDefaultOnly || cap.loopDefault !== 'full_access'
-      || (managed && canContinueLaunch(cap.managedLaunch, cap.loopDefault, managed.hasMedia, managed.objective)))
+      || (managed && !managed.hasMedia && cap.managedLaunch?.fullAccess === true
+        && managed.objective.trim().length <= (cap.managedLaunch.maxLength ?? 0)))
     && cap.permissions.some(p => p.available && p.id === cap.loopDefault)) return cap.loopDefault;
   const available = cap?.permissions.filter(p => p.available && p.id !== 'full_access');
   return available?.find(p => p.isDefault)?.id ?? available?.[0]?.id ?? 'read_only';

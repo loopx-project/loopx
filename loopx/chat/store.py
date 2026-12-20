@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from collections.abc import Mapping
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import threading
 from typing import Any, Callable, Iterator
 import uuid
@@ -24,6 +25,10 @@ from ..capabilities.steward_executor.allocation import normalize_manager_executo
 from ..capabilities.native_chat.model_settings import (
     MODEL_SELECTION_UNSET as _MODEL_SELECTION_UNSET, normalize_agent_model_id as normalize_agent_model_id,
     normalize_session_model_settings, session_model_settings_supported, normalize_session_model_changes,
+)
+from .attachments import (
+    ManagedInitialInput, consume_session_initial_input,
+    persist_session_initial_input, read_unconsumed_session_initial_input, require_text_document_route,
 )
 from .event_cache import ChatEventCache, ChatEventStreamMixin, recover_completing_turns
 from .journal import CachedJournalRows, decode_chat_journal
@@ -330,6 +335,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         requested_agent_model_id: str | None | object = _MODEL_SELECTION_UNSET,
         requested_agent_reasoning_effort: str | None | object = _MODEL_SELECTION_UNSET,
         codex_chat_configuration: dict[str, Any] | None = None,
+        initial_input: ManagedInitialInput | None = None,
         agent_reasoning_effort: str | None = None,
         agent_service_tier: str | None = None,
     ) -> dict[str, Any]:
@@ -410,6 +416,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     or normalized_mode != CHAT_SESSION_MODE_MANAGED or executor_endpoint_id not in (None, "codex")):
                 raise ValueError("A subscription requires a managed Codex Agent.")
             managed_subscription = binding(managed_subscription)
+        if initial_input is not None and (not managed_agent_id or normalized_mode != CHAT_SESSION_MODE_MANAGED):
+            raise ValueError("initial_input requires a managed Agent")
         payload = {
             "schema_version": CHAT_SESSION_SCHEMA_VERSION,
             "session_id": token,
@@ -419,16 +427,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"managed_subscription": managed_subscription} if managed_subscription is not None else {}),
             **({"project_context": project_context} if project_context is not None else {}),
             **({"steward_context": steward_context} if steward_context is not None else {}),
-            **(
-                {
-                    "goal_instance_id": _opaque_id(
-                        goal_instance_id,
-                        field="goal_instance_id",
-                    )
-                }
-                if goal_instance_id is not None
-                else {}
-            ),
+            **({"goal_instance_id": _opaque_id(goal_instance_id, field="goal_instance_id")}
+               if goal_instance_id is not None else {}),
             "agent_id": normalized_agent_id,
             **model_settings,
             **({"codex_chat_configuration": codex_chat_configuration} if codex_chat_configuration is not None else {}),
@@ -453,10 +453,20 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
             bind_initial_worktree(self, payload, session_id, initial_worktree)
         session_dir = self._session_dir(token)
-        session_dir.mkdir(parents=True, exist_ok=False, mode=0o700)
-        (session_dir / "turns").mkdir(mode=0o700)
-        _atomic_write_json(self._session_path(token), payload)
-        os.chmod(self._session_path(token), 0o600)
+        # Directory scans reject incomplete receivers. Publish the launch input and
+        # session together under the caller's existing conditional-open lock.
+        with TemporaryDirectory(dir=self.root) if initial_input is not None else nullcontext() as temp:
+            target = Path(temp) / token if temp else session_dir
+            target.mkdir(parents=True, mode=0o700)
+            (target / "turns").mkdir(mode=0o700)
+            if initial_input is not None:
+                require_text_document_route(payload, initial_input["attachments"])
+                persist_session_initial_input(target, initial_input=initial_input, atomic_write=_atomic_write_json, now_iso=now)
+            _atomic_write_json(target / "session.json", payload)
+            if temp:
+                if os.path.lexists(session_dir):
+                    raise FileExistsError(session_dir)
+                target.rename(session_dir)
         return payload
 
     def load_session(self, session_id: str) -> dict[str, Any] | None:
@@ -1850,6 +1860,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def _event_flush_lock(self, key: tuple[str, str]) -> threading.Lock:
         with self._event_lock:
             return self._event_flush_locks.setdefault(key, threading.Lock())
+
+    def load_unconsumed_initial_input(self, session_id: str) -> dict[str, Any] | None:
+        return read_unconsumed_session_initial_input(self._session_dir(session_id), read_json=_read_json)
+
+    def mark_initial_input_consumed(self, session_id: str, turn_id: str) -> None:
+        consume_session_initial_input(
+            self._session_dir(session_id), _opaque_id(turn_id, field="turn_id"),
+            read_json=_read_json, atomic_write=_atomic_write_json, now_iso=utc_now(),
+        )
 
     def public_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         from ..capabilities.native_chat.managed_subscription import binding

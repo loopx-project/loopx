@@ -46,6 +46,8 @@ export interface HandoffDestination {
 function nativeDestination(row: Row) {
   if (row.agent_id === 'codex') return row.source === 'builtin' && row.adapter_kind === 'codex_app_server'
     && row.trust_scope === 'read_only' && row.managed_unrestricted_available !== true;
+  if (row.agent_id === 'claude-code') return row.source === 'builtin' && row.adapter_kind === 'claude_code_cli'
+    && row.trust_scope === 'read_only' && row.oar_runtime_id === 'claude';
   return row.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime' && row.trust_scope === 'unrestricted_native'
     && modelValue(row.agent_id) && row.oar_runtime_id === (row.agent_id === 'agy-cli' ? 'antigravity' : row.agent_id);
 }
@@ -77,7 +79,7 @@ export function handoffDestinations(from: string, adapters: unknown, requiredMod
     const permissionMode = codex && currentPermission === 'unrestricted_explicit'
       ? 'workspace_write' : levels && choose(currentPermission, levels);
     if (!permissionMode) continue;
-    const reviewed = row.source === 'builtin_oar';
+    const reviewed = row.source === 'builtin_oar' || row.agent_id === 'claude-code';
     const unrestricted = permissionMode === 'unrestricted_explicit';
     if (unrestricted && !reviewed) continue;
     const supported = row.managed_session_supported === true && row.tool_calls === true;

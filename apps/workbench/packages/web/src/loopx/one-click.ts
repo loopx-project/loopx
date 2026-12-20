@@ -3,7 +3,7 @@ import { t } from '../i18n';
 import type { LoopDiscoveryCandidate, LoopSuggestedSchedule } from './discovery';
 import { goalDraftInput, type GoalDraftResult } from './goal-draft';
 import { createConfirmedGoal } from './goal-creation';
-import { canContinueLaunch, LoopxError, previewGoal, type ApplyInput, type GoalAgentCapability, type GoalPermission, type LaunchImage, type LaunchInput } from './launch';
+import { LoopxError, previewGoal, uploadLaunchFiles, type ApplyInput, type GoalPermission, type LaunchImage, type LaunchInput, type StagedLaunchUploads } from './launch';
 import { boundedSchedule, cadenceLabel } from './starter-templates';
 
 export type OneClickRow = Pick<LoopDiscoveryCandidate, 'id' | 'title' | 'objective' | 'completion' | 'boundary' | 'schedule' | 'cwd'> & { category?: LoopDiscoveryCandidate['category']; evidence?: string };
@@ -68,7 +68,7 @@ export async function createLoopOneClick(input: {
   model?: string | null;
   effort?: string | null;
   source: OneClickSource;
-  launchLimits?: GoalAgentCapability['managedLaunch'];
+  continueGoal?: boolean;
   /** The attempt an earlier click left for this card: its proposal is confirmed, nothing is drafted or reviewed again. */
   retry?: OneClickAttempt;
   signal?: AbortSignal;
@@ -109,15 +109,20 @@ export async function createLoopOneClick(input: {
       schedule: generated.schedule, generatedBy: generated.generatedBy,
     };
   }
-  if (!retry && !reviewed.schedule && canContinueLaunch(input.launchLimits, input.permission, false,
-      reviewed.launch.objective, reviewed.launch.completion ?? '', reviewed.launch.boundary ?? '')) {
-    reviewed.launch.executionOwner = 'core_turn';
+  if (!retry && (reviewed.schedule || input.continueGoal === false)) {
+    reviewed.launch.continueGoal = false;
   }
   const { attempt, done } = await confirmGoal({ api: input.api, token: input.token, ...reviewed,
-    apply: { agent: input.agent, permission: input.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
+    apply: {
+      agent: input.agent,
+      permission: input.permission,
+      ...(reviewed.launch.continueGoal === false ? { continueGoal: false } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+    },
     retry, signal: input.signal });
   return { threadId: done.threadId, goalId: done.goalId, title: attempt.title,
-    ...(attempt.launch.executionOwner && done.delivery === 'uncertain' ? { unconfirmed: true } : {}),
+    ...(done.delivery === 'uncertain' ? { unconfirmed: true } : {}),
     cadence: done.schedule ? cadenceLabel(done.schedule) : attempt.schedule ? cadenceLabel(attempt.schedule) : null,
     generatedBy: attempt.generatedBy, scheduleId: done.schedule?.id, scheduleError: done.scheduleError };
 }
@@ -151,7 +156,11 @@ export async function confirmGoal(input: {
   for (let reviewed = 0; ; reviewed++) {
     try {
       return { attempt, done: await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
-        apply: { ...input.apply, executionOwner: attempt.launch.executionOwner, proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
+        apply: {
+          ...input.apply,
+          ...(attempt.launch.continueGoal === false ? { continueGoal: false } : {}),
+          proposalId: attempt.proposalId,
+        }, schedule: attempt.schedule }) };
     } catch (error) {
       // The daemon no longer knows the proposal (it restarted, or this is another daemon): the same content is reviewed once more, and that confirmed.
       if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
@@ -177,16 +186,41 @@ export async function createGoalFromComposer(input: {
   effort?: string | null;
   /** Pictures attached in the composer, for the Goal's first message. */
   images?: LaunchImage[];
+  /** Videos or files attached in the composer, streamed into staging and adopted into the managed session. */
+  videos?: readonly File[];
+  stagedUploads?: StagedLaunchUploads;
   retry?: OneClickAttempt;
   signal?: AbortSignal;
   onAttempt?: (attempt: OneClickAttempt) => void;
 }): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof createConfirmedGoal>> }> {
-  const { launch } = input;
-  const retry = input.retry?.launch.agent === launch.agent && input.retry.launch.permission === launch.permission
-    && input.retry.launch.executionOwner === launch.executionOwner && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
-  return confirmGoal({ api: input.api, token: input.token, launch, schedule: null, retry, signal: input.signal, onAttempt: input.onAttempt,
-    apply: { agent: launch.agent, permission: launch.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
-      ...(input.images?.length ? { images: input.images } : {}) } });
+  const launch = input.launch;
+  const retry = input.retry?.launch.agent === launch.agent
+    && input.retry.launch.permission === launch.permission
+    && (input.retry.launch.continueGoal ?? true) === (launch.continueGoal ?? true)
+    && input.retry.launch.cwd === launch.cwd
+    && input.retry.launch.objective === launch.objective
+    ? input.retry
+    : undefined;
+  const stagedUploads = input.stagedUploads
+    ?? (input.videos?.length ? await uploadLaunchFiles(input.token, input.videos, input.signal) : undefined);
+  return confirmGoal({
+    api: input.api,
+    token: input.token,
+    launch,
+    schedule: null,
+    retry,
+    signal: input.signal,
+    onAttempt: input.onAttempt,
+    apply: {
+      agent: launch.agent,
+      permission: launch.permission,
+      ...(launch.continueGoal === false ? { continueGoal: false } : {}),
+      ...(input.model ? { model: input.model } : {}),
+      ...(input.effort ? { effort: input.effort } : {}),
+      ...(input.images?.length ? { images: input.images } : {}),
+      ...(stagedUploads ? { stagedUploads } : {}),
+    },
+  });
 }
 
 /**

@@ -51,9 +51,19 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
 # running with disclosed `unrestricted_explicit` permissions. Ordinary read-only
 # chats remain fail-closed with `oar_read_only_unavailable`.
 OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli", "pi", "opencode"})
+MANAGED_OAR_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
+    **OAR_CHAT_RUNTIME_BY_AGENT_ID,
+    "claude-code": {
+        "agent_id": "claude-code",
+        "runtime_id": "claude",
+        "display_name": "Claude Code",
+        "executable": "claude",
+    },
+}
+MANAGED_UNRESTRICTED_OAR_AGENT_IDS: frozenset[str] = OAR_MANAGED_UNRESTRICTED_AGENT_IDS | {"claude-code"}
 OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
-    OAR_CHAT_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
-    for agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+    MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
+    for agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 )
 
 
@@ -213,7 +223,10 @@ def builtin_chat_endpoints(
             "agent_id": "claude-code",
             "display_name": "Claude Code",
             "adapter_kind": "claude_code_cli",
-            **_executable_readiness(claude_bin),
+            "oar_runtime_id": "claude",
+            **_handoff_access("unrestricted_explicit"),
+            **(claude_readiness := _executable_readiness(claude_bin)),
+            "managed_unrestricted_available": bool(claude_readiness.get("available") is True),
             "streaming": True,
             "resume": True,
             "interrupt": True,

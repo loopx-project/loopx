@@ -4911,7 +4911,7 @@ export class ThreadManager {
     const { id } = thread;
     const current = this.store.getThread(id);
     const goal = this.loopx?.binding(id);
-    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!goal || goal.goalMissing || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
     if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
     if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
     if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;

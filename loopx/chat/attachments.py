@@ -11,7 +11,7 @@ import re
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
 
 if TYPE_CHECKING:
     from .runtime import ChatRuntimeController
@@ -83,16 +83,16 @@ def supports_steering_images(
 def managed_image_runtime(session: Mapping[str, object]) -> str | None:
     """Resolve a local member's OAR route. The opened session must also accept images."""
     from .endpoint_catalog import (
-        OAR_CHAT_ADAPTER_KIND, OAR_CHAT_RUNTIME_BY_AGENT_ID, OAR_MANAGED_UNRESTRICTED_AGENT_IDS,
+        MANAGED_OAR_RUNTIME_BY_AGENT_ID, MANAGED_UNRESTRICTED_OAR_AGENT_IDS, OAR_CHAT_ADAPTER_KIND,
     )
 
     agent = session.get("agent_id")
     if (not _local_managed(session) or not session.get("managed_agent_id")
             or session.get("adapter_kind") != OAR_CHAT_ADAPTER_KIND
-            or not isinstance(agent, str) or agent not in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+            or not isinstance(agent, str) or agent not in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
             or session.get("executor_endpoint_id") != agent):
         return None
-    return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
+    return MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
 
 
 def local_image_capabilities(
@@ -357,3 +357,80 @@ def native_user_inputs(text: str, attachments: Any) -> list[dict[str, Any]]:
         else:
             inputs.append({"type": "image", "url": attachment["data_url"], "detail": "auto"})
     return inputs
+
+
+MANAGED_INITIAL_INPUT_SCHEMA = "loopx_managed_initial_input_v0"
+
+
+class ManagedInitialInput(TypedDict):
+    text: str
+    attachments: list[dict[str, Any]]
+
+
+def parse_managed_initial_input(body: dict[str, Any]) -> ManagedInitialInput | None:
+    # Only the image payload may exceed the ordinary session request budget.
+    validate_chat_turn_envelope({key: value for key, value in body.items() if key != "initial_input"})
+    raw_input = body.get("initial_input")
+    if raw_input is None:
+        return None
+    if not isinstance(raw_input, dict) or set(raw_input) - {"text", "attachments"}:
+        raise ValueError("initial_input requires text or attachments")
+    text = raw_input.get("text", "")
+    if not isinstance(text, str) or not isinstance(raw_input.get("attachments", []), list):
+        raise ValueError("initial_input requires a text string and an attachment array when supplied")
+    text = text.strip()
+    attachments = normalize_chat_attachments(raw_input.get("attachments"))
+    if not text and not attachments:
+        raise ValueError("initial_input requires text or attachments")
+    validate_chat_turn_envelope({"message": text, "attachments": attachments})
+    return {"text": text, "attachments": attachments}
+
+
+def persist_session_initial_input(
+    session_dir: Path,
+    *,
+    initial_input: ManagedInitialInput,
+    atomic_write: Any,
+    now_iso: str,
+) -> None:
+    atomic_write(
+        session_dir / "initial_input.json",
+        {
+            "schema_version": MANAGED_INITIAL_INPUT_SCHEMA,
+            "text": initial_input["text"],
+            "attachments": initial_input["attachments"],
+            "consumed_turn_id": None,
+            "created_at": now_iso,
+        },
+    )
+
+
+def read_unconsumed_session_initial_input(session_dir: Path, *, read_json: Any) -> dict[str, Any] | None:
+    path = session_dir / "initial_input.json"
+    if not path.is_file() or path.is_symlink():
+        return None
+    payload = read_json(path)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != MANAGED_INITIAL_INPUT_SCHEMA
+        or payload.get("consumed_turn_id") is not None
+    ):
+        return None
+    text = str(payload.get("text") or "").strip()
+    raw_attachments = payload.get("attachments")
+    normalized = [row for row in raw_attachments if isinstance(row, dict)] if isinstance(raw_attachments, list) else []
+    return {"text": text, "attachments": normalized} if (text or normalized) else None
+
+
+def consume_session_initial_input(
+    session_dir: Path, turn_id: str, *, read_json: Any, atomic_write: Any, now_iso: str,
+) -> None:
+    path = session_dir / "initial_input.json"
+    if not path.is_file() or path.is_symlink():
+        return
+    payload = read_json(path)
+    if not isinstance(payload, dict) or payload.get("consumed_turn_id") is not None:
+        return
+    payload["consumed_turn_id"] = turn_id
+    payload["consumed_at"] = now_iso
+    atomic_write(path, payload, preserve_mode=True)

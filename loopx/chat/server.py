@@ -454,13 +454,18 @@ class ChatRequestHandler(
 
     def _create_session(self) -> None:
         try:
-            body = self._read_json()
+            body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
             unknown = set(body) - {
                 "goal_id", "agent_id", "managed_agent_id", "subscription_slot", "if_no_managed_session",
                 "agent_model_id", "agent_reasoning_effort", "mode", "context_kind", "project_ref",
+                "initial_input",
             }
             if unknown:
                 raise ValueError("unknown session field")
+            from .attachments import parse_managed_initial_input
+            initial_input = parse_managed_initial_input(body)
+            if initial_input and initial_input["attachments"] and self._local_image_controller() is None:
+                raise ValueError("Launch attachments require a local managed conversation")
             goal_id: str | None = _compact_text(body.get("goal_id"), limit=160)
             if "if_no_managed_session" in body:
                 if not isinstance(body["if_no_managed_session"], dict) or not goal_id or body.get("goal_id") != goal_id:
@@ -514,35 +519,24 @@ class ChatRequestHandler(
             want_tail = body == {"context_kind": "manager"} and self.headers.get("X-LoopX-Manager-Tail") == "30"
             session, resumed = open_chat_session(
                 project_steward=partial(open_steward_page, self.server.runtime_controller, self._render_history, extra) if want_tail else None,
-                controller=self.server.runtime_controller,
-                context_kind=context_kind,
-                goal_id=goal_id,
-                work_dir=project,
-                objective=runtime_objective,
-                mode=mode,
-                requested_endpoint=requested_endpoint,
-                agent_model_id=requested_model,
-                managed_agent_id=body.get("managed_agent_id"),
-                subscription_slot=body.get("subscription_slot"),
-                if_no_managed_session=body.get("if_no_managed_session"),
-                agent_reasoning_effort=requested_effort,
+                controller=self.server.runtime_controller, context_kind=context_kind, goal_id=goal_id,
+                work_dir=project, objective=runtime_objective, mode=mode, requested_endpoint=requested_endpoint,
+                agent_model_id=requested_model, managed_agent_id=body.get("managed_agent_id"),
+                subscription_slot=body.get("subscription_slot"), if_no_managed_session=body.get("if_no_managed_session"),
+                initial_input=initial_input, agent_reasoning_effort=requested_effort,
                 project_ref=project_ref if context_kind == "project" else None,
                 host_container=host_container if context_kind == "manager" else None,
             )
         except StewardPageChanged:
             return self._send_error("Manager conversation changed.", status=409)
         except ManagedSessionConflict as exc:
-            self._send_error(str(exc), status=409, error_code="managed_session_conflict")
-            return
+            return self._send_error(str(exc), status=409, error_code="managed_session_conflict")
         except LockAcquireTimeoutError:
-            self._send_error("Session opening is busy. Refresh before retrying.", status=409)
-            return
+            return self._send_error("Session opening is busy. Refresh before retrying.", status=409)
         except CodexChatAgentError as exc:
-            self._send_error(str(exc), status=424, gate=exc.gate, error_code=exc.error_code)
-            return
+            return self._send_error(str(exc), status=424, gate=exc.gate, error_code=exc.error_code)
         except Exception as exc:  # noqa: BLE001 - compact local validation error.
-            self._send_error(str(exc))
-            return
+            return self._send_error(str(exc))
         public = self.server.chat_store.public_session(session)
         self._send_json({"ok": True, "schema_version": "loopx_chat_session_v1",
                          "session_id": public["session_id"], "goal_id": public["goal_id"],
