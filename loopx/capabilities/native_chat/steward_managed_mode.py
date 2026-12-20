@@ -7,7 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -663,6 +663,81 @@ class ManagedSessionTurn:
             renew_binding(self.store, session, checkout, renewal)
         return result
 
+    @guard_submission
+    def instruct(self, session_id: str, *, agent_id: str, operation_id: str, if_executor_id: str,
+                 if_permission_mode: str, goal_instance_id: str | None, message: str,
+                 attachments: list[dict[str, Any]], work_dir: Path, objective: str) -> tuple[dict[str, Any], bool]:
+        """Send local owner input to this exact Loop without selecting or creating work."""
+        request = self._request(session_id, agent_id, operation_id)
+        request.update(work_kind="owner_instruction", executor_id=if_executor_id, permission_mode=if_permission_mode)
+        if request["actor"]["goal_instance_id"] != goal_instance_id:
+            raise ValueError("the Goal lifetime changed before sending the instruction")
+        client_id = "managed.input." + operation_id
+        original = self.store.load_session(session_id) or {}
+
+        def validate(current: Mapping[str, object]) -> None:
+            if (current.get("managed_agent_id") != agent_id or current.get("agent_id") != if_executor_id
+                    or current.get("goal_instance_id") != goal_instance_id
+                    or current.get("session_mode") != "managed_runtime"
+                    or current.get("steward_context") is not None or current.get("project_context") is not None
+                    or any(current.get(key) != original.get(key) for key in (
+                        "goal_id", "managed_worktree", "managed_permission_mode", "executor_endpoint_id", "adapter_kind"))):
+                raise ValueError("managed Session or permission changed before sending")
+        if self.store.turn_for_client(session_id, client_id) is None:
+            self.admit(request)
+        turn, created = self.store.create_queued_turn(
+            session_id, client_turn_id=client_id, origin="web", message=message, attachments=attachments,
+            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate)
+        if turn.get("status") == "queued":
+            self.controller.resume_session_queue(session_id=session_id, work_dir=work_dir, objective=objective)
+        return turn, created
+
+    def execute_instruction(self, turn: dict[str, Any], session: dict[str, Any], adapter: Any,
+                            event_sink: Any, policy: dict[str, Any]) -> dict[str, Any]:
+        """Use the bound native executor, without starting the automatic work selector."""
+        from contextlib import contextmanager, nullcontext
+        from ...chat.oar_chat_adapter import OarChatAdapter
+        from ...usage_goal import observe_goal_execution
+        from .codex_adapter import CodexAppServerAdapter, CodexNetworkTaskGuard
+        from .managed_handoff import delivered_context, previous_context
+
+        sid, request = session["session_id"], turn["loopx_request"]
+        codex = isinstance(adapter, CodexAppServerAdapter)
+        if (not (codex or isinstance(adapter, OarChatAdapter))
+                or request["host"] != ("codex-app-server" if codex else "oar")):
+            raise ValueError("the original managed executor is unavailable")
+        if not codex:
+            from ...chat.oar_observation import managed_oar_binding_matches
+            if not managed_oar_binding_matches(self.controller, session):
+                raise ValueError("the original managed executor binding is unavailable")
+        owner = adapter.session if codex else adapter
+        prior = owner._launch_guard
+        message = previous_context(self.store, session, adapter, turn["message"],
+            lane="native_loopx", runtime_root=self.controller.coordination_runtime_root)
+
+        @contextmanager
+        def launch() -> Iterator[None]:
+            with prior() if prior else nullcontext():
+                current = self.store.load_turn(sid, turn["turn_id"])
+                if (not current or current.get("message") != turn["message"]
+                        or current.get("attachments") != turn.get("attachments")
+                        or self.admit(request, turn=current).get("instruction_policy") != policy
+                        or Path(owner.work_dir).resolve() != Path(request["actor"]["workspace_path"]).resolve()
+                        or (codex and (not owner._managed_goal_read_default or owner.uses_oar_backend
+                            or owner.thread_id != (self.store.load_session(sid) or {}).get("upstream_thread_id")))):
+                    raise ValueError("the original Loop changed before dispatch")
+                yield
+
+        owner._launch_guard = (CodexNetworkTaskGuard(launch, owner, full_access=True)
+                               if codex and policy["type"] == "dangerFullAccess" else launch)
+        try:
+            with observe_goal_execution(self.store.root.parent, session["goal_id"], host=session["agent_id"]):
+                result = adapter.start_native_task_turn(message, event_sink, policy, attachments=turn.get("attachments"))
+            delivered_context(adapter, lane="native_loopx")
+            return result
+        finally:
+            owner._launch_guard = prior
+
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
         from .managed_goal_continuation import check_continuation, continuation_status
@@ -774,12 +849,6 @@ class ManagedSessionTurn:
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("managed_agent_id") and agent_id == session.get("managed_agent_id"):
             from .managed_goal_continuation import continuation_status
-            # Codex starts ordinary managed messages with the read-only default.
-            # Leased native tasks and steering have their own admission policy.
-            if (session.get("adapter_kind") == "codex_app_server"
-                    and session.get("session_mode") == "managed_runtime" and session.get("upstream_mode") == "chat"
-                    and not session.get("loopx_tools") and not (session.get("loopx_mode") or {}).get("enabled")):
-                result["message_read_only"] = True
             result["can_prepare_continuation"] = True
             result["continue_goal"] = session.get("continue_goal") is True
             # Unlike a newly opened receiver, an explicit pause survives preparation and resume.

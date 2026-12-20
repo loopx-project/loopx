@@ -233,7 +233,7 @@ export function canLaunchManagedGoalPermission(
   cap: GoalAgentCapability | undefined,
   permission: GoalPermission,
 ): boolean {
-  if (!cap || !canLaunchManagedGoal(cap)) return false;
+  if (!cap || !canLaunchManagedGoal(cap) || permission === 'read_only') return false;
   if (!cap.permissions.some(p => p.id === permission && p.available)) return false;
   if (cap.reviewedLaunch) return permission === 'workspace_auto' || permission === 'full_access';
   return Boolean(cap.managedLaunch && (permission !== 'full_access' || cap.managedLaunch.fullAccess === true));
@@ -245,13 +245,11 @@ export function launchGoalCapability(cap: GoalAgentCapability | undefined): Goal
   if (!canLaunchManagedGoal(cap)) {
     return { ...cap, available: false, reason: cap.reason ?? t('loopx.goal.noManagedLaunch') };
   }
-  if (!cap.reviewedLaunch) return cap;
-  return {
-    ...cap,
-    permissions: cap.permissions.map(p =>
-      p.id === 'read_only' ? { ...p, available: false, reason: 'read_only_unavailable' } : p,
-    ),
-  };
+  // Don't silently turn a saved read-only default into a write grant.
+  const legacy = cap.loopDefault === 'read_only' || (cap.loopDefault === undefined
+    && cap.permissions.some(p => p.id === 'read_only' && p.isDefault && p.available));
+  return { ...cap, ...(legacy && { loopDefault: 'read_only' as const }),
+    permissions: cap.permissions.filter(p => p.id !== 'read_only') };
 }
 
 interface ReviewedLaunch {
@@ -504,6 +502,7 @@ export function submitControllerText(
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
 export function defaultGoalPermission(cap: GoalAgentCapability | undefined,
     managed?: { objective: string; hasMedia: boolean }): GoalPermission {
+  if (cap?.loopDefault === 'read_only' && !getLoopxHostId()) return 'read_only';
   if (cap?.available && cap.loopDefault && !getLoopxHostId()
     && (!cap.managedDefaultOnly || cap.loopDefault !== 'full_access'
       || (managed && !managed.hasMedia && cap.managedLaunch?.fullAccess === true

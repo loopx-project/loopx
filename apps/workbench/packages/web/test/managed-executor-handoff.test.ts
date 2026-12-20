@@ -338,7 +338,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
       messages: [{ role: 'user', text: 'Stored message', message_id: 'stored' }] });
     if (url.endsWith('/oar-status')) return Response.json({ ok: true, ...row, observation: null });
     if (url.includes('/native-turn')) return Response.json({ ok: true, available: true, session_id: sid,
-      managed_agent_id: 'writer', continue_goal: false, turn: null, message_read_only: !moved });
+      managed_agent_id: 'writer', continue_goal: false, turn: null });
     if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [codex, adapter] });
     if (url === '/api/loopx/capabilities') return Response.json({ agents: [
       { agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' } },

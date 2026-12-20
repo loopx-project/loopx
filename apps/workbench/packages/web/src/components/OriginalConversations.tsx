@@ -972,7 +972,6 @@ function AgentConversations({
       }
       setControl(prev => ({
         canPrepare: prev?.canPrepare,
-        messageReadOnly: prev?.messageReadOnly,
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
         continueGoal: updated.continueGoal,
@@ -1159,7 +1158,7 @@ function AgentConversations({
         key={JSON.stringify([selected.sessionId, access?.operatorLinkId])}
         operatorLinkId={access?.operatorLinkId}
         token={token}
-        target={selected}
+        target={currentRoute ?? selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
         steeringImages={view.steeringImages}
@@ -1167,7 +1166,6 @@ function AgentConversations({
           <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn} blocked={controlBusy || refreshError}
             onRead={row => { setObserved(row); select(row); setControl(null); }} />}
-        messageReadOnly={control?.messageReadOnly}
         onHistory={messages => {
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });

@@ -176,7 +176,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
   const [memberDraft, setMemberDraft] = useState('');
   const managedAgentId = normalizeAgentIdDraft(memberDraft) ?? undefined;
   const invalidMember = !!memberDraft.trim() && !managedAgentId;
-  const permissionIncompatible = Boolean(rawCapability && !canLaunchManagedGoalPermission(rawCapability, permission));
+  const permissionIncompatible = permission === 'read_only' || Boolean(rawCapability && !canLaunchManagedGoalPermission(rawCapability, permission));
   const blocked = invalidMember || permissionIncompatible;
 
   useEffect(() => {
@@ -419,7 +419,8 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
           </div>
         </details>
         {blocked && <p className="goal-confirm-error" role="alert">
-          {invalidMember ? t('loopx.original.registerAgentInvalid') : t('loopx.goal.noManagedLaunch')}
+          {invalidMember ? t('loopx.original.registerAgentInvalid')
+            : permission === 'read_only' ? t('loopx.original.selectAccess') : t('loopx.goal.noManagedLaunch')}
         </p>}
         {!blocked && !currentReview && <p className="goal-confirm-note" role="status">{t('loopx.goal.reviewing')}</p>}
         {!failure && currentReview?.preview && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{currentReview.preview.title}

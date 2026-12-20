@@ -546,7 +546,7 @@ test('GoalPermissionPicker hosts auto-continue progressively inside its menu and
   await act(async () => ui.unmount());
 });
 
-test('GoalConfirm enables Core managed_runtime for both OAR full_access and Codex full_access/read_only while blocking OAR read_only', async ctx => {
+test('GoalConfirm never promotes or launches stale read-only choices on Codex or OAR', async ctx => {
   installMinimalDom(ctx);
   const { Popover } = await import('../src/components/Popover');
   const capabilities: GoalAgentCapability[] = [
@@ -636,12 +636,15 @@ test('GoalConfirm enables Core managed_runtime for both OAR full_access and Code
   assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
   assert.equal(previews.at(-1)!.unrestrictedExecutor, undefined);
 
-  // 5. Codex read_only also stays on Core managed_runtime without downgrade, and switching back to agy restores full_access + agy-cli.
+  // A saved choice from an earlier client still needs a new explicit grant.
+  const previous = previews.length;
+  assert.deepEqual(ui.root.findByType(GoalPermissionPicker).props.capability.permissions.map(
+    (p: { id: string }) => p.id), ['workspace_auto', 'full_access']);
   await pickPerm('read_only');
   await settle();
-  assert.equal(ui.root.findByProps({ className: 'primary' }).props.disabled, false);
-  assert.equal(previews.at(-1)!.permission, 'read_only');
-  assert.equal(previews.at(-1)!.executionOwner, 'core_turn');
+  assert.equal(ui.root.findByProps({ className: 'primary' }).props.disabled, true);
+  assert.equal(previews.length, previous);
+  assert.equal(applies.length, 0);
 
   await pickPerm('full_access');
   await pickAgent('agy');

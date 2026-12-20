@@ -37,7 +37,6 @@ test('the same loop row opens its exact managed conversation and keeps the verif
     reads.push(path);
     if (path.includes('native-turn?')) return Response.json({ ok: true, available: true, session_id: 'received',
       continue_goal: enabled, managed_agent_id: 'editor', reply_routes: ['group_a', 'group_b'],
-      message_read_only: enabled,
       continuation: turnLimit !== undefined ? { state: 'turn_limit', max_turns: turnLimit, checked_at_ms: Date.now() }
         : readOnlyWait ? { state: 'retained_wait', checked_at_ms: Date.now(), task_read_only: true }
         : pendingAccount ? { state: 'waiting', checked_at_ms: Date.now(), reason: 'model_auth_unavailable' }
@@ -102,7 +101,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, false);
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
   assert.ok(ui.root.findByProps({ className: 'original-composer' }).findByProps({ type: 'submit' })
-    .children.includes(tr('loopx.original.askReadOnly')));
+    .children.includes(tr('common.send')));
   turnLimit = '5';
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -371,7 +370,7 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   const binding = { ...source, goalAgentId: 'source', managedAgentId: 'editor', workspace: 'book', permission: 'workspace_auto' as const };
   // Operators can reply to a confirmed session without owner controls or a directory.
   const previousStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
-  const ownerKey = JSON.stringify(['loopx.original.send', 'book', 'edition', 'editor', 'received']);
+  const ownerKey = JSON.stringify(['loopx.managed.instruction', 'book', 'edition', 'editor', 'received', 'codex', null]);
   const readsOfAttempts: string[] = [];
   Object.defineProperty(globalThis, 'sessionStorage', { configurable: true, value: {
     getItem(key: string) {

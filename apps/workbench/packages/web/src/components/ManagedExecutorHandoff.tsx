@@ -131,7 +131,7 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
   const destination = permission && endpoint?.permissions?.includes(permission)
     ? { ...endpoint, permissionMode: permission, unrestricted: permission === 'unrestricted_explicit',
         lowersPermission: permission !== endpoint.currentPermission && (permission === 'read_only' || endpoint.currentPermission === 'unrestricted_explicit') }
-    : endpoint;
+    : endpoint?.permissionMode === 'read_only' ? undefined : endpoint;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<AbortController>();

@@ -426,7 +426,9 @@ test('all composer and capability launches stay on Core managed_runtime across l
   };
   assert.equal(canLaunchManagedGoal(codexCap), true);
   assert.equal(canLaunchManagedGoalPermission({ ...codexCap, managedLaunch: {} }, 'full_access'), false);
-  for (const perm of ['read_only', 'workspace_auto', 'full_access'] as const) {
+  assert.equal(canLaunchManagedGoalPermission(codexCap, 'read_only'), false);
+  assert.deepEqual(launchGoalCapability(codexCap)?.permissions.map(p => p.id), ['workspace_auto', 'full_access']);
+  for (const perm of ['workspace_auto', 'full_access'] as const) {
     assert.equal(canLaunchManagedGoalPermission(codexCap, perm), true);
   }
 
@@ -447,7 +449,7 @@ test('all composer and capability launches stay on Core managed_runtime across l
     assert.equal(canLaunchManagedGoalPermission(oarCap, 'full_access'), true);
     assert.equal(canLaunchManagedGoalPermission(oarCap, 'read_only'), false);
     const projected = launchGoalCapability(oarCap)!;
-    assert.equal(projected.permissions.find(p => p.id === 'read_only')?.available, false);
+    assert.equal(projected.permissions.some(p => p.id === 'read_only'), false);
   }
 
   const namedAccountCap: GoalAgentCapability = {
@@ -516,7 +518,16 @@ test('LoopStarters routes all starters and discovery candidates to GoalConfirm w
   assert.equal(customized.length, 3);
   assert.equal(h.calls.length, 0, 'unsandboxed OAR never launches without GoalConfirm disclosure');
 
-  // 2. For sandboxed Codex (reviewedLaunch=undefined), all candidates (including >1000-char prompts) and starter templates create one-click on Core managed_runtime.
+  assert.equal(customized[2]!.initialPermission, 'full_access');
+  // A restored grant must go to explicit selection even when the host supports one-click launch.
+  await act(async () => { ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined,
+    permissionFor: () => 'read_only' })); await flush(); });
+  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
+  await act(async () => { templateCard.props.onClick(); await flush(); });
+  assert.equal(customized.length, 5);
+  assert.equal(h.calls.length, 0);
+
+  // A writable Codex choice still supports long one-click launches.
   await act(async () => { ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined })); await flush(); });
   await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
   assert.equal(created.length, 1);

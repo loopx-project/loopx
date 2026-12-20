@@ -99,7 +99,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, continueGo
             onClick={() => {
               if (api.demo) { setDemoNotice(true); return; }
               const permission = permissionFor(prefill);
-              if (reviewedLaunch) {
+              if (reviewedLaunch || permission === 'read_only') {
                 onCustomize({ ...prefill, initialPermission: permission });
                 return;
               }
@@ -174,7 +174,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, continueGo
               onClick={() => {
                 if (busyRef.current) return;
                 const permission = permissionFor(prefill);
-                if (reviewedLaunch) {
+                if (reviewedLaunch || permission === 'read_only') {
                   onCustomize({ ...prefill, initialPermission: permission });
                   return;
                 }

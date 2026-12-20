@@ -1016,15 +1016,11 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
 export async function sendManagerTurn(
   token: string | undefined, sessionId: string, text: string, clientTurnId: string,
-  signal?: AbortSignal, attachments?: ChatImage[], options?: { delivery?: 'queue' },
+  signal?: AbortSignal,
 ): Promise<{ turnId: string; eventsPath: string; status?: string }> {
   const accepted = await call<{ turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
     method: 'POST', signal,
-    body: JSON.stringify({
-      message: text, client_turn_id: clientTurnId,
-      ...(options?.delivery ? { delivery: options.delivery } : {}),
-      ...(attachments?.length ? { attachments: attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
-    }),
+    body: JSON.stringify({ message: text, client_turn_id: clientTurnId }),
   });
   if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
   return {

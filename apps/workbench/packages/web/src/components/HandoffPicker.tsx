@@ -72,15 +72,18 @@ type PickerProps = {
 export const permissionLabel = (value: PermissionMode) => t(value === 'read_only' ? 'loopx.switch.read'
   : value === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
 
+// Preserve old grants for display. A new grant must be an explicit execution choice.
+export const loopAccessOptions = (options: readonly PermissionMode[] = modes) =>
+  options.filter(mode => mode !== 'read_only');
+
 export function LoopPermission({ value, options = modes, onChange, locked }: {
   value: PermissionMode; options?: readonly PermissionMode[]; onChange: (value: PermissionMode) => void; locked: boolean;
 }) {
   return <>
-    <Options label={t('statusPanel.permission')} items={options.map(id => ({ id, label: permissionLabel(id) }))}
+    <Options label={t('statusPanel.permission')} items={loopAccessOptions(options).map(id => ({ id, label: permissionLabel(id) }))}
       locked={locked} value={value} onChange={id => { const next = options.find(v => v === id); if (next) onChange(next); }} />
     {value === 'unrestricted_explicit' && <p className="handoff-warning">
       <IconAlertTriangle size={16} />{t('loopx.switch.fullNote')}</p>}
-    <p className="agent-handoff-note">{t('loopx.switch.taskOnly')}</p>
   </>;
 }
 
