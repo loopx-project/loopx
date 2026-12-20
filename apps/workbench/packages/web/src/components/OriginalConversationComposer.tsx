@@ -116,11 +116,29 @@ export function ConversationImages({ images, remove }: {
   </div>;
 }
 
+function fallbackImageDigest(bytes: Uint8Array): string {
+  // Non-HTTPS LAN origins lack crypto.subtle; compute a deterministic 128-bit digest for sessionStorage retry matching.
+  let h1 = 0xcbf29ce484222325n;
+  let h2 = 0x84222325cbf29ce4n;
+  const prime = 0x100000001b3n;
+  const mask = 0xffffffffffffffffn;
+  for (let i = 0; i < bytes.length; i++) {
+    const b = BigInt(bytes[i]!);
+    h1 = ((h1 ^ b) * prime) & mask;
+    h2 = ((h2 ^ (b + BigInt(i & 0xff))) * prime) & mask;
+  }
+  return `fnv1a:${bytes.length}:${h1.toString(16).padStart(16, '0')}${h2.toString(16).padStart(16, '0')}`;
+}
+
 // Session storage keeps only a digest for retry, never a multi-megabyte image.
-async function imageKey(images: ChatImage[]): Promise<string | undefined> {
+export async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(images)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  const bytes = new TextEncoder().encode(JSON.stringify(images));
+  if (typeof crypto !== 'undefined' && typeof crypto.subtle?.digest === 'function') {
+    const digest = await crypto.subtle.digest('SHA-256', bytes);
+    return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  }
+  return fallbackImageDigest(bytes);
 }
 
 async function prepareChatImage(file: File): Promise<ChatImage> {

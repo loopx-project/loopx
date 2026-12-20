@@ -384,3 +384,21 @@ test('idle instructions use the current Loop permission and cannot promote an ol
   assert.match(sent[0]!, /\/sessions\/s\/native-turn$/);
   await act(async () => ui.unmount());
 });
+
+test('imageKey falls back cleanly when crypto.subtle is unavailable on non-HTTPS LAN origins', async ctx => {
+  const { imageKey } = await import('../src/components/OriginalConversationComposer.js');
+  const desc = Object.getOwnPropertyDescriptor(globalThis, 'crypto');
+  Object.defineProperty(globalThis, 'crypto', {
+    configurable: true,
+    value: { getRandomValues: globalThis.crypto.getRandomValues.bind(globalThis.crypto) },
+  });
+  ctx.after(() => { if (desc) Object.defineProperty(globalThis, 'crypto', desc); });
+
+  const first = await imageKey([image]);
+  const repeat = await imageKey([image]);
+  const other = await imageKey([{ ...image, data_url: 'data:image/png;base64,BAUG' }]);
+  assert.ok(first && first.startsWith('fnv1a:'));
+  assert.equal(first, repeat);
+  assert.notEqual(first, other);
+  assert.equal(await imageKey([]), undefined);
+});
