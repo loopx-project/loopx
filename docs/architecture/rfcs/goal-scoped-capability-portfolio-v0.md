@@ -2,10 +2,10 @@
 
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
-- **Delivery maturity:** Proposal; existing catalog, hooks and external-evidence slices are partial prerequisites
+- **Delivery maturity:** Read-only inspection and bounded advice shipped. Automatic method discovery and composition proposed
 - **Authors / owners:** LoopX capability and control-plane maintainers
 - **Created:** 2026-09-21
-- **Last normative revision:** 2026-10-10
+- **Last normative revision:** 2026-12-20
 - **Implementation baseline:** `65afc4872db67d36f74625a9e53ae63da2bc619c`
 - **Related contracts:** [overall roadmap](loopx-overall-roadmap-v0.md),
   [research exploration](research-exploration-control-plane-v0.md),
@@ -26,6 +26,10 @@ and must change together.
 ---
 
 ## 1. Decision summary
+
+Start with [how an Agent finds another way to meet a requirement](#how-an-agent-finds-another-way-to-meet-a-requirement)
+for the proposed managed Turn and attached quota journey, including changes
+to team responsibilities and the shared Goal.
 
 LoopX will add a **Goal-scoped Capability Portfolio** that lets an Agent reason
 about, select, compose, evaluate, degrade and retire capabilities against the
@@ -193,10 +197,11 @@ boundaries. [DSH observer](../../../packages/dsh-loopx-plugin/src/observer.ts) �
 
 ### Ownership and authority
 
-**Placement:** proposed capability id `goal-capability-portfolio`; provider id
-`builtin` (a design label, not a new registration in this PR). Its independent
-caller outcome is inspecting and retaining a Goal's capability choices across
-Agents. The small read model belongs with built-in capability policy because it
+**Placement.** Extend the [existing catalog entry](../../../loopx/capabilities/goal_capability_organization/catalog_entry.py)
+`goal-capability-organization` (origin `builtin`, provider `loopx-core`) and its
+`goal_capability_organization` context contribution. Retire the proposed
+`goal-capability-portfolio` registration. The Goal needs to inspect and retain
+choices across Agents. This read model belongs with built-in policy because it
 must understand existing Goal configuration without installing a domain package.
 Catalog, configuration, Decision Context and extension lifecycle remain sufficient
 for their own contracts; none owns cross-capability selection history.
@@ -290,6 +295,153 @@ completed fix. Reuse such projections directly. Plan only for a real dependency
 or tradeoff, including a single operation choosing between costly providers.
 Existing native hooks continue if planning fails.
 [Explore projection](../../../loopx/capabilities/issue_fix/explore_projection.py) · [Report source](../../../loopx/capabilities/issue_fix/periodic_report.py)
+
+### How an Agent finds another way to meet a requirement
+
+**Proposed behavior.** An Agent should be able to find the next useful action
+even when neither the user nor the Agent knows a capability by name. In
+[small-team case GQ05](../../product/use-cases/steward/golden-queries.md),
+a researcher must deliver an analysis using data an engineer connected.
+Two results for the same period differ by a factor of a thousand. The researcher
+first needs to distinguish missing source units, a conversion error, a gap in
+responsibility and a change in what the user requested. The same failed check
+can call for four different actions.
+
+**Current gap on `fb630e2b918`.** The [quota caller](../../../loopx/control_plane/quota/live_decision_replan.py)
+supplies only a `before_plan` or `replan` trigger to the improvement observation.
+In `bounded` mode the [advisor](../../../loopx/control_plane/capabilities/goal_capability_organization.ts)
+returns `no_goal_gap` without a `gap_ref`. This tells us the caller supplied no
+method gap. It says nothing about Goal satisfaction. An explicit `agent-context`
+read can include a gap and candidates if the caller already knows the entry
+point and the facts to supply. [Current tests](../../../tests/capabilities/test_capability_improvement.py)
+exercise both paths. Retain the negative case in which a replan signal alone
+leaves work on its existing route.
+
+#### Offer callable actions at the decision
+
+1. **Make the choice visible.** When the initial plan involves a real tradeoff,
+   a handoff exposes a conflict, a user corrects the work or an existing replan
+   requires a choice, use the work contract to show the most relevant unmet
+   requirement, the current approach, evidence references and a callable
+   inspection route for this host. Keep versioned detail reachable after
+   compaction. Offer a known suitable action directly. Keep the options to
+   continue or look for alternatives. Replace the corresponding generic
+   reminder at that decision and leave ordinary wakes alone.
+2. **Identify what is missing.** The Agent can name the check, explain why the
+   current approach cannot satisfy it, identify the output needed and cite
+   current evidence. A domain capability can also report a typed limitation.
+   The work contract validates the Goal, Agent, current Todo or replan obligation,
+   requirement revision and source, then resolves a stable `gap_ref`. The Agent
+   makes the semantic judgment. The control plane checks references and scope.
+   An entry in `acceptance_gaps`, a periodic review, a missing tool, a catalog
+   update or a failure count alone cannot initiate exploration. Read missing
+   source facts first. Neither a text match nor an obligation ID establishes
+   a method gap.
+3. **Find candidates by output.** Start with `capability show` for a known
+   capability and `capability inspect` for Goal configuration and Agent context.
+   For unknown capabilities, read declarations behind `capability list` on
+   demand. Owners declare outputs, required inputs and applicability. Eliminate
+   incompatible revisions, interfaces and scopes before the Agent compares
+   alternatives. Leave missing structured coverage unknown and allow on-demand
+   inspection of descriptions. Initially return the preferred action, why it
+   fits and a detail route for alternatives. Identify incomplete coverage.
+   The current advisor accepts at most eight observations. Keep pagination and
+   full listings in detail. Check configuration, readiness, execution, adoption
+   and benefit separately. New or revised declarations invalidate only relevant
+   choices and trigger no background scan.
+4. **Decide whether to try a change.** Ordinary operation guidance, explicit
+   inspection and enabled native paths remain independent of improvement mode.
+   Automatic candidate gathering and improvement advice require both `bounded`
+   mode and an evidenced method gap. Prefer an enabled applicable direct route.
+   Otherwise search within the remaining budget or propose a trial with a
+   baseline, stop condition and rollback. Zero trials still permits read-only
+   discovery. Preserve a viable route when disabled, out of budget, short of
+   evidence or already well served. New permissions, installs, paid work,
+   child Agents and writes retain their own admission. Keep any unmet mandatory
+   check visible.
+
+**Example of what the Agent sees.** “The comparison needs the units for
+both results. The import preserved the values but dropped the unit column.
+Inspect the source mapping or return the failing row to the importer.”
+The host binds those actions to the current input revision and original
+request. If the source also lacks units, the Agent can ask what can supply
+a versioned source with units. No capability name is required.
+
+The [work contract](../../../loopx/control_plane/work_items/interaction_contract.ts)
+owns applicable operations. The [existing TypeScript composition root](../../../loopx/control_plane/goal_agent_context.ts)
+routes improvement advice to its capability. Attached quota exposes the
+decision through `interaction_contract` and managed Turns carry the same basis
+in the [signed envelope](../../../loopx/control_plane/quota/turn_envelope.ts).
+Hosts map available operations and disclose unsupported ones with any usable
+read-only alternative. Respect the existing `agent_context` limits of 2,048
+bytes per contribution and 3,072 bytes overall. Preserve required constraints
+and other valid contributions. The [explicit CLI read](../../../loopx/cli_commands/agent_context.py)
+sets `todo_id` to null. Its trial digest cannot stand in for a Todo-bound trial.
+A replan without a Todo must independently check its original obligation and
+current basis. A gap identified after planning uses a scoped, read-only
+lookup against the same basis. Never patch a signed envelope in place.
+Recheck fresh admission for the chosen effect. Reuse the admitted Turn. Advice cannot schedule a wake, spend
+another slot or settle a replan.
+
+#### Who can change what
+
+**After the change, who still owes which result to whom, and has the acceptance
+condition changed?**
+
+| Change | Available action or proposed change | When it takes effect and how conflicts resolve |
+| --- | --- | --- |
+| Change its approach or focus | Revise its own Vision, route and editable Todos within current authority and commitments. Select eligible work | Use ordinary writeback and readback. The shared Goal stays intact. A bound Turn keeps its settlement identity |
+| Change a standing routing preference | Propose a diff to its own routing preferences such as `preferred_action_kinds`. We propose self-application through configuration under explicit prior delegation | Preview, compare against the current configuration revision, apply conditionally and read back. Without delegation, propose only. Preferences rank work within a claim bucket. They leave `vision_requirement`, other profiles, grants and obligations intact |
+| Change who owes a result | Any member can propose a handoff with affected outcomes, receiver, artifact revision, remaining checks and return route. The coordinator checks overlap, uncovered duties and verifier independence | Switch executors only after receiver acceptance and authoritative ownership and lease transitions. Refusal, timeout or partial failure retains responsibility or an explicit pending transfer. An old lease cannot authorize further writes after transfer |
+| Correct what counts as success | Within existing authority, persist a user correction through `goal-acceptance refine` on the matching outcome and link work | Read back cumulative requirements and revalidate affected evidence. A failed approach cannot justify lowering the standard |
+| Change the shared purpose or lasting commitments | Any Agent can use `prepare-objective` to prepare or reuse a proposal grounded in recorded direct user intent. With only a team suggestion, send the recommendation and tradeoffs to the owner | The objective owner reviews and applies the same proposal under existing authority. Before new execution each Agent reviews its work and records `adopt-objective` for itself. No unanimity barrier or proxy adoption |
+
+An Agent may volunteer for an uncovered part of the existing Goal. It can
+claim eligible unowned work, update its plan and publish the result it now
+owes through the work record. This can happen without editing a profile.
+Before dropping a standing duty, identify who will cover it or obtain an
+authorized release. Reject preference changes that would silently abandon
+assigned work or make a producer its own independent verifier.
+
+The team can negotiate plans directly. Commit shared work-graph amendments
+only within existing policy templates and scope. Role descriptions, peer
+messages and votes confer no shared objective write access. Competing offers
+for one duty must check the original revision. The later writer reads the
+committed change and rebases. While a proposal is pending, continue independent
+authorized work and hold only actions that depend on the unresolved decision.
+Recover a lost response from the original receipt. Preserve old artifacts
+with their basis and require current acceptance before counting them again.
+[Routing](../../../loopx/control_plane/todos/quota_selection.ts) ·
+[Governed amendment](shared-goal-alignment-and-governed-amendment-v0.md) ·
+[Goal contract evolution](goal-contract-evolution-v0.md) ·
+[Objective adoption](../../../loopx/control_plane/goals/goal_objective.ts)
+
+#### From one correction to a reusable method
+
+Return to the unit mismatch. If the source labels resolve it, the researcher
+can check them directly. If conversion dropped the units, return the failing
+example to the engineer. Compose source verification with conversion checks
+only if the source basis is also unclear. The engineer returns a corrected
+version with units and period. The researcher recomputes with that version,
+an independent reviewer checks sources and result, and the requester gets the
+correction and remaining uncertainty. If verification fails, other periods can
+proceed with this one marked unverified. The Goal stays intact and a one-time
+check need not become a permanent sequential workflow.
+
+At the next comparable decision, consult owner receipts for the previous
+choice, input versions, actual use and result. Suppress an unchanged failed
+or inconclusive trial. If receipts are missing across Turns, report unknown
+and recover before retrying. Success warrants evaluation. Compare the original
+method with checking units before conversion on held-out cases covering
+consistent units, omitted units, conflicting definitions and corrected sources.
+Propose reuse to the original maintainer only after repeatable benefit.
+When no existing capability can supply the output, bring the failing example,
+inputs, outputs, acceptance check, cost and rollback to its owner. Prefer repair
+or another implementation. Propose a new capability under the following
+extension contract only for an independently acceptable outcome. After release,
+rediscover it through the catalog, enable under existing authority and verify
+adoption in a fresh session. On regression restore the last working route and
+retain the negative evidence.
 
 ### DSH integration and the capability authoring scaffold
 
@@ -732,8 +884,29 @@ configuration/binding owner. No destructive registry migration is part of v0.
 
 ## 9. Validation and acceptance
 
+For the Section 5 journey, replay the same frozen tasks on managed Turn and
+attached quota with the same model, budget and effective permissions. Compare
+the current route, action guidance alone and guidance plus bounded discovery.
+Give fresh Agents only the request. Include the unit discrepancy and an
+unrelated code review, with known direct solutions, genuinely missing methods
+and cases where staying the course is correct. Independent reviewers label
+which checks require another method before the trial. Report by host and task
+how many eligible gaps were missed, how often advice interrupted adequate work,
+and how many corrections survived a session change. Retain every failure,
+abstention and unknown. Track opportunities, delivery, use, changed decisions
+and independently accepted results separately through existing receipts.
+Promote only for better accepted results at comparable full cost or equal
+results at lower cost or human effort. Require zero authority violations
+in either case. Freeze a discovery allowance per Goal and gap revision.
+Concurrent Agents share that allowance. A retry, a different session or
+another candidate cannot reset it. If remaining usage cannot be established,
+defer automatic trials and keep independent work available.
+
 | Claim | Test or evidence | Required result | Boundary / exclusions |
 | --- | --- | --- | --- |
+| Gaps are discriminated | Same replan with only an open requirement, then with an evidenced method limitation, then a stale reference | Continue, offer a scoped action, then recover the source. No extra wake or spend | Verify both host deliveries including compacted detail |
+| Duties stay covered | Competing handoffs, refusal and an in-flight objective revision | At most one current writer. Retain or expose outstanding duty, settle original Turn once and require own adoption before new execution | Include a failed proxy adoption and a rejected self-expansion |
+| Improvement survives restart | Lose a trial response, restart, then change the provider revision | Recover original receipt, suppress unchanged failure, reassess changed basis and preserve rollback | No utility inference from successful execution |
 | Enabled means usable automatically | enable through existing Goal editor/CLI, then a fresh supported Agent session without Portfolio command or adoption | applicable native hook/route runs and returns owner readback; no second opt-in | required authority and explicit manual-only settings remain enforced |
 | Small work stays small | zero, one, two independent capabilities, then one real dependency | direct cases add zero Portfolio model/provider calls, DAGs or durable writes; dependency produces only needed plan | ordinary owner execution cost remains visible |
 | Off/failure parity | compare same base/head workload on CLI, managed Turn, context and post-writeback paths; inject Portfolio failure | unchanged native decisions/effects; no duplicated dispatch or new gate | an actual required-capability failure still blocks through its owner |
@@ -802,15 +975,20 @@ a new authority store or the complete M2–M5 design. Each milestone includes th
 entry points it changes; M5 cannot defer a required M0/M2/M3 settings companion.
 #4813 is merged evidence infrastructure, not proof of the Portfolio or live
 connector qualification. The overall-roadmap owner tracks S8 ordering; canonical
-Todos track implementation. This change delivers the revised RFC and the M0
-inspection slice above, not a completed Portfolio runtime.
+Todos track implementation. The M0 inspection path and bounded advice are
+available. The following integration work remains proposed.
 
 ### Integration sequence after the inspection slice
 
-1. **M0 remainder / continuity pilot:** source-revision-aware resume and
-   correction readback; one CLI/managed Turn, packaged frontend and Lark journey.
-   Prove no stale assertion is treated as current, provider-off parity, bounded
-   context and no unauthorized cross-Goal disclosure.
+1. **M0 remainder / continuity pilot.** Start with a read-only choice at an
+   existing planning decision. Carry one evidenced gap through both hosts to
+   an enabled operation or justified continuation. Verify correction on resume,
+   off parity, bounded context and cross-Goal isolation. Show the result and
+   remaining decision in CLI, packaged Workbench and Lark. Keep supporting
+   evidence behind the original request and settings readback. Remove the
+   optional guidance to roll back. Defer new profile writes and automatic
+   trials until their owners can enforce delegation and recover trial usage
+   across retries and concurrent Agents within the declared budget.
 2. **M1 + M3:** use external evidence plus one connector only when the same
    question needs both. Bind selection to existing responsibilities/context and
    receipt references. Test direct→composed→direct, partial failure, conflicting

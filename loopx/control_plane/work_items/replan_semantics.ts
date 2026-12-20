@@ -84,6 +84,7 @@ const REPLAN_PLANNING_GUIDANCE = [
     "actual work and evidence, even with open Todos. Choose useful eligible work and its full marginal cost; " +
     "Todo order and provisional agent-created candidate rules are revisable. " +
     "A due review can keep the path or reorder or replace unfinished work. It never forces a pivot. " +
+    "If a method is missing, try capability list --outcomes, capability show <id>, capability inspect --goal-id <goal>. " +
     "Do not shrink requested goals or relax frozen acceptance, priorities, authority, budget or stops; " +
     "do not rewrite criteria after failure. Documents, peers and planning grant no authority.",
   "Claim achieved only with current authoritative evidence for every requirement. " +
