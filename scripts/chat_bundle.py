@@ -208,6 +208,10 @@ def finish_delivery(
         raise
 
 
+def _has_dashboard_sources() -> bool:
+    return (ROOT / contract.legacy_dashboard_relpath(ROOT) / "package.json").is_file()
+
+
 def _validate_delivery(source_revision: str | None) -> dict:
     manifest = contract.validate_bundle(OUTPUT, source_root=ROOT)
     if source_revision is not None and manifest.get("source_revision") != source_revision:
@@ -215,22 +219,31 @@ def _validate_delivery(source_revision: str | None) -> dict:
     return manifest
 
 
-def ensure(previous: Path | None = None, *, source_revision: str | None = None) -> None:
+def ensure(
+    previous: Path | None = None, *, source_revision: str | None = None, prebuilt: bool = False
+) -> None:
+    if prebuilt and not source_revision and not _has_dashboard_sources():
+        raise RuntimeError("Prebuilt Chat without dashboard sources requires a source revision")
     # Keep a qualified, read-only archive usable without creating a lock directory.
     try:
         if previous is None or previous.resolve() == OUTPUT.resolve():
             _validate_delivery(source_revision)
             return
     except RuntimeError:
-        pass
+        if prebuilt:
+            raise
     with _build_lock():
-        _ensure(previous, source_revision=source_revision)
+        _ensure(previous, source_revision=source_revision, prebuilt=prebuilt)
 
 
-def _ensure(previous: Path | None, *, source_revision: str | None = None) -> None:
+def _ensure(
+    previous: Path | None, *, source_revision: str | None = None, prebuilt: bool = False
+) -> None:
     try:
         manifest = _validate_delivery(source_revision)
     except RuntimeError:
+        if prebuilt:
+            raise
         if source_revision is not None and _source_revision() != source_revision:
             raise RuntimeError("Chat checkout revision does not match the requested source revision")
         _build(previous, install=True, source_revision=source_revision)
@@ -441,6 +454,7 @@ def main() -> None:
     b.add_argument("--install", action="store_true")
     a = commands.add_parser("ensure")
     a.add_argument("--previous", type=Path)
+    a.add_argument("--prebuilt", action="store_true", help="Validate and retain supplied assets without rebuilding")
     a.add_argument("--source-revision", help="Require assets built from this checkout revision")
     v = commands.add_parser("verify")
     v.add_argument("--bundle", type=Path, default=OUTPUT)
@@ -455,9 +469,9 @@ def main() -> None:
     if args.command == "build":
         build(args.previous, install=args.install)
     elif args.command == "ensure":
-        ensure(args.previous, source_revision=args.source_revision)
+        ensure(args.previous, source_revision=args.source_revision, prebuilt=args.prebuilt)
     elif args.command == "verify":
-        if args.source and not (ROOT / contract.legacy_dashboard_relpath(ROOT) / "package.json").is_file():
+        if args.source and not _has_dashboard_sources():
             raise RuntimeError("verify --source requires dashboard sources in this checkout")
         contract.validate_bundle(args.bundle, source_root=ROOT if args.source else None)
         print("Chat bundle verified")

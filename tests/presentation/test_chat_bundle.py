@@ -115,6 +115,35 @@ def test_explicit_source_verification_requires_dashboard_sources(source, tmp_pat
     builder.main()
 
 
+def test_prebuilt_install_validates_archive_without_build_or_dashboard(source, tmp_path, monkeypatch):
+    builder.build(None)
+    revision = validate_bundle(builder.OUTPUT)["source_revision"]
+    previous = tmp_path / "previous"
+    shutil.copytree(builder.OUTPUT, previous)
+    source["name"] = "two"
+    builder.build(None)
+    (tmp_path / "apps/presentation/dashboard/package.json").unlink()
+    monkeypatch.setattr(builder, "_build", lambda *a, **kw: pytest.fail("prebuilt install rebuilt Chat"))
+    with pytest.raises(RuntimeError, match="requires a source revision"):
+        builder.ensure(prebuilt=True)
+    args = ["chat_bundle.py", "ensure", "--prebuilt", "--source-revision", revision]
+    monkeypatch.setattr(sys, "argv", args)
+    builder.main()
+    with pytest.raises(RuntimeError, match="different source revision"):
+        builder.ensure(source_revision="b" * 40, prebuilt=True)
+
+    args.extend(["--previous", str(previous)])
+    builder.main()
+    installed = validate_bundle(builder.OUTPUT)
+    assert installed["source_revision"] == revision
+    assert "assets/one.js" in installed["files"]
+    (builder.OUTPUT / "assets/two.js").write_text("corrupt")
+    with pytest.raises(RuntimeError, match="bundle file changed"):
+        builder.ensure(source_revision=revision, prebuilt=True)
+    with pytest.raises(RuntimeError, match="bundle file changed"):
+        builder.main()
+
+
 def test_ensure_pins_requested_revision_without_changing_ordinary_reuse(source, monkeypatch):
     original_revision = "a" * 40
     next_revision = "b" * 40
