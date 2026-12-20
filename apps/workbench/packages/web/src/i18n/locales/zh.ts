@@ -4597,6 +4597,8 @@ export const zh = {
   'loopx.switch.done': '已交接给',
   'loopx.switch.target': '交接给',
   'loopx.switch.fullNote': '完整访问允许联网、执行命令和读写工作区外的文件。',
+  'loopx.switch.waitAccess': '本轮正在运行。可以先选权限，本轮结束后再确认保存。',
+  'loopx.switch.fixedAccess': '当前执行器的权限固定。如需调整，请在本轮结束后交接给支持权限切换的执行器。',
   'loopx.switch.taskOnly': '从下一轮任务生效。只读提问和目标审批规则保持不变。',
   'loopx.switch.allowFull': '允许完整访问',
   'loopx.switch.saveAccess': '保存权限',

@@ -123,6 +123,7 @@ interface ConfirmProps {
   continueGoal?: boolean;
   /** Already-loaded Goal capabilities from the parent surface, avoiding an initial flicker/re-preview. */
   initialCapabilities?: GoalAgentCapability[];
+  onAgentChoice?: (agent: string) => void;
   onCreated: (threadId: string, scheduleError?: string, unconfirmed?: boolean) => void;
   onCancel: () => void;
 }
@@ -132,7 +133,7 @@ interface ConfirmProps {
  * still pass through this confirmation dialog with their disclosure visible before creation;
  * when `continueGoal` is true, their auto-continue switch starts enabled so confirmation is one step.
  */
-export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, continueGoal, initialCapabilities = [], onCreated, onCancel }: ConfirmProps) {
+export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: draftCwd, permission: draftPermission, text, prefill, model, effort, agentEfforts, images, continueGoal, initialCapabilities = [], onAgentChoice, onCreated, onCancel }: ConfirmProps) {
   const initialPermission = prefill?.initialPermission ?? draftPermission;
   const initialScheduled = Boolean(prefill?.suggestedSchedule);
   const initialCompletion = prefill?.initialCompletion ?? '';
@@ -285,6 +286,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
       ? permission
       : defaultGoalPermission(nextCap);
     setAgent(next);
+    onAgentChoice?.(next);
     setModels([]);
     if (nextPermission !== permission) setPermission(nextPermission);
     setConsent(
