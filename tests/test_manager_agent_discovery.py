@@ -335,7 +335,7 @@ def test_unconfigured_remote_route_cannot_fall_back_to_local_host(tmp_path):
 
 
 def test_manager_views_discover_and_resolve_in_process_managed_runtime_peer(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     chat_root = tmp_path / "live-chat-runtime"
     monkeypatch.setenv("LOOPX_CHAT_RUNTIME_ROOTS", "")
@@ -360,15 +360,19 @@ def test_manager_views_discover_and_resolve_in_process_managed_runtime_peer(tmp_
     )
     before_registry = registry.read_bytes()
 
-    agents = reader.read(TOOL_NAME, {"view": "agents", "query": "PR REVIEW"})
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            "loopx.control_plane.collaboration.managed_peer_sessions._scan_session_metadata",
+            lambda *_: pytest.fail("ordinary inventory must not scan Chat sessions"),
+        )
+        agents = reader.read(TOOL_NAME, {"view": "agents", "query": "PR REVIEW"})
+        denied = reader.read(
+            TOOL_NAME, {"view": "agent_route", "goal_id": "private", "agent_id": "hidden-worker"},
+        )
+    assert denied["error"] == "goal_outside_available_scope"
     assert agents["ok"] is True and agents["matched"] == 1
-    assert agents["rows"][0]["host_surfaces"] == ["managed_runtime"]
-    assert agents["rows"][0]["registered_host_binding"] == {
-        "outcome": "single_candidate",
-        "candidate_count": 1,
-        "address_shared": False,
-        "scope": "goals_supplied",
-    }
+    assert agents["rows"][0]["host_surfaces"] == []
+    assert agents["rows"][0]["registered_host_binding"]["candidate_count"] == 0
 
     route = reader.read(
         TOOL_NAME,

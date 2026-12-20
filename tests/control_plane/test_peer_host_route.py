@@ -514,7 +514,7 @@ def test_managed_runtime_session_resolves_across_cli_directory_and_inbox(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_source_fixture,
     )
@@ -626,26 +626,18 @@ def test_managed_runtime_session_resolves_across_cli_directory_and_inbox(
     assert code == 0
     assert closed_bound["status"] == "missing"
 
-    code, directory = run_cli(
-        "agent-directory", "--goal-id", "goal", "--agent-id", "builder"
-    )
+    # Inventory uses registered addresses only, even with live sessions on disk.
+    with monkeypatch.context() as guard:
+        guard.setattr(
+            "loopx.control_plane.collaboration.managed_peer_sessions._scan_session_metadata",
+            lambda *_: pytest.fail("agent-directory must not scan Chat sessions"),
+        )
+        code, directory = run_cli(
+            "agent-directory", "--goal-id", "goal", "--agent-id", "builder"
+        )
     assert code == 0
     rows = {row["agent_id"]: row for row in directory["rows"]}
-    assert rows["reviewer"]["peer_route"] == {
-        "schema_version": "loopx_agent_binding_route_v0",
-        "agent_id": "reviewer",
-        "outcome": "single_candidate",
-        "address_shared": False,
-        "candidate_count": 1,
-        "candidates": [
-            {
-                "thread_id": active["session_id"],
-                "host_surface": "managed_runtime",
-            }
-        ],
-        "scope": "goals_supplied",
-        "provenance": "run_history.goals[].coordination.thread_agent_bindings+chat.sessions.managed_runtime",
-    }
+    assert rows["reviewer"]["peer_route"]["outcome"] == "no_candidate"
     assert rows["builder"]["peer_route"]["outcome"] == "no_candidate"
 
     brief = tmp_path / "brief.json"
@@ -683,10 +675,11 @@ def test_managed_runtime_session_resolves_across_cli_directory_and_inbox(
     assert req["host_delivery"]["thread_id"] == active["session_id"]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
 def test_coexisting_static_codex_binding_and_managed_runtime_session_fail_closed_until_narrowed(
-    tmp_path: Path,
+    tmp_path: Path, legacy: bool,
 ) -> None:
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     runtime = tmp_path / "runtime"
     registry = _registry(tmp_path, [_binding("legacy-codex-thread", "reviewer")])
@@ -701,6 +694,12 @@ def test_coexisting_static_codex_binding_and_managed_runtime_session_fail_closed
         channel_id="agent.reviewer",
     )
     store.update_session(managed["session_id"], continue_goal=False)
+    if legacy:
+        path = store.root / "sessions" / managed["session_id"] / "session.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        del payload["session_mode"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        assert store.public_session(payload)["session_mode"] == "managed_runtime"
 
     ambiguous = resolve_peer_host_route(
         registry,
@@ -762,7 +761,7 @@ def test_split_launchagent_chat_root_bridges_only_linked_source_registry(
     tmp_path: Path,
 ) -> None:
     import plistlib
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
     from loopx.control_plane.collaboration.managed_peer_sessions import (
         discover_chat_runtime_roots,
         observe_managed_peer_sessions,

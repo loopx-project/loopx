@@ -58,7 +58,6 @@ class ManagedPeerSessionSnapshot:
     activities: Mapping[str, HostThreadActivity]
     runtime_details: Mapping[str, dict[str, Any]]
     corrupt_session_ids: frozenset[str]
-    roots_scanned: int
 
 
 _EMPTY_SNAPSHOT = ManagedPeerSessionSnapshot(
@@ -67,7 +66,6 @@ _EMPTY_SNAPSHOT = ManagedPeerSessionSnapshot(
     activities={},
     runtime_details={},
     corrupt_session_ids=frozenset(),
-    roots_scanned=0,
 )
 
 
@@ -232,7 +230,8 @@ def _scan_session_metadata(roots: Sequence[Path]) -> tuple[list[dict[str, Any]],
             if payload.get("session_id") != dir_name:
                 corrupt.add(dir_name)
                 continue
-            rows.append({key: payload.get(key) for key in _SESSION_METADATA_KEYS})
+            # Preserve missing fields so a legacy row differs from an explicit null.
+            rows.append({key: payload[key] for key in _SESSION_METADATA_KEYS if key in payload})
     return rows, frozenset(corrupt)
 
 
@@ -299,14 +298,7 @@ def observe_managed_peer_sessions(
 
     raw_sessions, corrupt_ids = _scan_session_metadata(roots)
     if not raw_sessions and not corrupt_ids:
-        return ManagedPeerSessionSnapshot(
-            active_bindings=(),
-            archived_bindings=(),
-            activities={},
-            runtime_details={},
-            corrupt_session_ids=frozenset(),
-            roots_scanned=len(roots),
-        )
+        return _EMPTY_SNAPSHOT
 
     profile_id = (
         registry_snapshot.get("profile_id")
@@ -362,7 +354,6 @@ def observe_managed_peer_sessions(
         activities=activities,
         runtime_details=runtime_details,
         corrupt_session_ids=corrupt_ids - set(activities),
-        roots_scanned=len(roots),
     )
 
 

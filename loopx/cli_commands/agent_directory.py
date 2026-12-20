@@ -80,8 +80,6 @@ def handle_agent_directory(args, registry_path, runtime_root, print_payload, out
             goal_id=args.goal_id,
             caller_agent_id=args.agent_id,
             cursor=args.cursor,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
         )
     except (
         ValueError,

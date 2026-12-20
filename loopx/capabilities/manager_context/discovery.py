@@ -8,14 +8,10 @@ from __future__ import annotations
 
 import hashlib
 from collections import Counter
-from collections.abc import Sequence
 from pathlib import Path
 from enum import Enum
 
 from ...agent_registry import agent_profile_for_goal, registered_agent_ids_for_goal
-from ...control_plane.collaboration.managed_peer_sessions import (
-    observe_managed_peer_sessions,
-)
 from ...control_plane.goals.activation import goal_activation_state
 from ...control_plane.runtime.public_safety import (
     public_safe_compact_text,
@@ -68,8 +64,6 @@ def agent_page(
     registry_path: Path, *, goal_ids: list[str] | None, query: str = "",
     include_stopped: bool = False, offset: int = 0, limit: int = 8,
     delegation: dict | None = None,
-    runtime_root: Path | str | None = None,
-    chat_runtime_roots: Sequence[Path | str] | None = None,
 ) -> dict:
     """Filter the full permitted registry before paging; never collect live status."""
     try:
@@ -94,17 +88,6 @@ def agent_page(
     delivery_known = isinstance(delegation, dict) and delegation.get("mode") == "context_only"
     allowed = {(r.get("goal_id"), r.get("agent_id"))
                for r in (delegation or {}).get("targets", []) if isinstance(r, dict)}
-    unique_visible = [g for g in visible if counts[g["id"]] == 1]
-    managed_snapshot = observe_managed_peer_sessions(
-        goals=unique_visible,
-        registry_path=Path(registry_path),
-        registry_snapshot=registry,
-        runtime_root=runtime_root,
-        chat_runtime_roots=chat_runtime_roots,
-    )
-    managed_bindings = (
-        managed_snapshot.active_bindings if managed_snapshot.roots_scanned else None
-    )
     rows, stopped = [], 0
     needle = query.strip().casefold()
     for goal in sorted(visible, key=lambda g: g["id"]):
@@ -121,9 +104,7 @@ def agent_page(
             continue
         for aid in sorted(registered_agent_ids_for_goal(goal)):
             profile = agent_profile_for_goal(goal, aid) or {}
-            bindings = summarize_agent_binding_routes(
-                [goal], agent_id=aid, managed_bindings=managed_bindings,
-            )
+            bindings = summarize_agent_binding_routes([goal], agent_id=aid)
             host_surfaces = sorted(
                 {
                     surface

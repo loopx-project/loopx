@@ -127,7 +127,9 @@ export function evaluateManagedRuntimePeerSessions(params: JsonObject): JsonObje
   for (const rawSession of params.sessions) {
     if (typeof rawSession !== "object" || rawSession === null || Array.isArray(rawSession)) continue;
     const row = rawSession as JsonObject;
-    if (row.schema_version !== CHAT_SESSION_SCHEMA || row.session_mode !== MANAGED_RUNTIME_SURFACE) {
+    // Only pre-mode records inherit the managed default. Reject explicit unknown modes.
+    const { session_mode: mode = MANAGED_RUNTIME_SURFACE } = row;
+    if (row.schema_version !== CHAT_SESSION_SCHEMA || mode !== MANAGED_RUNTIME_SURFACE) {
       continue;
     }
     const threadId = opaqueThreadId(row.session_id);

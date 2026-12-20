@@ -1336,11 +1336,11 @@ class ManagerInspection:
         if view in {"agents", "agent_route"}:
             if goal_id is not None:
                 ids = [goal_id]
-            store_root = getattr(getattr(self, "source_store", None), "root", None)
-            chat_roots = [store_root.parent] if isinstance(store_root, Path) else None
             if view == "agent_route":
                 from ...control_plane.collaboration.peer_host_route import resolve_peer_host_route
 
+                store_root = getattr(getattr(self, "source_store", None), "root", None)
+                chat_roots = [store_root.parent] if isinstance(store_root, Path) else None
                 result = resolve_peer_host_route(self.registry_path, goal_id=goal_id,
                                                 agent_id=arguments["agent_id"],
                                                 thread_link=arguments.get("thread_link"),
@@ -1355,8 +1355,7 @@ class ManagerInspection:
 
             grant = self.delegation_authority() if self.delegation_authority else self.context.get("context_delegation")
             result = agent_page(self.registry_path, goal_ids=ids, query=arguments.get("query", ""),
-                                include_stopped=include_stopped, offset=offset, limit=limit, delegation=grant,
-                                runtime_root=self.runtime_root, chat_runtime_roots=chat_roots)
+                                include_stopped=include_stopped, offset=offset, limit=limit, delegation=grant)
             if not self.scope_valid():
                 return {"ok": False, "error": "authorization_changed"}
             self.record(result)
