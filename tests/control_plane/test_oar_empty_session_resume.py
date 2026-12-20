@@ -353,9 +353,9 @@ def test_not_listed_with_prior_upstream_activity_fails_closed(
     assert sid not in runtime.adapters
 
 
-@pytest.mark.parametrize("during_handshake", [False, True])
-def test_manual_resume_preserves_reply_without_turn_id(
-    empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, during_handshake: bool,
+@pytest.mark.parametrize("case", ["earlier-reply", "late-reply", "missing-id", "original-id"])
+def test_manual_resume_refuses_unproven_replacement(
+    empty_resume_runtime, monkeypatch: pytest.MonkeyPatch, case: str,
 ) -> None:
     store, runtime, work_dir = empty_resume_runtime
     session = _create_session(store, work_dir)
@@ -368,11 +368,15 @@ def test_manual_resume_preserves_reply_without_turn_id(
 
     def handshake(params, **kwargs):
         opened = open_session(params, **kwargs)
-        if not params.get("resume") and during_handshake:
+        if case == "late-reply":
             add_reply()
+        elif case == "missing-id":
+            opened.pop("native_session_id")
+        elif case == "original-id":
+            opened["native_session_id"] = session["upstream_thread_id"]
         return opened
 
-    if not during_handshake:
+    if case == "earlier-reply":
         add_reply()
     monkeypatch.setattr(client, "open_session", handshake)
     monkeypatch.setattr(oar_adapter, "default_oar_client", lambda: client)
@@ -380,9 +384,10 @@ def test_manual_resume_preserves_reply_without_turn_id(
         runtime._ensure_adapter_locked(session, work_dir=work_dir, objective="Resume")
 
     assert caught.value.error_code == "resume_failed"
-    assert len(client.opens) == (2 if during_handshake else 1)
+    assert len(client.opens) == (1 if case == "earlier-reply" else 2)
     assert store.load_session(sid)["upstream_thread_id"] == "old-empty-thread"
-    assert store.messages(sid)[-1]["text"] == "Earlier answer"
+    if case in {"earlier-reply", "late-reply"}:
+        assert store.messages(sid)[-1]["text"] == "Earlier answer"
     assert sid not in runtime.adapters
     assert not client.prompts
 

@@ -125,7 +125,7 @@ def test_trusted_owner_capabilities_model_catalog_and_complete_steward_turn(
 
 
 @pytest.mark.parametrize("stale", [None, {"model": "gemini-4-neon"}, {"effort": "high"},
-                                   {"native_session_id": "different-thread"}])
+                                   {"native_session_id": "different-thread"}, {"native_session_id": None}])
 def test_machine_model_edit_resumes_only_a_confirmed_thread(
     runtime: ChatRuntimeController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: dict | None,
 ) -> None:

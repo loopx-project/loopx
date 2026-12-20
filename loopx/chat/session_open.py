@@ -1614,36 +1614,35 @@ class ChatSessionLifecycleMixin:
             def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:
                 return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
 
+            from .oar_chat_adapter import OarChatAdapter
+
             try:
                 adapter = start_adapter(native_resume)
             except Exception as exc:
                 is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
-                recover_empty_oar = bool(
-                    is_resume_cwd
-                    and _can_recover_empty_oar_resume(
+
+                def unprompted() -> bool:
+                    return _can_recover_empty_oar_resume(
                         self, session, selected_agent=str(selected_agent), native_resume=native_resume,
                         accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
                     )
-                )
-                rotate_oar_worktree = bool(
+
+                recovered_empty_oar_resume = is_resume_cwd and unprompted()
+                oar_worktree_rotated = bool(
                     resume_unrestricted_oar and native_resume and resume_cwd_reason is None
                     and _should_rotate_oar_resume_thread(exc, session=session, work_dir=work_dir)
                 )
-                if not (recover_empty_oar or rotate_oar_worktree):
+                if not (recovered_empty_oar_resume or oar_worktree_rotated):
                     raise
                 adapter = start_adapter(None)
-                if recover_empty_oar:
-                    # Only a fully empty ledger reaches this retry. Recheck after
-                    # the fresh handshake before publishing its thread identity.
-                    if not _can_recover_empty_oar_resume(
-                        self, session, selected_agent=str(selected_agent), native_resume=native_resume,
-                        accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
-                    ):
+                if recovered_empty_oar_resume:
+                    # Require a fresh provider ID, then check for activity during the handshake.
+                    confirmed = adapter.confirmed_native_id if isinstance(adapter, OarChatAdapter) else None
+                    if (not confirmed or not confirmed.strip() or confirmed == native_resume
+                            or any(row["thread_id"] == confirmed for row in session.get("upstream_context_history") or [])
+                            or not unprompted()):
                         adapter.close_session()
                         raise
-                    recovered_empty_oar_resume = True
-                else:
-                    oar_worktree_rotated = True
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1654,19 +1653,16 @@ class ChatSessionLifecycleMixin:
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
                 expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
                 if refresh_oar_model:
-                    if native_resume and not recovered_empty_oar_resume and adapter.upstream_thread_id != native_resume:
+                    if (native_resume and not recovered_empty_oar_resume
+                            and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
                         raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
                                                   error_code="unsupported_configuration", gate=None)
                     expected_model = (agent_config or {}).get("model")
                     expected_effort = (agent_config or {}).get("reasoning_effort")
                 observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
-                if resume_unrestricted_oar and not expected_model:
-                    from .oar_chat_adapter import OarChatAdapter
-
-                    # last_model was a hint for the eager handshake only.
-                    # Keep the provider observation separate from explicit pins.
-                    if isinstance(adapter, OarChatAdapter):
-                        adapter.requested_model = None
+                if resume_unrestricted_oar and not expected_model and isinstance(adapter, OarChatAdapter):
+                    # The last observation was a handshake hint, not a session pin.
+                    adapter.requested_model = None
                 if session.get("upstream_mode") == CODEX_GOAL_CHAT_MODE:
                     if not isinstance(adapter, CodexAppServerAdapter):
                         raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.",
