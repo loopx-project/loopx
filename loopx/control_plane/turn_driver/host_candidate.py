@@ -913,6 +913,19 @@ def append_bounded_ellipsis(text: str, limit: int) -> str:
     return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
 
 
+def redact_turn_detail(raw: object) -> str:
+    """Remove private fragments before the caller applies its own size budget."""
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS
+
+    text = str(raw or "").strip()
+    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
+        text = pattern.sub("<local-path-redacted>", text)
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return text
+
+
 def _prepare_public_safe_evidence_chunks(
     raw: object, *, field: str, max_items: int, max_item_chars: int,
 ) -> tuple[list[str], list[str]] | None:
@@ -923,6 +936,10 @@ def _prepare_public_safe_evidence_chunks(
     normalized_items: list[str] = []
     for idx, item in enumerate(raw):
         cleaned = " ".join(cast(str, item).split()).strip()
+        if field == "validation_evidence":
+            # Redact before splitting so a private fragment cannot straddle
+            # chunks or cause the rest of the checks to lose their capture.
+            cleaned = redact_turn_detail(cleaned)
         try:
             validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
         except ValueError:

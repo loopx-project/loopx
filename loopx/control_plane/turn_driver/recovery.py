@@ -356,15 +356,10 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
-    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
+    from ..runtime.public_safety import compact_text
+    from .host_candidate import redact_turn_detail
 
-    text = str(raw or "").strip()
-    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
-        text = pattern.sub("<local-path-redacted>", text)
-    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
-        return "private diagnostic omitted"
-    return compact_text(text, limit=limit)
+    return compact_text(redact_turn_detail(raw), limit=limit)
 
 
 def supplement_missing_gap(
