@@ -507,6 +507,38 @@ payload 哈希均通过。原 Core + Workspace 环境未被补入 Research。
 系统和 Chrome 为真实执行。既有场景保留各自验收版本，不声明真实模型、原生
 WebView、完整 App/IM 生命周期、RFC 全部验收、合并或发布完成。
 
+## 安装版 Goal 恢复与阻塞原因读回
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) 版本
+`1b753c91a5` 将同一包来源边界延伸至 Goal 验收恢复和阻塞原因读回。仅取消
+强制 `PYTHONPATH` 不够：普通 `-c`/`-m` 子进程仍可能通过工作目录导入
+checkout。阻塞夹具现在向子进程传递现有隔离 CLI 启动计划；Goal 初始化显式
+加载现有 canary 与 canonical-authority 测试 helper，复用进程内 CLI 入口
+helper。辅助读回与清理也显式选择包来源。未把测试包、可选能力、新产品 owner
+或新依赖移入 Core。
+
+来源/HTTP 测试通过 27 项，包含九个真实脚本入口的源码/缺安装包启动检查，
+以及阻塞读回父子进程包来源一致性。仍排除两项无关研究历史测试。在未改变的
+Core + Workspace wheel 上，原 Goal 恢复断言通过真实 SQLite/HTTP/CLI 和
+打包页面的 Chrome 渲染：提交后丢响应、协调读回失败、沿用原操作重放且不重复
+添加要求、并发原生修订与显式 rebase、旧依据拒绝、导入检查配置、lifetime
+重置及远程同 ID 隔离。390px 与键盘断言通过。本地驱动仅调整启动器/路径来
+使用已安装 Chrome，保留原场景断言。执行审计观察到 802 个安装版产品 Python
+文件，拒绝执行 checkout 产品代码，仅允许显式加载的源码 canary helper。
+
+原阻塞原因场景在真实 File authority 上通过中英文、桌面和手机验证：原因变更、
+可选原因缺失、循环依赖修复、blocked 转 open、完成/归档历史及零 UI 写入。
+已检查窄屏截图，恢复草稿仍保留，阻塞原因可见。全部 6,349 个 Core/Workspace
+payload 哈希未变。成功浏览器阶段至少保留 2,389,676,032 字节，继续遵守
+2 GiB 下限。首次本地审计驱动语法错误导致未能启动，保留为驱动失败；修正后
+通过，随后测试 helper 导入清理后的重放也通过。Ruff 及最终 head 的 standard
+premerge 均通过：七项目录检查、八项风险检查、直接检查和公开边界扫描。累计
+19 文件修改按普通审阅处理。
+
+本次验证安装版本地恢复和读回旅程，传输故障及来源/lifetime 投影为合成输入。
+未调用模型、活动 Goal、原生 WebView 或外部账户。其他直接启动入口及剩余
+App/IM 生命周期旅程仍待验证，两个 RFC 均未全部完成。
+
 ## 剩余验收
 
 R1/R2/M3、原 V1–V10 范围、完整 D2/D5 闭合、整任务成本及 TypeScript

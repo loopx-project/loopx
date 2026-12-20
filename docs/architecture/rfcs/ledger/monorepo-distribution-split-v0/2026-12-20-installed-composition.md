@@ -648,6 +648,48 @@ backend, CLI, Node, filesystem and Chrome are real. Prior scenarios retain their
 own tested revisions. No real model, native WebView, full App/IM lifecycle,
 complete RFC acceptance, merge or release is claimed.
 
+## Installed Goal recovery and blocked-reason readback
+
+[PR #11671](https://github.com/loopx-project/loopx/pull/11671) at `1b753c91a5`
+extends the same package-origin boundary to Goal acceptance recovery and blocked
+reason readback. Avoiding forced `PYTHONPATH` alone was insufficient: ordinary
+`-c`/`-m` children could still import the checkout through their working directory.
+The blocked fixture now passes the existing isolated CLI plan into its child;
+Goal setup explicitly loads the existing canary and canonical-authority test
+helpers and reuses the in-process CLI entrypoint helper. Auxiliary readback and
+cleanup also select their package explicitly. No testing package, optional
+capability, product owner or new dependency moves into Core.
+
+The provenance/HTTP suite passes 27 cases, including source/missing-install
+startup for nine actual script callers and matching parent/child package origins
+for blocked readback. Two unrelated research-history cases remain excluded.
+On the unchanged Core + Workspace wheels, the original Goal recovery assertions
+pass against real SQLite/HTTP/CLI and packaged Chrome rendering: committed write
+with a lost reply, failed reconciliation, same-operation replay without duplicate
+requirements, concurrent native refinement with explicit rebase, stale-basis
+refusal, imported check configuration, lifetime reset and remote same-id isolation.
+The 390px and keyboard assertions pass. A local driver changes only launcher/path
+selection to use installed Chrome; it retains the original scenario assertions.
+An execution audit observes 802 installed product Python files and rejects
+checkout product execution, except the explicitly loaded source canary helper.
+
+The original blocked-reason scenario passes on a real File authority in Chinese
+and English, desktop and mobile: changed causes, missing optional reason, cycle
+repair, blocked-to-open transition, completion/archive history and zero UI writes.
+Inspected narrow captures preserve the recovery draft and make the blocker visible.
+All 6,349 Core/Workspace payload hashes remain unchanged. The successful browser
+stages retain at least 2,389,676,032 bytes free under the unchanged 2 GiB floor.
+An initial local audit-driver syntax error prevented startup; it is retained as
+a driver failure, followed by a successful corrected run and a successful replay
+after fixture import cleanup. Ruff and final-head standard premerge pass: seven
+catalog checks, eight risk checks, direct checks and public-boundary scan. The
+cumulative 19-file diff uses ordinary review.
+
+These are installed local recovery and readback journeys with synthetic transport
+failures and source/lifetime projections. No model, live Goal, native WebView or
+external account runs. Other direct launchers and remaining App/IM lifecycle
+journeys still need qualification; neither RFC is complete.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
