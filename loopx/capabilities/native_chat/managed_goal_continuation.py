@@ -435,7 +435,7 @@ def _resolve_managed_advancement_operation_id(
     revision: str | None = None,
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: Callable[[str], Mapping[str, Any] | None] | None = None,
-    on_wait: Callable[[bool], None] | None = None,
+    on_wait: Callable[[bool, int | None], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -480,7 +480,7 @@ def _next_advancement(
     on_retained: Callable[[str, Mapping[str, Any], bool, Mapping[str, Any] | None], None] | None = None,
     controller: Any = None, choices: Mapping[str, str] | None = None, index: ManagedHistory | None = None,
     decision_for: Callable[[str, str], Mapping[str, Any] | None],
-    on_wait: Callable[[bool], None] | None = None,
+    on_wait: Callable[[bool, int | None], None] | None = None,
     on_limit: Callable[[int], None] | None = None,
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
@@ -654,6 +654,7 @@ def _next_advancement(
             last = executions[-1]
             if last is not _completed_native_execution(attempts[-1][1]):
                 return
+            deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
                 followup = scheduled_turn_followups(
                     wake_decision, [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
@@ -663,14 +664,12 @@ def _next_advancement(
                         renewed.add(final_todo)
                     due = True
                     return
-                if followup and "next_eligible_at_ms" in followup[0]:
-                    record_check(controller, actor["session_id"], "scheduled",
-                                 next_eligible_at_ms=followup[0]["next_eligible_at_ms"])
-                    return
+                if followup:
+                    deadline = followup[0].get("next_eligible_at_ms")
             if on_retained:
                 on_retained(previous, final_turn, False, proof)
             if on_wait:
-                on_wait(last.get("task_read_only") is True)
+                on_wait(last.get("task_read_only") is True, deadline)
         elif candidate_operation is None and receipt.result_kind == "validated_progress":
             if on_retained:
                 on_retained(operation, final_turn, True, final_recovery)
@@ -993,13 +992,15 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # failed admission or unavailable lease alone is insufficient.
     has_wait = False
 
-    def retained_wait(read_only: bool) -> None:
+    def retained_wait(read_only: bool, deadline: int | None = None) -> None:
         nonlocal has_wait
+        # A deadline defers this task, not intake for a new delegation.
         has_wait = True
         record_check(
             service.controller,
             session,
-            "retained_wait",
+            "scheduled" if deadline is not None else "retained_wait",
+            **({"next_eligible_at_ms": deadline} if deadline is not None else {}),
             **({"task_read_only": True} if read_only else {}),
             **drift_facts,
         )
