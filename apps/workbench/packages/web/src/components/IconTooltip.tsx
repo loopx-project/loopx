@@ -92,12 +92,34 @@ export function IconTooltipLayer() {
     };
 
     const closeTip = () => {
+      document.removeEventListener('pointermove', trackGap);
       if (visibleRef.current) {
         lastClosedAtRef.current = performance.now();
         visibleRef.current = false;
       }
       setTip((prev) => (prev ? null : prev));
     };
+
+    // Watch only the space between the two surfaces. A transparent overlay
+    // would steal clicks from nearby controls, and a timeout penalizes slow readers.
+    function inGap(e: PointerEvent): boolean {
+      const anchor = hoveredRef.current;
+      const bubble = bubbleRef.current;
+      if (!visibleRef.current || !anchor?.isConnected || !bubble) return false;
+      const a = anchor.getBoundingClientRect();
+      const b = bubble.getBoundingClientRect();
+      const { clientX: x, clientY: y } = e;
+      if (bubble.dataset.placement === 'left') {
+        return x >= b.right && x <= a.left && y >= Math.min(a.top, b.top) && y <= Math.max(a.bottom, b.bottom);
+      }
+      const above = bubble.dataset.placement === 'top';
+      return y >= (above ? b.bottom : a.bottom) && y <= (above ? a.top : b.top)
+        && x >= Math.min(a.left, b.left) && x <= Math.max(a.right, b.right);
+    }
+
+    function trackGap(e: PointerEvent) {
+      if (e.pointerType === 'mouse' && !inGap(e)) releaseHover();
+    }
 
     const releaseHover = () => {
       clearTimer();
@@ -138,7 +160,10 @@ export function IconTooltipLayer() {
     const onPointerOver = (e: PointerEvent) => {
       if (e.pointerType !== 'mouse' || !canHover()) return;
       const target = findTooltipTarget(e.target);
-      if (target === hoveredRef.current) return;
+      const overTip = e.target instanceof Node && bubbleRef.current?.contains(e.target);
+      if (!target && !overTip && inGap(e)) return;
+      document.removeEventListener('pointermove', trackGap);
+      if (overTip || target === hoveredRef.current) return;
 
       clearTimer();
       disconnectObserver();
@@ -175,9 +200,13 @@ export function IconTooltipLayer() {
 
     const onPointerOut = (e: PointerEvent) => {
       const current = hoveredRef.current;
-      if (!current) return;
+      if (!current || e.pointerType !== 'mouse') return;
       const next = e.relatedTarget instanceof Node ? e.relatedTarget : null;
-      if (next && current.contains(next)) return;
+      if (next && (current.contains(next) || bubbleRef.current?.contains(next))) return;
+      if (next && !findTooltipTarget(next) && inGap(e)) {
+        document.addEventListener('pointermove', trackGap);
+        return;
+      }
       releaseHover();
     };
 

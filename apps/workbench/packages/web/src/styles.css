@@ -16477,7 +16477,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   font-weight: 450;
   line-height: 1.35;
   overflow-wrap: anywhere;
-  pointer-events: none;
   user-select: none;
 }
 
