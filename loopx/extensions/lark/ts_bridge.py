@@ -35,14 +35,12 @@ DEFAULT_TRUNCATION_SUFFIX = "\n\n...truncated."
 MESSAGE_ID_RE = re.compile(r"\bom_[A-Za-z0-9_]+\b")
 PRESET_CARD_TEMPLATE_SCHEMA_VERSION = "loopx_lark_card_template_v0"
 TEAM_PLAN_CARD_ACTION_SCHEMA_VERSION = "loopx_team_plan_card_action_v0"
-FOCUS_TITLES = {"gates": "待我处理", "todos": "任务速览", "all": "总览"}
+
 BOARD_STYLE_AUTO_FLOW = "auto_flow"
 BOARD_STYLE_SEMANTIC_LANE_COLUMNS = "semantic_lane_columns"
 BOARD_STYLES = frozenset({BOARD_STYLE_AUTO_FLOW, BOARD_STYLE_SEMANTIC_LANE_COLUMNS})
 _GOAL_ID_FIELD = "LoopX Goal ID"
 _RESULT_ID_FIELD = "LoopX Result ID"
-
-ButtonValue = Callable[..., dict[str, str]]
 
 
 def _rpc(module: str, export: str, payload: Mapping[str, Any]) -> Any:
@@ -69,11 +67,7 @@ def _check_finite(value: Any) -> Any:
 
 
 # --- bot-scopes.ts ---
-_SCOPE_BUNDLES = cast(dict[str, list[str]], _rpc(_TS_BOT_SCOPES, "botScopesRpcDispatch", {"op": "bundles"}))
-CORE_BOT_SCOPES = tuple(_SCOPE_BUNDLES["core"])
-INBOX_BOT_SCOPES = tuple(_SCOPE_BUNDLES["inbox"])
-SINK_BOT_SCOPES = tuple(_SCOPE_BUNDLES["sink"])
-RECOMMENDED_BOT_SCOPES = tuple(_SCOPE_BUNDLES["recommended"])
+_SCOPE_EXPORTS = {f"{key.upper()}_BOT_SCOPES": key for key in ("core", "inbox", "sink", "recommended")}
 
 
 def recommended_bot_scope_apply_url(app_id: str, host: str = "open.larkoffice.com") -> str:
@@ -182,10 +176,20 @@ def _preset_spec(raw: Mapping[str, Any]) -> PresetCardTemplateSpec:
     )
 
 
-PRESET_CARD_TEMPLATES: dict[str, PresetCardTemplateSpec] = {
-    str(item["template_id"]): _preset_spec(item)
-    for item in cast(list[Mapping[str, Any]], _rpc(_TS_CARD_TEMPLATES, "cardTemplatesRpcDispatch", {"op": "list_presets", "includeExamples": True}))
-}
+def __getattr__(name: str) -> Any:
+    # Importing a transport must not start Node or load unrelated catalogs.
+    if name == "PRESET_CARD_TEMPLATES":
+        globals()[name] = {
+            item["template_id"]: _preset_spec(item)
+            for item in list_preset_card_templates(include_examples=True)
+        }
+    elif name in _SCOPE_EXPORTS:
+        bundles = _rpc(_TS_BOT_SCOPES, "botScopesRpcDispatch", {"op": "bundles"})
+        for attribute, key in _SCOPE_EXPORTS.items():
+            globals()[attribute] = tuple(bundles[key])
+    else:
+        raise AttributeError(name)
+    return globals()[name]
 
 
 def compact_markdown(text: object, *, max_chars: int = DEFAULT_MAX_MARKDOWN_CHARS, suffix: str = DEFAULT_TRUNCATION_SUFFIX) -> str:
@@ -230,57 +234,24 @@ def render_preset_card_template(template_id: str, payload: Mapping[str, Any]) ->
     }))
 
 
-def _triage_buttons(*choices: tuple[str, dict[str, str]]) -> dict[str, Any]:
-    return {"tag": "action", "actions": [{"tag": "button", "text": {"tag": "plain_text", "content": label}, "type": "default", "value": action} for label, action in choices]}
-
-
-def build_steward_triage_menu(value: ButtonValue) -> dict[str, Any]:
-    return {
-        "config": {"wide_screen_mode": True, "enable_forward": False},
-        "header": {"template": "blue", "title": {"tag": "plain_text", "content": "LoopX 快捷操作"}},
-        "elements": [_triage_buttons(*((label, value("query", focus=focus)) for focus, label in FOCUS_TITLES.items()))],
-    }
-
-
 def steward_triage_without_buttons(card: Mapping[str, Any], *, query_result: bool = False) -> dict[str, Any]:
     return cast(dict[str, Any], _rpc(_TS_CARD_TEMPLATES, "cardTemplatesRpcDispatch", {"op": "triage_without_buttons", "card": dict(card), "queryResult": query_result}))
 
 
-def build_steward_triage_projects(
-    value: ButtonValue, goals: Sequence[str], *, focus: str, offset: int, selected_goal: str = ""
-) -> dict[str, Any]:
-    page = goals[offset : offset + 6]
-    btns = [(compact_plain_text(g, max_chars=36), value("query", focus=focus, goal=g)) for g in page]
-    elements: list[dict[str, Any]] = [_triage_buttons(*btns[i : i + 2]) for i in range(0, len(btns), 2)]
-    if not goals:
-        elements.append({"tag": "div", "text": {"tag": "plain_text", "content": "当前没有可查看的项目。"}})
-    nav = []
-    if offset:
-        nav.append(("上一页", value("projects", focus=focus, offset=str(offset - 6))))
-    if offset + len(page) < len(goals):
-        nav.append(("下一页", value("projects", focus=focus, offset=str(offset + 6))))
-    if nav:
-        elements.append(_triage_buttons(*nav))
-    elements.append(_triage_buttons(("全部授权项目", value("query", focus=focus)), ("返回菜单", value("menu"))))
-    if selected_goal:
-        elements.insert(0, {"tag": "div", "text": {"tag": "plain_text", "content": "当前：" + compact_plain_text(selected_goal, max_chars=72)}})
-    return {"config": {"wide_screen_mode": True, "enable_forward": False}, "header": {"template": "blue", "title": {"tag": "plain_text", "content": "选择项目 · " + FOCUS_TITLES[focus]}}, "elements": elements}
-
-
 def build_steward_triage_card(
-    projection: Mapping[str, Any], *, value: ButtonValue | None = None, navigation_goal: str | None = None
+    projection: Mapping[str, Any] | None = None,
+    *,
+    operation: str = "query",
+    callback: Mapping[str, str] | None = None,
+    focus: str = "",
+    goal: str | None = None,
+    projects: Sequence[str] = (),
+    offset: str = "0",
 ) -> dict[str, Any]:
-    controls: list[list[Any]] | None = None
-    if value is not None:
-        focus = str(projection.get("focus") or "")
-        rows: list[tuple[str, dict[str, str]]] = [
-            ("选择项目", value("projects", focus=focus, goal=navigation_goal or "")),
-            ("返回菜单", value("menu")),
-        ]
-        if navigation_goal is not None:
-            rows.insert(0, ("刷新", value("query", focus=focus, goal=navigation_goal)))
-        controls = [[label, action] for label, action in rows]
-    return cast(dict[str, Any], _rpc(_TS_CARD_TEMPLATES, "cardTemplatesRpcDispatch", {"op": "triage_card", "projection": dict(projection), "controls": controls}))
+    return cast(dict[str, Any], _rpc(_TS_CARD_TEMPLATES, "cardTemplatesRpcDispatch", {
+        "op": "triage_card", "operation": operation, "projection": projection,
+        "callback": callback, "focus": focus, "goal": goal, "projects": list(projects), "offset": offset,
+    }))
 
 
 def _team_plan_frame(proposal: Mapping[str, Any]) -> dict[str, Any]:

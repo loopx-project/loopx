@@ -70,8 +70,13 @@ export function compactMarkdown(
     .replace(/\\n/g, "\n")
     .trim();
   if (value.length <= maxChars) return value;
-  if (maxChars <= suffix.length) return suffix.slice(suffix.length - maxChars);
-  return value.slice(0, maxChars - suffix.length).trimEnd() + suffix;
+  if (maxChars <= 0) return "";
+  // Bound allocation even for long replies. Each code point needs at most two UTF-16 units.
+  const chars = [...value.slice(0, 2 * maxChars + 1)];
+  if (chars.length <= maxChars) return value;
+  const tail = [...suffix];
+  if (maxChars <= tail.length) return tail.slice(-maxChars).join("");
+  return chars.slice(0, maxChars - tail.length).join("").trimEnd() + suffix;
 }
 
 export function compactPlainText(text: unknown, maxChars = DEFAULT_TITLE_MAX_CHARS): string {
@@ -823,7 +828,9 @@ function triageCard(
   };
 }
 
-function triageButtons(choices: Array<[string, Record<string, string>]>): Record<string, unknown> {
+type TriageChoice = [string, Record<string, string>];
+
+function triageButtons(choices: TriageChoice[]): Record<string, unknown> {
   return {
     tag: "action",
     actions: choices.map(([label, action]) => ({
@@ -859,15 +866,77 @@ export function stewardTriageWithoutButtons(
   };
 }
 
+function triageFocus(focus: unknown): string {
+  if (typeof focus !== "string" || !Object.hasOwn(FOCUS_TITLES, focus)) {
+    throw valueError("unsupported query focus");
+  }
+  return focus;
+}
+
+function renderTriageCard(payload: Record<string, unknown>): Record<string, unknown> {
+  const projection = isPlainRecord(payload.projection) ? payload.projection : {};
+  const { callback, operation } = payload;
+  if (callback == null && operation === "query") return buildStewardTriageCard({ projection });
+  if (!isPlainRecord(callback)) throw valueError("missing triage callback");
+  const { schema_version, request } = callback;
+  if (typeof schema_version !== "string" || !schema_version || typeof request !== "string" || !request) {
+    throw valueError("invalid triage callback");
+  }
+  const button = (op: string, params: Record<string, string> = {}) =>
+    ({ schema_version, request, operation: op, ...params });
+  if (operation === "menu" || operation === "invalid") {
+    const menu = triageButtons(Object.entries(FOCUS_TITLES).map(([focus, label]) =>
+      [label, button("query", { focus })]));
+    return triageCard("LoopX 快捷操作", operation === "invalid"
+      ? [triageText("无法识别项目参数。"), menu] : [menu]);
+  }
+  const back: TriageChoice = ["返回菜单", button("menu")];
+  if (operation === "query") {
+    const focus = triageFocus(projection.focus);
+    const goal = payload.goal;
+    const controls: TriageChoice[] = [
+      ["选择项目", button("projects", { focus, goal: typeof goal === "string" ? goal : "" })], back,
+    ];
+    // A single-goal callback cannot faithfully replay a multi-goal query.
+    if (typeof goal === "string") controls.unshift(["刷新", button("query", { focus, goal })]);
+    return buildStewardTriageCard({ projection, controls });
+  }
+  if (operation !== "projects") throw valueError("unsupported query operation");
+  const focus = triageFocus(payload.focus);
+  const goals = payload.projects;
+  if (!Array.isArray(goals) || !goals.every((id) => typeof id === "string")) {
+    throw valueError("invalid project list");
+  }
+  const size = 6;
+  const start = Number(payload.offset);
+  if (!Number.isSafeInteger(start) || start < 0 || start % size !== 0) throw valueError("invalid page offset");
+  const offset = start < goals.length ? start : 0;
+  const elements = [];
+  if (payload.goal) elements.push(triageText("当前：" + compactPlainText(payload.goal)));
+  if (!goals.length) elements.push(triageText("当前没有可查看的项目。"));
+  const page = goals.slice(offset, offset + size);
+  for (let i = 0; i < page.length; i += 2) {
+    elements.push(triageButtons(page.slice(i, i + 2).map((goal) =>
+      [compactPlainText(goal, 36), button("query", { focus, goal })])));
+  }
+  const jump = (target: number) => button("projects", { focus, offset: String(target) });
+  const nav: TriageChoice[] = [];
+  if (offset) nav.push(["上一页", jump(offset - size)]);
+  if (offset + size < goals.length) nav.push(["下一页", jump(offset + size)]);
+  if (nav.length) elements.push(triageButtons(nav));
+  elements.push(triageButtons([["全部授权项目", button("query", { focus })], back]));
+  return triageCard("选择项目 · " + FOCUS_TITLES[focus], elements);
+}
+
 export function buildStewardTriageCard(params: {
   projection: Record<string, unknown>;
-  controls?: Array<[string, Record<string, string>]> | null;
+  controls?: TriageChoice[] | null;
 }): Record<string, unknown> {
   const { projection, controls = null } = params;
   if (projection.schema_version !== "steward_portfolio_triage_v0") {
     throw valueError("triage card requires a Steward portfolio projection");
   }
-  const focus = String(projection.focus ?? "");
+  const focus = triageFocus(projection.focus);
   const counts = (isPlainRecord(projection.counts) ? projection.counts : {}) as Record<string, number>;
   const scope = Array.isArray(projection.scoped_goal_ids) ? projection.scoped_goal_ids.map(String) : [];
   const rowsOf = (key: string): Record<string, unknown>[] =>
@@ -1188,12 +1257,7 @@ export function cardTemplatesRpcDispatch(payload: Record<string, unknown>): unkn
         payload.queryResult === true,
       );
     case "triage_card":
-      return buildStewardTriageCard({
-        projection: isPlainRecord(payload.projection) ? payload.projection : {},
-        controls: Array.isArray(payload.controls)
-          ? (payload.controls as Array<[string, Record<string, string>]>)
-          : null,
-      });
+      return renderTriageCard(payload);
     case "team_plan_review_card":
       return buildTeamPlanReviewCardFromFrame(
         isPlainRecord(payload.frame) ? payload.frame : {},

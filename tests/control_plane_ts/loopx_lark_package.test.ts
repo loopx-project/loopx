@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkInteractiveCardTracker,
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
-  cardActionOf, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
+  cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp, readVerifiedReplyReceipt,
   recommendedBotScopeApplyUrl, recordVerifiedReplyReceipt, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
@@ -244,4 +244,21 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
   );
   assert.equal(compactLarkKanbanSyncReceipt({ ok: true, records: [], commands: [] }).detail_level, "compact");
   assert.equal(resolveLarkCliExecutable({ explicit: "/nonexistent/lark-cli", probeVersion: false }).available, false);
+});
+
+test("reply titles, bodies and suffixes use Unicode code points without splitting an emoji", () => {
+  for (const delta of [-1, 0, 1]) {
+    for (const [budget, suffix] of [[72, "..."], [3600, "\n\n...truncated."]] as const) {
+      const keep = budget - suffix.length;
+      const text = "字".repeat(keep + delta) + "🚀" + "z".repeat(24);
+      const expected = [...text].slice(0, keep).join("") + suffix;
+      assert.equal(budget === 72 ? compactPlainText(text) : compactMarkdown(text), expected);
+    }
+  }
+  assert.equal(compactPlainText("🚀".repeat(72)), "🚀".repeat(72));
+  assert.equal(compactMarkdown("abcdef", 2, "x🚀!"), "🚀!");
+  assert.equal(compactMarkdown("abcdef", 4, "🚀!"), "ab🚀!");
+  const card = buildLarkMarkdownReplyCard({ title: "🚀".repeat(72), markdown: "🚀".repeat(3600) });
+  assert.equal(cardByteLength(card), Buffer.byteLength(JSON.stringify(card), "utf8"));
+  assert.ok(cardByteLength(card) < FEISHU_CARD_MAX_BYTES);
 });

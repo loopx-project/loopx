@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from typing import Any
 
 import pytest
@@ -78,3 +80,72 @@ def test_python_lark_modules_delegate_to_ts_package_with_zero_dual_language_fall
         periodic_report_request._observed_at("2026-09-06T05:00:00Z")
     with pytest.raises(TsExtensionRuntimeUnavailableError):
         provider.doctor_lark_provider()
+
+
+def test_markdown_card_is_utf8_encodable_at_title_body_and_footer_limits():
+    from loopx.extensions.lark.ts_bridge import build_lark_markdown_reply_card
+
+    suffix = "\n\n...truncated."
+    title = "标" * 68 + "🚀"
+    body = "文" * (3600 - len(suffix) - 1) + "🚀"
+    footer = "尾" * 92 + "🚀"
+    card = build_lark_markdown_reply_card(body + "x" * 20, title=title + "abcde", footer=footer + "abcde")
+    encoded = json.dumps(card, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    assert len(encoded) < 28 * 1024
+    assert card["header"]["title"]["content"] == title + "..."
+    assert card["elements"][0]["text"]["content"] == body + suffix
+    assert card["elements"][-1]["elements"][0]["content"] == footer + "..."
+
+
+def test_private_project_page_renders_in_one_host_call_and_keeps_full_callback_identity(monkeypatch):
+    from loopx.extensions import ts_runtime
+    from loopx.extensions.lark import private_steward_triage as triage
+
+    invoke = ts_runtime.call_ts_extension_host
+    calls = []
+
+    def record_call(verb, request, **kwargs):
+        calls.append(verb)
+        return invoke(verb, request, **kwargs)
+
+    monkeypatch.setattr(ts_runtime, "call_ts_extension_host", record_call)
+    ids = [f"demo-{i:02d}-" + "a" * 50 for i in range(13)]
+    for count, offset, start, nav in [(13, 6, 6, ["0", "12"]), (7, 6, 6, ["0"]), (7, 12, 0, ["6"]), (0, 0, 0, [])]:
+        calls.clear()
+        action = {"operation": "projects", "focus": "todos", "offset": str(offset)}
+        if count:
+            action["goal"] = ids[0]
+        record = {"request_ref": "request-1", "triage": {"action": action}}
+        card = triage._render(None, record, {"context": {"goal_ids": ids[:count][::-1]}})
+        assert calls == ["invoke"]
+        assert not card["config"]["enable_forward"]
+        assert card["header"]["title"]["content"] == "选择项目 · 任务速览"
+        if count:
+            assert card["elements"][0]["text"]["content"] == "当前：" + ids[0]
+        buttons = [b for row in card["elements"] for b in row.get("actions", [])]
+        values = [b["value"] for b in buttons]
+        assert all(v["request"] == "request-1" and v["schema_version"] == triage.TRIAGE_CARD_ACTION for v in values)
+        assert [v["goal"] for v in values if v.get("goal")] == ids[start:min(start + 6, count)]
+        assert [v["offset"] for v in values if v["operation"] == "projects"] == nav
+        assert [v["operation"] for v in values[-2:]] == ["query", "menu"]
+        assert all(len(b["text"]["content"]) <= 36 for b in buttons)
+
+
+def test_importing_private_triage_does_not_start_a_typescript_worker():
+    subprocess.run([sys.executable, "-c", """
+from unittest.mock import patch
+from loopx.extensions import ts_runtime
+with patch.object(ts_runtime, 'call_ts_extension_host', side_effect=AssertionError) as call:
+    from loopx.extensions.lark import private_steward_triage
+    call.assert_not_called()
+"""], check=True, timeout=30)
+
+
+@pytest.mark.parametrize("patch", [{"focus": "__proto__"}, {"offset": "-6"}, {"offset": "1"}])
+def test_private_project_page_rejects_invalid_navigation(patch):
+    from loopx.extensions.lark import private_steward_triage as triage
+
+    action = {"operation": "projects", "focus": "all", **patch}
+    record = {"request_ref": "request-1", "triage": {"action": action}}
+    with pytest.raises(ValueError):
+        triage._render(None, record, {"context": {"goal_ids": ["demo"]}})
