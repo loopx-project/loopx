@@ -238,6 +238,39 @@ def test_ordinary_claim_uses_its_independent_worktree(tmp_path, monkeypatch, cap
     assert claim("b", "claim-b", expected=1)["ok"] is False
     assert not cli(["task-lease", "inspect"], "b")["active"]
 
+    # A native Turn must check the actor's checkout, even when its daemon
+    # happens to run in the directory of the original preparation claim.
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat.steward_commands import NativeStewardCommandError, acquire_steward_task_lease
+
+    controller = SimpleNamespace(registry_path=registry, coordination_runtime_root=runtime)
+
+    def adopt(workspace, claim_args=None):
+        request = {
+            "actor": {"goal_id": goal, "agent_id": "agent-a", "workspace_path": workspace},
+            "todo_id": "todo_ordinary_a", "turn_instance_id": "turn-managed",
+        }
+        return acquire_steward_task_lease(
+            controller, request, "managed", recovery=False, admission_retry=False, claim_args=claim_args,
+        )
+
+    monkeypatch.chdir(a)
+    for claim_args in (None, ["todo", "claim"]):
+        with pytest.raises(NativeStewardCommandError) as refused:
+            adopt(str(b), claim_args)
+        assert refused.value.payload["error_code"] == "lease_workspace_divergence"
+        assert cli(["task-lease", "inspect"], "a")["lease"] == first
+    with pytest.raises(ValueError):
+        adopt(None)
+    assert cli(["task-lease", "inspect"], "a")["lease"] == first
+
+    monkeypatch.chdir(b)
+    execution = adopt(str(alias))
+    assert execution["write_workspace"] == first["write_workspace"]
+    assert execution["lease_epoch"] == first["lease_epoch"] + 1
+    assert execution["idempotency_key"] == "turn-managed"
+    assert cli(["task-lease", "inspect"], "a")["lease"] == execution
+
 
 @pytest.mark.skipif(sys.platform not in {"darwin", "linux"}, reason="independent worktree fixture requires POSIX Git")
 @pytest.mark.parametrize("provider,command", [("file", "update"), ("sqlite", "complete")])

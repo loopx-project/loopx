@@ -355,6 +355,29 @@ def _try_adopt_claim_lease(
             runtime_root=runtime_root,
         ):
             return None
+        # Adoption changes the execution key before the managed Turn runs
+        # its normal guard. Check the receiver using the same preparation
+        # owner now, while a refusal still leaves the original lease intact.
+        if retained.get("write_workspace") is not None:
+            from ...control_plane.quota.execution_preparation import project_selected_todo_execution_preparation
+
+            workspace = request["actor"].get("workspace_path")
+            if not isinstance(workspace, str) or not Path(workspace).is_absolute():
+                raise ValueError("a worktree-bound claim requires the managed session workspace")
+            preparation = project_selected_todo_execution_preparation(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=owner,
+                selected_todo={"todo_id": request["todo_id"]}, workspace_path=Path(workspace),
+            )
+            if preparation is None:
+                raise ValueError("the original task lease could not be verified")
+            if preparation["delivery_allowed"] is not True:
+                raise NativeStewardCommandError({
+                    "ok": False, "error_code": preparation["reason_code"], "error": preparation.get("reason"),
+                })
+            if preparation.get("lease_epoch") != retained["lease_epoch"] or preparation.get("lease_proof") != {
+                "idempotency_key": retained["idempotency_key"], "expected_version": retained["version"],
+            }:
+                raise ValueError("the original task execution lease changed")
         return _adopt_same_agent_claim_lease(
             controller,
             todo_args=todo_args,
