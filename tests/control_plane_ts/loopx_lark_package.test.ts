@@ -10,12 +10,51 @@ import {
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
-  postRequestBytes, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
+  imagePostMatches, postRequestBytes, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("private images keep code intact and number distinct targets in first-use order", () => {
+  const literal = "![code](untouched)";
+  const code = ["~~~md", literal, "~~~", "    " + literal, "\t" + literal, "\\" + literal,
+    "\x60\x60" + literal + "\x60\x60"].join("\r\n");
+  const text = code + '\r\n![](<https://example.test/a b> "figure") ![图](local.png) ![](local.png)';
+  const targets = ["https://example.test/a b", "local.png"];
+  assert.deepEqual(privateAnswerImages({ text, view: "answer" }),
+    [code + "\r\n[图片 1](<https://example.test/a b>) 图 图片 2", targets]);
+  assert.deepEqual(privateAnswerImages({ text, view: "historical" }), [text.replaceAll("\r\n", "\n"), targets]);
+});
+
+test("image receipts check the author and ordered original rows independently of the preview", () => {
+  const chatId = "current";
+  const text = "Figures";
+  const imageKeys = ["img_one", "img_two"];
+  const sender = { sender_type: "app", id: "bot" };
+  const rows = JSON.parse(larkMarkdownPostContent(text, imageKeys)).zh_cn.content;
+  const raw = { title: "", content_v2: rows, content: [[{ tag: "text", text: "Preview" }]] };
+  const check = (content: unknown, change = {}) => imagePostMatches({
+    chatId, text, imageKeys, botIds: ["app", "bot"],
+    message: { chat_id: chatId, sender, msg_type: "post", body: { content }, ...change },
+  });
+  for (const content of [raw, JSON.stringify(raw)]) {
+    assert.ok(check(content));
+    assert.ok(check(content, { sender: { ...sender, id: "app" } }));
+    for (const change of [{ deleted: true }, { deleted: "false" }, { chat_id: "other" },
+      { sender: { ...sender, id: "other" } }, { sender: { ...sender, sender_type: "user" } }]) {
+      assert.equal(check(content, change), false);
+    }
+  }
+  assert.equal(imagePostMatches({
+    chatId, text: "<at invalid>", imageKeys, botIds: null,
+    message: { chat_id: chatId, sender, msg_type: "post", body: { content: raw } },
+  }), false);
+  assert.equal(check({ ...raw, content: rows, content_v2: null }), false);
+  assert.equal(check({ ...raw, content_v2: [rows[0], rows[2], rows[1]] }), false);
+  assert.equal(check({ ...raw, files: [{ key: "file_extra" }] }), false);
+});
 
 test("private reply recovery keeps ambiguous sends and pending images out of the fresh body queue", () => {
   const ordinary = { receiptUnknown: false, imageFollowup: false, wait: false };

@@ -1112,7 +1112,7 @@ class LarkPrivateConversations(
                 project=self.runtime_root, config_path=config, attempt=phase_state["attempt"], text=text,
             )
             verified = cast(Callable[..., Payload], verify_chat_images)(
-                profile=profile, message_id=_str_field(image_attempt, "message_ref"),
+                profile=profile, chat_id=chat_id, message_id=_str_field(image_attempt, "message_ref"),
                 text=image_text, attachments=list(image_attachments), keys=image_keys,
                 private_transport=self, before_read=image_authorized,
             )

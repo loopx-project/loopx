@@ -224,7 +224,8 @@ class PrivateProgressMixin:
     def _edit_progress(self: LarkPrivateConversations, path: Path, record: dict[str, Any], text: str, *, inbox: Callable[[], Path], finalizing: bool = False) -> bool:
         from .private_delivery_discovery import private_answer_images
 
-        text = _presentation_text(private_answer_images(text)[0] if record["event"].get("chat_type") == "p2p" else text)
+        text = (private_answer_images(text, view="progress")[0]
+                if record["event"].get("chat_type") == "p2p" else _presentation_text(text))
         _, progress, stream = self._progress_proof(record)
         if not progress.get("verified"):
             return self._deliver(path, record, "progress", text, inbox=inbox)

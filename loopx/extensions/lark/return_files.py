@@ -20,7 +20,8 @@ from .cli_resolution import run_lark_command_with_dispatch_guard
 from .inbox_reply import _default_runner, _json_object, _message
 from .outbound import normalize_lark_outbound_text
 from .post_delivery import attachment_reply
-from .ts_bridge import lark_markdown_readback_attachment_keys, lark_markdown_readback_matches
+from .ts_bridge import lark_markdown_readback_attachment_keys
+from ..ts_runtime import invoke_ts_module_export
 from ...capabilities.native_chat.file_discovery import read_reply_image, reply_image_attachment
 from ...chat.attachments import normalize_chat_image_attachments
 from ...control_plane.collaboration.inbox import _hash, _read, _root, _write
@@ -257,7 +258,16 @@ def verify_result_files(*, project, config_path, profile, attempt, text, attachm
             keys=resources, resource_type="file", runner=runner, private_transport=private_transport)
 
 
-def verify_chat_images(*, profile, message_id, text, attachments, keys, private_transport, before_read):
+def image_post_matches(
+    message: Mapping | None, chat_id: str, text: str, keys: tuple[str, ...], *, bot_ids: tuple[str, str] | None = None,
+) -> bool:
+    return message is not None and invoke_ts_module_export(
+        "packages/loopx-lark/src/markdown-post.ts", "imagePostMatches",
+        {"message": message, "chatId": chat_id, "text": text, "imageKeys": keys, "botIds": bot_ids},
+    ) is True
+
+
+def verify_chat_images(*, profile, chat_id, message_id, text, attachments, keys, private_transport, before_read):
     """Require the exact ordered post and independently downloaded image bytes."""
     with TemporaryDirectory(prefix="loopx-lark-image-readback-") as temporary:
         cwd = Path(temporary).resolve()
@@ -269,8 +279,7 @@ def verify_chat_images(*, profile, message_id, text, attachments, keys, private_
         if result.get("returncode") != 0:
             return {"reply_verified": False, "verification_performed": False, "blocker": "provider_verification_unavailable"}
         message = _message(_json_object(result.get("stdout")), message_id)
-        if not lark_markdown_readback_matches(text=normalize_lark_outbound_text(text, limit=None, preserve_format=True),
-                                             message=message or {}, image_keys=keys):
+        if not image_post_matches(message, chat_id, text, keys):
             return {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_mismatch"}
         return _verify_resource_bytes(cwd=cwd, profile=profile, message_id=message_id,
             attachments=_chat_images(attachments), keys=keys, resource_type="image", runner=None,

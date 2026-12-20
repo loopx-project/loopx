@@ -7,6 +7,7 @@
 
 import {
   LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError, larkReadbackMatchesOutbound, replyPlacementMatches,
+  normalizeLarkOutboundText, presentLarkConversationText,
 } from "./outbound-readback.ts";
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
@@ -134,11 +135,10 @@ function normalizeStrongLine(line: string): string {
   return chunks.join("");
 }
 
-/** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
-export function normalizeLarkMarkdownEmphasis(text: string): string {
+function mapProse(lines: string[], rewrite: (line: string) => string): string {
   const out: string[] = [];
   let fence: [string, number] | null = null;
-  for (const line of splitLinesKeepEnds(text)) {
+  for (const line of lines) {
     const match = FENCE_OPEN_RE.exec(line);
     if (fence !== null) {
       out.push(line);
@@ -157,9 +157,44 @@ export function normalizeLarkMarkdownEmphasis(text: string): string {
       out.push(line);
       continue;
     }
-    out.push(normalizeStrongLine(line));
+    out.push(rewrite(line));
   }
   return out.join("");
+}
+
+/** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
+export function normalizeLarkMarkdownEmphasis(text: string): string {
+  return mapProse(splitLinesKeepEnds(text), normalizeStrongLine);
+}
+
+const ANSWER_IMAGE = /(?<!\\)!\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s<>()]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+const CODE_SPAN = /(?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\1(?!\x60)/g;
+
+/** Extract once per answer. Source and download permissions stay with the original worker. */
+export function privateAnswerImages({ text, view }: {
+  text: string; view: "answer" | "progress" | "historical";
+}): [string, string[]] {
+  const targets = new Map<string, number>();
+  const rewrite = (part: string) => part.replace(ANSWER_IMAGE, (_, alt, bracketed, plain) => {
+    const url: string = bracketed ?? plain;
+    if (!targets.has(url)) targets.set(url, targets.size + 1);
+    const caption = alt || "图片 " + targets.get(url);
+    if (!url.startsWith("https://")) return caption;
+    return "[" + caption + "](" + (url.includes(" ") ? "<" + url + ">" : url) + ")";
+  });
+  // Preserve Python splitlines(keepends=True), including CRLF and Unicode separators.
+  const lines = text.split(/(?<=\r)(?!\n)|(?<=[\n\v\f\x1c-\x1e\x85\u2028\u2029])/);
+  const body = mapProse(lines, line => {
+    if (line.startsWith("    ") || line.startsWith("\t")) return line;
+    let start = 0, result = "";
+    for (const span of line.matchAll(CODE_SPAN)) {
+      result += rewrite(line.slice(start, span.index)) + span[0];
+      start = span.index + span[0].length;
+    }
+    return result + rewrite(line.slice(start));
+  });
+  // Historical proof compares the original post, including its image markup.
+  return [view === "answer" ? body : presentLarkConversationText(view === "progress" ? body : text), [...targets.keys()]];
 }
 
 export function larkMarkdownPostContent(text: string, imageKeys: readonly string[] = []): string {
@@ -287,6 +322,7 @@ function readbackPost(
   attachmentKeys: readonly string[],
   attachmentNames: readonly string[],
   imageKeys: readonly string[],
+  authoredRows = false,
 ): [string, string[]] | null {
   const msgType = message.msg_type !== undefined ? message.msg_type : message.message_type;
   if (msgType !== "post") return null;
@@ -307,6 +343,11 @@ function readbackPost(
       } catch {
         return null;
       }
+    }
+    if (authoredRows && isPlainRecord(actual) && "content_v2" in actual) {
+      // A raw paired read carries a rendered preview alongside the authored rows.
+      if (Object.keys(actual).some(k => !["title", "content", "content_v2"].includes(k))) return null;
+      actual = { zh_cn: { title: actual.title, content: actual.content_v2 } };
     }
     if (isPlainRecord(actual) && attachmentKeys.length > 0) {
       files = actual.files;
@@ -396,6 +437,25 @@ export function larkMarkdownReadbackMatches(params: {
   imageKeys?: readonly string[];
 }): boolean {
   return larkMarkdownReadbackAttachmentKeys(params) !== null;
+}
+
+/** Recheck the live post before downloading bytes or repairing a prior reply. */
+export function imagePostMatches({ message, chatId, text, imageKeys, botIds }: {
+  message: Record<string, unknown>; chatId: string; text: string; imageKeys: string[];
+  botIds: [string, string] | null;
+}): boolean {
+  if (!chatId || message.chat_id !== chatId || (message.deleted !== undefined && message.deleted !== false)) return false;
+  const sender = message.sender;
+  if (!isPlainRecord(sender) || sender.sender_type !== "app") return false;
+  if (botIds !== null && (typeof sender.id !== "string" || !sender.id || !botIds.includes(sender.id))) return false;
+  const post = readbackPost(message, [], [], imageKeys, true);
+  if (!post) return false;
+  try {
+    return postTextMatches(post[0], normalizeLarkOutboundText(text, { limit: null, preserveFormat: true }));
+  } catch (error) {
+    if (error instanceof LarkOutboundTextError) return false;
+    throw error;
+  }
 }
 
 /** Verify one live observation, including both possible bodies during edit recovery. */
