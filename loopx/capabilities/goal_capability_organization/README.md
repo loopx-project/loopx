@@ -66,8 +66,20 @@ reference from the configuration owner. Leave unknowns unset and verify the
 specific operation separately. Explore evidence mode allows graph reads
 and leaves branch planning disabled.
 
-The policy recommends inspecting an applicable already-enabled capability first.
-If none exists, a trial proposal requires explicit applicability, disabled state,
+Mark a candidate `applicable` only when its inputs are verified for the current
+step. For example, obtain and check the source revision before recommending a
+comparison that needs it. If verification fails, leave that comparison out or
+mark it inapplicable. Independent work can continue.
+
+One enabled, applicable capability and configuration pair takes priority over
+trials. Repeated copies of that pair give the same advice. With several distinct
+pairs, the advisor returns `continue_current_work` with
+`multiple_direct_capabilities` and leaves the choice to the caller. It neither
+ranks by list position nor proposes a trial. The caller can use independent
+operations directly under their owners' rules.
+
+When there is no applicable enabled pair, the advisor considers trials.
+A trial proposal requires explicit applicability, disabled state,
 configuration-owner reference, effect-baseline reference and rollback reference.
 Missing/unknown observations or zero trial budget recommend continuing current
 work. No candidate list permits bounded discovery within the configured budget.
