@@ -150,19 +150,6 @@ export const configurationBackupScenario = {
       await recovery.getByRole("button", {name: "验证并建立隔离副本", exact: true}).click();
       await recovery.getByRole("alert").waitFor();
       assert.equal(await recovery.getByText("保存的任务: 1", {exact: false}).count(), 0, "a changed input must clear the old success view");
-      // Optional real capacity fixture, produced through the normal backup
-      // command. The ordinary browser smoke does not seed 20,001 transactions.
-      if (process.env.LOOPX_RECOVERY_HISTORY_OVERFLOW_ARCHIVE) {
-        assert.ok(process.env.LOOPX_RECOVERY_HISTORY_OVERFLOW_MANIFEST);
-        await recovery.getByLabel("完整归档", {exact: true}).setInputFiles(process.env.LOOPX_RECOVERY_HISTORY_OVERFLOW_ARCHIVE);
-        await recovery.getByLabel("配套清单", {exact: true}).setInputFiles(process.env.LOOPX_RECOVERY_HISTORY_OVERFLOW_MANIFEST);
-        await recovery.getByRole("button", {name: "验证并建立隔离副本", exact: true}).click();
-        await recovery.getByRole("alert").filter({hasText: "20,000"}).waitFor();
-        assert.equal(await recovery.getByRole("button", {name: "检查是否已有结果", exact: true}).count(), 0,
-          "a definitive pre-publication refusal must not suggest a lost response");
-        assert.equal(await recovery.getByText("保存的任务: 1", {exact: false}).count(), 0);
-        await page.screenshot({path: resolve(outputDir, "state-recovery-history-capacity.png"), animations: "disabled"});
-      }
       await recovery.getByRole("button", {name: "历史检查结果", exact: true}).click();
       const history = recovery.getByLabel("历史备份检查", {exact: true});
       await history.getByRole("button").click();
@@ -205,6 +192,41 @@ export const configurationBackupScenario = {
       await english.getByText(backend.source_position.provider_revision, {exact: true}).waitFor();
       await english.getByRole("status").scrollIntoViewIfNeeded();
       await page.screenshot({path: resolve(outputDir, "state-recovery-english.png"), animations: "disabled"});
+      // Optional real 20,001-commit fixture produced by the ordinary backup
+      // command. Keep this after original-history readback so both audits remain
+      // independent; archive member/byte/time limits still apply.
+      if (process.env.LOOPX_RECOVERY_HISTORY_ARCHIVE) {
+        assert.ok(process.env.LOOPX_RECOVERY_HISTORY_MANIFEST);
+        const capacity = english.getByRole("region", {name: "Full backup inspection", exact: true});
+        await capacity.getByLabel("Full archive", {exact: true}).setInputFiles(process.env.LOOPX_RECOVERY_HISTORY_ARCHIVE);
+        await capacity.getByLabel("Matching manifest", {exact: true}).setInputFiles(process.env.LOOPX_RECOVERY_HISTORY_MANIFEST);
+        const inspected = page.waitForResponse(response =>
+          new URL(response.url()).pathname === "/api/chat/state-recovery/verify"
+          && response.request().method() === "POST");
+        await capacity.getByRole("button", {name: "Verify and create isolated copy", exact: true}).click();
+        const response = await inspected;
+        assert.ok(response.ok(), `History inspection failed (HTTP ${response.status()})`);
+        const audit = await response.json();
+        const goals = audit.components.filter(row => row.owner_kind === "coordination_authority");
+        assert.equal(goals.length, 1);
+        assert.equal(goals[0].state, "readable");
+        assert.equal(goals[0].facts.history_commits, 20001);
+        assert.equal(goals[0].facts.cursor, "20001");
+        assert.equal(audit.execution_authority_granted, false);
+        assert.equal(audit.activation_eligible, false);
+        assert.equal(audit.workspace.registered, false);
+        await capacity.getByText("Isolated copy inspected; Goal execution remains inactive.", {exact: true}).waitFor();
+        await capacity.getByText("Recorded tasks: 1 · Historical commits: 20001", {exact: true}).waitFor();
+        assert.equal(await capacity.getByRole("alert").count(), 0);
+        const registryAfterCapacity = JSON.parse(await readFile(join(root, "registry.json"), "utf8"));
+        assert.deepEqual(registryAfterCapacity.goals.map(goal => goal.id), ["fixture"],
+          "large-history inspection must not register the restored Goal");
+        await page.setViewportSize({width: 390, height: 844});
+        assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);
+        await capacity.getByRole("status").scrollIntoViewIfNeeded();
+        await page.screenshot({path: resolve(outputDir, "state-recovery-history-capacity.png"), animations: "disabled"});
+        await page.setViewportSize({width: 1512, height: 982});
+      }
       // Reuse this real disposable settings backend for the default/opt-out
       // journey; no live machine preferences or Goal execution are touched.
       await page.route("**/api/chat/machine-configuration**", async route => {
