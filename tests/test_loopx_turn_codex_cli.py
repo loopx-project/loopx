@@ -2346,7 +2346,8 @@ def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
     }
     prompt = _prompt(request)
     assert "only within its active_write_scope" in prompt
-    assert "publish, and production actions retain their gates" in prompt
+    assert "Proceed within the admitted task by default." in prompt
+    assert "branch push" not in prompt and "production actions retain their gates" not in prompt
 
 
 @pytest.mark.skipif(os.name == "nt", reason="POSIX process-group cleanup contract")

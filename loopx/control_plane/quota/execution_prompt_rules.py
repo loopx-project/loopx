@@ -46,10 +46,14 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
+ADMITTED_TASK_SCOPE_RULE = (
+    "Proceed within the admitted task by default. Honor explicit restrictions, denials and revocations. "
+    "Do not invent extra approval steps."
+)
+
 CHECKPOINTED_WRITE_APPROVAL_RULE = (
     "The boundary's checkpointed_boundary_authority records existing write approval "
-    "only within its active_write_scope. It satisfies the write approval requirement "
-    "for those scopes; other scopes, publish, and production actions retain their gates."
+    "only within its active_write_scope. It does not expand the task."
 )
 
 PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (

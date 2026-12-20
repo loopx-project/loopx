@@ -199,14 +199,6 @@ def _registry_boundary_projection(goal: Mapping[str, Any]) -> dict[str, Any]:
     available_capabilities = declared_available_capabilities(goal)
     if available_capabilities:
         boundary["available_capabilities"] = available_capabilities
-    requires_approval_value = coordination.get("requires_parent_approval")
-    requires_approval = (
-        requires_approval_value if isinstance(requires_approval_value, list) else []
-    )
-    if requires_approval:
-        boundary["requires_parent_approval"] = [
-            str(value) for value in requires_approval if str(value).strip()
-        ]
     peer_task_coordination = compact_peer_task_coordination_policy(coordination)
     if peer_task_coordination:
         boundary["peer_task_coordination"] = peer_task_coordination

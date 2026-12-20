@@ -151,6 +151,7 @@ def managed_session_model_delivery(
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
+    from ..quota.execution_prompt_rules import ADMITTED_TASK_SCOPE_RULE
     from .native_context_profile import private_capture_supported
 
     def deliver(instructions: str, packet: Mapping[str, Any], full: str) -> str:
@@ -182,7 +183,7 @@ def managed_session_model_delivery(
                 "For missing facts use recovery.command with --select /instructions, "
                 "--select /request/detail_ref or the specific /request/task_context child. "
                 "Use only this Turn's readers for offloaded sources and staged review. "
-                "Return the required result JSON.\n"
+                f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
             )
             required = (prepared.initial_read_plan or {}).get("required_outcomes")
             if required:

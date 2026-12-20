@@ -782,8 +782,7 @@ def execute_steward_turn(
         network_task = full_task
         if full_task:
             prompt += ("\nThe local owner selected Full Access for this managed Codex Task. "
-                       "The sandbox permits network and files outside the workspace. Respect the admitted Task, "
-                       "Goal scope, publication, approval and stop conditions.")
+                       "The sandbox permits network and files outside the workspace.")
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
@@ -791,11 +790,10 @@ def execute_steward_turn(
                        "in this delivery checkout. Use project-relative paths here. The project grant "
                        "maps to this checkout, including when the registered project is elsewhere. "
                        "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
-                       "use a private temporary directory here and clean it up. Other approval, publication, "
-                       "production and stop conditions remain in force.")
+                       "use a private temporary directory here and clean it up.")
             network_task = managed_policy.get("networkAccess") is True
             prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
-                       "connectivity and credentials separately. Publication still requires authorization."
+                       "connectivity and credentials separately."
                        if network_task else "\nThis Turn's Codex workspace policy sets networkAccess=false.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
