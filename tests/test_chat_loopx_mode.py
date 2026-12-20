@@ -748,3 +748,35 @@ def test_paused_method_is_omitted_only_from_new_starts_and_restores_without_rewr
     with pytest.raises(ValueError, match="identity conflict"):
         apply(mode,"start",squad_id=saved["id"])
     assert snapshot["members"][0]["lesson"] == "" and len(calls) == 1
+
+
+def test_existing_library_keeps_its_revision_and_paused_lesson_after_core_cutover(mode):
+    """A pre-cutover record must not need a rewrite or acquire a fresh lesson id."""
+    import hashlib
+
+    service, sid, repo, settings, _ = mode
+    apply(mode, "configure", settings=settings)
+    member = {"agent_id": "reviewer", "role": "复核", "lesson": "先核验边界 🧪"}
+    fields = {"name": "回归", "source_goal": "before", "coordinator": settings["agent_id"],
+              "budget": settings["token_budget"], "members": [member]}
+
+    def legacy_id(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    item = {"id": legacy_id(fields), **fields}
+    path = service.store.root / "steward-squads.json"
+    record = {"version": 2, "items": [item], "paused": [legacy_id([fields["name"], member])]}
+    original = json.dumps(record)
+    path.write_text(original)
+
+    def read(**data):
+        return service.apply(sid, data, work_dir=repo, objective="")["squads"]
+
+    assert read(operation="list_squads") == [{**item, "paused_agents": ["reviewer"]}]
+    assert path.read_text() == original
+    assert read(operation="set_lesson_paused", squad_id=item["id"], agent_id="reviewer", paused=False) == [item]
+    assert json.loads(path.read_text()) == {"version": 1, "items": [item]}
+    item["members"][0]["lesson"] = "unreviewed"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="invalid squad revision"):
+        read(operation="list_squads")
