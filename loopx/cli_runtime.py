@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
