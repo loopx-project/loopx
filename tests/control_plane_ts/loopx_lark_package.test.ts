@@ -155,7 +155,7 @@ test("reply preparation keeps group roots flat except pinned topics and explicit
   const prepare = (source: unknown, options = {}) => outboundRpcDispatch({
     op: "prepare_reply", value: "  done 🚀  ", policy: "source_context", source, limit: 1, ...options,
   });
-  const root = { text: "done 🚀", placement: "chat_root" };
+  const root = { text: "done 🚀", placement: "chat_root", contentFormat: "text", mentions: {} };
   const thread = { ...root, placement: "source_thread" };
   assert.deepEqual(prepare(group), root);
   assert.deepEqual(prepare(group, { topicRoot: "om_other" }), root);
@@ -167,6 +167,42 @@ test("reply preparation keeps group roots flat except pinned topics and explicit
   assert.deepEqual(prepare(null, { policy: "source_thread", limit: null }), root);
   assert.throws(() => prepare(null), /delivery limit/);
   assert.throws(() => prepare(group, { value: "文".repeat(50000) }), /150 KB/);
+});
+
+test("reply format, normalized text and canonical mention kinds travel together", () => {
+  const prepare = (value: string) => outboundRpcDispatch({ op: "prepare_reply", value, preserveFormat: true });
+  assert.deepEqual(prepare(" **Result**   🚀 "), {
+    text: "**Result**   🚀", placement: "chat_root", contentFormat: "markdown", mentions: {},
+  });
+  const tags = '<at user_id="ou_bot">Bot</at> <at user_id="on_user">User</at>';
+  assert.deepEqual(prepare(tags + "   🚀"), {
+    text: tags + " 🚀", placement: "chat_root", contentFormat: "text",
+    mentions: { ou_bot: "open_id", on_user: "union_id" },
+  });
+  assert.throws(() => prepare(tags + '<at union_id="ou_bot">Bot</at>'), /ambiguous/);
+});
+
+test("member responses prove the exact requested kind and unique bot aliases only", () => {
+  const bot = { member_id: "ou_bot", app_id: "cli_bot" };
+  assert.deepEqual(outboundRpcDispatch({ op: "member_identities", value: [bot] }), ["ou_bot"]);
+  const verify = (open_id: unknown, user_id: unknown = { users: [{ user_id: "user" }] }) =>
+    outboundRpcDispatch({ op: "verify_mentions", expected: { ou_bot: "open_id", user: "user_id" },
+      responses: { open_id, user_id } });
+  const data = { bots: [bot] };
+  assert.deepEqual(verify({ ok: true, code: 0, data }), { cli_bot: "ou_bot" });
+  assert.deepEqual(verify({ users: [bot] }), {});
+  assert.deepEqual(verify({ items: [{ open_id: "ou_bot" }] }), {});
+  assert.equal(verify({ bots: [bot], users: [{ member_id: "user" }] }, { users: [] }), null);
+  for (const invalid of [{ ok: false, data }, { ok: "true", data }, { code: 1, data },
+    { data: { ...data, ok: false } }, { ...data, member_id_type: "union_id" },
+    { bots: [{ union_id: "ou_bot" }] }, { users: [{ inviter: bot }] },
+    { users: [], items: [bot] }, { bots: [{ ...bot, open_id: "ou_other" }] }]) {
+    assert.equal(verify(invalid), null);
+  }
+  for (const partial of [{ bots: [bot, { ...bot, member_id: "ou_other" }] },
+    { ...data, has_more: true }, { ...data, truncations: [{ member_type: "bot" }] }]) {
+    assert.deepEqual(verify(partial), {});
+  }
 });
 
 test("@loopx/lark cli-runner blocks all 11 inline credential flags and binds explicit --profile", () => {
