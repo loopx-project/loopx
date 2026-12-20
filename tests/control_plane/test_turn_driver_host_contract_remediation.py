@@ -325,3 +325,143 @@ def test_autonomous_replan_remediation_includes_private_evidence_scrubbing_guida
     assert "Todo-less autonomous_replan Turn" in guidance
     assert "Do not replay the rejected JSON unchanged" in guidance
     assert "Replace absolute local paths or private identifiers in evidence" in guidance
+
+
+def _unsupported_kind_result(turn_key: str) -> dict[str, Any]:
+    return {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": turn_key,
+        "result_kind": "wait",
+        "completed_phases": ["host_execute", "typed_result"],
+        "classification": "unsupported_host_result_kind",
+        "next_action": "Host returned unsupported result_kind ''.",
+        "vision_unchanged_reason": "host adapter could not accept the returned result kind",
+    }
+
+
+def test_local_chat_host_runner_remediates_unsupported_host_result_kind_once(tmp_path: Path) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    calls: list[str] = []
+
+    def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+        return _unsupported_kind_result(turn_key)
+
+    def remediate(
+        _req: dict[str, Any],
+        rejected: dict[str, Any],
+        remediation: str,
+    ) -> dict[str, Any]:
+        calls.append(remediation)
+        assert rejected["classification"] == "unsupported_host_result_kind"
+        assert "result_kind" in remediation
+        assert "not 'status'" in remediation
+        return _valid_result(turn_key)
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(run_host, remediate_contract=remediate),
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == "validated_progress"
+    assert phases == ["host_execute", "typed_result"]
+    assert len(calls) == 1
+
+
+def test_local_chat_host_runner_unsupported_result_kind_fails_closed_when_remediation_rejected(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    bad_replies: list[dict[str, Any] | None] = [
+        None,
+        _unsupported_kind_result(turn_key),
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "no_typed_host_result",
+            "next_action": "Host returned no typed JSON result.",
+            "vision_unchanged_reason": "host adapter could not confirm a material change",
+        },
+        _valid_result("sha256:tampered-different-turn-key"),
+        _invalid_enum_result(turn_key),
+    ]
+
+    for index, reply in enumerate(bad_replies):
+        calls = 0
+
+        def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+            return _unsupported_kind_result(turn_key)
+
+        def remediate(
+            _req: dict[str, Any],
+            _rejected: dict[str, Any],
+            _rem: str,
+            *,
+            _reply: dict[str, Any] | None = reply,
+        ) -> dict[str, Any] | None:
+            nonlocal calls
+            calls += 1
+            return _reply
+
+        normalized, phases, terminal = _run_stage(
+            tmp_path / f"case-{index}",
+            LocalChatHostRunner(run_host, remediate_contract=remediate),
+        )
+        assert terminal is None
+        assert normalized is not None
+        assert normalized["result_kind"] == "wait"
+        assert normalized["classification"] == "unsupported_host_result_kind"
+        assert phases == ["host_execute", "typed_result"]
+        assert calls == 1
+
+
+def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_host_result(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    non_remediable = (
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "wait",
+            "next_action": "Waiting for external review.",
+            "vision_unchanged_reason": "waiting on external dependency",
+        },
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "no_typed_host_result",
+            "next_action": "Host returned plain markdown.",
+            "vision_unchanged_reason": "host adapter could not confirm a material change",
+        },
+    )
+
+    for index, wait_result in enumerate(non_remediable):
+        calls = 0
+
+        def run_host(_req: dict[str, Any], *, _wait: dict[str, Any] = wait_result) -> dict[str, Any]:
+            return dict(_wait)
+
+        def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            return _valid_result(turn_key)
+
+        normalized, _phases, terminal = _run_stage(
+            tmp_path / f"no-rem-{index}",
+            LocalChatHostRunner(run_host, remediate_contract=remediate),
+        )
+        assert terminal is None
+        assert normalized is not None
+        assert normalized["result_kind"] == "wait"
+        assert normalized["classification"] == wait_result["classification"]
+        assert calls == 0
