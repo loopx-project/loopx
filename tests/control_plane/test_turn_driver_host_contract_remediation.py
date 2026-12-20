@@ -9,7 +9,7 @@ from typing import Any
 import pytest
 
 from loopx.cli_commands.turn_run_once_host_wiring import resolve_turn_host_execution_binding
-from loopx.control_plane.turn_driver.decision_capture import LocalChatHostRunner
+from loopx.control_plane.turn_driver.decision_capture import InvalidCorrectionFormat, LocalChatHostRunner
 from loopx.control_plane.turn_driver.executor import (
     LOOPX_TURN_RESULT_SCHEMA_VERSION,
     _host_result_stage,
@@ -157,6 +157,58 @@ def test_local_chat_host_runner_remediates_host_result_contract_once(tmp_path: P
     assert len(calls) == 1
 
 
+def test_contract_corrections_follow_latest_errors_without_replaying_work(tmp_path: Path) -> None:
+    key = _sample_plan()["transaction"]["turn_key"]
+    replies = [
+        _invalid_enum_result(key),
+        {**_valid_result(key), "delivery_outcome": "verified"},
+        {**_valid_result(key), "delivery_batch_scale": "large"},
+        _valid_result(key),
+    ]
+    launches = []
+    rejected = []
+    prompts = []
+
+    def run_host(request):
+        launches.append(request["turn_key"])
+        return replies[0]
+
+    def correct(_request, candidate, prompt):
+        rejected.append(candidate)
+        prompts.append(prompt)
+        return replies[len(prompts)]
+
+    normalized, phases, terminal = _run_stage(tmp_path, LocalChatHostRunner(run_host, correct))
+    assert launches == [key]
+    assert rejected == replies[:3]
+    assert all(f"{i}/3" in prompt for i, prompt in enumerate(prompts, 1))
+    assert "delivery_outcome" in prompts[1] and "delivery_batch_scale" not in prompts[1]
+    assert "delivery_batch_scale" in prompts[2] and "delivery_outcome" not in prompts[2]
+    assert terminal is None and normalized is not None
+    assert normalized["delivery_batch_scale"] == "implementation"
+    assert phases == ["host_execute", "typed_result"]
+
+
+def test_second_correction_redacts_new_private_evidence_and_stops_on_success(tmp_path: Path) -> None:
+    key = _sample_plan()["transaction"]["turn_key"]
+    prompts = []
+    private_path = "/tmp/fixture-private/initial/solution-validated.py"
+
+    def correct(_request, _candidate, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 1:
+            return {**_valid_result(key), "work_evidence": [private_path]}
+        return _valid_result(key)
+
+    normalized, _, terminal = _run_stage(
+        tmp_path, LocalChatHostRunner(lambda _: _invalid_enum_result(key), correct)
+    )
+    assert terminal is None and normalized is not None
+    assert len(prompts) == 2
+    assert "work_evidence" in prompts[1] and "fixture-private" not in prompts[1]
+    assert "delivery_batch_scale" not in prompts[1]
+
+
 def test_local_chat_host_runner_remediation_fails_closed_when_still_invalid(tmp_path: Path) -> None:
     plan = _sample_plan()
     turn_key = plan["transaction"]["turn_key"]
@@ -178,7 +230,7 @@ def test_local_chat_host_runner_remediation_fails_closed_when_still_invalid(tmp_
     assert terminal is not None
     assert terminal["result_kind"] == "validation_failed"
     assert terminal["validation_stage"] == "host_result_contract"
-    assert calls == 1
+    assert calls == 3
 
 
 def test_local_chat_host_runner_remediation_rejects_mismatched_turn_key(tmp_path: Path) -> None:
@@ -188,7 +240,11 @@ def test_local_chat_host_runner_remediation_rejects_mismatched_turn_key(tmp_path
     def run_host(_req: dict[str, Any]) -> dict[str, Any]:
         return _invalid_enum_result(turn_key)
 
+    calls = 0
+
     def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
         return _valid_result("sha256:tampered-different-turn-key")
 
     normalized, _phases, terminal = _run_stage(
@@ -199,6 +255,7 @@ def test_local_chat_host_runner_remediation_rejects_mismatched_turn_key(tmp_path
     assert terminal is not None
     assert terminal["result_kind"] == "validation_failed"
     assert terminal["validation_stage"] == "host_result_contract"
+    assert calls == 1
 
 
 def test_local_chat_host_runner_remediation_exception_fails_closed(tmp_path: Path) -> None:
@@ -208,7 +265,11 @@ def test_local_chat_host_runner_remediation_exception_fails_closed(tmp_path: Pat
     def run_host(_req: dict[str, Any]) -> dict[str, Any]:
         return _invalid_enum_result(turn_key)
 
+    calls = 0
+
     def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
+        nonlocal calls
+        calls += 1
         raise RuntimeError("transient transport failure")
 
     normalized, _phases, terminal = _run_stage(
@@ -219,6 +280,7 @@ def test_local_chat_host_runner_remediation_exception_fails_closed(tmp_path: Pat
     assert terminal is not None
     assert terminal["result_kind"] == "validation_failed"
     assert terminal["validation_stage"] == "host_result_contract"
+    assert calls == 1
 
 
 def test_host_result_contract_retry_remediation_preserves_multi_field_errors() -> None:
@@ -418,7 +480,7 @@ def test_local_chat_host_runner_unsupported_result_kind_fails_closed_when_remedi
         assert normalized["result_kind"] == "wait"
         assert normalized["classification"] == "unsupported_host_result_kind"
         assert phases == ["host_execute", "typed_result"]
-        assert calls == 1
+        assert calls == (1 if reply is None or reply["turn_key"] != turn_key else 3)
 
 
 def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_host_result(
@@ -474,7 +536,8 @@ def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_an
         _remediation_raw_reply_matches_turn,
     )
 
-    assert _remediation_raw_reply_matches_turn("plain markdown reply", expected_turn_key="tk-1") is None
+    with pytest.raises(InvalidCorrectionFormat, match="JSON object"):
+        _remediation_raw_reply_matches_turn("plain markdown reply", expected_turn_key="tk-1")
     assert (
         _remediation_raw_reply_matches_turn(
             '{"turn_key": "tk-other", "result_kind": "validated_progress"}',
@@ -507,8 +570,8 @@ def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_an
     )
 
 
-@pytest.mark.parametrize("mode", ["codex", "oar_backend", "private_offer"])
-def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_adapter(
+@pytest.mark.parametrize("mode", ["codex", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion"])
+def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapter(
     tmp_path: Path,
     monkeypatch: Any,
     mode: str,
@@ -517,6 +580,7 @@ def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_a
     from loopx.capabilities.native_chat import steward_turn_execution as ste
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
 
+    key = _sample_plan()["transaction"]["turn_key"]
     captured_runners: list[Any] = []
     adapter_calls: list[dict[str, Any]] = []
     launch_events: list[str] = []
@@ -560,8 +624,16 @@ def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_a
                     launch_events.append(f"guard:{len(adapter_calls)}")
             adapter_calls.append({"message": message, "policy": dict(policy)})
             if len(adapter_calls) == 1:
-                return {"message": json.dumps(_invalid_enum_result("sha256:" + "a" * 64))}
-            return {"message": json.dumps(_valid_result("sha256:" + "a" * 64))}
+                return {"message": json.dumps(_invalid_enum_result(key))}
+            if len(adapter_calls) == 2:
+                return {"message": "broken JSON with private-marker"}
+            if len(adapter_calls) == 3:
+                if mode == "wrong_turn":
+                    return {"message": json.dumps(_valid_result("other-turn"))}
+                if mode == "forbidden_completion":
+                    return {"message": '{"result_kind":"validated_completion"}'}
+                return {"message": '{"status":"done"}'}
+            return {"message": json.dumps(_valid_result(key))}
 
     req = {
         "work_kind": "native_turn",
@@ -630,7 +702,7 @@ def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_a
         runner = kwargs["native_host_runner"]
         captured_runners.append(runner)
         native_request = {
-            "turn_key": "sha256:" + "a" * 64,
+            "turn_key": key,
             "prompt": "execute task",
             "work_contract": {
                 "selected_todo": {"todo_id": "todo_rem_1"},
@@ -638,25 +710,23 @@ def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_a
                 "effective_action": "execute_todo",
             },
         }
-        initial = runner(native_request, lambda: nullcontext())
-        assert initial["delivery_batch_scale"] == "large"
         remediate = getattr(runner, "remediate_contract", None)
         assert callable(remediate)
-        remediated = remediate(
-            native_request,
-            initial,
-            "delivery_batch_scale must be one of: test_only, single_surface, multi_surface, implementation",
-            lambda: nullcontext(),
+        remediated, _, failure = _run_stage(
+            tmp_path,
+            LocalChatHostRunner(
+                lambda _: runner(native_request, nullcontext),
+                lambda _, rejected, prompt: remediate(native_request, rejected, prompt, nullcontext),
+            ),
         )
         if mode != "codex":
-            assert remediated is None
-            assert len(adapter_calls) == 1
+            assert remediated is None and failure is not None
+            assert len(adapter_calls) == (1 if mode in ("oar_backend", "private_offer") else 3)
             return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
-        assert remediated is not None
+        assert failure is None and remediated is not None
         assert remediated["result_kind"] == "validated_progress"
         assert remediated["delivery_batch_scale"] == "implementation"
-        # Single-shot bound: a second remediation call on the same run must return None.
-        assert remediate(native_request, initial, "retry again", lambda: nullcontext()) is None
+        assert remediate(native_request, remediated, "retry again", nullcontext) is None
         return (
             0,
             json.dumps(
@@ -755,12 +825,18 @@ def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_a
         is_replan_deferral=lambda _res: False,
     )
     assert len(captured_runners) == 1
-    if mode != "codex":
+    if mode in ("oar_backend", "private_offer"):
         assert launch_events == ["guard:0"]
         return
-    assert len(adapter_calls) == 2
     assert adapter_calls[0]["policy"]["type"] == "workspaceWrite"
-    assert adapter_calls[1]["policy"] == {"type": "readOnly", "networkAccess": False}
-    assert "Do NOT call any tools" in adapter_calls[1]["message"]
+    for call in adapter_calls[1:]:
+        assert call["policy"] == {"type": "readOnly", "networkAccess": False}
+        assert "Do NOT call any tools" in call["message"]
+        assert "private-marker" not in call["message"]
     assert "delivery_batch_scale" in adapter_calls[1]["message"]
-    assert launch_events == ["guard:0", "guard:1"]
+    assert "not a JSON object" in adapter_calls[2]["message"]
+    if mode in ("wrong_turn", "forbidden_completion"):
+        assert launch_events == ["guard:0", "guard:1", "guard:2"]
+        return
+    assert "not 'status'" in adapter_calls[3]["message"]
+    assert launch_events == ["guard:0", "guard:1", "guard:2", "guard:3"]
