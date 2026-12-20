@@ -64,6 +64,18 @@ SERIAL_SMOKE_SCRIPTS = {
         "creates a temporary git repository and can race host git cleanup when "
         "run beside other git-heavy smokes"
     ),
+    "benchmark-dual-model-microbench-smoke.py": (
+        "measures the offline Tier-0 wall time against a 15s budget"
+    ),
+    "status-quota-perf-budget-smoke.py": (
+        "measures status and quota CLI latency against 3.5s budgets on valid and malformed state"
+    ),
+    "macos-dashboard-launchagent-status-smoke.py": (
+        "measures Chat verification deadlines with slow and unresponsive local feeds"
+    ),
+    "traex-turn-host-adapter-smoke.py": (
+        "measures the 4s adapter response budget after a host timeout and checks descendant cleanup"
+    ),
     "control-plane-integrated-canary-smoke.py": (
         "enforces a strict <= 60s wall-clock latency budget across real File+SQLite "
         "loops and false-fails under parallel CPU contention"
@@ -202,11 +214,18 @@ def _display_git_paths(paths: Sequence[bytes | str]) -> list[str]:
     return [_display_git_path(path) for path in paths]
 
 
-def _tracked_change_paths(repo_root: Path | None = None) -> tuple[bool, list[bytes], str]:
+def _tracked_change_paths(repo_root: Path | None = None) -> tuple[bool | None, list[bytes], str]:
+    """None denotes an unpacked tree. False denotes a failed read, even with no paths."""
     repo_root = (repo_root or REPO_ROOT).resolve()
     git_ok, git_detail = _git_worktree_probe(repo_root)
     if not git_ok:
-        return False, [], git_detail
+        for directory in (repo_root, *repo_root.parents):
+            try:
+                (directory / ".git").lstat()
+            except FileNotFoundError:
+                continue
+            return False, [], git_detail
+        return None, [], git_detail
 
     paths: set[bytes] = set()
     stderr_parts: list[str] = []
@@ -288,13 +307,13 @@ def _restore_tracked_paths(
     expected_paths = list(expected_paths or [])
     if not paths:
         readback_ok, remaining, readback_stderr = _tracked_change_paths(repo_root=repo_root)
-        verified = readback_ok and set(remaining) == set(expected_paths)
+        verified = bool(readback_ok) and set(remaining) == set(expected_paths)
         result = {
             "ok": verified,
             "returncode": 0,
             "restored_paths": [],
             "remaining_paths": _display_git_paths(remaining),
-            "git_readback_ok": readback_ok,
+            "git_readback_ok": bool(readback_ok),
             "verified_by_git": verified,
         }
         if readback_stderr:
@@ -344,13 +363,13 @@ def _restore_tracked_paths(
         stderr=subprocess.PIPE,
     )
     readback_ok, remaining, readback_stderr = _tracked_change_paths(repo_root=repo_root)
-    verified = readback_ok and set(remaining) == set(expected_paths)
+    verified = bool(readback_ok) and set(remaining) == set(expected_paths)
     result = {
         "ok": completed.returncode == 0 and verified,
         "returncode": completed.returncode,
         "restored_paths": _display_git_paths(paths) if verified else [],
         "remaining_paths": _display_git_paths(remaining),
-        "git_readback_ok": readback_ok,
+        "git_readback_ok": bool(readback_ok),
         "verified_by_git": verified,
         "stderr_tail": completed.stderr.decode("utf-8", "replace")[-800:],
     }
@@ -1066,7 +1085,35 @@ def build_canary_smoke_suite_run(
         uncached_indexes = [
             index for index in range(1, len(selected) + 1) if index not in reusable_matches
         ]
-        if selected and not uncached_indexes:
+
+        def read_guard_paths(stage: str) -> tuple[bool, list[bytes], str]:
+            try:
+                ok, paths, detail = _tracked_change_paths(repo_root=repo_root)
+            except OSError as exc:
+                detail = f"{type(exc).__name__} (errno {exc.errno})"
+            else:
+                # An unpacked release can start outside Git. Once the guard is
+                # active, a partial diff cannot authorize restoring any path.
+                if ok or (stage == "initial" and ok is None):
+                    return bool(ok), paths, detail
+            suite_guard_failures.append({
+                "schema_version": CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION,
+                "status": "failed",
+                "ok": False,
+                "reason": f"Tracked path check failed ({stage}): {detail[-400:]}",
+            })
+            return False, [], detail
+
+        reuse_all = bool(selected) and not uncached_indexes
+        git_ok, tracked_before, git_stderr = (
+            (False, [], "") if reuse_all else read_guard_paths("initial")
+        )
+        if suite_guard_failures:
+            side_effect_guard.update(
+                git_status_ok=False, enforcement_reason="git_worktree_unavailable",
+                git_status_stderr_tail=git_stderr[-800:],
+            )
+        elif reuse_all:
             side_effect_guard["enforcement_reason"] = "all_checks_reused"
             for index, check in enumerate(selected, start=1):
                 _progress_check_started(
@@ -1095,7 +1142,6 @@ def build_canary_smoke_suite_run(
             )
             if cli_output_base_ref is not None:
                 run_check = partial(run_check, cli_output_base_ref=cli_output_base_ref)
-            git_ok, tracked_before, git_stderr = _tracked_change_paths(repo_root=repo_root)
             clean_start = git_ok and not tracked_before
             if allow_tracked_side_effects:
                 enforcement_reason = "tracked_side_effects_explicitly_allowed"
@@ -1138,7 +1184,7 @@ def build_canary_smoke_suite_run(
                         else:
                             result = run_check(check, check_index=index)
                             if side_effect_guard["enforced"]:
-                                after_ok, tracked_after, after_stderr = _tracked_change_paths(repo_root=repo_root)
+                                after_ok, tracked_after, after_stderr = read_guard_paths(f"after check {index}")
                                 side_effects = sorted(set(tracked_after) - set(tracked_before))
                                 if side_effects:
                                     result.update(
@@ -1168,7 +1214,7 @@ def build_canary_smoke_suite_run(
                             result=result,
                         )
                         results.append(result)
-                        if fail_fast and not result.get("ok"):
+                        if suite_guard_failures or (fail_fast and not result.get("ok")):
                             break
                 else:
                     indexed_results: dict[int, dict[str, Any]] = {}
@@ -1249,7 +1295,7 @@ def build_canary_smoke_suite_run(
                         )
                     results = [indexed_results[index] for index in sorted(indexed_results)]
             if side_effect_guard["enforced"]:
-                final_ok, tracked_after, final_stderr = _tracked_change_paths(repo_root=repo_root)
+                final_ok, tracked_after, final_stderr = read_guard_paths("final")
                 side_effects = sorted(set(tracked_after) - set(tracked_before))
                 side_effect_guard.update(
                     {
