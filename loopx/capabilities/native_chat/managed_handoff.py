@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import AbstractContextManager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -115,35 +115,34 @@ def handoff_managed_executor(
         launch = _launch(controller, selection)
         target = launch.open(controller, work_dir=checkout, goal_id=source["goal_id"], objective=objective,
                              project_coordination=True, check_preparation=True, managed_read_default=True)
+        published = None
         try:
             _confirm(launch, target, checkout)
             binding = launch.binding(controller, target)
+            cutover = _prepare_core_executor_cutover(
+                controller, source=source, receiver={**source, **binding},
+                from_executor=selection["from_executor"], to_executor=selection["executor"],
+            )
             with commit():
                 if checkout != _admit(controller, source, selection):
                     raise ManagedHandoffConflict("The managed checkout changed.")
-                try:
-                    published = store.handoff_managed_session(source, binding)
-                except (ValueError, RuntimeError) as exc:
-                    raise ManagedHandoffConflict("The member changed during handoff. Refresh its status.") from exc
-        except BaseException:
-            with suppress(Exception):
-                target.close_session()
-            raise
-        with controller.lock:
-            previous = controller.adapters.pop(session_id, None)
-            controller.adapters[session_id] = target
-        if previous is not None:
-            # Publication is durable. A best-effort idle transport shutdown must
-            # never discard the new thread or replay the handoff.
-            with suppress(Exception):
-                previous.close_session()
-        _record_core_executor_cutover(
-            controller,
-            source=source,
-            published=published,
-            from_executor=selection["from_executor"],
-            to_executor=selection["executor"],
-        )
+                with cutover:
+                    try:
+                        published = store.handoff_managed_session(source, binding)
+                    except (ValueError, RuntimeError) as exc:
+                        raise ManagedHandoffConflict("The member changed during handoff. Refresh its status.") from exc
+        finally:
+            if published is None:
+                with suppress(Exception):
+                    target.close_session()
+            else:
+                # Even a ledger IO failure cannot undo durable session publication.
+                with controller.lock:
+                    previous = controller.adapters.pop(session_id, None)
+                    controller.adapters[session_id] = target
+                if previous is not None:
+                    with suppress(Exception):
+                        previous.close_session()
         return published
 
 
@@ -204,29 +203,29 @@ def _session_has_prior_native_work(store: Any, session: Mapping[str, Any]) -> bo
     return False
 
 
-def _record_core_executor_cutover(
-    controller: Any, *, source: Mapping[str, Any], published: Mapping[str, Any],
-    from_executor: str, to_executor: str, explicit_replan: bool = False,
-) -> None:
-    from ...control_plane.turn_driver.session_recovery import record_executor_cutover
+def _prepare_core_executor_cutover(
+    controller: Any, *, source: Mapping[str, Any], receiver: Mapping[str, Any],
+    from_executor: str, to_executor: str,
+) -> AbstractContextManager[Any]:
+    from ...control_plane.turn_driver.session_recovery import prepare_executor_cutover
     from .steward_commands import native_goal_source
     from .steward_managed_mode import managed_session_host_for_session
 
-    goal_id, agent_id, sid = str(published.get("goal_id") or ""), str(published.get("managed_agent_id") or ""), str(published.get("session_id") or "")
+    goal_id, agent_id, sid = str(receiver.get("goal_id") or ""), str(receiver.get("managed_agent_id") or ""), str(receiver.get("session_id") or "")
     if not (goal_id and agent_id and sid):
-        return
+        raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
     try:
         _, runtime_root = native_goal_source(controller, goal_id)
     except (AttributeError, KeyError, OSError, TypeError, ValueError):
         runtime_root = getattr(controller, "coordination_runtime_root", None) or getattr(getattr(controller, "store", None), "root", Path(".")).parent
     if not isinstance(runtime_root, Path):
-        return
+        raise ManagedHandoffConflict("Missing managed executor identity or runtime.")
     transcript = controller.store._session_dir(sid) / "messages.jsonl"
-    record_executor_cutover(
+    return prepare_executor_cutover(
         runtime_root, goal_id=goal_id, agent_id=agent_id, from_executor=from_executor, to_executor=to_executor,
-        host=managed_session_host_for_session(published), native_session_id=str(published.get("upstream_thread_id") or "") or None,
+        host=managed_session_host_for_session(receiver), native_session_id=str(receiver.get("upstream_thread_id") or "") or None,
         prior_transcript_path=transcript if transcript.is_file() and not transcript.is_symlink() else None,
-        has_prior_work=_session_has_prior_native_work(controller.store, source), explicit_replan=explicit_replan,
+        has_prior_work=_session_has_prior_native_work(controller.store, source),
     )
 
 

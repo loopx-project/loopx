@@ -2,11 +2,11 @@ import type { JsonObject } from "../effect_program.ts";
 import { createHash } from "node:crypto";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
+import { jsonObject, optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import { AUTONOMOUS_VISION_CHANGE_RULE, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
-import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
+import { id as todoId, pythonJson, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
 import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
 import {periodicReviewChoice, isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
@@ -51,6 +51,76 @@ export const EXECUTOR_HANDOFF_REPLAN_KIND = "executor_handoff_replan_required";
 export function readHandoffReviewFrontierRevision(kind: unknown, value: unknown): string | null {
   return kind === EXECUTOR_HANDOFF_REPLAN_KIND && typeof value === "string" && BARE_SHA256_PATTERN.test(value)
     ? value : null;
+}
+
+// A revision belongs to a particular transfer, including a return to the same
+// executor. All IO (host alias resolution, journals and publication) stays local.
+function projectExecutorHandoff(request: JsonObject): JsonObject {
+  const ledger = requireJsonObject(request.ledger, "executor handoff ledger");
+  const current = jsonObject(ledger.active_executor);
+  const pending = object(ledger.pending_cutover);
+  const acknowledged = Array.isArray(ledger.acknowledged_revisions) ? ledger.acknowledged_revisions : [];
+  const revision = readHandoffReviewFrontierRevision(EXECUTOR_HANDOFF_REPLAN_KIND, pending.frontier_revision);
+  if (request.event === "pending") {
+    return {review: pending.replan_required === true && revision && !acknowledged.includes(revision)
+      ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
+  }
+
+  const receiver = requireJsonObject(request.receiver, "executor handoff receiver");
+  const target = requireNonEmptyString(receiver.executor_id, "executor_id");
+  const session = receiver.native_session_id;
+  const at = requireNonEmptyString(receiver.bound_at, "bound_at");
+  const changes: JsonObject = {};
+  if (request.event === "observe") {
+    // A late result may neither rebind the receiver nor retire a later review.
+    if (current && current.executor_id !== target) return {changes};
+    if (!current) changes.active_executor = receiver;
+    const committed = request.turn_committed === true;
+    if ((request.work_attempted === true || committed) && ledger.has_prior_work !== true) {
+      changes.has_prior_work = true;
+    }
+    if (!committed || pending.to_executor !== target || !revision) return {changes};
+    if (pending.replan_required === true && !(Array.isArray(request.triggers) && request.triggers.some(item => {
+      const trigger = object(item);
+      return readHandoffReviewFrontierRevision(trigger.kind, trigger.frontier_revision) === revision;
+    }))) return {changes};
+    changes.acknowledged_revisions = (acknowledged.includes(revision)
+      ? acknowledged : [...acknowledged, revision]).slice(-16);
+    changes.pending_cutover = null;
+    return {changes};
+  }
+
+  // A bounded history can establish prior work, never erase a durable positive.
+  const priorWork = ledger.has_prior_work === true || request.prior_work === true;
+  if (request.event === "ensure") {
+    if (!current?.executor_id) return {changes: {active_executor: receiver, has_prior_work: priorWork}};
+    if (current.executor_id === target) {
+      if (session && session !== current.native_session_id) {
+        changes.active_executor = {...current, native_session_id: session};
+        if (pending.to_executor === target) changes.pending_cutover = {...pending, native_session_id: session};
+      }
+      return {changes};
+    }
+  } else if (request.event !== "cutover") {
+    throw new EffectRuntimeRequestError("unknown executor handoff event");
+  }
+
+  const source = (request.event === "cutover" && request.source_executor) || current?.executor_id;
+  const from = source || "attached_handoff";
+  // Preserve the v0 compact ASCII tuple, including non-ASCII native session IDs.
+  const key = [ledger.goal_id, ledger.agent_id, from, target, session || "", at];
+  const history = Array.isArray(ledger.cutover_history) ? [...ledger.cutover_history] : [];
+  if (source && source !== target) history.push({from_executor: source, to_executor: target, cutover_at: at});
+  return {changes: {
+    active_executor: {...receiver, host: receiver.host || target.split(":", 1)[0]},
+    has_prior_work: priorWork, cutover_history: history.slice(-16),
+    pending_cutover: {
+      frontier_revision: createHash("sha256").update(pythonJson(key)).digest("hex"),
+      from_executor: from, to_executor: target, cutover_at: at, native_session_id: session,
+      prior_transcript_path: request.prior_transcript_path ?? pending.prior_transcript_path ?? null,
+      orientation_acknowledged: false, replan_required: request.explicit_replan === true || priorWork,
+    },
+  }};
 }
 
 export function readDelegationReviewFrontierRevision(kind: unknown, value: unknown): string | null {
@@ -787,6 +857,7 @@ export function projectReplanWriteback(value: unknown): JsonObject {
 
 export function projectReplanSemantics(value: unknown): JsonObject {
   const request = requireJsonObject(value, "work_item.replan_semantics params");
+  if (request.operation === "executor_handoff") return projectExecutorHandoff(request);
   if (request.operation === "lifecycle_source") return lifecycleSource(request);
   if (request.operation === "lifecycle_obligation") {
     const obligation = lifecycleObligation(request);
