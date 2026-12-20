@@ -97,7 +97,7 @@ Todo 完成、Goal 验收满足和停止自动推进是三次独立的状态变�
 - `loopx goal-lifecycle --goal-id <goal-id> --operation stop` 默认先预览停止
   自动推进，同时保留历史、Todo 与证据；加上 `--execute` 落盘时要求显式指定
   `owner` 或 `controller` 身份及最新状态指纹，因此对话里的 Agent 回复不能单方面
-  关停 Goal。需要同时暂停宿主续跑驱动时，按[暂停与恢复说明](../../../guides/first-bugfix-loop.zh-CN.md#4-改成持续查-bug-的工作方式)分别操作并读回状态。
+  关停 Goal。需要同时暂停宿主续跑驱动时，按[暂停与恢复说明](../../../guides/first-bugfix-loop.zh-CN.md#5-改成持续查-bug-的工作方式)分别操作并读回状态。
 
 从命令行启动 Workbench 时，裸运行 `loopx workbench start` 默认采用“只连接、不接管”，
 避免抢占或中断本机已在长跑的 Core 服务（其上可能挂着进行中的轮次、定时监控或渠道

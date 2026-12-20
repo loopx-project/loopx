@@ -124,7 +124,7 @@ continuation are three separate transitions:
   `--execute` requires an explicit `owner` or `controller` actor and the
   inspected state fingerprint, so an agent reply in chat cannot unilaterally
   retire a Goal. Pause the host driver separately when needed (see
-  [pausing and resuming](../../../guides/first-bugfix-loop.md#4-turn-the-workflow-into-a-recurring-bug-hunt)).
+  [pausing and resuming](../../../guides/first-bugfix-loop.md#5-turn-the-workflow-into-a-recurring-bug-hunt)).
 
 When opening Workbench from the CLI, `loopx workbench start` connects without
 taking over an already-running local Core service, which may be hosting active
