@@ -892,6 +892,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         goal_draft: dict[str, Any] | None = None,
         return_dispatch_provider: str | None = None,
         return_source_message_id: str | None = None,
+        error_code: str | None = None,
+        gate: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append a message, or return an identical explicit-ID retry.
 
@@ -900,6 +902,24 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         """
         session_dir = self._session_dir(session_id)
         path = session_dir / "messages.jsonl"
+        def _clean_error_text(value: object, *, limit: int, preserve_breaks_as_space: bool = False) -> str | None:
+            if not isinstance(value, str):
+                return None
+            if preserve_breaks_as_space:
+                value = value.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+            cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and not (0x7F <= ord(ch) <= 0x9F)).strip()[:limit]
+            return cleaned or None
+
+        normalized_error_code = _clean_error_text(error_code, limit=80) if role == "error" else None
+        normalized_gate = (
+            {
+                key: cleaned
+                for key in ("kind", "summary", "next_action")
+                if (cleaned := _clean_error_text(gate.get(key), limit=400, preserve_breaks_as_space=key != "kind")) is not None
+            }
+            if role == "error" and isinstance(gate, dict)
+            else None
+        )
         payload = {
             "schema_version": CHAT_MESSAGE_SCHEMA_VERSION,
             "message_id": _opaque_id(
@@ -912,6 +932,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             **({"origin": _opaque_id(origin, field="origin")} if origin else {}),
             **({"attachments": attachments} if attachments else {}),
             **({"goal_draft": goal_draft} if goal_draft and role == "agent" else {}),
+            **({"error_code": normalized_error_code} if normalized_error_code else {}),
+            **({"gate": normalized_gate} if normalized_gate and normalized_gate.get("kind") else {}),
             # Provenance of the first insertion. An explicit-ID replay returns
             # the original row, including the absence of this field on upgrade.
             **({"return_dispatch_provider": _opaque_id(return_dispatch_provider, field="return_dispatch_provider")}

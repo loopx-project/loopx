@@ -739,8 +739,63 @@ def test_pending_native_approval_is_actionable_and_not_auto_accepted(tmp_path, l
         adapter_for(tmp_path, runtime_profile="trusted_owner").start_turn("requires native approval")
     assert error.value.gate["kind"] == "host_tool_gate"
     assert "permissions" in error.value.gate["next_action"]
+    assert "auto-approve" in error.value.gate["next_action"]
     assert "cancelled" in str(error.value)
     assert language_server["cancelled"].is_set()
+
+
+def test_waiting_permission_target_is_redacted_and_mode_aware(tmp_path):
+    from loopx.capabilities.native_chat.antigravity_activity import AntigravityActivity
+    from loopx.capabilities.native_chat.antigravity_cascade import _process_turn_steps, _waiting_permission_target
+    from loopx.chat import VisibleResponseStreamFilter
+    from loopx.chat.agent import CodexChatAgentError
+
+    assert _waiting_permission_target({"type": "CORTEX_STEP_TYPE_RUN_COMMAND"}) == "run_command"
+    assert _waiting_permission_target({
+        "type": "CORTEX_STEP_TYPE_CODE_ACTION",
+        "metadata": {"toolCall": {"name": "storage.download"}},
+    }) == "storage.download"
+    assert _waiting_permission_target({
+        "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+        "metadata": {"toolCall": {"name": "mcp/list_items"}},
+    }) == "mcp/list_items"
+    for unsafe_name in (
+        "cmd --token=secret",
+        "/Users/alice/repo/deploy.sh",
+        "C:/Users/alice/secret",
+        "https://internal.corp/v1",
+        "user:secret_token",
+        "foo/../bar",
+        "a/b/c",
+        "sk-1234567890abcdef",
+        "ns/sk-1234567890abcdef",
+        "ghp_1234567890abcdef",
+    ):
+        assert _waiting_permission_target({
+            "type": "CORTEX_STEP_TYPE_PLANNER_RESPONSE",
+            "metadata": {"toolCall": {"name": unsafe_name}},
+        }) is None, unsafe_name
+
+    with pytest.raises(CodexChatAgentError) as exc_info:
+        _process_turn_steps(
+            [(0, {
+                "type": "CORTEX_STEP_TYPE_RUN_COMMAND",
+                "status": "CORTEX_STEP_STATUS_WAITING",
+                "metadata": {"toolCall": {"name": "storage.download"}},
+            })],
+            runtime_profile="restricted",
+            read_only_review=False,
+            event_sink=None,
+            activity=AntigravityActivity(tmp_path),
+            stream_filter=VisibleResponseStreamFilter(),
+            emitted_text_by_step={},
+            observed_native_errors=set(),
+            on_retire_active_turn=lambda: None,
+        )
+    assert exc_info.value.error_code == "host_tool_gate"
+    assert "storage.download" in str(exc_info.value)
+    assert "restricted mode" in exc_info.value.gate["next_action"]
+    assert "permissions" in exc_info.value.gate["next_action"]
 
 
 def test_failed_send_keeps_priming_for_the_next_turn(tmp_path, language_server):

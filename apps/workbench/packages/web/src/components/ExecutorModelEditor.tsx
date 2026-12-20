@@ -1,10 +1,15 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import {
-  bridgeExecutorOptions, bridgeModels, readStewardExecutorCatalog, readStewardModel, saveStewardModel,
-  stewardPolicyEditable, validateStewardPool, type ExecutorOption, type StewardExecutorCatalog,
+  bridgeExecutorOptions, bridgeModels, parseManagerRuntimeProfile, parseStewardModel,
+  readMachineConfiguration, readManagerRuntimeProfile, readStewardExecutorCatalog, readStewardModel,
+  saveManagerRuntimeProfile, saveStewardModel, stewardPolicyEditable, validateStewardPool,
+  type ExecutorOption, type MachineConfigurationPayload, type ManagerCapabilitiesFallback,
+  type ManagerRuntimeConfigSnapshot, type ManagerRuntimeProfile, type StewardExecutorCatalog,
+  type StewardModelSource,
 } from '../loopx/executor-model';
-import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
+import { TRUSTED_OWNER_ENDPOINTS } from '../loopx/manager';
+import { callBridge, connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot } from '../loopx/lark-bridge';
 import { getLoopxHostId } from '../loopx/host-url';
 import { IconCheck, IconChevron } from './icons';
 import { SettingsSection, usePageDraft } from './PageNavigation';
@@ -48,27 +53,242 @@ function policyLabel(value: string): string {
 
 type HostProps = { token?: string; hostId: string | null };
 
-export function StewardSettings({ token, hostId, onNavigate }: HostProps & { onNavigate: (path: string) => void }) {
+type SharedMachineConfig =
+  | { status: 'loading'; hostId: string | null }
+  | { status: 'ready'; data: MachineConfigurationPayload; hostId: string | null; version: number; isRefresh: boolean }
+  | { status: 'error'; error: string; hostId: string | null; version: number; isRefresh: boolean };
+
+export function StewardSettings({ token, hostId, onNavigate, onRuntimeSaved }: HostProps & {
+  onNavigate: (path: string) => void;
+  onRuntimeSaved?: (profile: ManagerRuntimeProfile, configuredEndpoint?: string | null) => void;
+}) {
+  const [sharedConfig, setSharedConfig] = useState<SharedMachineConfig>({ status: 'loading', hostId });
+  const [refreshReq, setRefreshReq] = useState({ nonce: 0, isRefresh: false });
+  const refreshShared = () => setRefreshReq(prev => ({ nonce: prev.nonce + 1, isRefresh: true }));
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    if (refreshReq.isRefresh && getLoopxHostId() !== hostId) return () => controller.abort();
+    if (!refreshReq.isRefresh) {
+      setSharedConfig({ status: 'loading', hostId });
+    }
+    readMachineConfiguration(token, hostId, signal).then(data => {
+      if (signal.aborted || (refreshReq.isRefresh && getLoopxHostId() !== hostId)) return;
+      setSharedConfig({ status: 'ready', data, hostId, version: refreshReq.nonce, isRefresh: refreshReq.isRefresh });
+    }).catch(err => {
+      if (signal.aborted || (refreshReq.isRefresh && getLoopxHostId() !== hostId)) return;
+      setSharedConfig({
+        status: 'error',
+        error: err instanceof Error ? err.message : String(err),
+        hostId,
+        version: refreshReq.nonce,
+        isRefresh: refreshReq.isRefresh,
+      });
+    });
+    return () => controller.abort();
+  }, [token, hostId, refreshReq]);
+
   return <SettingsSection title={t('loopx.steward')}>
     <h3 className="settings-subtitle">{t('loopx.bridge.stewardModel')}</h3>
-    <ExecutorModelEditor hostId={hostId} token={token} />
+    <ExecutorModelEditor
+      hostId={hostId}
+      token={token}
+      sharedConfig={sharedConfig}
+      onRefreshShared={refreshShared}
+      onConfigSaved={refreshShared}
+    />
+    <h3 className="settings-subtitle">{t('loopx.stewardRuntime.title')}</h3>
+    <ManagerRuntimeEditor
+      hostId={hostId}
+      token={token}
+      sharedConfig={sharedConfig}
+      onRefreshShared={refreshShared}
+      onSaved={(profile, configuredEndpoint) => {
+        refreshShared();
+        onRuntimeSaved?.(profile, configuredEndpoint);
+      }}
+    />
     <button type="button" className="settings-link-row" onClick={() => onNavigate('notifications/steward')}>
       <span>{t('notifications.group.steward')}</span><IconChevron size={16} />
     </button>
   </SettingsSection>;
 }
 
+export function ManagerRuntimeEditor({ token, hostId, externalRefreshKey, sharedConfig, onRefreshShared, onSaved }: HostProps & {
+  externalRefreshKey?: number;
+  sharedConfig?: SharedMachineConfig;
+  onRefreshShared?: () => void;
+  onSaved?: (profile: ManagerRuntimeProfile, configuredEndpoint?: string | null) => void;
+}) {
+  const [source, setSource] = useState<ManagerRuntimeConfigSnapshot | null>(null);
+  const [profile, setProfile] = useState<ManagerRuntimeProfile | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [saved, setSaved] = useState('');
+  const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+
+  const original = source?.profile ?? null;
+  const configuredEndpoint = source?.configuredEndpoint ?? '';
+  const changed = Boolean(source && profile && (profile !== original || source.invalid));
+  const changedRef = useRef(changed);
+  changedRef.current = changed;
+  usePageDraft(changed, saving);
+
+  useEffect(() => {
+    if (sharedConfig !== undefined) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setError('');
+    readManagerRuntimeProfile(token, hostId, signal).then(runtime => {
+      if (signal.aborted) return;
+      setSource(runtime);
+      setProfile(runtime.profile);
+    }).catch(err => {
+      if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    });
+    return () => controller.abort();
+  }, [token, hostId, attempt, sharedConfig === undefined]);
+
+  useEffect(() => {
+    if (sharedConfig === undefined || sharedConfig.hostId !== hostId || sharedConfig.status === 'loading') return;
+    if (sharedConfig.status === 'error') {
+      setError(sharedConfig.error);
+      return;
+    }
+    let parsed: ReturnType<typeof parseManagerRuntimeProfile>;
+    try {
+      parsed = parseManagerRuntimeProfile(sharedConfig.data, hostId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    if (!parsed.needsCapsFallback) {
+      setSource(parsed.snapshot);
+      if (!sharedConfig.isRefresh || !changedRef.current) setProfile(parsed.snapshot.profile);
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    callBridge<ManagerCapabilitiesFallback>(token, '/api/chat/capabilities', { signal }, hostId)
+      .then(caps => {
+        if (signal.aborted || (sharedConfig.isRefresh && getLoopxHostId() !== hostId)) return;
+        const resolved = parseManagerRuntimeProfile(sharedConfig.data, hostId, caps).snapshot;
+        setSource(resolved);
+        if (!sharedConfig.isRefresh || !changedRef.current) setProfile(resolved.profile);
+      })
+      .catch(() => {
+        if (signal.aborted || (sharedConfig.isRefresh && getLoopxHostId() !== hostId)) return;
+        setSource(parsed.snapshot);
+        if (!sharedConfig.isRefresh || !changedRef.current) setProfile(parsed.snapshot.profile);
+      });
+    return () => controller.abort();
+  }, [sharedConfig, token, hostId]);
+
+  useEffect(() => {
+    if (sharedConfig !== undefined || !externalRefreshKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    readManagerRuntimeProfile(token, hostId, signal).then(runtime => {
+      if (signal.aborted || getLoopxHostId() !== hostId) return;
+      setSource(runtime);
+      if (!changedRef.current) setProfile(runtime.profile);
+    }).catch(err => {
+      if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    });
+    return () => controller.abort();
+  }, [externalRefreshKey, sharedConfig === undefined, token, hostId]);
+
+  const modeLabel = (value: ManagerRuntimeProfile) =>
+    t(value === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwner' : 'loopx.stewardRuntime.restricted');
+
+  const unsupportedTrusted = Boolean(
+    profile === 'trusted_owner' && configuredEndpoint && !TRUSTED_OWNER_ENDPOINTS.has(configuredEndpoint),
+  );
+
+  const save = async () => {
+    if (!source || !profile || saving || getLoopxHostId() !== hostId) return;
+    setSaving(true);
+    setError('');
+    setSaved('');
+    try {
+      const next = await saveManagerRuntimeProfile(token, source, profile);
+      if (getLoopxHostId() === hostId) {
+        setSource(next);
+        setProfile(next.profile);
+        setSaved(modeLabel(next.profile));
+        onSaved?.(next.profile, next.configuredEndpoint);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <div className="bridge-model-editor steward-runtime-editor" role="group" aria-label={t('loopx.stewardRuntime.title')}>
+    <div className="steward-runtime-row">
+      <span>{t('loopx.stewardRuntime.title')}</span>
+      <div className="desk-segment" role="group" aria-label={t('loopx.stewardRuntime.title')}>
+        {(['trusted_owner', 'restricted'] as const).map(value => (
+          <button
+            key={value}
+            type="button"
+            disabled={!profile || saving}
+            aria-pressed={profile === value}
+            onClick={() => { setError(''); setSaved(''); setProfile(value); }}
+          >
+            {modeLabel(value)}
+          </button>
+        ))}
+      </div>
+    </div>
+    {source?.invalid && <p role="alert" className="personal-warning">{t('loopx.stewardRuntime.invalid')}</p>}
+    {unsupportedTrusted && <p role="alert" className="personal-warning">{t('loopx.stewardRuntime.unsupportedEndpoint', configuredEndpoint)}</p>}
+    {profile && !source?.invalid && !unsupportedTrusted && (
+      <p className="loopx-notify-note">
+        {t(profile === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwnerHint' : 'loopx.stewardRuntime.restrictedHint')}
+      </p>
+    )}
+    {error && <p role="alert" className="personal-warning">{error}</p>}
+    {saved && !changed && !error && <p className="bridge-model-saved" role="status">{t('loopx.stewardRuntime.saved', saved)}</p>}
+    {(changed || error || saving) && <div className="settings-actions-inline">
+      {changed && <button type="button" className="ghost" disabled={saving} onClick={() => {
+        setProfile(original);
+        setError('');
+        setSaved('');
+      }}>{t('common.cancel')}</button>}
+      {error ? <button type="button" className="ghost" onClick={() => {
+        setError(''); setSaved(''); setSource(null); setProfile(null);
+        if (onRefreshShared) onRefreshShared();
+        else setAttempt(n => n + 1);
+      }}>{t('loopx.bridge.refresh')}</button> : (
+        <button type="button" className="primary" disabled={!changed || unsupportedTrusted || saving} onClick={() => void save()}>
+          {saving ? t('general.saving') : t('actions.save')}
+        </button>
+      )}
+    </div>}
+  </div>;
+}
+
 type EditorProps = HostProps & ({
   project: LarkBridgeConnection; blocked: boolean; revision: number; onRefresh: () => void;
   onBusy: (busy: boolean) => void; onSaved: (label: string, next: LarkBridgeSnapshot) => void; onClose: () => void;
-} | { project?: undefined });
+} | {
+  project?: undefined;
+  externalRefreshKey?: number;
+  sharedConfig?: SharedMachineConfig;
+  onRefreshShared?: () => void;
+  onConfigSaved?: () => void;
+});
 
 const EMPTY_CATALOG: StewardExecutorCatalog = { endpointOptions: [], policyOptions: [] };
 
 export function ExecutorModelEditor(props: EditorProps) {
   const { project, token, hostId } = props;
+  const sharedConfig = props.project ? undefined : props.sharedConfig;
   const [saved, setSaved] = useState('');
-  const [source, setSource] = useState<Awaited<ReturnType<typeof readStewardModel>>>();
+  const [source, setSource] = useState<StewardModelSource>();
   const [executors, setExecutors] = useState<ExecutorOption[]>([]);
   const [catalog, setCatalog] = useState<StewardExecutorCatalog>(EMPTY_CATALOG);
   const [policy, setPolicy] = useState('preferred');
@@ -95,6 +315,8 @@ export function ExecutorModelEditor(props: EditorProps) {
   const policyEditable = !project && stewardPolicyEditable(config);
   const policyChanged = policyEditable && (policy !== originalPolicy || pool.join(',') !== originalPool.join(','));
   const changed = !!endpoint && (endpoint !== originalEndpoint || model !== (original ?? '') || effort !== (originalEffort ?? '') || policyChanged);
+  const changedRef = useRef(changed);
+  changedRef.current = changed;
   usePageDraft(changed, saving);
   const blocked = project && props.blocked;
   const poolError = project ? null : validateStewardPool(pool, endpoint, policy);
@@ -119,6 +341,14 @@ export function ExecutorModelEditor(props: EditorProps) {
       }).catch(err => { if (!signal.aborted) setError(err.message); });
       return () => controller.abort();
     }
+    if (sharedConfig !== undefined) {
+      bridgeExecutorOptions(token, hostId, signal).then(options => {
+        if (signal.aborted) return;
+        if (!options.length) throw new Error(t('pickers.noModels'));
+        setExecutors(options);
+      }).catch(err => { if (!signal.aborted) setError(err.message); });
+      return () => controller.abort();
+    }
     Promise.all([
       bridgeExecutorOptions(token, hostId, signal),
       readStewardModel(token, hostId, signal),
@@ -136,7 +366,53 @@ export function ExecutorModelEditor(props: EditorProps) {
       setEffort(defaults.executor_reasoning_effort ?? '');
     }).catch(err => { if (!signal.aborted) setError(err.message); });
     return () => controller.abort();
-  }, [token, hostId, project?.bindingId, attempt]);
+  }, [token, hostId, project?.bindingId, attempt, sharedConfig === undefined]);
+
+  useEffect(() => {
+    if (project || sharedConfig === undefined || sharedConfig.hostId !== hostId || sharedConfig.status === 'loading') return;
+    if (sharedConfig.status === 'error') {
+      setError(sharedConfig.error);
+      return;
+    }
+    try {
+      const settings = parseStewardModel(sharedConfig.data, hostId);
+      setSource(settings);
+      setCatalog(settings.catalog);
+      if (!sharedConfig.isRefresh || !changedRef.current) {
+        const defaults = settings.config;
+        setPolicy(defaults.selection_policy ?? 'preferred');
+        setPool(defaults.eligible_endpoints ?? []);
+        setEndpoint(defaults.executor_endpoint ?? '');
+        setModel(defaults.executor_model ?? '');
+        setEffort(defaults.executor_reasoning_effort ?? '');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, [project, sharedConfig, hostId]);
+
+  const externalRefreshKey = props.project ? undefined : props.externalRefreshKey;
+  useEffect(() => {
+    if (project || sharedConfig !== undefined || !externalRefreshKey) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    readStewardModel(token, hostId, signal).then(settings => {
+      if (signal.aborted || getLoopxHostId() !== hostId) return;
+      setSource(settings);
+      setCatalog(settings.catalog);
+      if (!changedRef.current) {
+        const defaults = settings.config;
+        setPolicy(defaults.selection_policy ?? 'preferred');
+        setPool(defaults.eligible_endpoints ?? []);
+        setEndpoint(defaults.executor_endpoint ?? '');
+        setModel(defaults.executor_model ?? '');
+        setEffort(defaults.executor_reasoning_effort ?? '');
+      }
+    }).catch(err => {
+      if (!signal.aborted) setError(err instanceof Error ? err.message : String(err));
+    });
+    return () => controller.abort();
+  }, [externalRefreshKey, project, sharedConfig === undefined, token, hostId]);
 
   useEffect(() => {
     if (!endpoint) return;
@@ -169,6 +445,7 @@ export function ExecutorModelEditor(props: EditorProps) {
         if (getLoopxHostId() === hostId) {
           setSource(next);
           setSaved(label);
+          if (!props.project) props.onConfigSaved?.();
         }
       }
     } catch (err) {
@@ -245,7 +522,9 @@ export function ExecutorModelEditor(props: EditorProps) {
       }}>{t('common.cancel')}</button>}
       {error ? <button type="button" className="ghost" onClick={() => {
         if (props.project) props.onRefresh();
-        setError(''); setSaved(''); setExecutors([]); setEndpoint(''); setModels(undefined); setAttempt(n => n + 1);
+        setError(''); setSaved(''); setExecutors([]); setEndpoint(''); setModels(undefined);
+        if (!props.project && props.onRefreshShared) props.onRefreshShared();
+        setAttempt(n => n + 1);
       }}>{t('loopx.bridge.refresh')}</button> :
         <button type="button" className="primary" disabled={!ready || saving} onClick={() => void save()}>
           {saving ? t('general.saving') : !models ? t('common.loading') : t('actions.save')}

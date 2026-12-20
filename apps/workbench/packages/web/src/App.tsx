@@ -12,6 +12,12 @@ import { SettingsPage, type SettingsGroup } from './components/SettingsPage';
 import { assistantTitle } from './components/AssistantSettingsPage';
 import { PageNavigation, SettingsSection, usePageNavigation } from './components/PageNavigation';
 import { StewardSettings } from './components/ExecutorModelEditor';
+import {
+  readManagerRuntimeProfile,
+  saveManagerRuntimeProfile,
+  type ManagerRuntimeProfile,
+} from './loopx/executor-model';
+import { TRUSTED_OWNER_ENDPOINTS, type ManagerDelegation } from './loopx/manager';
 import { NotificationsSettings } from './components/NotificationsSettings';
 import { FeishuIntegrationsSettings } from './components/FeishuIntegrationsSettings';
 import {
@@ -166,7 +172,6 @@ import { GoalDispatchOverview } from './components/GoalDispatchedAgentsStrip';
 import { GoalTaskConversation } from './components/GoalTaskConversation';
 import { extractHostSubagentsFromEvents, isAsyncSubagentHost, isDispatchEvent, type DispatchedAgentEntry } from './loopx/goal-dispatch-activity';
 import { useGoalSubagents } from './loopx/use-goal-subagents';
-import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import type { EntityTarget } from './components/EntityMarkdown';
@@ -208,7 +213,7 @@ import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
-import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
+import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconShieldAlert, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
 import { chooseLocale, locale, LOCALES, localeChoice, t } from './i18n';
@@ -2360,6 +2365,84 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [overviewOpen, setOverviewOpen] = useStoredFlag(OVERVIEW_OPEN_KEY, false);
   const [rightRailCollapsed, setRightRailCollapsed] = useStoredFlag(RIGHT_RAIL_COLLAPSED_KEY, true);
   const [stewardOverviewOpen, setStewardOverviewOpen] = useState(() => Boolean(goalRequest));
+  const [stewardRuntime, setStewardRuntime] = useState<{
+    profile: ManagerRuntimeProfile | null;
+    invalid: boolean;
+    configuredEndpoint: string | null;
+    adapterKind: string | null;
+  }>({ profile: null, invalid: false, configuredEndpoint: null, adapterKind: null });
+  const [stewardRuntimeRefresh, setStewardRuntimeRefresh] = useState(0);
+  const [stewardRuntimeBusy, setStewardRuntimeBusy] = useState(false);
+  const [stewardRuntimeError, setStewardRuntimeError] = useState('');
+  const handleStewardRuntimeSaved = useCallback((profile: ManagerRuntimeProfile, configuredEndpoint?: string | null) => {
+    setStewardRuntime(prev => ({
+      ...prev,
+      profile,
+      invalid: false,
+      ...(configuredEndpoint !== undefined ? { configuredEndpoint } : {}),
+    }));
+    setStewardRuntimeRefresh(n => n + 1);
+  }, []);
+  useEffect(() => {
+    setStewardRuntime({ profile: null, invalid: false, configuredEndpoint: null, adapterKind: null });
+    setStewardRuntimeError('');
+  }, [token, hostId]);
+  useEffect(() => {
+    if (!onSteward || showcase || demo || !hostUp) return;
+    const controller = new AbortController();
+    void readManagerRuntimeProfile(token, hostId, controller.signal)
+      .then(snap => {
+        if (controller.signal.aborted || getLoopxHostId() !== hostId) return;
+        setStewardRuntime(prev => ({
+          ...prev,
+          profile: snap.profile,
+          invalid: snap.invalid,
+          configuredEndpoint: snap.configuredEndpoint,
+        }));
+      })
+      .catch(() => undefined);
+    return () => controller.abort();
+  }, [onSteward, showcase, demo, hostUp, token, hostId, stewardRuntimeRefresh]);
+  const switchStewardRuntime = async (next: ManagerRuntimeProfile, close: () => void) => {
+    if (stewardRuntimeBusy || !hostUp || getLoopxHostId() !== hostId) return;
+    setStewardRuntimeBusy(true);
+    setStewardRuntimeError('');
+    try {
+      const current = await readManagerRuntimeProfile(token, hostId);
+      if (getLoopxHostId() !== hostId) return;
+      if (next === 'trusted_owner' && current.configuredEndpoint && !TRUSTED_OWNER_ENDPOINTS.has(current.configuredEndpoint)) {
+        setStewardRuntime(prev => ({
+          ...prev,
+          profile: current.profile,
+          invalid: current.invalid,
+          configuredEndpoint: current.configuredEndpoint,
+        }));
+        setStewardRuntimeError(t('loopx.stewardRuntime.unsupportedEndpoint', current.configuredEndpoint));
+        return;
+      }
+      if (!current.invalid && current.stored && current.profile === next) {
+        setStewardRuntime(prev => ({
+          ...prev,
+          profile: current.profile,
+          invalid: current.invalid,
+          configuredEndpoint: current.configuredEndpoint,
+        }));
+        setStewardRuntimeRefresh(n => n + 1);
+        close();
+        return;
+      }
+      const saved = await saveManagerRuntimeProfile(token, current, next);
+      if (getLoopxHostId() !== hostId) return;
+      handleStewardRuntimeSaved(saved.profile, saved.configuredEndpoint);
+      close();
+    } catch (err) {
+      if (getLoopxHostId() === hostId) {
+        setStewardRuntimeError(err instanceof Error ? err.message : String(err));
+      }
+    } finally {
+      setStewardRuntimeBusy(false);
+    }
+  };
   const [stewardBoardLane, setStewardBoardLane] = useState<StewardBoardLaneId | null>(null);
   const [stewardBoardLaneSeq, setStewardBoardLaneSeq] = useState(0);
   const stewardBoardTriggerRef = useRef<HTMLElement | null>(null);
@@ -4219,7 +4302,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           id: 'steward',
           label: t('loopx.bridge.kind.steward'),
           icon: IconSparkle,
-          render: () => <StewardSettings key={hostId} token={token} hostId={hostId} onNavigate={openSettings} />,
+          render: () => <StewardSettings key={hostId} token={token} hostId={hostId} onNavigate={openSettings} onRuntimeSaved={handleStewardRuntimeSaved} />,
         },
         {
           id: 'notifications',
@@ -4744,6 +4827,83 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   {(close) => overviewBody(close, false)}
                 </Popover>
               ))}
+              {onSteward && !showcase && !demo && (() => {
+                const profileLabel = stewardRuntime.profile === 'trusted_owner'
+                  ? t('loopx.stewardRuntime.trustedOwner')
+                  : stewardRuntime.profile === 'restricted'
+                    ? t('loopx.stewardRuntime.restricted')
+                    : t('loopx.stewardRuntime.title');
+                const restrictedOrInvalid = stewardRuntime.profile === 'restricted' || stewardRuntime.invalid;
+                const unsupportedTrusted = Boolean(
+                  stewardRuntime.configuredEndpoint && !TRUSTED_OWNER_ENDPOINTS.has(stewardRuntime.configuredEndpoint),
+                );
+                return (
+                  <Popover
+                    label={t('loopx.stewardRuntime.title')}
+                    align="end"
+                    placement="below"
+                    disabled={!hostUp}
+                    panelClassName="steward-runtime-popover"
+                    triggerClassName={`steward-runtime-chip${restrictedOrInvalid ? ' is-restricted' : ''}`}
+                    triggerTestId="steward-runtime-chip"
+                    triggerLabel={t('loopx.stewardRuntime.chipAria', profileLabel)}
+                    triggerTitle={profileLabel}
+                    trigger={<>
+                      {restrictedOrInvalid ? <IconShieldAlert size={14} /> : <IconShield size={14} />}
+                      <span className="steward-runtime-chip-label">{profileLabel}</span>
+                    </>}
+                    onOpen={() => setStewardRuntimeError('')}
+                  >
+                    {(close) => (
+                      <div className="steward-runtime-menu">
+                        {(['trusted_owner', 'restricted'] as const).map(value => {
+                          const label = t(value === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwner' : 'loopx.stewardRuntime.restricted');
+                          const hint = t(value === 'trusted_owner' ? 'loopx.stewardRuntime.trustedOwnerHint' : 'loopx.stewardRuntime.restrictedHint');
+                          const selectedMode = stewardRuntime.profile === value && !stewardRuntime.invalid;
+                          const optionDisabled = stewardRuntimeBusy || !hostUp || (value === 'trusted_owner' && unsupportedTrusted);
+                          return (
+                            <button
+                              key={value}
+                              type="button"
+                              className="pop-item compact"
+                              role="menuitemradio"
+                              aria-checked={selectedMode}
+                              disabled={optionDisabled}
+                              onClick={() => {
+                                if (selectedMode) { close(); return; }
+                                void switchStewardRuntime(value, close);
+                              }}
+                            >
+                              <span className="pop-item-text">
+                                <span className="pop-item-label">{label}</span>
+                                <span className="pop-item-hint">{hint}</span>
+                              </span>
+                              {selectedMode && <span className="pop-item-check"><IconCheck size={16} /></span>}
+                            </button>
+                          );
+                        })}
+                        {stewardRuntime.invalid && <p role="alert" className="steward-runtime-menu-warn">{t('loopx.stewardRuntime.invalid')}</p>}
+                        {unsupportedTrusted && (
+                          <p role="alert" className="steward-runtime-menu-warn">
+                            {t('loopx.stewardRuntime.unsupportedEndpoint', stewardRuntime.configuredEndpoint!)}
+                          </p>
+                        )}
+                        {stewardRuntime.adapterKind === 'antigravity_ls' && (
+                          <p className="steward-runtime-menu-note">{t('loopx.stewardRuntime.nativeNote')}</p>
+                        )}
+                        {stewardRuntimeError && <p role="alert" className="steward-runtime-menu-warn">{stewardRuntimeError}</p>}
+                        <button
+                          type="button"
+                          className="pop-item compact steward-runtime-menu-link"
+                          onClick={() => { close(); openSettings('steward'); }}
+                        >
+                          <span>{t('loopx.stewardRuntime.openSettings')}</span>
+                        </button>
+                      </div>
+                    )}
+                  </Popover>
+                );
+              })()}
               {onSteward && !showcase && (
                 <button
                   type="button"
@@ -5001,6 +5161,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
               initialDraft={goalDraft?.text}
               onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
+              onOpenSettings={showcase || demo ? undefined : () => openSettings('steward')}
             />
           </div>
         ) : readerGoalId ? (
@@ -5043,6 +5204,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
+              hostId={hostId}
               failure={loopxRead.failure}
               deferSessionOpen={deferStewardSession}
               onOpened={stewardOpening.finish}
@@ -5060,6 +5222,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               stewardMonitorCount={stewardMonitorCount}
               onOpenGoal={(goalId) => openGoal(goalId)}
               onOpenThread={openThreadById}
+              onOpenSettings={showcase || demo ? undefined : () => openSettings('steward')}
+              configuredRuntimeProfile={stewardRuntime.profile}
+              onRuntimeSaved={handleStewardRuntimeSaved}
+              onRuntimeObserved={({ configuredProfile, adapterKind }) => {
+                setStewardRuntime(prev => {
+                  const nextProfile = configuredProfile ?? prev.profile;
+                  const nextAdapter = adapterKind !== undefined ? adapterKind : prev.adapterKind;
+                  if (nextProfile === prev.profile && nextAdapter === prev.adapterKind) return prev;
+                  return { ...prev, profile: nextProfile, adapterKind: nextAdapter };
+                });
+              }}
+              runtimeRefreshKey={stewardRuntimeRefresh}
               entities={activeEntities}
               onOpenEntity={(target) => openEntityDetail(target, false)}
               onOpenGoalsOverview={() => openStewardBoard('ledger_monitors')}

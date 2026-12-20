@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from typing import Callable, Mapping, Protocol, Sequence
 
 from ...chat import (
@@ -650,6 +651,44 @@ def _validate_review_envelope(latest_response_text: str) -> None:
         ) from exc
 
 
+_WAITING_PERMISSION_STEP_LABELS = {
+    "CORTEX_STEP_TYPE_RUN_COMMAND": "run_command",
+    "CORTEX_STEP_TYPE_CODE_ACTION": "code_action",
+    "CORTEX_STEP_TYPE_VIEW_FILE": "view_file",
+}
+
+
+_WAITING_PERMISSION_NAME_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}(?:/[A-Za-z0-9][A-Za-z0-9._-]{0,63})?"
+)
+_WAITING_PERMISSION_TOKEN_PREFIX_RE = re.compile(
+    r"^(?:gh[pousr]_|sk-|AKIA|AIza|xox[baprs]-|ya29\.|eyJ)"
+)
+
+
+def _waiting_permission_target(step: JsonMap) -> str | None:
+    """Return a short redacted tool or step label from verified step fields."""
+    meta_call = _subdict(_subdict(step, "metadata"), "toolCall")
+    name = meta_call.get("name")
+    if isinstance(name, str):
+        candidate = name.strip()
+        if (
+            len(candidate) <= 64
+            and not candidate.startswith("/")
+            and ".." not in candidate
+            and ":" not in candidate
+            and "://" not in candidate
+            and _WAITING_PERMISSION_NAME_RE.fullmatch(candidate)
+            and not any(
+                _WAITING_PERMISSION_TOKEN_PREFIX_RE.match(segment)
+                for segment in candidate.split("/")
+            )
+        ):
+            return candidate
+    step_type = str(step.get("type") or "")
+    return _WAITING_PERMISSION_STEP_LABELS.get(step_type)
+
+
 def _process_turn_steps(
     current_steps: list[IndexedStep],
     *,
@@ -690,13 +729,25 @@ def _process_turn_steps(
                 error_code="unsupported_configuration",
             )
         if step_status == "CORTEX_STEP_STATUS_WAITING":
+            target = _waiting_permission_target(step)
+            target_phrase = f" for {target}" if target else ""
+            if runtime_profile == "restricted":
+                next_action = (
+                    "LoopX steward is in restricted mode. Switch to Trusted Owner in Steward settings "
+                    "or review permissions in Antigravity, then resend this request in LoopX."
+                )
+            else:
+                next_action = (
+                    "Review permissions in Antigravity (LoopX does not auto-approve native prompts), "
+                    "then resend this request in LoopX."
+                )
             raise CodexChatAgentError(
-                "Antigravity requested native permission; this invocation was cancelled. "
+                f"Antigravity requested native permission{target_phrase}; this invocation was cancelled. "
                 "Review its permissions, then retry.",
                 gate={
                     "kind": "host_tool_gate",
-                    "summary": "Antigravity requires native permission.",
-                    "next_action": "Review permissions in Antigravity, then resend this request in LoopX.",
+                    "summary": f"Antigravity requires native permission{target_phrase}.",
+                    "next_action": next_action,
                 },
                 error_code="host_tool_gate",
             )
