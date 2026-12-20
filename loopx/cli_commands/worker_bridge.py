@@ -6,15 +6,6 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
-from ..attached_session import (
-    bind_attached_agent_session,
-    claim_attached_agent_turn,
-    complete_attached_agent_turn,
-    load_attached_session_registry,
-    render_attached_session_broker_markdown,
-)
-from ..chat.store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
-from ..paths import resolve_runtime_root
 from ..worker_bridge import (
     ATTACHED_SESSION_BRIDGE_COMMANDS,
     DEFAULT_ACTIVE_USER_CODEX_BIN,
@@ -416,6 +407,16 @@ def handle_worker_bridge_command(
     renderer = render_worker_bridge_install_contract_markdown
     try:
         if args.worker_bridge_command in ATTACHED_SESSION_BRIDGE_COMMANDS:
+            from ..attached_session import (
+                bind_attached_agent_session,
+                claim_attached_agent_turn,
+                complete_attached_agent_turn,
+                load_attached_session_registry,
+                render_attached_session_broker_markdown,
+            )
+            from ..chat.store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
+            from ..paths import resolve_runtime_root
+
             effective_registry_path = registry_path or Path(args.registry)
             registry = load_attached_session_registry(effective_registry_path)
             runtime_root = resolve_runtime_root(

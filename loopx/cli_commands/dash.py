@@ -16,22 +16,6 @@ from typing import Any
 from urllib.parse import quote
 
 from ..command_invocation import cli_option_args, explicit_global_cli_argv
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..dash_server import (
-    DEFAULT_DASH_HOST,
-    DEFAULT_DASH_PORT,
-    DEFAULT_DASH_REFRESH_SECONDS,
-    normalize_dash_goal_id,
-    serve_dash,
-)
-from ..presentation.projections.session_dash import (
-    build_session_dash_projection,
-)
-from ..presentation.renderers.session_dash_html import render_session_dash_html
-from ..presentation.public_safety import scan_public_boundary_text
-from ..status import collect_status
 
 
 PrintPayload = Callable[[dict[str, object], str, Callable[[dict[str, object]], str]], None]
@@ -39,6 +23,9 @@ FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 DASH_COMMAND = "dash"
+DEFAULT_DASH_HOST = "127.0.0.1"
+DEFAULT_DASH_PORT = 8767
+DEFAULT_DASH_REFRESH_SECONDS = 10
 
 
 def _render_markdown(payload: dict[str, object]) -> str:
@@ -206,6 +193,8 @@ def _handle_serve(
     output_format: FormatSelector,
     registry_was_supplied: bool = False,
 ) -> int:
+    from ..dash_server import normalize_dash_goal_id, serve_dash
+
     try:
         focus_goal_id = normalize_dash_goal_id(args.goal_id)
     except ValueError as exc:
@@ -323,6 +312,17 @@ def _handle_generate(
     print_payload: PrintPayload,
     output_format: FormatSelector,
 ) -> int:
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from ..dash_server import normalize_dash_goal_id
+    from ..presentation.projections.session_dash import (
+        build_session_dash_projection,
+    )
+    from ..presentation.public_safety import scan_public_boundary_text
+    from ..presentation.renderers.session_dash_html import render_session_dash_html
+    from ..status import collect_status
+
     try:
         focus_goal_id = normalize_dash_goal_id(args.goal_id)
     except ValueError as exc:
