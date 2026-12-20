@@ -421,6 +421,7 @@ def create_queued_turn(
     origin: str = "external",
     external_agent_target: Mapping[str, object] | None = None,
     collaboration_request: Mapping[str, object] | None = None,
+    managed_instruction: Mapping[str, object] | None = None,
     validate_session: Callable[[Mapping[str, object]], None] | None = None,
     max_pending: int,
     lock_fn: LockFileFn,
@@ -468,6 +469,9 @@ def create_queued_turn(
                         if observation.get("status") == "queued":
                             queued_candidates.append(observation)
             if existing is not None:
+                if (managed_instruction is not None or (existing.get("loopx_request") or {}).get("work_kind") == "owner_instruction"):
+                    if existing.get("loopx_request") != managed_instruction:
+                        raise ValueError("managed instruction identity changed")
                 require_matching_replay(
                     {**existing, "message": existing.get("_queue_original_message", existing.get("message"))},
                     identity="client_turn_id",
@@ -540,6 +544,10 @@ def create_queued_turn(
                 external_agent_target=external_agent_target,
                 collaboration_request=collaboration_request,
             )
+            if managed_instruction is not None:
+                # Keep the Web source for editing and steering. Bind the execution
+                # route to the same durable FIFO item before publishing it.
+                payload.update(loopx_execution=True, loopx_request=managed_instruction)
             path = host._turn_path(session_id, turn_id)
             _atomic_write_json(path, payload)
             os.chmod(path, 0o600)

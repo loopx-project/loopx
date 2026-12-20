@@ -939,10 +939,38 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
     throw new EffectRuntimeRequestError("the native Turn must retain its original managed Session and Goal lifetime");
   }
+  const baseFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+  if (request.work_kind === "owner_instruction") {
+    // A local operator can direct the active Loop. This grants no scheduler,
+    // Todo, validation, delegation, or settlement authority.
+    const mode = expectedHost === "oar" ? "unrestricted_explicit" :
+      session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+    const instance = request.turn_instance_id;
+    const instructionFields = [...baseFields, "executor_id", "permission_mode"];
+    const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
+    if (request.operation !== "native_turn" || request.host !== expectedHost || request.executor_id !== session.agent_id
+        || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
+        || request.todo_id !== null || request.validation_command !== null
+        || Object.keys(request).some(key => !instructionFields.includes(key))
+        || typeof instance !== "string" || !/^managed-session\.[A-Za-z0-9._:-]{1,120}$/.test(instance)
+        || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
+        || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
+        || typeof delivery !== "string" || !paths.isAbsolute(delivery)
+        || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root || restoring
+        || (turn && (turn.origin !== "web" || turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
+          || turn.loopx_execution !== true || !["starting", "running"].includes(String(turn.status))
+          || turn.client_turn_id !== "managed.input." + instance.slice("managed-session.".length)
+          || turn.collaboration_request !== undefined || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))) {
+      throw new EffectRuntimeRequestError("the original managed instruction or its permission is no longer current");
+    }
+    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: delivery,
+      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(delivery, mode === "unrestricted_explicit", false);
+    return {actor, workspace_path: delivery, instruction_policy: policy};
+  }
   const observationOnly = request.work_kind === "monitor";
   const reportWork = request.work_kind === "report";
   const scheduledWork = request.work_kind === "scheduled_task";
-  const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
+  const requestFields = [...baseFields,
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
@@ -2629,8 +2657,12 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   if (mode === "unrestricted_explicit") {
     // Full Access also grants network. Keep the same live task and claim checks.
     if (!networkAccess) throw new EffectRuntimeRequestError("full access requires an owned network-eligible task");
-    return {type: "dangerFullAccess"};
   }
+  return codexWritePolicy(workspace, mode === "unrestricted_explicit", networkAccess);
+}
+
+function codexWritePolicy(workspace: string, fullAccess: boolean, networkAccess: boolean): JsonObject {
+  if (fullAccess) return {type: "dangerFullAccess"};
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
 }

@@ -1030,6 +1030,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     raise ValueError("original conversation peer tools are unavailable for this executor")
             native_request = current_turn.get("loopx_request") or {}
             native_loopx = native_request.get("operation") == "native_turn"
+            instruction = native_loopx and native_request.get("work_kind") == "owner_instruction"
             report_context_rebind = False
             if native_loopx:
                 from ..capabilities.native_chat.steward_turn import StewardTurnHost
@@ -1069,7 +1070,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
                 if isinstance(adapter, AntigravityAdapter):
                     adapter._steward_report_reader = None
-            native_command = None if current_turn.get("origin") == "peer" else parse_native_goal_command(message)
+            native_command = None if instruction or current_turn.get("origin") == "peer" else parse_native_goal_command(message)
             if native_command is not None:
                 validate_goal_chat(session, attachments)
                 if scope["kind"] != "owner_goal":
@@ -1094,10 +1095,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             ):
                 adapter, context = prepare_turn_context(self, adapter, session, turn_id, event_sink, scope=scope,
                     **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
-                # Recheck current scope above, but keep the retry's model input stable.
-                evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
-                from ..capabilities.native_chat.manager_input import manager_turn_input
-                message = manager_turn_input(adapter, message, evidence)
+                if not instruction:
+                    # Recheck current scope above, but keep the retry's model input stable.
+                    evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
+                    from ..capabilities.native_chat.manager_input import manager_turn_input
+                    message = manager_turn_input(adapter, message, evidence)
             # A steward answer may contain a team preview. It is admitted only
             # against the facts of the Goal it names, so the segment that parses
             # that answer gets the lookup rather than a second copy of the
@@ -1118,7 +1120,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             handoff_allowed: Callable[[], bool] | None = None
-            if native_loopx:
+            if instruction:
+                from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+                response = ManagedSessionTurn(self).execute_instruction(
+                    current_turn, session, adapter, event_sink, admitted["instruction_policy"])
+            elif native_loopx:
                 from ..capabilities.native_chat.steward_turn import StewardTurnHost
                 host = StewardTurnHost(self)
                 response = host.execute(session_id=session_id, turn_id=turn_id,

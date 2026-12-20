@@ -645,6 +645,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                         turn_id=turn_id,
                         message=str(turn.get("message") or ""),
                         attachments=turn.get("attachments") or [],
+                        loopx_execution=turn.get("loopx_execution") is True,
                         adapter=adapter,
                         done_event=done_event,
                     )
