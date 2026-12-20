@@ -41,6 +41,7 @@ export interface ManagedSession {
   subscription_slot?: string;
   status: string;
   active_turn_id: string | null;
+  last_error_code?: string | null;
   continue_goal?: boolean;
   last_activity_at?: string;
   updated_at?: string;

@@ -25,6 +25,7 @@ function failure(err: unknown) {
     case 'handoff_host_wake': return t('loopx.handoff.hostWakeBlocked');
     case 'handoff_release': return t('loopx.handoff.release');
     case 'handoff_selection': case 'handoff_executor': return t('loopx.handoff.executor');
+    case 'handoff_quota': return t('loopx.handoff.quota');
     case 'handoff_receiver': return t('loopx.handoff.receiver');
     default: return t('loopx.handoff.failed');
   }
@@ -41,8 +42,9 @@ export function cadenceLabel(cadence: HandoffCadence, { showNext = true } = {}) 
   return t('loopx.handoff.minimum', duration) + (next ? ' · ' + t('loopx.handoff.earliest', next) : '');
 }
 
-export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
+export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConflict }: {
   thread: Thread; token: string; onClose: () => void; onOpen: (result: AgentHandoff) => void;
+  onOpenConflict?: (goalId: string) => void;
 }) {
   const [preview, setPreview] = useState<AgentHandoffPreview>();
   const [model, setModel] = useState('');
@@ -51,6 +53,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   const [selection, setSelection] = useState<HandoffSelection>({ id: '' });
   const [autoContinue, setAutoContinue] = useState(true);
   const [error, setError] = useState('');
+  const [errorCode, setErrorCode] = useState('');
   const [attempt, setAttempt] = useState(0);
   const [running, setRunning] = useState(false);
   const visible = useRef(true);
@@ -62,6 +65,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
     const controller = new AbortController();
     setPreview(undefined);
     setError('');
+    setErrorCode('');
     previewAgentHandoff(token, thread.id, controller.signal).then(value => {
       if (controller.signal.aborted) return;
       if (value.handoff?.phase === 'completed') return current.current(value.handoff);
@@ -72,7 +76,12 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       setEffort(value.handoff?.effort ?? (first.efforts.includes('high') ? 'high' : first.efforts[0]));
       if (value.handoff?.autoContinue !== undefined) setAutoContinue(value.handoff.autoContinue);
       setPreview(value);
-    }).catch(err => { if (!controller.signal.aborted) setError(failure(err)); });
+    }).catch(err => {
+      if (!controller.signal.aborted) {
+        setErrorCode(err instanceof LoopxError && err.code ? err.code : '');
+        setError(failure(err));
+      }
+    });
     return () => { visible.current = false; controller.abort(); };
   }, [thread.id, token, attempt]);
 
@@ -99,6 +108,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       if (visible.current) current.current(result.handoff);
     } catch (err) {
       if (!visible.current) return;
+      setErrorCode(err instanceof LoopxError && err.code ? err.code : '');
       setError(failure(err));
       setRunning(false);
     }
@@ -150,6 +160,10 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       </> : !error && <p role="status">{t('loopx.handoff.checking')}</p>}
     </div>
     {running && <button type="button" className="ghost" onClick={onClose}>{t('loopx.handoff.background')}</button>}
+    {errorCode === 'handoff_conflict' && onOpenConflict && (preview?.goalId ?? thread.loopx?.goalId) && (
+      <button type="button" className="ghost" data-open-conflict="true"
+        onClick={() => onOpenConflict((preview?.goalId ?? thread.loopx?.goalId)!)}>{t('loopx.handoff.open')}</button>
+    )}
     {error ? <p role="alert">{error}</p> : <p role="status" className="agent-handoff-note">{t(preview?.handoff?.phase === 'activating' ? 'loopx.handoff.activationError' : running ? 'loopx.handoff.reading' : 'loopx.handoff.about')}</p>}
   </Dialog>;
 }

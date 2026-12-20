@@ -68,14 +68,14 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = {
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
-    transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
+    transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false, codexQuotaError: '',
     dropPreparation: '' as string | Record<string, unknown>,
     lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
     enableFailure: 0, noReadback: false, afterReleaseRead: undefined as (() => void) | undefined, reread: false, subscription: '', denySlot: false, createConflict: '', driftSlot: false, native: true, preflight: 'eligible', prepares: 0, failReadback: false, lostAck: false, enables: 0, opens: 0, turns: 0, instance: 'edition', actor: 'writer' };
-  const target = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
+  const target: Record<string, any> = { updated_at: 'verified', last_activity_at: new Date(Date.now() - 5_000).toISOString(), goal_id: 'book', managed_agent_id: 'writer', channel_id: 'agent.writer', session_id: receiver,
     goal_instance_id: 'edition', session_mode: 'managed_runtime', agent_id: 'codex', executor_endpoint_id: 'codex',
-    agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, status: 'ready', continue_goal: false };
+    agent_model_id: model, agent_reasoning_effort: effort, active_turn_id: null, last_error_code: null, status: 'ready', continue_goal: false };
   const activityReads: Array<string | null> = [];
   const submitted = new Map<string, string>();
   const messages: { turn_id: string; role: string; text: string }[] = [];
@@ -144,17 +144,18 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           session: { ...target, continue_goal: target.continue_goal || undefined, ...(facts.driftSlot ? { subscription_slot: 'foreign' } : {}), managed_agent_id: facts.actor, agent_model_id: facts.changedModel ? 'substitution' : target.agent_model_id } });
       }
       case '/api/chat/sessions/' + receiver + '/managed-handoff':
-        assert.equal(released, true);
+        assert.equal(released, facts.codexQuotaError ? undefined : true);
         assert.equal(target.continue_goal, false);
         assert.equal(target.agent_id, 'codex');
         assert.equal(facts.turns, facts.reread ? 2 : 1);
         assert.equal(facts.prepares, facts.reread ? 2 : 1);
         assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
           from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon',
-          agent_reasoning_effort: 'medium', if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: facts.reread ? 'verified-again' : 'verified' });
+          agent_reasoning_effort: 'medium', if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true,
+          if_session_updated_at: facts.codexQuotaError ? 'quota-blocked' : (facts.reread ? 'verified-again' : 'verified') });
         facts.transfers++;
         Object.assign(target, { agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli', agent_model_id: 'carbon',
-          agent_reasoning_effort: 'medium', updated_at: 'new-stamp', subscription_slot: undefined,
+          agent_reasoning_effort: 'medium', updated_at: 'new-stamp', last_error_code: null, subscription_slot: undefined,
           managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } });
         if (facts.dropTransfer) return res.writeHead(503).end();
         return ok({ session: target });
@@ -199,6 +200,15 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         const turn_id = randomUUID().replaceAll('-', '');
         facts.turns++;
+        if (facts.codexQuotaError && target.agent_id === 'codex') {
+          target.last_error_code = facts.codexQuotaError;
+          target.updated_at = 'quota-blocked';
+          facts.preparationIds.push(turn_id);
+          submitted.set(body.client_turn_id, turn_id);
+          messages.push({ turn_id, role: 'user', text: body.message });
+          return ok({ session_id: receiver, turn_id });
+        }
+        if (target.agent_id === 'agy-cli') target.updated_at = 'agy-read-stamp';
         if (facts.guarded && facts.reread) target.updated_at = 'verified-again';
         facts.preparationIds.push(turn_id);
         assert.equal(released, facts.reread ? true : undefined);
@@ -1292,4 +1302,43 @@ test('an edited receiver rejects the read before delivery when Core advertises t
   assert.equal(target.continue_goal, false);
   assert.equal(registryGoal().released, undefined);
   assert.equal(service.binding(thread.id)?.handoff?.promptDigest, undefined);
+});
+
+test('Stage-1 Codex quota exhaustion transfers early to confirmed destination, completes HANDOFF_READ on destination, and recovers across dropped transfer acks', async t => {
+  const { facts, manager, call, selection, target, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, codexQuotaError: 'usage_limit_exceeded', dropTransfer: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue: true };
+  assert.equal((await call(request)).status, 502);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(target.agent_id, 'agy-cli');
+  assert.equal(target.continue_goal, false);
+  facts.dropTransfer = false;
+  const result = await call(request);
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.handoff.phase, 'completed');
+  assert.equal(result.handoff.autoContinue, true);
+  assert.equal(registryGoal().released, true);
+  assert.equal(target.agent_id, 'agy-cli');
+  assert.equal(target.continue_goal, true);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 2, 1, 1]);
+  assert.deepEqual(facts.conditions, ['agy-read-stamp']);
+});
+
+test('Codex-only handoff surfaces handoff_quota on usage_limit_exceeded and retires the failed turnId so later retry succeeds', async t => {
+  const { facts, call, selection, target, registryGoal, service, thread } = await setup(t);
+  facts.codexQuotaError = 'usage_limit_exceeded';
+  const request = await selection();
+  const blocked = await call(request);
+  assert.equal(blocked.code, 'handoff_quota');
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(service.binding(thread.id)?.handoff?.turnId, undefined);
+  assert.equal(service.binding(thread.id)?.handoff?.priorPreparationTurnIds?.length, 1);
+  facts.codexQuotaError = '';
+  target.last_error_code = null;
+  const recovered = await call(request);
+  assert.equal(recovered.status, 200, JSON.stringify(recovered));
+  assert.equal(recovered.handoff.phase, 'completed');
+  assert.equal(target.continue_goal, true);
+  assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
 });

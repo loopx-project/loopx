@@ -682,3 +682,38 @@ test('a late response cannot replace a new Goal incarnation with the same receiv
   assert.match(JSON.stringify(ui.toJSON()), /Reply for replacement/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Reply for edition/);
 });
+
+test('AgentHandoffDialog offers direct jump to Goal managed sessions on handoff_conflict', async t => {
+  const { AgentHandoffDialog } = await import('../src/components/AgentHandoffDialog');
+  const { t: tr } = await import('../src/i18n');
+  const priorReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  const priorDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    assert.equal(path, '/api/loopx/agent-handoff/external');
+    return Response.json({ error: 'conflict', code: 'handoff_conflict' }, { status: 409 });
+  });
+  const openedGoals: string[] = [];
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (priorReact) Object.defineProperty(globalThis, 'React', priorReact);
+    else Reflect.deleteProperty(globalThis, 'React');
+    if (priorDoc) Object.defineProperty(globalThis, 'document', priorDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  await act(async () => {
+    ui = create(React.createElement(AgentHandoffDialog, {
+      thread: { id: 'external', title: 'Project review', loopx: { goalId: 'sample-project' } } as any,
+      token: 'test',
+      onClose() {},
+      onOpen() {},
+      onOpenConflict: (goalId) => openedGoals.push(goalId),
+    }));
+  });
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), tr('loopx.handoff.conflict'));
+  const jump = ui.root.findByProps({ 'data-open-conflict': 'true' });
+  assert.equal(jump.children.join(''), tr('loopx.handoff.open'));
+  act(() => jump.props.onClick());
+  assert.deepEqual(openedGoals, ['sample-project']);
+});

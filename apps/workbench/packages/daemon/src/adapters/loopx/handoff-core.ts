@@ -43,6 +43,11 @@ export function requireHandoff(ok: unknown, code: string): asserts ok {
   if (!ok) throw new HttpError(409, code, { code: 'handoff_' + code });
 }
 
+const QUOTA_READER_ERRORS = new Set(['usage_limit_exceeded', 'quota_exhausted', 'model_auth_unavailable']);
+export function quotaBlockedReader(errorCode: string | null | undefined): boolean {
+  return typeof errorCode === 'string' && QUOTA_READER_ERRORS.has(errorCode);
+}
+
 /** Only Core can resolve the registered Agent, admit the receiver, or retire an exact host binding. */
 export class HandoffCore extends ManagedSessions {
   constructor(core: URL, private readonly cli: LoopxCli) { super(core); }
@@ -200,12 +205,63 @@ export class HandoffCore extends ManagedSessions {
     return sent.turn_id;
   }
 
-  private route(checkpoint: HandoffCheckpoint) {
+  route(checkpoint: HandoffCheckpoint) {
     const { destination, transferredAt } = checkpoint;
     if (!transferredAt) return checkpoint;
     requireHandoff(destination?.confirmUnrestricted === true, 'receiver');
     return { source: checkpoint.source, sessionId: checkpoint.sessionId, unrestrictedExecutor: destination.executor,
       model: destination.model, effort: destination.effort ?? undefined };
+  }
+
+  async reconcileReaderTransfer(checkpoint: HandoffCheckpoint): Promise<HandoffCheckpoint> {
+    const { source, sessionId, destination, turnId } = checkpoint;
+    requireHandoff(checkpoint.phase === 'reading' && sessionId && turnId
+      && destination?.confirmUnrestricted === true && !checkpoint.transferredAt, 'receiver');
+    const directory = await this.sessions(source.goalId, source.agentId, sessionId);
+    requireHandoff(directory.goal_instance_id === source.goalInstanceId && directory.sessions.length === 1, 'receiver');
+    const session = directory.sessions[0]!;
+    if (session.agent_id !== 'codex') return this.confirmQuotaReaderTransfer(checkpoint, session);
+    return checkpoint;
+  }
+
+  async transferReaderOnQuota(checkpoint: HandoffCheckpoint, preflight: () => Promise<void>): Promise<HandoffCheckpoint> {
+    const { source, sessionId, destination, turnId } = checkpoint;
+    requireHandoff(checkpoint.phase === 'reading' && sessionId && turnId
+      && destination?.confirmUnrestricted === true && !checkpoint.transferredAt, 'receiver');
+    const reconciled = await this.reconcileReaderTransfer(checkpoint);
+    if (reconciled.transferredAt) return reconciled;
+    const before = await this.verify(checkpoint, false);
+    requireHandoff(quotaBlockedReader(before.session.last_error_code)
+      && !before.messages.some(m => m.turn_id === turnId && m.role === 'agent')
+      && before.native.continue_goal === false && !before.native.continuation_paused, 'receiver');
+    const guarded = await this.prepare(checkpoint);
+    requireHandoff(guarded === true, 'launch_guard');
+    const ready = await this.verify(checkpoint, false);
+    const fromStamp = ready.session.updated_at;
+    requireHandoff(typeof fromStamp === 'string' && fromStamp.trim() && quotaBlockedReader(ready.session.last_error_code)
+      && !ready.messages.some(m => m.turn_id === turnId && m.role === 'agent')
+      && ready.native.continue_goal === false && !ready.native.continuation_paused, 'receiver');
+    await preflight();
+    const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
+      transferRequest(source.goalId, source.goalInstanceId, source.agentId, 'codex', fromStamp, destination), 90_000);
+    return this.confirmQuotaReaderTransfer(checkpoint, result.session, fromStamp);
+  }
+
+  private async confirmQuotaReaderTransfer(checkpoint: HandoffCheckpoint, session: ManagedSession, fromStamp?: string) {
+    const { sessionId, turnId } = checkpoint;
+    requireHandoff(sessionId && turnId, 'receiver');
+    const stamp = session?.updated_at;
+    requireHandoff(stamp?.trim() && (!fromStamp || stamp !== fromStamp) && session.status === 'ready'
+      && !session.active_turn_id && !session.continue_goal, 'receiver');
+    const ready: HandoffCheckpoint = { ...checkpoint, guardLaunch: true, transferredAt: stamp, receiverUpdatedAt: undefined };
+    const route = this.route(ready);
+    requireHandoff(this.matchesReceiver(session, sessionId, route), 'receiver');
+    const authorized = await this.unrestrictedReceiver(route);
+    const after = await this.verify(ready, false);
+    requireHandoff(authorized.updated_at === stamp && after.session.updated_at === stamp
+      && after.native.continue_goal === false && !after.native.continuation_paused
+      && !after.messages.some(m => m.turn_id === turnId && m.role === 'agent'), 'receiver');
+    return ready;
   }
 
   /** A lost response can be reconciled without another POST. The original reader
