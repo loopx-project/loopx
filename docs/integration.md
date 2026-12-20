@@ -393,11 +393,11 @@ Old records and signed receipts remain intact for replay. If a restriction
 existed only in that list, enforce it through the current scope, guards or
 host policy before upgrading.
 
-Check the acting identity, lease, delegated workspace, current denials and
-revocations. Reuse an existing approval for the specific public-safe branch
-push or pull request creation or update it covers. A write checkpoint grants
-no publication rights. Merge, release, deployment and production actions
-each require separate authority.
+Agents carry out the admitted task by default. LoopX adds no parent approval
+step based on the kind of action. For example, an assigned reviewer can submit
+a review under the repository's rules. The current identity, lease, workspace,
+explicit restrictions, revocations and host permissions still apply.
+A write checkpoint covers only its recorded paths.
 
 When `spawn_policy.mode=multi_subagent`, status exposes
 `project_asset.orchestration` and quota exposes `goal_boundary.orchestration`.

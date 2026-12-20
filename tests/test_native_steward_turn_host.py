@@ -285,9 +285,11 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     assert '"goal_boundary":' in prompts[1]
     for prompt in prompts:
         assert '"requires_parent_approval"' not in prompt
-        assert "branch push or PR creation/update" in prompt
+        assert "Proceed within the admitted task by default." in prompt
+        assert "branch push or PR creation/update" not in prompt
+        assert "Publication still requires authorization" not in prompt
         assert "denials and revocations" in prompt
-        assert "separate gates for merge, release, deployment and production" in prompt
+        assert "separate gates for merge, release, deployment and production" not in prompt
     assert len(prompts[1].encode()) < len(prompts[0].encode())
 
 

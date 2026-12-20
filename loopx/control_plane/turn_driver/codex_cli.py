@@ -62,7 +62,7 @@ from .executor import (
     REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
 )
 from ..quota.execution_prompt_rules import (
-    DELIVERY_APPROVAL_RULE,
+    ADMITTED_TASK_SCOPE_RULE,
     CHECKPOINTED_WRITE_APPROVAL_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
@@ -474,7 +474,7 @@ def _render_prompt(
          if controller_dispatch else "Execute exactly one bounded LoopX Turn in the current workspace."),
         ("Use task_context.interaction_contract.agent_channel. The adapter keeps the original source and Core effects. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Before primary_action read work_context and pending required_reads once. Work only as authorized. Todo summaries are partial; Todo completion does not prove Goal completion.",
-        DELIVERY_APPROVAL_RULE, outer_executor_effect_boundary_rule("the adapter"),
+        ADMITTED_TASK_SCOPE_RULE, outer_executor_effect_boundary_rule("the adapter"),
         WORKFLOW_SKILLS_ROUTING_RULE,
     ]
     if complete and local_kernel and not controller_dispatch:
