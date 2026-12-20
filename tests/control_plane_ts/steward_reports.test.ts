@@ -1134,6 +1134,31 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       {delta_count: 1}, {started_at: started}, {client_turn_id: second.client_turn_id + ".admission-retry"}]) {
     assert.equal(retryReceiver({}, {}, patch), false);
   }
+  // Both unbound selectors completed on OAR before the move to Codex.
+  const handoff = {...fromPeer, handoff_at: "2026-01-01T02:00:00Z"};
+  const previousChoice = {...cut, ...oar};
+  const afterBoth = (change = {}, sessionChange = {}, priorChange = {}, event: object = selection) =>
+    admitManagedSessionTurn({
+      goal, goal_active: true, queued_turn_count: 0, request: {...firstReceiver, host: original.host},
+      session: {...session, status: "ready", upstream_thread_id: "codex-new", upstream_context_history: [handoff],
+        ...sessionChange},
+      continuation_retry: {prior: {...second, response: {native_loopx: event}, ...priorChange},
+        selection_source: previousChoice, selection_event: event, cooled: true, before_start: true, journal: "absent", ...change},
+    }).retry_allowed;
+  assert.equal(afterBoth(), true);
+  for (const history of [[], [{...handoff, handoff_at: undefined}], [{...handoff, handoff_at: ended}]]) {
+    assert.equal(afterBoth({}, {upstream_context_history: history}), false);
+  }
+  assert.throws(() => afterBoth({}, {continue_goal: false}), /opted-in conversation/u);
+  for (const change of [{selection_source: cut}, {selection_source: undefined}, {cooled: false}, {journal: "unknown"},
+      {selection_source: {...previousChoice, completed_at: nextStart}}]) assert.equal(afterBoth(change), false);
+  for (const change of [{completed_at: ended}, {automatic_advancement: false}, {upstream_turn_id: "started"}]) {
+    assert.equal(afterBoth({}, {}, change), false);
+  }
+  for (const change of [{receipt: {}}, {agent_selection: {host_invoked: true, todo_id: "todo_a"}},
+      {effects: {...selection.effects, quota_spent: true}}, {effects: {...selection.effects, scheduler_acknowledged: null}}]) {
+    assert.equal(afterBoth({}, {}, {}, {...selection, ...change}), false);
+  }
   const migrated = (priorChange = {}, change = {}, sessionChange = {}) => admitManagedSessionTurn({
     goal, session: {...moved, ...sessionChange}, goal_active: true, queued_turn_count: 0, observed_worktree: path,
     request: {...original, actor: {...actor, workspace_path: path}},
