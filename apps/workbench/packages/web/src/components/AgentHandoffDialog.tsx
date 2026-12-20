@@ -105,7 +105,9 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       setRunning(false);
     }
   };
-  const locked = running || Boolean(preview?.handoff) || Boolean(error);
+  const reviewing = !running && !error;
+  const locked = !reviewing || Boolean(preview?.handoff);
+  const showTasks = reviewing && (!preview?.handoff || preview.handoff.phase === 'reading');
   const readerSettings = preview && <>
     {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
       items={[{ id: '', label: t('loopx.handoff.accountDefault') },
@@ -125,7 +127,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
           <span>{t('loopx.handoff.identity')} · {preview.agentId}</span>
           {preview.updatedAt && <time dateTime={preview.updatedAt}>{t('loopx.handoff.updated')}{' '}
             {new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' })}</time>}
-          {!locked && <HandoffTasks token={token} source={preview} />}
+          {showTasks && <HandoffTasks token={token} source={preview} />}
         </div>
         {preview.handoff?.destination ? <>
           <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>
