@@ -4,22 +4,15 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-import html
 import re
-from typing import Any, Literal, cast
+from typing import Any, Literal, TypedDict, cast
 
 from ..ts_runtime import TsExtensionInvocationError, invoke_ts_module_export
 
 _TS_OUTBOUND_MODULE = "packages/loopx-lark/src/outbound-readback.ts"
 
 MentionIdentityKind = Literal["user_id", "open_id", "union_id"]
-AT_MENTION_PATTERN = re.compile(
-    r'<at\s+(?P<kind>user_id|open_id|union_id)="(?P<identity>[^"<>]+)">(?P<name>.*?)</at>',
-    re.IGNORECASE,
-)
-MENTION_ID_KEYS = ("open_id", "user_id", "union_id")
 FENCED_CODE_PATTERN = re.compile(r"```.*?```", re.DOTALL)
-LITERAL_MENTION_PATTERN = re.compile(r"(?<![\w@])@[^\s@<>]+")
 LARK_TEXT_REQUEST_MAX_BYTES = 150_000
 DEFAULT_LARK_TEXT_LIMIT = 1200
 LARK_PART_MARKER_BUDGET = len("(999/999) ")
@@ -36,15 +29,7 @@ class LarkMention:
     display_name: str
 
     def markup(self) -> str:
-        identity = self.identity.strip()
-        display_name = self.display_name.strip()
-        if self.identity_kind not in MENTION_ID_KEYS:
-            raise ValueError("unsupported Lark mention identity kind")
-        if not identity or any(ch in identity for ch in '"<>'):
-            raise ValueError("Lark mention identity is invalid")
-        if not display_name:
-            raise ValueError("Lark mention display name is required")
-        return f'<at {self.identity_kind}="{identity}">{html.escape(display_name)}</at>'
+        return build_lark_mention_prefix([self])
 
 
 def _call_ts_outbound(payload: Mapping[str, Any] | str, *, post_export: str | None = None) -> Any:
@@ -135,19 +120,25 @@ def normalize_lark_outbound_text(
     )
 
 
+class PreparedLarkReply(TypedDict):
+    text: str
+    placement: str
+    contentFormat: str
+    mentions: dict[str, str]
+
+
 def prepare_lark_reply(
     text: str, *, source: Mapping[str, Any] | None, policy: str,
     topic_root: str | None, limit: int | None, markdown: bool,
-) -> tuple[str, str]:
+) -> PreparedLarkReply:
     # Keep message bodies and sender information out of the routing projection.
-    result = _call_ts_outbound({
+    return _call_ts_outbound({
         "op": "prepare_reply", "value": text, "limit": limit, "preserveFormat": markdown,
         "policy": policy, "topicRoot": topic_root,
         "source": None if source is None else {
             key: source.get(key) for key in ("chat_type", "chat_mode", "thread_id", "root_id", "parent_id")
         },
     })
-    return result["text"], result["placement"]
 
 
 def split_lark_outbound_text(
