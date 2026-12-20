@@ -121,6 +121,7 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
   } });
   try {
     const goalId = 'g-managed';
+    const newChatGoalIds: string[] = [];
     const goal = { goalId, title: 'Managed Goal', activationState: 'active' as const, registeredAgents: ['antigravity'] };
     const activeOriginal = { goalId, agentId: 'antigravity', executorId: 'codex', sessionId: 'active-session',
       instance: 'current', updatedAt: '2026-12-15T10:00:00Z', activeTurnId: 'turn-1', status: 'active' };
@@ -134,7 +135,7 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
       active: true, selectedGoalId: goalId, originals: new Map([[goalId, [activeOriginal, settledOriginal]]]),
       goals: [goal], pending: false, failure: null, needsCount: 0,
       delegationsByGoal: new Map(), hostSubagentsByGoal: new Map(),
-      retry() {}, openPage() {}, leave() {}, open() {}, newChat() {},
+      retry() {}, openPage() {}, leave() {}, open() {}, newChat(id: string) { newChatGoalIds.push(id); },
     };
     const props = {
       threads: [localThread], agents: [], sections: [], selectedId: localThread.id, compact: false,
@@ -170,7 +171,12 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
 
     await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: true })));
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 0);
-    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 0);
+    const compactAdd = renderer.root.findByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` });
+    assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 1);
+    let stopped = false;
+    await act(async () => compactAdd.props.onClick({ stopPropagation() { stopped = true; } }));
+    assert.equal(stopped, true);
+    assert.deepEqual(newChatGoalIds, [goalId]);
     await act(async () => renderer.update(createElement(Sidebar, { ...props, compact: false })));
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-rename-${goalId}` }).length, 1);
     assert.equal(renderer.root.findAllByProps({ 'data-testid': `loop-goal-new-chat-${goalId}` }).length, 1);

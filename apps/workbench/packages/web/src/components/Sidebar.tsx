@@ -1120,7 +1120,7 @@ export function Sidebar({
               <IconEdit size={13} />
             </button>
           )}
-          {!compact && directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
+          {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
         {directory && !directory.readOnly && chatReason && <div className="loop-goal-reason">

@@ -5054,9 +5054,15 @@
   .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add { opacity: 1; }
 }
 @media (hover: none), (pointer: coarse) {
-  .loop-goal-rename, .loop-goal-add { display: none; }
+  .loop-goal-rename { display: none; }
+  .loop-goal-add {
+    display: inline-flex; width: 28px; height: 28px; opacity: 1; color: var(--muted);
+  }
 }
-.compact .loop-goal-rename, .compact .loop-goal-add { display: none; }
+.compact .loop-goal-rename { display: none; }
+.compact .loop-goal-add {
+  display: inline-flex; width: 28px; height: 28px; opacity: 1; color: var(--muted);
+}
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
   border: 0;
