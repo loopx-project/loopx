@@ -46,3 +46,27 @@ def test_multipart_envelope_budget_keeps_image_rows_for_mapping_and_string_templ
     image = {"msg_type": "post", "content": json.dumps(content, ensure_ascii=False, separators=(",", ":"))}
     assert post_request_bytes(TEXT, image) > post_request_bytes(TEXT, plain)
     assert post_request_bytes(TEXT, {**image, "content": content}) == post_request_bytes(TEXT, image)
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u2029"])
+def test_private_images_survive_unicode_lines_in_one_host_request(monkeypatch, separator):
+    from loopx.extensions import ts_runtime
+    from loopx.extensions.lark.private_delivery_discovery import private_answer_images
+
+    calls = []
+    invoke = ts_runtime.call_ts_extension_host
+
+    def count(method, params, **kwargs):
+        calls.append(params["exportName"])
+        return invoke(method, params, **kwargs)
+
+    monkeypatch.setattr(ts_runtime, "call_ts_extension_host", count)
+    targets = [f"https://example.test/{i}.png" for i in range(32)]
+    text = "图🪁" + separator + separator.join(f"![]({url})" for url in targets)
+    body, images = private_answer_images(text)
+    assert images == targets
+    assert body == "图🪁" + separator + separator.join(f"[图片 {i}]({url})" for i, url in enumerate(targets, 1))
+    assert private_answer_images(text, view="historical") == (text, targets)
+    assert private_answer_images(text, view="progress") == (body, targets)
+    assert private_answer_images("plain answer") == ("plain answer", [])
+    assert calls == ["privateAnswerImages"] * 3
