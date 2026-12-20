@@ -324,10 +324,6 @@ cleanup removed the environments. That failed qualification is retained;
 verification moved before teardown and the same two cases passed on rerun.
 The rerun maintained the 2 GiB floor (minimum 2,404,204,544 bytes).
 
-This closes the selected independent Research installation/recovery evidence
-gap without product edits. It does not establish live research quality,
-real-model adoption, every optional package's independent closure or full D2/D5.
-
 ## Other independent capability installations
 
 The current combined-source wheels are also checked as separate minimal
@@ -355,11 +351,8 @@ All stages retain the 2 GiB disk floor, with minimum free space of
 GitHub, model-host and memory-provider responses use local fixtures; no live
 review, external research, model invocation or remote mutation is exercised.
 
-Together with the Research follow-up, all five packaged built-in capability
-distributions now have selected same-source independent installation evidence.
-This supports the optional-package boundary; it does not qualify every feature
-path, public package resolution, rendered workflows, real-provider behavior,
-whole-task performance or full D2/D5 acceptance.
+Together with Research, all five packaged capabilities have selected same-source
+independent installation evidence; broader acceptance stays in the final section.
 
 ## Installed Todo mutation preparation
 
@@ -459,11 +452,6 @@ dependencies; that result is retained separately. The fresh production-only
 installation establishes the narrower dependency claim. Its installation and
 test stages keep at least 2,813,321,216 bytes free under the unchanged 2 GiB
 floor. No product source or test assertion changes were needed.
-
-This supports the RFC's demand-loading boundary: basic discovery remains
-available without Node while effectful execution fails before writes. It uses
-local synthetic hosts and real installed Python/Node, and does not qualify
-real-model execution, all CLI paths, rendered workflows or full RFC acceptance.
 
 ## Core first-use and generated-command continuity
 
@@ -787,7 +775,7 @@ synthetic; storage HTTP/typed owners are real. Fresh contexts had reset final
 mobile captures to desktop; restored 390px/overflow checks pass both providers.
 Original mislabeled captures remain recorded.
 
-## Installed cadence, acceptance and retained-history journeys
+## Installed cadence, acceptance, history and report journeys
 
 These #11671 slices reuse the isolated origin owner and existing typed owners;
 Core/Workspace's 6,349 payloads stay unchanged. Test helpers load explicitly,
@@ -800,6 +788,7 @@ injected faults are scripted. Scenario captures remain retained and inspected.
 | `8f775b26fa` | 42 passed; two research-history cases excluded; parent/child origin equality; two missing-install probes borrowed checkout before repair | 752; no checkout product execution | 45.274s / 2,296,127,488 bytes |
 | `92b4f84da0` | Two focused cases pass; missing-install borrowing and absent testing import reproduced before repair | 763; explicit source canary helper separately allowed | 40.906s / 2,286,755,840 bytes |
 | `2a14b33150` | Two focused cases pass; bare-source import failed before repair | 724; no checkout product execution | 28.727s / 2,236,796,928 bytes |
+| `3c70f354dc` | Two focused cases pass; bare-source import failed before repair | 722 observed; no checkout product execution | 36.585s / 2,260,512,768 bytes |
 
 Cadence duplicate submit commits once; explicit reductions, inheritance/peer
 isolation, stale CAS refusal, refresh after unverified readback and owner waiting
@@ -822,12 +811,24 @@ snapshot: no local history request, state mutation, apply or model Turn. Desktop
 captures were inspected. Initial shared-server startup hit the unchanged 20-second
 limit; the original journey then passed with diagnostic tracing. A separate 7.173s
 startup sampled installed runtime-fingerprint path resolution at 5s; this identifies
-work in progress, not the cause of the earlier timeout. All stages retain the 2 GiB floor.
+work in progress, not the cause of the earlier timeout. Subsequent installed
+profiles measure 6,349 distinct file hashes (no duplicates): three unprofiled calls
+range 4.006–6.041s with identical fingerprints. Hash/open dominates; path resolution
+is 0.610s of the 6.914s profiled call. No integrity/cache change is justified.
+All stages retain the 2 GiB floor.
+
+Report download reuses the same isolated launcher. Original SQLite/HTTP/browser
+assertions pass exact bytes/hash/name, catalog-before-body reads, keyboard/repeated
+and 390px downloads, Blob failure recovery, source withdrawal/restoration and Goal
+isolation, with unchanged authority and zero POST/apply/model Turns. Inputs are
+synthetic; installed CLI completion and independent checks are real. The first
+origin test stopped at the 2 GiB floor; its bounded retry preserves the pre-fix failure.
 
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
-and TypeScript transaction payoff remain separately qualified. Real-model
+and TypeScript transaction payoff remain separately qualified. Live research quality,
+real-provider behavior and public package resolution also remain unqualified. Real-model
 Session continuity, full App/IM correction/pause/resume/return journeys and
 public split prerelease installation remain open. The prior cold source-install
 timeout remains a failed historical result; the later source-archive retry
