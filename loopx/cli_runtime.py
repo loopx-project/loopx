@@ -98,6 +98,8 @@ _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset(
         "agent-turn-recall",
         "preset",
         "upgrade-plan",
+        "periodic-report",
+        "goal-channel",
     }
 ) | _WORKSPACE_CHAT_COMMANDS
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
@@ -775,6 +777,19 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.support_control_promotion import register_promotion_control_commands
 
         register_promotion_control_commands(subparsers, add_subcommand_format)
+    elif command == "periodic-report":
+        from .capabilities.periodic_report.cli import register_periodic_report_commands
+        from .extensions.lark.periodic_report_cli import register_lark_periodic_report_commands
+
+        register_periodic_report_commands(
+            subparsers,
+            add_subcommand_format,
+            provider_command_registrars=(register_lark_periodic_report_commands,),
+        )
+    elif command == "goal-channel":
+        from .cli_commands.goal_channel import register_goal_channel_commands
+
+        register_goal_channel_commands(subparsers, add_subcommand_format)
     elif command in _WORKSPACE_COMMANDS:
         from .cli_commands.support_control_chat import register_chat_and_dashboard_commands
 
@@ -1187,6 +1202,28 @@ def _dispatch_common_command(
             explore_handler = handle_explore_command
 
         return explore_handler(
+            args,
+            registry_path=registry_path,
+            runtime_root_arg=args.runtime_root,
+            print_payload=print_payload,
+            output_format=output_format,
+        )
+    if args.command == "periodic-report":
+        from .capabilities.periodic_report.cli import handle_periodic_report_command
+        from .extensions.lark.periodic_report_cli import handle_lark_periodic_report_command
+
+        return handle_periodic_report_command(
+            args,
+            runtime_root_arg=args.runtime_root,
+            registry_path=registry_path,
+            output_format=output_format,
+            print_payload=print_payload,
+            provider_command_handlers=(handle_lark_periodic_report_command,),
+        )
+    if args.command == "goal-channel":
+        from .cli_commands.goal_channel import handle_goal_channel_command
+
+        return handle_goal_channel_command(
             args,
             registry_path=registry_path,
             runtime_root_arg=args.runtime_root,

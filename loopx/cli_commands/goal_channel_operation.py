@@ -11,32 +11,11 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
-from ..control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
-from ..chat.actions import ChatActionService
-from ..control_plane.collaboration.operation_delivery_journal import (
-    OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
-)
 from ..control_plane.effect_runtime import (
     EffectRuntimeConflict,
     EffectRuntimeRejected,
     effect_runtime_result,
 )
-from ..extensions.lark.goal_channel import (
-    default_goal_channel_target_path,
-    deliver_goal_channel_operation_card,
-    goal_channel_target_for_name,
-    read_goal_channel_binding,
-    read_goal_channel_targets,
-)
-from ..extensions.lark.goal_channel_contracts import binding_for_goal, operation_packet
-from ..extensions.lark.goal_channel_message_delivery import (
-    GoalChannelDeliveryStageError,
-)
-from ..extensions.lark.goal_channel_operation import (
-    OperationExecutorDriftError,
-    confirmed_operation_executor,
-)
-
 
 @dataclass(frozen=True, slots=True)
 class GoalChannelOperationContext:
@@ -215,6 +194,8 @@ def _operation_target_path(
 ) -> Path:
     if request.target_path_override is not None:
         return request.target_path_override
+    from ..extensions.lark.goal_channel import default_goal_channel_target_path
+
     runtime_root = (
         context.invoked_runtime_root
         if request.command is _GoalChannelOperationCommand.PREPARE
@@ -232,6 +213,8 @@ def _operation_error_packet(
     failure_stage: str | None = None,
     details: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    from ..extensions.lark.goal_channel_contracts import operation_packet
+
     packet = operation_packet(
         ok=False,
         goal_id=request.goal_id,
@@ -280,6 +263,21 @@ def run_goal_channel_operation(
     request = _parse_operation_request(args)
     if request is None:
         return None
+    from ..control_plane.collaboration.action_store import ActionConflictError
+    from ..control_plane.collaboration.operation_delivery_journal import (
+        OperationDeliveryJournalRouteConflict,
+        OperationDeliveryJournalUnavailable,
+    )
+    from ..extensions.lark.goal_channel import (
+        deliver_goal_channel_operation_card,
+        goal_channel_target_for_name,
+        read_goal_channel_binding,
+        read_goal_channel_targets,
+    )
+    from ..extensions.lark.goal_channel_contracts import binding_for_goal
+    from ..extensions.lark.goal_channel_message_delivery import GoalChannelDeliveryStageError
+    from ..extensions.lark.goal_channel_operation import OperationExecutorDriftError
+
     try:
         if isinstance(request, _AgentOperation):
             # No independent host identity producer is connected here. Ask the
@@ -415,6 +413,12 @@ def _prepare_goal_channel_operation(
     executor_binding_resolver: Callable[[Mapping[str, Any], Path], Mapping[str, Any]]
     | None = None,
 ) -> dict[str, Any]:
+    from ..chat.actions import ChatActionService
+    from ..control_plane.collaboration.action_store import ChatActionStore
+    from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
+    from ..extensions.lark.goal_channel_contracts import operation_packet
+    from ..extensions.lark.goal_channel_operation import confirmed_operation_executor
+
     request = json.loads(request_path.read_text(encoding="utf-8"))
     if not isinstance(request, dict):
         raise ValueError("operation request JSON must be an object")

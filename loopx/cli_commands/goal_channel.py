@@ -5,37 +5,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ..extensions.lark import (
-    LARK_EXTENSION_ID,
-    LARK_GOAL_CHANNEL_PERMISSION,
-)
-from ..extensions.lark.goal_channel import (
-    add_lark_goal_channel_target,
-    configure_lark_goal_channel_automation,
-    default_goal_channel_binding_path,
-    default_goal_channel_target_path,
-    doctor_lark_goal_channel,
-    goal_channel_target_for_name,
-    list_goal_channel_targets,
-    notify_lark_goal_channel_gate,
-    read_goal_channel_binding,
-    read_goal_channel_targets,
-    setup_lark_goal_channel,
-    sync_lark_goal_channel,
-)
-from ..extensions.lark.goal_channel_contracts import (
-    binding_for_goal,
-    notification_request_snapshot,
-    operation_packet,
-)
-from ..extensions.lark.goal_topic_batch import upgrade_lark_goal_topics
-from ..extensions.runtime import (
-    default_extension_state_file,
-    resolve_extension_activation,
-)
-from ..control_plane.runtime.runtime_projection_route import (
-    resolve_goal_source_runtime_route,
-)
 from .goal_channel_runtime import (
     register_goal_channel_runtime_commands,
     run_goal_channel_runtime,
@@ -45,10 +14,6 @@ from .goal_channel_operation import (
     register_goal_channel_operation_commands,
     run_goal_channel_operation,
 )
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-from ..quota import build_quota_should_run
-from ..status import collect_status
 
 
 PrintPayload = Callable[
@@ -279,6 +244,8 @@ def _error_packet(
 
 
 def _target_path(args: argparse.Namespace, runtime_root: Path) -> Path:
+    from ..extensions.lark.goal_channel import default_goal_channel_target_path
+
     value = getattr(args, "target_path", None)
     return (
         Path(str(value)).expanduser()
@@ -292,6 +259,8 @@ def _provider_target(
     target_path: Path,
     target_name: str,
 ) -> dict[str, Any] | None:
+    from ..extensions.lark.goal_channel import goal_channel_target_for_name, read_goal_channel_targets
+
     return goal_channel_target_for_name(
         read_goal_channel_targets(target_path),
         target_name,
@@ -299,6 +268,9 @@ def _provider_target(
 
 
 def _binding_target_name(binding_path: Path, goal_id: str) -> str:
+    from ..extensions.lark.goal_channel import read_goal_channel_binding
+    from ..extensions.lark.goal_channel_contracts import binding_for_goal
+
     binding = binding_for_goal(read_goal_channel_binding(binding_path), goal_id) or {}
     return str(binding.get("target_ref") or "")
 
@@ -310,6 +282,10 @@ def _source_context(
     goal_id: str,
     binding_path_arg: str | None = None,
 ) -> tuple[dict[str, Any], Path, Path, Path]:
+    from ..control_plane.runtime.runtime_projection_route import resolve_goal_source_runtime_route
+    from ..extensions.lark.goal_channel import default_goal_channel_binding_path
+    from ..history import load_registry
+
     source_route = resolve_goal_source_runtime_route(
         registry_path=registry_path,
         goal_id=goal_id,
@@ -340,6 +316,9 @@ def _attach_goals(
     provider_target: Mapping[str, Any],
     execute: bool,
 ) -> dict[str, Any]:
+    from ..extensions.lark.goal_channel import setup_lark_goal_channel
+    from ..extensions.lark.goal_channel_contracts import operation_packet
+
     unique_goal_ids = list(dict.fromkeys(str(goal_id) for goal_id in goal_ids))
     if not unique_goal_ids:
         return operation_packet(
@@ -432,6 +411,10 @@ def _quota_packet(
     goal_id: str,
     agent_id: str | None,
 ) -> dict[str, Any]:
+    from ..extensions.lark.goal_channel_contracts import notification_request_snapshot
+    from ..quota import build_quota_should_run
+    from ..status import collect_status
+
     status = collect_status(
         registry_path=registry_path,
         runtime_root_override=runtime_root_arg,
@@ -460,6 +443,21 @@ def handle_goal_channel_command(
 ) -> int | None:
     if args.command != "goal-channel":
         return None
+    from ..extensions.lark import LARK_EXTENSION_ID, LARK_GOAL_CHANNEL_PERMISSION
+    from ..extensions.lark.goal_channel import (
+        add_lark_goal_channel_target,
+        configure_lark_goal_channel_automation,
+        default_goal_channel_binding_path,
+        doctor_lark_goal_channel,
+        list_goal_channel_targets,
+        notify_lark_goal_channel_gate,
+        setup_lark_goal_channel,
+        sync_lark_goal_channel,
+    )
+    from ..extensions.runtime import default_extension_state_file, resolve_extension_activation
+    from ..history import load_registry
+    from ..paths import resolve_runtime_root
+
     command = str(args.goal_channel_command)
     execute = bool(getattr(args, "execute", False))
     goal_id = str(args.goal_id) if command not in {"attach", "target"} else None
@@ -670,6 +668,8 @@ def handle_goal_channel_command(
                         else None
                     )
                     if command == "upgrade":
+                        from ..extensions.lark.goal_topic_batch import upgrade_lark_goal_topics
+
                         payload = upgrade_lark_goal_topics(
                             registry=source_registry,
                             registry_path=source_registry_path,
