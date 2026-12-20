@@ -4,6 +4,8 @@ Start with a moment when a successor could waste an experiment, trust an obsolet
 
 Before selecting a case, read [what can leave the machine](OPEN_EVALUATION.md#decide-what-can-leave-the-machine). Public examples and private evaluation use separate task families.
 
+For long-range retrieval, start with the [long-history design and Hugging Face layout](LONG_HISTORY.md). The JSON pairs here are short regression checks.
+
 Use the [case design worksheet and two worked examples](METHODS.md) to test whether a past observation changes the next check. [中文出题要点](METHODS.md)
 
 ## Give this brief to your agent
