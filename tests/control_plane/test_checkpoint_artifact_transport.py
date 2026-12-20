@@ -56,9 +56,9 @@ def test_large_member_transport_with_explicit_rpc_budget_preserves_inventory(tmp
 
 
 def test_checkpoint_restore_preserves_members_and_rejects_occupied_or_damaged_copies(tmp_path, capsys):
-    # Copies flush each member. First, middle and last entries suffice to
-    # distinguish ordering, truncation, a refused overwrite and a missing file.
-    components, witness, source_digest = _probe_members(tmp_path, 3)
+    # Cross the eight concurrent member copies so that at least one worker
+    # has to claim another file before the receiver can be published.
+    components, witness, source_digest = _probe_members(tmp_path, 9)
     expected = witness["research"]
     unit = tmp_path / "point"
     captured = effect_runtime_result("runtime.checkpoint_artifacts", {
