@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from functools import lru_cache
 from itertools import islice
 from pathlib import Path
@@ -93,6 +93,20 @@ def _review_needs_journal(execution: Mapping[str, Any]) -> bool:
     )
 
 
+def _executor_handoffs(session: Mapping[str, Any]) -> Iterator[tuple[str, str, object]]:
+    """Adjacent recorded executors, newest first, without skipping unknown bindings."""
+    from .steward_managed_mode import MANAGED_SESSION_EXECUTOR_HOSTS
+
+    successor = session.get("agent_id")
+    for entry in reversed(session.get("upstream_context_history") or []):
+        if not isinstance(entry, Mapping):
+            return
+        source = entry.get("agent_id")
+        yield (MANAGED_SESSION_EXECUTOR_HOSTS.get(source, ""),
+               MANAGED_SESSION_EXECUTOR_HOSTS.get(successor, ""), entry.get("handoff_at"))
+        successor = source
+
+
 def _retry_across_executors(
     store: Any, actor: Mapping[str, Any], original: Mapping[str, Any], current: Mapping[str, Any] | None,
 ) -> bool:
@@ -107,10 +121,8 @@ def _retry_across_executors(
     target_host = current.get("host") if current is not None else managed_session_host_for_session(session)
     if current is None and original["host"] == target_host:
         return False
-    chain = [*(session.get("upstream_context_history") or []), session]
-    hosts = [MANAGED_SESSION_EXECUTOR_HOSTS.get(row.get("agent_id")) for row in chain]
-    return any(source and target and (source, target) == (original.get("host"), target_host)
-               for source, target in zip(hosts, hosts[1:]))
+    return any(source and target and (source, target) == (original["host"], target_host)
+               for source, target, _ in _executor_handoffs(session))
 
 
 def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
@@ -739,7 +751,7 @@ def _qualify_direct_progress(
             or not isinstance(saved, Mapping) or saved.get("operation") != "native_turn"
             or saved.get("work_kind") != "native_turn"
             or saved.get("turn_instance_id") != "managed-session." + client.removeprefix("managed.")
-            or saved.get("actor") != actor or saved.get("host") != prior["loopx_request"]["host"]
+            or saved.get("actor") != actor or not saved.get("host")
             or any(k in saved for k in ("advancement_choices", "creation_request", "registered_watch"))
             or progress.get("result_kind") != "validated_progress"):
         return None
@@ -758,6 +770,21 @@ def _qualify_direct_progress(
     start, end = parse_timestamp(direct.get("created_at")), parse_timestamp(direct.get("completed_at"))
     if not stop or not start or not end or not stop < start <= end:
         return None
+    if saved["host"] != prior["loopx_request"]["host"]:
+        # Only committed work after a witnessed handoff can resolve a
+        # wait on another host. A later switch cannot backdate that proof.
+        if not retained_stop or runtime_root is None or row.get("session_id") != sid:
+            return None
+        for source, target, when in _executor_handoffs(row):
+            cutover = parse_timestamp(when)
+            if not cutover or cutover <= stop:
+                return None
+            if cutover <= start:
+                if (source, target) != (prior["loopx_request"]["host"], saved["host"]):
+                    return None
+                break
+        else:
+            return None
     if following is not None:
         next_start = parse_timestamp(following.get("created_at"))
         if not next_start or next_start <= end:
@@ -1121,9 +1148,7 @@ def _progress_after_wait(
     direct = store.load_turn(sid, key)
     session = store.load_session(sid)
     if (not direct or direct.get("turn_id") != key or direct.get("_automatic_continuation") is not False
-            or not session or session.get("continue_goal") is not True
-            or not isinstance(direct.get("loopx_request"), Mapping)
-            or direct["loopx_request"].get("todo_id") != todo_id):
+            or not session or session.get("continue_goal") is not True):
         return None
     _, root = native_goal_source(controller, actor["goal_id"])
     return _qualify_direct_progress(

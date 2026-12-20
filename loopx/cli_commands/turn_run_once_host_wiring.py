@@ -29,6 +29,7 @@ from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
+from ..file_lock import LockAcquireTimeoutError
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
 from .turn_cadence import managed_start_requests, uses_effect_bound_start_identity
@@ -660,20 +661,42 @@ def build_turn_settlement_callbacks(
     def spend(*, effect_ref: str) -> dict[str, object]:
         try:
             spent = spend_once(effect_ref)
-        except QuotaRunIndexConflict as conflict:
-            # As in refresh --settle-turn, this CAS rejection proves no debit.
-            # Re-read status and run the full admission once for the same effect.
-            if conflict.settlement_identity is not None and conflict.settlement_identity != settlement_identity:
+        except LockAcquireTimeoutError as timeout:
+            # The index/source lock is taken before the debit writer. A
+            # timeout alone says nothing about another writer or a lost reply.
+            waiter = timeout.incident.get("waiter")
+            if (not todo or not isinstance(waiter, Mapping) or waiter.get("operation") != "quota_spend_commit"
+                    or effect_ref != work.effect_id + "#quota_spend"):
                 raise
-            spent = spend_once(effect_ref)
+            from ..control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind
+            from .turn_settlement_probes import read_original_settlement
+
+            original = read_original_settlement(
+                runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
+            )
+            if (original.identity.value != work or original.delivery.failure or original.writeback.failure
+                    or (original.writeback_run or {}).get("settlement_identity") != work.as_dict()
+                    or original.replay_phase is not ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+                    or original.spend.failure is None
+                    or original.spend.failure.kind is not SettlementFailureKind.RECEIPT_MISSING
+                    or original.spend_run is not None or original.spend_event is not None):
+                raise
+            retry = True
+        except QuotaRunIndexConflict as conflict:
+            if conflict.settlement_identity is not None and conflict.settlement_identity != work:
+                raise
+            retry = True
         else:
             # Quota can also reject the snapshot before entering the debit
             # writer. Require its exact typed refusal for this original effect.
-            if (native_task and spent.get("ok") is False and spent.get("appended") is False
-                    and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
-                    and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
-                    and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict()):
-                spent = spend_once(effect_ref)
+            retry = (native_task and spent.get("ok") is False and spent.get("appended") is False
+                     and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
+                     and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
+                     and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict())
+        if retry:
+            # One shared budget across refusal kinds. Rebuild status and
+            # repeat full admission for the original effect, outside all locks.
+            spent = spend_once(effect_ref)
         if spent.get("ok") and (
             spent.get("appended")
             or spent.get("idempotent_replay")
