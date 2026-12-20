@@ -11,6 +11,7 @@ registerHooks({ load(url, context, next) {
 const { StewardPermissionShield } = await import('../src/components/StewardPermissionShield');
 const { StewardPage } = await import('../src/components/StewardPage');
 const { t } = await import('../src/i18n');
+const fixtureToken = 'test';
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const json = (value: unknown) => Response.json(value);
 const trigger = { 'data-testid': 'steward-permission-trigger' };
@@ -61,7 +62,7 @@ async function setup(ctx: TestContext, profile = 'restricted', scope = 'manager'
   });
   const render = (token: string) => <StewardPage token={token} failure={null} surface={null}
     initialDraft="retain" goalScope={goal ? { goalId: 'g' } : undefined} />;
-  await act(async () => { ui = create(render('test')); await tick(); });
+  await act(async () => { ui = create(render(fixtureToken)); await tick(); });
   const find = (props: object) => ui.root.findByProps(props);
   const click = async (props: object, twice = false) => {
     const button = find(props);
@@ -157,7 +158,7 @@ test('busy cancels escalation consent and preserves a failed readback alert thro
   const { ui, state, click, tier, find } = await setup(ctx);
   const noop = () => {};
   const update = (busy: boolean) => act(async () => {
-    ui.update(<StewardPermissionShield profile="restricted" token="test" executorId="example" sessionId="chat"
+    ui.update(<StewardPermissionShield profile="restricted" token={fixtureToken} executorId="example" sessionId="chat"
       busy={busy} saving={false} onSavingChange={noop} onReopen={() => assert.fail('unverified reopen')} />);
     await tick();
   });
