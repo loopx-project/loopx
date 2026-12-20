@@ -18,6 +18,10 @@ export interface EffectRuntimeErrorPayload {
   code: string;
   message: string;
   details?: string[];
+  /** Structured cause for typed host errors (for example ResumeCwdError.reason). */
+  reason?: string;
+  /** Explicit alias used by OAR resume-cwd failures so Python never guesses from message text. */
+  resume_cwd_reason?: string;
 }
 
 abstract class EffectRuntimeBoundaryError extends Error {
@@ -34,10 +38,12 @@ abstract class EffectRuntimeBoundaryError extends Error {
 export class EffectRuntimeRequestError extends EffectRuntimeBoundaryError {
   readonly kind = "request_rejected" as const;
   readonly details?: readonly string[] | undefined;
+  readonly reason?: string | undefined;
 
-  constructor(message: string, code = "invalid_request", details?: readonly string[]) {
+  constructor(message: string, code = "invalid_request", details?: readonly string[], reason?: string) {
     super(message, code);
     this.details = details;
+    this.reason = reason;
   }
 }
 
@@ -119,6 +125,14 @@ export function effectRuntimeErrorPayload(
     if (error instanceof EffectRuntimeRequestError && error.details?.length) {
       payload.details = error.details.slice(0, 128).map(detail => boundedMessage(detail, "Request validation failed"));
       if (error.details.length > 128) payload.details[127] = `${error.details.length - 127} additional validation details omitted`;
+    }
+    if (error instanceof EffectRuntimeRequestError && error.reason) {
+      payload.reason = boundedMessage(error.reason, "Host error reason unavailable");
+      if (error.code === "oar_resume_cwd_mismatch"
+          || error.code === "oar_resume_cwd_unlisted"
+          || error.code === "oar_resume_cwd_unverified") {
+        payload.resume_cwd_reason = payload.reason;
+      }
     }
     return payload;
   }

@@ -80,6 +80,7 @@ from ..control_plane.turn_driver.execution_profile import managed_execution_prof
 from ..control_plane.turn_driver.host_binding import MANAGED_TURN_HOST
 from ..file_lock import exclusive_cross_runtime_file_lock, exclusive_file_lock
 from ..hosts.kiro_cli import KIRO_CLI_CHAT_AGENT_ID, kiro_cli_chat_command
+from ..hosts.oar_error_details import RESUME_CWD_ERROR_CODES, RESUME_CWD_REASONS
 from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
@@ -91,6 +92,76 @@ if TYPE_CHECKING:
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
 DEFAULT_GOAL_AGENT_ID = "codex"
+
+OAR_EMPTY_RESUME_RECOVERABLE_REASON = "not_listed"
+OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE = (
+    "The previous Agent conversation could not be restored. Its saved directory does not match "
+    "or could not be confirmed for this Session's verified workspace; Core will not bypass that "
+    "safety check or silently start a fresh upstream session and discard conversation history. "
+    "Use Handoff to continue the work in a new Agent session."
+)
+OAR_RESUME_CWD_HANDOFF_ACTION = (
+    "Use Handoff to continue the existing work in a new Agent session; do not retry resume on this Session."
+)
+
+
+def _oar_resume_cwd_failure(error: BaseException) -> tuple[bool, str | None]:
+    """Return ``(is_resume_cwd_failure, typed_reason)`` from the exception chain."""
+    seen: set[int] = set()
+    current: BaseException | None = error
+    cwd_failure = False
+    fallback_reason: str | None = None
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        reason = getattr(current, "resume_cwd_reason", None)
+        if not isinstance(reason, str) or not reason:
+            candidate = getattr(current, "reason", None)
+            reason = candidate if isinstance(candidate, str) and candidate else None
+        # A typed reason may live on the host error below an outer wrapper that
+        # only copied the code, so keep walking until it is found.
+        if reason in RESUME_CWD_REASONS:
+            return True, reason
+        oar_code = getattr(current, "oar_code", None) or getattr(current, "code", None)
+        if isinstance(oar_code, str) and oar_code in RESUME_CWD_ERROR_CODES:
+            cwd_failure = True
+            if oar_code == "oar_resume_cwd_unlisted":
+                fallback_reason = OAR_EMPTY_RESUME_RECOVERABLE_REASON
+        current = current.__cause__ or current.__context__
+    return cwd_failure, fallback_reason
+
+
+def _can_recover_empty_oar_resume(
+    controller: ChatRuntimeController,
+    session: Mapping[str, Any],
+    *,
+    selected_agent: str,
+    native_resume: str | None,
+    accepted_turn_id: str | None,
+    reason: str | None,
+) -> bool:
+    """Fail-closed boundary for replacing an unstarted OAR upstream thread."""
+    if reason != OAR_EMPTY_RESUME_RECOVERABLE_REASON or not native_resume:
+        return False
+    if native_resume != session.get("upstream_thread_id"):
+        return False
+    from .endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+
+    if selected_agent not in OAR_CHAT_RUNTIME_BY_AGENT_ID:
+        return False
+    # Provenance/checkpoint state proves an earlier native generation even if
+    # the visible message journal was compacted or has not yet been read.
+    if (session.get("upstream_context_history")
+            or session.get("parked_native_working")
+            or session.get("native_working_checkpoint")):
+        return False
+    try:
+        from .oar_resume_recovery import has_prior_upstream_activity
+
+        return has_prior_upstream_activity(
+            controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id,
+        ) is False
+    except Exception:  # noqa: BLE001 - unreadable history cannot authorize a reset.
+        return False
 
 
 def session_context(controller: ChatRuntimeController, session: dict[str, object],
@@ -1429,6 +1500,7 @@ class ChatSessionLifecycleMixin:
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
             oar_worktree_rotated = False
+            recovered_empty_oar_resume = False
             start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
@@ -1453,19 +1525,51 @@ class ChatSessionLifecycleMixin:
                 working_continuation=working_continuation,
                 oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only",
             )
+
+            def start_adapter(resume_thread_id: str | None) -> ChatRuntimeAdapter:
+                return self._start_adapter(**start_kwargs, resume_thread_id=resume_thread_id)
+
             try:
-                adapter = self._start_adapter(**start_kwargs, resume_thread_id=native_resume)
-            except CodexChatAgentError as exc:
-                if not (
+                adapter = start_adapter(native_resume)
+            except Exception as exc:
+                is_resume_cwd, resume_cwd_reason = _oar_resume_cwd_failure(exc)
+                recover_empty_oar = bool(
+                    is_resume_cwd
+                    and _can_recover_empty_oar_resume(
+                        self, session, selected_agent=str(selected_agent), native_resume=native_resume,
+                        accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
+                    )
+                )
+                rotate_oar_worktree = bool(
                     resume_unrestricted_oar
                     and native_resume is not None
                     and _should_rotate_oar_resume_thread(
                         exc, store=self.store, session=session, work_dir=work_dir,
                     )
-                ):
+                )
+                if resume_cwd_reason == OAR_EMPTY_RESUME_RECOVERABLE_REASON:
+                    # not_listed replacement is governed exclusively by the
+                    # strict zero-history proof above, not the older turn scan.
+                    rotate_oar_worktree = False
+                elif resume_cwd_reason == "other_cwd":
+                    # An explicitly reported directory mismatch never authorizes
+                    # a fresh upstream thread, even for an empty Core ledger.
+                    rotate_oar_worktree = False
+                if not (recover_empty_oar or rotate_oar_worktree):
                     raise
-                adapter = self._start_adapter(**start_kwargs, resume_thread_id=None)
-                oar_worktree_rotated = True
+                adapter = start_adapter(None)
+                if recover_empty_oar:
+                    # Only a fully empty ledger reaches this retry. Recheck after
+                    # the fresh handshake before publishing its thread identity.
+                    if not _can_recover_empty_oar_resume(
+                        self, session, selected_agent=str(selected_agent), native_resume=native_resume,
+                        accepted_turn_id=accepted_turn_id, reason=resume_cwd_reason,
+                    ):
+                        adapter.close_session()
+                        raise
+                    recovered_empty_oar_resume = True
+                else:
+                    oar_worktree_rotated = True
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1505,9 +1609,18 @@ class ChatSessionLifecycleMixin:
                         active_turn_id=accepted_turn_id, last_error_code=error_code if preserve_error else "resume_failed")
             if preserve_error:
                 raise
-            gate = exc.gate if isinstance(exc, CodexChatAgentError) else None
-            raise CodexChatAgentError("The previous Agent conversation could not be restored.",
-                                      error_code="resume_failed", gate=gate) from exc
+            is_resume_cwd, _reason = _oar_resume_cwd_failure(exc)
+            if is_resume_cwd:
+                message = OAR_RESUME_CWD_FAIL_CLOSED_MESSAGE
+                gate = {
+                    "kind": "host_tool_gate",
+                    "summary": message,
+                    "next_action": OAR_RESUME_CWD_HANDOFF_ACTION,
+                }
+            else:
+                message = "The previous Agent conversation could not be restored."
+                gate = exc.gate if isinstance(exc, CodexChatAgentError) else None
+            raise CodexChatAgentError(message, error_code="resume_failed", gate=gate) from exc
         try:
             if history_restore.checked:
                 history_restore.check()
@@ -1526,17 +1639,28 @@ class ChatSessionLifecycleMixin:
                     # not when a service happens to start in a new environment.
                     self.store.update_session(
                         session_id, codex_home=str(codex_context.home_for_project(selected_codex_home, session.get("project_context"))))
+                recovery_changes: dict[str, Any] = {}
+                if recovered_empty_oar_resume:
+                    # Publish the replacement identity in the same commit block
+                    # as normal adapter recovery, clearing the durable resume error.
+                    recovery_changes = {
+                        "upstream_thread_id": adapter.upstream_thread_id,
+                        "last_error_code": None,
+                    }
                 if manager_runtime is not None:
                     changes = {
                         "manager_context_version": MANAGER_CONTEXT_VERSION,
                         **manager_runtime_session_fields(manager_runtime),
-                        **alloc.manager_executor_session_fields(model_allocation)}
+                        **alloc.manager_executor_session_fields(model_allocation),
+                        **recovery_changes}
                     if answer_fallback or session.get("answer_review") is True:
                         changes["answer_review"] = answer_fallback
                     if history_restore.parked_working is not None or session.get("parked_native_working") is not None:
                         changes.update(parked_native_working=history_restore.parked_working,
                                        expected_upstream_thread_id=session["upstream_thread_id"])
-                    if (legacy_manager_context or selected_agent == "antigravity") and adapter.upstream_thread_id != session.get("upstream_thread_id"):
+                    if (not recovered_empty_oar_resume
+                            and (legacy_manager_context or selected_agent == "antigravity")
+                            and adapter.upstream_thread_id != session.get("upstream_thread_id")):
                         # Preserve provenance for read-only checks of failed
                         # native requests after this history migration. Publish
                         # the native binding and representation version together;
@@ -1568,12 +1692,17 @@ class ChatSessionLifecycleMixin:
                     # An idle Close may have won while native preparation was
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
-                elif conversation_scope(session)["kind"] == "owner_goal" and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE:
-                    goal_changes: dict[str, Any] = {"coordination_context_version": PROJECT_CONTEXT_VERSION}
+                elif (conversation_scope(session)["kind"] == "owner_goal"
+                      and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE) or recovery_changes:
+                    goal_changes: dict[str, Any] = {}
+                    if (conversation_scope(session)["kind"] == "owner_goal"
+                            and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE):
+                        goal_changes["coordination_context_version"] = PROJECT_CONTEXT_VERSION
                     if oar_worktree_rotated:
                         rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
                         if rotated:
                             goal_changes.update(rotated, last_error_code=None)
+                    goal_changes.update(recovery_changes)
                     self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,

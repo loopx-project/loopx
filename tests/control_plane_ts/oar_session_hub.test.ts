@@ -12,6 +12,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { effectRuntimeErrorPayload } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   buildStdioMcpServerSpec,
   createLoopbackCallbackTool,
@@ -293,6 +294,32 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
 
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
+
+  // @botiverse/oar keeps the UnsupportedOptionError name and exposes the
+  // discriminator only through option/reason. Preserve it over the RPC payload.
+  for (const reason of ["not_listed", "other_cwd", "cwd_unreported", "listing_unavailable"]) {
+    const typed = Object.assign(new Error(`cwd ${reason}`), {
+      name: "UnsupportedOptionError", option: "cwd", reason,
+    });
+    const normalized = normalizeOarError(typed);
+    const expectedCode = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
+    assert.equal(normalized.code, expectedCode);
+    assert.equal(normalized.reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).resume_cwd_reason, reason);
+  }
+  const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
+  }));
+  assert.equal(nestedReason.reason, "not_listed");
+  const genericCwdOption = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd",
+  });
+  assert.equal(normalizeOarError(genericCwdOption).code, "oar_unsupported_session_option");
 
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
