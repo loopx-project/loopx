@@ -127,6 +127,34 @@ function stripFenceWrapper(text: string): string {
 }
 
 /**
+ * Whether an action element carries an open-in-LoopX link or cancel callback. These
+ * stay ahead of bulk choice buttons when a minimal fallback must choose what fits.
+ */
+function isLinkOrCancelAction(element: Record<string, unknown>): boolean {
+  const pending: unknown[] = [element];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (Array.isArray(current)) {
+      for (const item of current) pending.push(item);
+      continue;
+    }
+    if (!current || typeof current !== "object") continue;
+    const record = current as Record<string, unknown>;
+    if (record.type === "open_url") return true;
+    if (Array.isArray(record.behaviors)) pending.push(record.behaviors);
+    if (Array.isArray(record.elements)) pending.push(record.elements);
+    if (Array.isArray(record.columns)) pending.push(record.columns);
+    const value = record.value;
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      const callback = value as Record<string, unknown>;
+      if (callback.a === "input_cancel") return true;
+      if (callback.a === "approval" && callback.opt === "__cancel__") return true;
+    }
+  }
+  return false;
+}
+
+/**
  * Last-resort body degradation for INTERACTIVE cards (input / approval / choice).
  *
  * The body text shrinks through progressively shorter single Markdown blocks while
@@ -212,8 +240,9 @@ function degradeBodyKeepingActions(
   if (fitsFeishuCardBudget(noBody)) return { card: noBody, tier: 3 };
   // Lead + actions alone can exceed the Card 2.0 budget (for example a form or an
   // approval with hundreds of options). Never return a known-oversize payload: fall
-  // back to a bounded minimal card, keeping only compact action elements that fit
-  // alongside it (such as a cancel row or an open-in-LoopX link) when available.
+  // back to a bounded minimal card, greedily keeping compact action elements that fit
+  // alongside it and prioritizing an open-in-LoopX link or cancel action so it is
+  // never dropped by a crowd of choice buttons.
   const minimalNotice = mdElement('内容过长，请前往 LoopX 查看完整内容。');
   const compactActions = actionElements.filter(el => {
     if (el.tag === 'hr') return false;
@@ -223,10 +252,19 @@ function degradeBodyKeepingActions(
       return false;
     }
   });
-  if (compactActions.length > 0) {
-    const compactCard = makeCard(title, level, [minimalNotice, ...compactActions], header);
-    if (fitsFeishuCardBudget(compactCard)) return { card: compactCard, tier: 3 };
+  const priorityActions: Array<Record<string, unknown>> = [];
+  const otherCompactActions: Array<Record<string, unknown>> = [];
+  for (const element of compactActions) {
+    if (isLinkOrCancelAction(element)) priorityActions.push(element);
+    else otherCompactActions.push(element);
   }
+  const keptActions: Array<Record<string, unknown>> = [];
+  for (const action of [...priorityActions, ...otherCompactActions]) {
+    const candidate = makeCard(title, level, [minimalNotice, ...keptActions, action], header);
+    if (fitsFeishuCardBudget(candidate)) keptActions.push(action);
+  }
+  const fallbackCard = makeCard(title, level, [minimalNotice, ...keptActions], header);
+  if (fitsFeishuCardBudget(fallbackCard)) return { card: fallbackCard, tier: 3 };
   return { card: makeCard(title, level, [minimalNotice], header), tier: 3 };
 }
 
