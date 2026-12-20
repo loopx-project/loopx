@@ -459,9 +459,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id)
         if session is None:
             raise KeyError("chat session was not found")
-        from .attachments import _local_owner_steward, require_text_document_route
+        from .attachments import require_text_document_route
+        from .steward_uploads import local_owner_steward
         require_text_document_route(session, attachments)
-        if session.get("steward_context") is not None and not _local_owner_steward(session):
+        if session.get("steward_context") is not None and not local_owner_steward(session):
             raise ValueError("bound steward Chat requires its external source admission")
         if session.get("project_context") is not None:
             if session["project_context"].get("audience") in {"bound_owner", "bound_group"}:
@@ -1268,12 +1269,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
-                    from .attachments import _local_owner_steward, local_goal_reply_route
+                    from .attachments import local_goal_reply_route
                     if current_turn.get("uploads"):
-                        from .steward_uploads import unbound_steward_channel, upload_prompt_block
+                        from .steward_uploads import local_owner_steward, unbound_steward_channel, upload_prompt_block
 
                         if current_turn.get("origin") != "web" or not (
-                            _local_owner_steward(session) or unbound_steward_channel(session)
+                            local_owner_steward(session) or unbound_steward_channel(session)
                         ):
                             raise ValueError("uploaded files require their original local-owner Steward turn")
                         upload_block = upload_prompt_block(self.store.root, session_id, current_turn.get("uploads"))
@@ -1436,14 +1437,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id) or {}
         turn = self.store.load_turn(session_id, turn_id) or {}
         codex_context.checked_session_home(self.codex_home, session)
-        from .attachments import _local_owner_steward
+        from .steward_uploads import local_owner_steward
         if session.get("project_context") is not None:
             self._validate_project_session(session)
-        elif session.get("steward_context") is not None and not _local_owner_steward(session):
+        elif session.get("steward_context") is not None and not local_owner_steward(session):
             self.project_contexts.session_context(session)
         manager = (self.manager_runtime_profile(
             str(session.get("channel_id") or "manager"),
-            steward_context=None if _local_owner_steward(session) else session.get("steward_context"),
+            steward_context=None if local_owner_steward(session) else session.get("steward_context"),
         ) if is_manager_channel(session.get("channel_id")) else None)
         native = adapter.session
         facts = {
