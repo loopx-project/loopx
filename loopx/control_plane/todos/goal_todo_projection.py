@@ -242,17 +242,13 @@ __all__ = [
 
 
 def project_todo_read(params: dict[str, Any]) -> dict[str, Any]:
-    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
-
     import base64
     import hashlib
     import json
-    import os
     import tempfile
     from contextlib import ExitStack
-    from pathlib import Path
-    from ..effect_runtime import MAX_LOCAL_SNAPSHOT_BYTES
-    from ..runtime.private_permissions import protect_private_path
+    from ..effect_runtime import EffectRuntimeRejected, MAX_LOCAL_SNAPSHOT_BYTES, MAX_REQUEST_BYTES, effect_runtime_result
+    from ..runtime.private_permissions import prepare_private_snapshot_file, protect_private_path
 
     native_read = None
     if params.get("kind") == "select":
@@ -264,19 +260,20 @@ def project_todo_read(params: dict[str, Any]) -> dict[str, Any]:
     identity = None
     try:
         with ExitStack() as stack:
-            if len(encoded) > MAX_LOCAL_SNAPSHOT_BYTES - 4096:
+            # Reserve room for the RPC envelope and any result continuation.
+            inline = len(encoded) <= MAX_REQUEST_BYTES - 4096
+            if inline:
+                request["inline_result"] = True
+            elif len(encoded) > MAX_LOCAL_SNAPSHOT_BYTES - 4096:
                 directory = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="loopx-effect-todo-")))
                 protect_private_path(directory, directory=True)
                 source = directory / "facts.json"
-                fd = os.open(source, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "wb") as file:
-                    protect_private_path(source)
-                    file.write(encoded)
+                prepare_private_snapshot_file(source, encoded)
                 request = {"schema_version": "todo_read_request_v0", "facts_ref": {
                     "path": str(source), "byte_count": len(encoded), "sha256": hashlib.sha256(encoded).hexdigest()}}
             consumed = 0
             while True:
-                result = effect_runtime_result("todo.read", request, large_local_snapshot=True,
+                result = effect_runtime_result("todo.read", request, large_local_snapshot=not inline,
                     timeout=15.0 if params.get("kind") in {"query", "canonical_fields", "historical_fields"} else 10.0)
                 if not isinstance(result, dict) or result.get("schema_version") != "todo_read_result_v0":
                     raise ValueError("invalid typed Todo read result")
