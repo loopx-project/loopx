@@ -19,6 +19,8 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import pytest  # noqa: E402
+from _pytest.junitxml import xml_key  # noqa: E402
+from _pytest.subtests import SubtestReport  # noqa: E402
 from managed_effect_runtime_fixture import (  # noqa: E402
     capture_disposable_effect_runtimes,
     stop_disposable_effect_runtimes,
@@ -266,7 +268,42 @@ def _isolated_default_runtime_routes(case_mktemp, monkeypatch):
     yield
 
 
+class _JUnitParentCases:
+    """Pytest 9 counts each successful subtest but emits only its parent's case."""
+
+    def __init__(self, xml):
+        self.xml = xml
+        self.pending = set()
+        self.nested_passes = self.parent_passes = 0
+
+    def pytest_runtest_logreport(self, report):
+        if report.when != "call" or not report.passed:
+            return
+        if isinstance(report, SubtestReport):
+            self.nested_passes += 1
+            self.pending.add(report.nodeid)
+        else:
+            self.parent_passes += 1
+            self.pending.discard(report.nodeid)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_sessionfinish(self, exitstatus):
+        # Only adjust the writer before serialization. Never edit an existing
+        # report, failed session, missing parent or unrelated count mismatch.
+        if exitstatus != pytest.ExitCode.OK or not self.nested_passes or self.pending:
+            return
+        stats = self.xml.stats
+        if stats["error"] or stats["failure"]:
+            return
+        if (stats["passed"] == self.parent_passes + self.nested_passes
+                and self.parent_passes + stats["skipped"] == len(self.xml.node_reporters_ordered)):
+            stats["passed"] = self.parent_passes
+
+
 def pytest_sessionstart(session) -> None:
+    xml = session.config.stash.get(xml_key, None)
+    if xml is not None:
+        session.config.pluginmanager.register(_JUnitParentCases(xml))
     # Only routes absent at start are guarded; existing developer state may be
     # changed by other local processes during the run.
     session.config._loopx_absent_routes = [
