@@ -607,9 +607,7 @@ or their backend. The initial four failures remain historical evidence.
 
 The rendering replay keeps at least 2,310,217,728 bytes free under the 2 GiB
 floor. Model hosts and conversation responses remain synthetic; the installed
-backend, CLI, Node and Chrome are real. Native WebView and real-model continuity,
-remaining App/IM journeys, whole-task costs and complete RFC acceptance remain
-open. No merge, release or default closure expansion is claimed.
+backend, CLI, Node and Chrome are real; the default dependency closure is unchanged.
 
 ## Additional installed callers and optional Research
 
@@ -642,11 +640,9 @@ Core + Workspace environment is not modified to supply Research.
 
 Successful rendering stages retain at least 2,445,414,400 bytes free; Research
 removal retains at least 2,412,056,576 bytes, under the same 2 GiB floor. This
-adds installed composition and selected product-journey evidence. Hosts,
-conversation responses and external-source receipts remain synthetic; the
+uses synthetic hosts, conversation responses and external-source receipts;
 backend, CLI, Node, filesystem and Chrome are real. Prior scenarios retain their
-own tested revisions. No real model, native WebView, full App/IM lifecycle,
-complete RFC acceptance, merge or release is claimed.
+own tested revisions.
 
 ## Installed Goal recovery and blocked-reason readback
 
@@ -685,10 +681,7 @@ after fixture import cleanup. Ruff and final-head standard premerge pass: seven
 catalog checks, eight risk checks, direct checks and public-boundary scan. The
 cumulative 19-file diff uses ordinary review.
 
-These are installed local recovery and readback journeys with synthetic transport
-failures and source/lifetime projections. No model, live Goal, native WebView or
-external account runs. Other direct launchers and remaining App/IM lifecycle
-journeys still need qualification; neither RFC is complete.
+Transport failures and source/lifetime projections above are synthetic.
 
 ## Installed task editing and managed Session continuity
 
@@ -737,8 +730,6 @@ bytes free under the unchanged 2 GiB floor. The first task run failed because th
 local audit wrapper lost `execFile`'s promisified result shape; preserving that
 shape and rerunning only the failed task journey passes. The managed Session
 success remains its original run, and the initial driver failure is retained.
-No real model, active Goal, native WebView, external channel, merge or release
-is qualified. Other direct launchers and the remaining RFC acceptance stay open.
 
 ## Installed configuration recovery and confirmation readback
 
@@ -819,6 +810,25 @@ faults are synthetic. No model, collector or scheduler executes. Audit observes
 752 installed Python files, no checkout product execution and 6,349 unchanged
 payloads; browser minimum free is 2,296,127,488 bytes under the same 2 GiB floor.
 
+## Installed independent acceptance and witness export
+
+At #11671 `92b4f84da0`, the oracle backend and CLI reuse the isolated origin owner;
+canary/canonical fixtures load explicitly without distributing testing in Core.
+Missing-install checkout borrowing and the absent testing import reproduce before
+repair; both focused source/installed origin cases pass afterward. Earlier 42-case
+results retain `8f775b26fa`. Original assertions pass on real SQLite/HTTP/CLI:
+preparation does not execute, one adoption checks the result, export preserves
+exact source/input/output versions, changed output invalidates green without
+execution, failed checks recover, invalid configuration is refused and removal works.
+Desktop/390px, keyboard and reduced motion pass. The smoke now opens the existing
+collapsed evidence panel before export and jointly awaits click/response failures.
+Initial startup timeout, hidden-button failure and diagnostic port collision remain
+recorded; a startup-only diagnostic was bounded at 50 seconds. Final journey: 40.906s,
+763 installed Python files, zero checkout product execution except the explicit
+source canary test helper, and 6,349 unchanged payloads. Minimum free: 2,286,755,840
+bytes under the unchanged 2 GiB floor. Captures were retained and inspected.
+Model/tool transport is scripted; the independent checker executes real local files.
+
 ## Remaining acceptance
 
 R1/R2/M3, the original V1–V10 scope, complete D2/D5 closure, whole-task costs
@@ -828,10 +838,5 @@ public split prerelease installation remain open. The prior cold source-install
 timeout remains a failed historical result; the later source-archive retry
 qualifies only its explicitly named installation path. The bounded Core
 dependency install and earlier offline installations retain their own scopes.
-No merge, release, new default or normative acceptance
-change is claimed.
-
-Continue from the matching artifacts and existing owners: qualify the remaining
-installation and product journeys, and keep real-model and release gates
-separate from local deterministic recovery. Historical per-PR standalone-head
-results retain their own scope; this candidate does not retroactively change them.
+No active Goal, real model, native WebView, merge, release, new default or
+normative acceptance change is qualified. Historical heads retain their own scope.
