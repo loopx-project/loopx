@@ -5,6 +5,8 @@
  * `goal_channel_message_delivery.py` as the single cross-stack source of truth.
  */
 
+import { formatLarkUtc } from "./identities.ts";
+
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -219,16 +221,7 @@ export function parseCallbackTimestamp(value: unknown, subject: string): string 
     err.name = "ValueError";
     throw err;
   }
-  const big = BigInt(token);
-  const precision = token.length === 13 ? 1_000n : 1_000_000n;
-  const seconds = Number(big / precision);
-  const remainder = Number(big % precision);
-  const micros = remainder * (token.length === 13 ? 1_000 : 1);
-  const date = new Date(seconds * 1000);
-  const base = date.toISOString().slice(0, 19);
-  if (micros === 0) return `${base}Z`;
-  const frac = String(micros).padStart(6, "0");
-  return `${base}.${frac}Z`;
+  return formatLarkUtc(new Date(Number(token.slice(0, 13))), Number(token.slice(13)));
 }
 
 function larkCardV2FallbackMatchesTitle(

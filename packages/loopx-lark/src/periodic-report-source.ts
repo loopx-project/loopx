@@ -1,19 +1,13 @@
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { LARK_MESSAGE_ID_PATTERN, canonicalSha256Prefixed } from "./identities.ts";
+import { LARK_MESSAGE_ID_PATTERN, canonicalSha256Prefixed, formatLarkUtc } from "./identities.ts";
 
 export const LARK_REQUEST_ADAPTER_ID = "lark-periodic-report-source";
 export const REQUEST_HOOK_ID = "periodic_report.request";
 export const REQUEST_ADAPTER_PHASE = "capability_action";
-export const REQUEST_BIND_PORT = "periodic_report.request.bind_source";
-export const REQUEST_SETTLE_PORT = "periodic_report.request.settle_source";
 
 export const SOURCE_BINDING_RECEIPT_SCHEMA = "periodic_report_source_binding_receipt_v0";
 export const SOURCE_SETTLEMENT_RECEIPT_SCHEMA = "periodic_report_source_settlement_receipt_v0";
 export const SOURCE_SETTLEMENT_TERMINAL_STATUS = "terminal_failure";
 export const HOOK_ADAPTER_FACTORY_CONTEXT_SCHEMA_VERSION = "loopx_extension_hook_adapter_factory_context_v0";
-export const PERIODIC_REPORT_LARK_SURFACE_VIEW_SCHEMA = "lark_periodic_report_delivery_view_v0";
 
 export interface PeriodicReportSourceBindingReceipt {
   readonly schema_version: typeof SOURCE_BINDING_RECEIPT_SCHEMA;
@@ -60,19 +54,27 @@ export function terminalPeriodicReportSettlementFailure(failureCode: string): Pe
 
 export function normalizePeriodicReportObservedAt(value: unknown): string {
   const raw = String(value ?? "").trim();
-  if (!raw) raiseValueError("Lark periodic-report source timestamp is invalid");
+  const invalid = "Lark periodic-report source timestamp is invalid";
   let date: Date;
+  let subMillis = 0;
   if (/^\d+$/.test(raw)) {
-    const num = Number(raw);
-    if (!Number.isFinite(num)) raiseValueError("Lark periodic-report source timestamp is invalid");
-    date = new Date(num >= 10_000_000_000 ? num : num * 1000);
+    const n = Number(raw);
+    date = new Date(n >= 10_000_000_000 ? n : n * 1000);
   } else {
-    if (!/(?:Z|[+-]\d{2}:\d{2})$/.test(raw)) raiseValueError("Lark periodic-report source timestamp is invalid");
-    date = new Date(raw);
+    const parts = /^(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2})(?::(\d{2}))?(?:[.,](\d+))?(Z|[+-]\d{2}(?::?\d{2})?)$/.exec(raw);
+    if (!parts) raiseValueError(invalid);
+    const [, day, time, seconds = "00", fraction = "", offset] = parts;
+    const local = `${day}T${time}:${seconds}`;
+    // Date.parse otherwise normalizes Feb 30 and 24:00 to a different day.
+    const wall = new Date(local + "Z");
+    if (!Number.isFinite(wall.getTime()) || wall.toISOString().slice(0, 19) !== local) raiseValueError(invalid);
+    const zone = offset.length === 3 ? offset + ":00" : offset;
+    const micros = fraction.padEnd(6, "0").slice(0, 6);
+    date = new Date(`${local}.${micros.slice(0, 3)}${zone}`);
+    subMillis = Number(micros.slice(3));
   }
-  if (Number.isNaN(date.getTime())) raiseValueError("Lark periodic-report source timestamp is invalid");
-  const iso = date.toISOString();
-  return iso.endsWith(".000Z") ? `${iso.slice(0, -5)}Z` : iso;
+  if (!Number.isFinite(date.getTime()) || date.getUTCFullYear() < 1 || date.getUTCFullYear() > 9999) raiseValueError(invalid);
+  return formatLarkUtc(date, subMillis);
 }
 
 export function validatePeriodicReportAddressingSource(event: Record<string, unknown>): "provider_mention" | "verified_reply" {
@@ -157,58 +159,7 @@ export function evaluatePeriodicReportSettlementPrecheck(options: {
   return equal ? { ok: true, sourceRef } : { ok: false, failure: terminalPeriodicReportSettlementFailure("source_receipt_drift") };
 }
 
-export function validateLarkPeriodicReportSurfaceView(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    raiseValueError("periodic-report Lark presentation view must be an object");
-  }
-  const view = value as Record<string, unknown>;
-  const allowed = new Set(["headline", "report_count", "channel_label", "last_delivered_at"]);
-  for (const key of Object.keys(view)) {
-    if (!allowed.has(key)) raiseValueError(`periodic-report Lark presentation view has unsupported key: ${key}`);
-  }
-  const headline = typeof view.headline === "string" ? view.headline.trim() : "";
-  if (!headline || headline.length > 200 || /<[^>]*>/.test(headline)) {
-    raiseValueError("periodic-report Lark presentation view requires a bounded plain headline");
-  }
-  const reportCount = view.report_count;
-  if (typeof reportCount !== "number" || !Number.isInteger(reportCount) || reportCount < 0) {
-    raiseValueError("periodic-report Lark presentation view report_count must be a non-negative integer");
-  }
-  const channelLabel = typeof view.channel_label === "string" ? view.channel_label.trim() : "";
-  if (!channelLabel || channelLabel.length > 120) raiseValueError("periodic-report Lark presentation view requires channel_label");
-  const lastDeliveredAt =
-    view.last_delivered_at === null || view.last_delivered_at === undefined ? null : normalizePeriodicReportObservedAt(view.last_delivered_at);
-  return { headline, report_count: reportCount, channel_label: channelLabel, last_delivered_at: lastDeliveredAt };
-}
-
-function readProcessedMessageIds(processedPath: string): Set<string> {
-  if (!existsSync(processedPath)) return new Set();
-  try {
-    const raw = JSON.parse(readFileSync(processedPath, "utf-8")) as Record<string, unknown>;
-    if (Array.isArray(raw.processed_ids)) return new Set(raw.processed_ids.map(String));
-    if (Array.isArray(raw.message_ids)) return new Set(raw.message_ids.map(String));
-  } catch { /* ignore */ }
-  return new Set();
-}
-
-function writeProcessedMessageId(inboxDir: string, messageId: string): boolean {
-  mkdirSync(inboxDir, { recursive: true, mode: 0o700 });
-  const processedPath = join(inboxDir, "processed.json");
-  const existing = readProcessedMessageIds(processedPath);
-  if (existing.has(messageId)) return false;
-  existing.add(messageId);
-  const tempPath = join(inboxDir, `.processed.json.tmp.${process.pid}.${randomUUID()}`);
-  writeFileSync(
-    tempPath,
-    `${JSON.stringify({ schema_version: "lark_event_inbox_processed_v0", processed_ids: [...existing].sort() }, null, 2)}\n`,
-    { encoding: "utf-8", mode: 0o600 },
-  );
-  try { chmodSync(tempPath, 0o600); } catch { /* non-POSIX */ }
-  renameSync(tempPath, processedPath);
-  return true;
-}
-
-export function validatePeriodicReportHookContext(context: Record<string, unknown>, strictExtensionId = false): void {
+function validatePeriodicReportHookContext(context: Record<string, unknown>): void {
   const requiredKeys = [
     "schema_version", "extension_id", "adapter_id", "capability_id", "target_hook_id",
     "phase", "activation", "registry_path", "runtime_root", "goal_id", "agent_id",
@@ -220,9 +171,6 @@ export function validatePeriodicReportHookContext(context: Record<string, unknow
   const perms = activation && Array.isArray(activation.required_permissions)
     ? new Set(activation.required_permissions.map(String))
     : new Set<string>();
-  const validPerms = strictExtensionId
-    ? perms.size === 2 && perms.has("lark.inbox.read") && perms.has("lark.inbox.write")
-    : perms.has("lark.inbox.read") && perms.has("lark.inbox.write");
   if (
     actualKeys.length !== requiredKeys.length
     || requiredKeys.some((k) => !(k in context))
@@ -230,63 +178,15 @@ export function validatePeriodicReportHookContext(context: Record<string, unknow
     || context.capability_id !== "periodic-report"
     || context.target_hook_id !== REQUEST_HOOK_ID
     || context.phase !== REQUEST_ADAPTER_PHASE
-    || (strictExtensionId && (context.extension_id !== "loopx-lark" || context.adapter_id !== LARK_REQUEST_ADAPTER_ID))
+    || context.extension_id !== "loopx-lark" || context.adapter_id !== LARK_REQUEST_ADAPTER_ID
     || !activation
-    || (strictExtensionId && activation.extension_id !== "loopx-lark")
+    || activation.extension_id !== "loopx-lark"
     || activation.enabled !== true
     || activation.doctor_verified !== true
-    || !validPerms
+    || perms.size !== 2 || !perms.has("lark.inbox.read") || !perms.has("lark.inbox.write")
   ) {
     raiseValueError("Lark periodic-report hook adapter context is invalid");
   }
-}
-
-export function buildLarkPeriodicReportHookAdapter(
-  context: Record<string, unknown>,
-): Record<string, (kwargs: Record<string, unknown>) => unknown> {
-  validatePeriodicReportHookContext(context);
-  return {
-    [REQUEST_BIND_PORT]: (kwargs: Record<string, unknown>) => {
-      const sourceRef = String(kwargs.source_ref ?? "");
-      if (!LARK_MESSAGE_ID_PATTERN.test(sourceRef)) raiseValueError("Lark periodic-report source reference is invalid");
-      const inboxDir = String(kwargs.inbox_dir ?? join(String(kwargs.runtime_root ?? ""), "lark-inbox"));
-      const bindingRevision = String(kwargs.binding_revision ?? canonicalSha256Prefixed({ goal_id: kwargs.goal_id, agent_id: kwargs.agent_id }));
-      if (readProcessedMessageIds(join(inboxDir, "processed.json")).has(sourceRef)) raiseValueError("Lark periodic-report source is already settled");
-      const eventPath = join(inboxDir, `${sourceRef}.json`);
-      if (!existsSync(eventPath)) raiseValueError("Lark periodic-report source is unavailable");
-      const event = JSON.parse(readFileSync(eventPath, "utf-8")) as Record<string, unknown>;
-      if (event.message_id !== sourceRef) raiseValueError("Lark periodic-report source is unavailable");
-      return buildPeriodicReportSourceReceipt(event, {
-        goalId: String(kwargs.goal_id ?? context.goal_id ?? ""),
-        agentId: String(kwargs.agent_id ?? context.agent_id ?? ""),
-        bindingRevision,
-      });
-    },
-    [REQUEST_SETTLE_PORT]: (kwargs: Record<string, unknown>) => {
-      const goalId = String(kwargs.goal_id ?? context.goal_id ?? "");
-      const agentId = String(kwargs.agent_id ?? context.agent_id ?? "");
-      const execute = kwargs.execute === true;
-      const inboxDir = String(kwargs.inbox_dir ?? join(String(kwargs.runtime_root ?? ""), "lark-inbox"));
-      const bindingRevision = String(kwargs.binding_revision ?? canonicalSha256Prefixed({ goal_id: goalId, agent_id: agentId }));
-      const sourceReceipt = kwargs.source_receipt && typeof kwargs.source_receipt === "object" && !Array.isArray(kwargs.source_receipt)
-        ? (kwargs.source_receipt as Record<string, unknown>)
-        : {};
-      const sourceRef = String(sourceReceipt.source_ref ?? "");
-      const eventPath = LARK_MESSAGE_ID_PATTERN.test(sourceRef) ? join(inboxDir, `${sourceRef}.json`) : "";
-      const event = eventPath && existsSync(eventPath) ? (JSON.parse(readFileSync(eventPath, "utf-8")) as Record<string, unknown>) : null;
-      const check = evaluatePeriodicReportSettlementPrecheck({ goalId, agentId, bindingRevision, sourceReceipt, event });
-      if (!check.ok) return check.failure;
-      const wrote = execute ? writeProcessedMessageId(inboxDir, check.sourceRef) : false;
-      return {
-        ok: true,
-        schema_version: SOURCE_SETTLEMENT_RECEIPT_SCHEMA,
-        status: execute ? "settled" : "preview",
-        write_performed: wrote,
-        raw_content_returned: false,
-        external_writes_performed: false,
-      };
-    },
-  };
 }
 
 export function periodicReportSourceRpcDispatch(payload: unknown): unknown {
@@ -301,7 +201,7 @@ export function periodicReportSourceRpcDispatch(payload: unknown): unknown {
     case "observed_at":
       return normalizePeriodicReportObservedAt(req.value);
     case "validate_hook_context":
-      validatePeriodicReportHookContext(asObj(req.context), true);
+      validatePeriodicReportHookContext(asObj(req.context));
       return { ok: true };
     case "addressing_source":
       return validatePeriodicReportAddressingSource(asObj(req.event));

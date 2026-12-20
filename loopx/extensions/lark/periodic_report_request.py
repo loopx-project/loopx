@@ -68,11 +68,11 @@ def _observed_at(value: object) -> str:
 
 
 def _sanitize_event_for_ts(event: Mapping[str, Any]) -> dict[str, Any]:
-    out = dict(event)
-    for count_key in ("provider_mention_count", "target_mention_count"):
-        if isinstance(out.get(count_key), bool):
-            out[count_key] = str(out[count_key])
-    return out
+    # Only the fields that participate in source binding cross the host boundary.
+    return {key: event.get(key) for key in (
+        "message_id", "create_time", "sender_type", "addressed_to_bot",
+        "addressing_source", "provider_mention_count", "target_mention_count", "reply_to_bot",
+    )}
 
 
 def _goal_agent_inbox_config(goal: Mapping[str, Any], agent_id: str) -> str:

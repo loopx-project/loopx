@@ -9,8 +9,6 @@ export const LARK_APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,120}$/;
 export const LARK_APP_ID_PATTERN = LARK_APP_ID_RE;
 export const SAFE_LARK_PROFILE_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 export const SAFE_LARK_PROFILE_PATTERN = SAFE_LARK_PROFILE_RE;
-export const SAFE_EXTERNAL_TOKEN_PATTERN = /^[A-Za-z0-9._:-]{1,200}$/;
-export const PROVIDER_RECEIPT_DIGEST_PATTERN = /^sha256:[0-9a-f]{64}$/;
 
 export function isValidLarkAppId(value: unknown): value is string {
   return typeof value === "string" && LARK_APP_ID_RE.test(value.trim());
@@ -56,10 +54,12 @@ export function assertValidLarkProfile(value: unknown, context = "profile"): str
   return normalized;
 }
 
-export function externalEventRef(eventId: string): string {
-  const trimmed = String(eventId ?? "").trim();
-  if (SAFE_EXTERNAL_TOKEN_PATTERN.test(trimmed)) return `event:${trimmed}`;
-  return `event_sha256:${createHash("sha256").update(trimmed, "utf-8").digest("hex")}`;
+// Persisted identities use UTC whole seconds or exactly six fractional digits.
+// Dropping trailing zeroes changes the source digest of a pending request.
+export function formatLarkUtc(date: Date, subMillis = 0): string {
+  const seconds = date.toISOString().slice(0, 19);
+  const micros = date.getUTCMilliseconds() * 1000 + subMillis;
+  return micros ? `${seconds}.${String(micros).padStart(6, "0")}Z` : `${seconds}Z`;
 }
 
 function sortDeep(value: unknown): unknown {
