@@ -6115,8 +6115,9 @@ def test_scoped_peer_worktree_recovers_claim_and_settlement(
     )
     assert code == 0, outside_scope
     assert outside_scope["selected_todo"]["todo_id"] == outside_scope_todo
-    assert outside_scope["effective_action"] == "boundary_projection_repair", outside_scope
-    assert outside_scope["normal_delivery_allowed"] is False
+    assert outside_scope["effective_action"] == "normal_run", outside_scope
+    assert outside_scope["normal_delivery_allowed"] is True
+    assert "boundary_projection_gap" not in outside_scope
     code, pending = run(*guard)
     assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
     assert pending.get("workspace_guard") is None

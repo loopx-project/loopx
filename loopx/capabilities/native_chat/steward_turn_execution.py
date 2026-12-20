@@ -663,7 +663,6 @@ def execute_steward_turn(
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
-                "goal_workspace_path": admitted["goal_workspace_path"],
                 **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
@@ -807,10 +806,8 @@ def execute_steward_turn(
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
-            prompt += ("\nThe current Todo lease and effective Goal scope permit ordinary in-scope edits "
-                       "in this delivery checkout. Use project-relative paths here. The project grant "
-                       "maps to this checkout, including when the registered project is elsewhere. "
-                       "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
+            prompt += ("\nThis Loop permits edits in the delivery checkout. "
+                       "Use project-relative paths. For tests that need TMPDIR, "
                        "use a private temporary directory here and clean it up.")
             network_task = managed_policy.get("networkAccess") is True
             prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
@@ -845,8 +842,10 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
-                    if full_task and (host.store.load_session(session_id) or {}).get("managed_permission_mode") != "unrestricted_explicit":
-                        raise ValueError("managed Codex permission changed before launch")
+                    if managed_todo_execution and "session_permission_mode" in policy_params:
+                        fresh = host.store.load_session(session_id)
+                        if not fresh or fresh.get("managed_permission_mode", "workspace_write") != policy_params["session_permission_mode"]:
+                            raise ValueError("managed Codex permission changed before launch")
                     if (observation_only or write_authorized_undeclared) and managed_turn:
                         managed_turn.recheck_observation(dict(request))
                 except FirstPartyHostRuntimeRejected as exc:

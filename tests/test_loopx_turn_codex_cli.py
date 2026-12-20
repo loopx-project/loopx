@@ -2333,9 +2333,9 @@ def test_public_e2e_smoke_runs_n_transactions_on_one_session() -> None:
     }
 
 
-def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
+def test_checkpointed_paths_never_change_the_host_permission_rule():
     request = _request()
-    assert "It satisfies the write approval requirement" not in _prompt(request)
+    assert _prompt(request).count("write scopes for coordination and conflict checks") == 1
     request["turn_envelope"]["boundary"] = {
         "requires_parent_approval": ["write", "publish", "production-action"],
         "checkpointed_boundary_authority": {
@@ -2345,7 +2345,7 @@ def test_checkpointed_write_approval_is_scoped_and_absent_by_default():
         },
     }
     prompt = _prompt(request)
-    assert "only within its active_write_scope" in prompt
+    assert prompt.count("write scopes for coordination and conflict checks") == 1
     assert "Proceed within the admitted task by default." in prompt
     assert "branch push" not in prompt and "production actions retain their gates" not in prompt
 

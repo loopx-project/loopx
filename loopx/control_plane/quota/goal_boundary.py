@@ -188,7 +188,7 @@ def _registry_boundary_projection(goal: Mapping[str, Any]) -> dict[str, Any]:
             if scope not in normalized_write_scope:
                 normalized_write_scope.append(scope)
         boundary["checkpointed_boundary_authority"] = boundary_authority
-    # Managed hosts distinguish an explicit read-only boundary from an absent legacy scope.
+    # Preserve an explicit empty coordination scope in the projection.
     if normalized_write_scope or write_scope_value == []:
         from ..coordination.configuration import fold_write_scope_subpaths
 
