@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ from .control_plane.runtime.promotion_readiness import (
     PROMOTION_READINESS_RECOMMENDED_ACTION,
     PROMOTION_READINESS_RECOMMENDED_ACTION_DASHBOARD_SKIPPED,
     PROMOTION_READINESS_RUNTIME_DIR,
+    ReadinessObservation,
     add_promotion_readiness_freshness,
     latest_promotion_readiness_event,
 )
@@ -145,6 +147,7 @@ def build_promotion_gate(
     registry_path: Path,
     runtime_root_override: str | None,
     registry: dict[str, Any] | None = None,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
 ) -> dict[str, Any]:
     if registry is None:
         registry = load_registry(registry_path)
@@ -154,7 +157,7 @@ def build_promotion_gate(
         registry_path=registry_path,
     )
     readiness = add_promotion_readiness_freshness(
-        latest_promotion_readiness_event(runtime_root)
+        latest_promotion_readiness_event(runtime_root, legacy_observations=legacy_observations)
     )
     should_warn = bool(readiness.get("requires_readiness_run"))
     gate_state = "warning" if should_warn else "ready"

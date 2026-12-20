@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from ...agent_registry import registered_agent_ids_for_goal
 from ...registry import registry_goals
 from ...rollout_event_log import RolloutEventSnapshot
 from ..agents.execution_facts import collect_agent_execution_facts
@@ -24,6 +25,7 @@ from ..goals.activation import (
     normalize_goal_activation_state,
 )
 from ..runtime.effect_client_errors import EffectRuntimeNodeProbeError, node_probe_diagnostic_fields
+from ..runtime.promotion_readiness import ReadinessObservation, observe_legacy_readiness
 from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
 from ..runtime.runtime_projection_route import (
     collect_runtime_projection_route_diagnostics,
@@ -33,6 +35,7 @@ from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..quota.blocked_retry import overlay_status_turn_retries
 from ..runtime.time import now_utc_iso, parse_timestamp, utc_isoformat
 from ..todos.todo_index import MAX_TODO_INDEX_ROLLOUT_EVENTS_PER_GOAL
+from ..work_items.recommendation_source_io import RecommendationHistory
 from ..work_items.replan_context_codec import ReplanRunHistory, ScopedReplanIndex
 
 
@@ -135,14 +138,33 @@ def collect_status(
     global_registry_read_at = now_utc_iso()
     include_runtime_goals = bool(global_registry.get("current_registry_is_global"))
     scoped_index: ScopedReplanIndex | None = None
+    replan_agent = agent_lane_id if goal_filter and not include_presentation_projections else None
+    # Default directory reads only need recommendations for single-agent
+    # Goals. The registry is a cost hint here. The source roster still
+    # decides whether to read, with a strict fallback if it has changed.
+    step_goals = {
+        str(goal.get("id") or "") for goal in registry_goals(registry)
+        if include_task_graph or len(registered_agent_ids_for_goal(goal)) == 1
+    } if include_presentation_projections and not agent_lane_id else set()
+    step_sources: dict[str, tuple[Path, RunIndexSourceRevision, str]] = {}
+    legacy_observations: dict[Path, ReadinessObservation] = {}
 
     def observe_goal_index(
         current_goal_id: str, path: Path, revision: RunIndexSourceRevision, snapshot: RunIndexSnapshot,
     ) -> None:
         nonlocal scoped_index
-        if current_goal_id == goal_filter and agent_lane_id:
+        if include_presentation_projections and snapshot.rows_preserved:
+            legacy_observations[path] = observe_legacy_readiness(revision, snapshot.records)
+        # Capture the source before history fills in legacy Goal IDs for
+        # display. A normalized identity must never bind a journal decision.
+        if current_goal_id in step_goals and snapshot.digest and not snapshot.invalid_count and not any(
+            "recommended_action_resolution" in row and row.get("goal_id") != current_goal_id
+            for row in snapshot.records
+        ):
+            step_sources[current_goal_id] = (path, revision, snapshot.digest)
+        if current_goal_id == goal_filter and replan_agent:
             scoped_index = ScopedReplanIndex.from_index(
-                current_goal_id, agent_lane_id, path, revision, snapshot,
+                current_goal_id, replan_agent, path, revision, snapshot,
             )
 
     history_collection = context.collect_status_history(
@@ -154,11 +176,20 @@ def collect_status(
         activation_state_filter=activation_filter,
         agent_lane_id=agent_lane_id,
         registry=registry,
-        **({"index_observer": observe_goal_index}
-           if goal_filter and agent_lane_id and not include_presentation_projections else {}),
+        **({"index_observer": observe_goal_index} if include_presentation_projections or replan_agent else {}),
     )
     history = history_collection.status_history
     history_read_at = now_utc_iso()
+    # Semantic history already selected the latest decision for each
+    # agent over the entire index, before the recent-run display limit.
+    recommendations = {
+        row["id"]: RecommendationHistory(
+            *step_sources[row["id"]],
+            steps=[agent["latest_lane_step_run"] for agent in row["semantic_history"]["agents"]
+                   if "latest_lane_step_run" in agent],
+        )
+        for row in history.get("goals", []) if row["id"] in step_sources
+    }
     source_snapshots: dict[Path, bytes | None] = {}
 
     def canonical_runtime_for_goal(current_goal_id: str) -> Path:
@@ -194,6 +225,7 @@ def collect_status(
     contract_read_at = now_utc_iso()
     contract = project_contract_health_for_goal(contract, goal_id=goal_filter)
     queue = context.build_attention_queue(
+        recommendations=recommendations,
         todo_snapshot=todo_snapshot,
         contract=contract,
         history=history,
@@ -222,13 +254,15 @@ def collect_status(
             registry_path=registry_path,
             runtime_root_override=str(runtime_root),
             registry=registry,
+            legacy_observations=legacy_observations,
         )
         if include_presentation_projections
         else None
     )
-    # The global summary and gate read the same promotion ledger, including
-    # its full legacy fallback. A Goal-scoped summary has a different fallback.
+    # Only a global summary can use the gate's winner. A scoped summary
+    # rechecks the runtime ledger and its own Goal's source revision.
     runtime_summaries = context.build_runtime_summaries(
+        legacy_observations=legacy_observations,
         global_readiness=promotion_gate.get("readiness") if promotion_gate and not goal_filter else None,
         history=history,
         queue=queue,

@@ -452,11 +452,20 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
     assert reads == [path] * 5
 
 
-def test_global_status_reads_promotion_ledgers_once_per_request(tmp_path, monkeypatch):
+def _initialize_registered_goal(registry: Path, runtime: Path) -> None:
     from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.authority_source_capture import (
         build_todo_runtime_shadow_projection,
     )
+
+    initialize_canonical_authority(
+        runtime, REGISTERED_GOAL_ID,
+        build_todo_runtime_shadow_projection(goal_id=REGISTERED_GOAL_ID, todos=[]),
+        state_path=registry.parent.parent / f"{REGISTERED_GOAL_ID}.md", provider="sqlite",
+    )
+
+
+def test_status_reuses_stable_legacy_promotion_sources(tmp_path, monkeypatch):
     from loopx.control_plane.runtime import promotion_readiness as readiness
 
     registry, runtime = _write_fixture(tmp_path)
@@ -475,7 +484,13 @@ def test_global_status_reads_promotion_ledgers_once_per_request(tmp_path, monkey
 
     before = read()
     assert not before["promotion_readiness_summary"]["available"]
-    assert len(calls) == len(set(calls)) == 3
+    assert calls == []
+
+    # No revision proof means no reuse, even for a previously clean index.
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(readiness, "run_index_source_revision", lambda _path: None)
+        assert not read()["promotion_gate"]["readiness"]["available"]
+        assert len(calls) == len(set(calls)) == 3
 
     # No cross-request reuse. An unsampled legacy event is visible to both consumers.
     _write_run_index(runtime, SECOND_REGISTERED_GOAL_ID, [{
@@ -483,20 +498,235 @@ def test_global_status_reads_promotion_ledgers_once_per_request(tmp_path, monkey
         "generated_at": "2026-10-01T00:00:00Z",
     }])
     after = read()
-    assert len(calls) == len(set(calls)) == 3
+    assert calls == []
     assert after["promotion_readiness_summary"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
     assert after["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
 
     # A scoped summary must not inherit another Goal's runtime-wide result.
-    initialize_canonical_authority(
-        runtime, REGISTERED_GOAL_ID,
-        build_todo_runtime_shadow_projection(goal_id=REGISTERED_GOAL_ID, todos=[]),
-        state_path=registry.parent.parent / f"{REGISTERED_GOAL_ID}.md", provider="sqlite",
-    )
+    _initialize_registered_goal(registry, runtime)
+    index = runtime / "goals" / REGISTERED_GOAL_ID / "runs" / "index.jsonl"
     scoped = read(goal_id=REGISTERED_GOAL_ID)
     assert not scoped["promotion_readiness_summary"]["available"]
-    assert scoped["promotion_gate"]["readiness"]["available"]
+    assert scoped["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert index not in calls
+    assert {p.parent.parent.name for p in calls} == {SECOND_REGISTERED_GOAL_ID, RUNTIME_ONLY_GOAL_ID}
+
+    # A matching source revision can serve both lookups without sharing
+    # their winners. The global gate still sees a newer event elsewhere.
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-09-19T00:00:00Z",
+    }
+    _write_run_index(runtime, REGISTERED_GOAL_ID, [event])
+    scoped = read(goal_id=REGISTERED_GOAL_ID)
+    assert scoped["promotion_readiness_summary"]["generated_at"] == event["generated_at"]
+    assert scoped["promotion_gate"]["readiness"]["goal_id"] == SECOND_REGISTERED_GOAL_ID
+    assert index not in calls
+
+    with monkeypatch.context() as unavailable:
+        unavailable.setattr(readiness, "run_index_source_revision", lambda _path: None)
+        scoped = read(goal_id=REGISTERED_GOAL_ID)
+        assert scoped["promotion_readiness_summary"]["generated_at"] == event["generated_at"]
+        assert calls.count(index) == 2
+
     private = read(include_presentation_projections=False)
     assert "promotion_gate" not in private
     assert private["promotion_readiness_summary"]["available"]
     assert len(calls) == len(set(calls)) == 3
+
+
+@pytest.mark.parametrize("change", ["append", "replace", "create"])
+def test_global_status_rechecks_legacy_indexes_at_gate_time(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATION
+
+    registry, runtime = _write_fixture(tmp_path)
+    goal = "late-goal" if change == "create" else REGISTERED_GOAL_ID
+    path = runtime / "goals" / goal / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_before_gate(**kwargs):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        event = json.dumps({
+            "classification": PROMOTION_READINESS_CLASSIFICATION,
+            "generated_at": "2026-10-01T00:00:00Z",
+        }) + "\n"
+        if change == "replace":
+            replacement = path.with_suffix(".new")
+            replacement.write_text(event.ljust(path.stat().st_size), encoding="utf-8")
+            replacement.replace(path)
+        else:
+            with path.open("a", encoding="utf-8") as stream:
+                stream.write(event)
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_before_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    assert payload["promotion_gate"]["readiness"]["goal_id"] == goal
+    assert payload["promotion_readiness_summary"]["goal_id"] == goal
+
+
+@pytest.mark.parametrize("shape", ["overlay", "bare-cr", "embedded-cr", "escaped"])
+def test_global_status_preserves_raw_legacy_promotion_events(tmp_path, shape):
+    from loopx.control_plane.runtime.promotion_readiness import PROMOTION_READINESS_CLASSIFICATION
+
+    registry, runtime = _write_fixture(tmp_path)
+    path = runtime / "goals" / RUNTIME_ONLY_GOAL_ID / "runs" / "index.jsonl"
+    stamp = "2026-10-01T00:00:00Z"
+    event = json.dumps({"classification": PROMOTION_READINESS_CLASSIFICATION, "generated_at": stamp})
+    other = json.dumps({"classification": "ordinary", "generated_at": stamp})
+    rows = {
+        "overlay": event + "\n" + other,
+        "bare-cr": other + "\r" + event,
+        "embedded-cr": '{"nested":\r' + event + '\r}',
+        "escaped": event.replace("canary", r"\u0063anary"),
+    }
+    path.write_bytes(rows[shape].encode())
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    assert payload["promotion_gate"]["readiness"]["goal_id"] == RUNTIME_ONLY_GOAL_ID
+    assert payload["promotion_readiness_summary"]["generated_at"] == stamp
+
+
+@pytest.mark.parametrize("overlay", [False, True])
+def test_global_readiness_keeps_first_raw_tie_and_checks_artifacts_at_gate(tmp_path, monkeypatch, overlay):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    runs = runtime / "goals" / REGISTERED_GOAL_ID / "runs"
+    artifact = runs / "first.json"
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+        "json_path": str(artifact),
+        "recommended_action": "first",
+    }
+    rows = [
+        event,
+        dict(event, json_path=str(artifact if overlay else runs / "second.json"), recommended_action="tie"),
+        dict(event, generated_at="2026-09-01T00:00:00Z", recommended_action="older"),
+    ]
+    index = runs / "index.jsonl"
+    index.write_bytes(b"\r\n".join(json.dumps(row).encode() for row in rows))
+    original = status.build_promotion_gate
+
+    def publish_artifact(**kwargs):
+        artifact.write_text("{}", encoding="utf-8")
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", publish_artifact)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    result = payload["promotion_gate"]["readiness"]
+    assert result["recommended_action"] == "first"
+    assert result["json_exists"] is True
+    assert payload["promotion_readiness_summary"]["goal_id"] == REGISTERED_GOAL_ID
+
+
+@pytest.mark.parametrize("change", ["remove", "rewrite", "runtime"])
+def test_global_status_rechecks_positive_readiness_before_projection(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }
+    _write_run_index(runtime, REGISTERED_GOAL_ID, [event])
+    index = runtime / "goals" / REGISTERED_GOAL_ID / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_before_gate(**kwargs):
+        if change == "runtime":
+            ledger = runtime / readiness.PROMOTION_READINESS_RUNTIME_INDEX
+            ledger.parent.mkdir(parents=True)
+            # Runtime evidence has priority even when a legacy event is newer.
+            ledger.write_text(json.dumps(dict(event, generated_at="2026-09-01T00:00:00Z")))
+        elif change == "remove":
+            index.unlink()
+        else:
+            index.write_text('{"classification":"ordinary"}\\n')
+        return original(**kwargs)
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_before_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0)
+    gate = payload["promotion_gate"]["readiness"]
+    summary = payload["promotion_readiness_summary"]
+    if change == "runtime":
+        for result in (gate, summary):
+            assert result["available"]
+            assert result["source"] == "runtime_release_ledger"
+            assert result["generated_at"] == "2026-09-01T00:00:00Z"
+    else:
+        # The history sample predates the change. It cannot grant readiness.
+        assert not gate["available"]
+        assert not payload["promotion_gate"]["can_promote"]
+        assert summary["available"] and summary["source"] == "run_history"
+        assert summary["generated_at"] == event["generated_at"]
+
+
+def test_scoped_readiness_does_not_attach_private_replan_evidence(tmp_path):
+    from loopx.control_plane.work_items.replan_context_codec import ReplanRunHistory
+
+    registry, runtime = _write_fixture(tmp_path)
+    _initialize_registered_goal(registry, runtime)
+    for presentation in (True, False):
+        payload = collect_status(
+            registry_path=registry, runtime_root_override=str(runtime), limit=0,
+            goal_id=REGISTERED_GOAL_ID, agent_lane_id="agent-a",
+            include_presentation_projections=presentation,
+        )
+        assert isinstance(payload["run_history"], ReplanRunHistory) is (not presentation)
+
+
+@pytest.mark.parametrize("change", ["replace", "runtime", "artifact"])
+def test_scoped_readiness_rechecks_sources_after_global_gate(tmp_path, monkeypatch, change):
+    from loopx import status
+    from loopx.control_plane.runtime import promotion_readiness as readiness
+
+    registry, runtime = _write_fixture(tmp_path)
+    _initialize_registered_goal(registry, runtime)
+    goal = REGISTERED_GOAL_ID
+    event = {
+        "classification": readiness.PROMOTION_READINESS_CLASSIFICATION,
+        "generated_at": "2026-10-01T00:00:00Z",
+    }
+    # Leave the event outside sampled history so only the full lookup can
+    # supply its artifact flags. A sampled tie retains the earlier snapshot.
+    later = [
+        {"classification": "ordinary", "generated_at": f"2026-12-01T00:00:{i:02d}Z"}
+        for i in range(status.STATUS_CONTROL_PLANE_CONTEXT_LIMIT)
+    ]
+    _write_run_index(runtime, goal, [event, *later])
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    original = status.build_promotion_gate
+
+    def change_after_gate(**kwargs):
+        gate = original(**kwargs)
+        if change == "replace":
+            new = index.with_suffix(".new")
+            new.write_bytes(index.read_bytes().replace(b"2026-10", b"2026-11"))
+            new.replace(index)
+        elif change == "runtime":
+            ledger = runtime / readiness.PROMOTION_READINESS_RUNTIME_INDEX
+            ledger.parent.mkdir(parents=True)
+            ledger.write_text(json.dumps(dict(event, generated_at="2026-09-01T00:00:00Z")))
+        else:
+            index.with_name("artifact.json").unlink()
+        return gate
+
+    monkeypatch.setattr(status, "build_promotion_gate", change_after_gate)
+    payload = collect_status(registry_path=registry, runtime_root_override=str(runtime), limit=0, goal_id=goal)
+    gate = payload["promotion_gate"]["readiness"]
+    summary = payload["promotion_readiness_summary"]
+    assert summary["sample_run_count"] == 0
+    assert gate["generated_at"] == event["generated_at"]
+    assert gate["json_exists"]
+    if change == "runtime":
+        assert summary["source"] == "runtime_release_ledger"
+        assert summary["generated_at"] == "2026-09-01T00:00:00Z"
+    elif change == "replace":
+        assert summary["generated_at"] == "2026-11-01T00:00:00Z"
+    else:
+        assert summary["generated_at"] == event["generated_at"]
+        assert not summary["json_exists"]
