@@ -255,17 +255,6 @@ export class ManagedSessions {
       : this.active(row);
   }
 
-  async triggerTurn({ source, sessionId }: Pointer, operationId: string): Promise<{ turnId: string }> {
-    this.require(typeof sessionId === 'string' && /^[a-f0-9]{32}$/.test(sessionId), 'receiver');
-    const res = await this.request<{ turn?: { turn_id?: string } }>(
-      `/api/chat/sessions/${sessionId}/native-turn`,
-      { agent_id: source.agentId, operation_id: operationId },
-    );
-    const turnId = res.turn?.turn_id;
-    this.require(typeof turnId === 'string' && turnId.trim().length > 0, 'activation');
-    return { turnId };
-  }
-
   private async launchReceiver(receiver: Target & Pointer, original?: ManagedSession, activated = false) {
     const { session, active_turn } = await this.receiver(receiver, activated);
     this.require(activated ? ['ready', 'busy'].includes(session.status)

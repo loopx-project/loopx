@@ -29,7 +29,6 @@ const defaultReceiver = () => ({
   earlyPause: false,
   opens: 0,
   enables: 0,
-  triggers: 0,
   enabled: false,
   wrongInstance: false,
   lost: false,
@@ -39,7 +38,6 @@ let receiver: {
   earlyPause: boolean;
   opens: number;
   enables: number;
-  triggers?: number;
   enabled: boolean;
   wrongInstance: boolean;
   permissionDrift?: 'handoff' | 'readback';
@@ -113,10 +111,6 @@ before(async () => {
         if (!body) return send(200, { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
         if (body.prepare_continuation) return send(200,
           { ...ok, can_guard_launch: mode !== 'legacy', continuation: { state: 'eligible' } });
-        if (body.continue_goal === undefined) {
-          receiver.triggers = (receiver.triggers ?? 0) + 1;
-          return send(200, { ...ok, turn: { turn_id: `scheduled-turn-${receiver.triggers}` } });
-        }
         assert.deepEqual(body, { agent_id: member, continue_goal: true, if_session_updated_at: 'initial' });
         receiver.enables++;
         receiver.enabled = true;
@@ -165,10 +159,6 @@ before(async () => {
         { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
       if (url === `/api/chat/sessions/${sessionId}/native-turn`) {
         if (body.prepare_continuation) return send(200, { ...ok, can_guard_launch: true, continuation: { state: 'waiting' } });
-        if (body.continue_goal === undefined) {
-          receiver.triggers = (receiver.triggers ?? 0) + 1;
-          return send(200, { ...ok, turn: { turn_id: `scheduled-turn-${receiver.triggers}` } });
-        }
         assert.deepEqual(body, { agent_id: member, continue_goal: true, if_session_updated_at: session.updated_at });
         receiver.enables++;
         receiver.enabled = true;
@@ -1073,19 +1063,15 @@ test('two confirmations of one proposal at once open one thread and one Core man
   assert.equal(applies, before + 1);
 });
 
-test('continueGoal=false opens a paused Core managed_runtime session for scheduled Loops and wakes via runScheduledManagedTurn, while subscriptionSlot forwards owner Codex slots', async () => {
+test('a paused Loop stays paused and only the owner can select a Codex subscription slot', async () => {
   receiver = defaultReceiver();
   const { service, turns } = harness();
-  const schedPreview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', continueGoal: false });
-  assert.equal(schedPreview.continueGoal, false);
-  await rejects(service.apply({ proposalId: schedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' }), 409, 'launch_owner_mismatch');
-  const schedDone = await service.apply({ proposalId: schedPreview.proposalId, agent: 'codex', permission: 'workspace_auto', continueGoal: false });
+  const pausedPreview = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto', continueGoal: false });
+  assert.equal(pausedPreview.continueGoal, false);
+  await rejects(service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto' }), 409, 'launch_owner_mismatch');
+  await service.apply({ proposalId: pausedPreview.proposalId, agent: 'codex', permission: 'workspace_auto', continueGoal: false });
   assert.equal(receiver.opens, 1);
-  assert.equal(receiver.enables, 0, 'scheduled Loop does not enable automatic continuation');
-  assert.equal(service.hasManagedLaunchReceiver(schedDone.threadId), true);
-  const wake = await service.runScheduledManagedTurn(schedDone.threadId, 'sched-op-1');
-  assert.equal(wake.turnId, 'scheduled-turn-1');
-  assert.equal(receiver.triggers, 1);
+  assert.equal(receiver.enables, 0, 'a paused Loop does not enable automatic continuation');
   assert.deepEqual(turns, []);
 
   // Codex subscriptionSlot requires owner=true and forwards subscription_slot to Core POST /api/chat/sessions.

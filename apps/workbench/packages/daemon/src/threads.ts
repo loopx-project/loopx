@@ -2043,7 +2043,7 @@ export class ThreadManager {
       autoHandover: this.autoHandover.view(id).enabled };
   }
 
-  /** Keep schedule definitions, their runs, and global defaults. Retire only this source. */
+  /** Retire only this source. Keep unrelated conversations and global defaults. */
   async stopHandoffContinuation(id: string): Promise<void> {
     if (!this.loopx?.handoffLocked?.(id) || !this.handoffIdle(id)) throw new HttpError(409, 'handoff_busy', { code: 'handoff_busy' });
     const session = this.sessions.get(id);
@@ -2059,7 +2059,7 @@ export class ThreadManager {
     }
     const schedules = this.boundSchedules(id);
     this.store.transaction(() => {
-      for (const task of schedules) this.store.updateSchedule(task.id, { enabled: false });
+      for (const task of schedules) this.store.deleteSchedule(task.id);
       this.quotaResume.drop(id);
       if (this.autoHandover.view(id).override !== false) this.autoHandover.setOverride(id, false);
     });

@@ -42,8 +42,6 @@ interface ReviewedControllerLaunch {
 export interface LoopxHooks {
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
   handoffLocked?(id: string): boolean;
-  hasManagedLaunchReceiver?(id: string): boolean;
-  runScheduledManagedTurn?(id: string, operationId: string): Promise<{ turnId: string }>;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
   context(threadId: string): Promise<string>;
   /** A C1 Controller session accepts input through its original Turn entrypoint. */
@@ -285,23 +283,6 @@ export class LoopxService implements LoopxHooks {
   }
 
   handoffLocked(id: string): boolean { return !!this.bindings.get(id)?.managedLaunch || this.handoffs.locked(id) || this.activatingLocked.has(id); }
-
-  hasManagedLaunchReceiver(id: string): boolean {
-    const b = this.bindings.get(id);
-    return Boolean(b?.managedLaunch?.sessionId && b.managedAgentId && !b.handoff);
-  }
-
-  async runScheduledManagedTurn(id: string, operationId: string): Promise<{ turnId: string }> {
-    const b = this.bindings.get(id);
-    const sessionId = b?.managedLaunch?.sessionId;
-    if (!b || !sessionId || !b.managedAgentId || b.handoff) {
-      throw new HttpError(409, 'Managed Goal receiver is unavailable', { code: 'managed_receiver' });
-    }
-    return this.sessions.triggerTurn(
-      { source: { goalId: b.goalId, agentId: b.managedAgentId, goalInstanceId: b.goalInstanceId }, sessionId },
-      operationId,
-    );
-  }
 
   info(threadId: string, scanned?: SessionLoopx): SessionLoopx | null {
     const b = this.bindings.get(threadId);
