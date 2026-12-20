@@ -234,8 +234,12 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
 
-        env = {k: v for k, v in os.environ.items() if not k.startswith("LOOPX_")}
-        env.pop("PYTHONPATH", None)
+        # Install every supported host under the fixture, including slash commands.
+        env = {
+            key: value for key, value in os.environ.items()
+            if key in {"PATH", "SHELL", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "LC_CTYPE",
+                       "npm_config_cache", "NPM_CONFIG_CACHE"}
+        }
         if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
             host_npm_cache = Path.home() / ".npm"
             if host_npm_cache.is_dir():
