@@ -23,6 +23,17 @@ from .steward_monitor_turns import (
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
+    ref = _attempt_reference(path, turn)
+    if turn.get("_managed_wake_id"):
+        # A button press is an alias of the scheduled attempt, never another attempt.
+        if not ref:
+            ref = {"id": path.stem, "client": turn["client_turn_id"], "unselected": True,
+                   "start": parse_timestamp(turn["created_at"])}
+        ref["wake"] = turn["_managed_wake_id"]
+    return ref
+
+
+def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     # Keep identifiers and timestamps only. Latest receipts and live
     # decisions always come from their original owners.
     client = turn.get("client_turn_id")
@@ -92,6 +103,16 @@ def _references(store: Any, session: str) -> Iterable[dict[str, Any]]:
             directory, paths, read=lambda p: read_strict_turn_state(p, session_id=session),
             project=_reference, copy_cached=False,
         ) if item)
+
+
+def wake_turn(store: Any, session: str, operation: str) -> dict[str, Any] | None:
+    for ref in _references(store, session):
+        if ref.get("wake") == operation:
+            turn = store.load_turn(session, ref["id"])
+            if not turn or turn.get("_managed_wake_id") != operation:
+                raise ValueError("accepted managed Turn is unavailable")
+            return turn
+    return None
 
 
 @dataclass

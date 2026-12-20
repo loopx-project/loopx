@@ -424,7 +424,9 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       user_channel: {action_required: false, notify: "DONT_NOTIFY"},
     },
     scheduler_hint: {action: "run_now", execution_context: {valid: true, scheduler_owner: "outer_controller"}},
-    automation_cadence_readback: {eligibility: {eligible_now: true}},
+    automation_cadence_readback: {goal_id: identity.goal_id, agent_id: identity.agent_id,
+      min_interval_minutes: 3, configuration_revision: 1, automation_id: null,
+      eligibility: {state: "eligible", reason: "owner_minimum_interval", eligible_now: true, next_eligible_at_ms: null}},
   });
   const choiceReceipt = {
     schema_version: "loopx_turn_receipt_validation_v0",
@@ -475,6 +477,17 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     (controllerRequest({operation: "scheduled_followup", decision: choiceDecision, actor: identity,
       checks: [{execution, stop_observation: facts}]}).value as JsonObject).followups;
   assert.deepEqual(checkWait(proof), [{}]);
+  const direct: JsonObject = {...waiting, effects: zero};
+  delete direct.agent_selection;
+  const stop = "2026-01-02T03:04:05Z", due = Date.parse(stop) + 180000;
+  const observed = {...proof, target: "old", stop, observed_at_ms: due, automatic: true, bound_todo: identity.todo_id};
+  assert.deepEqual(checkWait(observed, direct), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait(observed), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...observed, observed_at_ms: due - 1}, direct), [{...held, next_eligible_at_ms: due}]);
+  for (const invalid of [{inspection: null}, {automatic: false}, {bound_todo: "other"}, {journal_host: "other"},
+    {inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}, {stop: "invalid"}]) {
+    assert.deepEqual(checkWait({...observed, ...invalid}, direct), [{}]);
+  }
   for (const patch of [{target: "old"}, {journal_host: "other"}, {transitions: []}, {stop: "02"}, {start: "01"}]) {
     assert.deepEqual(checkWait({...proof, ...patch}), [held]);
   }

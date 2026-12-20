@@ -931,14 +931,26 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   // A linked Git checkout changes the delivery directory only. Registration,
   // lifetime and owner scope remain tied to the original Goal above.
-  const delivery = session.managed_worktree ?? goal.workspace_path;
+  const checkout = session.managed_worktree;
   const restoring = params.missing_worktree !== undefined;
-  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
-      (session.managed_worktree !== undefined
-      && (typeof delivery !== "string" || delivery === goal.workspace_path
-        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+  const absent = params.absent_checkout !== undefined;
+  if ((restoring ? params.missing_worktree : absent ? params.absent_checkout : params.observed_worktree) !== checkout ||
+      (checkout !== undefined && (typeof checkout !== "string" || checkout === goal.workspace_path
+        || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
   }
+  if (absent) {
+    const contract = jsonObject(params.workspace_contract);
+    const preview = !turn && request.turn_instance_id === "managed-session.preview" && request.todo_id === null;
+    const independent = typeof request.todo_id === "string" && contract?.todo_id === request.todo_id
+      && contract.requirement === "not_required" && session.continue_goal === true;
+    if (restoring || params.observed_worktree !== undefined || !hasWorktreeRegistration(session)
+        || request.work_kind !== "native_turn" || request.advancement_choices !== undefined
+        || request.creation_request !== undefined || !(preview || independent)) {
+      throw new EffectRuntimeRequestError("this task requires its original managed worktree");
+    }
+  }
+  const delivery = absent ? goal.workspace_path : checkout ?? goal.workspace_path;
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
