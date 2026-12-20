@@ -148,6 +148,74 @@ def test_handoff_keeps_source_on_unavailable_target_or_a_competing_request(stewa
     assert post()[0] == 409 and len(client.opens) == 2
 
 
+def test_failed_replan_projection_keeps_the_original_managed_receiver(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    source = runtime._ensure_adapter(before, work_dir=observed_worktree(store, before), objective="Review")
+    before = store.load_session(sid)
+    original = codec.project_replan_semantics
+
+    def unavailable(request):
+        if request.get("operation") == "executor_handoff":
+            raise RuntimeError("projection unavailable")
+        return original(request)
+
+    with monkeypatch.context() as local:
+        local.setattr(codec, "project_replan_semantics", unavailable)
+        assert post()[0] == 503
+    assert store.load_session(sid) == before and runtime.adapters[sid] is source
+    assert not client.live_sessions and not client.prompts
+    assert post()[0] == 200
+    assert store.load_session(sid)["upstream_thread_id"] != before["upstream_thread_id"]
+
+
+def test_managed_cutover_rejects_a_changed_ledger_before_publication(steward, tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat.steward_commands import native_goal_source
+    from loopx.control_plane.turn_driver.session_recovery import observe_turn_executor_activity
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    _, root = native_goal_source(runtime, before["goal_id"])
+    original = codec.project_replan_semantics
+
+    def competing_turn(request):
+        planned = original(request)
+        if request.get("event") == "cutover":
+            observe_turn_executor_activity(root, goal_id=before["goal_id"], agent_id=before["managed_agent_id"],
+                                           host="codex-app-server", turn_committed=True)
+        return planned
+
+    with monkeypatch.context() as local:
+        local.setattr(codec, "project_replan_semantics", competing_turn)
+        assert post()[0] == 409
+    assert not client.live_sessions and store.load_session(sid) == before
+    assert post()[0] == 200
+
+
+def test_ledger_io_failure_after_publication_keeps_the_new_adapter(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import session_recovery
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    original = store.load_session(sid)
+
+    def fail_write(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(session_recovery, "_write_handoff_ledger", fail_write)
+    assert post()[0] == 503
+    saved = store.load_session(sid)
+    assert saved["upstream_thread_id"] != original["upstream_thread_id"]
+    assert runtime.adapters[sid].upstream_thread_id == saved["upstream_thread_id"]
+    assert client.live_sessions and not client.prompts
+    assert post()[0] == 409 and len(client.opens) == 1
+
+
 @pytest.mark.parametrize("executor", ["codex", "pi", "opencode"])
 def test_change_executor_again_without_another_conversation(steward, tmp_path, monkeypatch, executor):
     store, runtime, *_ = steward

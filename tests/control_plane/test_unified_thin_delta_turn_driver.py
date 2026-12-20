@@ -959,6 +959,39 @@ def test_turn_render_prompt_includes_workflow_skills_and_inline_autonomy():
     assert rendered.count(OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE) == 1
 
 
+def test_handoff_rechecks_a_concurrent_return_to_the_same_executor(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import session_recovery as recovery
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    member = dict(runtime_root=tmp_path, goal_id="demo", agent_id="worker")
+    initial = recovery.record_executor_cutover(
+        **member, from_executor="pi", to_executor="codex-cli", has_prior_work=True,
+    )
+    original = codec.project_replan_semantics
+    returned = None
+
+    def interleave(request):
+        nonlocal returned
+        result = original(request)
+        if request.get("event") == "observe" and returned is None:
+            # These real writers must finish before the old commit acquires the lock.
+            recovery.ensure_turn_executor_continuity(**member, host="oar", runtime_id="pi")
+            returned = recovery.ensure_turn_executor_continuity(**member, host="codex-cli")
+        return result
+
+    monkeypatch.setattr(codec, "project_replan_semantics", interleave)
+    recovery.observe_turn_executor_activity(
+        **member, host="codex-cli", turn_committed=True,
+        committed_replan={"triggers": [{"kind": "executor_handoff_replan_required",
+                                       "frontier_revision": initial["frontier_revision"]}]},
+    )
+    assert returned and returned["frontier_revision"] != initial["frontier_revision"]
+    assert recovery.pending_executor_handoff_replan_request(**member, unbound=True) == {
+        "agent_id": "worker", "frontier_revision": returned["frontier_revision"],
+    }
+    assert recovery.pending_executor_handoff_replan_request(**member, unbound=False) is None
+
+
 def test_core_turn_quota_executor_handoff_convergence_and_zero_prior_work_safety(tmp_path, monkeypatch):
     """Core `turn_driver` + `quota` own cross-executor handoff replan and orientation without `native_chat`."""
     import argparse

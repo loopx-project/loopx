@@ -5,14 +5,19 @@ from typing import Any, cast
 
 from collections.abc import Mapping
 
-from ..effect_runtime import effect_runtime_result
+from ..effect_runtime import effect_runtime_projection_result, effect_runtime_result
+
+_METHOD = "work_item.replan_semantics.project"
 
 
 def project_replan_semantics(params: Mapping[str, Any]) -> dict[str, Any]:
+    # Bounded handoff facts normally fit inline. Avoid a snapshot file on every Turn.
+    if params.get("operation") == "executor_handoff":
+        return cast(dict[str, Any], effect_runtime_projection_result(_METHOD, params))
     # Lifecycle recovery carries canonical rows, including retained evidence;
     # both its input and result can exceed the ordinary RPC wire budget.
     return cast(dict[str, Any], effect_runtime_result(
-        "work_item.replan_semantics.project", params, large_local_snapshot=True,
+        _METHOD, params, large_local_snapshot=True,
     ))
 
 

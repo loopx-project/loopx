@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -281,76 +282,80 @@ def _scan_prior_turn_journals(runtime_root: Path, *, goal_id: str, agent_id: str
     return has_work, summaries
 
 
-def _commit_cutover_in_ledger(
-    runtime_root: Path, ledger: dict[str, Any], *, goal_id: str, agent_id: str, source_exec: str, target_exec: str,
-    host: str, runtime_id: str | None, native_session_id: str | None, prior_transcript_path: str | Path | None,
-    has_prior_work: bool | None, explicit_replan: bool, now: str,
-) -> dict[str, Any]:
-    import json
-
-    # A bounded session view can prove work, but cannot erase a durable positive.
-    effective_prior = ledger.get("has_prior_work") is True or has_prior_work is True or (
-        has_prior_work is None and _scan_prior_turn_journals(runtime_root, goal_id=goal_id, agent_id=agent_id)[0]
-    )
-    revision = sha256(json.dumps([goal_id, agent_id, source_exec or "attached_handoff", target_exec, str(native_session_id or ""), now], ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-    prev_pending = ledger.get("pending_cutover")
-    transcript_str = str(Path(prior_transcript_path).resolve()) if prior_transcript_path else (prev_pending.get("prior_transcript_path") if isinstance(prev_pending, Mapping) else None)
-    pending = {
-        "frontier_revision": revision, "from_executor": source_exec or "attached_handoff", "to_executor": target_exec,
-        "cutover_at": now, "native_session_id": native_session_id, "prior_transcript_path": transcript_str,
-        "orientation_acknowledged": False, "replan_required": bool(explicit_replan or effective_prior),
-    }
-    history = list(ledger.get("cutover_history") or [])
-    if source_exec and source_exec != target_exec:
-        history.append({"from_executor": source_exec, "to_executor": target_exec, "cutover_at": now})
-    ledger.update(
-        active_executor={"executor_id": target_exec, "host": host or target_exec.split(":", 1)[0], "runtime_id": runtime_id, "native_session_id": native_session_id, "bound_at": now},
-        has_prior_work=effective_prior, pending_cutover=pending, cutover_history=history[-16:],
-    )
-    return dict(pending)
-
-
-def _mutate_handoff_ledger(
-    runtime_root: Path, *, goal_id: str, agent_id: str | None, operation: str,
-    mutate: Callable[[dict[str, Any], str], tuple[bool, Any]], default: Any = None,
-) -> Any:
+def _handoff_update(
+    runtime_root: Path, *, goal_id: str, agent_id: str | None, event: str, executor_id: str,
+    host: str, runtime_id: str | None, native_session_id: str | None, cutover_at: str | None = None,
+    prior_work: bool | None = None, **facts: Any,
+) -> AbstractContextManager[dict[str, Any] | None]:
+    """Prepare outside the locks. Publish only against the exact input snapshot."""
     from datetime import datetime, timezone
     from ...file_lock import exclusive_file_lock
+    from ..work_items.replan_semantics_codec import project_replan_semantics
 
-    norm_agent = str(agent_id or "").strip()
-    if not goal_id or not norm_agent:
-        return default
-    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=norm_agent)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with exclusive_file_lock(path.with_suffix(".lock"), operation=operation):
-        ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=norm_agent)
-        dirty, result = mutate(ledger, datetime.now(timezone.utc).isoformat())
-        if dirty:
-            _write_handoff_ledger(path, ledger)
-        return result
+    agent = str(agent_id or "").strip()
+    if not goal_id or not agent:
+        return nullcontext(None)
+    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=agent)
+
+    def prepare(ledger: dict[str, Any]) -> dict[str, Any]:
+        observed = prior_work
+        # Collect legacy journal evidence only for a new binding that lacks it.
+        current = ledger.get("active_executor")
+        if (observed is None and ledger.get("has_prior_work") is not True and event != "observe"
+                and (event == "cutover" or not isinstance(current, Mapping) or current.get("executor_id") != executor_id)):
+            observed = _scan_prior_turn_journals(runtime_root, goal_id=goal_id, agent_id=agent)[0]
+        receiver = {"executor_id": executor_id, "host": host, "runtime_id": runtime_id,
+                    "native_session_id": native_session_id, "bound_at": cutover_at or datetime.now(timezone.utc).isoformat()}
+        return project_replan_semantics({
+            "operation": "executor_handoff", "event": event, "ledger": ledger,
+            "receiver": receiver, "prior_work": observed, **facts,
+        })["changes"]
+
+    @contextmanager
+    def commit(snapshot: dict[str, Any], changes: dict[str, Any]) -> Iterator[dict[str, Any] | None]:
+        # A concurrent writer invalidates the entire projection, even an apparent no-op.
+        # Explicit transfer is bound to the preflight, and can hold a session lock.
+        # Return the conflict to that caller instead of projecting again under it.
+        retries = 0 if event == "cutover" else 7
+        for attempt in range(retries + 1):
+            with exclusive_file_lock(path.with_suffix(".lock"), operation=f"executor_handoff_{event}"):
+                current = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent)
+                if current == snapshot:
+                    updated = {**current, **changes}
+                    pending = updated.get("pending_cutover")
+                    yield dict(pending) if isinstance(pending, Mapping) else None
+                    if changes:
+                        _write_handoff_ledger(path, updated)
+                    return
+            if attempt < retries:
+                snapshot, changes = current, prepare(current)
+        raise RuntimeError("executor handoff changed during publication")
+
+    ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent)
+    return commit(ledger, prepare(ledger))
 
 
-def record_executor_cutover(
+def prepare_executor_cutover(
     runtime_root: Path, *, goal_id: str, agent_id: str, to_executor: str, from_executor: str | None = None,
     host: str = "", runtime_id: str | None = None, native_session_id: str | None = None,
     prior_transcript_path: str | Path | None = None, has_prior_work: bool | None = None,
     explicit_replan: bool = False, cutover_at: str | None = None,
-) -> dict[str, Any]:
-    """Durably record an executor handoff in Core so `loopx quota` and `loopx turn` share it."""
-    target_exec = resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=to_executor)
-    source_exec = resolve_turn_executor_id(executor_id=from_executor) if from_executor else ""
+) -> AbstractContextManager[dict[str, Any] | None]:
+    """Stage the projection before the receiver is published, including managed Chat."""
+    return _handoff_update(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, event="cutover", host=host, runtime_id=runtime_id,
+        executor_id=resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=to_executor),
+        source_executor=resolve_turn_executor_id(executor_id=from_executor) if from_executor else "",
+        native_session_id=native_session_id, prior_work=has_prior_work, explicit_replan=explicit_replan,
+        prior_transcript_path=str(Path(prior_transcript_path).resolve()) if prior_transcript_path else None,
+        cutover_at=cutover_at,
+    )
 
-    def _apply(ledger: dict[str, Any], now: str) -> tuple[bool, dict[str, Any]]:
-        prior = ledger.get("active_executor")
-        src = source_exec or (str(prior.get("executor_id") or "") if isinstance(prior, Mapping) else "")
-        return True, _commit_cutover_in_ledger(
-            runtime_root, ledger, goal_id=goal_id, agent_id=agent_id.strip(), source_exec=src, target_exec=target_exec,
-            host=host, runtime_id=runtime_id, native_session_id=native_session_id,
-            prior_transcript_path=prior_transcript_path, has_prior_work=has_prior_work,
-            explicit_replan=explicit_replan, now=cutover_at or now,
-        )
 
-    return _mutate_handoff_ledger(runtime_root, goal_id=goal_id, agent_id=agent_id, operation="executor_handoff_cutover", mutate=_apply, default={})
+def record_executor_cutover(runtime_root: Path, **binding: Any) -> dict[str, Any]:
+    """Record a transfer when no companion publication is needed."""
+    with prepare_executor_cutover(runtime_root, **binding) as pending:
+        return pending or {}
 
 
 def ensure_turn_executor_continuity(
@@ -358,29 +363,12 @@ def ensure_turn_executor_continuity(
     runtime_id: str | None = None, executor_id: str | None = None, native_session_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Detect CLI/daemon executor changes automatically before `loopx turn` resolves Quota."""
-    current_exec = resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=executor_id)
-
-    def _apply(ledger: dict[str, Any], now: str) -> tuple[bool, dict[str, Any] | None]:
-        prior = ledger.get("active_executor")
-        if not isinstance(prior, Mapping) or not prior.get("executor_id"):
-            ledger["active_executor"] = {"executor_id": current_exec, "host": host, "runtime_id": runtime_id, "native_session_id": native_session_id, "bound_at": now}
-            ledger["has_prior_work"] = bool(ledger.get("has_prior_work")) or _scan_prior_turn_journals(runtime_root, goal_id=goal_id, agent_id=str(agent_id).strip())[0]
-            return True, ledger.get("pending_cutover")
-        prior_exec = str(prior.get("executor_id") or "")
-        if prior_exec == current_exec:
-            if native_session_id and prior.get("native_session_id") != native_session_id:
-                ledger["active_executor"] = {**prior, "native_session_id": native_session_id}
-                if isinstance(pending := ledger.get("pending_cutover"), Mapping) and pending.get("to_executor") == current_exec:
-                    ledger["pending_cutover"] = {**pending, "native_session_id": native_session_id}
-                return True, ledger.get("pending_cutover")
-            return False, ledger.get("pending_cutover")
-        return True, _commit_cutover_in_ledger(
-            runtime_root, ledger, goal_id=goal_id, agent_id=str(agent_id).strip(), source_exec=prior_exec,
-            target_exec=current_exec, host=host, runtime_id=runtime_id, native_session_id=native_session_id,
-            prior_transcript_path=None, has_prior_work=None, explicit_replan=False, now=now,
-        )
-
-    return _mutate_handoff_ledger(runtime_root, goal_id=goal_id, agent_id=agent_id, operation="executor_handoff_ensure", mutate=_apply)
+    with _handoff_update(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, event="ensure", host=host, runtime_id=runtime_id,
+        executor_id=resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=executor_id),
+        native_session_id=native_session_id,
+    ) as pending:
+        return pending
 
 
 def observe_turn_executor_activity(
@@ -388,53 +376,30 @@ def observe_turn_executor_activity(
     runtime_id: str | None = None, executor_id: str | None = None, native_session_id: str | None = None,
     work_attempted: bool = False, turn_committed: bool = False, committed_replan: Mapping[str, Any] | None = None,
 ) -> None:
-    """Update Core executor continuity after a Turn attempt; consume handoff duty only on settled commits."""
-    current_exec = resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=executor_id)
-
-    def _apply(ledger: dict[str, Any], now: str) -> tuple[bool, None]:
-        prior = ledger.get("active_executor")
-        pending = ledger.get("pending_cutover")
-        # Only admission or explicit handoff changes owners. A late result
-        # from an earlier executor must not undo a newer cutover.
-        if isinstance(prior, Mapping) and prior.get("executor_id") != current_exec:
-            return False, None
-        dirty = False
-        if not isinstance(prior, Mapping):
-            ledger["active_executor"] = {"executor_id": current_exec, "host": host, "runtime_id": runtime_id, "native_session_id": native_session_id, "bound_at": now}
-            dirty = True
-        if (work_attempted or turn_committed) and ledger.get("has_prior_work") is not True:
-            ledger["has_prior_work"] = dirty = True
-        if not turn_committed or not isinstance(pending, Mapping) or pending.get("to_executor") != current_exec:
-            return dirty, None
-        rev = pending.get("frontier_revision")
-        if pending.get("replan_required") is True and not any(
-            isinstance(item, Mapping) and item.get("kind") == "executor_handoff_replan_required"
-            and item.get("frontier_revision") == rev
-            for item in (committed_replan or {}).get("triggers") or ()
-        ):
-            return dirty, None
-        acked = list(ledger.get("acknowledged_revisions") or [])
-        if isinstance(rev, str) and rev and rev not in acked:
-            acked.append(rev)
-        ledger["acknowledged_revisions"], ledger["pending_cutover"] = acked[-16:], None
-        return True, None
-
-    _mutate_handoff_ledger(runtime_root, goal_id=goal_id, agent_id=agent_id, operation="executor_handoff_observe", mutate=_apply)
+    """Send only the admitted trigger identities, never the full work packet."""
+    with _handoff_update(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, event="observe", host=host, runtime_id=runtime_id,
+        executor_id=resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=executor_id),
+        native_session_id=native_session_id, work_attempted=work_attempted, turn_committed=turn_committed,
+        triggers=[{"kind": item.get("kind"), "frontier_revision": item.get("frontier_revision")}
+                  for item in (committed_replan or {}).get("triggers") or () if isinstance(item, Mapping)],
+    ):
+        pass
 
 
 def pending_executor_handoff_replan_request(runtime_root: Path, *, goal_id: str, agent_id: str | None, unbound: bool) -> dict[str, str] | None:
-    norm_agent = str(agent_id or "").strip()
-    if not unbound or not goal_id or not norm_agent:
+    from ..work_items.replan_semantics_codec import project_replan_semantics
+
+    agent = str(agent_id or "").strip()
+    if not unbound or not goal_id or not agent:
         return None
-    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=norm_agent)
+    path = _handoff_ledger_path(runtime_root, goal_id=goal_id, agent_id=agent)
     if not path.is_file():
         return None
-    ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=norm_agent)
-    pending = ledger.get("pending_cutover")
-    rev = pending.get("frontier_revision") if isinstance(pending, Mapping) and pending.get("replan_required") is True else None
-    if not isinstance(rev, str) or not BARE_SHA256_PATTERN.fullmatch(rev) or rev in (ledger.get("acknowledged_revisions") or ()):
+    ledger = _load_handoff_ledger(path, goal_id=goal_id, agent_id=agent)
+    if ledger["pending_cutover"] is None:
         return None
-    return {"agent_id": norm_agent, "frontier_revision": rev}
+    return project_replan_semantics({"operation": "executor_handoff", "event": "pending", "ledger": ledger})["review"]
 
 
 def has_recorded_executor_transition(runtime_root: Path, *, goal_id: str, agent_id: str, from_host: str, to_host: str) -> bool:
