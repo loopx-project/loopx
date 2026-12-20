@@ -15,6 +15,7 @@ from typing import Mapping, cast
 from urllib.parse import quote, unquote
 import uuid
 
+from ..control_plane.content_digest import BARE_SHA256_PATTERN
 from ..file_lock import write_bytes_atomic, write_json_atomic
 
 STEWARD_UPLOAD_MAX_COUNT = 10
@@ -199,7 +200,7 @@ def _read_upload(store_root: Path, session_id: str, upload_id: str) -> tuple[dic
         public = public_upload(raw, session_id)
         digest = raw.get("sha256")
         target = directory / _blob_name(upload_id, raw["name"])
-        if (not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)
+        if (not isinstance(digest, str) or not BARE_SHA256_PATTERN.fullmatch(digest)
                 or target.is_symlink() or not target.is_file() or target.stat().st_size != raw["size"]):
             raise UploadNotFoundError(upload_id)
         return public, target, digest
