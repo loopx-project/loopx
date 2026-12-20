@@ -9,9 +9,9 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT := Path(__file__).resolve().parents[1]))
 
+from loopx.control_plane.runtime.node_probe import resolve_node_executable
 from loopx.extensions.lark.event_collector import (
     inspect_lark_event_collector,
     install_lark_event_collector,
@@ -49,9 +49,9 @@ with tempfile.TemporaryDirectory(prefix="loopx-lark-collector-") as raw:
     lark_cli = bin_dir / "lark-cli"
     lark_cli.write_text("#!/usr/bin/env node\n", encoding="utf-8")
     lark_cli.chmod(0o755)
-    node = bin_dir / "node"
-    node.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-    node.chmod(0o755)
+    # The bundled Lark extension runs its TypeScript doctor during installation.
+    node = resolve_node_executable()
+    assert node is not None, "Lark requires a real Node runtime"
     config_dir = project / ".loopx" / "config" / "lark"
     config_dir.mkdir(parents=True)
     inbox_config = config_dir / "event-inbox.json"
@@ -151,7 +151,7 @@ with tempfile.TemporaryDirectory(prefix="loopx-lark-collector-") as raw:
         )
         assert preview["status"] == "preview_ready", preview
         assert preview["would_write_service"] is True, preview
-        assert calls == [[str(node), str(lark_cli), "event", "consume", "--help"]], (
+        assert calls == [[node, str(lark_cli), "event", "consume", "--help"]], (
             calls
         )
 
@@ -168,7 +168,7 @@ with tempfile.TemporaryDirectory(prefix="loopx-lark-collector-") as raw:
         plist = home / "Library" / "LaunchAgents" / "loopx-lark-feedback.plist"
         assert plist.is_file(), plist
         plist_text = plist.read_text(encoding="utf-8")
-        assert str(node) in plist_text, plist_text
+        assert node in plist_text, plist_text
         assert str(lark_cli) in plist_text, plist_text
         service_argv = plistlib.loads(plist.read_bytes())["ProgramArguments"]
         assert Path(service_argv[0]).name == "loopx", service_argv
@@ -180,7 +180,7 @@ with tempfile.TemporaryDirectory(prefix="loopx-lark-collector-") as raw:
         assert service_argv[service_argv.index("--lark-cli-executable") + 1] == str(
             lark_cli
         ), service_argv
-        assert service_argv[service_argv.index("--node-executable") + 1] == str(node), (
+        assert service_argv[service_argv.index("--node-executable") + 1] == node, (
             service_argv
         )
         assert "event" not in service_argv and "consume" not in service_argv, (

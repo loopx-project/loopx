@@ -1,5 +1,6 @@
 """Loopback-only exact Task request reads over the existing Todo owner."""
 
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .todo_source import resolve_chat_todo_source
@@ -45,6 +46,63 @@ _PUBLIC_DETAIL_FIELDS = (
 
 
 class TodoDetailRequestMixin:
+    def _todo_handoff(self) -> None:
+        """Expose only the continuation owner's compact read for the original Agent."""
+        from ..agent_registry import registered_agent_ids_for_goal
+        from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+        from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
+        from ..thread_agent_binding import resolve_thread_agent_binding
+
+        if not is_loopback_host(str(self.server.server_address[0])):
+            return self._send_error("Task previews require a loopback server.", status=403)
+        if not self._require_loopback_origin():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        identity = {"goal_id", "agent_id", "goal_instance_id", "session_id"}
+        if (set(query) - identity not in ({"host_surface"}, {"if_session_updated_at"})
+                or not identity <= set(query)
+                or any(len(v) != 1 or (not v[0] and k != "goal_instance_id") for k, v in query.items())):
+            return self._send_error("Select one original Agent session.", status=400)
+        goal, agent, session_id = (query[k][0] for k in ("goal_id", "agent_id", "session_id"))
+        instance = query["goal_instance_id"][0] or None
+
+        def original_source():
+            source = resolve_chat_todo_source(self.server, goal)
+            session = None
+            if "host_surface" in query:
+                binding = resolve_thread_agent_binding(source.goal, host_surface=query["host_surface"][0],
+                                                       thread_id=session_id, exact_surface=True)
+                if (binding["status"] != "bound" or len(binding["matches"]) != 1 or binding["agent_id"] != agent
+                        or binding["thread_id"] != session_id or binding["host_surface"] != query["host_surface"][0]):
+                    raise ValueError("Attached session changed")
+            else:
+                session = self.server.chat_store.load_session(session_id)
+                if (not session or session.get("session_id") != session_id or session.get("status") != "ready"
+                        or session.get("active_turn_id") or session.get("updated_at") != query["if_session_updated_at"][0]):
+                    raise ValueError("Managed session changed")
+            current = registered_managed_session_identity(registry_path=source.registry_path, goal_id=goal,
+                                                         agent_id=agent, session=session)
+            if current["goal_instance_id"] != instance or source.goal.get("goal_instance_id") != instance:
+                raise ValueError("Goal changed")
+            return source
+
+        try:
+            source = original_source()
+            result = effect_runtime_result("coordination.local_authority.todo_continuation", {
+                "action": "inspect", "inspect_claims": True, "runtime_root": str(source.runtime_root),
+                "goal_id": goal, "agent_id": agent, "session_id": session_id,
+                "registered_agents": registered_agent_ids_for_goal(source.goal),
+                "workspace": str(Path(source.goal["repo"]).resolve()),
+            }, timeout=CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS)
+            if (result.get("ok") is not True or result.get("decision_read_from_provider") is not True
+                    or result.get("legacy_fallback_used") is not False or result.get("goal_id") != goal
+                    or result.get("agent_id") != agent or original_source() != source):
+                raise ValueError("Task source changed")
+            return self._send_json({"ok": True, "goal_instance_id": instance,
+                **{k: result[k] for k in ("goal_id", "agent_id", "provider_revision", "claimed_count", "preview")}})
+        except (KeyError, ValueError, RuntimeError, OSError):
+            return self._send_error("Refresh the original Agent session to check its tasks.", status=409)
+
     def _todo_detail(self) -> None:
         if not is_loopback_host(str(self.server.server_address[0])):
             self._send_error("Task requests require a loopback LoopX Chat server.", status=403)

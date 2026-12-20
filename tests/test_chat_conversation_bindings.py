@@ -1477,6 +1477,113 @@ def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(
     assert sum(agent == "codex" for agent in started_agents) == baseline_codex_starts
 
 
+def test_reconciled_flexible_steward_retains_existing_codex_topics_and_same_endpoint_allocation(
+    steward, monkeypatch,  # noqa: F811
+):
+    from test_chat_manager_model_adoption import Adapter, configure
+
+    store, runtime, provider, transport, binding, _, _ = steward
+    bindings = transport.bindings
+    capabilities = [
+        {"agent_id": "antigravity", "available": True, "adapter_kind": "antigravity_ls"},
+        {"agent_id": "codex", "available": True, "adapter_kind": "codex_app_server"},
+    ]
+    monkeypatch.setattr(runtime, "capabilities", lambda: capabilities)
+    orig_start = runtime._start_adapter
+
+    def start_adapter(**kwargs):
+        if kwargs["agent_id"] == "antigravity":
+            adapter = Adapter(1)
+            adapter.current_model_id = (kwargs.get("executor_model") or {}).get("model") or "gemini-4-argon-high"
+            return adapter
+        return orig_start(**kwargs)
+
+    monkeypatch.setattr(runtime, "_start_adapter", start_adapter)
+    monkeypatch.setattr(runtime, "resume_session_queue", lambda **_: None)
+
+    configure(store.root.parent, endpoint="codex", model="gpt-6.1-sol", effort="high", policy="flexible")
+
+    def make_topic_event(thread_id: str, root_name: str, msg_name: str, text: str) -> dict[str, object]:
+        root_ev = provider.event("steward-app", root_name, "Topic root")
+        ev = {
+            **provider.event("steward-app", msg_name, text),
+            "thread_id": thread_id,
+            "root_id": root_ev["message_id"],
+            "parent_id": root_ev["message_id"],
+        }
+        provider.messages[ev["message_id"]].update(
+            thread_id=ev["thread_id"], root_id=ev["root_id"], parent_id=ev["parent_id"],
+        )
+        return ev
+
+    # 1) Same-endpoint flexible open still records flexible_primary_available (never None / user_explicit).
+    same_ep_event = make_topic_event("omt-flex-same-ep", "root-same-ep", "msg-same-ep-1", "Open on codex primary")
+    assert transport.admit("steward-app", same_ep_event)["status"] == "durably_accepted"
+    same_ep_req = transport.core.read_request(identity_ref(binding["provider_ref"], same_ep_event["message_id"]))
+    same_ep_sid = same_ep_req["session_id"]
+    same_ep_session = store.load_session(same_ep_sid)
+    assert same_ep_session["manager_executor_allocation"]["allocation_reason"] == "flexible_primary_available"
+
+    # Seed historical explicit-intent flexible topic and pre-allocation legacy topic on codex.
+    explicit_event = make_topic_event("omt-flex-explicit", "root-explicit", "msg-explicit-1", "Explicit codex topic")
+    assert transport.admit("steward-app", explicit_event)["status"] == "durably_accepted"
+    explicit_sid = transport.core.read_request(
+        identity_ref(binding["provider_ref"], explicit_event["message_id"])
+    )["session_id"]
+    explicit_session = store.load_session(explicit_sid)
+    explicit_session["manager_executor_allocation"] = {
+        **explicit_session["manager_executor_allocation"],
+        "allocation_reason": "user_explicit",
+        "executor_endpoint_source": "explicit_user_intent",
+    }
+    store._session_path(explicit_sid).write_text(json.dumps(explicit_session))
+
+    legacy_event = make_topic_event("omt-flex-legacy", "root-legacy", "msg-legacy-1", "Legacy codex topic")
+    assert transport.admit("steward-app", legacy_event)["status"] == "durably_accepted"
+    legacy_sid = transport.core.read_request(
+        identity_ref(binding["provider_ref"], legacy_event["message_id"])
+    )["session_id"]
+    legacy_session = store.load_session(legacy_sid)
+    legacy_session.pop("manager_executor_allocation", None)
+    store._session_path(legacy_sid).write_text(json.dumps(legacy_session))
+
+    # 2) Reconcile binding executor_endpoint_id to antigravity under flexible policy.
+    configure(store.root.parent, endpoint="antigravity", model="gemini-4-argon-high", effort="high", policy="flexible")
+    current = bindings.read()
+    bindings.path.write_text(json.dumps({
+        **current,
+        "bindings": [
+            {**row, "executor_endpoint_id": "antigravity"} if row["binding_id"] == binding["binding_id"] else row
+            for row in current["bindings"]
+        ],
+    }))
+
+    # 3) Local session discovery and follow-up replies in all three codex topics succeed without command rejection.
+    discovered_ids = {row["session_id"] for row in bindings.local_sessions(binding["binding_id"])}
+    assert {same_ep_sid, explicit_sid, legacy_sid}.issubset(discovered_ids)
+
+    for thread_id, root_name, msg_name, expected_sid in [
+        ("omt-flex-same-ep", "root-same-ep", "msg-same-ep-2", same_ep_sid),
+        ("omt-flex-explicit", "root-explicit", "msg-explicit-2", explicit_sid),
+        ("omt-flex-legacy", "root-legacy", "msg-legacy-2", legacy_sid),
+    ]:
+        root_msg = next(m for m in provider.messages.values() if m.get("thread_id") == thread_id)
+        follow = {
+            **provider.event("steward-app", msg_name, "Follow up after flexible reconciliation"),
+            "thread_id": thread_id,
+            "root_id": root_msg["root_id"],
+            "parent_id": root_msg["root_id"],
+        }
+        provider.messages[follow["message_id"]].update(
+            thread_id=thread_id, root_id=root_msg["root_id"], parent_id=root_msg["root_id"],
+        )
+        admitted_follow = transport.admit("steward-app", follow)
+        assert admitted_follow["status"] == "durably_accepted", admitted_follow
+        follow_req = transport.core.read_request(identity_ref(binding["provider_ref"], follow["message_id"]))
+        assert follow_req["status"] == "accepted"
+        assert follow_req["session_id"] == expected_sid
+
+
 
 def test_app_steward_discovery_grant_and_close_races(steward, monkeypatch):  # noqa: F811
     import threading
@@ -2559,10 +2666,16 @@ def private_lobby_tail(steward):  # noqa: F811
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def read(known=None, status=200, *, opening=None):
+    def read(known=None, status=200, *, opening=None, message=None, target=False):
         headers = {"X-LoopX-If-Manager-Tail": known} if known else {}
         with closing(http.client.HTTPConnection(*server.server_address, timeout=15)) as connection:
-            if opening is None:
+            if target:
+                connection.request("GET", "/api/chat/app-steward")
+            elif message is not None:
+                connection.request("POST", f"/api/chat/sessions/{sid}/turns", json.dumps({
+                    "message": message, "client_turn_id": "local-steward-turn",
+                }), headers)
+            elif opening is None:
                 connection.request("GET", f"/api/chat/sessions/{sid}?message_order=tail&message_limit=30", headers=headers)
             else:
                 if opening:
@@ -2570,7 +2683,7 @@ def private_lobby_tail(steward):  # noqa: F811
                 connection.request("POST", "/api/chat/sessions", json.dumps({"context_kind": "manager"}), headers)
             response = connection.getresponse()
             payload = json.loads(response.read())
-            assert response.status == status
+            assert response.status == status, payload
             return payload
 
     try:
@@ -2579,6 +2692,81 @@ def private_lobby_tail(steward):  # noqa: F811
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_private_lobby_without_transport_follows_local_grant(private_lobby_tail, steward, monkeypatch):  # noqa: F811
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from loopx.capabilities.native_chat.transports import install_conversation_transports
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    _, runtime, *_ = steward
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    unavailable = Mock(side_effect=ValueError("no transport installed"))
+    server = SimpleNamespace(chat_store=store, runtime_controller=runtime)
+    install_conversation_transports(server, observe_default=unavailable, factories=())
+    local = runtime.project_contexts.conversation_bindings
+    monkeypatch.setattr(runtime, "manager_scope_resolver", local.steward_scope)
+    assert read(target=True) == {"ok": True, "binding_id": binding_id, "session_id": sid}
+    assert read(opening=True)["session_id"] == sid
+    submitted = read(status=202, message="Continue the chapter")
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=15)
+    assert turn["status"] == "completed"
+    assert read(opening=True)["history"]["messages"][-1]["text"] == turn["response"]["message"]
+
+    local.disconnect(binding_id, expected_revision=local.read()["revision"])
+    for rejected in (read(target=True, status=409), read(opening=True, status=409)):
+        assert rejected["error_code"] == "wrong_manager_session"
+        assert "session_id" not in rejected and "history" not in rejected
+    assert len(store.list_sessions()) == 1
+    unavailable.assert_not_called()
+
+
+def test_offline_selected_steward_continues_and_syncs_once(private_lobby_tail, steward, monkeypatch):  # noqa: F811
+    from unittest.mock import Mock
+    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    _, runtime, provider, transport, _, capture, _ = steward
+    original = store.load_session(sid)
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    transport.reconcile()
+    before = list(provider.writes)
+    message = "Summarize the same chapter offline"
+    with monkeypatch.context() as offline:
+        unavailable = Mock(side_effect=ValueError("provider offline"))
+        offline.setattr(bindings, "observe", unavailable)
+        assert read(opening=True)["session_id"] == sid
+        submitted = read(status=202, message=message)
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=15)
+        assert turn["status"] == "completed", turn.get("error")
+        answer = turn["response"]["message"]
+        history = read(opening=True)["history"]["messages"]
+        assert [entry["text"] for entry in history][-2:] == [message, answer]
+        unavailable.assert_not_called()
+        transport._web_projection_scan_at = 0
+        transport.reconcile()
+        assert unavailable.called
+        assert provider.writes == before
+    resumed = store.load_session(sid)
+    for field in ("channel_id", "steward_context", "agent_id", "manager_runtime_profile",
+                  "manager_runtime_sandbox", "upstream_thread_id"):
+        assert resumed[field] == original[field]
+    requests = capture.read_bytes()
+    restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
+                                         runner=provider, cli_bin="lark-cli")
+    with monkeypatch.context() as switched:
+        switched.setitem(provider.profile_apps, "steward-app", "cli_replaced_app")
+        restarted.reconcile()
+        assert provider.writes == before
+    for _ in range(3):
+        restarted.reconcile()
+    sent = provider.writes[len(before):]
+    assert [profile for profile, _ in sent] == ["steward-app", "steward-app"]
+    assert message in sent[0][1] and answer in sent[1][1]
+    assert capture.read_bytes() == requests
+    assert len(store.list_sessions()) == 1
+    assert read(opening=True)["session_id"] == sid
 
 
 def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lobby_tail, monkeypatch):
@@ -2606,8 +2794,11 @@ def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lo
     assert changed["manager_tail"] != marker
     assert changed["messages"][-1]["text"] == "Chapter reviewed"
     with monkeypatch.context() as patch:
-        observe = bindings.observe
-        patch.setattr(bindings, "observe", lambda profile: {**observe(profile), "operator_ref": "f" * 24})
+        grant = bindings.read()
+        for row in grant["bindings"]:
+            if row["binding_id"] == binding_id:
+                row["operator_ref"] = "f" * 24
+        patch.setattr(bindings, "read", lambda: grant)
         assert "manager_tail" not in read()
     with monkeypatch.context() as patch:
         selected = bindings.app_steward_session()
@@ -2677,18 +2868,16 @@ def test_private_steward_open_can_include_one_verified_tail(private_lobby_tail, 
     monkeypatch.setattr(bindings, "observe", provider)
     opened = read(opening=True)
     assert opened["session_id"] == sid and opened["resumed"] is True
-    assert provider.call_count == 1
     page = opened["history"]
     assert [m["text"] for m in page["messages"]] == [f"Chapter {i}" for i in range(2, 32)]
     assert read(page["manager_tail"])["unchanged_manager_tail"] == page["manager_tail"]
-    assert provider.call_count == 1
     assert page == read()
-    assert provider.call_count == 2
     assert "history" not in read(opening=False)
-    assert provider.call_count == 3
     provider.side_effect = ValueError("provider offline")
-    assert "history" not in read(opening=True, status=400)
-    assert provider.call_count == 4
+    assert read(opening=True)["history"] == page
+    provider.assert_not_called()
+    with pytest.raises(ValueError, match="provider offline"):
+        bindings.local_sessions(binding_id)
 
 
 @pytest.mark.parametrize("action", ["disconnect", "reselect", "wrong-channel"])

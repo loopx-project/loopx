@@ -1,3 +1,4 @@
+import type { LarkBotEventConflict } from '@loopx/lark';
 import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
@@ -1052,6 +1053,9 @@ export interface Schedule {
   description: string;
   nextRunAt: string | null;
   lastRun: ScheduleRun | null;
+  /** A later skip may be the latest receipt while a previous run is still active. */
+  activeRun?: ScheduleRun | null;
+  reachedLimit?: 'maxRuns' | 'endAt' | null;
   /** Why this cannot run as-is: a broken expression, a gone agent, a gone thread. */
   problem: string | null;
   createdAt: string;
@@ -1220,12 +1224,27 @@ export interface PersonalPlan {
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string }
 export interface LarkChannelSettings {
-  enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
-  intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
+  enabled: boolean;
+  profile?: string;
+  people: Array<{ id: string; name: string; role?: string }>;
+  chats: Array<{ id: string; name: string }>;
+  intervalMin: number;
+  workHours?: { start: number; end: number; timeZone: string };
   /** Missing on older hubs: the configured event list is unknown. */
   events?: string[];
 }
-export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number }
+export interface LarkChannelStatus {
+  cli: boolean;
+  realtime?: LarkRealtime;
+  topicErrors?: Array<{ ref: string; error: string }>;
+  loggedIn: boolean;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastError: string | null;
+  lastSignals: number;
+}
 export type LarkRealtime = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
 export interface SignalSource {
   type: string;
@@ -1290,6 +1309,7 @@ export interface PushSettings {
   enabled: boolean;
   recipient: string;
   baseUrl: string;
+  profile?: string;
   waiting: boolean;
   failure: boolean;
   notice: boolean;
@@ -1297,7 +1317,7 @@ export interface PushSettings {
   quietHours?: PushQuietHours;
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; profile?: string | null; records: PushRecord[]; dropped: number }
 /** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
 export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
 export interface PushHeldList { held: PushHeld[]; count: number }
@@ -1312,6 +1332,8 @@ export interface FeishuStatus {
   configured: boolean;
   botReady: boolean;
   realtime: FeishuRealtime;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
   /** Why the channel is not ready, when it is not: `cli_missing` or `bot_not_ready`. */
   reason: string | null;
   /** The open_id of whoever messaged the bot while no owner was bound: offered as the owner to confirm. */

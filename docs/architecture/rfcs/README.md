@@ -395,8 +395,10 @@ Paired diffs do not certify translation accuracy.
 
 - [Goal-scoped Capability Portfolio and Connector Lifecycle v0](goal-scoped-capability-portfolio-v0.md)
   ([中文版](goal-scoped-capability-portfolio-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal; catalog, Agent-context hooks and connector
-    inventory are prerequisites rather than a shipped portfolio.
+  - **Delivery on `main`:** Read-only inspection and bounded advice are available.
+    The [proposed journey](goal-scoped-capability-portfolio-v0.md#how-an-agent-finds-another-way-to-meet-a-requirement)
+    covers method discovery and changing responsibilities across managed Turn
+    and attached quota.
   - **Current boundary:** Existing Goal enablement activates supported capability
     behavior without a second Portfolio opt-in. Direct work needs no DAG or
     adoption record; material dependencies use bounded composition. Policy stays

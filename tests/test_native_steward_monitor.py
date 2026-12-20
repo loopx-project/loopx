@@ -1104,6 +1104,7 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
     assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
     assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
     assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert "requires_parent_approval" not in healed_goal["coordination"]
     assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
     assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
     health = managed.health(binding["binding_id"])

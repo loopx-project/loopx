@@ -1,3 +1,4 @@
+import { loopDefault, type LoopSettings } from './launch';
 import { t } from '../i18n';
 import { callBridge } from './lark-bridge';
 import { applyMachineNamespace } from './manager';
@@ -111,11 +112,12 @@ export async function readStewardModel(token: string | undefined, hostId: string
     namespace_catalog?: { namespaces?: { namespace: string; configuration_template: StewardDefaults }[] };
     status?: string;
     capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] };
-  }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+  } & LoopSettings>(token, '/api/chat/machine-configuration', { signal }, hostId);
   const stored = data.machine_configuration?.namespaces?.steward_executor;
   const config = stored ?? data.namespace_catalog?.namespaces?.find(row => row.namespace === 'steward_executor')?.configuration_template;
   if (!data.revision || data.status === 'invalid' || !config?.executor_endpoint) throw new Error(t('loopx.bridge.modelStale'));
-  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data) };
+  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data),
+    ...(hostId ? {} : { loop: loopDefault(data) }) };
 }
 
 export async function saveStewardModel(
@@ -123,6 +125,7 @@ export async function saveStewardModel(
   source: Awaited<ReturnType<typeof readStewardModel>>,
   choice: ModelChoice,
   policy?: { selection_policy?: string; eligible_endpoints?: string[] },
+  signal?: AbortSignal,
 ) {
   const { config, hostId } = source;
   const { endpoint, model, effort } = choice;
@@ -140,9 +143,10 @@ export async function saveStewardModel(
       next.eligible_endpoints = [...requestedPolicy.eligible_endpoints];
     }
   }
-  const transaction = await applyMachineNamespace(token, 'steward_executor', next, undefined, source);
+  const transaction = await applyMachineNamespace(token, 'steward_executor', next, signal, source);
   if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
-  const after = await readStewardModel(token, hostId);
+  signal?.throwIfAborted();
+  const after = await readStewardModel(token, hostId, signal);
   if (!after.stored || after.config.executor_endpoint !== endpoint || after.config.executor_model !== model
       || after.config.executor_reasoning_effort !== effort) throw new Error(t('loopx.bridge.modelStale'));
   // Verify the policy and pool too: a write that landed between apply and this

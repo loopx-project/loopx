@@ -22,9 +22,9 @@ def _render_digest(payload: dict) -> str:
         return json.dumps(payload, indent=2, ensure_ascii=False)
     lines: list[str] = []
     lines.append("# Handoff Context")
-    source = payload.get("claimed_by", "unknown")
+    claimant = payload.get("claimed_by") or "unclaimed"
     note_state = payload.get("note_state", "missing")
-    lines.append(f"Source: {source} | Status: {note_state}")
+    lines.append(f"Current claimant: {claimant} | Note: {note_state}")
     lines.append(f"Can adopt: {'yes' if payload.get('can_adopt') else 'no'}")
     execution = payload.get("execution_authority")
     if isinstance(execution, dict) and execution.get("allowed") is False:
@@ -75,7 +75,7 @@ def _render_digest(payload: dict) -> str:
                 lines.append(f"- {ref}")
             lines.append("")
     else:
-        lines.append("No continuation note present.")
+        lines.append("No current continuation note.")
         lines.append("")
     # Availability
     availability = payload.get("availability")
@@ -105,7 +105,7 @@ def register_todo_continuation(
     # with a 'digest' choice. We add it manually below.
     parser.add_argument("action", choices=["prepare", "inspect", "adopt", "restore"])
     parser.add_argument("--goal-id")
-    parser.add_argument("--todo-id")
+    parser.add_argument("--todo-id", action="append", help="Select exactly one Todo for prepare, inspect or adopt.")
     parser.add_argument("--agent-id")
     parser.add_argument("--session-id", help="Current host session identifier; provenance, not authorization.")
     parser.add_argument("--input", help="restore only: producer output file, or - for stdin.")
@@ -140,6 +140,8 @@ def handle_todo_continuation(
             raise ValueError("--input/--input-format are only valid for restore")
         if not all((args.goal_id, args.todo_id, args.agent_id, args.session_id)):
             raise ValueError("prepare/inspect/adopt require --goal-id, --todo-id, --agent-id and --session-id")
+        if len(args.todo_id) != 1 or not args.todo_id[0]:
+            raise ValueError("Select exactly one --todo-id for this handoff")
         if args.action != "inspect" and (not args.operation_id or not args.expected_revision):
             raise ValueError("prepare/adopt require --operation-id and --expected-revision; reuse both on retry")
         if args.action != "prepare" and (args.rationale or args.source_ref):
@@ -154,7 +156,7 @@ def handle_todo_continuation(
         request = {
             "runtime_root": str(root),
             "goal_id": args.goal_id,
-            "todo_id": args.todo_id,
+            "todo_id": args.todo_id[0],
             "agent_id": args.agent_id,
             "registered_agents": registered_agent_ids_from_registry(registry_path, args.goal_id),
             "action": args.action,

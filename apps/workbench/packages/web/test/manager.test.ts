@@ -232,6 +232,7 @@ test('parseManagerActiveTurn parses active_turn and session.active_turn_id while
 test('readManagerSessionSnapshot, openManagerSession and switchManagerAgent surface activeTurn alongside messages', async t => {
   t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return Response.json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       return new Response(JSON.stringify({ session_id: 'mgr-1' }));
     }

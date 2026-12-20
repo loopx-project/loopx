@@ -146,9 +146,6 @@ def steward_followup_context(
     return payload
 
 
-_GITHUB_PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
-
-
 def _receipt_subjects(
     requests: object, receipts: Sequence[Mapping[str, object]],
 ) -> list[dict[str, object] | None]:
@@ -162,6 +159,8 @@ def _receipt_subjects(
     rows = [requests] if isinstance(requests, Mapping) else requests
     if not isinstance(rows, list) or len(rows) != len(receipts):
         return [None] * len(receipts)
+    from ..issue_fix.github_public import GITHUB_PULL_URL
+
     subjects: list[dict[str, object] | None] = []
     for request, receipt in zip(rows, receipts):
         request_row = as_mapping(request)
@@ -172,7 +171,7 @@ def _receipt_subjects(
         raw_inputs = brief.get("inputs")
         inputs = [item for item in raw_inputs if isinstance(item, str)] if isinstance(raw_inputs, list) else []
         text = " ".join([as_str(brief.get("purpose")), as_str(brief.get("context")), *inputs])
-        pull_requests = list(dict.fromkeys(_GITHUB_PR_URL.findall(text)))[:8]
+        pull_requests = list(dict.fromkeys(m.group() for m in GITHUB_PULL_URL.finditer(text)))[:8]
         subject: dict[str, object] = {}
         if purpose:
             subject["purpose"] = purpose[:160]

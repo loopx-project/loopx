@@ -15,6 +15,11 @@ from ...control_plane.runtime.effect_client_errors import (
     EffectRuntimeResponseAmbiguous,
     EffectRuntimeTransientIOError,
 )
+from ...control_plane.turn_driver.host_candidate import (
+    append_bounded_ellipsis as append_bounded_ellipsis,
+    split_bounded_evidence_items as split_bounded_evidence_items,
+    split_evidence_text_chunks as split_evidence_text_chunks,
+)
 from ...control_plane.turn_driver.transaction import (
     LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
     LOOPX_TURN_RECEIPT_VALIDATION_SCHEMA_VERSION,
@@ -111,6 +116,10 @@ class MonitorRestartCarrier(TypedDict, total=False):
 
 class StewardStoreProtocol(Protocol):
     """Chat turn/session persistence surface consumed by StewardTurnHost."""
+
+    def load_unconsumed_initial_input(self, session_id: str) -> dict[str, object] | None: ...
+
+    def mark_initial_input_consumed(self, session_id: str, turn_id: str) -> None: ...
 
     def list_sessions(self) -> list[dict[str, object]]: ...
 
@@ -642,237 +651,6 @@ def normalize_report_kernel_candidate(candidate: Mapping[str, object]) -> dict[s
         normalized["delivery_batch_scale"] = "multi_surface"
     if normalized.get("delivery_outcome") == DeliveryOutcome.SURFACE_ONLY.value:
         normalized["delivery_outcome"] = DeliveryOutcome.OUTCOME_PROGRESS.value
-    return normalized
-
-
-def split_evidence_text_chunks(text: str, max_item_chars: int) -> list[str]:
-    """Split a single normalized evidence string cleanly at natural boundaries."""
-    if len(text) <= max_item_chars:
-        return [text]
-    chunks: list[str] = []
-    rest = text
-    delimiters = ("; ", ". ", "；", "。", ", ", "，", " ")
-    while len(rest) > max_item_chars:
-        split_at = -1
-        matched_delim = ""
-        for delim in delimiters:
-            pos = rest.rfind(delim, 1, max_item_chars)
-            if pos > 0:
-                split_at = pos
-                matched_delim = delim
-                break
-        if split_at <= 0:
-            chunks.append(rest[:max_item_chars])
-            rest = rest[max_item_chars:].lstrip()
-        elif matched_delim in ("；", "。", "，"):
-            end = min(split_at + len(matched_delim), max_item_chars)
-            chunks.append(rest[:end].strip())
-            rest = rest[end:].lstrip()
-        else:
-            head = rest[:split_at].rstrip()
-            if matched_delim == ". " and len(head) + 1 <= max_item_chars:
-                head += "."
-            chunks.append(head)
-            rest = rest[split_at + len(matched_delim) :].lstrip()
-    if rest:
-        chunks.append(rest)
-    return [chunk for chunk in chunks if chunk]
-
-
-def append_bounded_ellipsis(text: str, limit: int) -> str:
-    """Append '...' to text while respecting the exact character cap."""
-    if limit <= 0:
-        return ""
-    if limit <= 3:
-        return text[:limit]
-    if len(text) + 3 <= limit and not text.endswith("..."):
-        return text + "..."
-    trimmed = text[: max(1, limit - 3)].rstrip()
-    return (trimmed or text[: max(1, limit - 3)]) + "..."
-
-
-def _prepare_public_safe_evidence_chunks(
-    raw: object,
-    *,
-    field: str,
-    max_items: int,
-    max_item_chars: int,
-) -> tuple[list[str], list[str]] | None:
-    """Validate public safety across all raw items before any splitting or clipping."""
-    from ...authority import validate_public_safe_text
-
-    if not isinstance(raw, list) or not raw:
-        return None
-    items = cast(list[object], raw)
-    if not all(isinstance(item, str) and bool(item.strip()) for item in items):
-        return None
-    normalized_items: list[str] = []
-    for index, item in enumerate(items):
-        cleaned = " ".join(cast(str, item).split()).strip()
-        if not cleaned:
-            return None
-        try:
-            validate_public_safe_text(f"host_result.{field}[{index}]", cleaned)
-        except ValueError:
-            return None
-        normalized_items.append(cleaned)
-    chunks: list[str] = []
-    for cleaned in normalized_items:
-        chunks.extend(split_evidence_text_chunks(cleaned, max_item_chars))
-    if len(chunks) > max_items:
-        merged: list[str] = []
-        for chunk in chunks:
-            if merged and len(merged[-1]) + 2 + len(chunk) <= max_item_chars:
-                merged[-1] = f"{merged[-1]}; {chunk}"
-            else:
-                merged.append(chunk)
-        chunks = merged
-    return normalized_items, chunks
-
-
-def _bound_evidence_chunks(
-    chunks: list[str],
-    *,
-    max_items: int,
-    max_item_chars: int,
-    max_total_chars: int,
-    recovery_sha256: str | None = None,
-) -> list[str]:
-    clipped = len(chunks) > max_items or sum(len(c) for c in chunks[:max_items]) > max_total_chars
-    if not clipped:
-        return list(chunks)
-    candidates = chunks[:max_items]
-    if recovery_sha256 and re.fullmatch(r"[a-f0-9]{64}", recovery_sha256):
-        suffix = f"... (sha256:{recovery_sha256})"
-        if len(suffix) < max_item_chars and len(suffix) < max_total_chars:
-            text_budget = max_total_chars - len(suffix)
-            tail_cap = max_item_chars - len(suffix)
-            bounded_with_digest: list[str] = []
-            used = 0
-            for chunk in candidates:
-                remaining = text_budget - used
-                if remaining <= 0:
-                    break
-                if len(chunk) > remaining or len(chunk) > max_item_chars:
-                    prefix_len = min(tail_cap, remaining)
-                    prefix = chunk[: max(1, prefix_len)].rstrip() or chunk[: max(1, prefix_len)]
-                    if len(prefix) <= remaining:
-                        bounded_with_digest.append(prefix + suffix)
-                        return bounded_with_digest
-                    break
-                bounded_with_digest.append(chunk)
-                used += len(chunk)
-            if bounded_with_digest:
-                last = bounded_with_digest[-1]
-                if len(last) + len(suffix) <= max_item_chars and used + len(suffix) <= max_total_chars:
-                    bounded_with_digest[-1] = last.rstrip() + suffix
-                else:
-                    trimmed = last[: max(1, tail_cap)].rstrip() or last[: max(1, tail_cap)]
-                    bounded_with_digest[-1] = trimmed + suffix
-                return bounded_with_digest
-            first = candidates[0]
-            trimmed = first[: max(1, min(tail_cap, text_budget))].rstrip() or first[:1]
-            return [trimmed + suffix]
-    bounded: list[str] = []
-    used = 0
-    for chunk in candidates:
-        remaining = max_total_chars - used
-        if remaining <= 0:
-            break
-        if len(chunk) > remaining or len(chunk) > max_item_chars:
-            cap = min(max_item_chars, remaining)
-            bounded.append(append_bounded_ellipsis(chunk, cap))
-            used += len(bounded[-1])
-            break
-        bounded.append(chunk)
-        used += len(chunk)
-    if bounded and not bounded[-1].endswith("..."):
-        room = min(max_item_chars, len(bounded[-1]) + (max_total_chars - used))
-        bounded[-1] = append_bounded_ellipsis(bounded[-1], room)
-    return bounded
-
-
-def split_bounded_evidence_items(
-    raw: object,
-    *,
-    field: str = "evidence",
-    recovery_sha256: str | None = None,
-    max_items: int = 8,
-    max_item_chars: int = 240,
-    max_total_chars: int = 1_200,
-) -> object:
-    """Split over-long evidence strings without masking invalid shapes or private text."""
-    prepared = _prepare_public_safe_evidence_chunks(
-        raw, field=field, max_items=max_items, max_item_chars=max_item_chars,
-    )
-    if prepared is None:
-        return raw
-    _, chunks = prepared
-    return _bound_evidence_chunks(
-        chunks,
-        max_items=max_items,
-        max_item_chars=max_item_chars,
-        max_total_chars=max_total_chars,
-        recovery_sha256=recovery_sha256,
-    )
-
-
-_MATERIAL_EVIDENCE_RESULT_KINDS = frozenset({
-    LoopXTurnResultKind.VALIDATED_PROGRESS.value,
-    LoopXTurnResultKind.VALIDATED_COMPLETION.value,
-    LoopXTurnResultKind.REPLAN_REQUIRED.value,
-})
-
-
-def normalize_managed_turn_evidence_candidate(
-    candidate: Mapping[str, object],
-    *,
-    turn_key: str = "",
-    runtime_root_resolver: Callable[[], Path | None] | None = None,
-    max_items: int = 8,
-    max_item_chars: int = 240,
-    max_total_chars: int = 1_200,
-) -> dict[str, object]:
-    """Split over-240-char evidence items and pin >1,200-char overflow privately by SHA-256."""
-    normalized = dict(candidate)
-    if normalized.get("result_kind") not in _MATERIAL_EVIDENCE_RESULT_KINDS:
-        return normalized
-    prepared_by_field: dict[str, tuple[list[str], list[str]]] = {}
-    overflow_fields: dict[str, list[str]] = {}
-    for field in ("work_evidence", "validation_evidence"):
-        if field not in normalized:
-            continue
-        prepared = _prepare_public_safe_evidence_chunks(
-            normalized[field], field=field, max_items=max_items, max_item_chars=max_item_chars,
-        )
-        if prepared is None:
-            continue
-        normalized_items, chunks = prepared
-        prepared_by_field[field] = (normalized_items, chunks)
-        if len(chunks) > max_items or sum(len(c) for c in chunks[:max_items]) > max_total_chars:
-            overflow_fields[field] = normalized_items
-    recovery_sha256: str | None = None
-    if overflow_fields and runtime_root_resolver is not None:
-        runtime_root = runtime_root_resolver()
-        if runtime_root is not None:
-            from ...cli_commands.context_machine import capture_context_recovery
-
-            captured = capture_context_recovery(
-                {"turn_key": turn_key, "evidence": overflow_fields},
-                runtime_root=runtime_root,
-                index_and_select=False,
-            )
-            digest = captured.get("sha256")
-            if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
-                recovery_sha256 = digest
-    for field, (_, chunks) in prepared_by_field.items():
-        normalized[field] = _bound_evidence_chunks(
-            chunks,
-            max_items=max_items,
-            max_item_chars=max_item_chars,
-            max_total_chars=max_total_chars,
-            recovery_sha256=recovery_sha256 if field in overflow_fields else None,
-        )
     return normalized
 
 

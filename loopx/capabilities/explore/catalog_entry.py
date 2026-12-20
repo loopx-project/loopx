@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 
+_TURN_CONTEXT = "loopx explore turn-context --goal-id <goal-id> --agent-id <agent-id>"
+_READ_CONTEXT = "read-only; no evidence, claim, lease, worker or quota writes"
+
 EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
     "id": "explore",
     "origin": "builtin",
@@ -25,14 +28,27 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
     "entry_command": "loopx explore summary --goal-id <goal-id> --format json",
     "commands": [
         {
+            "command": "loopx capability inspect --goal-id <goal-id> --setting explore_harness --format json",
+            "purpose": "Check the Goal's effective Explore mode, source and revision before choosing a route.",
+            "write_boundary": "read-only, no execution authority",
+        },
+        {
             "command": "loopx configure-goal --goal-id <goal-id> --explore-mode planning",
             "purpose": "Preview evidence-and-planning mode; use evidence for graph only or off to disable.",
             "write_boundary": "preview only; --execute applies configuration without granting spawn authority",
         },
         {
-            "command": "loopx explore turn-context --goal-id <goal-id> --agent-id <agent-id> --format json",
+            "command": f"{_TURN_CONTEXT} --format json",
             "purpose": "Read the bounded context requested by the enabled turn-start hook.",
-            "write_boundary": "read-only; no evidence, claim, lease, worker or quota writes",
+            "write_boundary": _READ_CONTEXT,
+        },
+        {
+            "command": f"{_TURN_CONTEXT} --todo-id <todo-id> --result-limit 1 --format json",
+            "purpose": (
+                "With Explore evidence enabled, read one result, prioritizing questions linked to an open task "
+                "available to you. Check applicability and follow graph.result_page.next_command for more."
+            ),
+            "write_boundary": _READ_CONTEXT,
         },
         {
             "command": "loopx explore finding --goal-id <goal-id> --title <finding> --evidence-ref <ref> --format json",

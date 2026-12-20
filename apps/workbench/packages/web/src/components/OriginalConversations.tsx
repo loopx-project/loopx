@@ -1,3 +1,4 @@
+import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -48,7 +49,8 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
-import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
+import { permissionLabel } from './HandoffPicker';
+import { ManagedExecutorHandoff, ManagedPermissionButton } from './ManagedExecutorHandoff';
 import { IconChevron, IconCheck, IconCheckCircle } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -395,7 +397,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -930,7 +932,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid());
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,
@@ -970,7 +972,6 @@ function AgentConversations({
       }
       setControl(prev => ({
         canPrepare: prev?.canPrepare,
-        messageReadOnly: prev?.messageReadOnly,
         available: prev?.available ?? updated.available,
         reason: prev?.reason ?? updated.reason,
         continueGoal: updated.continueGoal,
@@ -1157,11 +1158,14 @@ function AgentConversations({
         key={JSON.stringify([selected.sessionId, access?.operatorLinkId])}
         operatorLinkId={access?.operatorLinkId}
         token={token}
-        target={selected}
+        target={currentRoute ?? selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
         steeringImages={view.steeringImages}
-        messageReadOnly={control?.messageReadOnly}
+        permissionControl={canManage && active && token && currentRoute?.requiredMode &&
+          <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
+            onPending={setHandoffPending} running={!!activeTurn} blocked={controlBusy || refreshError}
+            onRead={row => { setObserved(row); select(row); setControl(null); }} />}
         onHistory={messages => {
           setRefreshError(false);
           setView({ ...view, messages, historyPage: null, gap: null, expandedOlder: false });
@@ -1301,7 +1305,8 @@ function AgentConversations({
           <div><span>{t('statusPanel.sessionId')}</span><small>{selected.sessionId}</small></div>
           <div><span>{t('loopx.goal.model')}</span>{observed?.modelId ?? selected.modelId ?? t('common.unknown')}</div>
           <div><span>{t('loopx.goal.effort')}</span>{observed?.effort ?? selected.effort ?? t('common.unknown')}</div>
-          <div><span>{t('statusPanel.permission')}</span>{observed?.unrestricted
+          <div><span>{t('statusPanel.permission')}</span>{observed?.executorId === 'codex' && observed.requiredMode
+            ? permissionLabel(observed.requiredMode) : observed?.unrestricted
             ? observed.unrestricted.confirmed && !refreshError ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')
             : t('common.unknown')}</div>
           {canManage && <div><span>{t('loopx.original.subscription')}</span>

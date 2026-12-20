@@ -6,6 +6,7 @@ import {
   fetchLarkBridgeSnapshot,
   isBridgeListenerLive,
   isStandardStewardMonitor,
+  resolveAppSteward,
   resolveBoundStewardGoalId,
   summarizeStewardMonitorSchedule,
   type LarkBridgeSnapshot,
@@ -43,6 +44,29 @@ function tierBadgeText(tier: StewardGovernanceTier): string {
     case 'observed':
       return t('loopx.ledger.tier.observed');
   }
+}
+
+/** Optional delivery diagnostics never gate the conversation. A parent read
+ * (including a pending or failed read) supersedes standalone discovery. */
+export function useStewardBridge(token: string | undefined, goalCount: number, enabled: boolean) {
+  const [result, setResult] = useState<{
+    token: string | undefined; goalCount: number; snap: LarkBridgeSnapshot;
+  } | null>(null);
+  useEffect(() => {
+    setResult(null);
+    if (!enabled) return;
+    const controller = new AbortController();
+    void fetchLarkBridgeSnapshot(token, controller.signal).then(
+      snap => { if (!controller.signal.aborted) setResult({ token, goalCount, snap }); },
+      () => { /* Keep diagnostics unavailable without selecting another steward. */ },
+    );
+    return () => controller.abort();
+  }, [enabled, token, goalCount]);
+  return enabled && result && result.token === token && result.goalCount === goalCount ? result.snap : null;
+}
+
+export function hasStewardBridge(snap: LarkBridgeSnapshot | null): snap is LarkBridgeSnapshot {
+  return !!snap && (snap.connections.length > 0 || snap.goalConnections.length > 0 || snap.stopRecoveries.length > 0);
 }
 
 /** The steward reads and manages Goals, supervised tasks, and local sessions in one unified ledger view. */
@@ -101,31 +125,14 @@ export function StewardOverview({
   const [expandedGoalId, setExpandedGoalId] = useState(focusedGoal?.goalId ?? null);
   const [tierFilter, setTierFilter] = useState<LedgerFilter>('all');
   const [promotedMap, setPromotedMap] = useState<Record<string, { goalId: string; goalTitle: string }>>({});
-  const hasParentBridge = parentBridgeSnap !== undefined;
-  const hasParentMonitorGoal = parentStewardMonitorGoal !== undefined;
-  const [localBridge, setLocalBridge] = useState<{ token: string | undefined; settled: boolean; snap: LarkBridgeSnapshot | null }>({
-    token: undefined,
-    settled: false,
-    snap: null,
-  });
   useEffect(() => { setExpandedGoalId(focusedGoal?.goalId ?? null); }, [focusedGoal]);
-  const shouldFetchLocalBridge = !hasParentBridge && !failure && Boolean(api) && Boolean(onOpenLarkBridge);
-  useEffect(() => {
-    if (!shouldFetchLocalBridge) {
-      setLocalBridge({ token: '', settled: true, snap: null });
-      return;
-    }
-    let active = true;
-    const controller = new AbortController();
-    setLocalBridge((prev) => (prev.token === token ? prev : { token, settled: false, snap: null }));
-    void fetchLarkBridgeSnapshot(token, controller.signal).then(
-      snap => { if (active) setLocalBridge({ token, settled: true, snap }); },
-      () => { if (active) setLocalBridge({ token, settled: true, snap: null }); },
-    );
-    return () => { active = false; controller.abort(); };
-  }, [shouldFetchLocalBridge, token, goals.length]);
-  const bridgeSnap = hasParentBridge ? parentBridgeSnap : localBridge.snap;
-  const localBridgePending = shouldFetchLocalBridge && (localBridge.token !== token || !localBridge.settled);
+  const standalone = parentBridgeSnap === undefined && !failure && Boolean(api && onOpenLarkBridge);
+  const localBridge = useStewardBridge(token, goals.length, standalone);
+  const bridgeSnap = parentBridgeSnap === undefined ? localBridge : parentBridgeSnap;
+  const boundGoal = parentBridgeSnap !== undefined || standalone ? resolveBoundStewardGoalId(bridgeSnap) : undefined;
+  const stewardMonitorGoal = parentStewardMonitorGoal === undefined
+    ? resolveStewardMonitorGoal(goals, boundGoal)
+    : parentStewardMonitorGoal;
 
   const needsYou = needsYouGoalIds(attention);
   const stopped = goals.filter(goal => goal.activationState === 'stopped');
@@ -200,9 +207,6 @@ export function StewardOverview({
   const cannotJoin = !defaultAgent && [...needs, ...active].some(goal => !goalConversation(goal.goalId, threads));
   const canOpenBoard = !failure && hasGoalConversations(goals, threads);
   const attachableGoals = goals.filter(g => !g.activationState || g.activationState === 'active');
-  const stewardMonitorGoal = hasParentMonitorGoal
-    ? parentStewardMonitorGoal
-    : (localBridgePending ? null : resolveStewardMonitorGoal(goals, resolveBoundStewardGoalId(bridgeSnap)));
 
   const row = (goal: LoopxGoal, waiting = false) => {
     const inlineExpanded = !onOpenGoalDetail && expandedGoalId === goal.goalId;
@@ -276,7 +280,7 @@ export function StewardOverview({
         ))}
       </div>
 
-      {bridgeSnap && (bridgeSnap.connections.length > 0 || bridgeSnap.goalConnections.length > 0 || bridgeSnap.stopRecoveries.length > 0) && (
+      {hasStewardBridge(bridgeSnap) && (
         <StewardBridgeStrip
           snap={bridgeSnap}
           onManage={onOpenLarkBridge}
@@ -446,7 +450,6 @@ function SupervisedTaskRow({
   const [selectedGoalId, setSelectedGoalId] = useState<string>(() => goals[0]?.goalId ?? '');
   const [titleDraft, setTitleDraft] = useState<string>(item.title);
   const [completionDraft, setCompletionDraft] = useState<string>(item.task?.doneWhen.join('; ') ?? '');
-  const [permission, setPermission] = useState<'workspace_auto' | 'read_only'>('workspace_auto');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -472,7 +475,7 @@ function SupervisedTaskRow({
               mode: 'create' as const,
               title: titleDraft.trim() || item.title,
               completion: completionDraft.trim() || undefined,
-              permission,
+              permission: 'workspace_auto' as const,
             };
       const res = await api.stewardPromoteTask(taskId, payload);
       setPanelOpen(false);
@@ -634,17 +637,10 @@ function SupervisedTaskRow({
                   onChange={(ev) => setCompletionDraft(ev.target.value)}
                 />
               </label>
-              <label className="steward-promote-field">
+              <div className="steward-promote-field">
                 <span>{t('loopx.promote.permissionLabel')}</span>
-                <select
-                  className="goal-confirm-select"
-                  value={permission}
-                  onChange={(ev) => setPermission(ev.target.value === 'read_only' ? 'read_only' : 'workspace_auto')}
-                >
-                  <option value="workspace_auto">{t('loopx.promote.permissionWrite')}</option>
-                  <option value="read_only">{t('loopx.promote.permissionRead')}</option>
-                </select>
-              </label>
+                <span>{t('loopx.promote.permissionWrite')}</span>
+              </div>
             </>
           )}
 
@@ -880,9 +876,7 @@ function StewardBridgeStrip({
 }) {
   const total = snap.connections.length;
   const live = snap.connections.filter(c => isBridgeListenerLive(c.listenerStatus)).length;
-  const stewardConn = snap.connections.find(c => c.bindingId === snap.appStewardBindingId)
-    ?? snap.connections.find(c => c.contextKind === 'steward')
-    ?? null;
+  const stewardConn = resolveAppSteward(snap);
   const steward = stewardConn?.managedSteward;
   const nextDueAt = steward ? summarizeStewardMonitorSchedule(steward).nextDueAt : null;
   const ownerAttn = stewardConn?.ownerAttention ?? null;

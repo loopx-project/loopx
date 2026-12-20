@@ -14,6 +14,8 @@
 import {stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
@@ -50,7 +52,7 @@ function stableFacts(todo: JsonObject): string {
   return canonicalAuthoritySha256(copy);
 }
 
-async function availability(workspace: unknown, artifacts: unknown): Promise<JsonObject> {
+async function availability(workspace: unknown, artifacts: unknown, retainedWorkspace: unknown) {
   if (typeof workspace !== "string" || !isAbsolute(workspace)) throw new Error("workspace must be absolute");
   if (!Array.isArray(artifacts) || artifacts.length > 8) throw new Error("at most eight artifacts are supported");
   const inspect = async (path: string, directory: boolean) => {
@@ -66,7 +68,11 @@ async function availability(workspace: unknown, artifacts: unknown): Promise<Jso
     }
     rows.push({ref, available: await inspect(resolve(workspace, ref), false)});
   }
-  return {workspace_available: workspaceAvailable, artifacts: rows,
+  // Context can travel without moving the execution lease. Keep this local
+  // observation out of the receipt and refresh it even on adoption replay.
+  const match = retainedWorkspace == null ? {} : {workspace_matches: workspaceAvailable &&
+    await matchesObservedLeaseWorkspace(retainedWorkspace, () => observeLeaseWorktree(workspace))};
+  return {workspace_available: workspaceAvailable, ...match, artifacts: rows,
     ready: workspaceAvailable && rows.every(row => row.available)};
 }
 
@@ -122,7 +128,14 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
 export async function executeTodoContinuation(store: AuthorityStore, value: unknown): Promise<JsonObject> {
   const input = canonicalAuthorityObject(value, "continuation request");
   const goalId = requireAuthorityStoreId(input.goal_id, "goal id");
-  const todoId = requireAuthorityStoreId(input.todo_id, "Todo id");
+  // A session switch never selects work. Count the owner's open claims at
+  // the exact revision we inspect; status pages can be stale or truncated.
+  const claims = input.inspect_claims === true;
+  if (input.inspect_claims !== undefined && (!claims || input.action !== "inspect"
+      || input.todo_id !== undefined || input.lease_proof !== undefined || input.target_agent_id !== undefined)) {
+    return reject("invalid_continuation_request", "Claim summaries are read-only and take no Task or execution proof");
+  }
+  const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
   if (!["prepare", "inspect", "adopt"].includes(String(input.action))) throw new Error("invalid continuation action");
@@ -140,6 +153,17 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (head.status !== "loaded") return {ok: false, ...head};
   validateCoordinationTodoReadModel(head.head, goalId);
   const projection = indexCoordinationProjection(head.head, goalId);
+  let todoId = selected;
+  if (todoId === null) {
+    let count = 0;
+    for (const [id, row] of projection.todos) {
+      if (row.role !== "agent" || row.archive_state !== "active" || row.status !== "open" || row.claimed_by !== agentId) continue;
+      count++;
+      todoId = id;
+    }
+    if (count !== 1 || todoId === null) return {ok: true, goal_id: goalId, agent_id: agentId,
+      provider_revision: head.provider_revision, claimed_count: count, preview: null};
+  }
   const todo = projection.todos.get(todoId);
   if (!todo) return reject("todo_not_found", "The stable Todo ID no longer exists; do not recreate it from text");
   if (todo.status !== "open" || todo.archive_state !== "active") return reject("todo_not_open", "Todo is no longer open and active");
@@ -173,7 +197,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       note_readback_verified: verified, goal_id: goalId, todo_id: todoId,
       provider_revision: current.status === "loaded" ? current.provider_revision : null};
   }
-  const environment = await availability(input.workspace, input.artifacts ?? []);
+  const owner = todo.claimed_by === agentId;
+  const environment = await availability(input.workspace, input.artifacts ?? [],
+    owner && proof && execution.allowed ? projection.leases.get(todoId)?.write_workspace : null);
   const noteValidation: ContinuationNoteValidation = validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
   const validNote = noteValidation.valid;
   const note = noteValidation.note;
@@ -189,26 +215,67 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     open_questions: Array.isArray(note!.open_questions) ? note!.open_questions : undefined,
     source_refs: Array.isArray(note!.source_refs) ? note!.source_refs : undefined,
   } : undefined;
-  const packet: JsonObject = {ok: true, action: "inspect", goal_id: goalId, todo_id: todoId,
-    provider_revision: head.provider_revision, todo_status: todo.status, claimed_by: todo.claimed_by,
+  const otherTarget = targetAgentId !== null && targetAgentId !== agentId;
+  // Keep inspection and adoption on the same predicates. A missing note is
+  // normal for the current owner before any handoff has been agreed.
+  const sameSession = validNote && note!.source_session === sessionId;
+  const canAdopt = validNote && environment.ready === true && !sameSession &&
+    (!leased || (execution.allowed && !otherTarget));
+  // Keep localized displays independent of both recovery prose and task text.
+  // These are inspection hints only. Writes still validate the current head.
+  type InspectionAction = "inspect_with_proof" | "resolve_execution" | "review_transfer" |
+    "restore_inputs" | "inspect_from_receiver" | "prepare_if_agreed" | "request_note" | "review_adoption";
+  const inspectionStep = (): [InspectionAction, unknown] => {
+    if (canAdopt && environment.workspace_matches === false) {
+      return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
+    }
+    if (canAdopt) return ["review_adoption", todo.text];
+    if (leased && !execution.allowed) {
+      if (owner && execution.reason_code === "lease_fence_required") {
+        return ["inspect_with_proof", "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version."];
+      }
+      return ["resolve_execution", "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim."];
+    }
+    if (leased && otherTarget) return ["review_transfer",
+      "An owner change requires authorized task-lease transfer --transfer-claim. The receiver inspects with its own proof."];
+    if (!environment.ready) return ["restore_inputs", "Restore the missing workspace or artifacts and repeat handoff inspect."];
+    if (sameSession) return ["inspect_from_receiver",
+      "The source session cannot adopt its own note. Have the receiving session run handoff inspect."];
+    return owner
+      ? ["prepare_if_agreed", "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."]
+      : ["request_note", "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect."];
+  };
+  const [nextAction, nextStep] = inspectionStep();
+  const facts = {goal_id: goalId, todo_id: todoId, provider_revision: head.provider_revision,
     note_state: validNote ? "current" : note?.kind === CONTINUATION_NOTE_MARKER ? "stale" : "missing",
+    can_adopt: canAdopt};
+  const packet: JsonObject = {ok: true, action: "inspect", ...facts, todo_status: todo.status, claimed_by: todo.claimed_by,
     availability: environment, decision_rationale: validNote ? note!.rationale : null,
     evidence_refs: [`todo:${todoId}`, `revision:${head.provider_revision}`, ...(validNote && Array.isArray(note!.source_refs) ? note!.source_refs as string[] : [])],
-    next_step: leased && !execution.allowed
-      ? "Resolve the execution_authority gap; use task-lease transfer --transfer-claim when changing owner"
-      : validNote && environment.ready === true ? todo.text : "Restore workspace/artifacts and ask the source session to prepare a current decision note",
+    next_step: nextStep,
     ...(leased ? {execution_authority: execution} : {}),
-    can_adopt: validNote && environment.ready === true && note!.source_session !== sessionId &&
-      (!leased || (execution.allowed && (targetAgentId === null || targetAgentId === agentId))),
     digest};
-  if (input.action === "inspect") return packet;
-  if (leased && (todo.claimed_by !== agentId || (targetAgentId !== null && targetAgentId !== agentId))) {
+  if (input.action === "inspect") {
+    // Forward only the allowlisted preview to an authorized display. A missing
+    // or stale account of earlier attempts cannot establish zero failures.
+    const preview = {...facts, agent_id: agentId, claimed_by: todo.claimed_by ?? null,
+      source_session_matches: validNote ? sameSession : null,
+      execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
+      workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,
+      ...(environment.workspace_matches === undefined ? {} : {workspace_matches: environment.workspace_matches}),
+      missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
+      failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
+      next_action: nextAction};
+    return claims ? {ok: true, goal_id: goalId, agent_id: agentId,
+      provider_revision: head.provider_revision, claimed_count: 1, preview} : {...packet, preview};
+  }
+  if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",
       "The source must use task-lease transfer --transfer-claim; the receiver then adopts with its own current lease proof")};
   }
   if (leased && !execution.allowed) return {...packet, ...reject(execution.reason_code,
     "Adoption requires the current execution lease and admission; inspect the reported authority gap")};
-  if (!packet.can_adopt) return {...packet, ...reject("continuation_not_ready", "Inspect and repair the reported note/session/availability gap before adopting")};
+  if (!canAdopt) return {...packet, ...reject("continuation_not_ready", "Inspect and repair the reported note/session/availability gap before adopting")};
   const adoptOwnerId = targetAgentId ?? agentId;
   const preClaimFacts = stableFacts(todo);
   // Construct a handoff transfer grant binding source owner, target owner,

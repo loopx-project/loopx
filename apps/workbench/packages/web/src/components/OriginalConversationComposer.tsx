@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { IconClose, IconImage } from './icons';
@@ -8,10 +9,10 @@ import {
   readOriginalHistory,
   OriginalSteerRefused,
   steerOriginalTurn,
+  sendManagedInstruction,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 import {
-  sendManagerTurn,
   streamManagerEvents,
   type ChatImage,
   type ManagerActiveTurn,
@@ -133,7 +134,7 @@ export function OriginalConversationComposer({
   operatorLinkId,
   token,
   activeTurn = null,
-  messageReadOnly = false,
+  permissionControl,
   imagesEnabled = false,
   steeringImages = imagesEnabled,
   onHistory,
@@ -145,7 +146,7 @@ export function OriginalConversationComposer({
   operatorLinkId?: string;
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
-  messageReadOnly?: boolean;
+  permissionControl?: React.ReactNode;
   imagesEnabled?: boolean;
   steeringImages?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
@@ -154,7 +155,8 @@ export function OriginalConversationComposer({
   onSteered?: (turnId: string, update: SteeringUpdate) => void;
 }) {
   // Keep an owner's pending attempt private when the same browser opens a temporary link.
-  const storageKey = JSON.stringify(['loopx.original.send', target.goalId, target.instance, target.agentId, target.sessionId,
+  const storageKey = JSON.stringify(['loopx.managed.instruction', target.goalId, target.instance, target.agentId, target.sessionId,
+    target.executorId, target.requiredMode,
     ...(operatorLinkId ? [operatorLinkId] : [])]);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -189,6 +191,7 @@ export function OriginalConversationComposer({
 
   useEffect(() => {
     try {
+      setRetry(null);
       const raw = sessionStorage.getItem(storageKey);
       if (raw) {
         const saved: Attempt = JSON.parse(raw);
@@ -226,7 +229,8 @@ export function OriginalConversationComposer({
   // Block only mid-turn steering when the runtime lacks live image steering.
   const unsupportedPrimarySteer = primaryMode === 'steer' && steerImageBlocked;
   const waitForImages = imagesEnabled && unsupportedPrimarySteer && !retry;
-  const baseDisabled = busy || storageFailed || preparing || missingImages
+  const needsPermission = target.requiredMode === 'read_only';
+  const baseDisabled = needsPermission || busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length) || (images.length > 0 && !imagesEnabled);
   const canSubmitMode = (mode: ComposerSubmitMode): boolean => {
     if (baseDisabled) return false;
@@ -299,7 +303,7 @@ export function OriginalConversationComposer({
         const steerTarget = retry?.steerTarget ?? activeTurn?.turnId;
         if (!steerTarget) return;
         const attempt: Attempt = retry ?? {
-          message, id: crypto.randomUUID(), steerTarget, imageKey: key,
+          message, id: randomUuid(), steerTarget, imageKey: key,
         };
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
@@ -311,66 +315,38 @@ export function OriginalConversationComposer({
         return;
       }
 
-      if (mode === 'queue') {
-        let attempt: Attempt = retry ?? {
-          message, id: crypto.randomUUID(), queued: true, imageKey: key,
-        };
-        setRetry(attempt);
-        sessionStorage.setItem(storageKey, JSON.stringify(attempt));
-        const text = message || t('images.image');
-        if (!attempt.turnId) {
-          const ack = await sendManagerTurn(token, target.sessionId, text, attempt.id, action.signal, images, { delivery: 'queue' });
-          if (action.signal.aborted) return;
-          if (ack.eventsPath !== streamPath(ack.turnId)) throw new Error('Unexpected turn stream');
-          const createdAt = new Date().toISOString();
-          const input: ManagerMessage = {
-            id: attempt.id,
-            turnId: ack.turnId,
-            role: 'user',
-            text,
-            ...(images.length ? { images } : {}),
-            createdAt,
-          };
-          if (activeTurn && (ack.status === 'queued' || ack.status === undefined)) {
-            forgetAttempt();
-            setQueuedNotice(true);
-            onTurnQueued?.(ack.turnId, input);
-            return;
-          }
-          attempt = { ...attempt, turnId: ack.turnId };
-          setRetry(attempt);
-          sessionStorage.setItem(storageKey, JSON.stringify(attempt));
-          if (onTurnStarted) {
-            onTurnStarted({ turnId: ack.turnId, status: 'running', eventsPath: ack.eventsPath, startedAt: createdAt }, input);
-            forgetAttempt();
-            return;
-          }
-        }
-      }
-
       let attempt: Attempt = retry ?? {
-        message, id: crypto.randomUUID(), imageKey: key,
+        message, id: randomUuid(), imageKey: key, queued: mode === 'queue',
       };
       if (!attempt.turnId) {
-        const fresh = await readOriginalHistory(target, token, action.signal);
-        if (action.signal.aborted) return;
-        if (images.length && !retry && (!fresh?.imagesEnabled || fresh.activeTurn)) {
-          setError(t(fresh?.imagesEnabled ? 'loopx.original.waitForImages' : 'loopx.original.imagesUnavailable'));
-          return;
+        if (images.length && !retry && !attempt.queued) {
+          const fresh = await readOriginalHistory(target, token, action.signal);
+          if (action.signal.aborted) return;
+          if (!fresh?.imagesEnabled || fresh.activeTurn) {
+            setError(t(fresh?.imagesEnabled ? 'loopx.original.waitForImages' : 'loopx.original.imagesUnavailable'));
+            return;
+          }
         }
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
         const text = message || t('images.image');
-        const ack = await sendManagerTurn(token, target.sessionId, text, attempt.id, action.signal, images);
+        const ack = await sendManagedInstruction(target, token, text, attempt.id, action.signal, images);
         if (action.signal.aborted) return;
-        if (ack.eventsPath !== streamPath(ack.turnId)) throw new Error('Unexpected turn stream');
+        const createdAt = new Date().toISOString();
+        const input: ManagerMessage = {
+          id: attempt.id, turnId: ack.turnId, role: 'user', text, ...(images.length ? { images } : {}), createdAt,
+        };
+        if (activeTurn && ack.status === 'queued') {
+          forgetAttempt();
+          setQueuedNotice(true);
+          onTurnQueued?.(ack.turnId, input);
+          return;
+        }
         attempt = { ...attempt, turnId: ack.turnId };
         setRetry(attempt);
         sessionStorage.setItem(storageKey, JSON.stringify(attempt));
         if (onTurnStarted) {
-          const startedAt = new Date().toISOString();
-          onTurnStarted({ turnId: ack.turnId, status: 'running', eventsPath: ack.eventsPath, startedAt },
-            { id: attempt.id, turnId: ack.turnId, role: 'user', text, ...(images.length ? { images } : {}), createdAt: startedAt });
+          onTurnStarted({ turnId: ack.turnId, status: 'running', eventsPath: ack.eventsPath, startedAt: createdAt }, input);
           forgetAttempt();
           return;
         }
@@ -425,9 +401,7 @@ export function OriginalConversationComposer({
           ? t('loopx.original.queue')
           : primaryMode === 'steer' && !unsupportedPrimarySteer
             ? t('loopx.original.steer')
-            : messageReadOnly
-              ? t('loopx.original.askReadOnly')
-              : t('common.send');
+            : t('common.send');
 
   const primaryTitle = !retry && hasActiveTurn
     ? (primaryMode === 'queue' ? t('loopx.original.queueShortcutHint', true) : t('loopx.original.steerShortcutHint', true))
@@ -456,7 +430,7 @@ export function OriginalConversationComposer({
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
     <div
-      className={`original-composer-pill${dragOver ? ' is-drag-over' : ''}`}
+      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${dragOver ? ' is-drag-over' : ''}`}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -489,6 +463,7 @@ export function OriginalConversationComposer({
       {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
         aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
         onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+      {permissionControl}
       <textarea
         rows={1}
         onKeyDown={event => {
@@ -499,14 +474,13 @@ export function OriginalConversationComposer({
           if (event.shiftKey) return;
           if (event.metaKey || event.ctrlKey) {
             event.preventDefault();
-            void submit(retry ? undefined : (secondaryMode ?? primaryMode));
-            return;
+            return submit(retry ? undefined : (secondaryMode ?? primaryMode));
           }
           const fine = typeof window === 'undefined' || typeof window.matchMedia !== 'function'
             || window.matchMedia('(pointer: fine)').matches;
           if (!fine) return;
           event.preventDefault();
-          void submit();
+          return submit();
         }}
         onPaste={event => {
           const files = clipboardImageFiles(event.clipboardData);
@@ -551,12 +525,12 @@ export function OriginalConversationComposer({
               : { 'data-original-composer-queue': 'true' })}
             title={secondaryTitle}
             disabled={secondaryDisabled}
-            onClick={() => void submit(secondaryMode)}
+            onClick={() => submit(secondaryMode)}
           >
             {secondaryLabel}
           </button>
         </>}
-        <button type="submit" className={`${messageReadOnly ? 'ghost' : 'primary'} original-composer-submit`}
+        <button type="submit" className="primary original-composer-submit"
           title={primaryTitle} disabled={disabled}>
           {primaryLabel}
         </button>
@@ -565,6 +539,7 @@ export function OriginalConversationComposer({
         </button>}
       </div>
     </div>
+    {needsPermission && <p role="status" className="original-steer-notice">{t('loopx.original.selectAccess')}</p>}
     {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
     {pasteBlocked && !imagesEnabled && <p role="alert" className="goal-failure">{t('loopx.original.pasteUnavailable')}</p>}
     {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}

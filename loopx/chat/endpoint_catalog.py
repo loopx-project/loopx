@@ -12,6 +12,7 @@ render as *needs configuration* rather than as a session-open failure.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import os
 import shutil
 from pathlib import Path
@@ -51,10 +52,49 @@ OAR_CHAT_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
 # running with disclosed `unrestricted_explicit` permissions. Ordinary read-only
 # chats remain fail-closed with `oar_read_only_unavailable`.
 OAR_MANAGED_UNRESTRICTED_AGENT_IDS: frozenset[str] = frozenset({"agy-cli", "pi", "opencode"})
+MANAGED_OAR_RUNTIME_BY_AGENT_ID: dict[str, dict[str, str]] = {
+    **OAR_CHAT_RUNTIME_BY_AGENT_ID,
+    "claude-code": {
+        "agent_id": "claude-code",
+        "runtime_id": "claude",
+        "display_name": "Claude Code",
+        "executable": "claude",
+    },
+}
+MANAGED_UNRESTRICTED_OAR_AGENT_IDS: frozenset[str] = OAR_MANAGED_UNRESTRICTED_AGENT_IDS | {"claude-code"}
 OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
-    OAR_CHAT_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
-    for agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+    MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]
+    for agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 )
+
+# A Steward is an owner-scoped channel, so it may explicitly use a native
+# unrestricted CLI only when its effective manager profile is trusted_owner.
+# This does not admit ordinary Goal/project Chat or other OAR runtimes.
+OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
+
+
+def trusted_owner_oar(agent_id: str, runtime: Mapping[str, Any] | None) -> bool:
+    return (agent_id in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            and isinstance(runtime, Mapping) and runtime.get("runtime_profile") == "trusted_owner")
+
+
+def steward_oar_available(row: Mapping[str, Any], runtime: Mapping[str, Any] | None) -> bool:
+    """Read the underlying endpoint facts, never a previously projected permission."""
+    return (trusted_owner_oar(str(row.get("agent_id")), runtime)
+            and row.get("source") == "builtin_oar" and row.get("adapter_kind") == "oar_runtime"
+            and row.get("executable_installed") is True
+            and row.get("unavailable_reason") == "oar_read_only_unavailable")
+
+
+def project_steward_endpoint_capabilities(
+    rows: list[dict[str, Any]], runtime_profile: object,
+) -> list[dict[str, Any]]:
+    runtime = {"runtime_profile": runtime_profile}
+    return [
+        {**row, "steward_available": steward_oar_available(row, runtime)}
+        if row.get("source") == "builtin_oar" else row
+        for row in rows
+    ]
 
 
 def _handoff_access(minimum: str, *additional: str) -> dict[str, Any]:
@@ -87,6 +127,10 @@ def oar_chat_endpoints(*, include_unavailable: bool = False) -> list[dict[str, A
                 "managed_unrestricted_available": bool(
                     executable_installed and spec["agent_id"] in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
                 ),
+                "trusted_owner_steward_supported": (
+                    spec["agent_id"] in OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+                ),
+                "steward_available": False,
                 "streaming": True,
                 "resume": True,
                 "interrupt": True,
@@ -181,12 +225,14 @@ def builtin_chat_endpoints(
     Availability itself stays a live probe; nothing is installed or granted.
     """
 
+    from ..capabilities.native_chat.machine_defaults import MANAGED_CODEX_MODES
+
     return [
         {
             "agent_id": "codex",
             "display_name": "Codex",
             "adapter_kind": "codex_app_server",
-            **_handoff_access("workspace_write"),
+            **_handoff_access(*MANAGED_CODEX_MODES),
             **_executable_readiness(codex_bin),
             "streaming": True,
             "resume": True,
@@ -211,7 +257,10 @@ def builtin_chat_endpoints(
             "agent_id": "claude-code",
             "display_name": "Claude Code",
             "adapter_kind": "claude_code_cli",
-            **_executable_readiness(claude_bin),
+            "oar_runtime_id": "claude",
+            **_handoff_access("unrestricted_explicit"),
+            **(claude_readiness := _executable_readiness(claude_bin)),
+            "managed_unrestricted_available": bool(claude_readiness.get("available") is True),
             "streaming": True,
             "resume": True,
             "interrupt": True,

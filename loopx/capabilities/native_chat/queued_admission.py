@@ -26,11 +26,12 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
                  origin: str, external_agent_target: dict[str, Any] | None,
+                 uploads: list[dict[str, Any]] | None = None,
                  validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
-    from ...chat.attachments import require_text_document_route
+    from ...chat.attachments import _local_owner_steward, require_text_document_route
     from ...chat.store import CHAT_SESSION_MODE_ATTACHED
 
     require_text_document_route(session, attachments, origin=origin)
@@ -43,7 +44,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
         return _enqueue_bound(controller, session, client_turn_id, message, attachments, origin)
     if work_dir is None:
         raise ValueError("the conversation's runtime context is required")
-    if session.get("steward_context") is not None:
+    if session.get("steward_context") is not None and not _local_owner_steward(session):
         if origin not in {"lark", "external"}:
             raise ValueError("bound steward Chat requires its external source admission")
         controller.project_contexts.session_context(session)
@@ -75,6 +76,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             origin=origin,
             validate_session=validate_session,
         )
@@ -104,7 +106,8 @@ def bound_steward_web_steering_context(controller: "ChatRuntimeController",
 
     # Reuse the local Web source grant. Keep its binding fence through the
     # exact-Turn receipt and native delivery, including concurrent revocation.
-    with bindings.input_context(saved, origin="web", session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin="web", session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session_id)
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")
@@ -499,7 +502,8 @@ def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str
     if bindings is None:
         raise ValueError("bound conversation authority is unavailable")
     saved = session.get("steward_context") or session["project_context"]
-    with bindings.input_context(saved, origin=origin, session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin=origin, session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session["session_id"])
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")

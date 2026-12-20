@@ -87,8 +87,9 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
     source.parent.mkdir(parents=True)
     runtime, chat = project / ".loopx" / "runtime", tmp_path / "chat"
     text = "[P1] Keep every original requirement. " + "正文🙂 " * 240 + "Final acceptance must survive."
-    goal = {"id": "reading-goal", "repo": str(project), "state_file": "state.md",
-            "coordination": {"registered_agents": ["agent-a"]}}
+    goal = {"id": "reading-goal", "repo": str(project), "state_file": "state.md", "status": "active",
+            "coordination": {"registered_agents": ["agent-a"], "thread_agent_bindings": [
+                {"agent_id": "agent-a", "host_surface": "codex-app", "thread_id": "external"}]}}
     registration = {"common_runtime_root": ".loopx/runtime", "goals": [goal]}
     source.write_text(json.dumps(registration))
 
@@ -108,6 +109,20 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
         return read_canonical_todos_if_promoted(runtime_root=root, goal_id="reading-goal")
 
     before = seed(runtime, text)
+    if global_directory:
+        # A source note with one failed approach and an unfinished alternative.
+        # Public reads must not copy its instructions into either session.
+        from loopx.control_plane.effect_runtime import effect_runtime_result
+        prepared = effect_runtime_result("coordination.local_authority.todo_continuation", {
+            "runtime_root": str(runtime), "goal_id": "reading-goal", "todo_id": "todo_current",
+            "registered_agents": ["agent-a"], "agent_id": "agent-a", "session_id": "external",
+            "action": "prepare", "operation_id": "source-note", "expected_provider_revision": before["provider_revision"],
+            "context": {"work_summary": "Draft for the next run", "approaches_tried": [
+                {"approach": "Original route", "outcome": "failed", "reason": "Missing data"},
+                {"approach": "Alternative", "outcome": "partial", "reason": "Awaiting review"}]},
+        })
+        assert prepared["ok"], prepared
+        before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="reading-goal")
     decoy = seed(chat, "Unrelated Chat storage has the same Goal and Task ids.")
     registry = source
     if global_directory:
@@ -118,6 +133,18 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
     server.registry_path, server.runtime_root_override, server.verbose = registry, str(chat), False
     worker = threading.Thread(target=server.serve_forever, daemon=True)
     worker.start()
+    from loopx.chat.store import ChatSessionStore
+    from urllib.parse import urlencode
+
+    server.chat_store = ChatSessionStore(chat)
+    receiver = server.chat_store.create_session(goal_id="reading-goal", managed_agent_id="agent-a",
+        managed_workspace_path=str(project.resolve()), channel_id="agent.agent-a", agent_id="codex",
+        adapter_kind="codex_app_server", upstream_thread_id="other-thread", executor_endpoint_id="codex")
+    handoff = f"http://127.0.0.1:{server.server_port}/api/chat/todo/handoff?"
+    lane = {"goal_id": "reading-goal", "agent_id": "agent-a", "goal_instance_id": ""}
+    attached = handoff + urlencode({**lane, "session_id": "external", "host_surface": "codex-app"})
+    managed = handoff + urlencode({**lane, "session_id": receiver["session_id"], "if_session_updated_at": receiver["updated_at"]})
+
     base = f"http://127.0.0.1:{server.server_port}/api/chat/todo/detail?goal_id=reading-goal&todo_id="
 
     def read(todo_id="todo_current"):
@@ -133,6 +160,35 @@ def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monke
         with pytest.raises(HTTPError) as missing:
             read("todo_missing")
         assert missing.value.code == 404
+
+        for url in (attached, managed):
+            with urlopen(url, timeout=30) as response:
+                summary = json.load(response)
+            assert summary["ok"] and summary["claimed_count"] == 1
+            assert summary["provider_revision"] == before["provider_revision"]
+            preview = summary["preview"]
+            assert preview["todo_id"] == "todo_current" and preview["claimed_by"] == "agent-a"
+            if global_directory:
+                assert preview["note_state"] == "current" and preview["failed_attempt_count"] == 1
+                assert preview["source_session_matches"] is (url == attached)
+                assert preview["next_action"] == ("inspect_from_receiver" if url == attached else "review_adoption")
+                assert "Original route" not in json.dumps(summary)
+            else:
+                assert preview["note_state"] == "missing" and preview["failed_attempt_count"] is None
+                assert preview["next_action"] == "prepare_if_agreed"
+            assert not {"text", "digest", "availability", "lease_proof", "next_step", "session_id"} & preview.keys()
+            assert str(tmp_path) not in json.dumps(summary) and "requirements" not in json.dumps(summary)
+        for url in (attached + "&agent_id=", attached + "&todo_id=todo_current", attached + "&if_session_updated_at=1",
+                    attached.replace("external", "missing"), attached.replace("codex-app", "agy"),
+                    managed.replace("agent-a", "agent-b"), managed.replace("goal_instance_id=", "goal_instance_id=old"),
+                    managed.split("if_session_updated_at=")[0] + "if_session_updated_at=old"):
+            with pytest.raises(HTTPError) as refused:
+                urlopen(url, timeout=30)
+            assert refused.value.code in (400, 409)
+            assert "preview" not in json.load(refused.value)
+        with pytest.raises(HTTPError) as denied:
+            urlopen(Request(managed, headers={"Origin": "https://other.invalid"}), timeout=30)
+        assert denied.value.code == 403
 
         # A source registration change takes effect on the next read, without
         # restarting Chat or substituting its still-valid decoy authority.

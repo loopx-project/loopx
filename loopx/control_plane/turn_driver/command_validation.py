@@ -242,3 +242,218 @@ def build_loopx_turn_command_validator(
         return receipt
 
     return validate
+
+
+MATERIAL_REVIEW_WORK_LANE_REMINDER = (
+    "\nOperator inbox material review work lane: Your final JSON response in this turn "
+    "is NOT auto-posted to any group—staying silent is the default unless you explicitly "
+    "run `loopx lark-inbox reply` followed by `loopx lark-inbox ack`. Drain pending items using the inbox drain command in "
+    "the inbox work lane / `required_reads`, decide autonomously per message whether to "
+    "reply and ACK, create/update/replan canonical work, or settle silently "
+    "via `loopx lark-inbox material-review` (every item on the drained page must have a verified "
+    "disposition/reply receipt and ACK before committing), then return `result_kind='validated_progress'` "
+    "(or `'replan_required'`/`'wait'`; never `'validated_completion'`)."
+)
+
+
+def undeclared_task_prompt_suffix(*, observation_only: bool, write_authorized: bool) -> str:
+    if observation_only:
+        return (
+            "\nInspect available task evidence in this read-only turn. Return result_kind=wait "
+            "with your concrete observations in summary and the actionable next step in next_action. "
+            "The task stays open pending independent validation."
+        )
+    if write_authorized:
+        return (
+            "\nThis Task has no declared completion validator; execute authorized work within the "
+            "approved workspace scope and return result_kind=validated_progress, replan_required, "
+            "repair_required, user_action_required, or wait (do not return validated_completion "
+            "without a declared completion validator)."
+        )
+    return ""
+
+
+class CanonicalTaskValidationUnavailable(ValueError):
+    """The selected Todo lacks an available canonical validation or observation source."""
+
+
+class CanonicalTurnTaskValidation:
+    """Shared canonical Goal acceptance, undeclared-task, and work-lane validator for `loopx turn`."""
+
+    IMMUTABLE_UNDECLARED_KEYS: tuple[str, ...] = (
+        "todo_id", "role", "plan", "completion_validation_required", "completion_validation_sha256", "task_repository",
+    )
+
+    def __init__(self, *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str, workspace: Path) -> None:
+        self.registry_path = Path(registry_path).expanduser().resolve()
+        self.runtime_root = Path(runtime_root).expanduser().resolve()
+        self.goal_id, self.agent_id = goal_id, agent_id
+        self.workspace = Path(workspace).expanduser().resolve()
+        self.validation_basis: dict[str, Any] | None = None
+        self.task_validator: TaskValidator | None = None
+        self.validation_unavailable = False
+        self.allow_undeclared_progress = False
+
+    def read_source(self, todo_id: str, *, allow_observation: bool = False) -> dict[str, Any]:
+        from ..goals.acceptance import TaskValidationUnavailable, read_task_validation_source
+
+        try:
+            return read_task_validation_source(
+                registry_path=self.registry_path, runtime_root=self.runtime_root, goal_id=self.goal_id,
+                agent_id=self.agent_id, todo_id=todo_id, workspace=self.workspace, allow_observation=allow_observation,
+            )
+        except TaskValidationUnavailable as exc:
+            raise CanonicalTaskValidationUnavailable(str(exc)) from exc
+
+    def prepare(
+        self, native_request: Mapping[str, Any], *, allow_observation: bool = False,
+        checked_work_identity: Mapping[str, str] | None = None, disallow_unscheduled_cadence: bool = False,
+    ) -> None:
+        import re
+        from ..goals.acceptance import run_goal_acceptance_validation_effect
+        from .driver import selected_turn_todo, turn_host_lineage
+
+        selected = (
+            (dict(checked_work_identity) if checked_work_identity is not None else turn_host_lineage(native_request))
+            if "work_contract" in native_request
+            else selected_turn_todo(native_request.get("turn_envelope") or {})
+        )
+        if not selected.get("todo_id"):
+            raise CanonicalTaskValidationUnavailable("select an existing native task with independent validation")
+        self.validation_basis = self.read_source(selected["todo_id"], allow_observation=allow_observation)
+        if disallow_unscheduled_cadence and re.fullmatch(r"cadence_[a-f0-9]{64}", str(self.validation_basis.get("target_key") or "")):
+            raise ValueError("the original calendar Task must execute through its scheduled Session admission")
+        if self.validation_basis["plan"]["state"] == "unbound":
+            self.task_validator = None
+            return
+        validators: list[TaskValidator] = []
+        for effect in self.validation_basis["plan"]["effects"]:
+            if "criterion_id" not in effect:
+                if not effect.get("validation_argv"):
+                    raise CanonicalTaskValidationUnavailable("the selected task requires its existing argv validation declaration")
+                validators.append(build_loopx_turn_command_validator(
+                    effect["validation_argv"], project=self.workspace, timeout_seconds=effect["validation_timeout_seconds"] or 20,
+                ))
+            else:
+                def goal_check(_plan: Mapping[str, Any], _result: Mapping[str, Any], effect: Mapping[str, Any] = effect) -> dict[str, Any]:
+                    receipt = run_goal_acceptance_validation_effect(
+                        effect=dict(effect), registry_path=self.registry_path, goal_id=self.goal_id, validation_workspace_path=self.workspace,
+                    )
+                    passed = bool(receipt["passed"])
+                    return {
+                        "status": "passed" if passed else "failed", "validator_kind": "command", "exit_code": receipt["exit_code"],
+                        "summary": receipt.get("summary") or f"independent Goal acceptance check {'passed' if passed else 'failed'}",
+                        **({} if passed else {"recovery_kind": "repair_required"}),
+                    }
+
+                validators.append(goal_check)
+
+        def validate_checks(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+            receipts = [dict(check(plan, result)) for check in validators]
+            if len(receipts) == 1:
+                return receipts[0]
+            return next((r for r in receipts if r["status"] != "passed"), None) or {
+                **receipts[-1], "summary": f"{len(receipts)} independent task checks passed",
+            }
+
+        self.task_validator = validate_checks
+
+    @property
+    def observing_undeclared_task(self) -> bool:
+        return bool(self.validation_basis and self.validation_basis["plan"].get("reason") == "no_declaration")
+
+    @classmethod
+    def verify_observation_basis(cls, basis: Mapping[str, Any] | None, fresh: Mapping[str, Any], *, allow_undeclared_progress: bool) -> None:
+        if basis is None or (not allow_undeclared_progress and dict(fresh) != dict(basis)) or (
+            allow_undeclared_progress and any(fresh.get(k) != basis.get(k) for k in cls.IMMUTABLE_UNDECLARED_KEYS)
+        ):
+            raise ValueError("the observed original task or its acceptance changed")
+
+    def recheck_observation(self) -> None:
+        if self.validation_basis is None:
+            raise ValueError("the observed original task or its acceptance changed")
+        self.verify_observation_basis(
+            self.validation_basis, self.read_source(self.validation_basis["todo_id"], allow_observation=True),
+            allow_undeclared_progress=self.allow_undeclared_progress,
+        )
+
+    def build_validator(
+        self, *, recheck_admission: Callable[[], None] | None = None,
+        captured_material_page_state: Mapping[str, Any] | None = None,
+        verify_work_lane: Callable[[Mapping[str, Any], str], Mapping[str, Any]] | None = None,
+    ) -> TaskValidator:
+        from ..quota.effective_action import EffectiveAction
+        from ..work_items.interaction_contract import operator_inbox_material_review_lane_fields
+        from .driver import COMPLETE_TURN_PLAN_SCHEMA_VERSION, selected_turn_todo, turn_host_lineage
+
+        def validate(plan: Mapping[str, Any], result: Mapping[str, Any]) -> Mapping[str, Any]:
+            route = plan.get("route") if isinstance(plan.get("route"), Mapping) else {}
+            tx = plan.get("transaction") if isinstance(plan.get("transaction"), Mapping) else {}
+            sp = tx.get("settlement_plan") if isinstance(tx.get("settlement_plan"), Mapping) else {}
+            identity = sp.get("identity") if isinstance(sp.get("identity"), Mapping) else {}
+            if (
+                captured_material_page_state is not None
+                and verify_work_lane is not None
+                and route.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
+                and not identity.get("todo_id")
+                and identity.get("work_lane_obligation_id")
+            ):
+                if recheck_admission is not None:
+                    recheck_admission()
+                result_kind = str(result.get("result_kind") or "")
+                if result_kind not in {"validated_progress", "replan_required", "repair_required"}:
+                    return {
+                        "status": "failed", "validator_kind": "work_lane", "recovery_kind": "repair_required",
+                        "summary": f"unsupported result_kind for operator inbox material review work lane: {result_kind}",
+                    }
+                plan_page_ref, _ = operator_inbox_material_review_lane_fields(plan)
+                mat_src = route.get("material_review_source") if isinstance(route.get("material_review_source"), Mapping) else {}
+                expected_ref = str(mat_src.get("material_review_page_ref") or plan_page_ref or "").strip()
+                return verify_work_lane(captured_material_page_state, expected_ref)
+
+            selected = (
+                turn_host_lineage(plan)
+                if "work_contract" in plan or plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
+                else selected_turn_todo(plan.get("turn_envelope") or {})
+            )
+            basis = self.validation_basis
+            if not basis or basis["plan"]["todo_id"] != selected["todo_id"]:
+                raise ValueError("the original task validation source was not captured before model work")
+            if not self.task_validator:
+                if not (self.observing_undeclared_task and self.allow_undeclared_progress):
+                    raise ValueError("the original task validation source was not captured before model work")
+                if recheck_admission is not None:
+                    recheck_admission()
+                self.recheck_observation()
+                result_kind = str(result.get("result_kind") or "")
+                if result_kind == "validated_completion":
+                    return {
+                        "status": "failed", "validator_kind": "undeclared_progress_boundary",
+                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
+                    }
+                if result_kind in {"validated_progress", "replan_required", "repair_required"}:
+                    return {
+                        "status": "passed", "validator_kind": "undeclared_progress_boundary",
+                        "summary": "Recorded progress without certifying task completion.",
+                    }
+                return {
+                    "status": "failed", "validator_kind": "undeclared_progress_boundary",
+                    "summary": f"unsupported result_kind for undeclared task settlement: {result_kind}",
+                }
+
+            def current() -> None:
+                if recheck_admission is not None:
+                    recheck_admission()
+                fresh = self.read_source(selected["todo_id"])
+                if (
+                    fresh["plan"]["task_basis_sha256"] != basis["plan"]["task_basis_sha256"]
+                    or fresh["plan"]["observation"]["basis_sha256"] != basis["plan"]["observation"]["basis_sha256"]
+                ):
+                    raise ValueError("the selected task's validation source or work changed")
+
+            current()
+            receipt = self.task_validator(plan, result)
+            current()
+            return receipt
+
+        return validate

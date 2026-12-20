@@ -121,6 +121,10 @@ def register_capability_commands(
         help="List implemented product capability paths.",
     )
     add_subcommand_format(list_parser)
+    list_parser.add_argument(
+        "--outcomes", type=int, nargs="?", const=1, metavar="PAGE",
+        help="Browse public capabilities by user value, eight per page starting at 1. Read-only.",
+    )
     _add_extension_manifest_argument(list_parser)
     show_parser = capability_sub.add_parser(
         "show",
@@ -138,6 +142,10 @@ def register_capability_commands(
     )
     add_subcommand_format(inspect_parser)
     inspect_parser.add_argument("--goal-id", required=True)
+    inspect_parser.add_argument(
+        "--setting", nargs="?", const="", metavar="ID",
+        help="List setting IDs and sources or read one exact setting. Omit --agent-id and --phase.",
+    )
     inspect_parser.add_argument(
         "--agent-id", help="Registered coordinator; requires --phase."
     )
@@ -204,6 +212,7 @@ def handle_capability_command(
     args: argparse.Namespace,
     *,
     registry_path: Path,
+    registry_was_configured: bool,
     runtime_root_arg: str | None,
     output_format: FormatSelector,
     print_payload: PrintPayload,
@@ -223,9 +232,10 @@ def handle_capability_command(
         uses_durable_goal = args.capability_command == "bind" or bool(
             getattr(args, "goal_id", None)
         )
+        scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
         if (
             explicit_state_file is None
-            and uses_durable_goal
+            and (uses_durable_goal or scoped_catalog)
             and registry_path.is_file()
         ):
             capability_runtime_root = str(
@@ -241,6 +251,7 @@ def handle_capability_command(
         if args.capability_command == "inspect":
             payload = inspect_goal_capabilities(
                 registry_path=registry_path,
+                setting=args.setting,
                 runtime_root=resolve_runtime_root(
                     load_registry(registry_path),
                     runtime_root_arg,
@@ -256,6 +267,7 @@ def handle_capability_command(
             payload = build_capability_catalog_packet(
                 manifest_paths,
                 extension_state_file=state_file,
+                outcomes_page=args.outcomes,
             )
             renderer = render_capability_catalog_markdown
         elif args.capability_command == "show":

@@ -1,3 +1,4 @@
+import { StewardModelPicker, type StewardModelChoice, type StewardModelChange } from './StewardModelPicker';
 import { delegationState } from '../loopx/goal-dispatch-activity';
 import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
@@ -10,9 +11,14 @@ import { LoopCycleIcon } from './LoopCycleIcon';
 import type { DraftNote } from './Composer';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
-import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
+import { IconCheck, IconClose, IconCopy, IconFile, IconImage, IconPlus, IconQuote, IconRead, IconSend, IconStop } from './icons';
+import { AttachmentDraft, HistoryUploadChip, ImageStrip, useStewardAttachments, type ComposerAttachments } from './StewardAttachments';
+import { Popover } from './Popover';
+import { clipboardImageFiles } from './OriginalConversationComposer';
+import { coerceImageFile } from '../images';
+import { randomUuid } from '../random-id';
 import {
   EscalationReceiptBar,
   groupStewardMessages,
@@ -20,7 +26,7 @@ import {
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
+import { useStewardSurface } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
@@ -31,6 +37,7 @@ import {
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
   ManagerError, TRUSTED_OWNER_ENDPOINTS,
+  type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
@@ -86,7 +93,10 @@ function sameManagerMessages(a: readonly ManagerMessage[] | null, b: readonly Ma
       left.text !== right.text ||
       left.turnId !== right.turnId ||
       left.createdAt !== right.createdAt ||
-      JSON.stringify(left.delegations) !== JSON.stringify(right.delegations)
+      JSON.stringify(left.delegations) !== JSON.stringify(right.delegations) ||
+      left.images?.length !== right.images?.length ||
+      left.images?.some((image, j) => image.name !== right.images?.[j]?.name || image.data_url !== right.images?.[j]?.data_url) ||
+      JSON.stringify(left.uploads) !== JSON.stringify(right.uploads)
     ) {
       return false;
     }
@@ -163,7 +173,8 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
   const [draft, setDraft] = useState(initialDraft);
   const [notes, setNotes] = useState<DraftNote[]>([]);
   const noteSeqRef = useRef(0);
-  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string } | null>(null);
+  const unconfirmedPost = useRef<{ sessionId: string; message: string; clientTurnId: string; attachmentKey: string } | null>(null);
+  const files = useStewardAttachments(token);
   const owner = useRef(token);
   useLayoutEffect(() => {
     if (owner.current === token) return;
@@ -172,7 +183,7 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
     setDraft('');
     setNotes([]);
   }, [token]);
-  return { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost };
+  return { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost, files };
 }
 
 /**
@@ -184,13 +195,13 @@ export function useStewardDraft(token: string | undefined, initialDraft = '') {
 export function StewardConversation({
   goalScope,
   onDelegationsObserved,
-  editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
+  editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost, files },
   token,
+  hostId,
   failure,
   deferSessionOpen = false,
   onOpened,
   api,
-  ledger,
   ledgerCapture = true,
   surface: controlledSurface,
   onRefreshSurface,
@@ -206,6 +217,7 @@ export function StewardConversation({
   onNotesChange,
 }: {
   token: string | undefined;
+  hostId?: string | null;
   failure: LoopxStatusFailure | null;
   editor: ReturnType<typeof useStewardDraft>;
   onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
@@ -213,22 +225,15 @@ export function StewardConversation({
   deferSessionOpen?: boolean;
   onOpened?: () => void;
   api?: Api;
-  ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
   surface?: StewardSurfaceSnapshot | null;
   onRefreshSurface?: () => void;
-  boardModel?: StewardBoardModel | null;
-  onOpenBoard?: (lane?: StewardBoardLaneId) => void;
-  boardOpen?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
   onOpenEntity?: (target: EntityTarget) => void;
-  stewardGoalId?: string | null;
-  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
-  onOpenGoalsOverview?: () => void;
   noteTargetKey?: string;
   note?: (DraftNote & { nonce: number }) | null;
   onNoteConsumed?: (id: string) => void;
@@ -272,6 +277,14 @@ export function StewardConversation({
   const composerAnchorRef = useRef<HTMLDivElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const [focused, setFocused] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const { images, uploads, addImages, bind } = files;
+  const addUploadFiles = (items: File[]) => files.addFiles(items, sessionRef.current);
+  const [resolvingUploads, setResolvingUploads] = useState(false);
+  const imagePickerRef = useRef<HTMLInputElement | null>(null);
+  const filePickerRef = useRef<HTMLInputElement | null>(null);
+  const plusButtonRef = useRef<HTMLButtonElement | null>(null);
   const pressing = useRef(false);
   const leaving = useRef<(() => void) | null>(null);
   const boxPress = useRef<number | null>(null);
@@ -360,8 +373,15 @@ export function StewardConversation({
   }, [token]);
   const canLookupSessions = Boolean(!goalScope && api && ledgerCapture !== false);
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
-  const hasComposerContent = draft.trim() !== '' || notes.length > 0;
-  const collapsed = narrow && !hasComposerContent && !focused && !mentionActive;
+  const [modelSaving, setModelSaving] = useState(false);
+  const [modelSettings, setModelSettings] = useState<ManagerSessionSnapshot['modelSettings']>();
+  const pendingModel = useRef<StewardModelChoice>();
+  const reopenModel = useRef(false);
+  const busy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
+  const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
+  const hasComposerContent = draft.trim() !== '' || notes.length > 0 || images.length > 0 || uploads.length > 0;
+  const collapsed = narrow && !hasComposerContent && !focused && !mentionActive && !menuOpen
+    && !dragOver && !busy && !files.preparing && !files.error && !resolvingUploads;
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
@@ -376,8 +396,8 @@ export function StewardConversation({
   const selectedAgentRef = useRef<string | undefined>(undefined);
   const goalId = goalScope?.goalId;
   const openSession = (signal?: AbortSignal) => goalScope
-    ? openGoalStewardSession(token, goalScope.goalId, signal)
-    : openManagerSession(token, signal, selectedAgentRef.current);
+    ? openGoalStewardSession(token, goalScope.goalId, signal, pendingModel.current)
+    : openManagerSession(token, signal, selectedAgentRef.current, undefined, pendingModel.current);
   const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
   messagesStateRef.current = messages;
   const turnRef = useRef<ManagerTurn | null>(null);
@@ -414,6 +434,8 @@ export function StewardConversation({
     updateNotes(notesRef.current.filter(item => item.id !== id));
   }, [updateNotes]);
 
+  useLayoutEffect(() => bind(sessionId), [bind, sessionId]);
+
   useEffect(() => () => onNotesChangeRef.current?.([]), []);
 
   useEffect(() => {
@@ -436,8 +458,31 @@ export function StewardConversation({
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
   const showTurn = React.useCallback((next: ManagerTurn | null) => { turnRef.current = next; setTurn(next); }, []);
-  const busy = sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
-  const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
+
+  const acceptOpened = (opened: ManagerSessionSnapshot & { sessionId: string }) => {
+    sessionRef.current = opened.sessionId;
+    rememberTail(opened.sessionId, opened.managerTail);
+    openedFor.current = token;
+    expandedOlderRef.current = false;
+    historyGapRef.current = null;
+    setSessionId(opened.sessionId);
+    setMessages(opened.messages);
+    updateHistoryPage(opened.historyPage);
+    setLoadOlderError(null);
+    setModelSettings(opened.modelSettings);
+    const requested = pendingModel.current;
+    pendingModel.current = undefined;
+    reopenModel.current = false;
+    const actual = opened.modelSettings?.observed;
+    if (requested && actual && ((actual.endpoint && requested.endpoint !== actual.endpoint)
+        || (actual.model && requested.model !== actual.model)
+        || (actual.effort && requested.effort && requested.effort !== actual.effort))) {
+      const label = (choice: StewardModelChoice) => [choice.endpoint, choice.model, choice.effort].filter(Boolean).join(' · ');
+      setError(t('loopx.stewardModel.readbackMismatch', label(requested), label(actual)));
+      return false;
+    }
+    return true;
+  };
 
   const autoRecoveredRef = useRef(false);
   const recordOpenFailure = async (
@@ -450,37 +495,25 @@ export function StewardConversation({
       setError(t('loopx.goalSteward.unavailable'));
       return null;
     }
+    setCapabilities(null);
     setError(managerErrorText(cause, null));
+    if (cause instanceof ManagerError && cause.code === 'wrong_manager_session') return null;
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
-    let caps: ManagerCapabilities | null = null;
-    try {
-      caps = await readManagerCapabilities(token, failedAgent, signal);
-    } catch {
-      return null;
-    }
+    const caps = await readManagerCapabilities(token, failedAgent, signal);
     if (signal?.aborted || !caps) return null;
-    const autoTarget = !autoRecoveredRef.current
+    const autoTarget = !pendingModel.current && !autoRecoveredRef.current
       ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
       : null;
     if (autoTarget) {
       autoRecoveredRef.current = true;
       setError(null);
-      setCapabilities(null);
       try {
         const opened = await openManagerSession(token, signal, autoTarget.agentId);
         if (signal?.aborted) return null;
         selectedAgentRef.current = autoTarget.agentId;
-        sessionRef.current = opened.sessionId;
-        rememberTail(opened.sessionId, opened.managerTail);
-        openedFor.current = token;
-        expandedOlderRef.current = false;
-        historyGapRef.current = null;
-        setSessionId(opened.sessionId);
-        setMessages(opened.messages);
-        updateHistoryPage(opened.historyPage);
-        setLoadOlderError(null);
+        if (!options?.deferActiveTurnAttach) acceptOpened(opened);
         if (opened.activeTurn && !options?.deferActiveTurnAttach) {
           attachActiveTurnRef.current(opened.sessionId, opened.activeTurn);
         }
@@ -499,6 +532,45 @@ export function StewardConversation({
 
   const [openRetry, setOpenRetry] = useState(0);
   const openedFor = useRef<string | undefined | null>(null);
+  const clearSession = () => {
+    attemptRef.current++;
+    sendAbort.current?.abort();
+    streamAbort.current?.abort();
+    foregroundSyncAbort.current?.abort();
+    foregroundSyncAbort.current = null;
+    olderAbortRef.current?.abort();
+    olderAbortRef.current = null;
+    expandedOlderRef.current = false;
+    historyGapRef.current = null;
+    lastForegroundSyncAt.current = 0;
+    sessionRef.current = null;
+    tail.current = undefined;
+    openedFor.current = null;
+    setSessionId(null);
+    updateHistoryPage(null);
+    setLoadingOlder(false);
+    setLoadOlderError(null);
+    setModelSettings(undefined);
+    showTurn(null);
+  };
+
+  const modelChanged = (change: StewardModelChange) => {
+    const next = { endpoint: change.endpoint, model: change.model, effort: change.effort };
+    if (change.sessionApplied) {
+      foregroundSyncAbort.current?.abort();
+      setModelSettings(current => current && { ...current, selection: next });
+    }
+    if (!sessionRef.current || change.executorChanged) {
+      pendingModel.current = next;
+      selectedAgentRef.current = change.endpoint;
+    }
+    if (!sessionRef.current || !change.executorChanged) return;
+    clearSession();
+    reopenModel.current = true;
+    setMessages(null);
+    setOpenRetry(previous => previous + 1);
+  };
+
   const sessionOwner = useRef(token);
   const coreDown = failure !== null;
   useEffect(() => {
@@ -506,30 +578,16 @@ export function StewardConversation({
     // a later status refresh does not open another session over the one already open.
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
-      attemptRef.current++;
-      sendAbort.current?.abort();
-      streamAbort.current?.abort();
-      foregroundSyncAbort.current?.abort();
-      foregroundSyncAbort.current = null;
-      olderAbortRef.current?.abort();
-      olderAbortRef.current = null;
-      expandedOlderRef.current = false;
-      historyGapRef.current = null;
-      lastForegroundSyncAt.current = 0;
-      sessionRef.current = null;
-      tail.current = undefined;
-      openedFor.current = null;
-      setSessionId(null);
-      updateHistoryPage(null);
-      setLoadingOlder(false);
-      setLoadOlderError(null);
+      clearSession();
+      pendingModel.current = undefined;
+      reopenModel.current = false;
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
+      setMenuOpen(false); setDragOver(false);
       updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
-      showTurn(null);
     }
-    if (deferSessionOpen) {
+    if (deferSessionOpen && !reopenModel.current) {
       if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
       return;
     }
@@ -540,18 +598,10 @@ export function StewardConversation({
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openSession(controller.signal)
-      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
+      .then(opened => {
         if (!alive) return;
-        sessionRef.current = id;
-        rememberTail(id, managerTail);
-        openedFor.current = token;
-        expandedOlderRef.current = false;
-        historyGapRef.current = null;
-        setSessionId(id);
-        setMessages(history);
-        updateHistoryPage(page);
-        setLoadOlderError(null);
-        if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
+        acceptOpened(opened);
+        if (opened.activeTurn) attachActiveTurnRef.current(opened.sessionId, opened.activeTurn);
       })
       .catch(cause => {
         if (!alive || controller.signal.aborted) return;
@@ -602,10 +652,8 @@ export function StewardConversation({
     }
     if (prior?.sessionId === sessionId && container.scrollTop < Math.min(prior.top, top) - 4) return;
     scrollAnchor.current?.scrollIntoView({ block: 'end' });
-  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable, streamCardCount, recordScrollEnd]);
-  useEffect(() => {
-    measureComposerClearance();
-  }, [collapsed, notes.length, draft]);
+  }, [sessionId, messages?.length, messages?.at(-1)?.id, turn?.state, turn?.steps.length, turn?.workSteps?.length, turn?.answer, composerUnavailable,
+    streamCardCount, recordScrollEnd, collapsed, notes.length, images.length, uploads.length, files.error]);
   useEffect(() => {
     if (typeof ResizeObserver !== 'function' || !composerSlotRef.current) return;
     const observer = new ResizeObserver(() => {
@@ -633,6 +681,7 @@ export function StewardConversation({
 
   const adoptTail = React.useCallback((id: string, snapshot: ManagerSessionSnapshot, settled = false) => {
     rememberTail(id, snapshot.managerTail);
+    if (snapshot.modelSettings) setModelSettings(snapshot.modelSettings);
     const reconciled = reconcileManagerSnapshot({
       existing: messagesStateRef.current,
       currentHistoryPage: historyPageRef.current,
@@ -960,16 +1009,41 @@ export function StewardConversation({
   };
   attachActiveTurnRef.current = attachActiveTurn;
 
-  const sendInSession = async (text: string) => {
+  const sendInSession = async (text: string, attachments?: ComposerAttachments) => {
     const trimmed = text.trim();
     const pendingNotes = notesRef.current;
     const body = pendingNotes.length > 0 ? withNotes(pendingNotes, trimmed) : trimmed;
+    const imageInput = attachments?.images.map(image => ({
+      name: image.name, data_url: `data:${image.mimeType};base64,${image.data}`,
+    })) ?? [];
+    const fileRows = attachments?.uploads ?? [];
     const active = turnRef.current;
     const activeBusy = active !== null && active.state !== 'idle';
-    const id = sessionRef.current ?? sessionId;
+    const id = sessionRef.current;
+    if ((!body && !imageInput.length && !fileRows.length) || activeBusy || !id || failure) return;
+    const sentUploads: ChatUpload[] = [];
+    if (fileRows.length) {
+      const attempt = attemptRef.current;
+      setResolvingUploads(true);
+      try {
+        const receipts = await Promise.all(fileRows.map(row => files.upload(row, id)));
+        if (attemptRef.current !== attempt || sessionRef.current !== id) return;
+        for (const receipt of receipts) {
+          if (!receipt) return;
+          sentUploads.push(receipt);
+        }
+      } finally {
+        setResolvingUploads(false);
+      }
+    }
+    // A deferred open can outlive a removal even for image-only sends.
+    if (attachments) {
+      const current = files.snapshot();
+      if (fileRows.some(row => !current.uploads.some(item => item.key === row.key))
+        || attachments.images.some(image => !current.images.includes(image))) return;
+    }
     // Only a turn still sending or streaming holds the conversation. One that ended without its history
     // coming back (a dropped stream, a failed read) stays on screen but does not block the next message.
-    if (!body || activeBusy || !id || failure) return;
     previousEnd.current = null;
     const attempt = ++attemptRef.current;
     sendAbort.current?.abort();
@@ -983,26 +1057,38 @@ export function StewardConversation({
     setError(null);
     const startedAtMs = Date.now();
     const localId = `local-${startedAtMs}-${attempt}`;
+    const attachmentKey = JSON.stringify([
+      attachments?.images.map(image => image.id) ?? [],
+      sentUploads.map(upload => upload.id),
+    ]);
     const previous = unconfirmedPost.current;
-    const retry = previous?.sessionId === id && previous.message === body ? previous : null;
-    const clientTurnId = retry?.clientTurnId ?? (crypto.randomUUID?.() ?? `${startedAtMs}-${attempt}`);
+    const retry = previous?.sessionId === id && previous.message === body && previous.attachmentKey === attachmentKey ? previous : null;
+    const clientTurnId = retry?.clientTurnId ?? randomUuid();
     // The directory can disappear before fetch settles. Only an acknowledgement consumes the draft.
-    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId };
+    unconfirmedPost.current = { sessionId: id, message: body, clientTurnId, attachmentKey };
     const startedAt = new Date(startedAtMs).toISOString();
     showTurn({ turnId: clientTurnId, eventsPath: '', state: 'sending', startedAt, steps: [], answer: '', error: null });
     if (isTouch) {
       textareaRef.current?.blur?.();
       setFocused(false);
     }
-    setMessages(current => [...(current ?? []), { id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null }]);
+    setMessages(current => [...(current ?? []), {
+      id: localId, role: 'user', text: body, createdAt: startedAt, turnId: null,
+      ...(imageInput.length ? { images: imageInput } : {}),
+      ...(sentUploads.length ? { uploads: sentUploads } : {}),
+    }]);
     const postController = new AbortController();
     sendAbort.current = postController;
     try {
-      const { turnId, eventsPath } = await sendManagerTurn(token, id, body, clientTurnId, postController.signal);
+      const { turnId, eventsPath } = await sendManagerTurn(
+        token, id, body, clientTurnId, postController.signal,
+        { attachments: imageInput, uploads: sentUploads.map(upload => upload.id) },
+      );
       if (!ownsAttempt()) return;
       unconfirmedPost.current = null;
-      setDraft('');
-      updateNotes([]);
+      if (attachments || !draft.trim()) setDraft('');
+      updateNotes(notesRef.current.filter(note => !pendingNotes.includes(note)));
+      if (attachments) files.remove(attachments);
       showTurn({ turnId, eventsPath, state: 'streaming', startedAt, steps: [], answer: '', error: null });
       await runStream(id, turnId, eventsPath, attempt);
     } catch (cause) {
@@ -1035,10 +1121,14 @@ export function StewardConversation({
   };
 
   /** Goal-reader entry does not create a chat session until the person actually sends. */
-  const send = async (text: string) => {
+  const send = async (text: string, includeAttachments = false) => {
+    if (resolvingUploads || (includeAttachments && files.blocked)) return;
+    const preparedAttachments = includeAttachments ? files.snapshot() : undefined;
+    const hasAttachments = Boolean(preparedAttachments?.images.length || preparedAttachments?.uploads.length);
     const active = turnRef.current;
-    if ((!text.trim() && notesRef.current.length === 0) || failure || openingSession.current || (active && active.state !== 'idle')) return;
-    if (sessionRef.current ?? sessionId) { await sendInSession(text); return; }
+    if ((!text.trim() && notesRef.current.length === 0 && !hasAttachments)
+      || failure || modelSaving || openingSession.current || (active && active.state !== 'idle')) return;
+    if (sessionRef.current) { await sendInSession(text, preparedAttachments); return; }
     if (!deferSessionOpen) return;
     const controller = new AbortController();
     openingSession.current = controller;
@@ -1058,21 +1148,13 @@ export function StewardConversation({
         opened = recovered;
       }
       if (controller.signal.aborted) return;
-      sessionRef.current = opened.sessionId;
-      rememberTail(opened.sessionId, opened.managerTail);
-      openedFor.current = token;
-      expandedOlderRef.current = false;
-      historyGapRef.current = null;
-      setSessionId(opened.sessionId);
-      setMessages(opened.messages);
-      updateHistoryPage(opened.historyPage);
-      setLoadOlderError(null);
-      if (opened.activeTurn) {
+      const matches = acceptOpened(opened);
+      if (opened.activeTurn || !matches) {
         if (text.trim()) setDraft(text.trim());
-        attachActiveTurn(opened.sessionId, opened.activeTurn);
+        if (opened.activeTurn) attachActiveTurn(opened.sessionId, opened.activeTurn);
         return;
       }
-      await sendInSession(text);
+      await sendInSession(text, preparedAttachments);
     } finally {
       if (openingSession.current === controller) { openingSession.current = null; setSessionOpening(false); }
     }
@@ -1130,7 +1212,7 @@ export function StewardConversation({
             setSwitchingAgent('restore-profile');
             restoreTrustedOwnerProfile(token)
               .then(() => readManagerCapabilities(token, null))
-              .then(caps => { if (caps) setCapabilities(caps); })
+              .then(setCapabilities)
               .catch(cause => recordOpenFailure(cause))
               .finally(() => setSwitchingAgent(null));
           }}>{t('loopx.stewardRestoreTrustedOwner')}</button>
@@ -1141,19 +1223,12 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
+                .then(opened => {
                   selectedAgentRef.current = alt.agentId;
-                  sessionRef.current = id;
-                  rememberTail(id, managerTail);
-                  openedFor.current = token;
-                  expandedOlderRef.current = false;
-                  historyGapRef.current = null;
+                  pendingModel.current = undefined;
                   setCapabilities(null);
-                  setSessionId(id);
-                  setMessages(history);
-                  updateHistoryPage(page);
-                  setLoadOlderError(null);
-                  if (activeTurn) attachActiveTurn(id, activeTurn);
+                  acceptOpened(opened);
+                  if (opened.activeTurn) attachActiveTurn(opened.sessionId, opened.activeTurn);
                 })
                 .catch(cause => recordOpenFailure(cause))
                 .finally(() => setSwitchingAgent(null));
@@ -1285,6 +1360,12 @@ export function StewardConversation({
                   <div key={entry.message.id} className="row user" data-message-key={entry.message.id}>
                     {noted.notes.length > 0 ? <SentNotes notes={noted.notes} /> : null}
                     {quote !== null ? <div className="bubble-quote" title={quote}>{quote}</div> : null}
+                    {entry.message.images?.length ? <ImageStrip images={entry.message.images.map(image => ({
+                      name: image.name, url: image.data_url,
+                    }))} /> : null}
+                    {entry.message.uploads?.length ? <div className="steward-history-files">
+                      {entry.message.uploads.map(upload => <HistoryUploadChip key={upload.id} upload={upload} token={token} />)}
+                    </div> : null}
                     {body ? <div className="bubble">{body}</div> : null}
                     <Delegations message={entry.message} inGoal={Boolean(goalScope)} />
                     {entry.message.text.trim() ? (
@@ -1385,8 +1466,18 @@ export function StewardConversation({
             ))}
           </div>
         ) : null}
-        <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft); }}>
+        <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft, true); }}>
           <div className="composer-anchor" ref={composerAnchorRef}>
+            <input ref={imagePickerRef} type="file" accept="image/*" multiple hidden
+              onChange={event => {
+                void addImages(Array.from(event.target.files ?? []));
+                event.target.value = '';
+              }} />
+            <input ref={filePickerRef} type="file" multiple hidden
+              onChange={event => {
+                addUploadFiles(Array.from(event.target.files ?? []));
+                event.target.value = '';
+              }} />
             {mentionActive ? (
               <div className="pop-panel steward-mention-popover" role="region" aria-label={t('loopx.stewardMentionTitle')}>
                 <div className="steward-mention-head">
@@ -1467,7 +1558,26 @@ export function StewardConversation({
             ) : null}
             <div
               ref={boxRef}
-              className={`composer-box${collapsed ? ' collapsed' : ''}`}
+              className={`composer-box${collapsed ? ' collapsed' : ''}${dragOver ? ' is-drag-over' : ''}`}
+              onDragOver={event => {
+                if (!Array.from(event.dataTransfer.types).includes('Files')) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'copy';
+                setDragOver(true);
+              }}
+              onDragLeave={event => {
+                if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragOver(false);
+              }}
+              onDrop={event => {
+                if (!event.dataTransfer.files.length) return;
+                event.preventDefault();
+                setDragOver(false);
+                const files = Array.from(event.dataTransfer.files);
+                const droppedImages: File[] = [], droppedFiles: File[] = [];
+                for (const file of files) (coerceImageFile(file) ? droppedImages : droppedFiles).push(file);
+                if (droppedImages.length) void addImages(droppedImages);
+                if (droppedFiles.length) addUploadFiles(droppedFiles);
+              }}
               onPointerMove={(e) => {
                 if (e.pointerType !== 'mouse') return;
                 const r = e.currentTarget.getBoundingClientRect();
@@ -1515,6 +1625,7 @@ export function StewardConversation({
                   ))}
                 </div>
               ) : null}
+              <AttachmentDraft files={files} session={sessionId} />
               <textarea
                 ref={textareaRef}
                 rows={1}
@@ -1538,6 +1649,16 @@ export function StewardConversation({
                     if (found) setPickerOpen(false);
                   }
                 }}
+                onPaste={event => {
+                  const clipboard = event.clipboardData;
+                  const pastedImages = clipboardImageFiles(clipboard);
+                  const pastedFiles = Array.from(clipboard?.files ?? [])
+                    .filter(file => coerceImageFile(file) === null);
+                  if (!pastedImages.length && !pastedFiles.length) return;
+                  event.preventDefault();
+                  if (pastedImages.length) void addImages(pastedImages);
+                  if (pastedFiles.length) addUploadFiles(pastedFiles);
+                }}
                 onSelect={event => {
                   if (goalScope && mentionRange && event.currentTarget.selectionStart !== mentionRange.end) setMentionRange(null);
                 }}
@@ -1558,18 +1679,68 @@ export function StewardConversation({
                       return;
                     }
                   }
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft); }
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) { event.preventDefault(); void send(draft, true); }
                 }}
               />
               <div className="composer-bar">
+                <Popover
+                  label={t('loopx.stewardAdd')}
+                  triggerRef={plusButtonRef}
+                  triggerClassName={`steward-add-btn tool-btn${collapsed ? ' icon-only' : ''}`}
+                  triggerTitle={t('loopx.stewardAdd')}
+                  triggerLabel={t('loopx.stewardAdd')}
+                  triggerTestId="steward-plus-btn"
+                  panelClassName="composer-add-menu steward-add-menu"
+                  placement="above"
+                  align="start"
+                  disabled={busy || messages === null}
+                  trigger={<IconPlus size={19} />}
+                  onOpen={() => {
+                    setMentionRange(null);
+                    setPickerOpen(false);
+                    setFocused(true);
+                  }}
+                  onOpenChange={setMenuOpen}
+                >
+                  {close => <div className="composer-menu-list">
+                    <button type="button" role="menuitem" className="pop-item" onClick={() => {
+                      close();
+                      imagePickerRef.current?.click();
+                    }}>
+                      <span className="pop-item-icon"><IconImage size={18} /></span>
+                      <span className="pop-item-text"><span className="pop-item-label">{t('loopx.stewardAddImage')}</span></span>
+                    </button>
+                    <button type="button" role="menuitem" className="pop-item" onClick={() => {
+                      close();
+                      filePickerRef.current?.click();
+                    }}>
+                      <span className="pop-item-icon"><IconFile size={18} /></span>
+                      <span className="pop-item-text"><span className="pop-item-label">{t('loopx.stewardUploadFile')}</span></span>
+                    </button>
+                    {canLookupSessions && narrow ? <>
+                      <div className="pop-divider" />
+                      <button type="button" role="menuitem" className="pop-item" onClick={() => {
+                        close();
+                        setPickerQuery('');
+                        setPickerOpen(true);
+                        setMentionRange(null);
+                        setFocused(true);
+                      }}>
+                        <span className="pop-item-icon steward-plus-at" aria-hidden="true">@</span>
+                        <span className="pop-item-text"><span className="pop-item-label">{t('loopx.stewardReferenceSession')}</span></span>
+                      </button>
+                    </> : null}
+                  </div>}
+                </Popover>
                 {canLookupSessions ? (
                   <button
                     type="button"
-                    className={`steward-mention-btn tool-btn${collapsed ? ' icon-only' : ''}`}
+                    className={`steward-mention-btn tool-btn${collapsed ? ' icon-only steward-mention-aux' : ''}`}
                     disabled={busy || messages === null}
                     aria-expanded={mentionActive}
                     aria-label={t('loopx.stewardMentionTitle')}
                     title={t('loopx.stewardMentionTitle')}
+                    onMouseDown={event => event.preventDefault()}
                     onClick={() => {
                       if (mentionActive) {
                         setMentionRange(null);
@@ -1586,8 +1757,17 @@ export function StewardConversation({
                   </button>
                 ) : null}
                 <div className="spacer" />
+                {(sessionId || deferSessionOpen) && <StewardModelPicker
+                  token={token} hostId={hostId} sessionId={sessionId}
+                  busy={busy || resolvingUploads || files.preparing} editable={!modelSettings?.original}
+                  localManager={!goalScope} adapters={capabilities?.adapters}
+                  sessionSelection={modelSettings?.selection} modelSettingsSupported={modelSettings?.supported}
+                  onSavingChange={setModelSaving} onModelChanged={modelChanged}
+                />}
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
-                {!stoppable ? <button type="submit" className="send-btn" disabled={busy || (!draft.trim() && notes.length === 0) || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
+                {!stoppable ? <button type="submit" className="send-btn"
+                  disabled={busy || !hasComposerContent || messages === null || files.blocked || resolvingUploads}
+                  aria-label={t('common.send')}><IconSend size={16} /></button> : null}
               </div>
             </div>
           </div>
@@ -1621,6 +1801,7 @@ function defaultAgentLabel(agentId: string): string {
 function managerErrorText(cause: unknown, capabilities: ManagerCapabilities | null = null): string {
   if (cause instanceof ManagerError) {
     if (cause.status === 502 || cause.body.error === 'loopx_core_unavailable') return t('loopx.coreDown');
+    if (cause.code === 'wrong_manager_session') return t('loopx.stewardSessionUnavailable');
     if (cause.code === 'session_queue_full') return t('loopx.queueFull');
     if (cause.code === 'agent_endpoint_unavailable') {
       const parsed = parseUnavailableEndpoint(cause);

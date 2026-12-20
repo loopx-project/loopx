@@ -52,6 +52,7 @@ from .turn_memory.catalog_entry import TURN_MEMORY_CATALOG_ENTRY
 from .registry import CapabilityRegistry
 
 CAPABILITY_CATALOG_SCHEMA_VERSION = "loopx_capability_catalog_v0"
+CAPABILITY_OUTCOMES_SCHEMA_VERSION = "loopx_capability_outcomes_v0"
 CAPABILITY_DETAIL_SCHEMA_VERSION = "loopx_capability_detail_v0"
 
 
@@ -321,7 +322,7 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
 ))
 
 
-def _annotate_entry_commands(records: Iterable[dict[str, Any]]) -> None:
+def _annotate_entry_commands(records: Iterable[dict[str, object]]) -> None:
     affected = [record for record in records if record["id"] in _FULL_CLI_ENTRY_IDS]
     if not affected or monolithic_cli_available():
         return
@@ -339,7 +340,7 @@ def _annotate_entry_commands(records: Iterable[dict[str, Any]]) -> None:
         record["next_real_step"] = f"{hint} {record['next_real_step']}"
 
 
-def _render_entry(record: Mapping[str, Any]) -> str:
+def _render_entry(record: Mapping[str, object]) -> str:
     reason = record.get("entry_command_unavailable_reason")
     label = f"entry unavailable ({reason})" if reason else "entry"
     return f"- {label}: `{record.get('entry_command')}`"
@@ -349,11 +350,39 @@ def build_capability_catalog_packet(
     extension_manifest_paths: Iterable[str | Path] = (),
     *,
     extension_state_file: str | Path | None = None,
+    outcomes_page: int | None = None,
 ) -> dict[str, Any]:
     registry = build_capability_registry(
         extension_manifest_paths,
         extension_state_file=extension_state_file,
     )
+    if outcomes_page is not None:
+        # Browse declarations without ranking them or expanding every provider.
+        ids = registry.capability_ids()
+        size = 8
+        start = (outcomes_page - 1) * size
+        if outcomes_page < 1 or (start and start >= len(ids)):
+            raise ValueError("--outcomes page is outside the public capability catalog")
+        records = [registry.get(key) for key in ids[start : start + size]]
+        _annotate_entry_commands(records)
+        return {
+            "ok": True,
+            "schema_version": CAPABILITY_OUTCOMES_SCHEMA_VERSION,
+            "read_only": True,
+            "execution_authorized": False,
+            "page": outcomes_page,
+            "next_page": outcomes_page + 1 if start + size < len(ids) else None,
+            "total": len(ids),
+            "capabilities": [
+                {
+                    "id": record["id"],
+                    "user_value": record["user_value"],
+                    "provider_ready": record["provider_state"]["ready"],
+                    "entry_command_unavailable_reason": record.get("entry_command_unavailable_reason"),
+                }
+                for record in records
+            ],
+        }
     capabilities = [_summary(record) for record in registry.records()]
     _annotate_entry_commands(capabilities)
     return {
@@ -384,6 +413,23 @@ def build_capability_detail_packet(
 
 
 def render_capability_catalog_markdown(payload: dict[str, Any]) -> str:
+    if payload.get("schema_version") == CAPABILITY_OUTCOMES_SCHEMA_VERSION:
+        lines = [
+            f"# Capability outcomes · page {payload['page']} · {payload['total']} public capabilities",
+            "",
+            "Read-only declarations. Check `capability show <id>` and Goal permissions before use.",
+            "",
+        ]
+        for item in payload["capabilities"]:
+            note = item["entry_command_unavailable_reason"]
+            if not item["provider_ready"]:
+                note = "provider unavailable"
+            suffix = f" ({note})" if note else ""
+            value = " ".join(item["user_value"].split())
+            lines.append(f"- `{item['id']}`{suffix} — {value}")
+        if payload["next_page"] is not None:
+            lines.extend(["", f"Continue with `capability list --outcomes {payload['next_page']}` on the same route."])
+        return "\n".join(lines) + "\n"
     lines = ["# LoopX Capabilities", ""]
     for item in payload.get("capabilities") or []:
         if not isinstance(item, Mapping):

@@ -21,6 +21,7 @@ from ..reasoning_effort import REASONING_EFFORTS
 # Every name stays importable from this module, which tests and smokes use.
 from ..capabilities.steward_executor.machine_defaults import (  # noqa: F401
     MANAGER_ENDPOINT_INDIVIDUAL,
+    MANAGER_ENDPOINT_AGY_CLI,
     MANAGER_ENDPOINT_KINDS,
     MANAGER_ENDPOINT_MANAGED,
     MANAGER_EXECUTOR_KIND_INDIVIDUAL,
@@ -425,6 +426,30 @@ def manager_capabilities_projection(
     )
 
 
+def manager_capabilities_with_steward_projection(
+    controller: Any, store: Any, *,
+    endpoint_capabilities: list[dict[str, Any]] | None = None,
+    host_container: str | None = None,
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Compose the manager section and owner-scoped steward adapter rows.
+
+    The effective runtime profile is read from the manager projection first so
+    the top-level adapter list applies the same trusted-owner boundary without
+    enlarging the chat request handler with catalog projection logic.
+    """
+
+    rows = endpoint_capabilities or []
+    manager = manager_capabilities_projection(
+        controller, store, endpoint_capabilities=rows, host_container=host_container,
+    )
+    from .endpoint_catalog import project_steward_endpoint_capabilities
+
+    adapters = project_steward_endpoint_capabilities(
+        rows, manager.get("runtime", {}).get("runtime_profile"),
+    )
+    return manager, adapters
+
+
 def _machine_default_text(
     machine_defaults: Mapping[str, Any] | None, field: str
 ) -> str:
@@ -518,8 +543,15 @@ def _controller_endpoint_availability(
             return {}
     if not isinstance(rows, list):
         return {}
+    from .endpoint_catalog import steward_oar_available
+
+    resolver = getattr(controller, "manager_runtime_profile", None)
+    try:
+        runtime = resolver() if callable(resolver) else None
+    except Exception:  # noqa: BLE001 - availability readback remains advisory.
+        runtime = None
     return {
-        str(row.get("agent_id")): bool(row.get("available"))
+        str(row.get("agent_id")): row.get("available") is True or steward_oar_available(row, runtime)
         for row in rows
         if isinstance(row, Mapping) and str(row.get("agent_id") or "")
     }
@@ -1138,11 +1170,15 @@ def manager_session_quota_route(controller: Any, session: Mapping[str, Any]) -> 
     defaults = steward_machine_defaults(controller)
     previous = session.get("manager_executor_allocation") or {}
     primary = _machine_default_text(defaults, "executor_endpoint")
+    local_explicit_executor = (
+        previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+        and session.get("steward_context") is None
+    )
     if (not defaults or defaults.get("status") != "ready"
             or _manager_selection_policy(defaults) != FLEXIBLE_SELECTION_POLICY
             or primary not in {"antigravity", "codex"}
             or set(_manager_eligible_endpoints(defaults)) != {"antigravity", "codex"}
-            or previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+            or local_explicit_executor
             or session.get("requested_agent_model_id") or session.get("requested_agent_reasoning_effort")
             or session.get("codex_home") not in (None, str(controller.codex_home))):
         return None
@@ -1236,7 +1272,7 @@ def manager_session_model_allocation(
                 or not any(_machine_default_endpoint_text(defaults, str(endpoint), name) for name in
                            ("model", "reasoning_effort"))):
             return None
-        proposed = manager_executor_allocation(controller, endpoint, machine_defaults=defaults,
+        proposed = manager_executor_allocation(controller, None, machine_defaults=defaults,
             environ=operator_credential_resolution(controller)["environ"])
         if proposed["executor_endpoint"] != endpoint:
             return None
@@ -1275,7 +1311,12 @@ def manager_session_model_allocation(
     )
     if defaults.get("configuration_revision") == previous.get("configuration_revision"):
         return previous if legacy_model_not_adopted else None
-    requested = endpoint if previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT else None
+    requested = (
+        endpoint
+        if previous.get("allocation_reason") == MANAGER_ALLOCATION_REASON_USER_EXPLICIT
+        and session.get("steward_context") is None
+        else None
+    )
     proposed = manager_executor_allocation(
         controller, requested, machine_defaults=defaults,
         environ=operator_credential_resolution(controller)["environ"],

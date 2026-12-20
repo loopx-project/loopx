@@ -67,6 +67,79 @@ async function patch(store: AuthorityStore, todoId: string, extra: JsonObject) {
 }
 
 for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: inspection distinguishes owner proof, context, environment and source session`, async t => {
+    const f = await fixture(t, provider);
+    const source = {...f.base, action: "inspect"};
+    const before = await loaded(f.store);
+    const missingProof = await executeTodoContinuation(f.store, source);
+    assert.equal(missingProof.can_adopt, false);
+    assert.equal((missingProof.preview as JsonObject).next_action, "inspect_with_proof");
+    assert.equal((missingProof.execution_authority as JsonObject).reason_code, "lease_fence_required");
+    assert.match(String(missingProof.next_step), /--task-lease-idempotency-key.*--task-lease-expected-version/);
+    assert.doesNotMatch(String(missingProof.next_step), /transfer|prepare/);
+    const owner = {...source, lease_proof: f.sourceProof};
+    const wrong = await executeTodoContinuation(f.store, {...owner,
+      lease_proof: {...f.sourceProof, expected_version: f.sourceProof.expected_version + 1}});
+    assert.equal((wrong.preview as JsonObject).next_action, "resolve_execution");
+    assert.equal((wrong.preview as JsonObject).can_adopt, false);
+    const initial = await executeTodoContinuation(f.store, owner);
+    assert.equal((initial.preview as JsonObject).next_action, "prepare_if_agreed");
+    assert.equal((initial.preview as JsonObject).source_session_matches, null);
+    assert.equal((initial.preview as JsonObject).failed_attempt_count, null);
+    assert.equal(initial.note_state, "missing");
+    assert.equal((initial.availability as JsonObject).ready, true);
+    assert.match(String(initial.next_step), /handoff prepare/);
+    assert.doesNotMatch(String(initial.next_step), /restore/i);
+    assert.deepEqual(await loaded(f.store), before);
+
+    const preparation = await executeTodoContinuation(f.store, {...f.prepare, context: {
+      ...f.prepare.context, approaches_tried: [
+        {approach: "First route", outcome: "failed", reason: "Missing input"},
+        {approach: "Second route", outcome: "partial", reason: "Pending review"}]}});
+    assert.equal(preparation.ok, true);
+    assert.equal(preparation.preview, undefined);
+    const prepared = await loaded(f.store);
+    const same = await executeTodoContinuation(f.store, owner);
+    assert.equal(same.can_adopt, false);
+    assert.equal((same.preview as JsonObject).source_session_matches, true);
+    assert.equal((same.preview as JsonObject).next_action, "inspect_from_receiver");
+    const changeOwner = await executeTodoContinuation(f.store, {...owner, target_agent_id: "agent-b"});
+    assert.equal((changeOwner.preview as JsonObject).next_action, "review_transfer");
+    assert.equal((changeOwner.preview as JsonObject).can_adopt, false);
+    assert.match(String(same.next_step), /source session/i);
+    const waiting = await f.inspect();
+    assert.equal(waiting.can_adopt, false);
+    assert.equal((waiting.preview as JsonObject).next_action, "resolve_execution");
+    assert.match(String(waiting.next_step), /transfer --transfer-claim/);
+    assert.deepEqual(await loaded(f.store), prepared);
+
+    assert.equal((await f.transfer()).status, "applied");
+    const received = await loaded(f.store);
+    const missingFile = await executeTodoContinuation(f.store,
+      {...f.receiver, action: "inspect", artifacts: ["report.md"]});
+    assert.equal(missingFile.can_adopt, false);
+    assert.equal((missingFile.preview as JsonObject).next_action, "restore_inputs");
+    assert.equal((missingFile.preview as JsonObject).missing_artifact_count, 1);
+    assert.equal(missingFile.note_state, "current");
+    assert.match(String(missingFile.next_step), /restore/i);
+    assert.doesNotMatch(String(missingFile.next_step), /prepare/);
+    await writeFile(join(f.root, "report.md"), "review");
+    const ready = await executeTodoContinuation(f.store,
+      {...f.receiver, action: "inspect", artifacts: ["report.md"]});
+    assert.equal(ready.can_adopt, true);
+    // The standalone preview may cross a display boundary. No note, task
+    // prose, raw session identity, artifact path or execution key travels.
+    assert.deepEqual(ready.preview, {
+      goal_id: "goal-a", todo_id: f.base.todo_id, provider_revision: received.provider_revision,
+      agent_id: "agent-b", claimed_by: "agent-b", note_state: "current", source_session_matches: false,
+      execution_authority: {allowed: true, reason_code: "terminal_fence_verified"},
+      workspace_available: true, artifact_count: 1, missing_artifact_count: 0, failed_attempt_count: 1,
+      can_adopt: true, next_action: "review_adoption",
+    });
+    assert.equal(ready.next_step, indexCoordinationProjection(received.head, "goal-a").todos.get(f.base.todo_id)!.text);
+    assert.deepEqual(await loaded(f.store), received);
+  });
+
   test(`${provider}: leased context crosses claim transfer, durable adoption and current execution readback`, async t => {
     const f = await fixture(t, provider);
     const before = await loaded(f.store);
@@ -139,7 +212,12 @@ test("claim transfer never refreshes previously stale context", async t => {
   const original = indexCoordinationProjection((await loaded(f.store)).head, "goal-a").todos.get(f.base.todo_id)!.note;
   assert.equal((await f.transfer()).status, "applied");
   assert.equal(indexCoordinationProjection((await loaded(f.store)).head, "goal-a").todos.get(f.base.todo_id)!.note, original);
-  assert.equal((await f.inspect()).note_state, "stale");
+  const stale = await f.inspect();
+  assert.equal(stale.note_state, "stale");
+  assert.equal((stale.preview as JsonObject).source_session_matches, null);
+  assert.equal((stale.preview as JsonObject).failed_attempt_count, null);
+  assert.match(String(stale.next_step), /handoff prepare/);
+  assert.doesNotMatch(String(stale.next_step), /restore/i);
   assert.equal((await executeTodoContinuation(f.store, await f.adopt())).ok, false);
 });
 
@@ -208,6 +286,15 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CL
   const prepareArgs = [...sourceArgs, "--operation-id", "cli-prepare",
     "--expected-revision", String(f.prepare.expected_provider_revision), "--rationale", "Continue with the preserved decision"];
   const beforePrepare = await loaded(f.store);
+  for (const ids of [[], ["--todo-id", "another", "--todo-id", f.base.todo_id]]) {
+    await assert.rejects(run(["handoff", "inspect", "--goal-id", "goal-a", "--agent-id", "agent-a",
+      "--session-id", "source", ...ids, ...sourceArgs]), error => {
+      const response = JSON.parse((error as Error & {stdout: string}).stdout);
+      assert.equal(response.reason_code, "invalid_continuation_request");
+      assert.equal(response.preview, undefined);
+      return true;
+    });
+  }
   await assert.rejects(handoff("prepare", "agent-a", "source", prepareArgs.slice(sourceArgs.length)), error => {
     const failure = error as Error & {code: number; stdout: string};
     assert.equal(failure.code, 1);
@@ -245,14 +332,27 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CL
   assert.equal(transfer.ok, true, JSON.stringify(transfer));
   const receiverArgs = ["--task-lease-idempotency-key", f.receiverProof.idempotency_key,
     "--task-lease-expected-version", String(f.receiverProof.expected_version)];
+  const {stdout: digest} = await executeFile(PYTHON, ["-m", "loopx.cli", "--registry", registry,
+    "--runtime-root", f.root, "handoff", "inspect", "--format", "digest", "--goal-id", "goal-a",
+    "--todo-id", f.base.todo_id, "--agent-id", "agent-b", "--session-id", "receiver",
+    "--workspace", f.root, "--artifact", "missing.md", ...receiverArgs],
+    {env: {...process.env, PYTHONPATH: process.cwd()}, timeout: 60000});
+  assert.match(digest, /Current claimant: agent-b/);
+  assert.match(digest, /Can adopt: no/);
+  assert.match(digest, /Restore.*artifact/i);
+  assert.doesNotMatch(digest, /handoff prepare/);
   const inspect = await handoff("inspect", "agent-b", "receiver", receiverArgs);
   assert.equal(inspect.can_adopt, true, JSON.stringify(inspect));
+  assert.equal(inspect.preview.next_action, "review_adoption");
+  assert.equal(inspect.preview.provider_revision, inspect.provider_revision);
+  assert.equal(inspect.preview.failed_attempt_count, null);
   const beforeInspect = await readFile(state, "utf8");
   await handoff("inspect", "agent-b", "receiver", receiverArgs);
   assert.equal(await readFile(state, "utf8"), beforeInspect);
   const adopted = await handoff("adopt", "agent-b", "receiver", [...receiverArgs,
     "--operation-id", "cli-adopt", "--expected-revision", inspect.provider_revision]);
   assert.equal(adopted.current_authority_verified, true, JSON.stringify(adopted));
+  assert.equal(adopted.preview, undefined);
   assert.ok(["delivered", "current"].includes(adopted.projection_delivery));
   assert.equal((await projected()).claimed_by, "agent-b");
 });

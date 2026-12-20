@@ -11,16 +11,21 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 registerHooks({ load(url, context, next) {
   return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
 } });
+const { t: translate } = await import('../src/i18n/index.js');
 const { StewardPage } = await import('../src/components/StewardPage.js');
 const {
   ManagerError,
   detectStewardHostContainer,
   openManagerSession,
   readManagerSessionSnapshot,
+  readManagerCapabilities,
+  restoreTrustedOwnerProfile,
   refreshManagerTail,
   selectUnconfiguredStewardAutoRecovery,
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
+const { t } = await import('../src/i18n/index.js');
+const { openStewardPlus } = await import('./popover-test-utils');
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
 
@@ -147,6 +152,46 @@ test('a pending turn submission holds synchronous ownership and late acceptance 
   }
 });
 
+test('a revoked local steward offers retry without reading Lark diagnostics or suggesting reconnection', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const paths: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    paths.push(new URL(url, 'http://localhost').pathname);
+    return Response.json({ ok: false, error_code: 'wrong_manager_session', error: 'Check Lark and retry.' }, { status: 409 });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardPage, { token: 'test', failure: null })); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  assert.deepEqual(paths, ['/api/loopx/api/chat/sessions']);
+  const rendered = JSON.stringify(ui.toJSON());
+  assert.ok(rendered.includes(translate('loopx.stewardSessionUnavailable')));
+  assert.doesNotMatch(rendered, /Lark|Feishu|飞书/i);
+  assert.equal(ui.root.findByProps({ className: 'steward-chat-failure-actions' }).findAllByType('button').length, 1);
+});
+
+test('a selected or unverified original steward cannot enter local Agent recovery or change the machine profile', async t => {
+  let selection: unknown;
+  const otherCalls: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/app-steward')) return json(selection);
+    otherCalls.push(path);
+    return json({ ok: true, manager: { runtime: { runtime_profile: 'restricted' } } });
+  });
+  const local = { ok: true, binding_id: null, session_id: null };
+  selection = local;
+  const stale = await readManagerCapabilities('test');
+  assert.ok(stale);
+  otherCalls.length = 0;
+  for (selection of [{ ok: true, binding_id: 'private', session_id: 'original' },
+    { ...local, session_id: 'original' }, { ...local, binding_id: 'private' }, { ok: true }, { ...local, ok: false }]) {
+    assert.equal(await readManagerCapabilities('test'), null);
+    await assert.rejects(restoreTrustedOwnerProfile('test'), ManagerError);
+    await assert.rejects(switchManagerAgent('test', 'claude-code', { ...stale, runtimeProfile: 'trusted_owner' }), ManagerError);
+    assert.deepEqual(otherCalls, []);
+  }
+});
+
 test('when the steward default endpoint is missing, the failure view offers available agents and switches on click', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -157,6 +202,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
   const configCalls: Array<{ path: string; body: Record<string, unknown> }> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/sessions')) {
       sessionBodies.push(body);
@@ -233,6 +279,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
   const rollbacks: Array<Record<string, unknown>> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/sessions')) {
       const agent = typeof body.agent_id === 'string' ? body.agent_id : 'codex';
@@ -302,6 +349,7 @@ test('when apply encounters a transport failure without a transaction receipt, s
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/capabilities')) {
       return json({
         ok: true,
@@ -359,6 +407,7 @@ test('when prior profile was restricted and fallback session fails, concurrent t
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       // While session open is in flight, user concurrently saved trusted_owner in Settings:
       runtimeProfile = 'trusted_owner';
@@ -401,6 +450,7 @@ test('when fallback session fails but configuration was updated concurrently, ro
   let rollbackExecuteCalls = 0;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
     if (path.endsWith('/api/chat/machine-configuration/preview')) {
       return json({ ok: true, plan_revision: 'sha256:plan-restrict' });
@@ -455,6 +505,7 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
   let applyCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/capabilities')) {
       return json({
         ok: true,
@@ -601,6 +652,10 @@ test('StewardConversation omits duplicate bottom quiet status bar so topbar Matt
 test('narrow steward composer auto-collapses to single-line pill, expands on focus/draft/note/@ trigger, and collapses back when empty', async () => {
   const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
   const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const oldInnerWidth = Object.getOwnPropertyDescriptor(globalThis, 'innerWidth');
+  const oldInnerHeight = Object.getOwnPropertyDescriptor(globalThis, 'innerHeight');
+  Object.defineProperty(globalThis, 'innerWidth', { configurable: true, value: 390 });
+  Object.defineProperty(globalThis, 'innerHeight', { configurable: true, value: 844 });
   let narrowMatches = true;
   const mqListeners = new Set<() => void>();
   const docListeners = new Map<string, Set<(e: unknown) => void>>();
@@ -662,7 +717,7 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
         failure: null,
         deferSessionOpen: true,
         api: fakeApi,
-      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0 }) }) });
+      }), { createNodeMock: () => ({ scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null, closest: () => null, style: { setProperty() {}, getPropertyValue: () => '0' }, getBoundingClientRect: () => ({ top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }) }) });
       await tick();
     });
 
@@ -678,6 +733,21 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 1, 'expanded composer shows @ label');
     await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
     assert.equal(isCollapsed(), true, 'blurring empty composer collapses it back');
+
+    // 2b. The collapsed + opens the same anchored Liquid Glass menu and keeps the pill expanded.
+    await openStewardPlus(renderer!);
+    assert.equal(isCollapsed(), false, 'opening + keeps the composer expanded');
+    const plusMenu = renderer!.root.findAllByProps({ role: 'menu' })
+      .find(node => node.props['aria-label'] === t('loopx.stewardAdd'))!;
+    assert.match(plusMenu.props.className, /pop-panel anchored-pop/);
+    const plusLabels = plusMenu.findAllByProps({ className: 'pop-item-label' }).map(node => node.children.join(''));
+    assert.deepEqual(plusLabels, [t('loopx.stewardAddImage'), t('loopx.stewardUploadFile'), t('loopx.stewardReferenceSession')]);
+    assert.equal(plusMenu.findAllByProps({ className: 'pop-divider' }).length, 1);
+    const plusTrigger = renderer!.root.findByProps({ 'data-testid': 'steward-plus-btn' });
+    assert.equal(plusTrigger.parent?.props.className, 'pop');
+    await act(async () => { plusTrigger.props.onClick(); });
+    await act(async () => { findBox().props.onBlur({ relatedTarget: null }); });
+    assert.equal(isCollapsed(), true);
 
     // 3. Clicking @ button from collapsed state expands composer and opens @ popover; toggling off + blur collapses back.
     await act(async () => { findMentionBtn().props.onClick(); await tick(); });
@@ -720,6 +790,8 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     await act(async () => renderer?.unmount());
     if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow); else Reflect.deleteProperty(globalThis, 'window');
     if (oldDocument) Object.defineProperty(globalThis, 'document', oldDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (oldInnerWidth) Object.defineProperty(globalThis, 'innerWidth', oldInnerWidth); else Reflect.deleteProperty(globalThis, 'innerWidth');
+    if (oldInnerHeight) Object.defineProperty(globalThis, 'innerHeight', oldInnerHeight); else Reflect.deleteProperty(globalThis, 'innerHeight');
   }
 });
 
@@ -1618,6 +1690,7 @@ test('StewardConversation auto-recovers unconfigured missing Codex to ready Anti
   const openContainers: Array<string | null> = [];
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       openBodies.push(body);
@@ -1688,6 +1761,7 @@ test('StewardConversation never silently overrides an explicitly configured miss
   let openCalls = 0;
   globalThis.fetch = async (input) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       openCalls++;
       return new Response(JSON.stringify({
@@ -1736,6 +1810,100 @@ test('StewardConversation never silently overrides an explicitly configured miss
   }
 });
 
+test('a deferred Steward send follows its bound model even after a rejected post', async ctx => {
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const posts: string[] = [];
+  let reject!: (response: Response) => void;
+  const pending = new Promise<Response>(resolve => { reject = resolve; });
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname.split('/').pop()!;
+    if (init?.method === 'POST') posts.push(path);
+    if (path === 'machine-configuration') return json({ revision: 'a', machine_configuration: { namespaces: {
+      steward_executor: { schema_version: 'steward_executor_machine_defaults_v1',
+        executor_endpoint: 'codex', executor_model: 'default-model', executor_reasoning_effort: 'high' },
+    } } });
+    if (path === 'sessions') return json({ session_id: 'live' });
+    if (path === 'live') return json({ messages: [], session: {
+      session_id: 'live', channel_id: 'manager', agent_id: 'codex',
+      agent_model_id: 'session-model', agent_reasoning_effort: 'medium', model_settings_supported: false,
+    } });
+    if (path === 'turns') return pending;
+    return json({});
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, deferSessionOpen: true, surface: null }));
+    await tick();
+  });
+  const title = () => ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title;
+  assert.equal(title(), 'codex · default-model · high');
+  assert.ok(!posts.includes('sessions'));
+  await act(async () => ui.root.findByType('textarea').props.onChange({ target: { value: 'check' } }));
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+  assert.equal(title(), 'codex · session-model · medium');
+  await act(async () => { reject(new Response('{}', { status: 400 })); await tick(); });
+  assert.equal(title(), 'codex · session-model · medium');
+  assert.equal(ui.root.findByType('textarea').props.value, 'check');
+  assert.deepEqual(posts.filter(path => path !== 'agent-model-options'), ['sessions', 'turns']);
+});
+
+test('an explicit executor switch opens the verified choice without writing runtime permissions', async ctx => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const opens: unknown[] = [], writes: string[] = [];
+  let config = { schema_version: 'steward_executor_machine_defaults_v1', executor_endpoint: 'codex',
+    executor_model: 'first', executor_reasoning_effort: 'high' };
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname.split('/').pop();
+    const body = JSON.parse(String(init?.body ?? '{}'));
+    if (path === 'app-steward') return json({ ok: true, binding_id: null, session_id: null });
+    if (path === 'machine-configuration') return json({ revision: 'a', machine_configuration: { namespaces: { steward_executor: config } } });
+    if (path === 'capabilities') return json({ adapters: ['codex', 'agy-cli'].map(agent_id => ({ agent_id, available: true })) });
+    if (path === 'agent-model-options') return json({ agent_id: body.agent_id, supported: true, model: {
+      options: [{ value: body.agent_id === 'codex' ? 'first' : 'second', reasoning_efforts: ['high'] }],
+    } });
+    if (path === 'preview') return json({ current_revision: 'a', plan_revision: 'b' });
+    if (path === 'apply') {
+      writes.push(body.namespace);
+      config = body.namespace_configuration;
+      return json({ transaction_id: 'saved' });
+    }
+    if (path === 'sessions') { opens.push(body); return json({ session_id: config.executor_endpoint }); }
+    return json({ messages: [], session: {
+      session_id: path, agent_id: path, agent_model_id: path === 'codex' ? 'first' : 'kept', agent_reasoning_effort: 'high',
+    } });
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null, initialDraft: 'retain' }));
+    await tick();
+  });
+  for (const key of ['trigger', 'executor-agy-cli']) {
+    await act(async () => { ui.root.findByProps({ 'data-testid': 'steward-model-' + key }).props.onClick(); await tick(); });
+  }
+  assert.deepEqual(writes, ['steward_executor']);
+  assert.deepEqual(opens, [{ context_kind: 'manager' },
+    { context_kind: 'manager', agent_id: 'agy-cli', agent_model_id: 'second', agent_reasoning_effort: 'high' }]);
+  assert.equal(ui.root.findByType('textarea').props.value, 'retain');
+  assert.match(ui.root.findByProps({ role: 'alert' }).children.join(''), /kept/);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'agy-cli · kept · high');
+});
+
 test('StewardConversation deferred open sends the first prompt once after auto-recovery to Antigravity', async () => {
   const saved = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -1748,6 +1916,7 @@ test('StewardConversation deferred open sends the first prompt once after auto-r
   let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (!body.agent_id) {
@@ -1829,6 +1998,7 @@ test('StewardConversation deferred open preserves prompt in draft when auto-reco
   let streamCtrl: ReadableStreamDefaultController<Uint8Array> | undefined;
   globalThis.fetch = async (input, init) => {
     const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
     if (path.endsWith('/api/chat/sessions')) {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       if (!body.agent_id) {

@@ -4107,6 +4107,8 @@ a.pop-item {
   font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
 }
 .handoff-origin strong { font-size: 14px; font-weight: 550; color: var(--text); }
+.handoff-tasks { flex-basis: 100%; color: var(--text); }
+.handoff-tasks button { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .handoff-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 5px 0; font-size: 14px; }
 .handoff-options > span { flex-basis: 5.6em; color: var(--muted); }
 .handoff-options > div {
@@ -11758,7 +11760,6 @@ div.file-card:hover { background: var(--surface); }
 
 .sched-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .sched-card { display: flex; align-items: center; gap: 6px; padding: 10px 8px 10px 2px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); }
-.sched-card.off .sched-open { opacity: 0.55; }
 .sched-main { flex: 1; min-width: 0; }
 .sched-open { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 8px 10px; border: 0; background: none; font: inherit; text-align: left; border-radius: var(--radius-sm); cursor: pointer; }
 .sched-open:hover { background: var(--hover); }
@@ -11766,7 +11767,8 @@ div.file-card:hover { background: var(--surface); }
 .sched-freq { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
 .sched-freq .agent-mark { flex: none; color: var(--muted); }
 .sched-agent-name { flex: none; }
-.sched-meta { font-size: 12px; color: var(--faint); }
+.sched-meta { font-size: 12px; color: var(--text); text-wrap: balance; word-break: keep-all; overflow-wrap: anywhere; }
+.sched-main > .link { min-height: 44px; padding: 8px 10px; }
 .sched-problem { font-size: 12px; color: var(--warn); }
 .sched-side { display: flex; align-items: center; gap: 6px; padding-right: 6px; flex: none; }
 
@@ -11830,7 +11832,6 @@ div.file-card:hover { background: var(--surface); }
   .sched-page { padding: 20px 14px 48px; }
   .sched-head { flex-direction: column; }
   .sched-card { padding: 8px 6px 8px 0; }
-  .sched-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* Usage and runtime diagnostics are a document-style page, not a floating panel. */
@@ -15663,7 +15664,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .sched-index .sched-sub { display: none; }
 .sched-index .sched-head > button { margin-top: 16px; }
 .sched-filters { display: flex; gap: 4px; margin: 8px 0 22px; }
-.sched-filters button { flex: 1; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
+.sched-filters button { flex: 1 1 auto; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
 .sched-filters button[aria-pressed='true'] { background: var(--active); color: var(--text); }
 .sched-layout .sched-card { flex-wrap: wrap; padding: 12px; margin-bottom: 10px; border-radius: var(--radius-lg); background: var(--surface); }
 .sched-layout .sched-card.selected { border-color: var(--border-strong); background: var(--active); }
@@ -16238,106 +16239,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   padding: 0;
   pointer-events: auto;
 }
-/* Pending Goals float as a quiet frosted thumb chip above the steward composer until tapped. */
-.steward-asks {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  padding-bottom: 8px;
-  pointer-events: none;
-}
-.steward-asks > * { pointer-events: auto; }
-.steward-dock-strip { position: relative; min-width: 0; background: var(--bg); }
-.steward-dock-strip::before, .steward-dock-strip::after {
-  content: '';
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  width: 28px;
-  z-index: 1;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 0.14s ease;
-}
-.steward-dock-strip::before { left: 0; background: linear-gradient(to right, var(--bg) 24%, transparent); }
-.steward-dock-strip::after { right: 0; background: linear-gradient(to left, var(--bg) 24%, transparent); }
-.steward-dock-strip.has-left::before, .steward-dock-strip.has-right::after { opacity: 1; }
-.steward-ask-orb-row {
-  justify-content: flex-start;
-  padding: 4px 2px;
-  pointer-events: auto;
-  overscroll-behavior-x: contain;
-  overflow-anchor: none;
-  scroll-behavior: smooth;
-  scroll-padding-inline: 24px;
-}
-.steward-dock-strip.has-right .steward-ask-orb-row { padding-right: 20px; }
-.steward-ask-orb { pointer-events: auto; }
-.steward-tray.main-dock-tray { border: 1px solid var(--border); border-radius: var(--radius-lg); background: var(--surface); box-shadow: var(--shadow-card); overflow: hidden; }
-.steward-tray .main-dock-tray-title { font-size: 14px; }
-.steward-tray .main-dock-tray-title .main-dock-count { margin-left: 6px; color: var(--muted); }
-.steward-tray .main-dock-close { width: 36px; height: 36px; border-radius: var(--radius-sm); }
-.steward-tray-body {
-  max-height: min(46dvh, 380px);
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  -webkit-overflow-scrolling: touch;
-  scrollbar-width: thin;
-  scrollbar-color: var(--border-strong) transparent;
-}
-.steward-tray-list {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.steward-tray-item + .steward-tray-item { border-top: 1px solid var(--border); }
-.steward-tray-row {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 4px;
-  width: 100%;
-  min-height: 52px;
-  padding: 12px 14px;
-  border: 0;
-  background: none;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-}
-.steward-tray-row:hover { background: var(--hover); }
-.steward-tray-title {
-  max-width: 100%;
-  font-size: 14px;
-  font-weight: 500;
-  color: var(--text);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.steward-tray-sub {
-  max-width: 100%;
-  font-size: 12px;
-  color: var(--muted);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.steward-tray-more {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  min-height: 36px;
-  padding: 6px 13px;
-  border: 0;
-  background: none;
-  color: var(--muted);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-.steward-tray-more:hover { background: var(--hover); color: var(--text); }
 .steward-entry-dot {
   position: absolute;
   top: 7px;
@@ -16375,11 +16276,6 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 @media (max-width: 640px) {
   .overview-goal-actions .overview-more,
   .overview-goal-actions .goal-lifecycle { min-height: 32px; }
-  .steward-ask-orb { min-height: 36px; padding: 0 10px; font-size: 12.5px; }
-  .steward-tray { max-height: min(44dvh, 360px); display: flex; flex-direction: column; }
-  .steward-tray-body { max-height: min(38dvh, 310px); flex: 1 1 auto; min-height: 0; }
-  .steward-tray .main-dock-close { width: 44px; height: 44px; }
-  .steward-tray-row, .steward-tray-more { min-height: 42px; }
 }
 
 .steward-hint { margin: 0 0 8px; color: var(--faint); font-size: 13px; }
@@ -16582,3 +16478,32 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .loopx-group:has(.goal-details) .loopx-group-name,
 .overview-goal:has(.goal-details) .overview-goal-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* Floating hover/focus tooltip for icon-only controls across bars, rails and drawers. */
+.icon-tooltip {
+  position: fixed;
+  z-index: 90;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .icon-tooltip {
+    animation: icon-tooltip-in 110ms ease-out;
+  }
+}
+
+@keyframes icon-tooltip-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

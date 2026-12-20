@@ -1,11 +1,9 @@
-"""Session/turn identity, retry classification, scope storage, and typed protocols."""
+"""Steward session lookup, attempt recovery, retry classification and typed protocols."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-import hashlib
-import json
 from pathlib import Path
 import time
 from typing import Literal, NoReturn, Protocol, overload
@@ -20,6 +18,15 @@ from .steward_followup_reconcile import (
     resolve_followup_journal_runtime_root,
 )
 from .steward_monitor_scope import (
+    STEWARD_BACKGROUND_CHANNEL_PREFIX as STEWARD_BACKGROUND_CHANNEL_PREFIX,
+    STEWARD_BACKGROUND_SESSION_PREFIX as STEWARD_BACKGROUND_SESSION_PREFIX,
+    actor_steward_binding_id as actor_steward_binding_id,
+    advancement_turn_id as advancement_turn_id,
+    monitor_turn_id as monitor_turn_id,
+    steward_background_channel_id as steward_background_channel_id,
+    steward_background_session_id as steward_background_session_id,
+    steward_monitor_delivery_dir as steward_monitor_delivery_dir,
+    steward_monitor_snapshot_path as steward_monitor_snapshot_path,
     _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
     normalize_steward_monitor_scope as normalize_steward_monitor_scope,
     read_steward_monitor_scope as read_steward_monitor_scope,
@@ -31,8 +38,6 @@ from .steward_monitor_scope import (
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
-STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."
-STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
@@ -293,23 +298,6 @@ def _coerce_dict(raw: object) -> dict[str, object]:
     return {str(k): v for k, v in raw.items()}
 
 
-def steward_background_session_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_SESSION_PREFIX}{binding_id}"
-
-
-def steward_background_channel_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_CHANNEL_PREFIX}{binding_id}"
-
-
-def actor_steward_binding_id(actor: Mapping[str, object]) -> str | None:
-    if actor.get("schema_version") != "loopx_steward_managed_actor_v0":
-        return None
-    goal_id = str(actor.get("goal_id") or "")
-    if not goal_id.startswith("steward-agent-"):
-        return None
-    return goal_id.removeprefix("steward-agent-") or None
-
-
 def lookup_steward_monitor_turn(
     store: StewardSessionStoreProtocol,
     binding_id: str | None,
@@ -416,27 +404,6 @@ class StewardObservationAdapter:
 
     def start_turn(self, *_args: object, **_kwargs: object) -> NoReturn:
         raise ValueError("native watch observations do not invoke a model")
-
-
-def monitor_turn_id(todo: Mapping[str, object]) -> str:
-    # The native deadline, not a wall-clock tick, names this attempt. Restart
-    # observes its original Core request; it never replays an unknown attempt.
-    identity = json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True)
-    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
-    return f"monitor.{digest}"
-
-
-def advancement_turn_id(todo: Mapping[str, object]) -> str:
-    """Stable Turn instance identity per Todo revision for Steward follow-ups."""
-    stamp = todo.get("updated_at") or todo.get("created_at") or "0"
-    note = str(todo.get("note") or "")
-    basis: list[object] = [todo["todo_id"], stamp]
-    if note.startswith("rearm-followup:"):
-        basis.append(note)
-    return (
-        "advancement."
-        + hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:40]
-    )
 
 
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
@@ -742,29 +709,6 @@ def is_terminal_rearmable_followup_todo(
     """A fresh signal may also retry other terminal zero-write outcomes."""
     return is_exhausted_zero_write_followup_todo(
         store, actor, todo, now=now, runtime_root=runtime_root, allow_terminal_rearm=True,
-    )
-
-
-def steward_monitor_snapshot_path(
-    runtime_root: Path, goal_id: str, todo_id: str
-) -> Path:
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / goal_id
-        / f"{todo_id}.latest.json"
-    )
-
-
-def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
-    safe_goal = str(goal_id or "").strip()
-    if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
-        raise ValueError("invalid monitor delivery goal_id")
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / safe_goal
-        / "deliveries"
     )
 
 
