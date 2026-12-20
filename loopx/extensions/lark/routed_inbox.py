@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..ts_runtime import invoke_ts_module_export
 from .event_collector import (
     SUPPORTED_CONFIG_SCHEMA_VERSIONS as COLLECTOR_SCHEMA_VERSIONS,
 )
@@ -151,46 +152,44 @@ def _select_bounded_routed_items(
     *,
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Select up to ``limit`` items without letting one noisy joined group starve other routes."""
+    """Pass only ordering and existing grant facts to the shared page selector."""
+    items = [*static_items, *joined_items]
     cap = max(1, min(int(limit), 100))
 
-    def _chrono_key(item: Mapping[str, Any]) -> tuple[str, str]:
-        return (str(item.get("create_time") or ""), str(item.get("message_id") or ""))
+    def chronological(item: Mapping[str, Any]) -> tuple[str, str]:
+        return str(item.get("create_time") or ""), str(item["message_id"])
 
-    priority_items = sorted(
-        [
-            *static_items,
-            *(item for item in joined_items if item.get("outbound_reply_allowed") is True),
-        ],
-        key=_chrono_key,
-    )
-    selected: list[dict[str, Any]] = priority_items[:cap]
-    remaining = cap - len(selected)
-    if remaining > 0:
-        by_route: dict[str, list[dict[str, Any]]] = {}
-        for item in joined_items:
-            if item.get("outbound_reply_allowed") is True:
-                continue
-            by_route.setdefault(str(item.get("route_key") or ""), []).append(item)
-        for queue in by_route.values():
-            queue.sort(key=_chrono_key)
-        route_order = sorted(by_route, key=lambda rk: _chrono_key(by_route[rk][0]))
-        round_idx = 0
-        while remaining > 0:
-            progressed = False
-            for rk in route_order:
-                queue = by_route[rk]
-                if round_idx < len(queue):
-                    selected.append(queue[round_idx])
-                    remaining -= 1
-                    progressed = True
-                    if remaining == 0:
-                        break
-            if not progressed:
-                break
-            round_idx += 1
-    selected.sort(key=_chrono_key)
-    return selected
+    # Configured routes alone form a single chronological stream. No joined
+    # group can compete for a slot, so a cold CLI needs no policy worker.
+    if not joined_items:
+        return sorted(items, key=chronological)[:cap]
+    keys = [chronological(item) for item in items]
+    ranks = {key: i for i, key in enumerate(sorted(set(keys)))}
+    rows: list[tuple[int, int | None, bool]] = []
+    routes: dict[str, int] = {}
+    window: list[int] = []
+
+    def select() -> list[int]:
+        picked = invoke_ts_module_export(
+            "packages/loopx-lark/src/inbox-page.ts",
+            "selectRoutedInboxPage",
+            {"rows": [rows[i] for i in window], "limit": cap},
+        )
+        return [window[i] for i in picked]
+
+    for index, item in enumerate(items):
+        route = None
+        if index >= len(static_items):
+            key = str(item["route_key"])
+            # Keep complete routes together under the host's 1 MB request limit.
+            # Adding another route can displace winners but cannot promote a
+            # discarded item. Preserve input order for ties in the next batch.
+            if key not in routes and len(window) >= 20_000:
+                window = sorted(select())
+            route = routes.setdefault(key, len(routes))
+        rows.append((ranks[keys[index]], route, item.get("outbound_reply_allowed") is True))
+        window.append(index)
+    return [items[i] for i in select()]
 
 
 def inspect_routed_lark_event_inbox(
