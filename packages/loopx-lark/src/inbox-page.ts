@@ -70,3 +70,19 @@ export function routedInboxCounts({ configured, joinedPending, deferMaterial }: 
       : 20,
   };
 }
+
+// Scheduling hints only. The worker still verifies the original journal,
+// source and provider state before sending or admitting recovery.
+type PrivateReceipt = readonly [
+  triage: boolean, started: boolean, attempted: boolean, verified: boolean,
+  missingReceipt: boolean, images: boolean, imagesDelivered: boolean, futureRetry: boolean,
+];
+
+export function privateDeliveryHints(rows: readonly PrivateReceipt[]) {
+  return rows.map(([triage, started, attempted, verified, missingReceipt, images, imagesDelivered, futureRetry]) => {
+    const receiptUnknown = !triage && started && !attempted && !verified && missingReceipt;
+    // A retry deadline for images must never delay an unverified body.
+    const imageFollowup = images && verified;
+    return { receiptUnknown, imageFollowup, wait: imageFollowup && !imagesDelivered && futureRetry };
+  });
+}

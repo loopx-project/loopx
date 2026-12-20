@@ -20,7 +20,7 @@ from .inbox_reply import SourceAuthorityVerifier, _message
 from .outbound import normalize_lark_outbound_text
 from .private_delivery_discovery import (
     answer_image_retry_delay,
-    answer_image_retry_waits,
+    private_delivery_hint,
     answer_image_source_matches,
     historical_image_reply_matches,
     historical_image_source,
@@ -201,7 +201,7 @@ class PrivateAnswerImageMixin:
         if state.get("status") == "delivered" and _mapping(deliveries.get(media_phase)).get("images_verified") is True:
             return True
         now = pc.datetime.now(timezone.utc).timestamp()
-        if answer_image_retry_waits(record, now):
+        if private_delivery_hint(record, now).wait:
             return False
         _bump_image_retry(path, record, state, now)
         try:
