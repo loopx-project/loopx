@@ -60,7 +60,7 @@ export async function nativeSource(origin: ReadOrigin, path: string): Promise<Na
   return { ...origin, path, fileId, bytes: Number(st.size), revision, updatedAt: st.mtime.toISOString() };
 }
 
-function message(source: NativeSource, row: any): { role: Entry['role']; text: string } | null {
+function message(source: NativeSource, row: any, seen?: Map<string, string>): { role: Entry['role']; text: string } | null {
   if (source.host === 'managed') {
     if (row?.schema_version !== 'loopx_chat_message_v1') throw new Error('Invalid conversation record');
     return (row.role === 'user' || row.role === 'agent') && typeof row.text === 'string'
@@ -96,9 +96,22 @@ function message(source: NativeSource, row: any): { role: Entry['role']; text: s
     if (event.thread_id !== source.sessionId) throw new Error('Wrong session');
     if (!Array.isArray(item.content)) return null;
     const textType = user ? 'text' : 'Text';
-    const text = item.content.map((part: any) =>
-      part?.type === textType && typeof part.text === 'string' ? part.text : '').join('');
-    return { role: user ? 'user' : 'agent', text };
+    const text = item.content.map((part: any) => {
+      if (part?.type !== textType) return '';
+      if (typeof part.text !== 'string') throw new Error('Invalid conversation record');
+      return part.text;
+    }).join('');
+    // A retry can replay a completed item. Only coalesce a stable identity,
+    // never repeated prose. Keep the fingerprint local to this single scan.
+    if (seen && typeof event.turn_id === 'string' && event.turn_id && typeof item.id === 'string' && item.id) {
+      const key = JSON.stringify([event.turn_id, item.id]);
+      const fingerprint = digest(JSON.stringify([item.type, text]));
+      const previous = seen.get(key);
+      if (previous === fingerprint) return null;
+      if (previous) throw new Error('Invalid conversation record');
+      seen.set(key, fingerprint);
+    }
+    return text.trim() ? { role: user ? 'user' : 'agent', text } : null;
   }
   return null;
 }
@@ -144,6 +157,7 @@ class PiBranch {
 /** Index only offsets, roles and digests. No messages, tool arguments, reasoning or attachments on disk. */
 async function indexMessages(source: NativeSource): Promise<Entry[]> {
   const entries: Entry[] = [];
+  const seen = source.host === 'codex-app' ? new Map<string, string>() : undefined;
   const pi = source.host === 'pi' ? new PiBranch() : null;
   const file = await openSource(source);
   try {
@@ -161,7 +175,7 @@ async function indexMessages(source: NativeSource): Promise<Entry[]> {
         if (source.host === 'codex-app' && (pos === 0 || row?.type === 'session_meta') &&
             (row?.type !== 'session_meta' || row.payload?.id !== source.sessionId)) throw new Error('Wrong session');
         if (pi && pos === 0 && (row?.type !== 'session' || row.id !== source.sessionId)) throw new Error('Wrong session');
-        const entry = message(source, row);
+        const entry = message(source, row, seen);
         if (entry?.role === 'user') turn++;
         let offset: Entry | undefined;
         if (entry?.text.trim()) {

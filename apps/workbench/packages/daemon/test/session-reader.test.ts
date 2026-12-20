@@ -185,3 +185,32 @@ test('Codex completed messages retain their turn and expose only visible text in
   appendFileSync(path, jsonl(item('AgentMessage', [text], 'other')));
   await assert.rejects(pin(), /Wrong session/);
 });
+
+test('Codex replays do not invent turns or replace a verified answer with partial text', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const completed = (turn_id: string, id: string, user: boolean, ...parts: unknown[]) => ({
+    type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, turn_id,
+      item: { id, type: user ? 'UserMessage' : 'AgentMessage',
+        content: parts.map(text => ({ type: user ? 'text' : 'Text', text })) } },
+  });
+  const pair = [completed('one', 'u', true, 'ask'), completed('one', 'a', false, 'ok')];
+  const pin = async () => pinSession(dir, await prepareSession(await nativeSource(who, path)), 'receiver');
+  writeFileSync(path, jsonl({ type: 'session_meta', payload: { id: who.sessionId } }, ...pair, ...pair,
+    completed('one', 'empty', true, ' '), completed('one', 'b', false, 'ok'),
+    completed('two', 'u', true, 'ask'), completed('two', 'a', false, 'ok')));
+  const index = await pin();
+  assert.equal(index.events, 5);
+  assert.equal(index.turns, 2);
+  const hits = await sessionCommand([index.ref, 'search', 'ok']);
+  assert.equal(hits.operation, 'search');
+  assert.deepEqual(hits.hits.map(hit => hit.turn), [2, 1, 1]);
+  const valid = readFileSync(path, 'utf8');
+  for (const damaged of [completed('one', 'a', false, 'different'), completed('two', 'b', false, 'partial', 123)]) {
+    writeFileSync(path, valid + jsonl(damaged));
+    await assert.rejects(pin(), /Invalid conversation record/);
+    const last = await sessionCommand([index.ref, 'read_slice', String(index.latest)]);
+    assert.equal(last.operation, 'read_slice');
+    assert.equal(last.text, 'ok');
+  }
+});
