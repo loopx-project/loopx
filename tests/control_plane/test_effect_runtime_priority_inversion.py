@@ -102,19 +102,21 @@ def test_deprioritized_caller_reuses_already_running_shared_daemon(
     assert tcp_calls == ["runtime.ping"]
 
 
-@pytest.mark.skipif(os.name != "posix" or shutil.which("nice") is None, reason="POSIX nice required")
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "nice"), reason="POSIX os.nice required")
 def test_nice_19_subprocess_succeeds_without_publishing_shared_locator(tmp_path: Path) -> None:
     env = os.environ.copy()
     env.pop("LOOPX_EFFECT_RUNTIME_TRANSPORT", None)
     env["TMPDIR"] = str(tmp_path)
     env["PYTHONPATH"] = str(_REPO_ROOT)
     script = (
-        "import json; "
+        "import json, os, tempfile; "
+        "os.nice(19); "
+        f"assert tempfile.gettempdir() == {str(tmp_path)!r}, tempfile.gettempdir(); "
         "from loopx.control_plane.effect_runtime import effect_runtime_result; "
         "print(json.dumps(effect_runtime_result('runtime.ping', {})))"
     )
     completed = subprocess.run(
-        ["nice", "-n", "19", sys.executable, "-c", script],
+        [sys.executable, "-c", script],
         env=env,
         capture_output=True,
         text=True,
@@ -149,12 +151,13 @@ def test_ionice_idle_subprocess_succeeds_without_publishing_shared_locator(tmp_p
     env["TMPDIR"] = str(tmp_path)
     env["PYTHONPATH"] = str(_REPO_ROOT)
     script = (
-        "import json; "
+        "import json, tempfile; "
+        f"assert tempfile.gettempdir() == {str(tmp_path)!r}, tempfile.gettempdir(); "
         "from loopx.control_plane.effect_runtime import effect_runtime_result; "
         "print(json.dumps(effect_runtime_result('runtime.ping', {})))"
     )
     completed = subprocess.run(
-        ["ionice", "-c", "3", sys.executable, "-c", script],
+        ["ionice", "-c", "3", "env", f"TMPDIR={tmp_path}", sys.executable, "-c", script],
         env=env,
         capture_output=True,
         text=True,
