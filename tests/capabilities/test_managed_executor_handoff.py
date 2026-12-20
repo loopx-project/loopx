@@ -264,7 +264,7 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
 @pytest.mark.parametrize(("provider", "failure"), [
     ("file", "lock_acquire_timeout"), ("sqlite", "quota_canonical_source_changed"),
     ("file", "interrupted"), ("sqlite", "interrupted"), ("sqlite", "unbound"),
-    ("file", "receiver"), ("sqlite", "receiver"),
+    ("file", "receiver"), ("sqlite", "receiver"), ("file", "both_before"), ("sqlite", "both_before"),
 ])
 def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, provider, failure):
     from threading import Event
@@ -309,12 +309,15 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
             return {"message": "{}"}
 
     retry_receiver = failure == "receiver"
+    both_before = failure == "both_before"
+    if both_before:
+        failure = "unbound"
     if retry_receiver:
         failure = "interrupted"
     with monkeypatch.context() as start:
         if failure in {"interrupted", "unbound"}:
             start.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
-            minutes = 1442 if retry_receiver else 721
+            minutes = 1442 if retry_receiver or both_before else 721
             start.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - minutes * 60 * 10**9))
         else:
             start.setattr(turn, "handle_turn_command", denied)
@@ -332,6 +335,18 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     if failure == "interrupted":
         assert prior["response"] is None and not check(operation, prior)
+    if both_before:
+        # Both selectors ran before cutover. Repeating a wake on that same
+        # executor cannot create another slot.
+        with monkeypatch.context() as second:
+            second.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+            second.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - 721 * 60 * 10**9))
+            clear_steward_monitor_check_hints(runtime, sid)
+            intermediate, = pump_managed_session_monitors(runtime)
+            failed = finish(runtime, intermediate)
+        assert failed["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        assert failed["response"]["native_loopx"]["agent_selection"]["todo_id"] is None
+        assert not check(operation + ".precommit-retry", failed)
     assert post()[0] == 200
     assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
     assert check(operation, prior)
@@ -351,6 +366,9 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
                 assert not check(operation, prior)
 
     suffix = ".precommit-retry"
+    if both_before:
+        assert check(operation + suffix, failed)
+        suffix += ".admission-retry"
     if retry_receiver:
         # An unbound observation on the new executor uses a real start.
         # Advance only the fixture clock, retaining the 12h interval.

@@ -619,34 +619,30 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
         && event.turn_instance_id === request.turn_instance_id);
 }
 
-/** Provider quota exhaustion during unbound selection can consume the single
- * pre-commit retry before quota resets. Allow one bounded admission retry once
- * the cooldown elapses and both attempts are verified unbound on the same request. */
-function quotaSelectionRecovery(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
+/** Both selectors must pass their own admission checks. The remaining
+ * admission slot can follow a quota reset, or a verified executor handoff
+ * between the two selections or after both of them. */
+function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject,
+                        sameRequest: boolean): boolean {
   const source = jsonObject(basis.selection_source);
   const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
   const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
   const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
-  return basis.selection_quota_recovery === true && !!source && prior.status === "completed"
-    && source.session_id === session.session_id && source.origin === "native_loopx"
-    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
-    && isDeepStrictEqual(source.loopx_request, {...request, turn_instance_id: instance})
-    && end !== null && start !== null && end < start;
-}
-
-/** The first selection on a new executor can itself fail before
- * binding. Only that completed attempt can use the remaining admission
- * retry. The source attempt is independently checked in the same chain. */
-function receiverSelection(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
-  const source = jsonObject(basis.selection_source);
-  const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
-  const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
-  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
-  return !!source && prior.status === "completed"
-    && source.session_id === session.session_id && source.origin === "native_loopx"
-    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
-    && end !== null && start !== null && end < start
-    && sameWorkAfterHandoff(session, {...request, turn_instance_id: instance}, source, start);
+  if (!source || prior.status !== "completed" || source.session_id !== session.session_id
+      || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
+      || end === null || start === null || end >= start) return false;
+  const original = {...request, turn_instance_id: instance};
+  if (sameRequest) {
+    return sameWorkAfterHandoff(session, original, source, start)
+      || (basis.selection_quota_recovery === true && isDeepStrictEqual(source.loopx_request, original));
+  }
+  // The caller proved sameWorkAfterHandoff for the second attempt. Require
+  // a dated cutover and the same previous host for both selectors.
+  const history = session.upstream_context_history;
+  const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+  const completed = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  return typeof previous?.handoff_at === "string" && completed !== null && start <= completed
+    && isDeepStrictEqual(source.loopx_request, {...jsonObject(prior.loopx_request), turn_instance_id: instance});
 }
 
 /** Recheck all current work constraints for each bounded retry. */
@@ -680,8 +676,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
       && (receiver
-        ? sameRequest && (receiverSelection(session, request, prior, basis)
-          || quotaSelectionRecovery(session, request, prior, basis))
+        ? selectionRetry(session, request, prior, basis, sameRequest)
         : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
       && unboundSelection(prior, request, basis, moved);
   }

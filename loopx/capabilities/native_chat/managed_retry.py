@@ -188,13 +188,15 @@ def retry_candidate(
         )
         existing_native = completed_native_execution(existing) or {}
         if suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX:
-            prior_executor_host_failure = (
+            # Discover both selectors on the previous host. Core still
+            # checks each attempt and the handoff before admitting work.
+            prior_executor_failure = (
                 existing_native.get("ok") is False
-                and existing_native.get("result_kind") == "host_failure"
+                and (receiver_choice or existing_native.get("result_kind") == "host_failure")
                 and isinstance(actual, Mapping)
                 and _retry_across_executors(store, actor, actual, None)
             )
-            if (receiver_choice and across) or auth_failed or quota_selection or prior_executor_host_failure:
+            if (receiver_choice and across) or auth_failed or quota_selection or prior_executor_failure:
                 attempts.append((retry, existing))
                 continue
         if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
