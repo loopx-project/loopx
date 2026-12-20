@@ -34,6 +34,7 @@ interface CoreState {
   oarAvailable: boolean;
   oarGuardLaunch: boolean;
   failEnable: boolean;
+  failFirstRead?: boolean;
   oarPausedAfter: boolean;
   opens: number;
   enables: number;
@@ -204,6 +205,11 @@ before(async () => {
     }
 
     if (url.startsWith(`/api/chat/sessions/${SESSION_ID}?`)) {
+      if (coreState.failFirstRead) {
+        coreState.failFirstRead = false;
+        coreState.existingSessions = true;
+        return send(503, { error: 'temporarily unavailable' });
+      }
       const goal_id = String(coreState.lastCreateBody?.goal_id ?? coreState.goalId);
       const managed_agent_id = String(coreState.lastCreateBody?.managed_agent_id ?? 'codex');
       const agent_id = String(coreState.lastCreateBody?.agent_id ?? 'codex');
@@ -600,6 +606,24 @@ test('activateManagedLaunch preserves binding on failure AFTER opened (uncertain
     delivery: 'uncertain',
   });
   assert.equal(coreState.opens, 1);
+});
+
+test('a lost first read keeps the created receiver without waking or claiming another session', async () => {
+  coreState = { ...defaultCoreState(), failFirstRead: true };
+  const { service } = makeHarness({
+    threads: [{ id: 't-read', agent: 'codex', cwd: workspace, model: null, effort: null, status: 'idle' }],
+  });
+  service.bindings.set('t-read', workbenchBinding());
+  const first = await service.activateManagedLaunch('t-read', {}, true);
+  assert.equal(first.delivery, 'uncertain');
+  assert.equal(first.sessionId, SESSION_ID);
+  assert.deepEqual(service.bindings.get('t-read')?.managedLaunch, { sessionId: SESSION_ID });
+
+  // The directory now contains a receiver. Retry must use the receipt, not open or claim one.
+  const replay = await service.activateManagedLaunch('t-read', {}, true);
+  assert.deepEqual(replay, { ...first, reused: true });
+  assert.equal(coreState.opens, 1);
+  assert.equal(coreState.enables, 0);
 });
 
 test('activateManagedLaunch retry verifies the current reviewed OAR session', async () => {
