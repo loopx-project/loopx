@@ -22,9 +22,9 @@ def _render_digest(payload: dict) -> str:
         return json.dumps(payload, indent=2, ensure_ascii=False)
     lines: list[str] = []
     lines.append("# Handoff Context")
-    source = payload.get("claimed_by", "unknown")
+    claimant = payload.get("claimed_by") or "unclaimed"
     note_state = payload.get("note_state", "missing")
-    lines.append(f"Source: {source} | Status: {note_state}")
+    lines.append(f"Current claimant: {claimant} | Note: {note_state}")
     lines.append(f"Can adopt: {'yes' if payload.get('can_adopt') else 'no'}")
     execution = payload.get("execution_authority")
     if isinstance(execution, dict) and execution.get("allowed") is False:
@@ -75,7 +75,7 @@ def _render_digest(payload: dict) -> str:
                 lines.append(f"- {ref}")
             lines.append("")
     else:
-        lines.append("No continuation note present.")
+        lines.append("No current continuation note.")
         lines.append("")
     # Availability
     availability = payload.get("availability")

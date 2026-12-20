@@ -189,26 +189,44 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     open_questions: Array.isArray(note!.open_questions) ? note!.open_questions : undefined,
     source_refs: Array.isArray(note!.source_refs) ? note!.source_refs : undefined,
   } : undefined;
+  const owner = todo.claimed_by === agentId;
+  const otherTarget = targetAgentId !== null && targetAgentId !== agentId;
+  // Keep inspection and adoption on the same predicates. A missing note is
+  // normal for the current owner before any handoff has been agreed.
+  const sameSession = validNote && note!.source_session === sessionId;
+  const canAdopt = validNote && environment.ready === true && !sameSession &&
+    (!leased || (execution.allowed && !otherTarget));
+  function recoveryStep(): string {
+    if (leased && !execution.allowed) {
+      if (owner && execution.reason_code === "lease_fence_required") {
+        return "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version.";
+      }
+      return "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim.";
+    }
+    if (leased && otherTarget) return "An owner change requires authorized task-lease transfer --transfer-claim. The receiver inspects with its own proof.";
+    if (environment.ready !== true) return "Restore the missing workspace or artifacts and repeat handoff inspect.";
+    if (sameSession) return "The source session cannot adopt its own note. Have the receiving session run handoff inspect.";
+    return owner
+      ? "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."
+      : "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect.";
+  }
   const packet: JsonObject = {ok: true, action: "inspect", goal_id: goalId, todo_id: todoId,
     provider_revision: head.provider_revision, todo_status: todo.status, claimed_by: todo.claimed_by,
     note_state: validNote ? "current" : note?.kind === CONTINUATION_NOTE_MARKER ? "stale" : "missing",
     availability: environment, decision_rationale: validNote ? note!.rationale : null,
     evidence_refs: [`todo:${todoId}`, `revision:${head.provider_revision}`, ...(validNote && Array.isArray(note!.source_refs) ? note!.source_refs as string[] : [])],
-    next_step: leased && !execution.allowed
-      ? "Resolve the execution_authority gap; use task-lease transfer --transfer-claim when changing owner"
-      : validNote && environment.ready === true ? todo.text : "Restore workspace/artifacts and ask the source session to prepare a current decision note",
+    next_step: canAdopt ? todo.text : recoveryStep(),
     ...(leased ? {execution_authority: execution} : {}),
-    can_adopt: validNote && environment.ready === true && note!.source_session !== sessionId &&
-      (!leased || (execution.allowed && (targetAgentId === null || targetAgentId === agentId))),
+    can_adopt: canAdopt,
     digest};
   if (input.action === "inspect") return packet;
-  if (leased && (todo.claimed_by !== agentId || (targetAgentId !== null && targetAgentId !== agentId))) {
+  if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",
       "The source must use task-lease transfer --transfer-claim; the receiver then adopts with its own current lease proof")};
   }
   if (leased && !execution.allowed) return {...packet, ...reject(execution.reason_code,
     "Adoption requires the current execution lease and admission; inspect the reported authority gap")};
-  if (!packet.can_adopt) return {...packet, ...reject("continuation_not_ready", "Inspect and repair the reported note/session/availability gap before adopting")};
+  if (!canAdopt) return {...packet, ...reject("continuation_not_ready", "Inspect and repair the reported note/session/availability gap before adopting")};
   const adoptOwnerId = targetAgentId ?? agentId;
   const preClaimFacts = stableFacts(todo);
   // Construct a handoff transfer grant binding source owner, target owner,
