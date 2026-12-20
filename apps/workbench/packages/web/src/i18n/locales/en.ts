@@ -2126,6 +2126,7 @@ export const en: Messages = {
   'stats.viewTrace': 'View this turn\'s trace',
   'stats.hit': 'Cache hit',
   'stats.hitShort': 'cache',
+  'stats.input': 'Input',
   'stats.uncached': 'Uncached input',
   'stats.cacheRead': 'Cache read',
   'stats.cacheWrite': 'Cache write',

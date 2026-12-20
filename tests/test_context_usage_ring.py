@@ -61,9 +61,48 @@ def test_oar_extraction_maps_context_and_latest_request() -> None:
         "context_window": 1_020_000,
         "input_tokens": 146_000,
         "cached_input_tokens": 128_000,
+        "cache_write_tokens": 0,
         "output_tokens": 9_000,
         "total_tokens": None,
+        "usage_scope": "session",
     }
+
+
+def test_oar_extraction_preserves_cache_write_and_session_scope() -> None:
+    # Executable-probe shape from the blind review: gross input already includes
+    # cacheRead + cacheWrite. Dropping cacheWrite would inflate uncached input.
+    result = {
+        "context_usage": {"tokens": 110_000, "contextWindow": 200_000},
+        "usage": {"total": {
+            "input": 520_000, "cacheRead": 420_000, "cacheWrite": 90_000,
+            "output": 18_000,
+        }},
+    }
+    usage = context_usage_from_oar_result(result)
+    assert usage is not None
+    assert usage["cache_write_tokens"] == 90_000
+    assert usage["usage_scope"] == "session"
+    # True uncached remainder is 520_000 - 420_000 - 90_000 = 10_000.
+    assert usage["input_tokens"] - usage["cached_input_tokens"] - usage["cache_write_tokens"] == 10_000
+
+    # Anthropic/OAR aliases (snake_case and cache_creation) all resolve.
+    aliased = context_usage_from_oar_result({"usage": {"total": {
+        "input_tokens": 100_500, "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 100_000, "output_tokens": 1_000,
+    }}})
+    assert aliased is not None
+    assert aliased["cache_write_tokens"] == 100_000
+    assert aliased["input_tokens"] == 100_500
+
+
+def test_first_present_falls_back_over_explicit_none() -> None:
+    from loopx.chat.context_usage import _first_present
+
+    assert _first_present({"modelContextWindow": None, "model_context_window": 200_000},
+                          "modelContextWindow", "model_context_window") == 200_000
+    assert _first_present({"input_tokens": None, "input": 400}, "input_tokens", "input") == 400
+    assert _first_present({"a": 0, "b": 1}, "a", "b") == 0  # a real zero is present
+    assert _first_present({"a": None}, "a", "b") is None
 
 
 def test_oar_extraction_preserves_unreported_fields_as_none() -> None:
@@ -84,7 +123,8 @@ def test_oar_extraction_preserves_unreported_fields_as_none() -> None:
         {"context_usage": {"tokens": None, "contextWindow": None, "percent": None},
          "usage": {"total": None}}
     )
-    assert unknown == {field: None for field in CONTEXT_USAGE_FIELDS}
+    assert unknown == {**{field: None for field in CONTEXT_USAGE_FIELDS},
+                       "usage_scope": "session"}
 
 
 def test_oar_extraction_supports_legacy_tokens_wrapper_and_snake_case() -> None:
@@ -124,8 +164,10 @@ def test_codex_extraction_maps_last_request_and_window() -> None:
         "context_window": 1_000_000,
         "input_tokens": 146_000,
         "cached_input_tokens": 128_000,
+        "cache_write_tokens": None,
         "output_tokens": 9_000,
         "total_tokens": 147_000,
+        "usage_scope": "request",
     }
 
 
@@ -148,6 +190,7 @@ def test_project_keeps_only_measurements() -> None:
     projected = project_context_usage({"context_tokens": 10, "context_window": 100, "bogus": 9})
     assert projected == {"context_tokens": 10, "context_window": 100,
                         "input_tokens": None, "cached_input_tokens": None,
+                        "cache_write_tokens": None,
                         "output_tokens": None, "total_tokens": None}
 
 
@@ -228,3 +271,179 @@ def test_codex_send_emits_context_usage_event(monkeypatch: pytest.MonkeyPatch, t
     assert usage_events[0]["context_tokens"] == 147_000
     assert usage_events[0]["context_window"] == 1_000_000
     assert usage_events[0]["cached_input_tokens"] == 128_000
+
+
+def test_codex_send_does_not_emit_context_usage_for_unattributed_events(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    # Blind-review P1 #4: tokenUsage notifications missing threadId/turnId are
+    # same_turn=False and must not emit (or persist) a context_usage.updated.
+    session = chat_agent.CodexChatAgentSession(
+        process=SimpleNamespace(poll=lambda: None),
+        messages=queue.Queue(),
+        thread_id="thread-fixture",
+        work_dir=tmp_path,
+        response_timeout_sec=1,
+    )
+    upstream = iter([
+        {"method": "turn/started", "params": {"threadId": "thread-fixture",
+                                              "turn": {"id": "turn-fixture"}}},
+        {"method": "thread/tokenUsage/updated", "params": {
+            "tokenUsage": {"modelContextWindow": 1_000_000, "last": {
+                "totalTokens": 888_000, "inputTokens": 888_000}}}},
+        {"method": "thread/tokenUsage/updated", "params": {
+            "tokenUsage": {"modelContextWindow": 1_000_000, "last": {
+                "totalTokens": 444_000, "inputTokens": 444_000}}}},
+        {"method": "turn/completed", "params": {"threadId": "thread-fixture",
+                                                "turn": {"id": "turn-fixture", "status": "completed"}}},
+    ])
+    monkeypatch.setattr(session, "_request", lambda *a, **kw: {"turn": {"id": "turn-fixture"}})
+    monkeypatch.setattr(session, "_next_event", lambda **kw: next(upstream))
+    events: list[tuple[str, dict[str, Any]]] = []
+    session.send("Reply briefly.", on_event=lambda kind, payload: events.append((kind, payload)))
+    assert [kind for kind, _ in events if kind == "context_usage.updated"] == []
+
+
+def _stale_reading() -> dict[str, Any]:
+    return {
+        "context_tokens": 920_000, "context_window": 1_000_000,
+        "input_tokens": 900_000, "cached_input_tokens": 800_000,
+        "cache_write_tokens": None, "output_tokens": 20_000, "total_tokens": 920_000,
+        "usage_scope": "request",
+    }
+
+
+def test_replacement_session_drops_stale_context_usage() -> None:
+    from loopx.capabilities.native_chat.managed_handoff import replacement_session
+    from loopx.chat.store import CHAT_SESSION_MODE_MANAGED
+
+    row = {
+        "session_id": "s1",
+        "session_mode": CHAT_SESSION_MODE_MANAGED,
+        "managed_agent_id": "writer",
+        "agent_id": "codex",
+        "upstream_thread_id": "thread-old",
+        "agent_model_id": "gpt-1m",
+        "latest_context_usage": _stale_reading(),
+        "upstream_context_history": [],
+    }
+    binding = {
+        "agent_id": "claude-code",
+        "upstream_thread_id": "thread-new",
+        "agent_model_id": "sonnet",
+        "agent_reasoning_effort": None,
+        "agent_service_tier": None,
+        "requested_agent_model_id": None,
+        "requested_agent_reasoning_effort": None,
+    }
+    updated = replacement_session(None, row, binding)
+    assert "latest_context_usage" not in updated
+    # The source row is untouched (the caller persists the returned dict).
+    assert row["latest_context_usage"]["context_tokens"] == 920_000
+
+    # The permission-only update on the same thread is not an executor/thread
+    # replacement and must preserve the reading.
+    from loopx.capabilities.native_chat.machine_defaults import MANAGED_CODEX_MODES
+
+    mode = next(iter(MANAGED_CODEX_MODES))
+    perm_row = {**row, "agent_id": "codex"}
+    perm_updated = replacement_session(
+        None, perm_row, {"managed_permission_mode": mode},
+    )
+    assert perm_updated["latest_context_usage"] == _stale_reading()
+
+
+def test_update_session_clears_context_usage_on_identity_change(tmp_path: Path) -> None:
+    store, session_id = _store_with_session(tmp_path)
+    record_context_usage(store, session_id, _stale_reading())
+
+    # Thread rotation / quota fallback to a fresh upstream thread.
+    store.update_session(session_id, upstream_thread_id="thread-rotated")
+    assert "latest_context_usage" not in store.load_session(session_id)
+    assert "context_usage" not in store.public_session(store.load_session(session_id))
+
+    # A real model switch (1M -> 200K) invalidates the old ring.
+    record_context_usage(store, session_id, _stale_reading())
+    store.update_session(session_id, agent_model_id="gpt-200k")
+    assert "latest_context_usage" not in store.load_session(session_id)
+
+    # Re-recording and applying the same model value must not clear it.
+    record_context_usage(store, session_id, _stale_reading())
+    store.update_session(session_id, agent_model_id="gpt-200k")
+    assert store.load_session(session_id)["latest_context_usage"]["context_tokens"] == 920_000
+
+
+def test_oar_codex_chat_emits_context_usage_updated(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from loopx.chat import oar_codex_chat
+    import loopx.capabilities.native_chat.codex_adapter as codex_adapter
+
+    prompt_result = {
+        "kind": "ended",
+        "outcome": {"kind": "completed"},
+        "text": "Done.",
+        "context_usage": {"tokens": 110_000, "contextWindow": 200_000},
+        "usage": {"total": {
+            "input": 520_000, "cacheRead": 420_000, "cacheWrite": 90_000,
+            "output": 18_000,
+        }},
+    }
+
+    class _FakeClient:
+        pass
+
+    session = SimpleNamespace(
+        _oar_client=_FakeClient(), _oar_session_key="key-1",
+        hard_timeout_sec=10, idle_timeout_sec=5, work_dir=tmp_path,
+        context_summary="", execution_mode=None, runtime_profile=None,
+        project_context=None, sandbox="read-only",
+        _public_source_read_context="", current_turn_id=None, thread_id="thread-1",
+    )
+    monkeypatch.setattr(oar_codex_chat, "run_guarded_oar_turn", lambda *a, **k: prompt_result)
+    monkeypatch.setattr(codex_adapter, "prepare_native_turn_text", lambda *a, **k: ("hello", None))
+    monkeypatch.setattr(codex_adapter, "native_turn_response", lambda *a, **k: {"message": "Done."})
+    events: list[tuple[str, dict[str, Any]]] = []
+    oar_codex_chat.send_oar_codex_chat_turn(
+        session, "hi", on_event=lambda kind, payload: events.append((kind, payload)),
+        output_schema=None, project_collaboration=False, on_native_item=None,
+        turn_start_guard=None, check_running=None, reply_image_turn_id=None,
+        reply_documents=False, envelope_intents=None, native_task=False,
+        sandbox_policy=None, error_cls=Exception, timeout_error_cls=Exception,
+        gate_fn=lambda *a: {},
+    )
+    usage_events = [p["context_usage"] for kind, p in events if kind == "context_usage.updated"]
+    assert len(usage_events) == 1
+    assert usage_events[0]["usage_scope"] == "session"
+    assert usage_events[0]["cache_write_tokens"] == 90_000
+    assert usage_events[0]["context_window"] == 200_000
+
+
+def test_claude_code_adapter_emits_context_usage_updated(tmp_path: Path) -> None:
+    from loopx.chat.providers import ClaudeCodeAdapter
+
+    prompt_result = {
+        "kind": "ended",
+        "outcome": {"kind": "completed"},
+        "text": "Completed.",
+        "context_usage": {"tokens": 101_000, "contextWindow": 200_000},
+        "usage": {"total": {
+            "input": 100_500, "cacheRead": 0, "cacheWrite": 100_000, "output": 1_000,
+        }},
+    }
+
+    class _FakeTurn:
+        id = "turn-1"
+
+        def prompt(self, client: Any, session_key: str, payload_fn: Any, **kwargs: Any) -> dict[str, Any]:
+            return prompt_result
+
+    adapter = ClaudeCodeAdapter(claude_bin="claude", work_dir=tmp_path, session_id="sess-1")
+    adapter._ensure_oar_session = lambda: (object(), "key-1")  # type: ignore[method-assign]
+    events: list[tuple[str, dict[str, Any]]] = []
+    adapter._start_turn_oar("Reply.", lambda kind, payload: events.append((kind, payload)), _FakeTurn())
+    usage_events = [p["context_usage"] for kind, p in events if kind == "context_usage.updated"]
+    assert len(usage_events) == 1
+    assert usage_events[0]["usage_scope"] == "session"
+    assert usage_events[0]["cache_write_tokens"] == 100_000
+    assert usage_events[0]["context_tokens"] == 101_000

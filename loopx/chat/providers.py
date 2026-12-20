@@ -23,6 +23,7 @@ from ..hosts.oar_client import (
 
 
 from .oar_turn import OarChatTurn, OarChatTurns
+from .context_usage import context_usage_from_oar_result
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -386,6 +387,9 @@ class ClaudeCodeAdapter:
                 )
             reason = str(outcome.get("reason") or prompt_result.get("reason") or "turn did not complete")
             raise _provider_error("Claude Code", f"Claude Code turn failed: {reason}")
+        context_usage = context_usage_from_oar_result(prompt_result)
+        if context_usage is not None:
+            event_sink("context_usage.updated", {"context_usage": context_usage})
         result_text = str(prompt_result.get("text") or "")
         return self._finalize_turn(parts, result_text, display_filter, visible_delta_count, event_sink)
 

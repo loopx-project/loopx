@@ -11,10 +11,13 @@ registerHooks({ load(url, context, next) {
   return url.endsWith('.svg') ? { format: 'module', source: 'export default "icon.svg"', shortCircuit: true } : next(url, context);
 } });
 
-const { parseContextUsage, usageMeterData } = await import('../src/loopx/context-usage.js');
+const { parseContextUsage, usageMeterData, usageSampleParts } = await import('../src/loopx/context-usage.js');
 const { ContextUsageMeter } = await import('../src/components/ContextUsageMeter.js');
+const { UsageMeter } = await import('../src/components/Pickers.js');
 const { OriginalConversationComposer } = await import('../src/components/OriginalConversationComposer.js');
 const { StewardConversation, useStewardDraft } = await import('../src/components/StewardConversation.js');
+const { StewardPage } = await import('../src/components/StewardPage.js');
+const { setLocale } = await import('../src/i18n/index.js');
 
 const SAMPLE = {
   context_tokens: 147_000,
@@ -29,12 +32,14 @@ test('parseContextUsage maps snake_case wire fields and preserves None truthfull
   const parsed = parseContextUsage(SAMPLE);
   assert.deepEqual(parsed, {
     contextTokens: 147_000, contextWindow: 1_020_000, inputTokens: 146_000,
-    cachedInputTokens: 128_000, outputTokens: 9_000, totalTokens: 147_000,
+    cachedInputTokens: 128_000, cacheWriteTokens: null, outputTokens: 9_000,
+    totalTokens: 147_000, usageScope: null,
   });
   // Missing provider fields stay null instead of becoming zero.
   assert.deepEqual(parseContextUsage({ context_tokens: 1200, context_window: 200_000 }), {
     contextTokens: 1200, contextWindow: 200_000, inputTokens: null,
-    cachedInputTokens: null, outputTokens: null, totalTokens: null,
+    cachedInputTokens: null, cacheWriteTokens: null, outputTokens: null,
+    totalTokens: null, usageScope: null,
   });
   // All-unknown / malformed / empty readings parse to null so the ring hides.
   assert.equal(parseContextUsage({
@@ -69,6 +74,62 @@ test('usageMeterData converts to Calli Usage/UsageSample shape', () => {
   assert.equal(sampleOnly.sample?.input, 10);
 
   assert.deepEqual(usageMeterData(null), { usage: null, sample: null });
+});
+
+test('OAR session-cumulative totals keep cacheWrite and are scoped to session', () => {
+  // Blind-review Turn-5 probe: gross input includes read + write.
+  const parsed = parseContextUsage({
+    context_tokens: 110_000, context_window: 200_000,
+    input_tokens: 520_000, cached_input_tokens: 420_000,
+    cache_write_tokens: 90_000, output_tokens: 18_000,
+    usage_scope: 'session',
+  })!;
+  assert.equal(parsed.usageScope, 'session');
+  assert.equal(parsed.cacheWriteTokens, 90_000);
+  const { sample } = usageMeterData(parsed);
+  assert.ok(sample, 'a full OAR split yields a sample');
+  assert.equal(sample!.scope, 'session');
+  assert.equal(sample!.cacheWrite, 90_000, 'the real write counter is carried, never dropped');
+  // A reading that omits cacheWrite must not gain a fabricated cacheWrite: 0.
+  const noWrite = usageMeterData(parseContextUsage({
+    input_tokens: 146_000, cached_input_tokens: 128_000,
+  })!).sample!;
+  assert.equal('cacheWrite' in noWrite, false);
+  const parts = usageSampleParts(sample!);
+  const uncached = parts.find((p) => p.key === 'uncached');
+  assert.equal(uncached?.value, 10_000, 'uncached is input - read - write = 10K, not 100K');
+  assert.ok(parts.some((p) => p.key === 'cacheWrite' && p.value === 90_000));
+});
+
+test('Codex request reading without a write field never fabricates cacheWrite', () => {
+  const { sample } = usageMeterData(parseContextUsage({
+    context_tokens: 147_000, context_window: 1_000_000,
+    input_tokens: 146_000, cached_input_tokens: 128_000, output_tokens: 9_000,
+  })!);
+  assert.equal(sample!.scope, 'request');
+  assert.equal(sample!.cacheWrite, undefined);
+  const parts = usageSampleParts(sample!);
+  assert.deepEqual(parts.map((p) => [p.key, p.value]), [
+    ['cacheRead', 128_000], ['uncached', 18_000], ['output', 9_000],
+  ]);
+});
+
+test('usageMeterData returns null sample for zero-only or single-number partial readings', () => {
+  // All-zero / unknown readings: no positive breakdown at all.
+  assert.deepEqual(usageMeterData(parseContextUsage({
+    context_tokens: 0, context_window: 0, input_tokens: 0,
+    cached_input_tokens: 0, output_tokens: 0, total_tokens: 0,
+  })), { usage: null, sample: null });
+  // A lone input number is not a valid composition (would be a meaningless 100%).
+  const loneInput = usageMeterData(parseContextUsage({ input_tokens: 50_000, total_tokens: 50_000 }));
+  assert.equal(loneInput.usage, null);
+  assert.equal(loneInput.sample, null);
+  // A lone output is likewise suppressed rather than shown as 100%.
+  assert.equal(usageMeterData(parseContextUsage({ output_tokens: 10_000 })).sample, null);
+  // Input + output without cacheRead is a real two-part split (plain Input + Output).
+  const split = usageMeterData(parseContextUsage({ input_tokens: 140_000, output_tokens: 10_000 }));
+  assert.ok(split.sample);
+  assert.deepEqual(usageSampleParts(split.sample!).map((p) => p.key), ['input', 'output']);
 });
 
 async function renderOCC(contextUsage: unknown) {
@@ -265,4 +326,214 @@ test('Steward composer hides the ring when Core returns no context_usage', async
     globalThis.fetch = oldFetch;
     restore();
   }
+});
+
+test('ContextUsageMeter mounts no ring for zero-only or single-number partial readings', async () => {
+  const zero = parseContextUsage({
+    context_tokens: 0, context_window: 0, input_tokens: 0,
+    cached_input_tokens: 0, output_tokens: 0, total_tokens: 0,
+  });
+  let renderer: ReactTestRenderer | undefined;
+  await act(async () => {
+    renderer = create(createElement(ContextUsageMeter, { contextUsage: zero, threadId: 's' }));
+  });
+  assert.equal(usageTriggers(renderer!).length, 0, 'all-zero reading must not mount the dead ? ring');
+  await act(async () => renderer!.unmount());
+
+  const loneInput = parseContextUsage({ input_tokens: 50_000 });
+  await act(async () => {
+    renderer = create(createElement(ContextUsageMeter, { contextUsage: loneInput, threadId: 's' }));
+  });
+  assert.equal(usageTriggers(renderer!).length, 0, 'lone input without a breakdown must not mount the ring');
+  await act(async () => renderer!.unmount());
+});
+
+function installMeterDom() {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevRO = Object.getOwnPropertyDescriptor(globalThis, 'ResizeObserver');
+  const prevMM = Object.getOwnPropertyDescriptor(globalThis, 'matchMedia');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: {
+    innerWidth: 1200, innerHeight: 800,
+    addEventListener() {}, removeEventListener() {},
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+  } });
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: {
+    body: { nodeType: 1, children: [] },
+    addEventListener() {}, removeEventListener() {},
+  } });
+  Object.defineProperty(globalThis, 'ResizeObserver', { configurable: true, value: class { observe() {} disconnect() {} } });
+  Object.defineProperty(globalThis, 'matchMedia', { configurable: true, value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }) });
+  return () => {
+    if (prevWindow) Object.defineProperty(globalThis, 'window', prevWindow); else Reflect.deleteProperty(globalThis, 'window');
+    if (prevDocument) Object.defineProperty(globalThis, 'document', prevDocument); else Reflect.deleteProperty(globalThis, 'document');
+    if (prevRO) Object.defineProperty(globalThis, 'ResizeObserver', prevRO); else Reflect.deleteProperty(globalThis, 'ResizeObserver');
+    if (prevMM) Object.defineProperty(globalThis, 'matchMedia', prevMM); else Reflect.deleteProperty(globalThis, 'matchMedia');
+  };
+}
+
+test('UsageMeter renders plain Input + Output (never Output at 100%) when cacheRead is missing', async () => {
+  const restore = installMeterDom();
+  setLocale('en');
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(UsageMeter, {
+        usage: { used: 150_000, size: 200_000 },
+        sample: { scope: 'request', input: 140_000, output: 10_000 },
+        api: null, threadId: 's',
+      }));
+    });
+    const trigger = renderer!.root.findAll((n) => n.type === 'button'
+      && typeof n.props.className === 'string' && n.props.className.includes('usage-trigger'))[0]!;
+    await act(async () => { trigger.props.onClick(); });
+    const labels = renderer!.root.findAllByProps({ className: 'usage-cell-label' }).map((n) => n.children.join(''));
+    assert.deepEqual(labels, ['Input', 'Output'], 'plain Input + Output render as two tiles');
+    const shares = renderer!.root.findAllByProps({ className: 'usage-cell-share' }).map((n) => n.children.join(''));
+    assert.deepEqual(shares, ['93.3%', '6.6%'], 'shares follow input+output, not output alone at 100%');
+  } finally {
+    await act(async () => renderer?.unmount());
+    setLocale('zh');
+    restore();
+  }
+});
+
+test('UsageMeter labels OAR session totals and shows the cache-write tile', async () => {
+  const restore = installMeterDom();
+  setLocale('en');
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(UsageMeter, {
+        usage: { used: 110_000, size: 200_000 },
+        sample: { scope: 'session', input: 520_000, cacheRead: 420_000, cacheWrite: 90_000, output: 18_000 },
+        api: null, threadId: 's',
+      }));
+    });
+    const trigger = renderer!.root.findAll((n) => n.type === 'button'
+      && typeof n.props.className === 'string' && n.props.className.includes('usage-trigger'))[0]!;
+    await act(async () => { trigger.props.onClick(); });
+    const heading = renderer!.root.findByProps({ className: 'usage-request-label' });
+    assert.match(heading.children.join(''), /Session total/);
+    const labels = renderer!.root.findAllByProps({ className: 'usage-cell-label' }).map((n) => n.children.join(''));
+    assert.ok(labels.includes('Cache write'), 'cache write is its own tile');
+    const shares = renderer!.root.findAllByProps({ className: 'usage-cell-share' }).map((n) => n.children.join(''));
+    const outputShare = shares[labels.indexOf('Output')];
+    assert.notEqual(outputShare, '100.0%');
+  } finally {
+    await act(async () => renderer?.unmount());
+    setLocale('zh');
+    restore();
+  }
+});
+
+async function runSwitchAgentCase(withUsage: boolean): Promise<number> {
+  const restoreNarrow = installNarrowWindow(true);
+  const oldFetch = globalThis.fetch;
+  const sessionRow: Record<string, unknown> = {
+    session_id: 'steward-claude-resumed', goal_id: 'loopx-manager', channel_id: 'manager',
+    status: 'ready',
+  };
+  if (withUsage) sessionRow.context_usage = SAMPLE;
+  const snapshot = { ok: true, schema_version: 'loopx_chat_store_v1', session: sessionRow, messages: [], active_turn: null };
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/api/chat/app-steward')) return Response.json({ ok: true, binding_id: null, session_id: null });
+    if (path.endsWith('/api/chat/capabilities')) return Response.json({
+      ok: true,
+      manager: { runtime: { runtime_profile: 'trusted_owner' }, channel_binding: { executor_endpoint: 'codex', selection_policy: 'preferred', eligible_endpoints: [] } },
+      adapters: [
+        { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
+        { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+      ],
+    });
+    if (path.endsWith('/api/chat/machine-configuration/preview')) return Response.json({ ok: true, plan_revision: 'sha256:plan1' });
+    if (path.endsWith('/api/chat/machine-configuration/apply')) return Response.json({ ok: true });
+    if (path.endsWith('/api/chat/sessions')) {
+      if (!body.agent_id) return new Response(JSON.stringify({ ok: false, error: 'codex missing', error_code: 'agent_endpoint_unavailable' }), { status: 424 });
+      return Response.json({ ok: true, session_id: 'steward-claude-resumed' });
+    }
+    if (path.endsWith('/sessions/steward-claude-resumed')) return Response.json(snapshot);
+    return Response.json({});
+  }) as typeof fetch;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    await act(async () => {
+      renderer = create(createElement(StewardPage, { token: 'tok-switch', failure: null }), { createNodeMock: () => ({
+        scrollIntoView() {}, focus() {}, blur() {}, querySelector: () => null,
+        style: { setProperty() {}, getPropertyValue: () => '0' },
+        getBoundingClientRect: () => ({ top: 0, bottom: 0, width: 390, height: 48 }),
+      }) });
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    await act(async () => { await new Promise((r) => setTimeout(r, 0)); });
+    const altButton = renderer!.root.findAllByType('button').find((b) => /Claude/i.test(String(b.props.children)));
+    assert.ok(altButton, 'failure screen offers the Claude alternative');
+    await act(async () => { altButton!.props.onClick(); await new Promise((r) => setTimeout(r, 0)); await new Promise((r) => setTimeout(r, 0)); });
+    return usageTriggers(renderer!).length;
+  } finally {
+    await act(async () => renderer?.unmount());
+    globalThis.fetch = oldFetch;
+    restoreNarrow();
+  }
+}
+
+test('switchManagerAgent populates contextUsage from the switched session snapshot', async () => {
+  assert.equal(await runSwitchAgentCase(true), 1,
+    'switchManagerAgent must setContextUsage from the switched snapshot');
+});
+
+test('switchManagerAgent clears contextUsage when the switched snapshot omits it', async () => {
+  assert.equal(await runSwitchAgentCase(false), 0,
+    'switchManagerAgent must setContextUsage(null) for a usage-less switched session');
+});
+
+test('composer pill gains has-usage-ring only when Core reports usage', async () => {
+  const withData = await renderOCC(SAMPLE);
+  try {
+    const pill = withData.root.findAll((n) => n.type === 'div'
+      && typeof n.props.className === 'string' && n.props.className.includes('original-composer-pill'))[0];
+    assert.ok(pill.props.className.includes('has-usage-ring'));
+  } finally {
+    await act(async () => withData.unmount());
+  }
+  const empty = await renderOCC(null);
+  try {
+    const pill = empty.root.findAll((n) => n.type === 'div'
+      && typeof n.props.className === 'string' && n.props.className.includes('original-composer-pill'))[0];
+    assert.ok(!pill.props.className.includes('has-usage-ring'));
+  } finally {
+    await act(async () => empty.unmount());
+  }
+});
+
+test('mobile CSS gives the ring/actions pill the two-row wrap at <=640px', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { fileURLToPath } = await import('node:url');
+  const cssPath = fileURLToPath(new URL('../src/loopx/loopx.css', import.meta.url));
+  const css = await readFile(cssPath, 'utf8');
+  // Extract every top-level @media block (brace matched) and find the one that
+  // carries the narrow composer wrap rules.
+  const blocks: string[] = [];
+  for (let i = 0; i < css.length; i += 1) {
+    if (css[i] !== '@' || !css.slice(i).startsWith('@media')) continue;
+    const open = css.indexOf('{', i);
+    if (open < 0) break;
+    let depth = 0;
+    for (let j = open; j < css.length; j += 1) {
+      if (css[j] === '{') depth += 1;
+      else if (css[j] === '}') {
+        depth -= 1;
+        if (depth === 0) { blocks.push(css.slice(i, j + 1)); break; }
+      }
+    }
+  }
+  const wrapBlock = blocks.find((b) => b.includes('.original-composer-pill.has-usage-ring'));
+  assert.ok(wrapBlock, 'a media block targets .has-usage-ring');
+  assert.match(wrapBlock!, /max-width:\s*640px/);
+  assert.match(wrapBlock!, /\.original-composer-pill\.has-actions/);
+  assert.match(wrapBlock!, /flex-wrap:\s*wrap/);
+  assert.match(wrapBlock!, /textarea[^}]*order:\s*-1[^}]*flex:\s*0 0 100%/);
 });

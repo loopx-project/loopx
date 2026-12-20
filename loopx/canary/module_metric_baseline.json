@@ -77,9 +77,6 @@
       "any_count": 16,
       "dict_any_count": 12
     },
-    "loopx/chat/store.py": {
-      "lines": 2004
-    },
     "loopx/collaboration_mcp.py": {
       "any_count": 0,
       "dict_any_count": 0,

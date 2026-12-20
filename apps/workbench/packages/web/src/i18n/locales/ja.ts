@@ -2124,6 +2124,7 @@ export const ja: Messages = {
   'stats.viewTrace': 'このターンの軌跡を見る',
   'stats.hit': 'キャッシュヒット',
   'stats.hitShort': 'キャッシュ',
+  'stats.input': '入力',
   'stats.uncached': '非キャッシュ入力',
   'stats.cacheRead': 'キャッシュ読み',
   'stats.cacheWrite': 'キャッシュ書き',

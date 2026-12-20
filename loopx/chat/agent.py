@@ -1808,7 +1808,7 @@ class CodexChatAgentSession:
                 same_turn = event_thread_id == self.thread_id and event_turn_id == turn_id
                 if usage is not None:
                     usage.update(params, same_turn=same_turn)
-                if on_event is not None:
+                if on_event is not None and same_turn:
                     context_event = codex_context_usage_event(
                         params.get("tokenUsage") if isinstance(params, dict) else None)
                     if context_event is not None:

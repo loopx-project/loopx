@@ -689,6 +689,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     raise ValueError("codex_home must be an absolute managed Codex home")
                 if payload.get("codex_home") not in (None, home):
                     raise ValueError("cannot rebind a managed Codex home")
+            if any(k in changes and changes[k] != payload.get(k) for k in ("upstream_thread_id", "agent_model_id", "agent_id")):
+                payload.pop("latest_context_usage", None)  # rotation/model/executor switch invalidates the old ring
             payload.update(changes)
             payload["updated_at"] = utc_now()
             _atomic_write_json(path, payload, preserve_mode=True)
@@ -1856,7 +1858,6 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     def public_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         from ..capabilities.native_chat.managed_subscription import binding
         from .context_usage import project_context_usage
-
         session_mode = str(payload.get("session_mode") or CHAT_SESSION_MODE_MANAGED)
         context_usage = project_context_usage(payload.get("latest_context_usage"))
         # A receiver can append a result without changing the execution state.
@@ -1888,10 +1889,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                if isinstance(payload.get("continuation_reply_route"), str) and payload["continuation_reply_route"] else {}),
             **({"continuation_reply_routes": [r for r in payload["continuation_reply_routes"] if isinstance(r, str) and r]}
                if isinstance(payload.get("continuation_reply_routes"), list) else {}),
-            "transcript_revision": (
-                hashlib.sha256(str(revision).encode("ascii")).hexdigest()
-                if revision is not None else None
-            ),
+            "transcript_revision": hashlib.sha256(str(revision).encode("ascii")).hexdigest() if revision is not None else None,
             **({"context_usage": context_usage} if context_usage is not None else {}),
             "session_mode": session_mode,
             "model_settings_supported": session_model_settings_supported(payload),
