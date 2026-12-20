@@ -7,7 +7,7 @@ import test from "node:test";
 import {
   FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkEventConsumeSupervisor, LarkInteractiveCardTracker,
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
-  cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
+  cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
@@ -16,6 +16,35 @@ import {
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("Steward verifies opaque buttons strictly and recalled messages cannot prove delivery", () => {
+  const title = { tag: "plain_text", content: "🚀" };
+  const makeButton = (label: string) => ({ tag: "button", type: "default", text: { ...title, content: label } });
+  const buttons = [makeButton("Next"), makeButton("Previous")];
+  const expected = {
+    header: { title }, config: { enable_forward: false },
+    elements: [{ tag: "action", actions: buttons.map((b, i) => ({ ...b, value: { page: i } })) }],
+  };
+  const actions = buttons.map((b, i) => ({
+    ...b, custom_action_id: "🚀".repeat(199) + i, behaviors: [{ type: "callback" }],
+  }));
+  const observed = (edits: object) => ({
+    header: { title: { ...title, i18n: {} } },
+    elements: [{ tag: "action", actions: [actions[0], { ...actions[1], ...edits }] }],
+  });
+  const verify = (content: unknown, deleted = false, op = "verify_callback_card") => cardCallbackRpcDispatch({
+    op, steward: true, expected, card: expected, messageId: "om_1", chatId: "oc_1", appId: "app",
+    payload: { ok: true, items: [{ message_id: "om_1", chat_id: "oc_1", deleted,
+      sender: { sender_type: "app", id: "app" }, body: { content } }] },
+  });
+  assert.equal(verify(JSON.stringify(observed({}))), true);
+  for (const edit of [{ custom_action_id: actions[0].custom_action_id }, { custom_action_id: "🚀".repeat(201) },
+    { behaviors: [] }, { text: title }, { value: {} }]) assert.equal(verify(observed(edit)), false);
+  assert.equal(verify({ ...observed({}), config: { enable_forward: true } }), false);
+  assert.equal(verify(expected, true), null);
+  assert.equal(verify(expected, false, "verify_result_card_readback"), true);
+  assert.equal(verify(expected, true, "verify_result_card_readback"), false);
+});
 
 test("reply preparation keeps group roots flat except pinned topics and explicit threads", () => {
   const group = { chat_type: "group", root_id: "om_parent", parent_id: "om_parent" };
