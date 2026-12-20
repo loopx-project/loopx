@@ -405,7 +405,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     agent_identity: {agent_id: identity.agent_id},
     should_run: true,
     effective_action: "normal_run",
-    selected_todo: {todo_id: identity.todo_id},
+    selected_todo: {todo_id: identity.todo_id, claimed_by: identity.agent_id, status: "open", task_class: "advancement_task"},
     interaction_contract: {
       schema_version: "loopx_interaction_contract_v0",
       mode: "normal_run",
@@ -459,6 +459,29 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     effects: {quota_spent: null, scheduler_acknowledged: null}};
   const switched = {selection_only: true, journal: "absent", source: "old", target: "new", stop: "01", start: "03",
     transitions: [{source: "old", target: "new", at: "02"}]};
+  const request_instance = "observed-wait";
+  const binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const receipt = {...choiceReceipt, status: "stopped", result_kind: "wait", settlement_effect_id: binding.effect_id};
+  const zero = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "stopped", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects: zero};
+  const proof = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection,
+    journal_host: "old", source: "old", target: "new", stop: "01", start: "03", transitions: switched.transitions};
+  const waiting = {ok: true, status: "stopped", result_kind: "wait", receipt,
+    schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false,
+    effects: {...zero, state_written: true}, quota_slot_spend_count: 0, agent_selection: gap.agent_selection};
+  const held = {exclude_todo_id: identity.todo_id};
+  const checkWait = (facts: JsonObject, execution: JsonObject = waiting) =>
+    (controllerRequest({operation: "scheduled_followup", decision: choiceDecision, actor: identity,
+      checks: [{execution, stop_observation: facts}]}).value as JsonObject).followups;
+  assert.deepEqual(checkWait(proof), [{}]);
+  for (const patch of [{target: "old"}, {journal_host: "other"}, {transitions: []}, {stop: "02"}, {start: "01"}]) {
+    assert.deepEqual(checkWait({...proof, ...patch}), [held]);
+  }
+  assert.deepEqual(checkWait({...proof, inspection: null}), [held]);
+  assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
+  const gated = {...receipt, result_kind: "user_action_required"};
+  assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
   const choiceRes = controllerRequest({
     operation: "scheduled_followup",
     decision: choiceDecision,

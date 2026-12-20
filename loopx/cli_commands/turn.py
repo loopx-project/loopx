@@ -547,6 +547,14 @@ def _handle_turn_command_scoped(
                 args, read_owner=read_decision_owner, registry_path=registry_path,
                 runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
             )
+            if (args.turn_command == "run-once" and args.execute
+                    and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
+                # A fresh repair is an instruction to the controller. No
+                # transaction exists yet, so never advertise a journal replay.
+                from .turn_decision import TurnQuotaDecisionError
+
+                raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
+                    "reason": "Select a matching independent workspace and recheck admission before execution."})
             operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
             scheduler_context = decision_owner.scheduler_execution_context
             decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
