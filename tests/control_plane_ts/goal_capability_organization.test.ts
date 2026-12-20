@@ -215,6 +215,24 @@ test("shared before-plan projection discloses replan and ignores unrelated priva
   assert.equal(evaluateGoalAgentContext({ ...input, phase: "before_delegate" }), null);
 });
 
+test("the optional method-gap read requires a selected Todo at replan and allows zero trials", () => {
+  const advice = (todo_id: string | null, trigger: string, max_trials: number) => {
+    const packet = evaluateGoalAgentContext({
+      ...input, scope: { ...scope, todo_id }, capability_improvement: { ...policy, max_trials },
+      observations: { capability_improvement: { trigger }, private_note: "never echo this" },
+    })!;
+    assert.equal(packet.authority, "guidance_only");
+    assert.deepEqual(packet.failures, []);
+    const [row] = packet.contributions as { guidance: string[]; facts: { recommendation: string } }[];
+    assert.equal(row.facts.recommendation, "continue_current_work");
+    assert.ok(!JSON.stringify(row).includes("never echo this"));
+    return row.guidance.join(" ");
+  };
+  assert.doesNotMatch(advice(null, "replan", 1), /--capability-gap-ref/);
+  assert.doesNotMatch(advice(scope.todo_id, "before_plan", 1), /--capability-gap-ref/);
+  assert.match(advice(scope.todo_id, "replan", 0), /--todo-id .*--capability-gap-ref/);
+});
+
 test("bad policy/candidate advice fails open without changing other capability context", () => {
   const orchestration = { mode: "multi_subagent", spawn_allowed: true, max_children: 2 };
   for (const patch of [{ capability_improvement: { ...policy, max_trials: 50 } },

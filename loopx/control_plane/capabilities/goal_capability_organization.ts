@@ -126,6 +126,23 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   return none("missing_applicability_or_trial_basis");
 }
 
+function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject): string[] {
+  if (replan && scope.todo_id != null && plan.reason_code === "no_goal_gap") {
+    return [
+      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. Read-only advice grants no authority.",
+      "loopx agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
+    ];
+  }
+  if (plan.recommendation === "bounded_discovery") {
+    return [
+      "Within budget, try capability list --outcomes, capability show <id>, capability inspect --goal-id <goal>. Recheck applicability with the owner. To compare, repeat agent-context with --capability-candidate-json per option. Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+    ];
+  }
+  return [plan.recommendation === "propose_reversible_trial"
+    ? "Require owner admission and current effect/rollback refs. In trial_feedback copy trial_basis_digest and include verified owner status and outcome_ref. Advice only."
+    : "Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."];
+}
+
 export const improvementContextProvider: AgentContextProvider = {
   hookId: "goal_capability_organization.before_plan", capabilityId: "goal_capability_organization",
   revision: "v0", phases: ["before_plan"],
@@ -133,12 +150,11 @@ export const improvementContextProvider: AgentContextProvider = {
     const policy = normalizeImprovementPolicy(config.policy);
     const observation = jsonObject(input.observations.capability_improvement) ?? {};
     const plan = planCapabilityImprovement(policy, observation, input.scope);
+    const replan = observation.trigger === "replan";
     return {
-      guidance: [plan.recommendation === "propose_reversible_trial"
-        ? "Require owner admission and current effect/rollback refs. In trial_feedback copy trial_basis_digest and include verified owner status and outcome_ref. Advice only."
-        : "Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."],
+      guidance: planningGuidance(plan, replan, input.scope),
       facts: {
-        planning_trigger: observation.trigger === "replan" ? "replan" : "before_plan",
+        planning_trigger: replan ? "replan" : "before_plan",
         ...Object.fromEntries(Object.entries(plan).filter(([key]) => ![
           "schema_version", "authority", "mode", "execution_authorized",
         ].includes(key))),

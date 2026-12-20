@@ -1,6 +1,7 @@
 """Capability improvement: original-owner configuration and actual CLI."""
 from copy import deepcopy
 import json
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -275,6 +276,22 @@ def test_live_quota_context_uses_original_goal_intent_not_parallel_configuration
         assert facts["reason_code"] == "no_goal_gap"
         assert facts["recommendation"] == "continue_current_work"
         assert facts["planning_trigger"] == ("replan" if replan else "before_plan")
+    # A replan exposes an optional read. Only the caller can identify a missing method.
+    commands = [line for line in contribution(result)["guidance"] if line.startswith("loopx agent-context ")]
     if replan:
         assert result["replan_action_packet"]["obligation_id"] == obligation["obligation_id"]
+        [command] = commands
+        values = {"<goal>": SCOPE["goal_id"], "<agent>": SCOPE["agent_id"],
+                  "<todo>": SCOPE["todo_id"], "<gap-ref>": "evidence:unit-lineage"}
+        args = [values.get(token, token) for token in shlex.split(command)]
+        response = cli(registry, *args[1:])
+        assert response["read_only"] and not response["host_receipts_observed"]
+        assert response["agent_context"]["scope"] == SCOPE
+        followup = contribution(response)
+        assert followup["facts"]["planning_trigger"] == "replan"
+        assert followup["facts"]["gap_ref"] == values["<gap-ref>"]
+        assert followup["facts"]["recommendation"] == "bounded_discovery"
+        assert "capability list --outcomes" in " ".join(followup["guidance"])
+    else:
+        assert not commands
     assert registry.read_bytes() == before
