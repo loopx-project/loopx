@@ -517,8 +517,16 @@ def _next_advancement(
                 return candidate_operation
             break
         # Include the same bounded retries on later steps as on the first.
-        latest_entry = latest_advancement_attempt(store, actor, operation, cache)
-        latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
+        primary = cache.get(operation)
+        if (index is not None and index.unretried_progress(operation)
+                and (_completed_native_execution(primary) or {}).get("result_kind") == "validated_progress"):
+            # The primary was just re-read. A speculative retry miss scans the entire session.
+            latest_op, latest = operation, primary
+        else:
+            latest_entry = latest_advancement_attempt(store, actor, operation, cache)
+            latest_op, latest = latest_entry if latest_entry is not None else (operation, None)
+            if index is not None and index.has_later_quota_retry(operation, latest_op):
+                return None  # The contiguous read stopped before a recorded retry.
         if latest is not None and latest is cache.get(operation):
             if recover is not None:
                 # Re-read an existing retry even in the prefix, but never probe
