@@ -1125,10 +1125,17 @@ test('an approval answer that may quote another conversation is held until its t
     // The lookup answers again: the same command reaches the approval it quotes.
     h.changeConfig({ lookupFail: false, messageParents: { om_deny_again: botMessageIdFor(cardA) } });
     h.deliver(event('om_deny_again', '/deny'));
-    await wait(() => h.replies().some(r => to(r) === 'om_a' && replyText(r).includes('approved:reject')), 'A denied');
+    // A slow turn may publish a progress card first and edit that exact reply in place.
+    const latestText = (source: string) => {
+      const reply = h.replies().filter(r => to(r) === source).at(-1)!;
+      const path = `/open-apis/im/v1/messages/${botMessageIdFor(reply)}`;
+      const edit = h.patches().filter(call => call.args[4] === path).at(-1);
+      return edit ? cardText(parsePatchCard(edit)) : replyText(reply);
+    };
+    await wait(() => latestText('om_a').includes('approved:reject'), 'A denied');
     assert.deepEqual(pending(threadA.id), [], 'A is denied');
     assert.deepEqual(pending(threadB.id), approvalsB, 'B is untouched');
-    assert.ok(replyText(h.replies().filter(r => to(r) === 'om_a').at(-1)!).includes('approved:reject'));
+    assert.doesNotMatch(latestText('om_b'), /approved:reject/);
   } finally {
     await h.close();
   }

@@ -1,3 +1,5 @@
+import { isValidLarkProfileDraft } from '@loopx/lark/profile';
+import { LarkProfileField } from './LarkProfileField';
 import { useEffect, useId, useState } from 'react';
 import { ApiError, type Api, type PushHeldList, type PushQuietHours, type PushRecord, type PushSettings, type PushStatus } from '../api';
 import { t } from '../i18n';
@@ -142,6 +144,8 @@ export function PushSettingsPanel({
 
   const quietHours = normalizeQuietHours(value?.quietHours);
   const quietHoursValid = quietHoursIsValid(quietHours);
+  const formValid = quietHoursValid && isValidLarkProfileDraft(value?.profile);
+  const switching = (value?.profile?.trim() ?? '') !== (status?.profile ?? '');
   const activePreset = value ? detectNotificationPreset(value) : null;
   const last = status?.records[0];
 
@@ -182,6 +186,7 @@ export function PushSettingsPanel({
   const saveDraft = async (draft: PushSettings) => {
     const payload = buildPushSettingsSavePayload(draft, quietHoursTouched);
     const next = await api.savePushSettings(payload);
+    if ((next.profile ?? '') !== (payload.profile ?? '')) throw new Error(t('lark.profileUnsupported'));
     adoptSaved(next);
     if (payload.quietHours?.enabled === true && next.quietHours === undefined) {
       setQuietHoursNotice(t('push.quietHoursUnsupported'));
@@ -190,13 +195,14 @@ export function PushSettingsPanel({
   };
 
   const save = async () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !formValid) return;
     setBusy(true);
     setError('');
     setSavedNotice(false);
     setQuietHoursNotice('');
     try {
       await saveDraft(value);
+      if (switching) setStatus(await api.pushStatus());
       setSavedNotice(true);
     } catch (e) {
       setError(String(e));
@@ -206,7 +212,7 @@ export function PushSettingsPanel({
   };
 
   const sendTest = () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !formValid) return;
     setBusy(true);
     setError('');
     setTested(false);
@@ -247,7 +253,7 @@ export function PushSettingsPanel({
       <button
         type="button"
         className="primary"
-        disabled={!value || busy || !quietHoursValid}
+        disabled={!value || busy || !formValid}
         onClick={() => void save()}
       >
         {t(busy ? 'general.saving' : 'personal.save')}
@@ -294,7 +300,7 @@ export function PushSettingsPanel({
                   {t(`push.${key}`)}
                   {key === 'enabled' && (
                     <small className={status?.botReady ? '' : 'personal-warning'}>
-                      {status?.botReady ? t('push.ready') : status ? reason(status.reason) : t('common.loading')}
+                      {switching ? t('lark.saveProfile') : status?.botReady ? t('push.ready') : status ? reason(status.reason) : t('common.loading')}
                     </small>
                   )}
                 </span>
@@ -312,10 +318,14 @@ export function PushSettingsPanel({
               </div>
               {i === 0 && (
                 <>
+                  <LarkProfileField profile={value.profile} disabled={busy} onChange={profile => {
+                    setValue({ ...value, profile, recipient: profile.trim() === (value.profile?.trim() ?? '') ? value.recipient : '' });
+                    setTested(false);
+                  }} />
                   <label className="personal-setting-line">
                     <span>{t('push.recipient')}</span>
                     <input
-                      value={value.recipient}
+                      value={value.recipient} placeholder={t('push.signedInUser')}
                       disabled={busy}
                       onChange={(e) => setValue({ ...value, recipient: e.target.value })}
                     />
@@ -461,7 +471,7 @@ export function PushSettingsPanel({
               <IconChevron size={12} open={expanded} />
             </button>
             <div className="settings-actions-inline">
-              <button type="button" className="ghost" disabled={busy || !quietHoursValid} onClick={sendTest}>
+              <button type="button" className="ghost" disabled={busy || !formValid} onClick={sendTest}>
                 {t('push.test')}
               </button>
               {embedded && saveControls}

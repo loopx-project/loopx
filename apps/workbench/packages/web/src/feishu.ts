@@ -1,5 +1,21 @@
+import type { LarkBotEventConflict, LarkBotEventOwner } from '@loopx/lark';
 import type { FeishuRealtime, FeishuStatus } from './api';
 import { t } from './i18n';
+
+const ownerGroup = {
+  'core-lark-bridge': 'bridge',
+  'workbench-feishu-chat': 'bot',
+  'workbench-lark-channel': 'signals',
+} as const satisfies Record<LarkBotEventOwner, string>;
+
+export function larkBotOwnerLabel(owner: LarkBotEventOwner): string {
+  return t(`feishuIntegrations.group.${ownerGroup[owner]}`);
+}
+
+export function feishuBotConflictText(conflict?: LarkBotEventConflict | null): string | null {
+  if (!conflict) return null;
+  return t('feishu.botConflictNotice', larkBotOwnerLabel(conflict.conflictingOwner));
+}
 
 const WARN_REALTIME: readonly FeishuRealtime[] = ['console-off', 'busy-elsewhere', 'unavailable', 'error'];
 
