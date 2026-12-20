@@ -6,7 +6,7 @@ import {join, resolve} from "node:path";
 import {repoRoot, outputDir} from "./fixture.mjs";
 import {fetchWorkspaceBackend, openWorkspacePage} from "./scenario-context.mjs";
 import {exerciseConfigurationComparison} from "./configuration-backup-comparison.mjs";
-import {resolveTestPython} from "../../scripts/test-python.mjs";
+import {testPythonCommand} from "../../scripts/test-python.mjs";
 
 // Only the backup routes use a real disposable server. Other workspace state
 // uses the shared browser fixture; no Host, model or live runtime is contacted.
@@ -44,12 +44,10 @@ print(json.dumps({'port':s.server_address[1],'python':sys.executable,'module_pat
 export const configurationBackupScenario = {
   id: "configuration-backup",
   async run({browser, url}) {
-    const python = resolveTestPython({repoRoot});
-    const explicitPython = ["LOOPX_TEST_PYTHON", "LOOPX_PYTHON_BIN", "LOOPX_PYTHON"].some(key => process.env[key]);
     const env = {...process.env};
-    if (!explicitPython) env.PYTHONPATH = repoRoot;
+    const plan = testPythonCommand(serverCode, {repoRoot, env});
     const root = await realpath(await mkdtemp(join(tmpdir(), "loopx-configuration-browser-")));
-    const server = spawn(python, [...(explicitPython ? ["-I"] : []), "-u", "-c", serverCode, root], {cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"]});
+    const server = spawn(plan.command, [...plan.args, root], {cwd: repoRoot, env, stdio: ["ignore", "pipe", "pipe"]});
     let diagnostics = "", closed = false;
     server.stderr.on("data", data => {diagnostics = (diagnostics + data).slice(-8000);});
     server.on("error", error => {diagnostics = (diagnostics + error.message).slice(-8000);});
@@ -74,7 +72,7 @@ export const configurationBackupScenario = {
           try {
             const ready = JSON.parse(output.slice(0, newline));
             assert.ok(Number.isInteger(ready.port) && ready.port > 0 && ready.port <= 65535);
-            assert.equal(ready.python, python, "backup backend must use the selected interpreter");
+            assert.equal(ready.python, plan.command, "backup backend must use the selected interpreter");
             assert.equal(typeof ready.module_path, "string");
             cleanup(); accept(ready);
           } catch (error) {fail(`invalid backup backend readiness: ${error.message}`);}

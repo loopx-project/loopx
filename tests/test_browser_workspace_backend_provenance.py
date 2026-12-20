@@ -87,6 +87,7 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("conversation-image-request", "conversationImageRequestScenario"),
     ("goal-outcome-recovery", None),
     ("managed-agent-sessions", "managedAgentSessionsScenario"),
+    ("confirmed-operations", "confirmedOperationsScenario"),
 ])
 @pytest.mark.parametrize("installed", [False, True])
 def test_live_scenario_backend_package_origin(
@@ -103,7 +104,7 @@ import {resolve} from 'node:path';
 const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.argv[1])
   ? 'fresh-install' : process.argv[1] === 'runtime-readiness-live'
     ? 'runtime-readiness' : 'goal-workspace-todo';
-const script = resolve('examples/personal-workspace-browser', process.argv[1] === 'conversation-image-request'
+const script = resolve('examples/personal-workspace-browser', ['conversation-image-request', 'confirmed-operations'].includes(process.argv[1])
   ? 'confirmed-operation-fixtures.py' : process.argv[1] === 'goal-outcome-recovery'
     ? 'goal-outcome-backend.py' : process.argv[1] === 'managed-agent-sessions'
       ? 'managed_agent_fixture.py' : `${backend}-backend.py`);
@@ -359,3 +360,39 @@ def test_chat_runtime_fixture_preserves_selected_import_path(bare_python: Path, 
         environment(bare_python, tmp_path),
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_configuration_backend_package_origin(bare_python: Path, tmp_path: Path, installed: bool) -> None:
+    runner = """
+import cp from 'node:child_process';
+import {syncBuiltinESMExports} from 'node:module';
+const stop = new Error('captured backup backend');
+let observed;
+cp.spawn = (command, args, options) => {
+  const selected = [...args];
+  const index = selected.indexOf('-c') + 1;
+  const marker = selected[index].indexOf('import json,pathlib,sys,loopx,subprocess,os');
+  if(marker < 0) throw new Error('Backup backend not found');
+  selected[index] = selected[index].slice(0, marker) + 'import loopx; print(loopx.__file__)';
+  observed = cp.spawnSync(command, selected, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
+  throw stop;
+};
+syncBuiltinESMExports();
+const {configurationBackupScenario} = await import('./examples/personal-workspace-browser/configuration-backup.mjs');
+try {await configurationBackupScenario.run({});} catch(error) {if(error !== stop) throw error;}
+if(!observed) throw new Error('No backup backend launched');
+console.log(JSON.stringify({status:observed.status, stdout:observed.stdout, stderr:observed.stderr}));
+"""
+    env = environment(bare_python, tmp_path, installed=installed)
+    env["PYTHONPATH"] = str(ROOT)
+    result = subprocess.run([NODE, "--input-type=module", "-e", runner], cwd=ROOT,
+        env=env, capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+    observed = json.loads(result.stdout)
+    if installed:
+        assert observed["status"] != 0, observed
+        assert "ModuleNotFoundError: No module named 'loopx'" in observed["stderr"]
+    else:
+        assert observed["status"] == 0, observed
+        assert Path(observed["stdout"].strip()).resolve() == ROOT / "loopx/__init__.py"
