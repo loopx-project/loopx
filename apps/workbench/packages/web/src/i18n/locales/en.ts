@@ -3242,6 +3242,8 @@ export const en: Messages = {
   'loopx.stewardSending': 'Sending to steward…',
   'loopx.stewardThinking': 'Thinking…',
   'loopx.stopping': 'Stopping…',
+  'loopx.stewardUnconfirmed': 'Delivery is unconfirmed. Check the conversation before retrying the same message.',
+  'loopx.stewardQueueUnavailable': 'Could not load queued messages',
   'loopx.queueFull': 'The queue is full; this message was not sent.',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `The steward's current Agent ${agent} (${cmd}) was not found on this machine. Install it and retry, or switch to an available Agent.`,
   'loopx.stewardSwitchAgent': (agent: string) => `Use ${agent}`,

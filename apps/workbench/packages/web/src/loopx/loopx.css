@@ -4568,6 +4568,16 @@ button.goal-distance-chip:hover {
 }
 .steward-composer .send-btn:not(.stop):disabled { background: var(--text); opacity: 0.18; }
 .steward-composer .send-btn.stop:disabled { background: var(--text); opacity: 0.35; }
+.steward-composer .send-btn.steward-enqueue {
+  width: auto;
+  border-radius: 999px;
+  padding: 0 12px;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.steward-queue { max-height: 116px; overflow-y: auto; }
+.steward-queue .queue-item { flex-shrink: 0; }
 .steward-composer .composer-bar { gap: 5px; padding: 4px 8px 8px; }
 .steward-composer .steward-mention-btn { gap: 5px; }
 

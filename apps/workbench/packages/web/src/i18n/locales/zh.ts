@@ -3240,6 +3240,8 @@ export const zh = {
   'loopx.stewardSending': '正在发送给管家…',
   'loopx.stewardThinking': '正在思考…',
   'loopx.stopping': '正在停止…',
+  'loopx.stewardUnconfirmed': '未确认消息是否送达。请先核对会话，再用原内容重试。',
+  'loopx.stewardQueueUnavailable': '无法读取排队消息',
   'loopx.queueFull': '队列已满，这条没有送出。',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `本机未找到管家当前使用的 ${agent}（${cmd}）。请安装后重试，或切换为本机已就绪的 Agent。`,
   'loopx.stewardSwitchAgent': (agent: string) => `改用 ${agent}`,

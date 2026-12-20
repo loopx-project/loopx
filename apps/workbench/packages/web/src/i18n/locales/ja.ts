@@ -3238,6 +3238,8 @@ export const ja: Messages = {
   'loopx.stewardSending': '執事へ送信中…',
   'loopx.stewardThinking': '思考中…',
   'loopx.stopping': '停止しています…',
+  'loopx.stewardUnconfirmed': '送信を確認できません。会話を確認してから同じ内容で再試行してください。',
+  'loopx.stewardQueueUnavailable': '待機中のメッセージを読み込めませんでした',
   'loopx.queueFull': 'キューがいっぱいで、このメッセージは送られませんでした。',
   'loopx.stewardExecutableNotFound': (agent: string, cmd: string) => `このマシンで管家が使っている ${agent}（${cmd}）が見つかりません。インストールして再試行するか、利用可能な Agent に切り替えてください。`,
   'loopx.stewardSwitchAgent': (agent: string) => `${agent} を使う`,
