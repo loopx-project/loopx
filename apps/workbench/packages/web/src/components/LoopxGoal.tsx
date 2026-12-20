@@ -390,13 +390,6 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
             <ContinuationSwitch launching checked={automatic} disabled={creating} onChange={() => setAutomatic(v => !v)} />
             {unrestrictedExecutor && <p className="goal-confirm-note">{t('loopx.goal.nativeMember', managedAgentId ?? unrestrictedExecutor)}</p>}
           </dd>
-          <dt><label htmlFor="goal-initial-member">{t('loopx.original.registerAgentIdLabel')}</label></dt>
-          <dd className="goal-confirm-field">
-            <input id="goal-initial-member" value={memberDraft} placeholder={unrestrictedExecutor ?? agent}
-              autoCapitalize="none" spellCheck={false} aria-invalid={invalidMember}
-              onChange={e => setMemberDraft(e.target.value)} />
-            {invalidMember ? <span role="alert">{t('loopx.original.registerAgentInvalid')}</span> : null}
-          </dd>
           <dt>{t('loopx.goal.workspace')}</dt><dd className="goal-confirm-workspace-row"><label className="goal-confirm-field"><span className="sr-only">{t('loopx.goal.workspace')}</span><input value={cwd} onChange={e => setCwd(e.target.value)} /></label>
             {!!selectableWorkspaces.length && <Popover disabled={creating} label={t('loopx.goal.workspace')} triggerLabel={t('loopx.goal.chooseWorkspace')} trigger={t('loopx.goal.chooseWorkspace')} triggerClassName="goal-confirm-select">
               {close => selectableWorkspaces.map(w => <button type="button" className="pop-item" role="menuitemradio" aria-checked={w.path === cwd} disabled={creating} key={w.ref} title={w.path!} onClick={() => { setCwd(w.path!); close(); }}>{w.title}</button>)}
@@ -409,9 +402,17 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
             <label className="goal-confirm-field"><span>{t('loopx.goal.initialTitle')}</span><input value={title} onChange={e => setTitle(e.target.value)} /></label>
             <label className="goal-confirm-field"><span>{t('loopx.goal.completion')}</span><textarea rows={2} value={completion} onChange={e => setCompletion(e.target.value)} placeholder={t('loopx.goal.completionHint')} /></label>
             <label className="goal-confirm-field"><span>{t('loopx.goal.boundary')}</span><textarea rows={2} value={boundary} onChange={e => setBoundary(e.target.value)} placeholder={t('loopx.goal.boundaryHint')} /></label>
+            <label className="goal-confirm-field">
+              <span>{t('loopx.original.registerAgentIdLabel')}</span>
+              <input id="goal-initial-member" value={memberDraft} placeholder={unrestrictedExecutor ?? agent}
+                autoCapitalize="none" spellCheck={false} aria-invalid={invalidMember}
+                onChange={e => setMemberDraft(e.target.value)} />
+            </label>
           </div>
         </details>
-        {blocked && <p className="goal-confirm-error" role="alert">{t('loopx.goal.noManagedLaunch')}</p>}
+        {blocked && <p className="goal-confirm-error" role="alert">
+          {invalidMember ? t('loopx.original.registerAgentInvalid') : t('loopx.goal.noManagedLaunch')}
+        </p>}
         {!blocked && !currentReview && <p className="goal-confirm-note" role="status">{t('loopx.goal.reviewing')}</p>}
         {currentReview?.preview && <p className="goal-confirm-note ok" role="status">{t('loopx.goal.reviewed')}{currentReview.preview.title}
           {currentReview.preview.managedAgentId && <> · {currentReview.preview.managedAgentId}</>}</p>}

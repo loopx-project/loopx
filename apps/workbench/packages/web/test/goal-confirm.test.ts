@@ -3,6 +3,7 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
+import { t } from '../src/i18n';
 import type { Api, ModelOption } from '../src/api';
 import type { GoalAgentCapability } from '../src/loopx/launch';
 
@@ -121,6 +122,7 @@ test('GoalConfirm runs initial preview immediately, collapses optional details, 
   assert.equal(previewCalls.length, 1, 'initial mount must fire previewGoal immediately without 500ms wait');
   const advanced = ui.root.findByProps({ 'data-goal-confirm-advanced': 'true' });
   assert.equal(advanced.props.open, false, 'secondary fields should stay collapsed by default');
+  assert.equal(advanced.findByProps({ id: 'goal-initial-member' }).props.value, '');
   assert.deepEqual(modelCalls, ['codex']);
 
   // 2. Switch agent to pi -> fetches pi models and auto-selects default model.
@@ -300,6 +302,8 @@ test('initial member defaults auto-continue on, allows >1000-char prompts, and k
     ui.root.findByProps({ id: 'goal-initial-member' }).props.onChange({ target: { value } });
   });
   await name('bad/id');
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
+  assert.ok(ui.root.findByProps({ role: 'alert' }).children.includes(t('loopx.original.registerAgentInvalid')));
   assert.equal(button().props.disabled, true);
   await name('Cart Reviewer');
   await settle();
