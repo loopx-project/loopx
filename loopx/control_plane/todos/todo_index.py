@@ -64,7 +64,9 @@ def _status_index_labels(
     source: str,
     public_safe_compact_text: CompactText,
 ) -> dict[str, Any] | None:
-    text = public_safe_compact_text(todo.get("title") or todo.get("text"), limit=320)
+    raw_title = todo.get("title")
+    title_text = public_safe_compact_text(raw_title, limit=320) if raw_title else ""
+    text = title_text or public_safe_compact_text(todo.get("text"), limit=320)
     if not text:
         return None
     return {
@@ -73,7 +75,7 @@ def _status_index_labels(
         "role": role,
         "source": source,
         "text": text,
-        "title": public_safe_compact_text(todo.get("title"), limit=320) or text,
+        "title": title_text or text,
     }
 
 
@@ -180,8 +182,12 @@ def build_todo_index(
             index_labels.append(labels)
     current_count = len(status_rows)
 
+    for row in status_rows:
+        indexed[_todo_index_key(row["goal_id"], row)] = row
+
     rollout_event_count = 0
-    event_rows = []
+    inserted_event_rows: list[dict[str, Any]] = []
+    event_context_sources: list[dict[str, Any]] = []
     goal_ids = [
         str(goal.get("id") or "")
         for goal in history.get("goals") or []
@@ -211,46 +217,49 @@ def build_todo_index(
             )
             if event_item is None:
                 continue
-            event_rows.append(event_item)
-    contexts = project_handoff_context([
-        *context_sources, *(todo_read_source(row) for row in event_rows)],
-        index_labels=[*index_labels, *([None] * len(event_rows))])
-    for row, context in zip([*status_rows, *event_rows], contexts, strict=True):
-        if context["note"]:
-            row["handoff_note"] = context["note"]
-    for row in status_rows:
-        indexed[_todo_index_key(row["goal_id"], row)] = row
-    for event_item in event_rows:
-        key = _todo_index_key(event_item["goal_id"], event_item)
-        existing = indexed.get(key)
-        if existing:
-            existing["event_count"] = int(existing.get("event_count") or 0) + 1
-            kinds = list(existing.get("event_kinds") or [])
-            latest_kind = event_item.get("latest_event_kind")
-            if latest_kind and latest_kind not in kinds:
-                kinds.append(latest_kind)
-            existing["event_kinds"] = kinds
-            existing["latest_event_kind"] = latest_kind
-            existing["latest_event_at"] = event_item.get("latest_event_at")
-            existing["latest_event_status"] = event_item.get("latest_event_status")
-            # Audit receipts describe historical operations. They cannot
-            # replace the current authority's status or mint a claimant.
-            if existing.get("source") == "rollout_event_log":
-                if event_item.get("status"):
-                    existing["status"] = event_item.get("status")
-                    existing["done"] = bool(event_item.get("done"))
-                if event_item.get("agent_id"):
-                    existing["agent_id"] = event_item.get("agent_id")
-            # The audit sentence describes the newest event for every row
-            # kind; only event-only rows also carry `title_source`, and the
-            # text of an attention-queue row stays authoritative because
-            # it is never overwritten here.
-            existing["latest_event_summary"] = (
-                event_item.get("latest_event_summary")
-                or existing.get("latest_event_summary")
-            )
-            continue
-        indexed[key] = event_item
+            key = _todo_index_key(event_item["goal_id"], event_item)
+            existing = indexed.get(key)
+            if existing:
+                existing["event_count"] = int(existing.get("event_count") or 0) + 1
+                kinds = existing.get("event_kinds")
+                if not isinstance(kinds, list):
+                    kinds = list(kinds or [])
+                    existing["event_kinds"] = kinds
+                latest_kind = event_item.get("latest_event_kind")
+                if latest_kind and latest_kind not in kinds:
+                    kinds.append(latest_kind)
+                existing["latest_event_kind"] = latest_kind
+                existing["latest_event_at"] = event_item.get("latest_event_at")
+                existing["latest_event_status"] = event_item.get("latest_event_status")
+                # Audit receipts describe historical operations. They cannot
+                # replace the current authority's status or mint a claimant.
+                if existing.get("source") == "rollout_event_log":
+                    if event_item.get("status"):
+                        existing["status"] = event_item.get("status")
+                        existing["done"] = bool(event_item.get("done"))
+                    if event_item.get("agent_id"):
+                        existing["agent_id"] = event_item.get("agent_id")
+                # The audit sentence describes the newest event for every row
+                # kind; only event-only rows also carry `title_source`, and the
+                # text of an attention-queue row stays authoritative because
+                # it is never overwritten here.
+                existing["latest_event_summary"] = (
+                    event_item.get("latest_event_summary")
+                    or existing.get("latest_event_summary")
+                )
+                continue
+            indexed[key] = event_item
+            inserted_event_rows.append(event_item)
+            event_context_sources.append(todo_read_source(event_item))
+
+    if context_sources or event_context_sources:
+        contexts = project_handoff_context(
+            [*context_sources, *event_context_sources],
+            index_labels=[*index_labels, *([None] * len(inserted_event_rows))],
+        )
+        for row, context in zip([*status_rows, *inserted_event_rows], contexts, strict=True):
+            if context["note"]:
+                row["handoff_note"] = context["note"]
 
     items = sorted(
         indexed.values(),
