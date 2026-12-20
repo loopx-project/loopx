@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { redactRawPathsInText } from '../loopx/scope-paths';
 import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode } from '../loopx/manager';
-import { IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { IconFiles, IconArrowRight, IconChevron, IconRefresh } from './icons';
+import { ArtifactFlow } from './ArtifactFlow';
 import { CompareDeliveries } from './CompareDeliveries';
 import { LoopCycleIcon } from './LoopCycleIcon';
 
@@ -123,6 +124,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
       data.deliveries.sort((a, b) => index(a.operation_id) - index(b.operation_id));
       if (!background && !action) setRevision(n => n + 1);
       if (action?.operation === 'start' || data.executing) {
+        setFlow(false);
         setConfigureAgain(false);
       }
       setMode(data);
@@ -153,6 +155,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
   const active = mode?.enabled && !mode.paused && (mode.executing || mode.status === 'active');
   const resume = !!mode && !['absent','complete'].includes(mode.status);
   const prepared = mode && mode.coordinator === agent && mode.members.length > 0;
+  const [flow, setFlow] = useState(false);
   const [configureAgain, setConfigureAgain] = useState(false);
   const setup = !active && (!finished || configureAgain);
   const start = () => {
@@ -164,6 +167,15 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
     void read({operation,operation_id:retry.current.id,settings});
   };
+  const canTrace = mode && (finished || mode.status === 'blocked') && !active && !mode.recovery;
+  if (flow && mode && canTrace) return <>
+    {error && <p role="alert">{error}</p>}
+    <ArtifactFlow session={session} token={token} mode={mode} disabled={pending || mode.busy}
+      onBack={()=>setFlow(false)} onStart={(recheck,id)=>{
+        if (!mode.coordinator || !mode.budget || mode.busy || pending) return;
+        void read({operation:finished ? 'start' : 'resume',operation_id:id,recheck,settings:{agent_id:mode.coordinator,token_budget:mode.budget}});
+      }}/>
+  </>;
   return <div className="gt-run">
     <div className="gt-title"><h3><LoopCycleIcon size={32} state={mode?.executing ? 'running' : 'idle'}/>
       {t('loopx.lead.title')}</h3>
@@ -197,6 +209,10 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
         </button>}
       </div>}
       </>}
+      {canTrace && mode.deliveries.length > 0 &&
+        <button type="button" className="gt-toggle af-entry" onClick={()=>setFlow(true)}>
+          <IconFiles size={16}/>{t('af.title')}<IconArrowRight size={15}/>
+        </button>}
       {mode.deliveries.length > 0 && <Assignments revision={revision} token={token} session={session} rows={mode.deliveries}
         disabled={disabled || mode.busy || pending || !!error} onQuote={onQuote}/>}
       {active

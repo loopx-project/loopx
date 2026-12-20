@@ -1,4 +1,4 @@
-import { isArtifact, relationships } from '../../../../../../loopx/control_plane/collaboration/artifact_flow.ts';
+import { isArtifact, relationships, type Recheck } from './artifact-flow';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { STEWARD_NOISE_STATUS_LABELS, stripStewardStatusActorPrefix } from '../i18n/steward-status-noise';
 import { loopxApiPath } from './host-url';
@@ -1298,7 +1298,7 @@ export interface LeadMode {
 }
 export type LeadAction =
   | {operation: 'configure'; settings: {agent_id: string; token_budget: number}}
-  | {operation: 'start' | 'resume'; operation_id: string; settings: {agent_id: string; token_budget: number}}
+  | {operation: 'start' | 'resume'; operation_id: string; recheck?: Recheck; settings: {agent_id: string; token_budget: number}}
   | {operation: 'pause'};
 
 export function parseLeadMode(raw: unknown, session: string): LeadMode {
@@ -1334,9 +1334,9 @@ export async function goalLeadMode(token: string | undefined, session: string, s
   return parseLeadMode(raw, session);
 }
 
-export async function readLeadResult(token: string | undefined, session: string, operation: string, agent: string, signal: AbortSignal) {
+export async function readLeadResult(token: string | undefined, session: string, operation: string, agent: string, signal: AbortSignal, lineage = false) {
   const result = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
-    {method:'POST',signal,body:JSON.stringify({operation:'read',operation_id:operation})}, null));
+    {method:'POST',signal,body:JSON.stringify({operation:lineage ? 'lineage' : 'read',operation_id:operation})}, null));
   if (result.ok !== true || result.operation_id !== operation || result.agent_id !== agent || typeof result.status !== 'string') {
     throw new ManagerError(502, 'invalid_operation', 'Invalid delegation readback');
   }
@@ -1344,5 +1344,18 @@ export async function readLeadResult(token: string | undefined, session: string,
     ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
       ? [{ref:item.ref as string, text:item.text as string,
           sha256: isArtifact(item) ? item.sha256 : undefined}] : []) : [];
-  return {artifacts,...relationships(result),status:result.status,error:typeof result.error === 'string' ? result.error : null};
+  const historical = lineage && result.status === 'unavailable' && Array.isArray(result.historical)
+    ? result.historical.filter(isArtifact) : undefined;
+  return {...(historical && {historical}), artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};
+}
+
+export async function previewRecheck(token:string|undefined, session:string, selection:Recheck,
+  target: LeadMode['members'][number], signal:AbortSignal) {
+  const data = objectRow(await call<unknown>(token, '/api/loopx/api/chat/sessions/' + encodeURIComponent(session) + '/loopx',
+    {method:'POST',signal,body:JSON.stringify({operation:'preview_recheck',selection})}, null));
+  if (data.ok!==true || data.session_id!==session || data.agent_id!==target.agent_id ||
+      data.todo_id!==target.todo_id || typeof data.operation_id!=='string' || !data.operation_id) {
+    throw new ManagerError(502,'invalid_recheck','Invalid recheck preview');
+  }
+  return data.operation_id;
 }
