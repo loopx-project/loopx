@@ -4540,3 +4540,144 @@ button.goal-distance-chip:hover {
   .research-case-series-points li { grid-template-columns: minmax(0, 1fr) auto; }
   .research-case-chart-track { grid-column: 1 / -1; }
 }
+
+
+/* Steward's inline Calli-style model dashboard. The shared model-control and effort-slider
+   rules provide the glass card, green track, gauge and responsive touch geometry. */
+.composer-bar > .pop:has(> .steward-model-trigger) {
+  min-width: 0;
+  flex: 0 1 auto;
+}
+.steward-model-trigger {
+  max-width: 230px;
+  min-height: 34px;
+  gap: 6px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--hover);
+  font-size: 12px;
+}
+.steward-model-trigger .model-trigger-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 550;
+}
+.steward-model-trigger.dial-only {
+  width: 40px;
+  height: 40px;
+  min-width: 40px;
+  min-height: 40px;
+  padding: 0;
+  border-radius: var(--radius-pill);
+}
+.steward-model-trigger[aria-busy='true'] { cursor: progress; opacity: 0.68; }
+.steward-model-readonly,
+.steward-model-readonly:hover { cursor: default; opacity: 0.72; }
+.pop-panel.anchored-pop.steward-model-panel {
+  display: block;
+  width: min(310px, calc(100vw - 24px));
+  padding: 8px;
+}
+.composer-box.collapsed .composer-bar > .pop:has(> .steward-model-trigger) {
+  order: 0;
+  flex: none;
+}
+.steward-effort-card { padding: 8px 6px 10px; }
+.steward-effort-card .effort-card-head { margin-bottom: 12px; }
+.steward-effort-card .effort-value { font-size: 19px; }
+.steward-executor-block {
+  display: grid;
+  justify-content: center;
+  gap: 5px;
+  margin: -2px 0 14px;
+}
+.steward-executor-options {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+.steward-executor-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 0;
+  min-height: 27px;
+  max-width: 100%;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font: inherit;
+  font-size: 10.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.steward-executor-chip > span { overflow: hidden; text-overflow: ellipsis; }
+.steward-executor-chip > svg { flex: none; }
+.steward-executor-chip:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--hover);
+  color: var(--text);
+}
+.steward-executor-chip.active {
+  border-color: var(--border-strong);
+  background: var(--active);
+  color: var(--text);
+  font-weight: 600;
+}
+.steward-executor-chip:disabled { cursor: default; opacity: 0.52; }
+.steward-executor-chip.active:disabled { opacity: 1; }
+.steward-effort-control { min-width: 0; }
+.steward-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 224px;
+  min-height: 0;
+  overflow-y: auto;
+}
+.steward-model-row { min-height: 40px; padding: 7px 9px; }
+.steward-model-row .pop-item-label { font-size: 12.5px; }
+.steward-model-row .pop-item-hint { font-size: 10.5px; }
+.steward-model-row.active .pop-item-label { color: var(--text); font-weight: 600; }
+.steward-model-hint,
+.steward-model-status,
+.steward-model-error,
+.steward-model-saving {
+  margin: 7px 4px 0;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.steward-model-hint { text-align: center; }
+.steward-model-status { color: var(--positive); text-align: center; }
+.steward-model-saving { text-align: center; }
+.steward-model-error { color: var(--danger); }
+@media (max-width: 640px) {
+  .steward-composer .composer-bar { gap: 2px; }
+  .steward-model-trigger { max-width: 156px; min-height: 32px; padding-inline: 9px; font-size: 11px; }
+  .steward-model-trigger.dial-only {
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+  }
+  .pop-panel.anchored-pop.steward-model-panel { width: min(330px, calc(100vw - 24px)); padding: 8px; }
+  .steward-effort-card { padding: 8px 4px 8px; }
+  .steward-executor-chip { min-height: 32px; padding-inline: 9px; }
+  .steward-model-row { min-height: 44px; }
+}
+@media (max-width: 380px) {
+  .steward-model-trigger:not(.dial-only) { max-width: 128px; }
+}

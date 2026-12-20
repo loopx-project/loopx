@@ -36,6 +36,7 @@ import {
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
+import { StewardModelPicker, type StewardModelChange, type StewardModelChoice } from './StewardModelPicker';
 
 export interface StewardWaitingItem {
   goalId: string;
@@ -186,6 +187,7 @@ export function StewardConversation({
   onDelegationsObserved,
   editor: { draft, setDraft, notes, setNotes, noteSeqRef, unconfirmedPost },
   token,
+  hostId,
   failure,
   deferSessionOpen = false,
   onOpened,
@@ -205,6 +207,8 @@ export function StewardConversation({
   onNotesChange,
 }: {
   token: string | undefined;
+  /** Remote Hub machine owning this conversation; defaults to the active LoopX host. */
+  hostId?: string | null;
   failure: LoopxStatusFailure | null;
   editor: ReturnType<typeof useStewardDraft>;
   onDelegationsObserved?: (delegations: ManagerDelegation[]) => void;
@@ -229,6 +233,11 @@ export function StewardConversation({
   const narrow = useIsNarrow();
   const isTouch = useIsTouch();
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [modelSettingsSupported, setModelSettingsSupported] = useState(false);
+  const [sessionModelSelection, setSessionModelSelection] = useState<StewardModelChoice | null>(null);
+  const [modelReopening, setModelReopening] = useState(false);
+  const [forceSessionOpen, setForceSessionOpen] = useState(false);
+  const openGeneration = useRef(0);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
   const relay = useRef(onDelegationsObserved);
   relay.current = onDelegationsObserved;
@@ -368,8 +377,12 @@ export function StewardConversation({
   const selectedAgentRef = useRef<string | undefined>(undefined);
   const goalId = goalScope?.goalId;
   const openSession = (signal?: AbortSignal) => goalScope
-    ? openGoalStewardSession(token, goalScope.goalId, signal)
+    ? openGoalStewardSession(token, goalScope.goalId, signal, selectedAgentRef.current)
     : openManagerSession(token, signal, selectedAgentRef.current);
+  const applySessionModelSettings = (snapshot: Pick<ManagerSessionSnapshot, 'modelSettingsSupported' | 'sessionSelection'>) => {
+    setModelSettingsSupported(snapshot.modelSettingsSupported === true);
+    setSessionModelSelection(snapshot.sessionSelection ?? null);
+  };
   const messagesStateRef = useRef<ManagerMessage[] | null>(messages);
   messagesStateRef.current = messages;
   const turnRef = useRef<ManagerTurn | null>(null);
@@ -428,7 +441,7 @@ export function StewardConversation({
   turnRef.current = turn;
   /** Sets the live turn and its ref together, so code that runs before the next render sees it. */
   const showTurn = React.useCallback((next: ManagerTurn | null) => { turnRef.current = next; setTurn(next); }, []);
-  const busy = sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
+  const busy = sessionOpening || modelReopening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
 
   const autoRecoveredRef = useRef(false);
@@ -467,6 +480,7 @@ export function StewardConversation({
         historyGapRef.current = null;
         setSessionId(opened.sessionId);
         setMessages(opened.messages);
+        applySessionModelSettings(opened);
         updateHistoryPage(opened.historyPage);
         setLoadOlderError(null);
         if (opened.activeTurn && !options?.deferActiveTurnAttach) {
@@ -495,6 +509,11 @@ export function StewardConversation({
     if (sessionOwner.current !== token) {
       sessionOwner.current = token;
       attemptRef.current++;
+      openGeneration.current++;
+      setModelReopening(false);
+      setForceSessionOpen(false);
+      setModelSettingsSupported(false);
+      setSessionModelSelection(null);
       sendAbort.current?.abort();
       streamAbort.current?.abort();
       foregroundSyncAbort.current?.abort();
@@ -517,19 +536,20 @@ export function StewardConversation({
       setMessages(deferSessionOpen ? [] : null);
       showTurn(null);
     }
-    if (deferSessionOpen) {
+    if (deferSessionOpen && !forceSessionOpen) {
       if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
       return;
     }
     if (openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
     let alive = true;
+    const generation = openGeneration.current;
     const controller = new AbortController();
     setError(null);
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openSession(controller.signal)
-      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
-        if (!alive) return;
+      .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail, ...modelSettings }) => {
+        if (!alive || generation !== openGeneration.current) return;
         sessionRef.current = id;
         rememberTail(id, managerTail);
         openedFor.current = token;
@@ -537,6 +557,7 @@ export function StewardConversation({
         historyGapRef.current = null;
         setSessionId(id);
         setMessages(history);
+        applySessionModelSettings(modelSettings);
         updateHistoryPage(page);
         setLoadOlderError(null);
         if (activeTurn) attachActiveTurnRef.current(id, activeTurn);
@@ -545,11 +566,49 @@ export function StewardConversation({
         if (!alive || controller.signal.aborted) return;
         void recordOpenFailure(cause, controller.signal);
       })
-      .finally(() => { if (alive) onOpened?.(); });
+      .finally(() => {
+        if (alive && generation === openGeneration.current) {
+          setModelReopening(false);
+          setForceSessionOpen(false);
+          onOpened?.();
+        }
+      });
     return () => { alive = false; controller.abort(); };
     // A core outage after the session opened surfaces in the send path.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [token, coreDown, deferSessionOpen, openRetry]);
+  }, [token, coreDown, deferSessionOpen, openRetry, forceSessionOpen]);
+
+  const handleModelChanged = (change: StewardModelChange) => {
+    if (!change.executorChanged) {
+      if (change.sessionApplied) setSessionModelSelection(change);
+      return;
+    }
+    selectedAgentRef.current = change.endpoint;
+    const id = sessionRef.current ?? sessionId;
+    // A deferred Goal Steward has no conversation to reopen yet; its next send uses the
+    // explicit endpoint. Reopening here would create a session the user never asked for.
+    if (!id) return;
+    openGeneration.current++;
+    streamAbort.current?.abort();
+    streamAbort.current = null;
+    foregroundSyncAbort.current?.abort();
+    foregroundSyncAbort.current = null;
+    tail.current = undefined;
+    sessionRef.current = null;
+    openedFor.current = null;
+    setSessionId(null);
+    setSessionModelSelection(null);
+    setModelSettingsSupported(false);
+    setMessages(null);
+    setError(null);
+    setCapabilities(null);
+    showTurn(null);
+    updateHistoryPage(null);
+    setLoadOlderError(null);
+    setModelReopening(true);
+    setForceSessionOpen(true);
+    setOpenRetry(previous => previous + 1);
+  };
 
   const composerUnavailable = coreDown || Boolean(error && !sessionId);
   const measureComposerClearance = () => {
@@ -1053,6 +1112,7 @@ export function StewardConversation({
       historyGapRef.current = null;
       setSessionId(opened.sessionId);
       setMessages(opened.messages);
+      applySessionModelSettings(opened);
       updateHistoryPage(opened.historyPage);
       setLoadOlderError(null);
       if (opened.activeTurn) {
@@ -1129,7 +1189,7 @@ export function StewardConversation({
             <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
-                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail }) => {
+                .then(({ sessionId: id, messages: history, activeTurn, historyPage: page, managerTail, ...modelSettings }) => {
                   selectedAgentRef.current = alt.agentId;
                   sessionRef.current = id;
                   rememberTail(id, managerTail);
@@ -1139,6 +1199,7 @@ export function StewardConversation({
                   setCapabilities(null);
                   setSessionId(id);
                   setMessages(history);
+                  applySessionModelSettings(modelSettings);
                   updateHistoryPage(page);
                   setLoadOlderError(null);
                   if (activeTurn) attachActiveTurn(id, activeTurn);
@@ -1470,7 +1531,11 @@ export function StewardConversation({
               onClickCapture={() => {
                 if (boxPress.current !== null) globalThis.setTimeout(endBoxPress, 0);
               }}
-              onFocus={() => {
+              onFocus={(e) => {
+                // The dial stays in the collapsed row: expanding the composer on pointer focus
+                // would move it between pointer-down and pointer-up and cancel the click.
+                if (typeof HTMLElement !== 'undefined' && e?.target instanceof HTMLElement
+                  && e.target.closest('.steward-model-trigger')) return;
                 leaving.current?.();
                 leaving.current = null;
                 setFocused(true);
@@ -1574,6 +1639,15 @@ export function StewardConversation({
                   </button>
                 ) : null}
                 <div className="spacer" />
+                {(sessionId || deferSessionOpen) && <StewardModelPicker
+                  token={token}
+                  hostId={hostId}
+                  sessionId={sessionId}
+                  modelSettingsSupported={modelSettingsSupported}
+                  sessionSelection={sessionModelSelection}
+                  busy={busy}
+                  onModelChanged={handleModelChanged}
+                />}
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
                 {!stoppable ? <button type="submit" className="send-btn" disabled={busy || (!draft.trim() && notes.length === 0) || messages === null} aria-label={t('common.send')}><IconSend size={16} /></button> : null}
               </div>

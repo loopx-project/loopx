@@ -118,6 +118,9 @@ export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
+  /** False on older Cores and on manager/host-owned sessions without the current-session route. */
+  modelSettingsSupported?: boolean;
+  sessionSelection?: { endpoint: string; model: string; effort: string };
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -321,10 +324,11 @@ function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string)
 }
 
 /** A Goal steward coordinates registered members. No worker selection, portfolio fallback or host override. */
-export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal) {
+export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal, agentId?: string) {
   if (!goalId.trim()) throw new ManagerError(400, 'missing_goal', 'Select a Goal.');
   const opened = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId }), signal,
+    method: 'POST',
+    body: JSON.stringify({ context_kind: 'goal', goal_id: goalId, ...(agentId ? { agent_id: agentId } : {}) }), signal,
   });
   const sessionId = opened.session_id;
   if (typeof sessionId !== 'string' || !sessionId || opened.goal_id !== goalId || opened.context_kind !== 'goal') {
@@ -936,11 +940,23 @@ function tailMarker(snapshot: Record<string, unknown>): string | undefined {
 
 function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
   const marker = tailMarker(snapshot);
+  const session = objectRow(snapshot.session);
+  const endpoint = typeof session.executor_endpoint_id === 'string' && session.executor_endpoint_id
+    ? session.executor_endpoint_id : typeof session.agent_id === 'string' ? session.agent_id : '';
+  // Requested values describe the next Turn after a hot model change; observed values remain
+  // useful for older sessions that do not persist a separate request.
+  const model = typeof session.requested_agent_model_id === 'string' && session.requested_agent_model_id
+    ? session.requested_agent_model_id : typeof session.agent_model_id === 'string' ? session.agent_model_id : '';
+  const effort = typeof session.requested_agent_reasoning_effort === 'string' && session.requested_agent_reasoning_effort
+    ? session.requested_agent_reasoning_effort : typeof session.agent_reasoning_effort === 'string' ? session.agent_reasoning_effort : '';
   return {
     ...(marker && { managerTail: marker }),
     messages: parseManagerHistory(snapshot.messages, { goalId }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
+    ...(typeof session.model_settings_supported === 'boolean'
+      ? { modelSettingsSupported: session.model_settings_supported } : {}),
+    ...(endpoint || model ? { sessionSelection: { endpoint, model, effort } } : {}),
   };
 }
 
