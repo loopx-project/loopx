@@ -29,6 +29,24 @@ in the native Goal. A returning member whose exact Todo completion is already
 committed must pass the original journal, binding and artifact checks without a
 second writeback. A mismatched receipt cannot establish completion.
 
+### Selective artifact recheck acceptance
+
+The existing session tool accepts a preview from a local owner on a completed
+or blocked run. The following cases are exercised in
+[the recheck suite](../../../tests/test_chat_artifact_recheck.py).
+
+| Owner action | Required observation |
+| --- | --- |
+| Preview a revision | Resolve one accepted source, its distinct revision and a direct consumer from this session. Bind the reviewed inputs, prior report, original reviewer and fresh Todo to one operation ID. Preview dispatches nothing. |
+| Confirm after evidence or bindings change | Rebuild the plan. Reject stale inputs, reused tasks, cross-session records and an operation ID from another preview. |
+| Confirm twice | Start once on a completed lead or resume a blocked lead under its existing settings. Return the same Turn on replay. Restrict dispatch to the confirmed binding and replace model-supplied inputs with the verified set. |
+| Lose a report | Historical links remain visible without stale file contents. Preserve unrelated results. The owner must select and confirm any further downstream check separately. |
+
+The session stores the confirmed selection and plan with the original request.
+A wake resumes that scope. A fresh ordinary start clears it. Existing authority,
+file access, independent validation and adoption checks still govern each result.
+Before rolling back, finish or pause affected runs and keep their receipts.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export

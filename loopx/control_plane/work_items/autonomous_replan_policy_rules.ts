@@ -5,6 +5,8 @@
  */
 
 import { createHash } from "node:crypto";
+import { pythonCanonicalJsonDumps } from "../python_canonical_json.ts";
+export { pythonCanonicalJsonDumps };
 
 import type { JsonObject, JsonValue } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
@@ -89,40 +91,6 @@ function safeNonNegativeRunCount(raw: unknown): number {
     }
   }
   return 0;
-}
-
-function pythonEscapeAsciiString(value: string): string {
-  return JSON.stringify(value).replace(
-    /[\u007f-\uffff]/g,
-    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
-  );
-}
-
-/** Match Python `json.dumps(value, sort_keys=True, ensure_ascii=True, default=str)`. */
-export function pythonCanonicalJsonDumps(value: unknown): string {
-  if (value === null) return "null";
-  if (typeof value === "boolean") return value ? "true" : "false";
-  if (typeof value === "number") {
-    return Number.isFinite(value) ? JSON.stringify(value) : String(value);
-  }
-  if (typeof value === "string") {
-    return pythonEscapeAsciiString(value);
-  }
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => pythonCanonicalJsonDumps(item)).join(", ")}]`;
-  }
-  if (isJsonObject(value)) {
-    const keys = Object.keys(value).sort((a, b) =>
-      Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8")),
-    );
-    if (keys.length === 0) return "{}";
-    const parts = keys.map(
-      (key) =>
-        `${pythonEscapeAsciiString(key)}: ${pythonCanonicalJsonDumps(value[key])}`,
-    );
-    return `{${parts.join(", ")}}`;
-  }
-  return pythonEscapeAsciiString(String(value));
 }
 
 function obligationDigest(identityPayload: JsonObject): string {
