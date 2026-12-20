@@ -18,7 +18,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 
 [中文版](STATUS.zh-CN.md) is the semantic mirror of this file.
 
-## Accepted (62)
+## Accepted (63)
 
 | RFC | Header status | Supersedes / closes | Ledger |
 | --- | --- | --- | --- |
@@ -83,6 +83,7 @@ appendix may keep dated history, but no dated log heading may precede it.
 | [RFC: TypeScript Control-Plane Migration Direction v0](typescript-control-plane-migration-v0.md) | Accepted | none | [27 entries](ledger/typescript-control-plane-migration-v0/) |
 | [RFC: Verifier Hook Co-Design (v0)](verifier-hook-co-design-v0.md) | Accepted | none | — |
 | [RFC: Verify Tree: Layered Verification for Semantic State Machines and System Evolution (v0)](verify-tree-v0.md) | Accepted | none | [4 entries](ledger/verify-tree-v0/) |
+| [RFC: `loopx-lark` TypeScript Convergence and Workbench × Lark Fusion (v0)](workbench-lark-ts-convergence-v0.md) | Accepted | none | — |
 | [RFC: Provider-Neutral Worker Session Retrieval (v0)](worker-session-retrieval-v0.md) | Accepted | none | — |
 
 ## Superseded (2)

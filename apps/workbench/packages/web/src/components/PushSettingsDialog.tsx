@@ -1,6 +1,7 @@
 import { useEffect, useId, useState } from 'react';
 import { ApiError, type Api, type PushHeldList, type PushQuietHours, type PushRecord, type PushSettings, type PushStatus } from '../api';
 import { t } from '../i18n';
+import { isValidLarkProfile } from '../feishu-unified';
 import {
   applyNotificationPreset,
   buildPushSettingsSavePayload,
@@ -142,6 +143,7 @@ export function PushSettingsPanel({
 
   const quietHours = normalizeQuietHours(value?.quietHours);
   const quietHoursValid = quietHoursIsValid(quietHours);
+  const profileValid = isValidLarkProfile(value?.profile);
   const activePreset = value ? detectNotificationPreset(value) : null;
   const last = status?.records[0];
 
@@ -190,7 +192,7 @@ export function PushSettingsPanel({
   };
 
   const save = async () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !quietHoursValid || !profileValid) return;
     setBusy(true);
     setError('');
     setSavedNotice(false);
@@ -206,7 +208,7 @@ export function PushSettingsPanel({
   };
 
   const sendTest = () => {
-    if (!value || busy || !quietHoursValid) return;
+    if (!value || busy || !quietHoursValid || !profileValid) return;
     setBusy(true);
     setError('');
     setTested(false);
@@ -247,7 +249,7 @@ export function PushSettingsPanel({
       <button
         type="button"
         className="primary"
-        disabled={!value || busy || !quietHoursValid}
+        disabled={!value || busy || !quietHoursValid || !profileValid}
         onClick={() => void save()}
       >
         {t(busy ? 'general.saving' : 'personal.save')}
@@ -318,6 +320,25 @@ export function PushSettingsPanel({
                       value={value.recipient}
                       disabled={busy}
                       onChange={(e) => setValue({ ...value, recipient: e.target.value })}
+                    />
+                  </label>
+                  <label className="personal-setting-line push-profile-row">
+                    <span>
+                      {t('push.profile')}
+                      <small className={profileValid ? '' : 'personal-warning'}>
+                        {profileValid ? t('push.profileHint') : t('lark.profileInvalid')}
+                      </small>
+                    </span>
+                    <input
+                      value={value.profile ?? ''}
+                      maxLength={100}
+                      placeholder={t('lark.profilePlaceholder')}
+                      aria-label={t('push.profile')}
+                      aria-invalid={!profileValid}
+                      autoComplete="off"
+                      spellCheck={false}
+                      disabled={busy}
+                      onChange={(e) => setValue({ ...value, profile: e.target.value })}
                     />
                   </label>
                   <label className="personal-setting-line">
@@ -461,7 +482,7 @@ export function PushSettingsPanel({
               <IconChevron size={12} open={expanded} />
             </button>
             <div className="settings-actions-inline">
-              <button type="button" className="ghost" disabled={busy || !quietHoursValid} onClick={sendTest}>
+              <button type="button" className="ghost" disabled={busy || !quietHoursValid || !profileValid} onClick={sendTest}>
                 {t('push.test')}
               </button>
               {embedded && saveControls}

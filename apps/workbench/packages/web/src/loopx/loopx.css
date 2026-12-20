@@ -1884,6 +1884,137 @@ button.goal-task-session { padding-inline: 7px; }
   color: var(--text);
   letter-spacing: -0.01em;
 }
+.settings-group-hint {
+  margin: -2px 0 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.55;
+}
+.settings-group-head .feishu-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.feishu-bot-summary { margin: 0; color: var(--muted); font-size: 12.5px; }
+.feishu-bot-summary.personal-warning { color: var(--warn); }
+.feishu-bot-panel[hidden] { display: none; }
+
+/* Only active conflicts or unpinned identities render this strip. */
+.feishu-health-strip {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-left: 2px solid var(--warn);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+.feishu-health-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.feishu-health-head h3 { margin: 0; font-size: 13px; font-weight: 600; }
+.feishu-health-head .text-btn { padding: 0; color: var(--muted); font-size: 12px; }
+.feishu-health-strip ul { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.feishu-health-strip li {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.feishu-health-copy { display: flex; flex: 1 1 260px; flex-wrap: wrap; align-items: baseline; gap: 4px 8px; min-width: 0; }
+.feishu-health-copy > span { color: var(--text); }
+.feishu-health-id {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--muted);
+  font-family: var(--mono);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.feishu-health-actions { display: flex; flex: none; flex-wrap: wrap; gap: 4px 12px; }
+.feishu-health-actions .text-btn { padding: 0; font-size: 12px; white-space: nowrap; }
+
+/* Quick-trigger chips and enrolled topic groups stay compact inside the bot draft. */
+.feishu-policy-group { display: grid; margin-top: 2px; }
+.feishu-policy-block + .feishu-policy-block { border-top: 1px solid var(--border); }
+.feishu-policy-block .personal-setting-line { padding: 12px 0; }
+.feishu-policy-body { display: grid; gap: 8px; padding: 0 0 12px; }
+.feishu-policy-empty, .feishu-policy-error { margin: 0; color: var(--muted); font-size: 12px; }
+.feishu-policy-error.personal-warning, .feishu-policy-unsupported.personal-warning { color: var(--warn); }
+.feishu-policy-unsupported { margin: 8px 0 0; font-size: 12px; }
+.feishu-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.feishu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  min-height: 28px;
+  padding: 0 4px 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+}
+.feishu-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.feishu-chip-remove:hover { color: var(--text); background: var(--hover); }
+.feishu-add-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.feishu-add-row input {
+  flex: 1 1 150px;
+  min-width: 0;
+  width: auto;
+  padding: 7px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.feishu-add-row button { display: inline-flex; flex: 0 0 auto; align-items: center; gap: 4px; white-space: nowrap; }
+.feishu-topic-add input:first-child { flex-basis: 180px; }
+.feishu-topic-add input:nth-child(2) { flex-basis: 140px; }
+.feishu-topic-list { display: grid; gap: 6px; }
+.feishu-topic-row { display: flex; align-items: center; gap: 10px; min-width: 0; padding: 7px 8px 7px 11px; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.feishu-topic-name { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.feishu-topic-name strong { overflow: hidden; font-size: 12.5px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-topic-name code { overflow: hidden; color: var(--muted); font-family: var(--mono); font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
+.feishu-topic-row .personal-switch { width: 34px; height: 21px; }
+.feishu-topic-row .personal-switch span { width: 15px; height: 15px; }
+.feishu-topic-row .lark-remove { flex: none; }
+@media (max-width: 640px) {
+  .feishu-health-strip { padding: 10px 12px; }
+  .feishu-health-strip li { flex-direction: column; gap: 6px; }
+  .feishu-health-copy { flex: 0 0 auto; width: 100%; }
+  .feishu-health-actions { margin-left: 0; }
+  .feishu-add-row { display: grid; grid-template-columns: minmax(0, 1fr); }
+  .feishu-add-row input, .feishu-topic-add input { width: 100%; flex-basis: auto; }
+  .feishu-add-row button { justify-self: start; }
+  .feishu-topic-row { gap: 8px; }
+  .lark-profile-row, .push-profile-row { flex-wrap: wrap; }
+  .lark-profile-row > span, .push-profile-row > span { flex-basis: 100%; }
+  .personal-setting-line.lark-profile-row input,
+  .personal-setting-line.push-profile-row input { flex: 0 0 100%; width: 100%; }
+}
 /* Groups inside a settings page are not sheets of their own: the page scrolls, so on a phone too
    they keep no height, scrolling, rounding or margin. */
 .push-settings.is-embedded,

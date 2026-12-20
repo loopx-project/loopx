@@ -7,7 +7,8 @@ import type { Server } from 'node:http';
 import { coreUrl } from './adapters/loopx/proxy.js';
 import { personalServer } from './personal.js';
 import { PushService } from './push.js';
-import { FeishuChat } from './feishu-chat.js';
+import { FeishuChat, FEISHU_PROFILE } from './feishu-chat.js';
+import { createCoreLarkLeaseProvider, LarkAppLeaseRegistry, readLarkIdentity } from './lark/index.js';
 import { CoordinationManager, coordinationServer } from './coordination.js';
 import { adoptLegacyEnv, loadConfig, loadDotEnv } from './config.js';
 import { ExtensionHost } from './extension-host.js';
@@ -17,6 +18,7 @@ import { loadSupportedExternalCatalog } from './external-extensions.js';
 import { Desktop, parseDesktopSetting } from './desktop.js';
 import { createHttpServer, listenPrivate, normalizePreviewOrigins, socketHeld } from './http.js';
 import { LinkTokens } from './link-tokens.js';
+import { createOwnerCardUrlSigner } from './card-auth.js';
 import { HostRegistry } from './hosts.js';
 import { RelayClient } from './relay-client.js';
 import { AgentRegistry, defaultInstances } from './agents.js';
@@ -171,8 +173,35 @@ async function main(): Promise<void> {
   workerReports.start();
   // The push subscribes first, so it hears an event before the chat answers it, and stands back
   // for whatever turn the chat itself announces. Should the chat then fail to deliver, the push says it.
-  const push = new PushService(store, manager, { chatRecipient: event => feishu.coveringRecipient(event) });
-  const feishu = new FeishuChat(store, manager, { onCarryFailed: event => push.coverFailed(event) });
+  const larkLeases = new LarkAppLeaseRegistry();
+  larkLeases.registerProvider('core-lark-bridge', createCoreLarkLeaseProvider({
+    coreUrl: () => loopx.coreEndpoint,
+    timeoutMs: 1_500,
+    resolveProfileAppId: async profile => (await readLarkIdentity({ profile, timeoutMs: 2_000 })).appId,
+  }));
+  // Both delivery channels address the owner directly; their links can carry a ticket scoped to
+  // ordinary Workbench routes. Feishu chat still opts in only for a confirmed owner p2p target.
+  const signOwnerCardUrl = config.token ? createOwnerCardUrlSigner(config.token) : undefined;
+  const push = new PushService(store, manager, {
+    chatRecipient: event => feishu.coveringRecipient(event),
+    signOwnerUrl: signOwnerCardUrl,
+  });
+  const feishu = new FeishuChat(store, manager, {
+    onCarryFailed: event => push.coverFailed(event),
+    signOwnerUrl: signOwnerCardUrl,
+  });
+  larkLeases.registerProvider('workbench-feishu-chat', async () => {
+    if (!feishu.getSettings().enabled) return [];
+    const identity = await readLarkIdentity({ profile: FEISHU_PROFILE, timeoutMs: 2_000 });
+    return [{
+      owner: 'workbench-feishu-chat',
+      profile: FEISHU_PROFILE,
+      appId: identity.appId,
+      identity: 'bot' as const,
+      eventKeys: ['im.message.receive_v1', 'card.action.trigger'],
+      state: 'active' as const,
+    }];
+  });
   void feishu.configure();
   const personalPath = join(config.dataDir, 'personal', 'calli.sock');
   manager.personal.socket = personalPath;
@@ -254,7 +283,7 @@ async function main(): Promise<void> {
   // Catch-up runs need all thread-scoped sockets and runtime services to be ready.
   scheduler.start();
   manager.lark.start();
-  const larkEvents = new LarkEvents(manager.lark);
+  const larkEvents = new LarkEvents(manager.lark, { leaseRegistry: larkLeases });
   larkEvents.start();
   // Previews are served on a port of their own: the iframe needs an origin separate from the app
   // (see preview.ts). One port past the app's is the default; LOOPX_WORKBENCH_PREVIEW_PORT picks another.
@@ -265,7 +294,7 @@ async function main(): Promise<void> {
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
-  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort, previewAllowedOrigins });
+  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, larkLeases, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort, previewAllowedOrigins });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
   const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });
@@ -274,7 +303,7 @@ async function main(): Promise<void> {
   });
   preview.listen(previewPort, config.host, () => console.log(`previews on http://${config.host}:${previewPort}`));
   // The same API on a socket only this user can open: how a hub on another machine reaches this one.
-  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
+  const local = config.socket ? createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, larkLeases, registry, terminals, desktop, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, trusted: true, token: config.token, webDir: null, version: VERSION }) : null;
   let ownsSocket = false;
   if (local && config.socket) {
     listenPrivate(local, config.socket)

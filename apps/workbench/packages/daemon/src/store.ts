@@ -1056,6 +1056,11 @@ export class Store {
     const row = this.db.prepare('SELECT recipient FROM feishu_links WHERE message_id = ?').get(messageId);
     return typeof row?.recipient === 'string' ? row.recipient : null;
   }
+  feishuChatOf(messageId: string): string | null {
+    this.feishuTables();
+    const row = this.db.prepare('SELECT chat_id FROM feishu_links WHERE message_id = ?').get(messageId);
+    return typeof row?.chat_id === 'string' ? row.chat_id : null;
+  }
   feishuThreadOf(messageId: string): string | null {
     this.feishuTables();
     return (this.db.prepare('SELECT thread_id FROM feishu_links WHERE message_id = ?').get(messageId) as { thread_id: string } | undefined)?.thread_id ?? null;

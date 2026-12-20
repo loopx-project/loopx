@@ -1,8 +1,9 @@
-import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { buildPushCard, digestColor, oneLine, redactEmails, type PushCardInput } from './feishu-card.js';
+import { LarkCliTransport, normalizeLarkProfile } from './lark/cli-transport.js';
+import type { OwnerCardUrlSigner } from './card-auth.js';
 import { attentionOf, turnOrigin, turnOutcome } from './lifecycle.js';
 import { LAST_BRIEF_KEY, type BriefKind, type PersonalBrief, type LastPersonalBrief } from './personal-brief.js';
 import { DEFAULT_QUIET_HOURS, KeyedCoalescer, isClock, isQuietAt, isTimeZone, quietEndsAt, tierOf, type CoalesceFlush, type QuietHours } from './push-coalescer.js';
@@ -23,6 +24,8 @@ export interface PushSettings {
   quietHours?: QuietHours;
   /** Send a Feishu card where the CLI takes one, markdown only otherwise. On unless turned off. */
   cardEnabled?: boolean;
+  /** Managed lark-cli profile. Empty means the CLI default; an explicit FEISHU_PROFILE environment binding may still supply one. */
+  profile?: string;
 }
 export type PushKind = 'approval' | 'question' | 'plan' | 'failure' | 'notice' | 'scheduled' | 'confirmation' | 'test' | 'snooze' | BriefKind;
 export interface PushRecord {
@@ -39,8 +42,8 @@ export interface HeldPush { key: string; at: string; kind: PushKind; threadId: s
 /** The open ID of the person the chat will notify for this event, if known. */
 export type ChatRecipient = (event: { threadId: string; turnId: string | null; news: 'waiting' | 'failure'; quiet: boolean }) => string | null;
 
-type Resolved = PushSettings & { coalesceEnabled: boolean; quietHours: QuietHours; cardEnabled: boolean };
-type Identity = { cli: boolean; botReady: boolean; recipient: string; reason: string | null };
+type Resolved = PushSettings & { coalesceEnabled: boolean; quietHours: QuietHours; cardEnabled: boolean; profile: string };
+type Identity = { cli: boolean; configured: boolean; appId: string; botReady: boolean; recipient: string; profile: string; reason: string | null };
 /** What one message may be sent as: the card where the CLI takes it, markdown after that or instead, and the bare line after Feishu refused the content. */
 interface Payload { key: string; markdown: string; bare: string; card: PushCardInput }
 /** One push waiting for the digest that will carry it: routine ones that crowded together, or what quiet hours kept back. */
@@ -73,6 +76,8 @@ function digestKey(keys: string[]): string {
 }
 interface Options {
   executable?: string; env?: NodeJS.ProcessEnv; timeoutMs?: number; retryMs?: number; now?: () => number; chatRecipient?: ChatRecipient;
+  /** Signs links for the owner-only direct-message recipient. */
+  signOwnerUrl?: OwnerCardUrlSigner;
   /** Calls `fire` after `ms` and returns what cancels it; the daemon's timer unless a test brings its own. */
   timer?: (fire: () => void, ms: number) => () => void;
 }
@@ -132,7 +137,8 @@ export class PushService {
   private readonly stoodBack = new Set<string>();
   /** Pushes that limits took. One the Feishu chat said instead, or the person cleared, is not among them. */
   private dropped = 0;
-  private cardSupport: { at: number; ok: boolean } | null = null;
+  private cardSupport: { at: number; ok: boolean; profile: string } | null = null;
+  private readonly transport: LarkCliTransport;
   private cancelTimer: (() => void) | null = null;
   private working = false;
   private draining: Promise<void> = Promise.resolve();
@@ -140,6 +146,12 @@ export class PushService {
   private readonly abort = new AbortController();
   constructor(private readonly store: Store, private readonly manager: ThreadManager,
     private readonly options: Options = {}) {
+    this.transport = new LarkCliTransport({
+      executable: options.executable,
+      env: options.env,
+      timeoutMs: options.timeoutMs ?? 15_000,
+      maxBuffer: 256 * 1024,
+    });
     const pending = store.hubSetting<PendingDigests | null>(PENDING_DIGESTS, null);
     this.hasPersistedDigests = pending !== null;
     this.coalescer = new KeyedCoalescer({}, pending?.windows);
@@ -172,15 +184,23 @@ export class PushService {
   }
   private now() { return this.options.now?.() ?? Date.now(); }
   private settings(): PushSettings { return this.store.hubSetting('push', defaults); }
+  /** Explicit settings win; FEISHU_PROFILE is only an intentional environment-level binding. */
+  private effectiveProfile(settings: PushSettings): string {
+    if (settings.profile) return normalizeLarkProfile(settings.profile);
+    const env = this.options.env ?? process.env;
+    try { return normalizeLarkProfile(env.FEISHU_PROFILE || ''); } catch { return ''; }
+  }
   /** The settings as they are used, every optional part filled in. */
   private view(): Resolved {
     const saved = this.settings();
-    return { ...saved, coalesceEnabled: saved.coalesceEnabled !== false, quietHours: { ...DEFAULT_QUIET_HOURS, ...saved.quietHours }, cardEnabled: saved.cardEnabled !== false };
+    return { ...saved, profile: this.effectiveProfile(saved), coalesceEnabled: saved.coalesceEnabled !== false, quietHours: { ...DEFAULT_QUIET_HOURS, ...saved.quietHours }, cardEnabled: saved.cardEnabled !== false };
   }
   private clock(now: number) { return new Date(now).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }); }
   private quiet(now: number, settings: Resolved, urgent: boolean): boolean {
     return isQuietAt(now, settings.quietHours) && (!urgent || settings.quietHours.allowP0 === false);
   }
+  /** Effective managed profile binding for sanitized diagnostics; never invokes the CLI. */
+  profile(): string { return this.effectiveProfile(this.settings()); }
   async getSettings(): Promise<PushSettings> {
     const settings = this.view();
     return settings.recipient ? settings : { ...settings, recipient: (await this.identity()).recipient };
@@ -199,6 +219,13 @@ export class PushService {
         next[key] = input[key].trim();
       }
     }
+    if (input.profile !== undefined && typeof input.profile !== 'string') throw new HttpError(400, 'invalid profile');
+    try {
+      // An omitted profile preserves the saved binding; an empty string explicitly selects the CLI default.
+      next.profile = normalizeLarkProfile(input.profile !== undefined ? input.profile : next.profile);
+    } catch {
+      throw new HttpError(400, 'invalid profile');
+    }
     if (input.quietHours !== undefined) next.quietHours = quietHoursOf(input.quietHours, next.quietHours);
     if (next.recipient && !/^[\w-]+$/.test(next.recipient)) throw new HttpError(400, 'invalid recipient');
     if (next.baseUrl) {
@@ -212,43 +239,43 @@ export class PushService {
     // What was saved, as it is used: the parts it left out are filled in, the same as a read gives.
     return this.view();
   }
-  private run(args: string[], input = ''): Promise<string> {
-    const env = { ...(this.options.env ?? process.env) };
-    const executable = this.options.executable ?? env.LOOPX_WORKBENCH_LARK_CLI ?? env.LOOCHAT_LARK_CLI ?? 'lark-cli';
-    for (const key of Object.keys(env)) if (key.startsWith('LOOPX_WORKBENCH_') || key.startsWith('LOOCHAT_')) delete env[key];
-    return new Promise((resolve, reject) => {
-      const child = execFile(executable, args, { env, timeout: this.options.timeoutMs ?? 15000, killSignal: 'SIGKILL', maxBuffer: 256 * 1024, signal: this.abort.signal }, (error, stdout, stderr) => {
-        // Never expose CLI output or the execFile error message: either may contain credentials.
-        // Feishu refusing a message's content is the one failure worth telling apart, and only its class leaves.
-        if (error) {
-          const refused = /230028|EMAIL_ADDRESS/.test(`${stdout}\n${stderr}`);
-          reject(new Error((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'cli_missing' : error.killed ? 'timeout' : refused ? 'content_rejected' : 'cli_failed'));
-        } else resolve(stdout);
-      });
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(input);
+  private run(args: readonly string[], input = '', profile?: string): Promise<string> {
+    return this.transport.exec(args, {
+      input,
+      profile: profile ?? this.effectiveProfile(this.settings()),
+      signal: this.abort.signal,
     });
   }
-  async identity(): Promise<Identity> {
+  async identity(profile = this.effectiveProfile(this.settings())): Promise<Identity> {
     try {
-      const value = JSON.parse(await this.run(['auth', 'status']));
-      const bot = value.identities?.bot;
-      const user = value.identities?.user;
-      const botReady = bot?.available === true && bot?.verified !== false;
-      this.signedInRecipient = user?.available === true && typeof user.openId === 'string' ? user.openId : '';
-      return { cli: true, botReady, recipient: this.signedInRecipient, reason: botReady ? null : 'bot_not_ready' };
-    } catch (e) {
-      const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
-      return { cli: reason !== 'cli_missing', botReady: false, recipient: '', reason };
+      // Push historically probed on demand; bypass the shared status cache so a changed login is visible immediately.
+      const value = await this.transport.readIdentity({
+        profile,
+        signal: this.abort.signal,
+        bypassCache: true,
+      });
+      this.signedInRecipient = value.userOpenId;
+      return {
+        cli: value.cli,
+        configured: value.configured,
+        appId: value.appId,
+        botReady: value.botReady,
+        recipient: value.userOpenId,
+        profile: value.profile,
+        reason: value.reason,
+      };
+    } catch (error) {
+      const reason = error instanceof Error && error.message === 'invalid_lark_profile' ? 'invalid_lark_profile' : 'cli_failed';
+      return { cli: true, configured: false, appId: '', botReady: false, recipient: '', profile, reason };
     }
   }
   /** Whether this lark-cli takes a card, asked of its help text and never of a real send. A no is asked again later: the CLI may be installed or updated. */
-  private async cards(): Promise<boolean> {
+  private async cards(profile: string): Promise<boolean> {
     const now = this.now();
-    if (this.cardSupport && (this.cardSupport.ok || now - this.cardSupport.at < 600_000)) return this.cardSupport.ok;
+    if (this.cardSupport && this.cardSupport.profile === profile && (this.cardSupport.ok || now - this.cardSupport.at < 600_000)) return this.cardSupport.ok;
     let ok = false;
-    try { const help = await this.run(['help', 'im', '+messages-send']); ok = help.includes('--content') && help.includes('interactive'); } catch { ok = false; }
-    this.cardSupport = { at: now, ok };
+    try { const help = await this.run(['help', 'im', '+messages-send'], '', profile); ok = help.includes('--content') && help.includes('interactive'); } catch { ok = false; }
+    this.cardSupport = { at: now, ok, profile };
     return ok;
   }
   async status(summary = false) { return { ...await this.identity(), records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped }; }
@@ -443,8 +470,11 @@ export class PushService {
     this.routingChecks.set(item.record.key, check);
   }
   private payload(record: PushRecord, kind: PushKind, threadId: string | null, notice: string | undefined, brief: PersonalBrief | undefined, settings: Resolved, time: string): Payload {
-    const link = brief ? (settings.baseUrl ? `${settings.baseUrl}/#/desk` : '')
+    const unsignedLink = brief ? (settings.baseUrl ? `${settings.baseUrl}/#/desk` : '')
       : settings.baseUrl && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : '';
+    const link = unsignedLink && settings.baseUrl
+      ? this.options.signOwnerUrl?.(unsignedLink, settings.baseUrl) ?? unsignedLink
+      : '';
     const open = (url: string) => url ? `打开：${url}` : '';
     const who = threadId ? this.store.getThread(threadId)?.agent ?? 'LoopX' : 'LoopX';
     const markdown = brief
@@ -482,7 +512,10 @@ export class PushService {
     this.hourly.push(now);
     const threadId = items[0].threadId;
     const oneThread = items.every(item => item.threadId === threadId);
-    const link = !settings.baseUrl ? '' : oneThread && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : `${settings.baseUrl}/#/desk`;
+    const unsignedLink = !settings.baseUrl ? '' : oneThread && threadId ? `${settings.baseUrl}/#/thread/${encodeURIComponent(threadId)}` : `${settings.baseUrl}/#/desk`;
+    const link = unsignedLink && settings.baseUrl
+      ? this.options.signOwnerUrl?.(unsignedLink, settings.baseUrl) ?? unsignedLink
+      : '';
     const left = total - items.length;
     const title = source === 'held' ? '免打扰期间暂存' : '通知汇总';
     const bare = [`[LoopX] ${title} · ${total} 条`, link ? `打开：${link}` : '请打开 LoopX 查看。'].join('\n');
@@ -565,7 +598,8 @@ export class PushService {
         };
         const isTest = item.marks.length > 0 && item.marks.every(record => record.kind === 'test');
         if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
-        const identity = item.identity ?? await this.identity();
+        const itemProfile = this.effectiveProfile(item.settings);
+        const identity = item.identity ?? await this.identity(itemProfile);
         if (this.stopped) return;
         if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); continue; }
         const recipient = item.settings.recipient || identity.recipient;
@@ -578,13 +612,13 @@ export class PushService {
         // The card first where the CLI takes it, then markdown. The bare line is the last try once Feishu refused the content:
         // said by its code, or guessed at once two tries failed that were neither a timeout nor a missing CLI. Those two are
         // not the content's doing, and are retried as they were, whole.
-        const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards() ? ['card', 'markdown'] : ['markdown'];
+        const plan: Array<'card' | 'markdown' | 'bare'> = item.settings.cardEnabled && await this.cards(itemProfile) ? ['card', 'markdown'] : ['markdown'];
         let faults = 0;
         for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
           if (!isTest && !this.settings().enabled) { mark('dropped', 'push_disabled'); break; }
           const step = plan[Math.min(attempt, plan.length - 1)];
           try {
-            await this.deliver(recipient, item.payload, step);
+            await this.deliver(recipient, item.payload, step, itemProfile);
             if (item.brief) {
               const last = this.store.hubSetting<Partial<Record<BriefKind, LastPersonalBrief>>>(LAST_BRIEF_KEY, {});
               this.store.saveHubSetting(LAST_BRIEF_KEY, { ...last, [item.brief.kind]: { text: item.brief.text, sentAt: new Date(this.now()).toISOString() } });
@@ -609,10 +643,10 @@ export class PushService {
       if (this.stopped) done(); else this.abort.signal.addEventListener('abort', done, { once: true });
     });
   }
-  private deliver(recipient: string, payload: Payload, step: 'card' | 'markdown' | 'bare'): Promise<string> {
+  private deliver(recipient: string, payload: Payload, step: 'card' | 'markdown' | 'bare', profile: string): Promise<string> {
     const key = ['--idempotency-key', wireKey(payload.key)];
-    if (step === 'card') return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--content', JSON.stringify(buildPushCard(payload.card).card), '--msg-type', 'interactive', ...key]);
-    return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', ...key], step === 'bare' ? payload.bare : payload.markdown);
+    if (step === 'card') return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--content', JSON.stringify(buildPushCard(payload.card).card), '--msg-type', 'interactive', ...key], '', profile);
+    return this.run(['im', '+messages-send', '--as', 'bot', '--user-id', recipient, '--markdown', '-', ...key], step === 'bare' ? payload.bare : payload.markdown, profile);
   }
   dispose() {
     this.stopped = true; this.off(); this.queue.length = 0;

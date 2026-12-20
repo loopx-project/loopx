@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { ApiError, type Api, type LarkChannelSettings, type LarkChannelStatus, type LarkSearchResult } from '../api';
 import { t } from '../i18n';
 import { LARK_INTERVALS, LARK_ROLES, larkHealth, meetingEventCoverage, realtimeLine, withPostMeetingEvents } from '../lark';
+import { isValidLarkProfile } from '../feishu-unified';
 import { timeAgo } from '../sessions';
 import { IconChevron, IconClose, IconMinus, IconPlus, IconSearch } from './icons';
 import { Popover } from './Popover';
@@ -96,6 +97,9 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
   };
   const health = larkHealth(channel, status);
   const coverage = meetingEventCoverage(channel.events);
+  const profileInvalid = !isValidLarkProfile(channel.profile);
+  const profileBusy = status?.realtime === 'busy-elsewhere';
+  const profileHint = profileInvalid ? t('lark.profileInvalid') : profileBusy ? t('lark.profileBusy') : t('lark.profileHint');
   const known = (list: { id: string }[], id: string) => list.some(item => item.id === id);
   return <>
     <div className="personal-setting-line lark-head"><span>{t('lark.name')}<small>{t('lark.hint')}</small></span><button className="personal-switch" role="switch" aria-checked={channel.enabled} aria-label={t('lark.name')} onClick={() => save({ ...channel, enabled: !channel.enabled })}><span /></button></div>
@@ -105,6 +109,19 @@ export function LarkSettings({ api, draft, onDraft, onLoaded }: { api: Api; draf
         <span>{(coverage === 'partial' || coverage === 'unknown') && <IconMinus size={11} />}</span>
       </button>
     </div>
+    <label className="personal-setting-line lark-profile-row">
+      <span>{t('lark.profile')}<small className={profileInvalid || profileBusy ? 'personal-warning' : ''} role={profileBusy ? 'status' : undefined}>{profileHint}</small></span>
+      <input
+        value={channel.profile ?? ''}
+        maxLength={100}
+        placeholder={t('lark.profilePlaceholder')}
+        aria-label={t('lark.profile')}
+        aria-invalid={profileInvalid}
+        autoComplete="off"
+        spellCheck={false}
+        onChange={event => save({ ...channel, profile: event.target.value })}
+      />
+    </label>
     {channel.enabled && <div className="lark-body">
       <div className="lark-status" role="status">
         {health === 'no-cli' ? <p>{t('lark.noCli')}</p>

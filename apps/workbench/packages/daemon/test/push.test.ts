@@ -15,6 +15,7 @@ import { BorrowingService } from '../src/borrowing.js';
 import { borrowingServer } from '../src/borrowing-server.js';
 import { createHttpServer, listenPrivate } from '../src/http.js';
 import { PushService, type ChatRecipient } from '../src/push.js';
+import { createOwnerCardUrlSigner, verifyCardLinkTicket } from '../src/card-auth.js';
 import type { EventType } from '../src/events.js';
 const exec = promisify(execFile);
 const wait = async (fn: () => boolean | Promise<boolean>) => { for (let i = 0; i < 500; i++) { if (await fn()) return; await new Promise(r => setTimeout(r, 10)); } throw new Error('timed out'); };
@@ -25,7 +26,7 @@ const night = (hour: number, minute = 0, day = 8) => Date.UTC(2026, 11, day, hou
 const cardCli = resolve('test/fixtures/fake-lark-card-cli.mjs');
 const cardOf = (call: { args: string[] }) => JSON.parse(call.args[call.args.indexOf('--content') + 1]);
 const records = async (h: { push: PushService }) => (await h.push.status()).records;
-async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; chatRecipient?: ChatRecipient } = {}, reopen?: { dir: string; threadId: string }) {
+async function setup(options: { executable?: string; timeoutMs?: number; start?: number; timer?: (fire: () => void, ms: number) => () => void; chatRecipient?: ChatRecipient; signOwnerUrl?: ReturnType<typeof createOwnerCardUrlSigner> } = {}, reopen?: { dir: string; threadId: string }) {
   const { start, ...pushOptions } = options;
   const dir = reopen?.dir ?? mkdtempSync(join(tmpdir(), 'loochat-push-'));
   const log = join(dir, 'calls'), config = join(dir, 'config');
@@ -1031,4 +1032,76 @@ test('a digest too long for one card goes out as a card Feishu takes, cut to fit
     assert.match(cardOf(h.sent()[0]).body.elements[0].content.split('\n').at(-1), /^- 另有 \d+ 条$/, 'what the card leaves out is counted in it');
     assert.ok((await records(h)).every(record => record.result === 'sent'), 'sent, and no failure recorded');
   } finally { await h.close(); }
+});
+
+test('PushService validates, persists and sends an explicit profile on every CLI call, and reports app binding', async () => {
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'loopx-push-profile-cli-'));
+  const executable = join(wrapperDir, 'lark-cli');
+  writeFileSync(executable, `#!/usr/bin/env node
+import { appendFileSync, readFileSync } from 'node:fs';
+const original = process.argv.slice(2);
+const input = readFileSync(0, 'utf8');
+appendFileSync(process.env.FAKE_LARK_LOG, JSON.stringify({ args: original, input, credentials: [] }) + '\\n');
+const args = original[0] === '--profile' ? original.slice(2) : original;
+if (args[0] === 'auth') console.log(JSON.stringify({ appId: 'app_push', identities: { bot: { available: true }, user: { available: true, openId: 'test-recipient' } } }));
+else if (args[0] === 'help') console.log('markdown only');
+else console.log('{}');
+`, { mode: 0o755 });
+  const h = await setup({ executable });
+  try {
+    for (const profile of ['--help', 'a/b', 'two words', 7]) {
+      assert.throws(() => h.push.putSettings({ profile }), /invalid profile/);
+    }
+    h.push.putSettings({ enabled: true, recipient: 'test-recipient', profile: 'managed-push' });
+    assert.equal(h.store.hubSetting<any>('push', {}).profile, 'managed-push');
+    h.push.test();
+    await wait(() => h.calls().some(call => call.args.includes('--markdown') || call.args.includes('--content')));
+    assert.ok(h.calls().length >= 3, `auth, help and send all ran: ${JSON.stringify(h.calls())}`);
+    for (const call of h.calls()) {
+      assert.deepEqual(call.args.slice(0, 2), ['--profile', 'managed-push'], JSON.stringify(call.args));
+    }
+    const status = await h.push.status();
+    assert.equal(status.profile, 'managed-push');
+    assert.equal(status.appId, 'app_push');
+    assert.equal(status.botReady, true);
+
+    const response = await fetch(h.base + '/api/lark/diagnostics', { headers: { Authorization: 'Bearer test' } });
+    assert.equal(response.status, 200);
+    const diagnostics = await response.json() as { profiles: Array<{ owner: string; profile: string }>; leases: unknown[]; conflicts: unknown[] };
+    assert.equal(diagnostics.profiles.find(profile => profile.owner === 'workbench-push')?.profile, 'managed-push');
+    assert.deepEqual(diagnostics.leases, []);
+    assert.deepEqual(diagnostics.conflicts, []);
+    assert.doesNotMatch(JSON.stringify(diagnostics), /test-recipient|token|secret/i);
+  } finally {
+    await h.close();
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
+});
+
+test('owner direct pushes sign markdown, bare text, and card links with a fragment ticket', async () => {
+  const secret = 'push-card-signing-secret';
+  const h = await setup({ signOwnerUrl: createOwnerCardUrlSigner(secret) });
+  try {
+    h.push.putSettings({ enabled: true, recipient: 'owner-dm', baseUrl: 'https://example.invalid', coalesceEnabled: false });
+    h.emit('turn.started');
+    h.emit('approval.request', { approvalId: 'signed-approval', title: 'private command' });
+    await wait(() => h.sent().length === 1);
+    const call = h.sent()[0];
+    assert.equal(call.args[call.args.indexOf('--user-id') + 1], 'owner-dm');
+    assert.ok(call.input.includes(`https://example.invalid/#/thread/${h.thread.id}?auth=ct1.`));
+
+    const record = (await h.push.status()).records[0];
+    const settings = (h.push as any).view();
+    const payload = (h.push as any).payload(record, 'approval', h.thread.id, undefined, undefined, settings, 'now');
+    for (const text of [payload.markdown, payload.bare, JSON.stringify(payload.card)]) {
+      assert.ok(text.includes('auth=ct1.'), text);
+      assert.ok(!text.includes('?auth=ct1.') || text.includes('#/thread/'), 'auth belongs after the fragment route');
+    }
+    const url = new URL(payload.card.url);
+    assert.equal(url.search, '');
+    const ticket = new URLSearchParams(url.hash.slice(url.hash.indexOf('?') + 1)).get('auth')!;
+    assert.equal(verifyCardLinkTicket(secret, ticket).ok, true);
+  } finally {
+    await h.close();
+  }
 });

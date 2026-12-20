@@ -1,13 +1,26 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { AgentInfo, Api, FeishuRecord, FeishuSettings, FeishuStatus } from '../api';
+import type { AgentInfo, Api, FeishuRecord, FeishuSettings, FeishuStatus, FeishuTopicChat } from '../api';
 import { t } from '../i18n';
 import { copyText } from '../clipboard';
 import { useIsCompact } from '../hooks';
 import { feishuLine, feishuLoginPending, feishuReason, feishuResult, feishuSetupCopy, type FeishuSetupKind } from '../feishu';
+import {
+  addQuickTriggerPhrase,
+  addTopicChat,
+  MAX_QUICK_TRIGGER_PHRASES,
+  MAX_TOPIC_CHATS,
+  normalizeQuickTriggers,
+  quickTriggerPhraseIssue,
+  removeQuickTriggerPhrase,
+  topicChatIssue,
+  withQuickTriggersEnabled,
+  type QuickTriggerPhraseIssue,
+  type TopicChatIssue,
+} from '../feishu-unified';
 import { usePageDraft } from './PageNavigation';
 import { DirectoryPicker } from './DirectoryPicker';
 import { AgentPicker } from './Pickers';
-import { IconChevron, IconCopy, IconFolder } from './icons';
+import { IconChevron, IconClose, IconCopy, IconFolder, IconPlus } from './icons';
 
 /** How often the page looks at the setup while the authorization link is out: often enough to feel
  * instant, rarely enough not to nag the daemon. */
@@ -67,13 +80,177 @@ function CopyLink({ url }: { url: string }) {
   </button>;
 }
 
+function quickIssueText(issue: Exclude<QuickTriggerPhraseIssue, null | 'empty'>): string {
+  switch (issue) {
+    case 'duplicate': return t('feishu.quickTriggers.duplicate');
+    case 'too-long': return t('feishu.quickTriggers.tooLong');
+    case 'limit': return t('feishu.quickTriggers.limit', MAX_QUICK_TRIGGER_PHRASES);
+  }
+}
+
+function topicIssueText(issue: Exclude<TopicChatIssue, null | 'empty'>): string {
+  switch (issue) {
+    case 'invalid-chat-id': return t('feishu.topicChats.invalidChatId');
+    case 'duplicate': return t('feishu.topicChats.duplicate');
+    case 'limit': return t('feishu.topicChats.limit', MAX_TOPIC_CHATS);
+    case 'name-too-long': return t('feishu.topicChats.nameTooLong');
+  }
+}
+
+/** Owner-managed phrases that start an isolated conversation instead of continuing the active thread. */
+function QuickTriggersEditor({ value, disabled, onChange }: {
+  value: FeishuSettings;
+  disabled: boolean;
+  onChange: (next: FeishuSettings) => void;
+}) {
+  const current = normalizeQuickTriggers(value.quickTriggers);
+  const [phrase, setPhrase] = useState('');
+  const issue = phrase.trim() ? quickTriggerPhraseIssue(current.phrases, phrase) : null;
+  const shownIssue = issue && issue !== 'empty' ? quickIssueText(issue) : '';
+  const updatePhrases = (phrases: string[]) => onChange({ ...value, quickTriggers: { ...current, phrases } });
+  const add = () => {
+    const phrases = addQuickTriggerPhrase(current.phrases, phrase);
+    if (!phrases) return;
+    updatePhrases(phrases);
+    setPhrase('');
+  };
+  return <div className="feishu-policy-block" data-testid="feishu-quick-triggers">
+    <div className="personal-setting-line">
+      <span>{t('feishu.quickTriggers.title')}<small>{t('feishu.quickTriggers.hint')}</small></span>
+      <button
+        type="button"
+        className="personal-switch"
+        role="switch"
+        aria-label={t('feishu.quickTriggers.title')}
+        aria-checked={current.enabled}
+        disabled={disabled}
+        onClick={() => onChange({ ...value, quickTriggers: withQuickTriggersEnabled(value.quickTriggers, !current.enabled) })}
+      ><span /></button>
+    </div>
+    {current.enabled && <div className="feishu-policy-body">
+      {current.phrases.length > 0 && <div className="feishu-chips" role="list" aria-label={t('feishu.quickTriggers.title')}>
+        {current.phrases.map(item => <span className="feishu-chip" role="listitem" key={item}>
+          <span>{item}</span>
+          <button
+            type="button"
+            className="feishu-chip-remove"
+            aria-label={t('feishu.quickTriggers.remove', item)}
+            disabled={disabled}
+            onClick={() => updatePhrases(removeQuickTriggerPhrase(current.phrases, item))}
+          ><IconClose size={12} /></button>
+        </span>)}
+      </div>}
+      <div className="feishu-add-row">
+        <input
+          value={phrase}
+          maxLength={64}
+          aria-label={t('feishu.quickTriggers.placeholder')}
+          placeholder={t('feishu.quickTriggers.placeholder')}
+          disabled={disabled}
+          onChange={event => setPhrase(event.target.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); add(); } }}
+        />
+        <button type="button" className="ghost" disabled={disabled || issue !== null || !phrase.trim()} onClick={add}>
+          <IconPlus size={13} />{t('feishu.quickTriggers.add')}
+        </button>
+      </div>
+      {shownIssue && <p className="personal-warning feishu-policy-error" role="alert">{shownIssue}</p>}
+    </div>}
+  </div>;
+}
+
+/** Explicit chat allowlist for native topic groups. `/topics` can enroll the same chat from Lark. */
+function TopicChatsEditor({ value, disabled, onChange }: {
+  value: FeishuSettings;
+  disabled: boolean;
+  onChange: (next: FeishuSettings) => void;
+}) {
+  const chats = Array.isArray(value.topicChats) ? value.topicChats : [];
+  const [chatId, setChatId] = useState('');
+  const [name, setName] = useState('');
+  const issue = chatId.trim() || name.trim() ? topicChatIssue(chats, chatId, name) : null;
+  const shownIssue = issue && issue !== 'empty' ? topicIssueText(issue) : '';
+  const add = () => {
+    const next = addTopicChat(chats, { chatId, name, requireMention: false });
+    if (!next) return;
+    onChange({ ...value, topicChats: next });
+    setChatId(''); setName('');
+  };
+  const updateChat = (id: string, patch: Partial<FeishuTopicChat>) => {
+    onChange({ ...value, topicChats: chats.map(chat => chat.chatId === id ? { ...chat, ...patch } : chat) });
+  };
+  return <div className="feishu-policy-block" data-testid="feishu-topic-chats">
+    <div className="personal-setting-line">
+      <span>{t('feishu.topicChats.title')}<small>{t('feishu.topicChats.hint')}</small></span>
+    </div>
+    <div className="feishu-policy-body">
+      {chats.length === 0 && <p className="feishu-policy-empty">{t('feishu.topicChats.empty')}</p>}
+      {chats.length > 0 && <div className="feishu-topic-list">
+        {chats.map(chat => {
+          const label = chat.name || chat.chatId;
+          return <div className="feishu-topic-row" key={chat.chatId} data-topic-chat={chat.chatId}>
+            <span className="feishu-topic-name">
+              <strong>{label}</strong>
+              {chat.name && <code>{chat.chatId}</code>}
+            </span>
+            <button
+              type="button"
+              className="personal-switch"
+              role="switch"
+              aria-label={t('feishu.topicChats.requireMentionFor', label)}
+              aria-checked={chat.requireMention === true}
+              disabled={disabled}
+              onClick={() => updateChat(chat.chatId, { requireMention: chat.requireMention !== true })}
+            ><span /></button>
+            <button
+              type="button"
+              className="lark-remove"
+              aria-label={t('feishu.topicChats.remove', label)}
+              disabled={disabled}
+              onClick={() => onChange({ ...value, topicChats: chats.filter(item => item.chatId !== chat.chatId) })}
+            ><IconClose size={13} /></button>
+          </div>;
+        })}
+      </div>}
+      <div className="feishu-add-row feishu-topic-add">
+        <input
+          value={chatId}
+          maxLength={100}
+          aria-label={t('feishu.topicChats.chatId')}
+          placeholder={t('feishu.topicChats.chatIdPlaceholder')}
+          spellCheck={false}
+          disabled={disabled}
+          onChange={event => setChatId(event.target.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); add(); } }}
+        />
+        <input
+          value={name}
+          maxLength={100}
+          aria-label={t('feishu.topicChats.name')}
+          placeholder={t('feishu.topicChats.namePlaceholder')}
+          disabled={disabled}
+          onChange={event => setName(event.target.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); add(); } }}
+        />
+        <button type="button" className="ghost" disabled={disabled || issue !== null || !chatId.trim()} onClick={add}>
+          <IconPlus size={13} />{t('feishu.topicChats.add')}
+        </button>
+      </div>
+      {shownIssue && <p className="personal-warning feishu-policy-error" role="alert">{shownIssue}</p>}
+    </div>
+  </div>;
+}
+
 /** The Workbench's own Feishu private chat bot: pairing, the owner's identity, the agent and the directory. */
 export function FeishuSettingsDialog({
   api,
   agents,
+  onSaved,
 }: {
   api: Api;
   agents: AgentInfo[];
+  /** Lets the unified page refresh its conflict roles after a save. */
+  onSaved?: (next: FeishuSettings) => void;
 }) {
   const [value, setValue] = useState<FeishuSettings | null>(null);
   const [status, setStatus] = useState<FeishuStatus | null>(null);
@@ -87,6 +264,8 @@ export function FeishuSettingsDialog({
   const [tested, setTested] = useState(false);
   const [saved, setSaved] = useState('');
   const [savedNotice, setSavedNotice] = useState(false);
+  const [quickUnsupported, setQuickUnsupported] = useState(false);
+  const [topicsUnsupported, setTopicsUnsupported] = useState(false);
   const asked = useRef(0);
   usePageDraft(value !== null && JSON.stringify(value) !== saved, busy);
   const configured = status?.configured ?? false;
@@ -101,6 +280,7 @@ export function FeishuSettingsDialog({
     void Promise.all([api.feishuSettings(), api.feishuStatus()]).then(([nextValue, nextStatus]) => {
       if (ticket !== asked.current) return;
       setValue(nextValue); setSaved(JSON.stringify(nextValue)); setStatus(nextStatus);
+      setQuickUnsupported(false); setTopicsUnsupported(false);
     }).catch(e => { if (ticket === asked.current) setError(e instanceof Error ? e.message : String(e)); });
   }, [api]);
   useEffect(load, [load]);
@@ -162,8 +342,16 @@ export function FeishuSettingsDialog({
     if (!value || busy) return;
     setBusy(true); setError(''); setSavedNotice(false);
     try {
-      const next = await api.saveFeishuSettings({ ...value, ...patch });
+      const draft = { ...value, ...patch };
+      const next = await api.saveFeishuSettings(draft);
+      const droppedQuickTriggers = draft.quickTriggers !== undefined && next.quickTriggers == null;
+      const droppedTopicChats = draft.topicChats !== undefined && next.topicChats == null;
+      if (droppedQuickTriggers) setQuickUnsupported(true);
+      else if (next.quickTriggers != null) setQuickUnsupported(false);
+      if (droppedTopicChats) setTopicsUnsupported(true);
+      else if (next.topicChats != null) setTopicsUnsupported(false);
       setValue(next); setSaved(JSON.stringify(next)); setSavedNotice(true);
+      onSaved?.(next);
       // The line beside the switch should follow the switch: a channel just turned on is connecting.
       setStatus(await api.feishuStatus());
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
@@ -211,6 +399,11 @@ export function FeishuSettingsDialog({
         <div className="personal-setting-line">
           <span>{t('feishu.echoWeb')}<small>{t('feishu.echoWebHint')}</small></span>
           <button type="button" className="personal-switch" role="switch" aria-label={t('feishu.echoWeb')} aria-checked={value.echoWeb} disabled={busy} onClick={() => setValue({ ...value, echoWeb: !value.echoWeb })}><span /></button>
+        </div>
+        {(quickUnsupported || topicsUnsupported) && <p className="personal-warning feishu-policy-unsupported" role="status">{t('feishu.policyUnsupported')}</p>}
+        <div className="feishu-policy-group">
+          <QuickTriggersEditor value={value} disabled={busy || quickUnsupported} onChange={setValue} />
+          <TopicChatsEditor value={value} disabled={busy || topicsUnsupported} onChange={setValue} />
         </div>
         <div className="push-bottom feishu-bottom">
           <button type="button" className="text-btn" aria-expanded={expanded} onClick={() => { if (!expanded) loadRecords(); setExpanded(!expanded); }}>

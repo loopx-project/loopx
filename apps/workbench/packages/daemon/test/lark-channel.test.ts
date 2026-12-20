@@ -11,7 +11,7 @@ import { HttpError } from '../src/errors.js';
 import type { PersonalService } from '../src/personal.js';
 
 const settings: LarkChannelSettings = { enabled: true, people: [{ id: 'ou_watch', name: '示例同事', role: 'pm' }], chats: [{ id: 'oc_watch', name: '示例项目群' }], intervalMin: 30, workHours: { start: 9, end: 21, timeZone: 'Asia/Shanghai' } };
-function setup(initial: object = {}, missing = false) {
+function setup(initial: object = {}, missing = false, executableOverride?: string) {
   const directory = mkdtempSync(join(tmpdir(), 'loochat-lark-'));
   const data = join(directory, 'fixture.json'); const log = join(directory, 'calls.jsonl');
   writeFileSync(data, JSON.stringify(initial));
@@ -31,7 +31,7 @@ function setup(initial: object = {}, missing = false) {
   };
   const sent: string[] = []; let clock = new Date('2026-11-01T02:00:00Z'); let failSend = false;
   const personal = { directory: () => directory, manager: { broadcastTodo() {}, startTurn: async (id: string, input: any) => { if (failures.has(id)) throw failures.get(id); deliveries.push({ id, input }); return { turnId: 'accepted' }; } }, router: { status: () => ({ threadId: 'router' }), receiveSignals: async (text: string, keys: string[]) => { if (failSend) throw new Error('failed'); acceptRouterBatch(store, directory, keys); sent.push(text); return { threadId: 'router' }; } } } as unknown as Pick<PersonalService, 'directory' | 'router' | 'manager'>;
-  const opts = { executable: missing ? join(directory, 'absent-cli') : resolve('test/fixtures/fake-lark-channel.mjs'), env: { ...process.env, FAKE_LARK_DATA: data, FAKE_LARK_LOG: log }, now: () => clock };
+  const opts = { executable: executableOverride ?? (missing ? join(directory, 'absent-cli') : resolve('test/fixtures/fake-lark-channel.mjs')), env: { ...process.env, FAKE_LARK_DATA: data, FAKE_LARK_LOG: log }, now: () => clock };
   const channel = new LarkChannel(store, personal, opts);
   return { channel, sent, deliveries, failures, worker, subscribe, store, personal, opts, directory, config: (v: object) => writeFileSync(data, JSON.stringify(v)), calls: () => readFileSync(log, 'utf8').trim().split('\n').map(v => JSON.parse(v) as string[]), cursor: () => JSON.parse(readFileSync(join(directory, '.loopx-workbench/lark-cursors.json'), 'utf8')), time: (v: string) => { clock = new Date(v); }, fail: (v: boolean) => { failSend = v; }, async close() { await channel.dispose(); store.close(); rmSync(directory, { recursive: true, force: true }); } };
 }
@@ -455,4 +455,33 @@ test('settings, identity or shutdown invalidates in-flight material reads; the o
     await d.channel.dispose();
     assert.equal((await gone).material.error, 'lark_disabled');
   } finally { await d.close(); }
+});
+
+test('LarkChannel validates and passes its managed profile to probe and polling commands', async () => {
+  const wrapperDir = mkdtempSync(join(tmpdir(), 'loopx-channel-profile-cli-'));
+  const executable = join(wrapperDir, 'lark-cli');
+  const fake = resolve('test/fixtures/fake-lark-channel.mjs');
+  writeFileSync(executable, `#!/usr/bin/env node
+import { appendFileSync } from 'node:fs';
+const original = process.argv.slice(2);
+appendFileSync(process.env.FAKE_LARK_LOG + '.profiles', JSON.stringify(original.slice(0, 2)) + '\\n');
+if (original[0] === '--profile') process.argv.splice(2, 2);
+await import(${JSON.stringify(fake)});
+`, { mode: 0o755 });
+  const h = setup({}, false, executable);
+  try {
+    assert.throws(() => h.channel.save({ profile: '../escape' }), /invalid Lark profile/);
+    h.channel.save({ ...settings, profile: 'managed-channel', events: [] });
+    const status = await h.channel.status();
+    assert.equal(status.profile, 'managed-channel');
+    await h.channel.run();
+    const calls = h.calls();
+    assert.ok(calls.length >= 3, 'help, auth and polling all ran');
+    const prefixes = readFileSync(h.opts.env.FAKE_LARK_LOG + '.profiles', 'utf8').trim().split('\n').map(line => JSON.parse(line) as string[]);
+    assert.ok(prefixes.length >= 3);
+    for (const prefix of prefixes) assert.deepEqual(prefix, ['--profile', 'managed-channel']);
+  } finally {
+    await h.close();
+    rmSync(wrapperDir, { recursive: true, force: true });
+  }
 });
