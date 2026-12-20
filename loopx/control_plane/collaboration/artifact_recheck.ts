@@ -5,16 +5,7 @@ import {hasExactAuthorityKeys} from "../coordination/authority_store_codec.ts";
 import {freshReviewTarget, isArtifact} from "./artifact_flow.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString, type JsonObject} from "../runtime_decode.ts";
-import {createHash} from "node:crypto";
-import {pythonCanonicalJsonDumps} from "../python_canonical_json.ts";
-
-function reviewDigest(value: unknown): string {
-  return createHash("sha256").update(pythonCanonicalJsonDumps(value)).digest("hex");
-}
-
-function check(ok: unknown, message: string): asserts ok {
-  if (!ok) throw new EffectRuntimeRequestError(message);
-}
+import {check, reviewDigest} from "./review_identity.ts";
 
 function rows(value: unknown): JsonObject[] {
   check(Array.isArray(value), "missing recheck evidence");

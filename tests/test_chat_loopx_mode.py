@@ -618,3 +618,128 @@ def test_each_owner_inspect_request_keeps_fresh_transport(mode, monkeypatch):
         }
     assert len(observed) == 2 and observed[0] is not observed[1]
     assert service.store.load_session(sid) == before and calls == []
+
+
+def test_squad_is_explicit_bound_and_replay_uses_the_reviewed_snapshot(mode):
+    from loopx.chat.loopx_mode import execution_guidance
+
+    service, sid, _, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+    member = {"agent_id": "reviewer", "role": "Independent check", "lesson": "Test both boundaries"}
+    save = {"operation": "save_squad", "name": "Release", "members": [member]}
+    def templates(**body):
+        return service.apply(sid, body, work_dir=None, objective="unused")["squads"]
+
+    assert templates(operation="list_squads") == []
+    saved, = templates(**save)
+    assert templates(**save) == [saved]
+    assert templates(operation="list_squads") == [saved]
+    assert not calls and saved["coordinator"] == "coordinator"
+    assert set(saved) == {"id", "name", "source_goal", "coordinator", "budget", "members"}
+    for patch in ({"agent_id": "wrong"}, {"workspace": "/forbidden"}, {"lesson": "x" * 601}):
+        with pytest.raises(ValueError):
+            templates(**{**save, "members": [{**member, **patch}]})
+    with pytest.raises(ValueError):
+        apply(mode, "start", squad_id="missing")
+    with pytest.raises(ValueError):
+        apply(mode, "resume", squad_id=saved["id"])
+    first = apply(mode, "start", squad_id=saved["id"])
+    assert len(calls) == 1
+    assert first["squad_id"] == saved["id"]
+    assert first["squad_name"] == "Release"
+    request = calls[0]["loopx_request"]
+    assert request["squad"] == saved
+    assert "Test both boundaries" in execution_guidance({"loopx_request":request})
+    assert "Test both boundaries" not in execution_guidance(None)
+    assert "Test both boundaries" not in calls[0]["message"]
+    assert templates(operation="delete_squad", squad_id=saved["id"]) == []
+    assert apply(mode, "start", squad_id=saved["id"])["turn_id"] == first["turn_id"]
+    with pytest.raises(ValueError, match="identity conflict"):
+        apply(mode, "start")
+    assert len(calls) == 1
+
+
+def test_squad_does_not_follow_changed_goal_bindings(mode):
+    service, sid, repo, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+    saved, = service.apply(sid, {"operation": "save_squad", "name": "Checks",
+        "members": [{"agent_id":"reviewer", "role":"Check", "lesson":""}]},
+        work_dir=repo, objective="")["squads"]
+    config = repo / ".loopx/config/delegations.json"
+    new_config = json.loads(config.read_text())
+    new_config["bindings"][0]["todo_id"] = "updated-review"
+    config.write_text(json.dumps(new_config))
+    with pytest.raises(ValueError, match="bindings changed"):
+        apply(mode, "start", squad_id=saved["id"])
+    assert service.snapshot(sid)["members"][0]["todo_id"] == "review-task"
+    checked = apply(mode, "configure", settings=settings)
+    assert checked["members"][0]["todo_id"] == "updated-review"
+    assert not calls
+    first = apply(mode, "start", squad_id=saved["id"])
+    assert apply(mode, "start", squad_id=saved["id"])["turn_id"] == first["turn_id"]
+    assert len(calls) == 1
+
+
+def test_paused_method_is_omitted_only_from_new_starts_and_restores_without_rewriting_history(mode):
+    service, sid, repo, settings, calls = mode
+    apply(mode, "configure", settings=settings)
+
+    def library(action, **kw):
+        return service.apply(sid, {"operation":action, **kw}, work_dir=repo, objective="unused")["squads"]
+
+    member = {"agent_id":"reviewer", "role":"QA", "lesson":"Take a midpoint"}
+    saved, = library("save_squad", name="QA", members=[member])
+    command = {"squad_id":saved["id"], "agent_id":"reviewer"}
+    with pytest.raises(ValueError):
+        library("set_lesson_paused", **command, paused="yes")
+    with pytest.raises(ValueError):
+        library("set_lesson_paused", **{**command, "agent_id":"unknown"}, paused=True)
+    paused, = library("set_lesson_paused", **command, paused=True)
+    assert paused["paused_agents"] == ["reviewer"]
+    assert paused["id"] == saved["id"] and paused["members"] == saved["members"]
+    assert library("set_lesson_paused", **command, paused=True) == [paused]
+    with pytest.raises(ValueError, match="lesson selection"):
+        apply(mode,"start",squad_id=saved["id"])
+    assert not calls
+    updated, original = library("save_squad", name="QA", members=[{**member, "lesson":"Use a new method"}])
+    assert not updated.get("paused_agents") and original == paused
+    first = apply(mode,"start",squad_id=saved["id"],paused_agents=["reviewer"])
+    snapshot = calls[0]["loopx_request"]["squad"]
+    assert snapshot["members"] == [{**member, "lesson":""}]
+    assert library("set_lesson_paused", **command, paused=False)[1] == saved
+    assert apply(mode,"start",squad_id=saved["id"],paused_agents=["reviewer"])["turn_id"] == first["turn_id"]
+    with pytest.raises(ValueError, match="identity conflict"):
+        apply(mode,"start",squad_id=saved["id"])
+    assert snapshot["members"][0]["lesson"] == "" and len(calls) == 1
+
+
+def test_existing_library_keeps_its_revision_and_paused_lesson_after_core_cutover(mode):
+    """A pre-cutover record must not need a rewrite or acquire a fresh lesson id."""
+    import hashlib
+
+    service, sid, repo, settings, _ = mode
+    apply(mode, "configure", settings=settings)
+    member = {"agent_id": "reviewer", "role": "复核", "lesson": "先核验边界 🧪"}
+    fields = {"name": "回归", "source_goal": "before", "coordinator": settings["agent_id"],
+              "budget": settings["token_budget"], "members": [member]}
+
+    def legacy_id(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+    item = {"id": legacy_id(fields), **fields}
+    path = service.store.root / "steward-squads.json"
+    record = {"version": 2, "items": [item], "paused": [legacy_id([fields["name"], member])]}
+    original = json.dumps(record)
+    path.write_text(original)
+
+    def read(**data):
+        return service.apply(sid, data, work_dir=repo, objective="")["squads"]
+
+    assert read(operation="list_squads") == [{**item, "paused_agents": ["reviewer"]}]
+    assert path.read_text() == original
+    assert read(operation="set_lesson_paused", squad_id=item["id"], agent_id="reviewer", paused=False) == [item]
+    assert json.loads(path.read_text()) == {"version": 1, "items": [item]}
+    item["members"][0]["lesson"] = "unreviewed"
+    path.write_text(json.dumps(record))
+    with pytest.raises(ValueError, match="invalid squad revision"):
+        read(operation="list_squads")

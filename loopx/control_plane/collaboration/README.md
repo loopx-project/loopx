@@ -47,6 +47,25 @@ A wake resumes that scope. A fresh ordinary start clears it. Existing authority,
 file access, independent validation and adoption checks still govern each result.
 Before rolling back, finish or pause affected runs and keep their receipts.
 
+### Squad library and lesson governance acceptance
+
+The local owner reviews the text before saving a reusable template. The
+[session tests](../../../tests/test_chat_loopx_mode.py) cover the following
+state transitions through the existing chat operation.
+
+| Action | Acceptance |
+| --- | --- |
+| Save and reload | Store the name, source Goal, coordinator, budget and reviewed member roles and methods as an immutable revision. Identical saves reuse its ID. Reject duplicate agents, unknown fields, corrupted revisions and writes beyond 20 templates. |
+| Apply to another Goal | Check the current coordinator, roster and reviewed binding digest. A changed task requires reconfiguration even when every agent ID matches. Loading or configuring launches nothing. Only an explicit start binds the snapshot to a Turn. The target Goal supplies its own workspace, commands, permissions and validation. |
+| Pause or restore | Require an owner operation for a particular revision and member. Match the squad name, agent, role and exact lesson text across versions. Omit paused text on new starts. Preserve other members, changed methods and historical requests. Reject a stale preview until the owner reloads it. |
+| Replay or delete | Repeating an operation returns its original Turn even after template deletion. Reject a different selection under the same operation ID. Deleting the last reference drops its pause key. |
+
+The private library uses an exclusive lock and atomic replacement. Preserve
+version 1 identities, including non-ASCII text. Persist version 2 while pause
+keys exist. Before downgrading to a version 1 reader, restore all paused
+lessons and verify the version 1 readback. Run statistics grant no permission
+to pause, restore, start a team or mark evidence accepted.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export
