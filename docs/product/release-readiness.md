@@ -1509,9 +1509,12 @@ L3 留出基准包，无需线上模型凭据。把 `receipt-verify-tree.json` �
 For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
 optional changed-file preflight first (`--preflight-since`), then executes
 isolated pytest shards and reduces them into `receipt-pytest.json` with no
-local paths. By default, one wave uses half the CPUs on macOS (up to 8)
-or two-thirds elsewhere (up to 12). A lower `--max-workers` also reduces
-the automatic shard count so each worker collects the suite once.
+local paths. On macOS the default wave uses half the logical CPUs, up to
+eight workers. A smaller physical core count in the fastest CPU tier
+(`hw.perflevel0.physicalcpu`) lowers that limit. If the query fails or
+returns no usable count, the half-CPU limit still applies. Other platforms
+use two-thirds of the CPUs, up to 12 workers. A lower `--max-workers`
+also reduces the automatic shard count so each worker collects the suite once.
 
 Use `--shards` to fix the partition count across retries. For example,
 `--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most

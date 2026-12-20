@@ -575,15 +575,33 @@ def test_qualify_release_commit_parallelism_and_preflight_selection(
     assert parallelism(18) == 8
     monkeypatch.setattr(os, "cpu_count", lambda: 18)
     layout = runner["_pytest_layout"]
-    assert layout(None, None) == (8, 8)
-    assert layout(None, 2) == (2, 2)
-    assert layout(None, 16) == (8, 8)
-    assert layout(10, None) == (10, 8)
-    assert layout(10, 2) == (10, 2)
-    assert layout(10, 12) == (10, 10)
-    monkeypatch.setattr(sys, "platform", "linux")
-    assert layout(16, None) == (16, 12)
-    assert parallelism(18) == 12
+    with monkeypatch.context() as probe:
+        def read_topology(argv, **kwargs):
+            assert argv == ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"]
+            assert 0 < kwargs["timeout"] <= 1
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
+        probe.setattr(subprocess, "check_output", read_topology)
+        reply = b"6\n"
+        assert layout(None, None) == (6, 6)
+        assert layout(None, 2) == (2, 2)
+        assert layout(None, 16) == (6, 6)
+        assert layout(10, None) == (10, 6)
+        reply = b"4"
+        assert layout(None, None) == (4, 4)
+        for reply in (b"12", b"0", b"-1", b"6 2", b"", FileNotFoundError(),
+                      subprocess.CalledProcessError(1, "sysctl"), subprocess.TimeoutExpired("sysctl", 1)):
+            assert layout(None, None) == (8, 8)
+        assert layout(None, 16) == (8, 8)
+        assert layout(10, None) == (10, 8)
+        reply = AssertionError("explicit layout and other platforms must not probe macOS")
+        assert layout(10, 2) == (10, 2)
+        assert layout(10, 12) == (10, 10)
+        probe.setattr(sys, "platform", "linux")
+        assert layout(16, None) == (16, 12)
+        assert parallelism(18) == 12
 
     parser = runner["_parser"]()
     assert parser.parse_args(["--output-dir", str(tmp_path / "out"), "--shards", "5"]).shards == 5

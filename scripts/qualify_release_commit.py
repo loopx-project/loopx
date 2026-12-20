@@ -67,13 +67,27 @@ def default_pytest_parallelism(
     *,
     platform_name: str | None = None,
 ) -> int:
-    """Choose single-wave shard concurrency; cap macOS at 8 (half CPUs) to avoid P-core contention."""
+    """Size one wave. An explicit CPU count models a host without probing this one."""
     cpus = cpu_count if cpu_count is not None else (os.cpu_count() or 4)
     if cpus < 1:
         cpus = 1
     platform = (platform_name or sys.platform).lower()
     if platform == "darwin":
-        return min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        limit = min(_MAX_DARWIN_DEFAULT_SHARDS, max(1, cpus // 2))
+        if cpu_count is not None or limit == 1:
+            return limit
+        # The fastest CPU tier can be smaller than half the logical CPUs.
+        # An absent or unusable topology hint keeps the existing ceiling.
+        try:
+            raw = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.perflevel0.physicalcpu"],
+                stderr=subprocess.DEVNULL, timeout=1,
+            ).strip()
+            if raw.isdigit() and 0 < (cores := int(raw)) < limit:
+                return cores
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return limit
     return max(1, min(_MAX_DEFAULT_SHARDS, round(cpus * 2 / 3)))
 
 
@@ -81,11 +95,13 @@ def _pytest_layout(shards: int | None, max_workers: int | None) -> tuple[int, in
     """Size automatic partitions for one wave. Explicit partitions can span waves."""
     if shards is not None and shards < 1:
         raise ValueError("--shards must be at least 1")
-    default = default_pytest_parallelism()
-    limit = default if max_workers is None else max(1, max_workers)
-    if shards is None:
-        shards = min(default, limit)
-    return shards, min(shards, limit)
+    if shards is not None:
+        limit = default_pytest_parallelism() if max_workers is None else max(1, max_workers)
+        return shards, min(shards, limit)
+    wave = default_pytest_parallelism()
+    if max_workers is not None:
+        wave = min(wave, max(1, max_workers))
+    return wave, wave
 
 
 def _is_direct_test_path(rel_path: str) -> bool:
@@ -842,7 +858,8 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--max-workers", type=int,
-        help="Limit simultaneous pytest processes. Defaults to the host limit even with --shards.",
+        help="Limit simultaneous pytest processes. The default respects the macOS performance-core limit "
+             "even with --shards. Set both options to override it.",
     )
     parser.add_argument("--preflight-since", type=str, default=None)
     parser.add_argument("--only-preflight", action="store_true")
