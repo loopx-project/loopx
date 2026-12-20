@@ -395,8 +395,8 @@ class ChatLoopXMode:
                 raise ValueError("invalid recheck preview")
             session = self._session(session_id)
             settings = session.get("loopx_mode", {}).get("settings") or {}
-            if not settings.get("agent_id") or session.get("active_turn_id") or (session.get("native_goal") or {}).get("status") not in {"complete", "blocked"}:
-                raise ValueError("finish the active execution before planning another")
+            squads.core("artifact_recheck", action="preview", coordinator=settings.get("agent_id"),
+                        active=session.get("active_turn_id"), status=(session.get("native_goal") or {}).get("status"))
             service, _, _, _ = self._execution(session, settings)
             plan = artifact_recheck.prepare(service, session, body["selection"])
             return {"ok": True, "session_id": session_id, "operation_id": plan["operation_id"],
@@ -585,11 +585,8 @@ class ChatLoopXMode:
                 )
             new_mode = {**mode, "settings": settings, "members": directory["bindings"]}
             if "recheck" in body:
-                required_status = "blocked" if operation == "resume" else "complete"
-                if (session.get("native_goal") or {}).get("status") != required_status:
-                    raise ValueError("review the current execution before rechecking")
-                if prior != settings:
-                    raise ValueError("recheck requires the reviewed coordinator and bindings")
+                squads.core("artifact_recheck", action="confirm", operation=operation,
+                            status=(session.get("native_goal") or {}).get("status"), prior=prior, settings=settings)
                 plan = artifact_recheck.prepare(service, session, body["recheck"])
                 if operation_id != plan["operation_id"]:
                     raise ValueError("recheck preview changed; review again")

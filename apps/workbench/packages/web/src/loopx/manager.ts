@@ -1348,7 +1348,7 @@ export async function readLeadResult(token: string | undefined, session: string,
   const artifacts = result.status === 'accepted' && Array.isArray(result.artifacts)
     ? result.artifacts.flatMap(item => typeof item?.ref === 'string' && typeof item.text === 'string'
       ? [{ref:item.ref as string, text:item.text as string,
-          sha256: typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/.test(item.sha256) ? item.sha256 : undefined}] : []) : [];
+          sha256: isArtifact(item) ? item.sha256 : undefined}] : []) : [];
   const historical = lineage && result.status === 'unavailable' && Array.isArray(result.historical)
     ? result.historical.filter(isArtifact) : undefined;
   return {...(historical && {historical}), artifacts, ...relationships(result), failedCheck: !!result.task_failure, status:result.status,error:typeof result.error === 'string' ? result.error : null};

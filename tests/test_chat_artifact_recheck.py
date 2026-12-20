@@ -135,3 +135,17 @@ def test_unavailable_report_retains_its_links_but_never_exposes_old_bytes(graph)
     assert "artifacts" not in result and result["historical"] == [{"ref":"result","sha256":"a"*64}]
     with pytest.raises(ValueError, match="outside"):
         artifact_recheck.lineage(service, {**session,"loopx_deliveries":[]}, "review")
+
+
+def test_preview_uses_the_previous_operation_id_and_rejects_cross_binding_replay(graph):
+    import hashlib
+    import json
+
+    service, session, target, _, _ = graph
+    plan = artifact_recheck.prepare(service, session, SELECTION)
+    identity = [session["session_id"], target, {k: v for k, v in plan.items() if k != "operation_id"}]
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    assert plan["operation_id"] == "recheck-" + digest[:32]
+    target["id"] = "other"
+    with pytest.raises(ValueError, match="fresh"):
+        artifact_recheck.prepare(service, session, SELECTION)
