@@ -85,7 +85,7 @@ jobs:
             --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
             --dest "$wheelhouse" "$wheelhouse"/*.whl
-      - name: Qualify a checked Core task from the split candidate
+      - name: Qualify installed Core and Standard journeys from the split candidate
         shell: bash
         env:
           LOOPX_USAGE_PING: "0"
@@ -103,6 +103,8 @@ jobs:
             python -m pytest \
               tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text \
               tests/test_core_distribution.py::test_installed_core_recovers_confirmed_result_after_process_loss -q
+          LOOPX_STANDARD_TEST_WHEELHOUSE="$wheelhouse" \
+            python -m pytest tests/test_core_standard_distribution.py -q
       - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:

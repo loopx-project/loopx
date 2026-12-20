@@ -941,10 +941,16 @@ settlement, original-Turn replay without repeated effects, and refusal of an
 unrelated continuation. The recovery cases kill the owning CLI after a confirmed
 host result is durable and during validation; original-Turn retry with a
 validator resumes without another host invocation, settles once, and replays
-without repeated effects, while lease changes refuse settlement. These qualify
-deterministic first-task and confirmed-result recovery on a split candidate;
-mid-turn native interruption, real-model Sessions, full R1 and public release
-remain open.
+without repeated effects, while lease changes refuse settlement.
+
+The same step runs the installed Standard distribution tests against that
+wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
+capability wheels, preserves a pending task across companion removal and replay,
+distinguishes Doctor fingerprints and commands, and rejects tampered files or
+invalid companion metadata. These qualify deterministic Core first-task/recovery
+and Standard installation journeys on a split candidate; mid-turn native
+interruption, real-model Sessions, full R1, full R2 and public release remain
+open.
 
 ## 10. Operational contract
 
