@@ -677,6 +677,8 @@ export function createEffectRuntimeHandlers(
     ["collaboration.delegation.inventory_query", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationInventoryQuery}) => delegationInventoryQuery)],
     ["collaboration.delegation.inventory_page", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationInventoryPage}) => delegationInventoryPage)],
     ["collaboration.squad.library", lazyHandler(() => import("./collaboration/squad_library.ts"), ({planSquadLibrary}) => planSquadLibrary)],
+    ["collaboration.squad.run", lazyHandler(() => import("./collaboration/squad_run.ts"), ({projectSquadRun}) => projectSquadRun)],
+    ["collaboration.squad.report", lazyHandler(() => import("./collaboration/squad_performance.ts"), ({projectSquadReport}) => projectSquadReport)],
     ["collaboration.artifact_recheck", lazyHandler(() => import("./collaboration/artifact_recheck.ts"), ({planArtifactRecheck}) => planArtifactRecheck)],
     ["collaboration.chat_mode", lazyHandler(() => import("./collaboration/chat_mode.ts"), ({planChatMode}) => planChatMode)],
     ["collaboration.goal_draft", lazyHandler(() => import("./collaboration/goal_draft.ts"), ({admitGoalDraft}) => (params) => ({draft: admitGoalDraft(params)}))],

@@ -66,6 +66,29 @@ keys exist. Before downgrading to a version 1 reader, restore all paused
 lessons and verify the version 1 readback. Run statistics grant no permission
 to pause, restore, start a team or mark evidence accepted.
 
+### Matched runs and lesson recommendation acceptance
+
+A local owner opens a named squad’s report on demand. Read at most twelve
+recent completed runs. The [usage tests](../../../tests/test_squad_performance.py)
+and [pairing examples](../../../tests/control_plane_ts/squad_performance.test.ts)
+exercise these decisions.
+
+* Pair accepted runs one to one using the recorded lead settings, launch
+  message, coordinator, member roles and check identities. Require observed
+  forwarding of the exact methods and a baseline with empty lessons. Show
+  unmatched runs separately. Later model changes cannot alter an earlier pair.
+* Attribute total and uncached tokens only to a single verified task interval.
+  Late counters, conflicting identities or missing readings make the relevant
+  total unknown. Keep attributable member readings.
+* Count distinct objectives. Fewer than three yield insufficient evidence.
+  At least two improvements across distinct objectives and no decline support
+  keeping a method. The reverse supports recommending a pause. Mixed results,
+  including reversals on repeated tasks, require observation. Token savings
+  alone cannot decide. Coverage differences describe association only.
+* Reading the report never edits the library. Changing future use requires
+  the separate owner confirmation above. Removing the report can leave
+  prior run receipts and template revisions intact.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export

@@ -401,6 +401,10 @@ class ChatLoopXMode:
             plan = artifact_recheck.prepare(service, session, body["selection"])
             return {"ok": True, "session_id": session_id, "operation_id": plan["operation_id"],
                     "agent_id": plan["agent_id"], "todo_id": plan["todo_id"]}
+        if body == {"operation": "squad_performance"}:
+            from .squad_performance import performance
+
+            return performance(self, self._session(session_id))
         if body.get("operation") in {"list_squads", "save_squad", "delete_squad", "set_lesson_paused"}:
             with self._lock(session_id):
                 session = self._session(session_id)
