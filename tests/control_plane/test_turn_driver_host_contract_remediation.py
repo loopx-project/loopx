@@ -126,7 +126,12 @@ def _run_stage(
     )
 
 
-def test_local_chat_host_runner_remediates_host_result_contract_once(tmp_path: Path) -> None:
+@pytest.mark.parametrize("classification", [
+    "validated_progress", "unsupported_host_result_kind", "no_typed_host_result",
+])
+def test_local_chat_host_runner_remediates_host_result_contract_once(
+    tmp_path: Path, classification: str,
+) -> None:
     plan = _sample_plan()
     turn_key = plan["transaction"]["turn_key"]
     calls: list[str] = []
@@ -143,7 +148,7 @@ def test_local_chat_host_runner_remediates_host_result_contract_once(tmp_path: P
         assert rejected["delivery_batch_scale"] == "large"
         assert "delivery_batch_scale" in remediation
         assert "delivery_outcome" in remediation
-        return _valid_result(turn_key)
+        return {**_valid_result(turn_key), "classification": classification}
 
     normalized, phases, terminal = _run_stage(
         tmp_path,
@@ -151,6 +156,8 @@ def test_local_chat_host_runner_remediates_host_result_contract_once(tmp_path: P
     )
     assert terminal is None
     assert normalized is not None
+    assert normalized["result_kind"] == "validated_progress"
+    assert normalized["classification"] == classification
     assert normalized["delivery_batch_scale"] == "implementation"
     assert normalized["delivery_outcome"] == "outcome_progress"
     assert phases == ["host_execute", "typed_result"]
@@ -233,19 +240,26 @@ def test_local_chat_host_runner_remediation_fails_closed_when_still_invalid(tmp_
     assert calls == 3
 
 
-def test_local_chat_host_runner_remediation_rejects_mismatched_turn_key(tmp_path: Path) -> None:
+@pytest.mark.parametrize("forbidden", [
+    {"turn_key": "sha256:tampered-different-turn-key"},
+    {"result_kind": "validated_completion"},
+])
+@pytest.mark.parametrize("initial", [True, False])
+def test_correction_stops_on_wrong_turn_or_forbidden_completion(
+    tmp_path: Path, forbidden: dict[str, str], initial: bool,
+) -> None:
     plan = _sample_plan()
     turn_key = plan["transaction"]["turn_key"]
 
     def run_host(_req: dict[str, Any]) -> dict[str, Any]:
-        return _invalid_enum_result(turn_key)
+        return {**_invalid_enum_result(turn_key), **(forbidden if initial else {})}
 
     calls = 0
 
     def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
         nonlocal calls
         calls += 1
-        return _valid_result("sha256:tampered-different-turn-key")
+        return {**_valid_result(turn_key), **forbidden}
 
     normalized, _phases, terminal = _run_stage(
         tmp_path,
@@ -255,7 +269,7 @@ def test_local_chat_host_runner_remediation_rejects_mismatched_turn_key(tmp_path
     assert terminal is not None
     assert terminal["result_kind"] == "validation_failed"
     assert terminal["validation_stage"] == "host_result_contract"
-    assert calls == 1
+    assert calls == (0 if initial else 1)
 
 
 def test_local_chat_host_runner_remediation_exception_fails_closed(tmp_path: Path) -> None:
@@ -570,7 +584,10 @@ def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_an
     )
 
 
-@pytest.mark.parametrize("mode", ["codex", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion"])
+@pytest.mark.parametrize("mode", [
+    "codex", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion",
+    "initial_wrong_turn", "initial_forbidden_completion",
+])
 def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapter(
     tmp_path: Path,
     monkeypatch: Any,
@@ -624,7 +641,12 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                     launch_events.append(f"guard:{len(adapter_calls)}")
             adapter_calls.append({"message": message, "policy": dict(policy)})
             if len(adapter_calls) == 1:
-                return {"message": json.dumps(_invalid_enum_result(key))}
+                initial = _invalid_enum_result(key)
+                if mode == "initial_wrong_turn":
+                    initial["turn_key"] = "other-turn"
+                if mode == "initial_forbidden_completion":
+                    initial["result_kind"] = "validated_completion"
+                return {"message": json.dumps(initial)}
             if len(adapter_calls) == 2:
                 return {"message": "broken JSON with private-marker"}
             if len(adapter_calls) == 3:
@@ -693,7 +715,10 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
             return lambda *_va, **_vkw: {"status": "passed"}
 
         def _task_execution_lease(self, *_a: Any, **_kw: Any) -> Any:
-            return nullcontext({})
+            return nullcontext({
+                "schema_version": "task_lease_v0", "status": "active", "version": 1,
+                "goal_id": "g1", "owner": "worker-1", "todo_id": "todo_rem_1", "write_scopes": ["**"],
+            })
 
         def _task_lease_proof(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
             return {}
@@ -704,11 +729,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         native_request = {
             "turn_key": key,
             "prompt": "execute task",
-            "work_contract": {
-                "selected_todo": {"todo_id": "todo_rem_1"},
-                "normal_delivery_allowed": True,
-                "effective_action": "execute_todo",
-            },
+            "turn_envelope": {"contract_capsule": {"execution_profile": _sample_plan()["execution_profile"]}},
         }
         remediate = getattr(runner, "remediate_contract", None)
         assert callable(remediate)
@@ -719,6 +740,10 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 lambda _, rejected, prompt: remediate(native_request, rejected, prompt, nullcontext),
             ),
         )
+        if mode in ("initial_wrong_turn", "initial_forbidden_completion"):
+            assert len(adapter_calls) == 1
+            assert failure is not None or (remediated and remediated["result_kind"] == "wait")
+            return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
         if mode != "codex":
             assert remediated is None and failure is not None
             assert len(adapter_calls) == (1 if mode in ("oar_backend", "private_offer") else 3)
@@ -781,7 +806,12 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         lambda _req, **_kw: {
             "effective_action": "execute_todo",
             "execution_profile": {"kind": "coding"},
-            "_work_identity": {"todo_id": "todo_rem_1"},
+            "_work_identity": {"goal_id": "g1", "agent_id": "worker-1", "todo_id": "todo_rem_1"},
+            "execution_preparation": {
+                "todo_id": "todo_rem_1", "agent_id": "worker-1", "state": "ready", "delivery_allowed": True,
+            },
+            "should_run": True,
+            "goal_boundary": {"write_scope": ["**"]},
             "normal_delivery_allowed": True,
             "replan_action_packet": None,
         },
@@ -795,15 +825,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         lambda self, *_a, **_kw: setattr(
             self,
             "validation_basis",
-            {"todo_id": "todo_rem_1", "plan": {"status": "ready"}},
-        ),
-    )
-    monkeypatch.setattr(
-        "loopx.control_plane.effect_runtime.effect_runtime_result",
-        lambda method, _params: (
-            {"type": "workspaceWrite", "networkAccess": False}
-            if "policy" in method
-            else {"ok": True, "execution_profile_present": False}
+            {"todo_id": "todo_rem_1", "plan": {"state": "ready", "todo_id": "todo_rem_1"}},
         ),
     )
 
@@ -825,7 +847,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         is_replan_deferral=lambda _res: False,
     )
     assert len(captured_runners) == 1
-    if mode in ("oar_backend", "private_offer"):
+    if mode in ("oar_backend", "private_offer", "initial_wrong_turn", "initial_forbidden_completion"):
         assert launch_events == ["guard:0"]
         return
     assert adapter_calls[0]["policy"]["type"] == "workspaceWrite"

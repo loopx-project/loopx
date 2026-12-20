@@ -770,6 +770,11 @@ def _host_request_finalizer(
     )
 
 
+def _host_wait_classification(result: Mapping[str, Any]) -> object:
+    # Material results may legitimately describe work on a fallback of the same name.
+    return result.get("classification") if result.get("result_kind") == LoopXTurnResultKind.WAIT.value else None
+
+
 def _correct_host_result(
     validation_plan: Mapping[str, Any],
     request: Mapping[str, Any],
@@ -779,14 +784,16 @@ def _correct_host_result(
     *,
     completion_lifecycle_configured: bool,
 ) -> dict[str, Any]:
-    unsupported_result_kind = (
-        result.get("result_kind") == "wait"
-        and result.get("classification") == "unsupported_host_result_kind"
-    )
+    def can_correct(candidate: Mapping[str, Any]) -> bool:
+        return candidate.get("turn_key") == request.get("turn_key") and (
+            completion_lifecycle_configured or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
+        )
+
+    unsupported_result_kind = _host_wait_classification(result) == "unsupported_host_result_kind"
     if (
         (validation.get("ok") and not unsupported_result_kind)
         or host_runner.remediate_contract is None
-        or result.get("turn_key") != request.get("turn_key")
+        or not can_correct(result)
     ):
         return validation
     # Keep the original failure (or normalized wait) until a correction passes.
@@ -810,10 +817,10 @@ def _correct_host_result(
             continue
         except Exception:  # noqa: BLE001 - transport and admission failures are terminal
             break
-        if not isinstance(corrected, Mapping) or corrected.get("turn_key") != result.get("turn_key"):
+        if not isinstance(corrected, Mapping) or not can_correct(corrected):
             break
         rejected = corrected
-        if corrected.get("classification") in ("unsupported_host_result_kind", "no_typed_host_result"):
+        if _host_wait_classification(corrected) in ("unsupported_host_result_kind", "no_typed_host_result"):
             reason = f"Return a complete JSON object. {RESULT_KIND_GUIDANCE}"
             continue
         revalidated = validate_loopx_turn_host_result(
