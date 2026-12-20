@@ -795,6 +795,41 @@ def test_verified_reply_removes_processing_reaction(tmp_path: Path) -> None:
     )
 
 
+def test_reply_preview_uses_the_canonical_topic_in_one_outbound_call(tmp_path, monkeypatch):
+    from loopx.extensions.lark import outbound
+
+    config, inbox, project = _fixture(tmp_path, lifecycle=False)
+    settings = json.loads(config.read_text())
+    settings["reply"]["placement_policy"] = "source_context"
+    config.write_text(json.dumps(settings))
+    canonical = inbox / "om_reaction_fixture.json"
+    legacy = inbox / "old.json"
+    legacy.write_bytes(canonical.read_bytes())
+    event = json.loads(canonical.read_text())
+    canonical.write_text(json.dumps({**event, "chat_type": "group", "thread_id": "omt_topic"}))
+    # An ACK affects pending reactions, not the source needed for reply readback.
+    (inbox / "processed.json").write_text(json.dumps({"message_ids": [event["message_id"]]}))
+    calls = []
+    invoke = outbound._call_ts_outbound
+
+    def record(payload):
+        calls.append(payload)
+        return invoke(payload)
+
+    monkeypatch.setattr(outbound, "_call_ts_outbound", record)
+    runner = ReplyRunner()
+    result = _reply_to_received_message(project, config, text="已处理 🚀", execute=False, runner=runner)
+    assert result["status"] == "preview_ready"
+    assert result["placement"] == "source_thread"
+    assert not runner.calls
+    assert len(calls) == 1
+    assert event["content"] not in json.dumps(calls, ensure_ascii=False)
+
+    canonical.unlink()
+    fallback = _reply_to_received_message(project, config, text="已处理 🚀", execute=False, runner=runner)
+    assert fallback["placement"] == "chat_root"
+
+
 def test_source_context_reply_uses_chat_root_for_top_level_message(
     tmp_path: Path,
 ) -> None:
