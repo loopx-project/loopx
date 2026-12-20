@@ -286,6 +286,10 @@ test("a restarted Codex steward retains one restricted answer instead of replayi
   assert.equal(plan.work_attempt, undefined);
   assert.equal(plan.quota_attempt, undefined);
   assert.equal(plan.client_turn_id, `external-${ref}-recovery-22-review-1`);
+  for (const change of [{later_equivalent_input_present: true}, {queued_input_present: true}]) {
+    assert.equal(planBoundConversationRequest({...packet,
+      context_recovery: {...packet.context_recovery, ...change}}).recovery_candidate, false);
+  }
   for (const change of [{source_verified: false}, {stop_observed: true}, {steering_observed: true},
     {attachments_present: true}, {observed_at: "2026-01-01T00:00:59Z"}, {metadata_capacity: null},
     ...[{thread_id: "foreign"}, {turn_id: "other"}, {no_final_answer: false},
@@ -305,6 +309,8 @@ test("a restarted Codex steward retains one restricted answer instead of replayi
   const reserved = {...packet, request: {...packet.request, context_recovery: previous},
     context_recovery: {...packet.context_recovery, admitted_turn: admitted}};
   assert.equal(planBoundConversationRequest(reserved).admitted_turn_id, "review");
+  assert.equal(planBoundConversationRequest({...reserved, context_recovery: {...reserved.context_recovery,
+    later_equivalent_input_present: true, queued_input_present: true}}).admitted_turn_id, "review");
   assert.equal(planBoundConversationRequest({...reserved, request: {...reserved.request, turn_id: "review"},
     context_recovery: {...reserved.context_recovery, admitted_turn: null,
       failed_turn: {...failed, turn_id: "review", client_turn_id: plan.client_turn_id}}}).recovery_candidate, false);
