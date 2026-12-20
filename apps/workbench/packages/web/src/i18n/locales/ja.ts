@@ -3966,7 +3966,7 @@ export const ja: Messages = {
   'loopx.original.advancingTurn': '実行中…',
   'loopx.goal.nativeMember': (id: string) => `有効にすると、初期メンバー ${id} はこの端末の既定アカウントで自動継続します。ネイティブツールには強制的な読み取り専用制限がなく、作業領域外のファイルにアクセスできる場合があります。残りの利用枠は未確認です。`,
   'loopx.goal.noManagedLaunch': '自動継続を開始できません。実行環境を確認するか、自動継続をオフにしてください。',
-  'loopx.goal.checkManagedLaunch': '目標を作成しました。会話のスイッチで自動継続を確認してください。',
+  'loopx.goal.checkManagedLaunch': '起動結果を確認できません。元の目標と会話の自動継続スイッチを確認してください。',
   'loopx.goal.activateAutoContinue': '自動継続を有効化',
   'loopx.goal.activatingAutoContinue': '有効化中…',
   'loopx.goal.activateReviewedWarning': (id: string) => `有効にすると、メンバー ${id} はこの端末の既定アカウントで LoopX Core による自動継続に切り替わります。ネイティブツールには強制的な読み取り専用制限がなく、作業領域外のファイルにアクセスできる場合があります。残りの利用枠は未確認です。`,

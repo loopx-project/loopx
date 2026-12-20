@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import '../loopx/loopx.css';
 import { fetchManagedSubscriptions, normalizeAgentIdDraft, type ManagedLaunchOption } from '../loopx/original-conversations';
 import { ContinuationSwitch } from './OriginalConversations';
-import { applyGoal, canLaunchManagedGoalPermission, defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, launchGoalCapability, LoopxError, permissionCopy, previewGoal, selectableGoalWorkspaces, statusWord, uploadLaunchFiles,
+import { applyGoal, canLaunchManagedGoalPermission, defaultGoalPermission, fetchGoalBar, fetchGoalCapabilities, fetchGoalWorkspaces, launchGoalCapability, LoopxError, mayHaveLaunched, permissionCopy, previewGoal, selectableGoalWorkspaces, statusWord, uploadLaunchFiles,
   type GoalAgentCapability, type GoalBarRead, type GoalBinding, type GoalPermission, type GoalPreview, type GoalWorkspace } from '../loopx/launch';
 import { t } from '../i18n';
 import { Dialog } from './Dialog';
@@ -238,13 +238,16 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     title,
     completion,
     boundary,
-    ...(automatic ? {} : { continueGoal: false }),
     managedAgentId,
     ...(activeSubscriptionSlot ? { subscriptionSlot: activeSubscriptionSlot } : {}),
     ...(unrestrictedExecutor ? { unrestrictedExecutor, model: selectedModel, effort: selectedEffort } : {}),
   });
-  const [review, setReview] = useState<{ key: string; preview?: GoalPreview; error?: LoopxError | Error } | null>(null);
-  const currentReview = !blocked && review?.key === inputKey ? review : null;
+  const [review, setReview] = useState<{ key: string; automatic: boolean; preview?: GoalPreview; error?: Error; unconfirmed?: boolean } | null>(null);
+  // Until an ambiguous apply is reconciled, changing continuation must not mint
+  // a second proposal. Apply still sends the live choice to the original receiver.
+  const matching = !blocked && review?.key === inputKey ? review : null;
+  const previewAutomatic = matching?.unconfirmed ? matching.automatic : automatic;
+  const currentReview = matching?.automatic === previewAutomatic ? matching : null;
   const activeModelOption = resolveModel(models, selectedModel);
   const effortOptions = effortsForModel(models, selectedModel, levels);
   const hasPreviewedRef = useRef(false);
@@ -253,9 +256,11 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     const controller = new AbortController();
     if (blocked || !capabilitiesReady) { setReview(null); return; }
     const runPreview = () => {
-      previewGoal(token, JSON.parse(inputKey), controller.signal).then(
-        preview => { if (!controller.signal.aborted) setReview({ key: inputKey, preview }); },
-        error => { if (!controller.signal.aborted) setReview({ key: inputKey, error }); },
+      const request = JSON.parse(inputKey);
+      if (!previewAutomatic) request.continueGoal = false;
+      previewGoal(token, request, controller.signal).then(
+        preview => { if (!controller.signal.aborted) setReview({ key: inputKey, automatic: previewAutomatic, preview }); },
+        error => { if (!controller.signal.aborted) setReview({ key: inputKey, automatic: previewAutomatic, error }); },
       );
     };
     if (!hasPreviewedRef.current) {
@@ -265,7 +270,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     }
     const timer = setTimeout(runPreview, GOAL_CONFIRM_EDIT_DEBOUNCE_MS);
     return () => { clearTimeout(timer); controller.abort(); };
-  }, [token, inputKey, blocked, capabilitiesReady]);
+  }, [token, inputKey, previewAutomatic, blocked, capabilitiesReady]);
 
   const pickAgent = (next: string) => {
     if (next === agent) return;
@@ -285,8 +290,10 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     creatingRef.current = true;
     setCreating(true); setFailure(null);
     let done;
+    let submitted = false;
     try {
       const stagedUploads = videos?.length ? await uploadLaunchFiles(token, videos, undefined, currentReview.preview) : undefined;
+      submitted = true;
       done = await applyGoal(token, {
         proposalId: currentReview.preview.proposalId,
         agent,
@@ -300,15 +307,15 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
         ...(images?.length ? { images } : {}),
         ...(stagedUploads ? { stagedUploads } : {}),
       });
+      if ((unrestrictedExecutor || managedAgentId || activeSubscriptionSlot) && done.goalId !== currentReview.preview.goalId) {
+        throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
+      }
     } catch (error) {
-      setFailure((unrestrictedExecutor || activeSubscriptionSlot) && !(error instanceof LoopxError)
+      const unconfirmed = submitted && mayHaveLaunched(error);
+      if (submitted) setReview({ ...currentReview, unconfirmed });
+      setFailure(unconfirmed
         ? t('loopx.goal.checkManagedLaunch')
         : error instanceof Error ? error.message : String(error));
-      creatingRef.current = false; setCreating(false);
-      return;
-    }
-    if ((unrestrictedExecutor || managedAgentId || activeSubscriptionSlot) && done.goalId !== currentReview.preview.goalId) {
-      setFailure(t('loopx.goal.checkManagedLaunch'));
       creatingRef.current = false; setCreating(false);
       return;
     }

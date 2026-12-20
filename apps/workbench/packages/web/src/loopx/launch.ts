@@ -348,6 +348,11 @@ export interface ApplyInput extends ReviewedLaunch {
 }
 
 export interface LaunchImage { data: string; mimeType: string }
+// A lost reply or an incomplete receipt does not authorize a fresh proposal.
+export function mayHaveLaunched(error: unknown): boolean {
+  return !(error instanceof LoopxError) || error.status >= 500 || error.code === 'managed_launch_unconfirmed';
+}
+
 export async function applyGoal(token: string | undefined, input: ApplyInput) {
   if ((input.unrestrictedExecutor || input.subscriptionSlot) && getLoopxHostId()) {
     throw new LoopxError(t('loopx.goal.noManagedLaunch'), 409, 'launch_owner_mismatch');

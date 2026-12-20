@@ -3968,7 +3968,7 @@ export const zh = {
   'loopx.original.advancingTurn': '正在推进…',
   'loopx.goal.nativeMember': (id: string) => `开启后，初始成员 ${id} 将使用本机默认账号自动续跑。原生工具没有强制只读沙箱，可能访问工作区外的文件。额度未核实。`,
   'loopx.goal.noManagedLaunch': '此处无法启动自动续跑，请检查执行环境或关闭自动续跑。',
-  'loopx.goal.checkManagedLaunch': '目标已创建。请检查会话中的自动续跑开关，启动尚未确认。',
+  'loopx.goal.checkManagedLaunch': '尚未确认启动结果。请先查看原目标和会话中的自动续跑开关。',
   'loopx.goal.activateAutoContinue': '开启自动续跑',
   'loopx.goal.activatingAutoContinue': '正在开启…',
   'loopx.goal.activateReviewedWarning': (id: string) => `开启后，成员 ${id} 将使用本机默认账号由 LoopX Core 接管自动续跑。原生工具没有强制只读沙箱，可能访问工作区外的文件。额度未核实。`,

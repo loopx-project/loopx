@@ -2,7 +2,7 @@ import type { Api } from '../api';
 import { t } from '../i18n';
 import type { LoopDiscoveryCandidate } from './discovery';
 import { goalDraftInput, type GoalDraftResult } from './goal-draft';
-import { applyGoal, LoopxError, previewGoal, uploadLaunchFiles, type ApplyInput, type GoalPermission, type LaunchImage, type LaunchInput, type StagedLaunchUploads } from './launch';
+import { applyGoal, LoopxError, mayHaveLaunched, previewGoal, uploadLaunchFiles, type ApplyInput, type GoalPermission, type LaunchImage, type LaunchInput, type StagedLaunchUploads } from './launch';
 
 export type OneClickRow = Pick<LoopDiscoveryCandidate, 'id' | 'title' | 'objective' | 'completion' | 'boundary' | 'cwd'> & { category?: LoopDiscoveryCandidate['category']; evidence?: string };
 export interface OneClickSource {
@@ -196,4 +196,4 @@ export async function createGoalFromComposer(input: {
  */
 const unconfirmed = (error: unknown, attempt?: OneClickAttempt): OneClickError =>
   new OneClickError(error instanceof Error ? error.message : String(error),
-    attempt && !(error instanceof LoopxError && error.status < 500 && error.code !== 'managed_launch_unconfirmed') ? attempt : undefined);
+    mayHaveLaunched(error) ? attempt : undefined);

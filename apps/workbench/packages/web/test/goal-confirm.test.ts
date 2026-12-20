@@ -259,6 +259,7 @@ test('initial member defaults auto-continue on, allows >1000-char prompts, and k
     }
     assert.ok(path.endsWith('/apply'));
     applies.push(body);
+    if (applies.length === 1) throw new TypeError('Lost response');
     return Response.json({ goalId: 'cart', threadId: 'initial', managedAgentId: body.managedAgentId, delivery: 'uncertain' });
   });
   const { api } = makeStubApi({ runtime: [{ id: 'chosen', label: 'Chosen' }] });
@@ -328,6 +329,16 @@ test('initial member defaults auto-continue on, allows >1000-char prompts, and k
   assert.equal(applies[0].unrestrictedExecutor, 'native-runtime');
   assert.equal(applies[0].model, 'chosen');
   assert.equal(applies[0].managedAgentId, 'cart-reviewer');
+  assert.equal(uncertain, false);
+  assert.ok(ui.root.findByProps({ role: 'alert' }).children.includes(t('loopx.goal.checkManagedLaunch')));
+  const previewCount = calls.length;
+  await act(async () => toggle().props.onClick());
+  await settle();
+  await act(async () => { button().props.onClick(); await flush(); });
+  assert.equal(calls.length, previewCount, 'changing continuation after a lost reply must not create a second proposal');
+  assert.equal(applies.length, 2);
+  assert.equal(applies[1].proposalId, applies[0].proposalId);
+  assert.equal(applies[1].continueGoal, false);
   assert.equal(uncertain, true);
   await act(async () => ui.unmount());
 });

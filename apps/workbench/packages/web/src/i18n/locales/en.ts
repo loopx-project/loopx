@@ -3970,7 +3970,7 @@ export const en: Messages = {
   'loopx.original.advancingTurn': 'Advancing…',
   'loopx.goal.nativeMember': (id: string) => `When enabled, the initial member ${id} continues using the local default account. Native tools have no enforced read-only sandbox and may access files outside the workspace. Quota is unverified.`,
   'loopx.goal.noManagedLaunch': 'Auto-continue is unavailable here. Check the executor or turn auto-continue off.',
-  'loopx.goal.checkManagedLaunch': 'Goal created. Check the switch in the conversation to confirm auto-continue.',
+  'loopx.goal.checkManagedLaunch': 'Launch unconfirmed. Check the original Goal and the auto-continue switch in its conversation.',
   'loopx.goal.activateAutoContinue': 'Enable auto-continue',
   'loopx.goal.activatingAutoContinue': 'Enabling…',
   'loopx.goal.activateReviewedWarning': (id: string) => `When enabled, member ${id} continues via LoopX Core using the local default account. Native tools have no enforced read-only sandbox and may access files outside the workspace. Quota is unverified.`,
