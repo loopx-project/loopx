@@ -119,8 +119,7 @@ export class LarkEventConsumeSupervisor {
     this.generation += 1;
     this.cancelRetry?.();
     this.cancelRetry = undefined;
-    this.releaseHeldLease();
-    this.killActiveChild();
+    this.retireConsumer();
     this.status = resetStatus;
     return Promise.all([...this.retiring]).then(() => undefined);
   }
@@ -131,21 +130,28 @@ export class LarkEventConsumeSupervisor {
     this.options.onStatusChange?.(next);
   }
 
-  private killActiveChild(): void {
+  private retireConsumer(): void {
     const child = this.child;
-    if (!child) return;
     this.child = null;
-    try { child.kill("SIGTERM"); } catch { /* exited */ }
+    const held = this.heldLease;
+    this.heldLease = null;
+    if (this.leaseRenewTimer) clearInterval(this.leaseRenewTimer);
+    this.leaseRenewTimer = null;
+    const release = () => {
+      if (held) {
+        try { releaseBotEventBusLease(held); } catch { /* expires if storage is unavailable */ }
+      }
+    };
+    if (!child) return release();
+    // Keep ownership until this exact child closes. Its delayed close must
+    // never mutate a replacement generation's lease or renewal timer.
     const killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* dead */ } }, 2_000);
     killTimer.unref?.();
-    const closed = new Promise<void>((resolve) => {
-      if (child.exitCode !== null || child.signalCode !== null) resolve();
-      else child.once("close", () => resolve());
-    }).finally(() => {
+    child.once("close", () => {
       clearTimeout(killTimer);
-      this.retiring.delete(closed);
+      release();
     });
-    this.retiring.add(closed);
+    try { child.kill("SIGTERM"); } catch { /* exited */ }
   }
 
   private acquireLease(botAppId?: string | null): boolean {
@@ -163,7 +169,9 @@ export class LarkEventConsumeSupervisor {
         ttlMs,
       });
     } catch {
-      return true;
+      this.setStatus("error");
+      this.retry(this.generation);
+      return false;
     }
     if (!outcome.ok || !outcome.lease) {
       cfg.onLeaseConflict?.(outcome);
@@ -172,43 +180,25 @@ export class LarkEventConsumeSupervisor {
       return false;
     }
     this.heldLease = { leaseDir: cfg.leaseDir, botAppId: outcome.lease.bot_app_id, leaseToken: outcome.lease.lease_token, ttlMs };
-    cfg.onLeaseAcquired?.(outcome.lease);
-    this.stopRenewTimer();
     const generation = this.generation;
     const timer = setInterval(() => {
-      if (!this.running || generation !== this.generation || !this.heldLease) {
-        this.stopRenewTimer();
-        return;
-      }
+      if (!this.running || generation !== this.generation || !this.heldLease) return;
+      let failed: BotEventBusLeaseOutcome | undefined;
       try {
-        const renewed = renewBotEventBusLease(this.heldLease);
-        if (!renewed.ok) {
-          cfg.onLeaseConflict?.(renewed);
-          this.stopRenewTimer();
-          this.heldLease = null;
-          this.setStatus("busy-elsewhere");
-          this.killActiveChild();
-        }
-      } catch { /* retry next tick */ }
-    }, Math.max(5_000, Math.floor(ttlMs / 3)));
+        failed = renewBotEventBusLease(this.heldLease);
+        if (failed.ok) return;
+      } catch { /* ownership uncertain */ }
+      // Invalidate the preflight and any buffered event lines before killing.
+      const next = ++this.generation;
+      this.retireConsumer();
+      if (failed) cfg.onLeaseConflict?.(failed);
+      this.setStatus(failed?.status === "busy_elsewhere" ? "busy-elsewhere" : "error");
+      this.retry(next);
+    }, Math.floor(ttlMs / 3));
     timer.unref?.();
     this.leaseRenewTimer = timer;
+    cfg.onLeaseAcquired?.(outcome.lease);
     return true;
-  }
-
-  private stopRenewTimer(): void {
-    if (this.leaseRenewTimer) {
-      clearInterval(this.leaseRenewTimer);
-      this.leaseRenewTimer = null;
-    }
-  }
-
-  private releaseHeldLease(): void {
-    this.stopRenewTimer();
-    const held = this.heldLease;
-    this.heldLease = null;
-    if (!held) return;
-    try { releaseBotEventBusLease(held); } catch { /* best effort */ }
   }
 
   private retry(generation: number): void {
@@ -230,6 +220,7 @@ export class LarkEventConsumeSupervisor {
   }
 
   private async connect(generation: number): Promise<void> {
+    if (this.retiring.size) await Promise.all(this.retiring);
     if (!this.running || this.disabled || generation !== this.generation) return;
     this.setStatus("connecting");
     let botAppId: string | null | undefined;
@@ -250,10 +241,7 @@ export class LarkEventConsumeSupervisor {
 
   private launch(generation: number, preflight: boolean): void {
     const isCurrent = () => this.running && !this.disabled && generation === this.generation;
-    if (!isCurrent()) {
-      this.releaseHeldLease();
-      return;
-    }
+    if (!isCurrent()) return;
     const { executable, env } = resolveLarkProcess(this.options);
     const args = withLarkProfileArgs(
       ["event", "consume", this.options.eventKey, "--as", this.options.identity, ...(preflight ? ["--dry-run"] : [])],
@@ -265,7 +253,6 @@ export class LarkEventConsumeSupervisor {
       ...(preflight ? { timeout: this.options.preflightTimeoutMs ?? 20_000 } : {}),
     });
     this.child = child;
-    if (!preflight) this.options.onLiveProcessSpawned?.();
 
     let output = "";
     let diagnostics = "";
@@ -337,14 +324,11 @@ export class LarkEventConsumeSupervisor {
       if (this.child === child) this.child = null;
       this.retiring.delete(closedPromise);
       resolveClosed();
-      if (!isCurrent()) {
-        this.releaseHeldLease();
-        return;
-      }
+      if (!isCurrent()) return;
       if (!preflight) this.options.onLiveProcessClosed?.();
       if (!preflight && this.options.shouldDisableOnClose?.({ code, diagnostics, spawnError })) {
         this.disabled = true;
-        this.releaseHeldLease();
+        this.retireConsumer();
         return;
       }
       if (preflight && output.trimStart().startsWith("{")) {
@@ -368,8 +352,9 @@ export class LarkEventConsumeSupervisor {
         this.setStatus("error");
       }
       if (malformed && this.status === "live") this.setStatus("error");
-      this.releaseHeldLease();
+      this.retireConsumer();
       this.retry(generation);
     });
+    if (!preflight) this.options.onLiveProcessSpawned?.();
   }
 }

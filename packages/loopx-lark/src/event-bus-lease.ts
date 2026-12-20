@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { isValidLarkProfile } from "./cli-runner.ts";
@@ -80,27 +80,31 @@ const lockFilePath = (leaseDir: string, botAppId: string): string => join(leaseD
 function readPythonCoreConsumerHolder(
   leaseDir: string,
   botAppId: string,
-  currentPid: number,
   checkAlive: (pid: number) => boolean,
 ): BotEventBusBlockingOwner | null {
   const key = botAppConsumerLockKey(botAppId);
-  for (const candidate of [join(leaseDir, `${key}.lock`), join(leaseDir, `${key}.lock.holder`)]) {
-    if (!existsSync(candidate)) continue;
+  const lock = join(leaseDir, `${key}.lock`);
+  const candidates = process.platform === "win32" ? [`${lock}.holder`, `${lock}.holder.json`] : [lock];
+  for (const candidate of candidates) {
+    let text: string;
     try {
-      const raw = JSON.parse(readFileSync(candidate, "utf-8")) as Record<string, unknown>;
-      const pid = typeof raw.pid === "number" ? raw.pid : -1;
-      if (pid > 0 && pid !== currentPid && checkAlive(pid)) {
-        const acquired = typeof raw.acquired_at === "string" ? raw.acquired_at : new Date().toISOString();
-        return {
-          owner_stack: "loopx-core",
-          holder_id: typeof raw.agent_id === "string" && raw.agent_id ? raw.agent_id : "core-lark-bridge",
-          pid,
-          acquired_at: acquired,
-          expires_at: acquired,
-        };
-      }
-    } catch {
-      // Empty or mid-release lock file.
+      text = readFileSync(candidate, "utf-8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    if (!text.trim()) continue;
+    const raw = JSON.parse(text) as Record<string, unknown>;
+    // file_lock.py persists a release receipt even while the host stays alive.
+    if (raw.released_at) continue;
+    const pid = typeof raw.pid === "number" ? raw.pid : -1;
+    if (pid > 0 && checkAlive(pid)) {
+      const acquired = typeof raw.acquired_at === "string" ? raw.acquired_at : new Date().toISOString();
+      return {
+        owner_stack: "loopx-core",
+        holder_id: typeof raw.agent_id === "string" && raw.agent_id ? raw.agent_id : "core-lark-bridge",
+        pid, acquired_at: acquired, expires_at: acquired,
+      };
     }
   }
   return null;
@@ -108,33 +112,25 @@ function readPythonCoreConsumerHolder(
 
 function withExclusiveLockFile<T>(lockPath: string, nowMs: number, fn: () => T): T {
   for (let attempt = 0; attempt < 3; attempt += 1) {
+    let fd: number;
     try {
-      const fd = openSync(lockPath, "wx", 0o600);
-      try {
-        writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: nowMs }), "utf-8");
-      } finally {
-        closeSync(fd);
-      }
-      try {
-        return fn();
-      } finally {
-        try {
-          unlinkSync(lockPath);
-        } catch {
-          // Already unlinked.
-        }
-      }
+      fd = openSync(lockPath, "wx", 0o600);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       try {
-        const raw = JSON.parse(readFileSync(lockPath, "utf-8")) as { pid?: number; ts?: number };
-        if ((typeof raw.ts === "number" && nowMs - raw.ts > 15_000) || (typeof raw.pid === "number" && !defaultIsProcessAlive(raw.pid))) {
-          unlinkSync(lockPath);
-          continue;
-        }
-      } catch {
-        // Concurrent holder mid-write.
+        const owner = JSON.parse(readFileSync(lockPath, "utf-8")) as { pid?: number };
+        if (typeof owner.pid === "number" && !defaultIsProcessAlive(owner.pid)) unlinkSync(lockPath);
+      } catch (readError) {
+        if ((readError as NodeJS.ErrnoException).code !== "ENOENT") throw readError;
       }
+      continue;
+    }
+    try {
+      writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: nowMs }), "utf-8");
+      return fn();
+    } finally {
+      closeSync(fd);
+      unlinkSync(lockPath);
     }
   }
   throw new Error("bot event-bus lease lock contention");
@@ -147,14 +143,15 @@ function readExistingLease(path: string): BotEventBusLeaseRecord | null {
       raw.schema_version !== BOT_EVENT_BUS_LEASE_SCHEMA_VERSION
       || typeof raw.bot_app_id !== "string"
       || typeof raw.lease_token !== "string"
-      || typeof raw.expires_at !== "string"
+      || typeof raw.expires_at !== "string" || !Number.isFinite(Date.parse(raw.expires_at))
       || typeof raw.pid !== "number"
     ) {
-      return null;
+      throw new Error("invalid bot event-bus lease");
     }
     return raw as unknown as BotEventBusLeaseRecord;
-  } catch {
-    return null;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 }
 
@@ -164,7 +161,7 @@ function writeLeaseAtomic(leaseDir: string, targetPath: string, record: BotEvent
   renameSync(tempPath, targetPath);
 }
 
-const toBlockingOwner = (e: BotEventBusLeaseRecord): BotEventBusBlockingOwner => ({
+const toBlockingOwner = (e: BotEventBusBlockingOwner): BotEventBusBlockingOwner => ({
   owner_stack: e.owner_stack, holder_id: e.holder_id, pid: e.pid, acquired_at: e.acquired_at, expires_at: e.expires_at,
 });
 
@@ -172,6 +169,7 @@ export function inspectBotEventBusLease(options: {
   readonly leaseDir: string;
   readonly botAppId: string;
   readonly nowMs?: number;
+  readonly host?: string;
   readonly isProcessAlive?: (pid: number) => boolean;
 }): BotEventBusLeaseRecord | null {
   const botAppId = assertValidLarkAppId(options.botAppId);
@@ -179,10 +177,19 @@ export function inspectBotEventBusLease(options: {
   const checkAlive = options.isProcessAlive ?? defaultIsProcessAlive;
   const existing = readExistingLease(leaseFilePath(options.leaseDir, botAppId));
   if (!existing) return null;
-  const expiresMs = Date.parse(existing.expires_at);
-  if (!Number.isFinite(expiresMs) || expiresMs <= nowMs) return null;
-  if (existing.host === hostname() && !checkAlive(existing.pid)) return null;
+  if (Date.parse(existing.expires_at) <= nowMs) return null;
+  if (existing.host === (options.host ?? hostname()) && !checkAlive(existing.pid)) return null;
   return existing;
+}
+
+// Core already holds its native App lock. Serialize the final check with
+// Workbench inspecting that lock and publishing its lease, in either order.
+export function coreCanStartBotConsumer(options: { leaseDir: string; botAppId: string }): boolean {
+  if (!isValidLarkAppId(options.botAppId)) return true; // Legacy profile-only listeners.
+  // A standby probe should never contend with a live peer's renewal.
+  if (inspectBotEventBusLease(options)) return false;
+  const path = lockFilePath(options.leaseDir, options.botAppId.trim());
+  return withExclusiveLockFile(path, Date.now(), () => inspectBotEventBusLease(options) === null);
 }
 
 export function acquireBotEventBusLease(options: AcquireBotEventBusLeaseOptions): BotEventBusLeaseOutcome {
@@ -203,38 +210,17 @@ export function acquireBotEventBusLease(options: AcquireBotEventBusLeaseOptions)
   const checkAlive = options.isProcessAlive ?? defaultIsProcessAlive;
 
   ensurePrivateLeaseDir(options.leaseDir);
-  const pyHolder = readPythonCoreConsumerHolder(options.leaseDir, botAppId, currentPid, checkAlive);
-  if (pyHolder && options.ownerStack !== "loopx-core") {
-    return { ok: false, status: "busy_elsewhere", conflict_reason: "bot_app_busy_elsewhere", lease: null, blocking_owner: pyHolder };
-  }
-
   const targetPath = leaseFilePath(options.leaseDir, botAppId);
   return withExclusiveLockFile(lockFilePath(options.leaseDir, botAppId), nowMs, () => {
-    const existing = readExistingLease(targetPath);
-    if (existing) {
-      const expiresMs = Date.parse(existing.expires_at);
-      const sameHostDead = existing.host === currentHost && !checkAlive(existing.pid);
-      if (Number.isFinite(expiresMs) && expiresMs > nowMs && !sameHostDead) {
-        const sameHolder =
-          existing.owner_stack === options.ownerStack && existing.holder_id === holderId && existing.pid === currentPid;
-        if (!sameHolder) {
-          return {
-            ok: false,
-            status: "busy_elsewhere",
-            conflict_reason: "bot_app_busy_elsewhere",
-            lease: null,
-            blocking_owner: toBlockingOwner(existing),
-          };
-        }
-        const renewed: BotEventBusLeaseRecord = {
-          ...existing,
-          profile,
-          renewed_at: new Date(nowMs).toISOString(),
-          expires_at: new Date(nowMs + ttlMs).toISOString(),
-        };
-        writeLeaseAtomic(options.leaseDir, targetPath, renewed);
-        return { ok: true, status: "renewed", conflict_reason: null, lease: renewed, blocking_owner: null };
-      }
+    const owner = readPythonCoreConsumerHolder(options.leaseDir, botAppId, checkAlive)
+      ?? inspectBotEventBusLease({ ...options, nowMs });
+    // A new generation can share a PID and label with a retiring consumer.
+    // Only renewBotEventBusLease may extend an existing token.
+    if (owner) {
+      return {
+        ok: false, status: "busy_elsewhere", conflict_reason: "bot_app_busy_elsewhere",
+        lease: null, blocking_owner: toBlockingOwner(owner),
+      };
     }
     const nowIso = new Date(nowMs).toISOString();
     const fresh: BotEventBusLeaseRecord = {
@@ -269,7 +255,9 @@ export function renewBotEventBusLease(options: {
   const targetPath = leaseFilePath(options.leaseDir, botAppId);
   return withExclusiveLockFile(lockFilePath(options.leaseDir, botAppId), nowMs, () => {
     const existing = readExistingLease(targetPath);
-    if (!existing) return { ok: false, status: "not_held", conflict_reason: "lease_token_mismatch", lease: null, blocking_owner: null };
+    if (!existing || Date.parse(existing.expires_at) <= nowMs) {
+      return { ok: false, status: "not_held", conflict_reason: "lease_token_mismatch", lease: null, blocking_owner: null };
+    }
     if (existing.lease_token !== options.leaseToken) {
       return { ok: false, status: "busy_elsewhere", conflict_reason: "lease_token_mismatch", lease: null, blocking_owner: toBlockingOwner(existing) };
     }
@@ -299,11 +287,7 @@ export function releaseBotEventBusLease(options: {
     if (existing.lease_token !== options.leaseToken) {
       return { ok: false, status: "busy_elsewhere", conflict_reason: "lease_token_mismatch", lease: null, blocking_owner: toBlockingOwner(existing) };
     }
-    try {
-      unlinkSync(targetPath);
-    } catch {
-      // Already unlinked.
-    }
+    unlinkSync(targetPath);
     return { ok: true, status: "released", conflict_reason: null, lease: existing, blocking_owner: null };
   });
 }

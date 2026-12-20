@@ -5,10 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 
 import {
-  FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkInteractiveCardTracker,
+  FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkEventConsumeSupervisor, LarkInteractiveCardTracker,
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
-  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
+  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp, readVerifiedReplyReceipt,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   recommendedBotScopeApplyUrl, recordVerifiedReplyReceipt, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
@@ -57,7 +57,7 @@ test("@loopx/lark event-bus-lease fences both TS peers and Python Core sha256(ap
     assert.equal(releaseBotEventBusLease({ leaseDir: dir, botAppId: appId, leaseToken: first.lease!.lease_token }).ok, true);
 
     const pyKey = botAppConsumerLockKey(appId);
-    writeFileSync(join(dir, `${pyKey}.lock`), JSON.stringify({ pid: 4242, acquired_at: "2026-12-19T00:00:00Z" }), "utf-8");
+    writeFileSync(join(dir, process.platform === "win32" ? `${pyKey}.lock.holder` : `${pyKey}.lock`), JSON.stringify({ pid: 4242, acquired_at: "2026-12-19T00:00:00Z" }), "utf-8");
     const fencedByPy = acquireBotEventBusLease({
       leaseDir: dir, botAppId: appId, profile: "workbench_bot", ownerStack: "workbench-daemon",
       holderId: "workbench-feishu-chat", pid: 2002, isProcessAlive: (pid) => pid === 4242,
@@ -88,6 +88,93 @@ test("@loopx/lark event-bus-lease fences both TS peers and Python Core sha256(ap
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark a new consumer in the same process cannot adopt or revive a prior lease", () => {
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-token-"));
+  try {
+    const app = { leaseDir, botAppId: "cli_lease" };
+    const owner = { ...app, ownerStack: "workbench-daemon", holderId: "chat", ttlMs: 1000 } as const;
+    const first = acquireBotEventBusLease({ ...owner, nowMs: 1000 });
+    assert.equal(acquireBotEventBusLease({ ...owner, nowMs: 1100 }).status, "busy_elsewhere");
+    const stale = { ...app, leaseToken: first.lease!.lease_token };
+    assert.equal(renewBotEventBusLease({ ...stale, nowMs: 2000 }).ok, false);
+    const next = acquireBotEventBusLease({ ...owner, nowMs: 2000 });
+    assert.equal(next.status, "acquired");
+    assert.equal(releaseBotEventBusLease(stale).ok, false);
+  } finally {
+    rmSync(leaseDir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark contention and unreadable leases retry without starting a bot listener", async () => {
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-contention-"));
+  const botAppId = "cli_busy";
+  let spawned = 0;
+  let retries = 0;
+  const supervisor = new LarkEventConsumeSupervisor({
+    identity: "bot", eventKey: "im.message.receive_v1", executable: process.execPath, preflight: false,
+    lease: { leaseDir, ownerStack: "workbench-daemon", holderId: "chat" },
+    beforeConnect: () => ({ proceed: true, botAppId }),
+    onLiveProcessSpawned: () => { spawned++; }, onEvent: () => {},
+    schedule: () => { retries++; return () => {}; },
+  });
+  try {
+    for (const [name, content] of [
+      [".cli_busy.lease.lock", JSON.stringify({ pid: process.pid, ts: Date.now() - 30_000 })],
+      ["cli_busy.lease.json", "{"],
+    ]) {
+      writeFileSync(join(leaseDir, name), content);
+      supervisor.start();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(spawned, 0);
+      assert.equal(supervisor.currentStatus(), "error");
+      await supervisor.stop();
+      rmSync(join(leaseDir, name));
+    }
+    assert.equal(retries, 2);
+  } finally {
+    await supervisor.stop();
+    rmSync(leaseDir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark a retiring bot releases only its token and renewal loss fences the replacement", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-restart-"));
+  const app = { leaseDir, botAppId: "cli_restart" };
+  let spawned: () => void;
+  let retries = 0;
+  const supervisor = new LarkEventConsumeSupervisor({
+    identity: "bot", eventKey: "im.message.receive_v1", preflight: false, executable: process.execPath,
+    lease: { leaseDir, ownerStack: "workbench-daemon", holderId: "chat", ttlMs: 1000 },
+    beforeConnect: () => ({ proceed: true, botAppId: app.botAppId }),
+    onLiveProcessSpawned: () => spawned(), onEvent: () => {},
+    schedule: () => { retries++; return () => {}; },
+  });
+  // Inspect the real child synchronously at spawn, before its first I/O.
+  const start = () => new Promise<void>((resolve) => { spawned = resolve; supervisor.start(); });
+  try {
+    await start();
+    const first = inspectBotEventBusLease(app)!;
+    const stopped = supervisor.stop();
+    assert.equal(inspectBotEventBusLease(app)?.lease_token, first.lease_token);
+    const restarted = start();
+    await stopped;
+    await restarted;
+    const next = inspectBotEventBusLease(app)!;
+    assert.notEqual(next.lease_token, first.lease_token);
+    releaseBotEventBusLease({ ...app, leaseToken: next.lease_token });
+    const peer = acquireBotEventBusLease({ ...app, ownerStack: "custom", holderId: "peer" });
+    t.mock.timers.tick(334);
+    assert.equal(supervisor.currentStatus(), "busy-elsewhere");
+    await supervisor.stop();
+    assert.equal(retries, 1);
+    assert.equal(inspectBotEventBusLease(app)?.lease_token, peer.lease!.lease_token);
+  } finally {
+    await supervisor.stop();
+    rmSync(leaseDir, { recursive: true, force: true });
   }
 });
 
