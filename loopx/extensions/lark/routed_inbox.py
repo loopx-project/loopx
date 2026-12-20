@@ -558,15 +558,6 @@ def _routed_urgency(
         for projection in all_projections
         if projection.get("oldest_pending_age_seconds") is not None
     ]
-    count_fields = (
-        "pending_count",
-        "direct_question_count",
-        "direct_mention_count",
-        "reply_to_bot_count",
-        "attention_required_count",
-        "material_review_count",
-        "material_attachment_count",
-    )
     reply_due = any(
         projection.get("reply_due") is True
         and (allowed_reply_set is None or route_key in allowed_reply_set)
@@ -585,13 +576,6 @@ def _routed_urgency(
             ):
                 reply_due = True
                 break
-    material_review_due = (
-        False
-        if defer_material_review_preemption
-        else any(
-            projection.get("material_review_due") is True for projection in projections
-        )
-    )
     joined_pending_count = sum(
         int(projection.get("pending_count") or 0) for projection in joined_projections
     )
@@ -615,26 +599,22 @@ def _routed_urgency(
         "oldest_pending_at": min(oldest_values) if oldest_values else None,
         "oldest_pending_age_seconds": max(age_values) if age_values else None,
         "reply_due": reply_due,
-        "material_review_due": material_review_due,
-        "material_review_drain_limit": min(
-            (
-                int(projection.get("material_review_drain_limit") or 20)
-                for projection in projections
-                if projection.get("material_review_due") is True
-            ),
-            default=20,
-        ),
         "local_private_content_returned": False,
         "chat_ids_returned": False,
         "profiles_returned": False,
     }
-    result.update(
+    # Configured routes are capped by the collector. Keep unbounded joined
+    # observations local and pass only their total, without routing identities.
+    counts = invoke_ts_module_export(
+        "packages/loopx-lark/src/inbox-page.ts",
+        "routedInboxCounts",
         {
-            field: sum(int(projection.get(field) or 0) for projection in projections)
-            for field in count_fields
-        }
+            "configured": projections,
+            "joinedPending": joined_pending_count,
+            "deferMaterial": defer_material_review_preemption,
+        },
     )
-    result["pending_count"] = int(result.get("pending_count") or 0) + joined_pending_count
+    result.update(counts)
     return result
 
 
