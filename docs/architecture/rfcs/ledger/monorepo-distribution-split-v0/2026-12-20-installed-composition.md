@@ -742,85 +742,82 @@ is qualified. Other direct launchers and the remaining RFC acceptance stay open.
 
 ## Installed configuration recovery and confirmation readback
 
-[PR #11671](https://github.com/loopx-project/loopx/pull/11671) at `25c7f23fd3`
-converges two more launchers on the existing package-origin owner. Configuration
-backup previously treated an explicitly selected bare source-test interpreter as
-an installed package; confirmation fixtures could still borrow the checkout from
-inherited `PYTHONPATH`. Both regressions reproduce before repair. The final
-provenance/HTTP suite passes 34 cases, including eleven actual script callers
-and the inline backup backend; two unrelated research-history cases remain
-excluded. JavaScript syntax and Ruff pass. The cumulative 25-file code diff uses
-ordinary review; no production dependency or scenario assertion changes.
-The final committed code head passes the complete standard premerge in one run:
-seven catalog checks, eight risk checks, direct checks and the public-boundary
-scan, with no manual hold or architectural bloat. It retains at least
-2,430,996,480 bytes free under the unchanged 2 GiB floor.
+These #11671 checkpoints reuse unchanged Core + Workspace: all 6,349 payload
+hashes match, no checkout product code executes, and product dependencies,
+authority and limits stay unchanged. Each row retains its own tested revision.
 
-The unchanged Core + Workspace installation passes the original configuration
-journey separately with File and SQLite backup sources. Real HTTP/typed owners
-compare configuration snapshots, preserve complete digests at 390px, invalidate
-stale restore candidates and recover only to an isolated checkpoint. Corrupt
-configuration/archive input is refused. After original source paths disappear,
-the archive remains readable with one saved Todo, its original provider revision
-and cursor. Reloaded history retains captured measurements and is explicitly
-not a fresh verification. Inspection never registers the recovered Goal or
-changes current configuration. The same disposable settings backend passes
-progressive-context default-on, saved opt-out/reload, refused apply and explicit
-opt-in recovery. Desktop/narrow and English/Chinese paths retain their assertions.
+| Revision | Provenance/HTTP tests | Installed Python files observed | Change |
+| --- | --- | --- | --- |
+| `25c7f23fd3` | 34 passed; two unrelated research-history cases excluded | 766 | Backup and confirmation launchers reuse the origin owner. |
+| `36ac9004c4` | Prior caller tests retain their revision | 738 | Correct the optional history expectation. |
+| `7afdcba021` | 36 passed | 733 | Reuse the origin owner for Goal settings; restore final mobile viewport. |
 
-These archive fixtures do not prove safe execution after restore: the UI retains
-its unknown consistency/other-state warnings, and the recovered Goal stays
-inactive. The optional 20,001-transaction archive capacity branch was not run.
-Confirmation readback separately passes canonical-store preparation, delivery,
-confirmation, consumption, unknown-result reconciliation and expiry projections
-in both languages and desktop/mobile layouts. Confirmation or consumption is
-never presented as completed execution; inspection performs zero durable UI
-writes. Channel receipts and provider outcomes are synthetic; no external card
-or executor is contacted.
+At `25c7f23fd3`, bare source backup was wrongly treated as installed; confirmation
+borrowed checkout via `PYTHONPATH`. Both failures reproduce before repair. The
+34 cases cover eleven scripts and the inline backup backend. JavaScript/Ruff and
+complete standard premerge pass: seven catalog, eight risk, direct and boundary
+checks, no hold/bloat. The cumulative 25-file diff uses ordinary review and keeps
+scenario assertions. Gate minimum free space is 2,430,996,480 bytes.
 
-An execution audit observes 766 installed product Python files with no checkout
-product execution. All 6,349 installed payload hashes remain unchanged. Captures
-are retained per backup provider and inspected locally. The first shared page
-server hit its existing 20-second startup timeout before any journey ran; after
-the concurrent provenance suite finished, an unchanged retry passed all three
-journeys under the same timeout. Keep the initial startup failure; its cause is
-not established. The successful browser stage retained at least 2,318,987,264
-bytes free under the unchanged 2 GiB floor. No real-model, live-channel, native
-WebView, full RFC, merge or release acceptance is claimed.
+Original File/SQLite configuration journeys pass real HTTP/typed comparison,
+complete digests at 390px, stale-candidate invalidation, corrupt input refusal
+and isolated recovery. With original paths gone, one Todo, original provider
+revision and cursor remain readable. Reload preserves captured measurements,
+without re-verification, Goal registration or current-configuration changes.
+Progressive-context default-on, saved opt-out/reload, refused apply and explicit
+opt-in recovery pass. Confirmation covers canonical preparation, delivery,
+confirmation, consumption, unknown-result reconciliation and expiry: neither
+confirmation nor consumption means execution success; inspection writes nothing.
+Both journeys cover desktop/narrow and English/Chinese. Channel/provider results
+are synthetic, with no external card/executor. Provider captures are retained and
+inspected. The shared page server first hit its unchanged 20-second startup limit
+before any journey; after provenance tests ended, an identical retry passed all
+three journeys. Cause remains unknown. Browser minimum free: 2,318,987,264 bytes.
+The optional 20,001-history branch was unrun at this revision, then qualified below.
 
 ## Installed history above 20,000 commits
 
-At #11671 revision `36ac9004c4`, the optional browser history check now follows
-installed owner behavior. Real SQLite archives with 20,000 and 20,001 commits
-both pass ordinary backup plus independent isolated CLI verification, retaining
-all commits and the exact cursor. The existing owner codecs seed history in one
-transaction and audit it completely. The 20,000 archive-member limit is separate.
-The previous browser check fails waiting for a capacity error. Its replacement
-passes the real HTTP/browser journey, including 20,001 commits, cursor, inactive
-Goal, no execution authority or registration, prior historical readback and
-390px layout. Existing corruption and settings recovery assertions remain.
-The test inputs are now `LOOPX_RECOVERY_HISTORY_ARCHIVE` / `_MANIFEST`.
-
-The production payload is unchanged: all 6,349 hashes match; the browser audit
-observes 738 installed Python files and no checkout product execution. Initial
-probe rejection of a symlinked destination and a browser stop at the 2 GiB disk
-floor remain recorded. Physical-path retry and task-owned temporary cleanup
-precede the successful runs; no limit was raised. Readable history still leaves
-capture consistency and other saved state unknown, and grants no activation.
+At `36ac9004c4`, real SQLite archives with 20,000/20,001 commits pass ordinary
+backup and independent isolated CLI verification with complete history/exact cursor.
+One-transaction fixture seeding uses owner codecs and a complete history audit.
+The 20,000 archive-member limit is separate. The old browser assertion times out
+waiting for refusal; its replacement passes HTTP/browser history, cursor, inactive
+Goal, no execution authority/registration, prior historical readback and 390px
+layout. Corruption/settings assertions remain; optional inputs are
+`LOOPX_RECOVERY_HISTORY_ARCHIVE` / `LOOPX_RECOVERY_HISTORY_MANIFEST`.
+Initial symlinked-destination refusal and a browser disk-floor stop remain recorded;
+physical-path retry and task-owned temporary cleanup precede success. The 2 GiB
+floor is unchanged throughout. Readable copies retain unknown capture consistency
+and other state; none of these checkpoints qualifies activation or safe execution.
 
 ## Installed storage migration and settings scope
 
-At #11671 `7afdcba021`, the shared Goal-settings backend reuses the package-origin
-owner. Bare source startup fails before repair; 36 provenance/HTTP cases pass after.
-Installed Core + Workspace passes original File/SQLite cold import: unsettled lease
-and outbox refusal, preserved Markdown, explicit confirmation, lost-response receipt
-recovery without reapply, fresh-context recovery and durable dismissal. Scope tests
-perform nine reads and zero writes, covering explicit target, reload, missing/zero,
-foreign and late projections. Discovery/hostile responses remain synthetic; storage
-HTTP and typed owners are real. Final import captures had reset to desktop after a
-fresh context; explicit 390px and overflow checks now pass for both providers.
-All 6,349 payload hashes remain unchanged; no checkout product execution occurs.
-The initial mislabeled captures remain recorded; no product authority or limit changes.
+At `7afdcba021`, bare source startup fails before repair. Original File/SQLite cold
+import passes unsettled-lease refusal, explicit outbox uncertainty, preserved
+Markdown/outbox bytes, confirmation,
+lost-response receipt recovery without reapply, fresh-context recovery and durable
+dismissal. Scope tests make nine reads/zero writes: explicit target, reload,
+missing/zero, foreign and late projections. Discovery/hostile responses are
+synthetic; storage HTTP/typed owners are real. Fresh contexts had reset final
+mobile captures to desktop; restored 390px/overflow checks pass both providers.
+Original mislabeled captures remain recorded.
+
+## Installed cadence and monitor readback
+
+At #11671 `8f775b26fa`, cadence save/admission and monitor parent/nested CLI
+reuse the origin owner. Both installed missing-package probes borrowed checkout
+before repair. The final source/installed/HTTP suite passes 42 cases, including
+parent/child origin equality; two unrelated research-history cases stay excluded.
+Unchanged Core + Workspace passes original browser assertions: cadence duplicate
+submit commits once, explicit reductions retain intent, inheritance/peer scopes
+stay separate, stale CAS writes fail, unverified readback requires refresh, and
+the waiting timestamp matches the owner. The original App timers are unchanged.
+Monitor CLI→HTTP→drawer readback passes exact responsibility, interval/UTC/expiry,
+unknown missing fields and zero schedule writes in both languages and viewports.
+Storage/typed owners are real; discovery, future monitor data and partial-response
+faults are synthetic. No model, collector or scheduler executes. Audit observes
+752 installed Python files, no checkout product execution and 6,349 unchanged
+payloads; browser minimum free is 2,296,127,488 bytes under the same 2 GiB floor.
 
 ## Remaining acceptance
 
