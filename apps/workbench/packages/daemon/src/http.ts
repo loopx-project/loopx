@@ -644,7 +644,16 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method !== 'POST') throw new HttpError(405, 'method not allowed');
       const goalDraft = deps.loopGoalDraft ?? manager.loopGoalDraft;
       if (!goalDraft) throw new HttpError(503, 'goal draft unavailable');
-      return sendJson(res, 200, await goalDraft.draft(await readJson(req)));
+      const body = await readJson(req);
+      // A browser cancel / dropped connection aborts the in-flight model call; a finished response does not.
+      const abort = new AbortController();
+      res.on('close', () => { if (!res.writableFinished) abort.abort(); });
+      try {
+        return sendJson(res, 200, await goalDraft.draft(body, abort.signal));
+      } catch (error) {
+        if (abort.signal.aborted || res.destroyed) return; // the caller is gone; nothing to answer
+        throw error;
+      }
     }
 
     // Workbench-owned Goal surfaces and product loops precede the Core proxy so they also work

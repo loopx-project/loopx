@@ -99,7 +99,13 @@ export async function createLoopOneClick(input: {
     reviewed = { generatedBy: retry.generatedBy, launch: { ...retry.launch, continueGoal: input.continueGoal } };
   } else {
     const draft = goalDraftInput(row, cwd, input.source.template);
-    let generated: GoalDraftResult = { ...draft.draft, generatedBy: 'rules' };
+    let generated: GoalDraftResult = {
+      title: draft.draft.title ?? row.title,
+      objective: draft.draft.objective,
+      completion: draft.draft.completion ?? '',
+      boundary: draft.draft.boundary ?? '',
+      generatedBy: 'rules',
+    };
     input.onPhase?.('drafting');
     try {
       const result = await input.api.goalDraft(draft, input.signal);

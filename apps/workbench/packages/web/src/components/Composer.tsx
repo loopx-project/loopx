@@ -55,6 +55,13 @@ import {
   IconStop,
   IconTarget,
 } from './icons';
+import {
+  GoalOptimizeButton,
+  GoalOptimizeNotice,
+  GoalOptimizeStrip,
+  useGoalOptimize,
+  type GoalOptimizeApi,
+} from './GoalOptimizeStrip';
 import { t } from '../i18n';
 
 /** A passage noted for the next message. The id ties it to its highlight in the conversation. */
@@ -373,6 +380,8 @@ interface Props {
   left: ReactNode | ((text: string, hasMedia: boolean, busy: boolean) => ReactNode);
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
+  /** Inline ✨ freeform Goal optimization, enabled only on the fresh main loop draft canvas. */
+  goalOptimize?: { api: GoalOptimizeApi; cwd: string | null };
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
   voiceControls?: ReactNode;
@@ -479,6 +488,7 @@ export function Composer({
   takeover,
   left,
   right,
+  goalOptimize,
   composerActions,
   voiceControls,
   commands,
@@ -1446,6 +1456,18 @@ export function Composer({
   };
   const submitRef = useRef(submit);
   submitRef.current = submit;
+
+  // Inline ✨ Goal optimization (fresh main loop draft only). The hook keeps its own abort /
+  // generation state; it only reads the box and writes through the same draft + send path.
+  const optimize = useGoalOptimize({
+    api: goalOptimize?.api,
+    cwd: goalOptimize?.cwd ?? null,
+    text,
+    scope,
+    replaceText: (value) => updateDraft({ text: value }, false),
+    focusTextarea: () => ref.current?.focus(),
+    launch: (value) => { updateDraft({ text: value }, false); void submit(); },
+  });
   const compositionEnd = () => {
     composing.current = false;
     if (imeFallbackTask.current !== null) {
@@ -1942,6 +1964,12 @@ export function Composer({
               ))}
             </div>)}
           </div>}
+          {optimize.phase === 'ready' && optimize.result && (
+            <GoalOptimizeStrip result={optimize.result} onAccept={optimize.accept} onFill={optimize.fill} onUndo={optimize.undo} />
+          )}
+          {optimize.phase === 'error' && optimize.error && (
+            <GoalOptimizeNotice error={optimize.error} onRetry={optimize.retry} onClose={optimize.dismiss} />
+          )}
           <textarea
             ref={ref}
             rows={1}
@@ -2070,6 +2098,7 @@ export function Composer({
                 <IconStop size={16} />
               </button>
             )}
+            <GoalOptimizeButton controller={optimize} />
             {runningQueueSteerActive && hasContent && !showSending ? (
               <SplitSendButton key={steeringTurn} {...split} disabled={!canSend} primaryEvents={sendEvents}
                 disabledTitle={queueFull ? t('composer.queueMax', MAX_QUEUED) : undefined} />
