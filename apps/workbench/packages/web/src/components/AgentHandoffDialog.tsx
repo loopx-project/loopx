@@ -3,6 +3,7 @@ import type { Thread } from '../api';
 import { localeTag, t } from '../i18n';
 import { applyAgentHandoff, LoopxError, previewAgentHandoff, type AgentHandoff, type AgentHandoffPreview, type HandoffCadence } from '../loopx/launch';
 import { Dialog } from './Dialog';
+import { HandoffTasks } from './ManagedExecutorHandoff';
 import { HandoffChoice, HandoffModel, HandoffPermission, HandoffPicker, type HandoffSelection } from './HandoffPicker';
 
 function failure(err: unknown) {
@@ -44,7 +45,8 @@ export function cadenceLabel(cadence: HandoffCadence, { showNext = true } = {}) 
 export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
   thread: Thread; token: string; onClose: () => void; onOpen: (result: AgentHandoff) => void;
 }) {
-  const [preview, setPreview] = useState<AgentHandoffPreview>();
+  const [review, setPreview] = useState<AgentHandoffPreview & { threadId: string }>();
+  const preview = review?.threadId === thread.id ? review : undefined;
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
   const [subscription, setSubscription] = useState('');
@@ -71,7 +73,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
       setSubscription(value.handoff?.subscriptionSlot ?? '');
       setEffort(value.handoff?.effort ?? (first.efforts.includes('high') ? 'high' : first.efforts[0]));
       if (value.handoff?.autoContinue !== undefined) setAutoContinue(value.handoff.autoContinue);
-      setPreview(value);
+      setPreview({ ...value, threadId: thread.id });
     }).catch(err => { if (!controller.signal.aborted) setError(failure(err)); });
     return () => { visible.current = false; controller.abort(); };
   }, [thread.id, token, attempt]);
@@ -123,6 +125,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen }: {
           <span>{t('loopx.handoff.identity')} · {preview.agentId}</span>
           {preview.updatedAt && <time dateTime={preview.updatedAt}>{t('loopx.handoff.updated')}{' '}
             {new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' })}</time>}
+          {!locked && <HandoffTasks token={token} source={preview} />}
         </div>
         {preview.handoff?.destination ? <>
           <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>

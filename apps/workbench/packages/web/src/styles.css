@@ -4107,6 +4107,8 @@ a.pop-item {
   font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
 }
 .handoff-origin strong { font-size: 14px; font-weight: 550; color: var(--text); }
+.handoff-tasks { flex-basis: 100%; color: var(--text); }
+.handoff-tasks button { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .handoff-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 5px 0; font-size: 14px; }
 .handoff-options > span { flex-basis: 5.6em; color: var(--muted); }
 .handoff-options > div {
