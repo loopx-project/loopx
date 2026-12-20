@@ -71,15 +71,14 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   };
   if (policy.max_trials === 0) return none("trial_budget_zero");
   const scope = jsonObject(scopeValue) ?? {};
-  let reviewed: JsonObject | undefined;
-  for (const trial of candidates) {
-    if (!(identifier(trial.capability_id) && trial.applicable === true && trial.enabled === false
-      && identifier(trial.configuration_ref) && identifier(trial.effect_ref) && identifier(trial.rollback_ref))) continue;
+  const trials = candidates.filter(trial => identifier(trial.capability_id)
+    && trial.applicable === true && trial.enabled === false && identifier(trial.configuration_ref)
+    && identifier(trial.effect_ref) && identifier(trial.rollback_ref)).map(trial => {
+    // Leave validation in selection order. A malformed later candidate must
+    // not discard an earlier independent proposal.
+    if (trial.candidate_revision != null && !identifier(trial.candidate_revision)) return undefined;
     // This digest identifies declared trial inputs, not authenticated owner truth.
     // Pin the caller and gap as well as the revision and original-owner references.
-    if (trial.candidate_revision != null && !identifier(trial.candidate_revision)) {
-      throw new Error("capability candidate revision must be a bounded reference");
-    }
     const trialBasis = {
       goal_id: scope.goal_id ?? null, agent_id: scope.agent_id ?? null, todo_id: scope.todo_id ?? null,
       gap_ref: observation.gap_ref,
@@ -89,6 +88,16 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
     const trial_basis_digest = `sha256:${createHash("sha256").update(JSON.stringify(trialBasis)).digest("hex")}`;
     const refs = { capability_id: trial.capability_id, configuration_ref: trial.configuration_ref,
       effect_ref: trial.effect_ref, rollback_ref: trial.rollback_ref, trial_basis_digest };
+    return { trial, refs };
+  });
+  // A catalog candidate and its feedback can arrive in either order. Match
+  // copies by the current inputs, never by capability name or a stale digest.
+  const observed = new Set(trials.flatMap(row =>
+    row?.trial.trial_feedback != null ? [row.refs.trial_basis_digest] : []));
+  let reviewed: JsonObject | undefined;
+  for (const row of trials) {
+    if (!row) throw new Error("capability candidate revision must be a bounded reference");
+    const { trial, refs } = row;
     if (trial.trial_feedback != null) {
       const feedback = requireJsonObject(trial.trial_feedback, "capability trial feedback");
       if (!identifier(feedback.outcome_ref) || typeof feedback.trial_basis_digest !== "string"
@@ -96,7 +105,7 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
         || typeof feedback.status !== "string" || !["succeeded", "failed", "no_evidence"].includes(feedback.status)) {
         throw new Error("capability trial feedback requires an outcome reference, basis digest and receipt status");
       }
-      const stale = feedback.trial_basis_digest !== trial_basis_digest;
+      const stale = feedback.trial_basis_digest !== refs.trial_basis_digest;
       // A result is not utility. Ask the original owner to review successes and
       // stale feedback; do not propose the unchanged failed trial again.
       reviewed ??= { ...base, ...refs, outcome_ref: feedback.outcome_ref,
@@ -105,6 +114,7 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
           ? "trial_result_requires_owner_review" : feedback.status === "failed" ? "prior_trial_failed" : "prior_trial_no_evidence" };
       continue;
     }
+    if (observed.has(refs.trial_basis_digest)) continue;
     return { ...base, ...refs, recommendation: "propose_reversible_trial",
       reason_code: "trial_has_effect_and_rollback_basis" };
   }
