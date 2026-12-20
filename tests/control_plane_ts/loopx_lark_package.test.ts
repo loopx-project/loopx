@@ -10,12 +10,29 @@ import {
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
-  postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
+  postRequestBytes, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("private reply recovery keeps ambiguous sends and pending images out of the fresh body queue", () => {
+  const ordinary = { receiptUnknown: false, imageFollowup: false, wait: false };
+  const followup = { ...ordinary, imageFollowup: true };
+  assert.deepEqual(privateDeliveryHints([
+    [false, true, false, false, true, false, false, false], // No receipt
+    [true, true, false, false, true, false, false, false],  // Steward card
+    [false, true, true, false, true, false, false, false],  // Existing attempt
+    [false, true, false, false, false, true, false, true],  // Unverified body
+    [false, true, false, true, true, true, false, true],    // Verified body supersedes old error
+    [false, true, true, true, false, true, false, false],   // Due now
+    [false, true, true, true, false, true, true, true],     // Image receipt already present
+  ]), [
+    { ...ordinary, receiptUnknown: true }, ordinary, ordinary, ordinary,
+    { ...followup, wait: true }, followup, followup,
+  ]);
+});
 
 test("reply receipts distinguish missing parents, conflicts and recalled bodies in either view", () => {
   const observed = {

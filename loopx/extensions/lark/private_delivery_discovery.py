@@ -9,9 +9,11 @@ import sys
 import zlib
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from functools import cache
+from itertools import product
 from pathlib import Path
 from time import time_ns
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
 from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
 from ...chat.store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
@@ -26,6 +28,7 @@ from ...capabilities.native_chat.file_discovery import (
     reply_image_workspace,
 )
 from ...file_lock import try_exclusive_file_lock
+from ..ts_runtime import invoke_ts_module_export
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
 from .outbound import present_lark_conversation_text as _presentation_text
 from .ts_bridge import lark_markdown_readback_matches
@@ -435,6 +438,7 @@ class PrivateDeliveryDiscovery:
         self._completed.pop(path, None)
         row = _read_json(path)
         if row["status"] != "delivered":
+            pending_terminal(row)
             triage = row.get("triage")
             if isinstance(triage, dict) and triage.get("retired"):
                 view = {"status": row["status"], "triage": {"retired": triage["retired"]}}
@@ -464,33 +468,53 @@ class PrivateDeliveryDiscovery:
         return view, repairs
 
 
-def failure_notice_receipt_unknown(record: Mapping[str, Any]) -> bool:
-    """Return True when the current terminal failure notice lost its provider receipt."""
-    if record.get("status") != "accepted" or "triage" in record:
-        return False
-    phase = presentation_phase(record, "terminal")
-    terminal = (record.get("deliveries") or {}).get(phase) or {}
-    return (
-        terminal.get("started") is True
-        and not terminal.get("attempt")
-        and terminal.get("verified") is not True
-        and terminal.get("blocker") == "provider_delivery_receipt_unknown"
-    )
+def pending_terminal(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # A complete JSON file can still contain a torn receipt. Reject
+    # only this observation, just like a truncated file, without repair.
+    for key in ("triage", "context_recovery", "deliveries", "answer_images"):
+        if key in row and not isinstance(row[key], dict):
+            raise ValueError(f"invalid private reply {key}")
+    terminal = row.get("deliveries", {}).get(presentation_phase(row, "terminal"), {})
+    if not isinstance(terminal, dict):
+        raise ValueError("invalid private terminal receipt")
+    return terminal
 
 
-def is_answer_image_followup(record: Mapping[str, Any]) -> bool:
-    if record.get("status") != "accepted" or not isinstance(record.get("answer_images"), dict):
-        return False
-    terminal = record.get("deliveries", {}).get(presentation_phase(record, "terminal"), {})
-    return terminal.get("verified") is True
+class PrivateDeliveryHint(NamedTuple):
+    receipt_unknown: bool = False
+    image_followup: bool = False
+    wait: bool = False
+
+    @property
+    def recovery(self) -> bool:
+        return self.receipt_unknown or self.image_followup
+
+    @property
+    def recovery_options(self) -> dict[str, bool]:
+        return {"failure_notice_receipt_unknown": True} if self.receipt_unknown else {}
 
 
-def answer_image_retry_waits(record: Mapping[str, Any], now: float) -> bool:
-    if not is_answer_image_followup(record):
-        return False
-    state = record["answer_images"]
-    retry_at = state.get("next_check_at")
-    return state.get("status") != "delivered" and type(retry_at) in (int, float) and retry_at > now
+@cache
+def _delivery_hints() -> dict[tuple[bool, ...], PrivateDeliveryHint]:
+    # Eight flags have just 256 combinations. Fetch the complete truth table
+    # once, without sending any journal data or making a host call per item.
+    rows = list(product((False, True), repeat=8))
+    hints = invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "privateDeliveryHints", rows)
+    return {key: PrivateDeliveryHint(h["receiptUnknown"], h["imageFollowup"], h["wait"])
+            for key, h in zip(rows, hints, strict=True)}
+
+
+def private_delivery_hint(row: Mapping[str, Any], now: float | None = None) -> PrivateDeliveryHint:
+    terminal = {} if row.get("status") == "delivered" else pending_terminal(row)
+    if row.get("status") != "accepted" or not terminal:
+        return PrivateDeliveryHint()
+    images = row.get("answer_images", {})
+    retry = images.get("next_check_at")
+    return _delivery_hints()[
+        "triage" in row, terminal.get("started") is True, bool(terminal.get("attempt")), terminal.get("verified") is True,
+        terminal.get("blocker") == "provider_delivery_receipt_unknown", "answer_images" in row,
+        images.get("status") == "delivered", now is not None and type(retry) in (int, float) and retry > now,
+    ]
 
 
 def historical_image_source(core: ChatExternalConversations, record: Mapping[str, Any], plan: Mapping[str, Any]) -> dict:
