@@ -1,9 +1,11 @@
 /**
- * TypeScript single-authority owner for agent-lane status payload compaction
+ * TypeScript single-authority owner for agent membership and status compaction
  * inside the `status` bounded context.
  */
-import type {JsonObject} from "../runtime_decode.ts";
-import {isPythonWhitespaceCode, stripPythonWhitespace} from "../coordination/python_whitespace.ts";
+import {jsonObject, requireJsonObject, requireNonEmptyString, type JsonObject} from "../runtime_decode.ts";
+import {compactPythonWhitespace, isPythonWhitespaceCode, stripPythonWhitespace} from "../coordination/python_whitespace.ts";
+import {readAgent} from "../todos/read_codec.ts";
+import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 
 const PAYLOAD_COMPACTION_SCHEMA_VERSION = "agent_lane_status_payload_compaction_v0";
 const FRONTIER_COMPACTION_SCHEMA_VERSION = "agent_lane_goal_frontier_compaction_v0";
@@ -73,6 +75,76 @@ function trimmedStr(value: unknown): string {
     return "";
   }
   return stripPythonWhitespace(String(value));
+}
+
+function profileLabel(value: unknown, limit: number): string | null {
+  const raw = Array.isArray(value)
+    ? value.filter((v): v is string => typeof v === "string").map(stripPythonWhitespace).filter(Boolean).join("; ")
+    : value;
+  if (typeof raw !== "string") return null;
+  const text = compactPythonWhitespace(raw);
+  if (!text || /[<>]/u.test(text)) return null;
+  const chars = Array.from(text);
+  return chars.length <= limit ? text : stripPythonWhitespace(chars.slice(0, limit - 1).join("")) + "…";
+}
+
+function memberClaims(row: JsonObject, agent: string): string[] {
+  const claims = new Set<string>();
+  const lane = jsonObject(row.lane) ?? {};
+  const selected = trimmedStr(lane.todo_id);
+  const laneAgent = readAgent(lane.agent_id);
+  const owner = readAgent(lane.claimed_by);
+  if (selected && (!lane.agent_id || laneAgent === agent) && lane.claim_required_before_work !== true &&
+      (owner === agent || (!lane.claimed_by && lane.selected_by === "current_agent_claimed_todo"))) {
+    claims.add(selected);
+  }
+  for (const group of [row.todos, row.asset_todos]) {
+    if (!isRecord(group)) continue;
+    const items = Array.isArray(group.items) && group.items.length ? group.items : group.first_open_items;
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      if (!isRecord(item) || pyTruthy(item.done) || readAgent(item.claimed_by) !== agent) continue;
+      const id = trimmedStr(item.todo_id);
+      if (id) claims.add(id);
+    }
+  }
+  return [...claims];
+}
+
+/** One read-only batch per status report. A claim never proves lease ownership. */
+export function projectAgentLaneMembers(params: JsonObject): JsonObject {
+  const agent = requireNonEmptyString(params.agent_id, "agent_id");
+  if (!Array.isArray(params.rows)) throw new EffectRuntimeRequestError("member rows must be an array");
+  return {members: params.rows.map(value => {
+    const row = requireJsonObject(value, "member row");
+    const registered = jsonObject(row.profile);
+    const candidate = pyTruthy(registered) ? registered : jsonObject(row.identity_profile);
+    const profile = candidate && (!candidate.agent_id || readAgent(candidate.agent_id) === agent) ? candidate : {};
+    const role = profileLabel(profile.profile_role, 80);
+    const scope = ["scope_summary", "default_scope", "scope", "scope_summaries", "default_scopes", "scopes"]
+      .map(key => profileLabel(profile[key], 180)).find(Boolean);
+    const vision = profileLabel(profile.vision_requirement, 16);
+    const claims = memberClaims(row, agent);
+    const hard = row.handoff_mode === "hard_lease";
+    const soft = row.handoff_mode === "soft_claim";
+    return {
+      schema_version: "agent_member_v1", agent_id: agent, agent_model: "peer_v1",
+      profile_source: pyTruthy(registered) ? "registry.coordination.agent_profiles" : "quota.agent_identity",
+      authority_source: "registry+quota_should_run+todo_projection",
+      ...(role ? {profile_role: role, profile_role_is_advisory: true} : {}),
+      ...(scope ? {scope_summary: scope} : {}),
+      ...(vision ? {vision_requirement: vision} : {}),
+      current_claims: claims.slice(0, 10), current_claim_count: claims.length,
+      handoff_assignment_status: "task_policy_selected",
+      lease_projection: {
+        schema_version: "agent_lease_projection_v0", source: soft ? "todo.claimed_by" : "handoff_mode",
+        soft_claim_default: hard || soft ? soft : null, hard_lease_available: true,
+        hard_lease_mode: hard ? "hard_lease" : soft ? "explicit_cli_opt_in" : null,
+        hard_lease_enforced_by_quota: hard || soft ? hard : null,
+        ...(hard ? {guidance: "Check task-lease inspect before handoff. A claim alone grants no execution."} : {}),
+      },
+    };
+  })};
 }
 
 function truncateCodePoints(value: string, maxCodePoints: number): string {

@@ -32,9 +32,9 @@ export const SOURCE_COMPLETENESS_SCHEMA_VERSION = "goal_terminal_source_complete
 export const DEFAULT_RETRY_MINUTES = 3
 export const MAX_RETRY_MINUTES = 30
 export const MESSAGE_POLL_MS = 3_000
-export const DEFAULT_TURN_TIMEOUT_MS = 120 * 60 * 1000
+export const DEFAULT_TURN_TIMEOUT_MS = null
 export const DEFAULT_MAX_TURNS = 10_000
-export const DEFAULT_MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000
+export const DEFAULT_MAX_DURATION_MS = null
 export const LEASE_STALE_MS = 5 * 60 * 1000
 
 export function continuationPrompt(directory) {
@@ -488,8 +488,8 @@ export async function waitForTurn({
   sentPromptIds,
   pollMs = MESSAGE_POLL_MS,
   timeoutMs = DEFAULT_TURN_TIMEOUT_MS,
-  stallMs = 30 * 60 * 1000,
-  holdMs = 15 * 60 * 1000,
+  stallMs = null,
+  holdMs = null,
   waitChunkMs = 60_000,
   shouldPause = async () => false,
 }) {
@@ -519,15 +519,15 @@ export async function waitForTurn({
     const activity = latestMessageActivity(messages)
     if (activity !== null && activity > lastActivityAt) lastActivityAt = activity
     const quietForMs = Date.now() - lastActivityAt
-    if (quietForMs > stallMs) {
+    if (stallMs !== null && stallMs > 0 && quietForMs > stallMs) {
       return { kind: "session_stalled", elapsedMs: Date.now() - startedAt }
     }
-    if (quietForMs > holdMs) {
+    if (holdMs !== null && holdMs > 0 && quietForMs > holdMs) {
       return { kind: "turn_hold", activityAt: lastActivityAt, quietForMs }
     }
     const verdict = turnVerdict(messages, sentPromptIds, { fallbackPromptCreated })
     if (verdict.completed) return { kind: "completed", ...verdict }
-    if (Date.now() - startedAt > timeoutMs) {
+    if (timeoutMs !== null && timeoutMs > 0 && Date.now() - startedAt > timeoutMs) {
       return {
         kind: "turn_timeout",
         elapsedMs: Date.now() - startedAt,
@@ -700,7 +700,7 @@ async function runWithLease({
 
 
   while (true) {
-    if (Date.now() - startedAt > maxDurationMs) {
+    if (maxDurationMs !== null && Date.now() - startedAt > maxDurationMs) {
       state = await stateStore.write(goalId, { ...state, phase: "duration_limit" })
       await transport.sendSynthetic(sessionID, DURATION_LIMIT_NOTICE)
       await log("info", "stopped after the duration budget", { goalId })

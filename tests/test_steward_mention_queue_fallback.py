@@ -15,7 +15,7 @@ from test_lark_private_conversations import _private_mention_event
 from test_lark_private_images import image_runner
 from test_native_steward_private import steward
 
-from loopx.chat_store import (
+from loopx.chat.store import (
     CHAT_SESSION_MODE_ATTACHED,
     CHAT_SESSION_MODE_MANAGED,
     ChatSessionStore,

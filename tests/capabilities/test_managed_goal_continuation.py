@@ -1603,6 +1603,21 @@ def test_advance_idle_session_passes_cleared_reply_routes_to_bound_continuation_
     assert len(submitted) == 1
     assert "todo_id" not in submitted[0]
     assert set(submitted[0]["_advancement_choices"]) == {"todo_prog_1", "todo_prog_2"}
+
+    # A previously selected task has a Core-issued recovery operation.
+    # Preserve its exact binding even if another task can also retry.
+    submitted.clear()
+    retries = {row["todo_id"]: mod.advancement_turn_id(row) + ".quota-retry.2" for row in rows}
+    monkeypatch.setattr(mod, "_resolve_managed_advancement_operation_id",
+                        lambda _store, _actor, row, **_: retries[row["todo_id"]])
+    accepted = mod.advance_idle_session(_Service(), actor)
+    assert accepted == {"turn_id": "turn-progress-1"}
+    assert len(submitted) == 1
+    assert submitted[0]["todo_id"] == todo["todo_id"]
+    assert submitted[0]["operation_id"] == retries[todo["todo_id"]]
+    assert "_advancement_choices" not in submitted[0]
+
+
 def test_task_lease_proof_allows_exact_generation_self_release_only_for_settled_todo(monkeypatch):
     """Post-model lease check accepts exact-generation self-release when the Todo became blocked/done, and rejects drift or open drops."""
     import pytest

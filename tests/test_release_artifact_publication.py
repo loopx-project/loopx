@@ -208,6 +208,35 @@ def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_a
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize(
+    ("companion", "changed"),
+    [
+        ("loopx-capability-issue-fix", ()),
+        ("loopx-optional-helper", ('loopx_optional_helper==1.2.2; extra == "standard"',)),
+    ],
+)
+def test_split_platform_wheels_match_static_release_pins(split_artifacts, companion, changed):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    source = packages / f"{prefix}.tar.gz"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    wheel.unlink()
+    pin = f'{companion}=={SPLIT_VERSION}; extra == "standard"'
+    _write_split_artifact(source, "loopx-core", pins=(pin,))
+    for platform in ("macosx_11_0_arm64", "win_amd64"):
+        variant = packages / f"{prefix}-py3-none-{platform}.whl"
+        _write_split_artifact(variant, "loopx-core", pins=(pin.replace("-", "_"),))
+
+    matching = command("write-checksums", "--output", checksums)
+    assert matching.returncode == 0, matching.stderr
+    original = checksums.read_bytes()
+    _write_split_artifact(variant, "loopx-core", pins=changed)
+    mismatch = command("write-checksums", "--output", checksums)
+    assert mismatch.returncode == 2, mismatch.stderr
+    assert variant.name in mismatch.stderr and companion in mismatch.stderr
+    assert checksums.read_bytes() == original
+
+
 def test_split_manifest_validates_every_platform_wheel(split_artifacts):
     packages, checksums, command = split_artifacts
     core = f"loopx_core-{SPLIT_VERSION}"

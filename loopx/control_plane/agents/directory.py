@@ -129,6 +129,31 @@ def _sanitize_row(
     }
 
 
+def explain_agent_routing(
+    goal: dict[str, Any], *, agent_id: str | None, action_kind: str,
+) -> dict[str, Any]:
+    """Use the same registry snapshot and profile codec as quota selection."""
+    from ..todos.contract import normalize_todo_action_kind
+    from .identity import build_quota_agent_identity
+
+    action = normalize_todo_action_kind(action_kind)
+    if not action:
+        raise ValueError("--routing-for requires a single Todo action kind")
+    validate_public_safe_value([goal["id"], agent_id, action])
+    identity = build_quota_agent_identity(goal, agent_id=agent_id)
+    if not identity or identity["agent_id"] != agent_id:
+        raise ValueError("--routing-for requires an exact registered --agent-id")
+    profile = identity.get("agent_profile")
+    return effect_runtime_result("agent.directory.policy", {
+        "operation": "routing", "resolved_goal": goal["id"], "caller": agent_id,
+        "registered": identity["registered"], "has_peers": len(identity["registered_agents"]) > 1,
+        "action_kind": action,
+        "profile": {key: profile[key] for key in (
+            "agent_id", "preferred_action_kinds", "avoid_action_kinds", "default_task_classes",
+        ) if key in profile} if profile else None,
+    })["result"]
+
+
 def build_peer_agent_directory(
     status_payload: Mapping[str, Any],
     *,

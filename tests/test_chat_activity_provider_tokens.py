@@ -39,7 +39,7 @@ def test_provider_tokens_in_commands_are_masked_before_replay(token: str) -> Non
 
 
 def test_a_masked_step_stays_clean_in_the_reopened_store(tmp_path) -> None:
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     token = "np" + "m_" + "aB3dE5gH7jK9mN1pQ3sT5vX7zA9cE1gI3kM5"
     text = f"deploy --config {token}"

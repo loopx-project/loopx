@@ -14,8 +14,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, Protocol, overload
 
-from ...chat_manager import MANAGER_AGENT_OBJECTIVE
-from ...chat_store import session_live_steering_supported
+from ...chat.manager import MANAGER_AGENT_OBJECTIVE
+from ...chat.store import session_live_steering_supported
 from ...control_plane.collaboration import conversation_reply_context
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
@@ -123,7 +123,7 @@ from .team_plan_confirmation import (
 )
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 class _StreamProcess(Protocol):
@@ -909,7 +909,7 @@ def answer_lark_goal_topic(
                 except Exception:
                     # A lost provider response may follow a successful send.
                     # Read the Chat owner's receipt without sending again.
-                    from ...chat_runtime import STEERING_NOT_DELIVERED_CODES
+                    from ...chat.runtime import STEERING_NOT_DELIVERED_CODES
 
                     receipt = runtime_controller.store.steering_receipt(session_id, client_turn_id) or {}
                     code = receipt.get("error_code")

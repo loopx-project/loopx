@@ -14,7 +14,7 @@ from time import time_ns
 from typing import TYPE_CHECKING, Any, cast
 
 from ...chat.attachments import CHAT_IMAGE_MAX_COUNT
-from ...chat_store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
+from ...chat.store import RESUMABLE_SESSION_STATES, ChatSessionStore, _read_json
 from ...control_plane.content_digest import BARE_SHA256_PATTERN
 from ...capabilities.native_chat import file_discovery as _file_discovery
 from ...capabilities.native_chat.file_discovery import (
@@ -28,7 +28,7 @@ from ...capabilities.native_chat.file_discovery import (
 from ...file_lock import try_exclusive_file_lock
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN
 from .outbound import present_lark_conversation_text as _presentation_text
-from .presentation.markdown_post import lark_markdown_readback_matches
+from .ts_bridge import lark_markdown_readback_matches
 from .private_ingress import private_source_text
 from .private_progress import legacy_recovery_repairs, presentation_phase
 from .private_web_projection import _same_fields

@@ -10,7 +10,7 @@ from ...control_plane.collaboration import conversation_scope
 from . import project_context as project_context_policy
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
@@ -31,7 +31,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
     from ...chat.attachments import require_text_document_route
-    from ...chat_store import CHAT_SESSION_MODE_ATTACHED
+    from ...chat.store import CHAT_SESSION_MODE_ATTACHED
 
     require_text_document_route(session, attachments, origin=origin)
     bound = session.get("steward_context") or session.get("project_context") or {}
@@ -104,7 +104,8 @@ def bound_steward_web_steering_context(controller: "ChatRuntimeController",
 
     # Reuse the local Web source grant. Keep its binding fence through the
     # exact-Turn receipt and native delivery, including concurrent revocation.
-    with bindings.input_context(saved, origin="web", session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin="web", session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session_id)
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")
@@ -380,7 +381,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     capture = receipt.get("native_steering")
@@ -499,7 +500,8 @@ def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str
     if bindings is None:
         raise ValueError("bound conversation authority is unavailable")
     saved = session.get("steward_context") or session["project_context"]
-    with bindings.input_context(saved, origin=origin, session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin=origin, session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session["session_id"])
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")

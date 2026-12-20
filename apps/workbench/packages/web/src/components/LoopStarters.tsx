@@ -23,8 +23,9 @@ interface Props {
   agent: string;
   model: string | null;
   effort: string | null;
-  /** The permission a one-click Goal runs with: the template's suggestion when the agent supports it, else the composer's. */
-  launchLimits?: GoalAgentCapability['managedLaunch'];
+  continueGoal?: boolean;
+  /** Unsandboxed OAR executors require the confirmation dialog before opening a managed session. */
+  reviewedLaunch?: GoalAgentCapability['reviewedLaunch'];
   permissionFor: (prefill: GoalPrefill) => GoalPermission;
   onCreated: (created: CreatedLoop) => void;
   /** The secondary entry: the full dialog, prefilled with the same card. */
@@ -35,7 +36,7 @@ interface Props {
  * Minimal 2x2 single-line starter pills (icon + short label only; zero verbose descriptions).
  * Clicking the 4th pill reveals a feather-light single-line discovery list directly underneath.
  */
-export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimits, permissionFor, onCreated, onCustomize }: Props) {
+export function LoopStarters({ api, cwd, token, agent, model, effort, continueGoal = true, reviewedLaunch, permissionFor, onCreated, onCustomize }: Props) {
   const session = useRef<LoopDiscoverySession | null>(null);
   const [view, setView] = useState<DiscoveryView>({ status: null, expanded: false, busy: false, error: null, dismissed: new Set() });
   const [demoNotice, setDemoNotice] = useState(false);
@@ -71,7 +72,7 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
     busyRef.current = true;
     setBusy({ key, phase: 'drafting' }); setErrors(current => { const next = { ...current }; delete next[key]; return next; });
     try {
-      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, launchLimits, retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
+      const created = await createLoopOneClick({ api, token, agent, model, effort, permission, source, continueGoal, retry: attempts.current.get(key), onPhase: phase => setBusy({ key, phase }) });
       attempts.current.delete(key);
       session.current?.refresh();
       onCreated(created);
@@ -95,7 +96,15 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
             disabled={busy !== null}
             aria-busy={busy?.key === template.id || undefined}
             title={template.summary}
-            onClick={() => api.demo ? setDemoNotice(true) : void create(template.id, { template: template.id, row: template, cwd }, permissionFor(prefill))}
+            onClick={() => {
+              if (api.demo) { setDemoNotice(true); return; }
+              const permission = permissionFor(prefill);
+              if (reviewedLaunch || permission === 'read_only') {
+                onCustomize({ ...prefill, initialPermission: permission });
+                return;
+              }
+              void create(template.id, { template: template.id, row: template, cwd }, permission);
+            }}
           >
             <span className="loop-starter-ico" aria-hidden="true">
               <Icon size={14} />
@@ -162,7 +171,15 @@ export function LoopStarters({ api, cwd, token, agent, model, effort, launchLimi
               className="loop-discovery-create"
               disabled={busy !== null}
               aria-busy={busy?.key === candidate.id || undefined}
-              onClick={() => void create(candidate.id, { row: candidate, cwd }, permissionFor(prefill))}
+              onClick={() => {
+                if (busyRef.current) return;
+                const permission = permissionFor(prefill);
+                if (reviewedLaunch || permission === 'read_only') {
+                  onCustomize({ ...prefill, initialPermission: permission });
+                  return;
+                }
+                void create(candidate.id, { row: candidate, cwd }, permission);
+              }}
             >
               {phaseLabel(candidate.id) ?? t('loopDiscovery.createShort')}
             </button>

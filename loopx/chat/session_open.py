@@ -6,7 +6,7 @@ executor runs the conversation. Each channel resolves that itself through its
 own owner, so an entry point can never disagree with the readback the same
 channel publishes:
 
-* the steward channel resolves through :func:`chat_manager.open_manager_session`
+* the steward channel resolves through :func:`loopx.chat.manager.open_manager_session`
   -- its explicit configuration, else its shipped default -- and its transcript
   is one conversation across whatever executor it currently resolves;
 * a Goal-scoped channel runs on ``DEFAULT_GOAL_AGENT_ID`` when the caller makes
@@ -31,6 +31,7 @@ from ..attached_session import (
     resume_attached_agent_session,
     select_current_attached_session,
 )
+from ..capabilities.manager_context.chat_history import StewardPageChanged
 from ..capabilities.manager_runtime import manager_runtime_session_fields
 from ..capabilities.native_chat import codex_context, managed_subscription, project_context as project_context_policy
 from ..capabilities.native_chat.conversation_binding_contracts import ProjectStewardPage
@@ -54,10 +55,11 @@ from ..capabilities.native_chat.steward_managed_mode import (
 )
 from ..capabilities.steward_executor import allocation as alloc
 from .acp import ACPStdioAdapter
-from ..chat_agent import CodexChatAgentError, agent_endpoint_error
+from .attachments import ManagedInitialInput
+from .agent import CodexChatAgentError, agent_endpoint_error
 from .codex_goal import UPSTREAM_MODE as CODEX_GOAL_CHAT_MODE
 from .endpoint_catalog import managed_host_capability
-from ..chat_manager import (
+from .manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_CONTEXT_VERSION,
     is_manager_channel,
@@ -68,7 +70,7 @@ from ..chat_manager import (
     steward_machine_defaults,
 )
 from .providers import ClaudeCodeAdapter, direct_model_from_environment
-from ..chat_store import (
+from .store import (
     CHAT_SESSION_MODE_ATTACHED,
     TERMINAL_TURN_STATES,
     _opaque_id,
@@ -83,9 +85,9 @@ from .coordination import PROJECT_CONTEXT_VERSION
 
 if TYPE_CHECKING:
     from ..attached_session import ManagedSessionGoalCommit
-    from ..chat_action_store import ChatActionStore
-    from ..chat_runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
-    from ..chat_store import ChatSessionStore
+    from ..control_plane.collaboration.action_store import ChatActionStore
+    from .runtime import AttachmentPayload, ChatRuntimeAdapter, ChatRuntimeController, _TurnEventBuffer
+    from .store import ChatSessionStore
 
 # The executor a Goal-scoped session runs on when the caller makes no explicit
 # pick. The steward channel does not use this: it resolves its own default.
@@ -212,7 +214,7 @@ def read_exact_original_session(
 ) -> dict[str, Any] | None:
     """Read one exact opening under the caller's existing Session opening lock."""
     from ..capabilities.native_chat.steward_managed_mode import require_managed_agent_session
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
+    from .store import CHAT_SESSION_MODE_MANAGED, RESUMABLE_SESSION_STATES
     from ..control_plane.collaboration import conversation_scope
 
     require_regular_session_paths(controller.store, session_id)
@@ -239,6 +241,56 @@ def read_exact_original_session(
 
 class ManagedSessionConflict(ValueError):
     """The observed empty member directory is no longer current."""
+
+
+def rotated_thread_history_changes(session: Mapping[str, Any], new_thread: str) -> dict[str, Any]:
+    old = str(session.get("upstream_thread_id") or "")
+    if not old or not new_thread or new_thread == old:
+        return {}
+    return {
+        "upstream_thread_id": new_thread,
+        "upstream_context_history": [*(session.get("upstream_context_history") or []),
+                                     {"thread_id": old, "manager_context_version": session.get("manager_context_version")}],
+    }
+
+
+def _should_rotate_oar_resume_thread(
+    exc: BaseException, *, store: ChatSessionStore, session: Mapping[str, Any], work_dir: Path,
+) -> bool:
+    """Return true when typed OAR resume refusal requires rotating to a fresh directory-bound thread."""
+    from ..hosts.oar_client import OarHostError
+
+    if not isinstance(cause := exc.__cause__, OarHostError):
+        return False
+    if cause.code == "oar_resume_cwd_mismatch":
+        reg = session.get("managed_workspace_path")
+        try:
+            return bool(session.get("managed_worktree") and isinstance(reg, str) and reg and Path(reg).resolve() != work_dir.resolve())
+        except OSError:
+            return False
+    if cause.code != "oar_resume_cwd_unlisted":
+        return False
+    sid, current_thread = session.get("session_id"), session.get("upstream_thread_id")
+    if not (isinstance(sid, str) and sid and isinstance(current_thread, str) and current_thread):
+        return False
+    history = session.get("upstream_context_history") or []
+    cutover_at = history[-1].get("handoff_at") if isinstance(history, list) and history and isinstance(history[-1], Mapping) else None
+    turns_dir = store._session_dir(sid) / "turns"
+    try:
+        turn_files = list(turns_dir.glob("*.json")) if turns_dir.is_dir() else []
+    except OSError:
+        return False
+    for tf in turn_files:
+        turn = store.load_turn(sid, tf.stem)
+        if not isinstance(turn, Mapping):
+            continue
+        created_at = turn.get("created_at")
+        if isinstance(cutover_at, str) and cutover_at and isinstance(created_at, str) and created_at < cutover_at:
+            continue
+        native = (turn.get("response") or {}).get("native_loopx") if isinstance(turn.get("response"), Mapping) else None
+        if int(turn.get("delta_count") or 0) > 0 or (turn.get("origin") != "native_loopx" and turn.get("status") == "completed") or (isinstance(native, Mapping) and native.get("status") == "committed"):
+            return False
+    return True
 
 
 def _unreadable_receiver(_path: Path, error: Exception) -> None:
@@ -277,6 +329,7 @@ def open_chat_session(
     managed_agent_id: str | None = None,
     subscription_slot: str | None = None,
     if_no_managed_session: Mapping[str, Any] | None = None,
+    initial_input: ManagedInitialInput | None = None,
     host_container: str | None = None,
     project_steward: ProjectStewardPage | None = None,
 ) -> tuple[dict[str, Any], bool]:
@@ -287,7 +340,7 @@ def open_chat_session(
             raise ValueError("Select a registered Goal conversation.")
         _validate_managed_launch(goal_id, managed_agent_id, requested_endpoint, mode, subscription_slot,
                                  if_no_managed_session)
-    if managed_agent_id is not None and context_kind != "goal":
+    if context_kind != "goal" and (managed_agent_id is not None or initial_input is not None):
         raise ValueError("a registered managed Agent requires its local Goal conversation")
 
     if context_kind == "manager":
@@ -297,8 +350,15 @@ def open_chat_session(
         project_contexts = getattr(controller, "project_contexts", None)
         bindings = project_contexts.conversation_bindings if project_contexts is not None else None
         if bindings is not None:
-            session = (bindings.app_steward_session(project=project_steward)
-                       if project_steward and mode == "resume_latest" else bindings.app_steward_session())
+            try:
+                session = (bindings.app_steward_session(project=project_steward)
+                           if project_steward and mode == "resume_latest" else bindings.app_steward_session())
+            except StewardPageChanged:
+                raise
+            except (ValueError, KeyError, OSError) as exc:
+                # The local selection could not be verified. A different
+                # executor cannot repair the original conversation.
+                raise StewardPageChanged(str(exc)) from exc
             if session is not None:
                 if mode != "resume_latest":
                     raise ValueError("Continue the selected original steward conversation; start a new conversation from its original source.")
@@ -341,6 +401,7 @@ def open_chat_session(
         **({"managed_agent_id": managed_agent_id} if managed_agent_id is not None else {}),
         **({"subscription_slot": subscription_slot} if subscription_slot is not None else {}),
         **({"if_no_managed_session": if_no_managed_session} if if_no_managed_session is not None else {}),
+        **({"initial_input": initial_input} if initial_input is not None else {}),
         agent_model_id=agent_model_id or None,
         **({"agent_reasoning_effort": agent_reasoning_effort} if agent_reasoning_effort is not None else {}),
     )
@@ -372,16 +433,18 @@ def _supports_live_model_id(adapter: object) -> bool:
 
 def admitted_executor(agent_id: str, capability: Mapping[str, Any] | None, *, managed: bool) -> bool:
     """Validate one local launch and return whether native tools need explicit access."""
-    from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+    from .endpoint_catalog import MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 
     if not capability:
         raise agent_endpoint_error(agent_id)
     unrestricted = bool(
-        managed and agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
-        and capability.get("adapter_kind") == "oar_runtime"
-        and (capability.get("available") is True or (
-            capability.get("managed_unrestricted_available") is True
-            and capability.get("unavailable_reason") == "oar_read_only_unavailable"))
+        managed and agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
+        and capability.get("managed_unrestricted_available") is True
+        and (
+            (capability.get("adapter_kind") == "oar_runtime"
+             and (capability.get("available") is True or capability.get("unavailable_reason") == "oar_read_only_unavailable"))
+            or (agent_id == "claude-code" and capability.get("available") is True)
+        )
     )
     if capability.get("available") is not True and not unrestricted:
         raise agent_endpoint_error(agent_id, reason=str(capability.get("unavailable_reason") or ""))
@@ -422,7 +485,8 @@ class SessionLaunch:
         return dict(
             managed_subscription=({"slot": subscription.slot, "account_ref": subscription.account_ref}
                                   if subscription is not None else None),
-            agent_id=agent, executor_endpoint_id=agent, adapter_kind=str(self.endpoint["adapter_kind"]),
+            agent_id=agent, executor_endpoint_id=agent,
+            adapter_kind="oar_runtime" if self.unrestricted else str(self.endpoint["adapter_kind"]),
             upstream_thread_id=adapter.upstream_thread_id, upstream_mode="chat" if agent == "codex" else "default",
             codex_home=str(codex_context.home_for_project(self.home, project_context)) if agent == "codex" else None,
             agent_model_id=_current_model_id(adapter) if _supports_live_model_id(adapter) else None,
@@ -612,13 +676,27 @@ class ChatSessionLifecycleMixin:
                 answer_review_context=answer_review_context, history_check=history_check,
                 working_continuation=working_continuation)
         if agent_id == "claude-code":
+            if oar_permission_mode == "unrestricted_explicit" and managed_read_default:
+                from .oar_chat_adapter import OarChatAdapter
+
+                return OarChatAdapter.start(
+                    runtime_id="claude",
+                    display_name="Claude Code",
+                    work_dir=work_dir,
+                    executable=self.claude_bin,
+                    resume_thread_id=resume_thread_id,
+                    context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
+                    model=agent_config.get("model") if agent_config else None,
+                    reasoning_effort=agent_config.get("reasoning_effort") if agent_config else None,
+                    permission_mode="unrestricted_explicit",
+                )
             return ClaudeCodeAdapter.start(
                 claude_bin=self.claude_bin, work_dir=work_dir, resume_thread_id=resume_thread_id, tool_scope="read_only",
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
         if agent_id == MANAGED_TURN_HOST:
             # Both DSH engines use the same managed profile and operator credential.
-            from .. import chat_runtime as _runtime
+            from . import runtime as _runtime
 
             operator_environ = _runtime.operator_credential_resolution(self)["environ"]
             profile = managed_execution_profile(operator_environ)
@@ -689,6 +767,7 @@ class ChatSessionLifecycleMixin:
         managed_agent_id: str | None = None,
         subscription_slot: str | None = None,
         if_no_managed_session: Mapping[str, Any] | None = None,
+        initial_input: ManagedInitialInput | None = None,
         session_id: str | None = None,
         manager_executor_allocation: Mapping[str, Any] | None = None,
         project_ref: str | None = None,
@@ -718,6 +797,7 @@ class ChatSessionLifecycleMixin:
                 capability
                 and capability.get("available")
                 and agent_id not in {"codex", "antigravity"}
+                and not (agent_id == "claude-code" and managed_agent_id is not None)
                 and capability.get("adapter_kind") not in {"acp", "oar_runtime"}
             ):
                 raise CodexChatAgentError("This Agent does not offer reasoning choices.",
@@ -725,6 +805,8 @@ class ChatSessionLifecycleMixin:
         if subscription_slot is not None or if_no_managed_session is not None:
             _validate_managed_launch(goal_id, managed_agent_id, agent_id, mode, subscription_slot,
                                      if_no_managed_session, session_id)
+        if initial_input is not None and (mode != "new" or not managed_agent_id or session_id is not None):
+            raise ValueError("initial_input requires a new managed Goal Session")
         if mode not in {"resume_latest", "new"}:
             raise ValueError("mode must be resume_latest or new")
         if session_id is not None and mode != "new":
@@ -930,8 +1012,16 @@ class ChatSessionLifecycleMixin:
                 if initial_worktree and getattr(adapter, "work_dir", None) != adapter_dir:
                     raise ValueError("the managed executor opened outside the admitted checkout")
                 require_managed_agent_session(self, selected_scope, work_dir)
+                if unrestricted and initial_input and initial_input["attachments"]:
+                    from .endpoint_catalog import MANAGED_OAR_RUNTIME_BY_AGENT_ID
+                    from .oar_chat_adapter import OarChatAdapter
+
+                    if not (isinstance(adapter, OarChatAdapter) and adapter.accepts_images
+                            and adapter.runtime_id == MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent_id]["runtime_id"]):
+                        raise ValueError("Images require a local managed conversation with image input support")
                 persisted = self.store.create_session(
                     **launch.binding(self, adapter, project_context),
+                    **({"initial_input": initial_input} if initial_input is not None else {}),
                     session_id=session_id,
                     initial_worktree=initial_worktree,
                     goal_id=goal_id,
@@ -1009,7 +1099,7 @@ class ChatSessionLifecycleMixin:
         accepted_turn_id: str | None = None,
         goal_commit: ManagedSessionGoalCommit | None = None,
     ) -> ChatRuntimeAdapter:
-        from .. import chat_runtime as _runtime
+        from . import runtime as _runtime
 
         commit = goal_commit or nullcontext
         session_id = str(session["session_id"])
@@ -1130,13 +1220,13 @@ class ChatSessionLifecycleMixin:
             if model_allocation is not None
             else alloc.restored_executor_model(session)
         )
-        from .endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+        from .endpoint_catalog import MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 
         resume_unrestricted_oar = bool(
             session.get("managed_agent_id") is not None
             and session.get("session_mode") == "managed_runtime"
             and session.get("adapter_kind") == "oar_runtime"
-            and selected_agent in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+            and selected_agent in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
             and conversation_scope(session)["kind"] == "owner_goal"
         )
         last_model = session.get("agent_model_id")
@@ -1346,10 +1436,11 @@ class ChatSessionLifecycleMixin:
                         "project_context_migration": legacy_project_context, "manager_profile_changed": manager_profile_changed,
                         "settings_changed": settings_changed, "executor_reallocated": model_allocation is not None,
                         "isolated_answer_review": answer_fallback})
-            adapter = self._start_adapter(
+            oar_worktree_rotated = False
+            start_kwargs: dict[str, Any] = dict(
                 agent_id=str(selected_agent), work_dir=work_dir,
                 goal_id=MANAGER_AGENT_GOAL_ID if manager_runtime is not None else session["goal_id"],
-                objective=objective, resume_thread_id=native_resume, history=native_history,
+                objective=objective, history=native_history,
                 execution_mode=str(session.get("channel_id") or "").startswith("task."),
                 project_coordination=conversation_scope(session)["kind"] == "owner_goal",
                 loopx_tools=session.get("loopx_tools") is True,
@@ -1368,7 +1459,21 @@ class ChatSessionLifecycleMixin:
                 answer_review_context=session.get("steward_context") if answer_fallback else None,
                 history_check=history_restore.check,
                 working_continuation=working_continuation,
-                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only")
+                oar_permission_mode="unrestricted_explicit" if resume_unrestricted_oar else "read_only",
+            )
+            try:
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=native_resume)
+            except CodexChatAgentError as exc:
+                if not (
+                    resume_unrestricted_oar
+                    and native_resume is not None
+                    and _should_rotate_oar_resume_thread(
+                        exc, store=self.store, session=session, work_dir=work_dir,
+                    )
+                ):
+                    raise
+                adapter = self._start_adapter(**start_kwargs, resume_thread_id=None)
+                oar_worktree_rotated = True
             try:
                 # Recovery reads back the provider-restored configuration.
                 # Only an explicit selection pins the provider across restarts.
@@ -1472,7 +1577,12 @@ class ChatSessionLifecycleMixin:
                     # finishing. It must not acquire the replacement identity.
                     self.store.update_session(session_id, expected_statuses={session["status"], "resuming"}, **changes)
                 elif conversation_scope(session)["kind"] == "owner_goal" and session.get("upstream_mode") != CODEX_GOAL_CHAT_MODE:
-                    self.store.update_session(session_id, coordination_context_version=PROJECT_CONTEXT_VERSION)
+                    goal_changes: dict[str, Any] = {"coordination_context_version": PROJECT_CONTEXT_VERSION}
+                    if oar_worktree_rotated:
+                        rotated = rotated_thread_history_changes(session, str(adapter.upstream_thread_id))
+                        if rotated:
+                            goal_changes.update(rotated, last_error_code=None)
+                    self.store.update_session(session_id, **goal_changes)
                 self.store.restore_managed_session_if_idle(
                     session_id, upstream_thread_id=adapter.upstream_thread_id,
                     upstream_mode=("chat" if selected_agent == "codex" else "default")

@@ -15,23 +15,22 @@ from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
-    ValidatedTurnReceipt,
+    ValidatedTurnReceipt, continuation_candidates,
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
-from ...control_plane.work_items.planning_inventory import actionable_advancement
 from .codex_context import cold_writer_busy
 from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, quota_retry_candidate,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     stopped_turn_observation, owned_choice_execution,
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
-    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
     _past_precommit_cooldown,
     advancement_turn_id,
@@ -64,14 +63,7 @@ def _scoped_inbox_projector(
     )
 
 
-_PRIORITY_ORDER = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
-_NON_EXECUTABLE_SUMMARY_LANES = (
-    "resume_blocked_items",
-    "deferred_resume_candidates",
-    "executor_excluded_self_deferred_resume_candidates",
-    "current_agent_blocker_items",
-    "blocker_items",
-)
+_candidates = partial(continuation_candidates, reserved_prefixes=("cadence_", FOLLOWUP_TARGET_PREFIX))
 _IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quiet_skip"})
 MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS = 3
 MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE = "material_review_recovery_exhausted"
@@ -216,38 +208,23 @@ def _record_material_review_recovery_exhausted_notice(
     controller = getattr(service, "controller", None)
     if controller is not None and getattr(controller, "registry_path", None) is not None and goal_id:
         try:
-            from ...cli_commands.lark_inbox import (
-                material_review_page,
-                material_review_page_existing_receipts,
-                resolve_goal_lark_inbox_scope,
-            )
+            from ...cli_commands.lark_inbox import capture_material_review_work_lane
 
             registry_path, _ = native_goal_source(controller, goal_id)
-            inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
-                registry_path=registry_path,
-                goal_id=goal_id,
-                agent_id=agent_id,
+            captured = capture_material_review_work_lane(
+                registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+                page_ref=page_ref, limit=bounded_limit,
             )
-            if inbox_config:
-                page = material_review_page(
-                    project=inbox_project,
-                    config_path=inbox_config,
-                    limit=bounded_limit,
-                    expected=page_ref,
-                )
-                for item in page.get("items") or []:
-                    if isinstance(item, dict) and item.get("message_id"):
-                        pending_ids.append(str(item["message_id"]))
-                existing_receipts = material_review_page_existing_receipts(
-                    project=inbox_project,
-                    config_path=inbox_config,
-                    page=page,
-                )
-                for row in existing_receipts:
-                    if isinstance(row, dict) and row.get("message_id") and not row.get("acknowledged"):
-                        mid = str(row["message_id"])
-                        verified_unacked_ids.append(mid)
-                        receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
+            page = captured.get("page") if isinstance(captured.get("page"), dict) else {}
+            pending_ids = [
+                str(item["message_id"]) for item in (page.get("items") or [])
+                if isinstance(item, dict) and item.get("message_id")
+            ]
+            for row in captured.get("unacked") or []:
+                if isinstance(row, Mapping) and row.get("message_id"):
+                    mid = str(row["message_id"])
+                    verified_unacked_ids.append(mid)
+                    receipt_rows.append(f"{mid} ({row.get('receipt_kind') or 'verified'})")
         except (OSError, ValueError):
             pass
     verified_set = set(verified_unacked_ids)
@@ -369,69 +346,6 @@ def verify_idle_review(
         raise ValueError("the incoming delegation or ordinary task set changed before launch")
 
 
-def _excluded_summary_todo_ids(guard: dict[str, Any]) -> set[str]:
-    summary = guard.get("agent_todo_summary")
-    if not isinstance(summary, dict):
-        return set()
-    excluded: set[str] = set()
-    for lane in _NON_EXECUTABLE_SUMMARY_LANES:
-        items = summary.get(lane)
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if isinstance(item, dict):
-                tid = item.get("todo_id")
-                if isinstance(tid, str) and tid:
-                    excluded.add(tid)
-    return excluded
-
-
-def _has_unsatisfied_dependency(row: dict[str, Any], todos_by_id: dict[str, dict[str, Any]]) -> bool:
-    deps = row.get("depends_on")
-    if not isinstance(deps, list) or not deps:
-        return False
-    for dep in deps:
-        dep_id = dep if isinstance(dep, str) else (dep.get("todo_id") if isinstance(dep, dict) else None)
-        if not isinstance(dep_id, str) or not dep_id:
-            continue
-        dep_row = todos_by_id.get(dep_id)
-        if dep_row is not None and dep_row.get("status") != "done":
-            return True
-    return False
-
-
-def _todo_index(rows: Sequence[dict[str, object]]) -> dict[str, dict[str, Any]]:
-    return {
-        key: row for row in rows
-        if isinstance(row, dict) and isinstance(key := row.get("todo_id"), str) and key
-    }
-
-
-def _is_runnable_advancement_row(
-    row: dict[str, Any],
-    *,
-    agent: str,
-    excluded_ids: set[str],
-    todos_by_id: dict[str, dict[str, Any]],
-) -> bool:
-    todo_id = row.get("todo_id")
-    return (
-        isinstance(todo_id, str)
-        and bool(todo_id)
-        and todo_id not in excluded_ids
-        # Quota's unclaimed suggestions still need an explicit claim. A wake
-        # only narrows that set to the current agent's fully typed records.
-        and row.get("claimed_by") == agent
-        and row.get("status") == "open"
-        and row.get("task_class") == "advancement_task"
-        and row.get("resume_ready") is not False
-        and actionable_advancement(row, agent)
-        and row.get("action_kind") != "generate_periodic_report"
-        and not str(row.get("target_key") or "").startswith(("cadence_", FOLLOWUP_TARGET_PREFIX))
-        and not _has_unsatisfied_dependency(row, todos_by_id)
-    )
-
-
 def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
@@ -450,12 +364,15 @@ def _bound_continuation_decision(
     todo_id: str,
     turn_instance_id: str,
     allowed_reply_routes: Sequence[str],
+    include_goal_ref: bool = False,
+    host_override: str | None = None,
 ) -> Mapping[str, Any] | None:
     """Build a read-only Turn-scoped native admission decision for the candidate next step."""
     if getattr(controller, "registry_path", None) is None:
         return None
     from ...cli_commands.quota_context import live_admission_inputs
     from ...cli_commands.turn_decision import TURN_DECISION_ROUTE_SOURCE
+    from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
     from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
     from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
     from ...status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
@@ -483,19 +400,23 @@ def _bound_continuation_decision(
     )
     return build_live_quota_should_run_decision(
         status,
-        inline_goal_source=True,
+        inline_goal_source=not include_goal_ref,
         available_capabilities=None,
         include_scheduler_detail=False,
         codex_app_current_rrule=None,
-        route_source=TURN_DECISION_ROUTE_SOURCE,
-        operator_inbox_urgency_projector=_scoped_inbox_projector(
-            controller, goal_id, allowed_reply_routes=allowed_reply_routes
-        ),
+        **({} if include_goal_ref else {
+            "route_source": TURN_DECISION_ROUTE_SOURCE,
+            "operator_inbox_urgency_projector": _scoped_inbox_projector(
+                controller, goal_id, allowed_reply_routes=allowed_reply_routes,
+            ),
+        }),
+        **({"goal_ref": capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)}
+           if include_goal_ref else {}),
         requested_action_todo_id=todo_id,
         turn_instance_id=turn_instance_id,
         workspace_path=workspace_path,
         scheduler_execution_context=scheduler_execution_context_for_turn(
-            host=managed_session_host_for_session(session), execution_mode="isolated-headless"
+            host=host_override or managed_session_host_for_session(session), execution_mode="isolated-headless"
         ),
         **live_admission_inputs(
             registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
@@ -620,9 +541,7 @@ def _next_advancement(
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
         if latest is not None and latest_op != operation and quota_recover is not None:
             past = index is not None and index.has_later_attempt(base, step)
-            quota_retry = None if past else quota_retry_candidate(
-                store, actor, operation, latest_op, latest, quota_recover,
-            )
+            quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None
@@ -660,7 +579,9 @@ def _next_advancement(
         if substituted:
             key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
             if choices and controller is not None and first is turn:
-                result = progress_after_failed_choice(controller, store, actor, choices, key, turn, following)
+                result = progress_after_failed_choice(
+                    controller, store, actor, choices, key, turn, following, index=index,
+                )
             elif len(todo_ids) == 1:
                 result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
         if result is None:
@@ -749,13 +670,9 @@ def current_advancement_choice(
     if todo_id not in revisions:
         return False
     execution_holds: set[str] = set()
-    current = _todo_index(native_agent_todos(controller, actor, execution_holds))
-    if todo_id in execution_holds:
-        return False
+    current = _candidates(native_agent_todos(controller, actor, execution_holds), actor["agent_id"], decision)
     row = current.get(todo_id)
-    if not row or not _is_runnable_advancement_row(
-        row, agent=actor["agent_id"], excluded_ids=_excluded_summary_todo_ids(dict(decision)), todos_by_id=current,
-    ):
+    if todo_id in execution_holds or not row or row["task_class"] != "advancement_task":
         return False
     from .managed_history import managed_history
     from .managed_route import persisted_revisions
@@ -818,12 +735,8 @@ def _alternative_workspace_repair(
             or selected.get("task_class") != "advancement_task" or selected.get("claimed_by") != actor["agent_id"]):
         return None
     rows = native_agent_todos(service.controller, actor)
-    excluded, index = _excluded_summary_todo_ids(guard), _todo_index(rows)
-    for candidate in rows:
-        if (candidate.get("todo_id") == selected.get("todo_id")
-                or not _is_runnable_advancement_row(candidate, agent=actor["agent_id"], excluded_ids=excluded,
-                                                    todos_by_id=index)
-                or not peer_candidate_requires_worktree(candidate)):
+    for candidate in _candidates(rows, actor["agent_id"], guard).values():
+        if candidate["todo_id"] == selected.get("todo_id") or not peer_candidate_requires_worktree(candidate):
             continue
         tid = str(candidate["todo_id"])
         preview = _bound_continuation_decision(
@@ -954,7 +867,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
     drift_facts = _inbox_binding_drift_facts(guard)
-    operation: str | None
+    operation: str | None = None
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
@@ -989,8 +902,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     # admission with turn identity before any model runs.
     execution_holds: set[str] = set()
     all_todos = native_agent_todos(service.controller, actor, execution_holds)
-    todos_by_id = _todo_index(all_todos)
-    excluded_ids = _excluded_summary_todo_ids(guard)
+    candidates = _candidates(all_todos, agent, guard)
     if selected.get("task_class") == "continuous_monitor":
         from .managed_watch import observation_window, watch_source
 
@@ -999,13 +911,10 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         eligibility = cadence.get("eligibility") or {}
         if (eligibility.get("state") not in ("eligible", "unconfigured")
                 or action_portfolio_requires_explicit_selection(guard)
-                or selected_todo_id in excluded_ids or selected.get("status") != "open"
-                or len([r for r in all_todos if r.get("todo_id") == selected_todo_id]) != 1):
+                or selected.get("status") != "open" or selected_todo_id not in candidates):
             return None
-        current = todos_by_id.get(selected_todo_id, {})
-        source = watch_source(current, agent)
-        if (source is None or _has_unsatisfied_dependency(current, todos_by_id)
-                or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at"))):
+        source = watch_source(candidates[selected_todo_id], agent)
+        if source is None or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at")):
             return None
         operation, due = observation_window(service, actor, source, guard)
         if not operation:
@@ -1030,16 +939,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             _automatic=True, _registered_watch=source,
         )
         return accepted if created else None
-    rows = [
-        row
-        for row in all_todos
-        if _is_runnable_advancement_row(
-            row,
-            agent=agent,
-            excluded_ids=excluded_ids,
-            todos_by_id=todos_by_id,
-        )
-    ]
+    rows = [row for row in candidates.values() if row["task_class"] == "advancement_task"]
 
     # Only observed stops permit an idle intake check. An empty snapshot,
     # failed admission or unavailable lease alone is insufficient.
@@ -1108,11 +1008,30 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if not rows:
             record_check(service.controller, session, "waiting", **drift_facts)
             return None
+    def idle_delegation_replan(*, require_pending: bool = False) -> dict[str, Any] | None:
+        from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+
+        revision = pending_delegation_revision(guard, agent) if has_wait else None
+        if require_pending and not revision:
+            return None
+        digest = advancement_snapshot_digest(all_todos, agent) if revision else None
+        evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
+        return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
-        # Existing retained attempts stay retained. With a single remaining
-        # candidate preserve the original bound continuation and retry identity.
-        rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
-        while len(rows) > 1:
+        # Core already bound a numbered quota retry. Reopening selection
+        # would discard its task and attempt identity. Keep Core's ordering.
+        selectable = []
+        for row in rows:
+            candidate = operation_for(row, allow_retry=False)
+            if candidate is None:
+                continue
+            if ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
+                bound, operation = str(row["todo_id"]), candidate
+                break
+            selectable.append(row)
+        rows = selectable
+        while operation is None and len(rows) > 1:
             revisions = {str(row["todo_id"]): revisions[str(row["todo_id"])] for row in rows}
             base = choice_operation(revisions)
             followup: dict[str, Any] = {}
@@ -1136,20 +1055,14 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             if operation is None:
                 retained = followup.get("exclude_todo_id")
                 if retained not in revisions:
-                    return None
+                    return idle_delegation_replan(require_pending=True)
                 # Do not reset the exhausted Todo's budget. Only independent
                 # siblings enter the next agent-owned selection.
                 rows = [row for row in rows if row["todo_id"] != retained]
                 continue
             choices = revisions
             break
-    if choices is None:
-        rows.sort(key=lambda row: (
-            row["todo_id"] != selected_todo_id,
-            _PRIORITY_ORDER.get(str(row.get("priority") or ""), 99),
-            str(row.get("created_at") or ""),
-            str(row["todo_id"]),
-        ))
+    if operation is None:
         for todo in rows:
             operation = operation_for(todo, allow_retry=True)
             if operation is not None:
@@ -1157,12 +1070,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 rows = [todo]
                 break
         else:
-            from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
-
-            revision = pending_delegation_revision(guard, agent) if has_wait else None
-            digest = advancement_snapshot_digest(all_todos, agent) if revision else None
-            evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
-            return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
+            return idle_delegation_replan()
 
     if operation is None:
         return None

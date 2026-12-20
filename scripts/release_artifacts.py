@@ -169,10 +169,11 @@ def _split_dependency_names(artifact: Path, identity: ReleaseIdentity) -> set[st
     return names
 
 
-def _check_split_artifact_dependencies(
+def _split_artifact_release_pins(
     artifact: Path, identity: ReleaseIdentity, release_names: set[str],
-) -> None:
+) -> set[str]:
     metadata = _read_split_metadata(artifact, identity)
+    pins: set[str] = set()
     version = re.escape(identity.version)
     exact_version = re.compile(
         rf"(?:\[\s*{_DISTRIBUTION_NAME}(?:\s*,\s*{_DISTRIBUTION_NAME})*\s*\]\s*)?"
@@ -184,10 +185,17 @@ def _check_split_artifact_dependencies(
         if match is None:
             continue
         name = _canonical_distribution_name(match[0])
-        if name in release_names and exact_version.fullmatch(specifier[match.end():].strip()) is None:
+        # A Core extra may pin a companion outside Meta's mandatory inventory.
+        # Compare the pin across builds without making the companion mandatory.
+        if name not in release_names and not name.startswith("loopx-"):
+            continue
+        if exact_version.fullmatch(specifier[match.end():].strip()):
+            pins.add(name)
+        elif name in release_names:
             raise ReleaseArtifactError(
                 f"split dependency must pin {name}=={identity.version} in {artifact.name}: {requirement}"
             )
+    return pins
 
 
 def distribution_files(
@@ -207,9 +215,16 @@ def distribution_files(
         release_names = names | {identity.name}
         for name in sorted(names):
             dependency = ReleaseIdentity(name, identity.version)
-            for artifact in _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True):
-                _check_split_artifact_dependencies(artifact, dependency, release_names)
-                expected.append(artifact)
+            *wheels, source = _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True)
+            source_pins = _split_artifact_release_pins(source, dependency, release_names)
+            for variant in wheels:
+                pins = _split_artifact_release_pins(variant, dependency, release_names)
+                if pins != source_pins:
+                    differing = ", ".join(sorted(pins ^ source_pins))
+                    raise ReleaseArtifactError(
+                        f"split release pins differ between {variant.name} and {source.name}: {differing}"
+                    )
+            expected.extend((*wheels, source))
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()

@@ -9,7 +9,7 @@ outcomes, native abort, and session cleanup.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 import shutil
@@ -19,7 +19,7 @@ from typing import Any, Callable
 import uuid
 
 from ..chat import VisibleResponseStreamFilter, _turn_prompt, parse_agent_response
-from ..chat_agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
+from .agent import CodexChatAgentError, CodexChatTimeoutError, _host_tool_gate
 from ..presentation.codex_activity import OarActivitySteps
 from ..hosts.oar_client import (
     DEFAULT_RPC_TIMEOUT_SECONDS,
@@ -327,6 +327,8 @@ class OarChatAdapter:
         message: str,
         event_sink: EventSink | None,
         policy: Mapping[str, object],
+        *,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Transport one Core-admitted native Task through the current launch guard.
 
@@ -338,12 +340,37 @@ class OarChatAdapter:
         if not text.strip():
             raise ValueError("user message is required")
         disclosure = self._validate_native_task_policy(policy)
-        with self._turns.start() as turn:
+        if attachments and self.permission_mode != "unrestricted_explicit":
+            raise ValueError("This endpoint does not allow local image input")
+        with self._turns.start() as turn, (
+            tempfile.TemporaryDirectory(prefix="loopx-oar-attach-") if attachments else nullcontext()
+        ) as folder:
+            images = None
+            if attachments and folder:
+                from .attachments import materialize_oar_attachments
+
+                text_blocks, materialized_images = materialize_oar_attachments(
+                    attachments, Path(folder), images_only=False
+                )
+                if text_blocks:
+                    text = text + "\n\n" + "\n\n".join(text_blocks)
+                if self.accepts_images:
+                    images = materialized_images
+                elif materialized_images:
+                    note_lines = "\n".join(
+                        f"- {item['path']} ({item['mediaType']})" for item in materialized_images
+                    )
+                    text = (
+                        text
+                        + "\n\nAttached image files materialized locally for this Turn (inspect with file tools):\n"
+                        + note_lines
+                    )
             return self._run_turn(
                 text,
                 event_sink,
                 turn,
                 raw_prompt=True,
+                images=images,
                 launch_guard=self._launch_guard,
                 sandbox_disclosure=disclosure,
             )
@@ -480,7 +507,13 @@ class OarChatAdapter:
             kind = str(event.get("kind") or "")
             if kind == "turn_started" and is_oar_root_event(event, self.session_id):
                 turn.prompt_started()
-            elif kind in {"tool_call_started", "tool_call_input", "tool_call_ended", "reasoning"}:
+            elif kind in {
+                "tool_call_started",
+                "tool_call_input",
+                "tool_call_progress",
+                "tool_call_ended",
+                "reasoning",
+            }:
                 steps = activity_steps.consume(event)
                 if steps:
                     emit_activity(steps)

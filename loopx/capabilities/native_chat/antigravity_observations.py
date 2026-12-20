@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 import uuid
 
 from ...chat import parse_agent_response
-from ...chat_agent import CodexChatAgentError
+from ...hosts.errors import CodexChatAgentError
 from . import antigravity_cascade as _cascade
 from .antigravity_cascade import (
     ANTIGRAVITY_MAX_TOTAL_TRANSIENT_STEP_RETRIES,

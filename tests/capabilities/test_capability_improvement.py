@@ -1,6 +1,7 @@
 """Capability improvement: original-owner configuration and actual CLI."""
 from copy import deepcopy
 import json
+import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -13,7 +14,9 @@ from loopx.chat.goal_configuration_api import (
 )
 from loopx.configure_goal import configure_goal
 from loopx.control_plane.agent_context import project_goal_agent_context
+from loopx.control_plane.quota.cli_projection import compact_quota_should_run_cli_payload
 from loopx.control_plane.quota.live_decision import build_live_quota_should_run_decision
+from loopx.control_plane.quota.turn_envelope import build_turn_envelope
 from loopx.control_plane.testing.quota_fixtures import quota_status_payload
 from loopx.control_plane.work_items.autonomous_replan_obligation import build_autonomous_replan_obligation_payload
 
@@ -123,20 +126,30 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     before = registry.read_bytes()
     first = contribution(observe(candidate))["facts"]
     assert first["recommendation"] == "propose_reversible_trial"
-    failed = {**candidate, "trial_feedback": {
+    # The receiver gets only the proposal and the original owner's result.
+    # Recheck current applicability and enabled state separately.
+    selected = {k: first[k] for k in ("capability_id", "candidate_revision",
+                                      "configuration_ref", "effect_ref", "rollback_ref")}
+    assert selected["candidate_revision"] == "revision-v1"
+    failed = {**selected, "applicable": True, "enabled": False, "trial_feedback": {
         "outcome_ref": "owner/outcome-v1", "trial_basis_digest": first["trial_basis_digest"],
         "status": "failed"}}
     facts = contribution(observe(failed))["facts"]
     assert facts["reason_code"] == "prior_trial_failed"
     assert facts["recommendation"] == "continue_current_work"
     assert facts["outcome_ref"] == "owner/outcome-v1"
+    # A catalog row can arrive alongside the same owner's later observation.
+    for rows in [(candidate, failed), (failed, candidate)]:
+        assert contribution(observe(*rows))["facts"] == facts
     assert contribution(observe({**failed, "configuration_ref": "owner/config-v2"}))["facts"]["reason_code"] == "trial_feedback_stale"
     success = {**candidate, "trial_feedback": {**failed["trial_feedback"], "status": "succeeded"}}
     assert contribution(observe(success))["facts"]["recommendation"] == "inspect_trial_outcome"
     fresh = {**candidate, "candidate_revision": "revision-v2"}
     independent = contribution(observe(failed, fresh))["facts"]
     assert independent["recommendation"] == "propose_reversible_trial"
+    assert independent["candidate_revision"] == "revision-v2"
     assert independent["trial_basis_digest"] != first["trial_basis_digest"]
+    assert contribution(observe(candidate, failed, fresh))["facts"] == independent
     # Invalid feedback only loses this optional contribution. A fresh original
     # owner read can recover it; neither call changes the registry or admission.
     broken = {**failed, "trial_feedback": {**failed["trial_feedback"], "status": "accepted"}}
@@ -150,6 +163,87 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     off_before = registry.read_bytes()
     assert observe(broken)["agent_context"] is None
     assert registry.read_bytes() == off_before
+
+
+def test_discovery_binds_feedback_to_the_relevant_goal_setting(registry):
+    configure = ["configure-goal", "--goal-id", "example", "--execute"]
+    cli(registry, *configure, "--capability-improvement-mode", "bounded", "--explore-mode", "evidence")
+    plan = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator", "--phase", "before_plan",
+            "--todo-id", SCOPE["todo_id"], "--capability-gap-ref", "example/branch"]
+    guidance = " ".join(contribution(cli(registry, *plan))["guidance"])
+    template = "capability inspect --goal-id <goal> --setting <setting-id> --format json"
+    assert template in guidance
+    assert "effective_configuration.effective_revision" in guidance and "configuration_ref" in guidance
+
+    # The product id and its setting id differ. Planning is disabled in both evidence and off.
+    show = cli(registry, "capability", "show", "explore")["capability"]
+    lookup, = [shlex.split(c["command"]) for c in show["commands"] if "--setting" in c["command"]]
+    setting = lookup[lookup.index("--setting") + 1]
+    assert setting == "explore_harness"
+    inspect = shlex.split(template.replace("<goal>", "example").replace("<setting-id>", setting))
+
+    def observe(**extra):
+        before = registry.read_bytes()
+        result = cli(registry, *inspect)
+        assert result["read_only"] and not result["execution_authorized"]
+        row, = result["settings"]
+        effective = row["effective_configuration"]
+        assert effective["configuration"]["mode"] in ("off", "evidence")
+        candidate = dict(capability_id=show["id"], applicable=True, enabled=False,
+                         configuration_ref=effective["effective_revision"], effect_ref="example/branch",
+                         rollback_ref="example/restore", **extra)
+        reply = cli(registry, *plan, "--capability-candidate-json", json.dumps(candidate))
+        assert reply["read_only"] and registry.read_bytes() == before
+        return contribution(reply)["facts"]
+
+    proposal = observe()
+    assert proposal["recommendation"] == "propose_reversible_trial"
+    feedback = dict(status="no_evidence", trial_basis_digest=proposal["trial_basis_digest"],
+                    outcome_ref="example/negative")
+    cli(registry, *configure, "--capability-discovery-budget-minutes", "6")
+    assert observe(trial_feedback=feedback)["reason_code"] == "prior_trial_no_evidence"
+    cli(registry, *configure, "--explore-mode", "off")
+    assert observe(trial_feedback=feedback)["reason_code"] == "trial_feedback_stale"
+
+
+def test_real_cli_trial_feedback_follows_selected_todo(registry):
+    command = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator"]
+    plan = [*command, "--phase", "before_plan", "--capability-gap-ref", "example/gap"]
+    task = ["--todo-id", SCOPE["todo_id"]]
+    candidate = {"capability_id": "example-source", "applicable": True, "enabled": False,
+                 "configuration_ref": "owner/config", "effect_ref": "experiment/baseline",
+                 "rollback_ref": "owner/rollback"}
+
+    def observe(*scope, item=candidate):
+        return cli(registry, *plan, *scope, "--capability-candidate-json", json.dumps(item))
+
+    assert observe(*task)["agent_context"] is None
+    cli(registry, "configure-goal", "--goal-id", "example",
+        "--capability-improvement-mode", "bounded", "--execute")
+    before = registry.read_bytes()
+    scoped = observe(*task)
+    assert scoped["read_only"] and not scoped["host_receipts_observed"]
+    assert scoped["agent_context"]["scope"] == SCOPE
+    assert scoped["agent_context"]["authority"] == "guidance_only"
+    first = contribution(scoped)["facts"]
+    assert first["recommendation"] == "propose_reversible_trial"
+    failed = {**candidate, "trial_feedback": {
+        "outcome_ref": "owner/outcome", "trial_basis_digest": first["trial_basis_digest"],
+        "status": "failed"}}
+    assert contribution(observe(*task, item=failed))["facts"]["reason_code"] == "prior_trial_failed"
+    for other in ([], ["--todo-id", "todo_example0002"]):
+        facts = contribution(observe(*other, item=failed))["facts"]
+        assert facts["trial_basis_digest"] != first["trial_basis_digest"]
+        assert facts["reason_code"] == "trial_feedback_stale"
+        assert facts["recommendation"] == "inspect_trial_outcome"
+
+    for phase in ("before_delegate", "after_delegate_result"):
+        error = cli(registry, *command, "--phase", phase, *task, success=False)
+        assert "before_plan" in error["error"]
+    for invalid in ("", "invalid id", "x" * 161):
+        error = cli(registry, *plan, "--todo-id", invalid, success=False)
+        assert "context identifier" in error["error"]
+    assert registry.read_bytes() == before
 
 
 class SettingsHandler(GoalConfigurationRequestMixin):
@@ -192,14 +286,15 @@ def test_dashboard_original_owner_cas_and_shared_cli_readback(registry):
     assert cli(registry, "configure-goal", "--goal-id", "example")["after"]["goal_capability_organization"] == POLICY
 
 
-@pytest.mark.parametrize("replan", [False, True])
+@pytest.mark.parametrize("replan", [None, "typed_progress_repeat", "periodic_review_due"])
 def test_live_quota_context_uses_original_goal_intent_not_parallel_configuration(registry, replan):
     configure_goal(registry_path=registry, goal_id="example", execute=True,
                    capability_improvement_configuration=POLICY)
     obligation = build_autonomous_replan_obligation_payload(
         schema_version="autonomous_replan_obligation_v0", stall_threshold=2, trigger_count=1,
-        triggers=[{"kind": "typed_progress_repeat", "progress_fingerprint": "repeat-example",
-                   "latest_generated_at": "2026-08-13T01:02:00Z"}],
+        triggers=[{"kind": replan, "latest_generated_at": "2026-08-13T01:02:00Z",
+                   **({"run_count": 6} if replan == "periodic_review_due"
+                      else {"progress_fingerprint": "repeat-example"})}],
         guidance_actions=["create_successor"], todo_actions=[],
         stop_condition="stop on owner-only authority", recommended_action="bounded replan",
         agent_id="coordinator", include_agent_id=True,
@@ -217,8 +312,27 @@ def test_live_quota_context_uses_original_goal_intent_not_parallel_configuration
         registry_path=registry, runtime_root=registry.parent / "runtime", scheduler_execution_context={
             "host_surface": "generic_cli", "scheduler_owner": "agent_cli_loop", "execution_mode": "interactive",
         })
-    assert contribution(result)["facts"]["reason_code"] == "no_goal_gap"
-    assert contribution(result)["facts"]["planning_trigger"] == ("replan" if replan else "before_plan")
+    for packet in (result, compact_quota_should_run_cli_payload(result), build_turn_envelope(result)):
+        facts = contribution(packet)["facts"]
+        assert facts["reason_code"] == "no_goal_gap"
+        assert facts["recommendation"] == "continue_current_work"
+        assert facts["planning_trigger"] == ("replan" if replan else "before_plan")
+    # A replan exposes an optional read. Only the caller can identify a missing method.
+    commands = [line for line in contribution(result)["guidance"] if line.startswith("loopx agent-context ")]
     if replan:
         assert result["replan_action_packet"]["obligation_id"] == obligation["obligation_id"]
+        [command] = commands
+        values = {"<goal>": SCOPE["goal_id"], "<agent>": SCOPE["agent_id"],
+                  "<todo>": SCOPE["todo_id"], "<gap-ref>": "evidence:unit-lineage"}
+        args = [values.get(token, token) for token in shlex.split(command)]
+        response = cli(registry, *args[1:])
+        assert response["read_only"] and not response["host_receipts_observed"]
+        assert response["agent_context"]["scope"] == SCOPE
+        followup = contribution(response)
+        assert followup["facts"]["planning_trigger"] == "replan"
+        assert followup["facts"]["gap_ref"] == values["<gap-ref>"]
+        assert followup["facts"]["recommendation"] == "bounded_discovery"
+        assert "capability list --outcomes" in " ".join(followup["guidance"])
+    else:
+        assert not commands
     assert registry.read_bytes() == before

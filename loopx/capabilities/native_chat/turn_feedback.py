@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeController
+    from ...chat.store import ChatSessionStore
     from .managed_progress import ProgressReadback
 
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
@@ -26,6 +26,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
     refused = result.get("error_code") == "input_too_large"
+    if result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait":
+        return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":
         return "本轮等待后续执行条件。"
     if result.get("status") == "stopped" and kind == "user_action_required":
@@ -140,9 +142,10 @@ def _feedback(
             or result.get("status") == "committed"):
         return {}
     original = incomplete_turn_feedback(result)
-    if text not in (LEGACY_FALLBACK, original):
+    is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
+    if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
-    if store is not None and result.get("ok") is False:
+    if store is not None and result.get("ok") is False and not is_interval_wait:
         progress = _recovered(turn, store, controller)
         if progress:
             feedback = _recovery_feedback(result)
@@ -152,7 +155,7 @@ def _feedback(
                 if summary:
                     return {**feedback, "text": f"{summary}\n\n{feedback['text']}", "progress_summary": summary}
             return feedback
-    return {"text": original} if text == LEGACY_FALLBACK else {}
+    return {"text": original} if (text == LEGACY_FALLBACK or (is_interval_wait and text != original)) else {}
 
 
 def project_native_turn_feedback(

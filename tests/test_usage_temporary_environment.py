@@ -119,7 +119,7 @@ def test_rebuilt_sender_environment_cannot_send_any_previously_enabled_channel(t
 
 
 def test_real_chat_settings_read_back_temporary_suppression_and_explicit_disable(tmp_path, monkeypatch):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
     monkeypatch.setattr(usage_ping, "select_default_runtime_root", lambda: tmp_path)
     for key in ("CI", "DO_NOT_TRACK", "LOOPX_USAGE_PING"):
         monkeypatch.delenv(key, raising=False)

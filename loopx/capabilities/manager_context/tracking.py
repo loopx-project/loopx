@@ -359,7 +359,7 @@ def query(
 
 
 def _inbox_facts(state, agenda, owner_scope):
-    from ...chat import redact_local_paths
+    from ...presentation.local_path_redaction import redact_local_paths
 
     def safe(value):
         if isinstance(value, str):

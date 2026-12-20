@@ -188,7 +188,7 @@ def route_terminal_call(command: str, call: Mapping[str, Any]) -> dict[str, Any]
         completion_result_file=call.get("completion_result_file") if complete else None,
         note=call.get("note") if complete else "superseded",
         reason=None if complete else call.get("reason"),
-        completion_turn_key=call.get("completion_turn_key") if complete else None,
+        completion_turn_key=call.get("completion_turn_key"),
         completion_identity_source=(
             call.get("completion_identity_source") if complete else None
         ),

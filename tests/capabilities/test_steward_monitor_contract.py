@@ -68,7 +68,7 @@ from loopx.capabilities.native_chat.steward_monitor_turns import (
     StewardTodoRecord,
 )
 from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-from loopx.chat_store import ChatSessionStore, _atomic_write_json
+from loopx.chat.store import ChatSessionStore, _atomic_write_json
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.list_readback import list_goal_todos

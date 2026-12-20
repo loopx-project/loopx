@@ -35,16 +35,11 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     ref = {"id": path.stem, "client": client, "start": started}
     result = completed_native_execution(turn) or {}
     if turn.get("_automatic_continuation") is False:
-        # A later manual stop shadows any earlier recovery, even when the
-        # user let the agent select the task. Selection alone cannot grant
-        # credit for an explicit advance.
+        # This is only a locator. A selected ID cannot prove progress.
         explicit = request.get("todo_id")
-        if explicit is None and result.get("status") == "stopped":
-            selection, receipt = result.get("agent_selection"), result.get("receipt")
-            lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
-            if (isinstance(selection, Mapping) and selection.get("host_invoked") is True
-                    and isinstance(lineage, Mapping) and selection.get("todo_id") == lineage.get("todo_id")):
-                explicit = selection.get("todo_id")
+        selection = result.get("agent_selection")
+        if explicit is None and isinstance(selection, Mapping):
+            explicit = selection.get("todo_id")
         return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:

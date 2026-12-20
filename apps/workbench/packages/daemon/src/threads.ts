@@ -84,6 +84,7 @@ import {
   type StoredEvent,
   type TurnChannel,
 } from './events.js';
+import { keepsThreadActive } from './scheduler.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
@@ -1993,8 +1994,8 @@ export class ThreadManager {
       if (thread.pinned || thread.unread || thread.status === 'running') continue;
       if (this.view(thread).waiting) continue;
       try {
-        await this.updateThread(thread.id, { archived: true });
-        archived++;
+        const updated = await this.updateThread(thread.id, { archived: true }, { sweepAt: now });
+        if (updated.archivedAt) archived++;
       } catch (error) {
         if (error instanceof HttpError && error.status === 409) continue;
         throw error;
@@ -2042,7 +2043,7 @@ export class ThreadManager {
       autoHandover: this.autoHandover.view(id).enabled };
   }
 
-  /** Keep schedule definitions, their runs, and global defaults. Retire only this source. */
+  /** Retire only this source. Keep unrelated conversations and global defaults. */
   async stopHandoffContinuation(id: string): Promise<void> {
     if (!this.loopx?.handoffLocked?.(id) || !this.handoffIdle(id)) throw new HttpError(409, 'handoff_busy', { code: 'handoff_busy' });
     const session = this.sessions.get(id);
@@ -2058,7 +2059,7 @@ export class ThreadManager {
     }
     const schedules = this.boundSchedules(id);
     this.store.transaction(() => {
-      for (const task of schedules) this.store.updateSchedule(task.id, { enabled: false });
+      for (const task of schedules) this.store.deleteSchedule(task.id);
       this.quotaResume.drop(id);
       if (this.autoHandover.view(id).override !== false) this.autoHandover.setOverride(id, false);
     });
@@ -2756,10 +2757,19 @@ export class ThreadManager {
       /** Short purpose tag for a forked sub-conversation. */
       forkTag?: string | null;
     },
-    /** For internal schedule archives only: the quiet turn must still own the conversation. */
-    archiveIfQuietTurnId?: string,
+    /** Internal conditional archives only. Manual archives have no guard. */
+    archiveIf?: { quietTurnId: string } | { sweepAt: Date },
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
+    const canArchive = () => {
+      if (!archiveIf) return true;
+      const current = this.getThread(id);
+      if ('quietTurnId' in archiveIf) return this.canArchiveQuietTurn(current, archiveIf.quietTurnId);
+      if (current.archivedAt) throw new HttpError(409, 'thread already archived');
+      if (current.status === 'running') return false;
+      return current.doneAt !== null
+        || !this.store.enabledBoundSchedules(id).some(s => keepsThreadActive(s, archiveIf.sweepAt, this.adapters));
+    };
     const rememberChoice = updates.rememberModelChoice === true &&
       (updates.model !== undefined || updates.effort !== undefined || updates.speed !== undefined);
     if (rememberChoice && updates.model !== undefined) {
@@ -2823,7 +2833,7 @@ export class ThreadManager {
       patch.sectionId = updates.sectionId;
     }
     if (updates.archived !== undefined) {
-      if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
+      if (updates.archived && !canArchive()) return this.threadView(id);
       if (updates.archived && this.running.has(id)) {
         throw new HttpError(409, 'stop the running turn before archiving this thread');
       }
@@ -2897,7 +2907,7 @@ export class ThreadManager {
       await this.applyLive(thread, 'speed', s => s.setSpeed?.(patch.speed as string | null) ?? Promise.resolve(false));
     }
     // Closing a session can yield. Recheck conditional archives immediately before the write.
-    if (updates.archived && archiveIfQuietTurnId && !this.canArchiveQuietTurn(this.getThread(id), archiveIfQuietTurnId)) return this.threadView(id);
+    if (updates.archived && !canArchive()) return this.threadView(id);
     this.store.updateThread(id, patch as any);
     if (rememberChoice) {
       const chosen = this.getThread(id);
@@ -3382,10 +3392,12 @@ export class ThreadManager {
     forkGroup?: string | null;
     forkKind?: ForkKind | null;
     forkTag?: string | null;
-  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
+  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover'],
+    // Server-only. A caller preparing files before a durable operation needs the final paths.
+    id = randomUUID(),
+  ): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
-    const id = randomUUID();
     let cwd: string;
     if (input.scratch === true) {
       if (!this.dirs.scratchRoot) throw new HttpError(400, 'this hub has no scratch area for threads outside a project');
@@ -4901,7 +4913,7 @@ export class ThreadManager {
     const { id } = thread;
     const current = this.store.getThread(id);
     const goal = this.loopx?.binding(id);
-    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!goal || goal.goalMissing || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
     if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
     if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
     if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;

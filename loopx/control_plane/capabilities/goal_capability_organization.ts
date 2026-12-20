@@ -71,15 +71,14 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   };
   if (policy.max_trials === 0) return none("trial_budget_zero");
   const scope = jsonObject(scopeValue) ?? {};
-  let reviewed: JsonObject | undefined;
-  for (const trial of candidates) {
-    if (!(identifier(trial.capability_id) && trial.applicable === true && trial.enabled === false
-      && identifier(trial.configuration_ref) && identifier(trial.effect_ref) && identifier(trial.rollback_ref))) continue;
+  const trials = candidates.filter(trial => identifier(trial.capability_id)
+    && trial.applicable === true && trial.enabled === false && identifier(trial.configuration_ref)
+    && identifier(trial.effect_ref) && identifier(trial.rollback_ref)).map(trial => {
+    // Leave validation in selection order. A malformed later candidate must
+    // not discard an earlier independent proposal.
+    if (trial.candidate_revision != null && !identifier(trial.candidate_revision)) return undefined;
     // This digest identifies declared trial inputs, not authenticated owner truth.
     // Pin the caller and gap as well as the revision and original-owner references.
-    if (trial.candidate_revision != null && !identifier(trial.candidate_revision)) {
-      throw new Error("capability candidate revision must be a bounded reference");
-    }
     const trialBasis = {
       goal_id: scope.goal_id ?? null, agent_id: scope.agent_id ?? null, todo_id: scope.todo_id ?? null,
       gap_ref: observation.gap_ref,
@@ -89,6 +88,16 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
     const trial_basis_digest = `sha256:${createHash("sha256").update(JSON.stringify(trialBasis)).digest("hex")}`;
     const refs = { capability_id: trial.capability_id, configuration_ref: trial.configuration_ref,
       effect_ref: trial.effect_ref, rollback_ref: trial.rollback_ref, trial_basis_digest };
+    return { trial, refs };
+  });
+  // A catalog candidate and its feedback can arrive in either order. Match
+  // copies by the current inputs, never by capability name or a stale digest.
+  const observed = new Set(trials.flatMap(row =>
+    row?.trial.trial_feedback != null ? [row.refs.trial_basis_digest] : []));
+  let reviewed: JsonObject | undefined;
+  for (const row of trials) {
+    if (!row) throw new Error("capability candidate revision must be a bounded reference");
+    const { trial, refs } = row;
     if (trial.trial_feedback != null) {
       const feedback = requireJsonObject(trial.trial_feedback, "capability trial feedback");
       if (!identifier(feedback.outcome_ref) || typeof feedback.trial_basis_digest !== "string"
@@ -96,7 +105,7 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
         || typeof feedback.status !== "string" || !["succeeded", "failed", "no_evidence"].includes(feedback.status)) {
         throw new Error("capability trial feedback requires an outcome reference, basis digest and receipt status");
       }
-      const stale = feedback.trial_basis_digest !== trial_basis_digest;
+      const stale = feedback.trial_basis_digest !== refs.trial_basis_digest;
       // A result is not utility. Ask the original owner to review successes and
       // stale feedback; do not propose the unchanged failed trial again.
       reviewed ??= { ...base, ...refs, outcome_ref: feedback.outcome_ref,
@@ -105,11 +114,41 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
           ? "trial_result_requires_owner_review" : feedback.status === "failed" ? "prior_trial_failed" : "prior_trial_no_evidence" };
       continue;
     }
-    return { ...base, ...refs, recommendation: "propose_reversible_trial",
+    if (observed.has(refs.trial_basis_digest)) continue;
+    // A receiver cannot recover the selected revision from the digest. Keep
+    // it on proposals only, never as a claim about the source of stale feedback.
+    return { ...base, ...refs,
+      ...(trial.candidate_revision == null ? {} : { candidate_revision: trial.candidate_revision }),
+      recommendation: "propose_reversible_trial",
       reason_code: "trial_has_effect_and_rollback_basis" };
   }
   if (reviewed) return reviewed;
   return none("missing_applicability_or_trial_basis");
+}
+
+// Shared with read-only replanning even when improvement advice is off.
+export const CAPABILITY_DISCOVERY_GUIDANCE =
+  "try capability list --outcomes then capability show <id>. For Goal settings use " +
+  "capability inspect --goal-id <goal> --setting <setting-id> --format json (use the ID from show or omit it to list IDs).";
+
+function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject): string[] {
+  if (replan && scope.todo_id != null && plan.reason_code === "no_goal_gap") {
+    return [
+      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. Read-only advice grants no authority.",
+      "loopx agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
+    ];
+  }
+  if (plan.recommendation === "bounded_discovery") {
+    return [
+      `Within budget, ${CAPABILITY_DISCOVERY_GUIDANCE}`,
+      "Verify applicability, enabled state and configuration_ref with the owner. If one setting suffices, use its " +
+        "effective_configuration.effective_revision. Repeat agent-context with --capability-candidate-json per option. " +
+        "Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+    ];
+  }
+  return [plan.recommendation === "propose_reversible_trial"
+    ? "Require owner admission and current effect/rollback refs. In trial_feedback copy trial_basis_digest and include verified owner status and outcome_ref. Advice only."
+    : "Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."];
 }
 
 export const improvementContextProvider: AgentContextProvider = {
@@ -119,10 +158,11 @@ export const improvementContextProvider: AgentContextProvider = {
     const policy = normalizeImprovementPolicy(config.policy);
     const observation = jsonObject(input.observations.capability_improvement) ?? {};
     const plan = planCapabilityImprovement(policy, observation, input.scope);
+    const replan = observation.trigger === "replan";
     return {
-      guidance: ["Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."],
+      guidance: planningGuidance(plan, replan, input.scope),
       facts: {
-        planning_trigger: observation.trigger === "replan" ? "replan" : "before_plan",
+        planning_trigger: replan ? "replan" : "before_plan",
         ...Object.fromEntries(Object.entries(plan).filter(([key]) => ![
           "schema_version", "authority", "mode", "execution_authorized",
         ].includes(key))),

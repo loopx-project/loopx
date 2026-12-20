@@ -15,11 +15,11 @@ from unittest import mock
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.chat.ingress import chat_runtime_activation_lock, chat_runtime_activation_state
 from loopx.runtime_activation import restart_services_for_runtime_activation
 from loopx.self_update import execute_update_plan, render_update_plan_markdown
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 from loopx.file_lock import lock_holder_path, try_exclusive_file_lock
 
 
@@ -285,7 +285,7 @@ def test_mutable_session_fields_cannot_hide_running_work_from_activation(service
 
 
 def test_original_queue_survives_progress_and_cleanup_disk_failure(tmp_path, monkeypatch):
-    from loopx.chat_runtime import _TurnEventBuffer
+    from loopx.chat.runtime import _TurnEventBuffer
 
     store = ChatSessionStore(tmp_path / "runtime")
     sid = session(store)

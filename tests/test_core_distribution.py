@@ -98,7 +98,7 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
     ):
         assert not (staged / "loopx" / name).exists()
     # Chat UI/store modules are excluded; the typed action authority is Core-owned.
-    assert {path.name for path in (staged / "loopx").glob("chat_*.py")} == {"chat_action_store.py"}
+    assert not any((staged / "loopx").glob("chat_*.py"))
     package = staged / "loopx"
     assert {file.name for file in (package / "capabilities/benchmark_toolkit").iterdir()} == {
         "README.md", "catalog_entry.py", "four_arm_contract.py",
@@ -115,12 +115,14 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
         "steward_turn_recovery.py",
     ):
         assert not (package / "capabilities/native_chat" / name).exists()
-    for name in ("entrypoint.py", "chat_action_store.py", "control_plane/turn_driver/executor.py",
+    for name in ("entrypoint.py", "control_plane/collaboration/action_store.py", "control_plane/turn_driver/executor.py",
                  "control_plane/coordination/sqlite_authority_store.ts",
                  "hosts/zcode_goal_mode/images/native-error-mobile.png",
                  "hosts/zcode_goal_mode/images/native-quota-desktop.png",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
+    for module in (REPOSITORY / "packages/loopx-lark/src").glob("*.ts"):
+        assert (package / module.relative_to(REPOSITORY)).read_bytes() == module.read_bytes()
     assert not (staged / ".loopx").exists()
     assert not (staged / "tests").exists()
     skill = Path("skills/loopx-project/SKILL.md")
@@ -325,7 +327,7 @@ with ThreadingHTTPServer(('127.0.0.1', 0), LanguageServer) as server:
         server.shutdown()
         worker.join(timeout=5)
 assert received == [{'cascadeId': 'fixture-thread', 'items': [{'text': 'fixture wake'}]}]
-assert 'loopx.chat_agent' not in sys.modules
+assert 'loopx.chat.agent' not in sys.modules
 assert 'loopx.chat' not in sys.modules
 """
     checked = subprocess.run(
@@ -676,6 +678,22 @@ def test_installed_core_lark_inbox_uses_local_provider_authority(core_python, tm
     assert "disabled" in inbox("reply", *reply_args, expected=1)["error"]
     run("extension", "enable", "loopx-lark", "--execute")
     assert inbox("reply", *reply_args) == preview
+
+
+def test_installed_core_distinguishes_entry_commands_from_provider_readiness(core_python, tmp_path):
+    catalog = json.loads(_run(core_python, ["capability", "list", "--format", "json"], tmp_path).stdout)
+    records = {item["id"]: item for item in catalog["capabilities"]}
+    detail = json.loads(_run(core_python, ["capability", "show", "material-lifecycle", "--format", "json"],
+                             tmp_path).stdout)["capability"]
+    for item in (records["material-lifecycle"], detail, records["decision-context"]):
+        assert item["provider_state"]["ready"] is True
+        assert item["entry_command_unavailable_reason"] == "not_installed"
+        assert "ordinary LoopX installation" in item["next_real_step"]
+    args = shlex.split(detail["entry_command"])[1:]
+    assert "standalone core" in _run(core_python, args, tmp_path, expected=2).stderr
+    for name in ("performance-diagnosis", "repository-change-window", "public-safe-outbound"):
+        assert "entry_command_unavailable_reason" not in records[name]
+    assert not list(tmp_path.iterdir())
 
 
 def test_installed_core_lists_benchmark_as_unavailable(core_python, tmp_path):

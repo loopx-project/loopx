@@ -16,7 +16,7 @@ from typing import Any
 from ...file_lock import exclusive_file_lock
 from .event_inbox import load_lark_event_inbox_config
 from .manager_reply_delivery import write_delivery
-from .presentation.markdown_parts import split_lark_markdown_posts
+from .ts_bridge import split_lark_markdown_posts
 
 POST_PARTS_LOCATOR = re.compile(r"^lark-parts:([a-f0-9]{64})$")
 

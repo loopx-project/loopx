@@ -1341,7 +1341,7 @@ def test_pump_process_managed_session_with_real_chat_session_store_and_admission
 
     import loopx.capabilities.native_chat.managed_blocker_digest as mbd_mod
     from loopx.capabilities.native_chat.steward_monitor_pump import _process_managed_session
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)
@@ -1438,7 +1438,7 @@ def test_configuration_guard_blocks_stranding_edit_on_pending_blocker_digest_int
         PendingStewardReportError,
         session_report_configuration_guard,
     )
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     goal_id = "demo-blocker-goal"
     registry_path, runtime_root = _setup_blocker_digest_goal(tmp_path, monkeypatch, goal_id=goal_id)

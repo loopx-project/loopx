@@ -70,7 +70,7 @@ def configure_binding_flow(
     if executor_endpoint_id == "antigravity" and (
         executor_model is not None or executor_reasoning_effort is not None
     ):
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .antigravity_discovery import resolve_antigravity_model_placeholder
 
         try:
@@ -458,7 +458,7 @@ def observe_local_sessions_flow(
     )
     if row is None:
         raise ValueError("conversation binding is no longer authorized")
-    observation = dict(observe_fn(row["transport_ref"]))
+    observation = None if app_steward_entry else dict(observe_fn(row["transport_ref"]))
     store = controller.store
 
     def mentions_binding(session: BindingPayloadView) -> bool:
@@ -497,7 +497,7 @@ def observe_local_sessions_flow(
         {
             "current": current,
             "binding_id": binding_id,
-            "observation": observation,
+            **({"observation": observation} if observation is not None else {}),
             "available_projects": available,
             "sessions": [session_observation(session) for session in sessions],
             **({"app_steward_entry": True} if app_steward_entry else {}),

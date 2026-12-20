@@ -7,8 +7,8 @@ import pytest
 from test_chat_ordinary_project import ordinary  # noqa: F401
 from test_lark_private_conversations import connect
 from loopx.extensions.lark.private_conversations import LarkPrivateConversations, _status_text
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.agent import CodexChatAgentError
 
 
 def test_help_and_empty_steward_status_do_not_open_sessions_or_borrow_scope(ordinary):  # noqa: F811

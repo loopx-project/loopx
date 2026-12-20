@@ -55,10 +55,10 @@ def main():
         from loopx.capabilities.manager_context import acknowledge, deliver
         from loopx.capabilities.manager_context.roundtrip import drain, report
         from loopx.capabilities.native_chat.transports import install_conversation_transports
-        from loopx.chat_runtime import ChatRuntimeController
-        from loopx.chat_action_store import ChatActionStore
-        from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
-        from loopx.chat_store import ChatSessionStore
+        from loopx.chat.runtime import ChatRuntimeController
+        from loopx.control_plane.collaboration.action_store import ChatActionStore
+        from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+        from loopx.chat.store import ChatSessionStore
         from loopx.cli import main as cli
         from loopx.control_plane.collaboration.inbox import _root
         from loopx.extensions.lark.cli_resolution import LarkCliResolution

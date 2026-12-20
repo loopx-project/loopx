@@ -678,6 +678,16 @@ out four independent qualification lanes in parallel:
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
 
+   On hosts with spare capacity, run the same pinned pack command with
+   `--only-verify-tree` in a separate output directory alongside pytest. Omit
+   both VerifyTree options from the pytest command, leave capacity for the
+   offline packs, and bind both receipts to the same clean candidate. Never
+   substitute a filtered run or a previous candidate's receipt. To diagnose a
+   failed runner without repeating a full pack, optionally pass
+   `--verify-tree-diagnostics-dir` with a new directory under a private local
+   parent outside both checkouts and the receipt directory. Keep the failure
+   tail local and delete it after triage. Leave this flag off on shared runners.
+
 ### Stage 2: Concurrent Tag Fan-Out & Reactive Waiting
 
 1. Fast-forward/push annotated tags (`vX.Y.Z` for Core + Desktop, and

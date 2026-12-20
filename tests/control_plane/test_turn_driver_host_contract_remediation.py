@@ -6,6 +6,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from loopx.cli_commands.turn_run_once_host_wiring import resolve_turn_host_execution_binding
 from loopx.control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from loopx.control_plane.turn_driver.executor import (
@@ -325,3 +327,440 @@ def test_autonomous_replan_remediation_includes_private_evidence_scrubbing_guida
     assert "Todo-less autonomous_replan Turn" in guidance
     assert "Do not replay the rejected JSON unchanged" in guidance
     assert "Replace absolute local paths or private identifiers in evidence" in guidance
+
+
+def _unsupported_kind_result(turn_key: str) -> dict[str, Any]:
+    return {
+        "schema_version": "loopx_turn_result_v0",
+        "turn_key": turn_key,
+        "result_kind": "wait",
+        "completed_phases": ["host_execute", "typed_result"],
+        "classification": "unsupported_host_result_kind",
+        "next_action": "Host returned unsupported result_kind ''.",
+        "vision_unchanged_reason": "host adapter could not accept the returned result kind",
+    }
+
+
+def test_local_chat_host_runner_remediates_unsupported_host_result_kind_once(tmp_path: Path) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    calls: list[str] = []
+
+    def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+        return _unsupported_kind_result(turn_key)
+
+    def remediate(
+        _req: dict[str, Any],
+        rejected: dict[str, Any],
+        remediation: str,
+    ) -> dict[str, Any]:
+        calls.append(remediation)
+        assert rejected["classification"] == "unsupported_host_result_kind"
+        assert "result_kind" in remediation
+        assert "not 'status'" in remediation
+        return _valid_result(turn_key)
+
+    normalized, phases, terminal = _run_stage(
+        tmp_path,
+        LocalChatHostRunner(run_host, remediate_contract=remediate),
+    )
+    assert terminal is None
+    assert normalized is not None
+    assert normalized["result_kind"] == "validated_progress"
+    assert phases == ["host_execute", "typed_result"]
+    assert len(calls) == 1
+
+
+def test_local_chat_host_runner_unsupported_result_kind_fails_closed_when_remediation_rejected(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    bad_replies: list[dict[str, Any] | None] = [
+        None,
+        _unsupported_kind_result(turn_key),
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "no_typed_host_result",
+            "next_action": "Host returned no typed JSON result.",
+            "vision_unchanged_reason": "host adapter could not confirm a material change",
+        },
+        _valid_result("sha256:tampered-different-turn-key"),
+        _invalid_enum_result(turn_key),
+    ]
+
+    for index, reply in enumerate(bad_replies):
+        calls = 0
+
+        def run_host(_req: dict[str, Any]) -> dict[str, Any]:
+            return _unsupported_kind_result(turn_key)
+
+        def remediate(
+            _req: dict[str, Any],
+            _rejected: dict[str, Any],
+            _rem: str,
+            *,
+            _reply: dict[str, Any] | None = reply,
+        ) -> dict[str, Any] | None:
+            nonlocal calls
+            calls += 1
+            return _reply
+
+        normalized, phases, terminal = _run_stage(
+            tmp_path / f"case-{index}",
+            LocalChatHostRunner(run_host, remediate_contract=remediate),
+        )
+        assert terminal is None
+        assert normalized is not None
+        assert normalized["result_kind"] == "wait"
+        assert normalized["classification"] == "unsupported_host_result_kind"
+        assert phases == ["host_execute", "typed_result"]
+        assert calls == 1
+
+
+def test_local_chat_host_runner_does_not_remediate_intentional_wait_or_no_typed_host_result(
+    tmp_path: Path,
+) -> None:
+    plan = _sample_plan()
+    turn_key = plan["transaction"]["turn_key"]
+    non_remediable = (
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "wait",
+            "next_action": "Waiting for external review.",
+            "vision_unchanged_reason": "waiting on external dependency",
+        },
+        {
+            "schema_version": "loopx_turn_result_v0",
+            "turn_key": turn_key,
+            "result_kind": "wait",
+            "completed_phases": ["host_execute", "typed_result"],
+            "classification": "no_typed_host_result",
+            "next_action": "Host returned plain markdown.",
+            "vision_unchanged_reason": "host adapter could not confirm a material change",
+        },
+    )
+
+    for index, wait_result in enumerate(non_remediable):
+        calls = 0
+
+        def run_host(_req: dict[str, Any], *, _wait: dict[str, Any] = wait_result) -> dict[str, Any]:
+            return dict(_wait)
+
+        def remediate(_req: dict[str, Any], _rejected: dict[str, Any], _rem: str) -> dict[str, Any]:
+            nonlocal calls
+            calls += 1
+            return _valid_result(turn_key)
+
+        normalized, _phases, terminal = _run_stage(
+            tmp_path / f"no-rem-{index}",
+            LocalChatHostRunner(run_host, remediate_contract=remediate),
+        )
+        assert terminal is None
+        assert normalized is not None
+        assert normalized["result_kind"] == "wait"
+        assert normalized["classification"] == wait_result["classification"]
+        assert calls == 0
+
+
+def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_and_invalid_kind() -> None:
+    from loopx.capabilities.native_chat.steward_turn_execution import (
+        _remediation_raw_reply_matches_turn,
+    )
+
+    assert _remediation_raw_reply_matches_turn("plain markdown reply", expected_turn_key="tk-1") is None
+    assert (
+        _remediation_raw_reply_matches_turn(
+            '{"turn_key": "tk-other", "result_kind": "validated_progress"}',
+            expected_turn_key="tk-1",
+        )
+        is None
+    )
+    assert (
+        _remediation_raw_reply_matches_turn(
+            '{"turn_key": "tk-1", "result_kind": "validated_completion"}',
+            expected_turn_key="tk-1",
+            allow_completion=False,
+        )
+        is None
+    )
+    assert (
+        _remediation_raw_reply_matches_turn(
+            '{"turn_key": "tk-1", "result_kind": "validated_completion"}',
+            expected_turn_key="tk-1",
+            allow_completion=True,
+        )
+        == "validated_completion"
+    )
+    assert (
+        _remediation_raw_reply_matches_turn(
+            '{"result_kind": "validated_progress"}',
+            expected_turn_key="tk-1",
+        )
+        == "validated_progress"
+    )
+
+
+@pytest.mark.parametrize("mode", ["codex", "oar_backend", "private_offer"])
+def test_execute_steward_turn_wires_readonly_single_shot_remediation_for_codex_adapter(
+    tmp_path: Path,
+    monkeypatch: Any,
+    mode: str,
+) -> None:
+    import json
+    from loopx.capabilities.native_chat import steward_turn_execution as ste
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    captured_runners: list[Any] = []
+    adapter_calls: list[dict[str, Any]] = []
+    launch_events: list[str] = []
+
+    class _FakeCodexAdapter(CodexAppServerAdapter):
+        def __init__(self) -> None:
+            self.session = type(
+                "_Sess",
+                (),
+                {
+                    "thread_id": "th-codex-rem-1",
+                    "context_generation": "gen-1",
+                    "_launch_guard": None,
+                },
+            )()
+
+        @property
+        def upstream_thread_id(self) -> str:
+            return "th-codex-rem-1"
+
+        @property
+        def uses_oar_backend(self) -> bool:
+            return mode == "oar_backend"
+
+        def native_task_network_disabled(self) -> bool:
+            return True
+
+        def start_native_task_turn(
+            self,
+            message: str,
+            event_sink: Any,
+            policy: dict[str, Any],
+            *,
+            on_usage_observed: Any = None,
+            on_task_completed: Any = None,
+        ) -> dict[str, Any]:
+            del event_sink, on_usage_observed, on_task_completed
+            guard = self.session._launch_guard
+            if guard is not None:
+                with guard():
+                    launch_events.append(f"guard:{len(adapter_calls)}")
+            adapter_calls.append({"message": message, "policy": dict(policy)})
+            if len(adapter_calls) == 1:
+                return {"message": json.dumps(_invalid_enum_result("sha256:" + "a" * 64))}
+            return {"message": json.dumps(_valid_result("sha256:" + "a" * 64))}
+
+    req = {
+        "work_kind": "native_turn",
+        "host": "codex-app-server",
+        "turn_instance_id": "managed-session.advancement.rem.1",
+        "todo_id": "todo_rem_1",
+        "actor": {
+            "schema_version": "loopx_managed_session_actor_v0",
+            "goal_id": "g1",
+            "agent_id": "worker-1",
+            "session_id": "s1",
+            "workspace_path": str(tmp_path),
+        },
+    }
+
+    class _FakeStore:
+        def load_turn(self, _sid: str, _tid: str) -> dict[str, Any]:
+            return {"turn_id": "t1", "loopx_request": req}
+
+        def load_session(self, _sid: str) -> dict[str, Any]:
+            return {"session_id": "s1", "continue_goal": False}
+
+        def load_unconsumed_initial_input(self, _sid: str) -> None:
+            return None
+
+        def append_event(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def turn_for_client(self, *_a: Any, **_kw: Any) -> None:
+            return None
+
+    class _FakeHost:
+        store = _FakeStore()
+        controller = type(
+            "_Ctrl",
+            (),
+            {
+                "registry_path": tmp_path / "registry.json",
+                "coordination_runtime_root": tmp_path / "runtime",
+                "store": store,
+            },
+        )()
+        bindings = None
+
+        def _admit(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {
+                "actor": req["actor"],
+                "observation_only": False,
+                "workspace_path": str(tmp_path),
+                "goal_workspace_path": str(tmp_path),
+            }
+
+        def _observe(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {"ok": True}
+
+        def _report_validator(self, *_a: Any, **_kw: Any) -> Any:
+            return lambda *_va, **_vkw: {"status": "passed"}
+
+        def _task_execution_lease(self, *_a: Any, **_kw: Any) -> Any:
+            return nullcontext({})
+
+        def _task_lease_proof(self, *_a: Any, **_kw: Any) -> dict[str, Any]:
+            return {}
+
+    def fake_handle_turn_command(*_a: Any, **kwargs: Any) -> tuple[int, str]:
+        runner = kwargs["native_host_runner"]
+        captured_runners.append(runner)
+        native_request = {
+            "turn_key": "sha256:" + "a" * 64,
+            "prompt": "execute task",
+            "work_contract": {
+                "selected_todo": {"todo_id": "todo_rem_1"},
+                "normal_delivery_allowed": True,
+                "effective_action": "execute_todo",
+            },
+        }
+        initial = runner(native_request, lambda: nullcontext())
+        assert initial["delivery_batch_scale"] == "large"
+        remediate = getattr(runner, "remediate_contract", None)
+        assert callable(remediate)
+        remediated = remediate(
+            native_request,
+            initial,
+            "delivery_batch_scale must be one of: test_only, single_surface, multi_surface, implementation",
+            lambda: nullcontext(),
+        )
+        if mode != "codex":
+            assert remediated is None
+            assert len(adapter_calls) == 1
+            return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
+        assert remediated is not None
+        assert remediated["result_kind"] == "validated_progress"
+        assert remediated["delivery_batch_scale"] == "implementation"
+        # Single-shot bound: a second remediation call on the same run must return None.
+        assert remediate(native_request, initial, "retry again", lambda: nullcontext()) is None
+        return (
+            0,
+            json.dumps(
+                {
+                    "ok": True,
+                    "status": "committed",
+                    "result_kind": "validated_progress",
+                    "effects": {"host_invoked": True, "state_written": True, "quota_spent": True},
+                }
+            ),
+        )
+
+    monkeypatch.setattr("loopx.cli_commands.turn.handle_turn_command", fake_handle_turn_command)
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_commands.native_goal_source",
+        lambda _ctrl, _gid: (tmp_path / "registry.json", tmp_path / "runtime"),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_commands.native_command",
+        lambda *_a, **_kw: {"ok": True, "todo": {"todo_id": "todo_rem_1", "status": "open"}},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_reports.report_service",
+        lambda _ctrl, _actor: (
+            type(
+                "_Reports",
+                (),
+                {
+                    "prepare": lambda self, *_a, **_kw: "",
+                    "freeze": lambda self, *_a, **_kw: None,
+                    "current_window": lambda self, *_a, **_kw: (None, None),
+                    "publish": lambda self, *_a, **_kw: False,
+                },
+            )(),
+            "s1",
+        ),
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_turn_context.finalize_steward_execution_response",
+        lambda *_a, **_kw: {"ok": True},
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_handoff.previous_context",
+        lambda _store, _sess, _adapter, prompt, **_kw: prompt,
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_handoff.delivered_context",
+        lambda _adapter, **_kw: None,
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.turn_driver.host_candidate.extract_turn_authority",
+        lambda _req, **_kw: {
+            "effective_action": "execute_todo",
+            "execution_profile": {"kind": "coding"},
+            "_work_identity": {"todo_id": "todo_rem_1"},
+            "normal_delivery_allowed": True,
+            "replan_action_packet": None,
+        },
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_turn_execution.build_steward_turn_prompt",
+        lambda *_a, **_kw: "execute task",
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.prepare_validation",
+        lambda self, *_a, **_kw: setattr(
+            self,
+            "validation_basis",
+            {"todo_id": "todo_rem_1", "plan": {"status": "ready"}},
+        ),
+    )
+    monkeypatch.setattr(
+        "loopx.control_plane.effect_runtime.effect_runtime_result",
+        lambda method, _params: (
+            {"type": "workspaceWrite", "networkAccess": False}
+            if "policy" in method
+            else {"ok": True, "execution_profile_present": False}
+        ),
+    )
+
+    def read_inbox(*, receiver: Any, **_kw: Any) -> str:
+        if mode == "private_offer":
+            receiver.items["private-offer"] = {}
+        return ""
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.managed_inbox_read.managed_inbox_read", read_inbox)
+    ste.execute_steward_turn(
+        _FakeHost(),  # type: ignore[arg-type]
+        session_id="s1",
+        turn_id="t1",
+        adapter=_FakeCodexAdapter(),
+        event_sink=None,
+        context={},
+        normalize_advancement=lambda x: dict(x),
+        normalize_report=lambda x: dict(x),
+        is_replan_deferral=lambda _res: False,
+    )
+    assert len(captured_runners) == 1
+    if mode != "codex":
+        assert launch_events == ["guard:0"]
+        return
+    assert len(adapter_calls) == 2
+    assert adapter_calls[0]["policy"]["type"] == "workspaceWrite"
+    assert adapter_calls[1]["policy"] == {"type": "readOnly", "networkAccess": False}
+    assert "Do NOT call any tools" in adapter_calls[1]["message"]
+    assert "delivery_batch_scale" in adapter_calls[1]["message"]
+    assert launch_events == ["guard:0", "guard:1"]

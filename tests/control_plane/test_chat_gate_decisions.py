@@ -10,8 +10,8 @@ from canonical_authority_fixture import initialize_canonical_authority, isolate_
 from test_todo_decision_scope_lifecycle import (
     AGENT_ID, GOAL_ID, PUBLISH_SCOPE, _add_target_and_gate, _write_fixture,
 )
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService, ProtectedActionGate
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService, ProtectedActionGate
 from loopx.control_plane.coordination.coordination_state_contract import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_RECORD_FIELDS,
@@ -140,7 +140,7 @@ def test_defer_and_pre_upgrade_proposals_never_record_a_decision(tmp_path, monke
 def test_packaged_chat_http_records_decision(tmp_path, monkeypatch):
     from http.client import HTTPConnection
     from threading import Thread
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 
     registry, service, target_id, gate_id = _goal(tmp_path, monkeypatch, "sqlite")
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)

@@ -1,10 +1,9 @@
-import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join, resolve, sep } from 'node:path';
-import { createInterface } from 'node:readline';
-import { mergeQuestionCompanions, questionAnswerValues } from './adapters/questions.js';
+import { mergeQuestionCompanions } from './adapters/questions.js';
 import type { ApprovalDecision, PermissionOption, UserQuestion } from './adapters/types.js';
 import { MAX_IMAGE_BYTES, MAX_IMAGES, sniffImageType } from './attachments.js';
 import { larkProcess } from './channels/lark.js';
@@ -20,8 +19,6 @@ import {
   buildNoticeCard,
   buildProgressCard,
   buildProgressSettledCard,
-  buildResolvedApprovalCard,
-  buildResolvedInputCard,
   buildSensitiveFallbackCard,
   buildStatusCard,
   buildStopConfirmCard,
@@ -33,9 +30,29 @@ import {
   type RenderedFeishuCard,
   type ThreadListItem,
 } from './feishu-chat-cards.js';
+import {
+  type CardActionEvent,
+  LarkCliRunError,
+  type LarkCliErrorKind,
+  LarkEventConsumeSupervisor,
+  LarkInteractiveCardTracker,
+  type LarkBotEventConflict,
+  type LarkBotEventPeer,
+  type TrackedApprovalCard,
+  type TrackedInputCard,
+  cardActionOf,
+  defaultBotEventBusLeaseDir,
+  detectBotEventBusConflict,
+  leaseBlockingOwnerToBotConflict,
+  matchApprovalTextReply,
+  parseInputTextReply,
+  runLarkCli,
+} from '@loopx/lark';
 import { turnOrigin, turnOutcome } from './lifecycle.js';
 import type { Store } from './store.js';
 import type { ThreadManager } from './threads.js';
+
+export { cardActionOf, type CardActionEvent };
 
 /** Talking to LoopX from Feishu: one private chat with a bot of its own, continuous sessions, live cards and interactive approvals. */
 export interface FeishuSettings {
@@ -63,6 +80,7 @@ export interface FeishuSetup { state: 'idle' | 'waiting' | 'done' | 'failed'; ur
 /** The bot gets its own lark-cli profile so it never shares an app (and its event connection) with another tool. */
 export const FEISHU_PROFILE = 'loopx-workbench';
 const ACTIVE_THREAD_SETTING_KEY = 'feishu.activeThread';
+const HANDLED_CARD_ACTIONS_SETTING_KEY = 'feishu.handledCardActions';
 const defaults: FeishuSettings = { enabled: false, agent: '', cwd: '', owner: '', echoWeb: false };
 const MAX_INBOUND = 8_000;
 const SETUP_TIMEOUT_MS = 10 * 60_000;
@@ -88,6 +106,10 @@ export interface FeishuChatOptions {
   now?: () => number;
   /** A waiting or failure notice this chat was to deliver, but could not: another channel may say it. */
   onCarryFailed?: (ev: StoredEvent) => void;
+  /** Active Core `lark-bridge` `--as bot` peers checked before opening a competing event-bus consumer. */
+  botPeers?: () => Promise<LarkBotEventPeer[]> | LarkBotEventPeer[];
+  /** Optional local directory for atomic cross-stack `--as bot` event-bus disk leases. */
+  leaseDir?: string;
 }
 
 export interface Inbound {
@@ -103,29 +125,7 @@ export interface Inbound {
   partialUnsupported?: string;
 }
 
-export interface CardActionEvent {
-  eventId: string;
-  operatorId: string;
-  messageId: string;
-  chatId: string;
-  token: string;
-  actionTag: string;
-  actionName: string;
-  actionValue: Record<string, unknown>;
-  formValue: Record<string, unknown>;
-  inputValue: string;
-  option: string;
-  options: string[];
-  actionId: string;
-}
-
-type RunErrorKind = 'cli_missing' | 'timeout' | 'sensitive_rejected' | 'card_rejected' | 'cli_failed';
-
-class CliRunError extends Error {
-  constructor(readonly kind: RunErrorKind) {
-    super(kind === 'card_rejected' || kind === 'sensitive_rejected' ? 'cli_failed' : kind);
-  }
-}
+const CliRunError = LarkCliRunError;
 
 interface TurnProgress {
   turnId: string;
@@ -143,43 +143,6 @@ interface TurnProgress {
   dirty: boolean;
   ended: boolean;
   sending: Promise<void>;
-}
-
-interface TrackedApprovalCard {
-  approvalId: string;
-  threadId: string;
-  turnId: string;
-  threadTitle: string;
-  title: string;
-  options: PermissionOption[];
-  cardMessageId: string | null;
-  sending: Promise<void>;
-  resolvedLocally: boolean;
-  closed: boolean;
-  at: number;
-}
-
-interface TrackedInputCard {
-  inputId: string;
-  threadId: string;
-  turnId: string;
-  threadTitle: string;
-  title: string;
-  kind: 'question' | 'plan';
-  plan?: string;
-  questions: UserQuestion[];
-  cardMessageId: string | null;
-  sending: Promise<void>;
-  resolvedLocally: boolean;
-  closed: boolean;
-  at: number;
-}
-
-interface RecentlyClosedCard {
-  kind: 'approval' | 'input';
-  threadId: string;
-  label: string;
-  at: number;
 }
 
 const UNSUPPORTED_TYPE_LABELS: Record<string, string> = {
@@ -379,81 +342,6 @@ export function extractImageKey(raw: string): string | null {
   return null;
 }
 
-function parseJsonObject(raw: unknown): Record<string, unknown> {
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) return raw as Record<string, unknown>;
-  if (typeof raw !== 'string' || !raw.trim()) return {};
-  try {
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-  } catch {
-    return {};
-  }
-}
-
-/** Parses a `card.action.trigger` event from flat CLI output or raw Feishu callback envelope. */
-export function cardActionOf(line: unknown): CardActionEvent | null {
-  const row = object(line);
-  const header = object(row.header);
-  const eventType = row.type ?? header.event_type;
-  if (eventType !== 'card.action.trigger') return null;
-
-  const ev = object(row.event);
-  const hasRaw = Object.keys(ev).length > 0;
-  const operatorId = hasRaw
-    ? String(object(ev.operator).open_id ?? '')
-    : String(row.operator_id ?? '');
-  const messageId = hasRaw
-    ? String(object(ev.context).open_message_id ?? '')
-    : String(row.message_id ?? '');
-  const chatId = hasRaw
-    ? String(object(ev.context).open_chat_id ?? '')
-    : String(row.chat_id ?? '');
-  if (!MESSAGE_ID_RE.test(messageId) || !operatorId) return null;
-
-  const rawAction = hasRaw ? object(ev.action) : row;
-  const actionTag = String(hasRaw ? (rawAction.tag ?? '') : (row.action_tag ?? ''));
-  const actionName = String(hasRaw ? (rawAction.name ?? '') : (row.action_name ?? ''));
-  const actionValue = parseJsonObject(hasRaw ? rawAction.value : row.action_value);
-  const formValue = parseJsonObject(hasRaw ? rawAction.form_value : row.form_value);
-  const inputValue = typeof (hasRaw ? rawAction.input_value : row.input_value) === 'string'
-    ? String(hasRaw ? rawAction.input_value : row.input_value)
-    : '';
-  const option = typeof rawAction.option === 'string' ? rawAction.option : '';
-  const optionsRaw = rawAction.options;
-  const options = Array.isArray(optionsRaw)
-    ? optionsRaw.map(String).filter(Boolean)
-    : typeof optionsRaw === 'string' && optionsRaw.trim()
-      ? optionsRaw.split(',').map(s => s.trim()).filter(Boolean)
-      : [];
-  const token = String(hasRaw ? (ev.token ?? '') : (row.token ?? ''));
-  const eventId = String(header.event_id ?? row.event_id ?? '');
-  const fingerprint = JSON.stringify({
-    actionTag,
-    actionName,
-    actionValue,
-    formValue,
-    inputValue,
-    option,
-    options,
-  });
-  const actionId = createHash('sha1').update(fingerprint).digest('hex').slice(0, 16);
-  return {
-    eventId,
-    operatorId,
-    messageId,
-    chatId,
-    token,
-    actionTag,
-    actionName,
-    actionValue,
-    formValue,
-    inputValue,
-    option,
-    options,
-    actionId,
-  };
-}
-
 /** Splits a leading `/command` (or full-width `／command`) while preserving internal whitespace in `rest`. */
 export function parseSlashCommand(text: string): { cmd: string; rest: string } | null {
   const leadingTrimmed = text.replace(/^[\s\u3000]+/, '');
@@ -521,169 +409,6 @@ export function inboundOf(line: unknown): Inbound | null {
   return { messageId, chatId: m.chat_id, sender, parent, text };
 }
 
-function matchApprovalText(
-  text: string,
-  options: readonly PermissionOption[],
-  explicitQuoted: boolean,
-): { decision: ApprovalDecision; label: string; outcome: 'approved' | 'denied' | 'cancelled' } | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const normalized = (trimmed.startsWith('／') ? `/${trimmed.slice(1)}` : trimmed).toLowerCase();
-  const findKind = (...kinds: string[]) => options.find(opt => kinds.includes((opt.kind || '').toLowerCase()));
-
-  if (/^\/?(?:deny|reject|拒绝)$/.test(normalized) || (explicitQuoted && /^(?:不同意|取消|no|n|0)$/.test(normalized)) || normalized === '0') {
-    const reject = findKind('reject_once', 'reject_always');
-    if (reject) return { decision: { optionId: reject.optionId }, label: approvalOptionLabel(reject), outcome: 'denied' };
-    return { decision: { cancelled: true }, label: '拒绝', outcome: 'denied' };
-  }
-
-  if (/^\/?(?:approve|allow)\s+always$/.test(normalized) || /^(?:允许同类|始终允许|总是允许|always)$/.test(normalized)) {
-    const always = findKind('allow_always') ?? findKind('allow_once');
-    if (always) return { decision: { optionId: always.optionId }, label: approvalOptionLabel(always), outcome: 'approved' };
-  }
-
-  if (/^\/?(?:approve|allow|同意|批准)$/.test(normalized)
-    || /^(?:同意|批准|允许|批准本次)$/.test(normalized)
-    || (explicitQuoted && /^(?:ok|yes|y)$/.test(normalized))) {
-    const allow = findKind('allow_once') ?? findKind('allow_always') ?? options[0];
-    if (allow) return { decision: { optionId: allow.optionId }, label: approvalOptionLabel(allow), outcome: 'approved' };
-  }
-
-  if (/^\d+$/.test(normalized)) {
-    const idx = Number(normalized) - 1;
-    if (idx >= 0 && idx < options.length) {
-      const opt = options[idx];
-      const outcome = (opt.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-      return { decision: { optionId: opt.optionId }, label: approvalOptionLabel(opt), outcome };
-    }
-  }
-
-  if (explicitQuoted) {
-    const exact = options.find(opt =>
-      approvalOptionLabel(opt).toLowerCase() === normalized
-      || (opt.name || '').trim().toLowerCase() === normalized
-      || opt.optionId.toLowerCase() === normalized,
-    );
-    if (exact) {
-      const outcome = (exact.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-      return { decision: { optionId: exact.optionId }, label: approvalOptionLabel(exact), outcome };
-    }
-  }
-  return null;
-}
-
-function matchSingleQuestionText(
-  q: UserQuestion,
-  rawText: string,
-  allowFreeText: boolean,
-): { selected: string[]; custom?: string; summary: string } | { error: string } | null {
-  const text = rawText.trim();
-  if (!text) return null;
-
-  const findOption = (token: string) => {
-    const t = token.trim();
-    if (!t) return null;
-    if (/^\d+$/.test(t)) {
-      const idx = Number(t) - 1;
-      if (idx >= 0 && idx < q.options.length) return q.options[idx];
-    }
-    const low = t.toLowerCase();
-    return q.options.find(opt => opt.label.trim().toLowerCase() === low || opt.value.trim().toLowerCase() === low) ?? null;
-  };
-
-  if (q.options.length > 0) {
-    if (q.multiple) {
-      const tokens = text.split(/[,，、\s]+/).map(s => s.trim()).filter(Boolean);
-      const matched = tokens.map(findOption);
-      if (tokens.length > 0 && matched.every(Boolean)) {
-        const opts = matched as Array<{ value: string; label: string }>;
-        return {
-          selected: [...new Set(opts.map(o => o.value))],
-          summary: opts.map(o => o.label).join('、'),
-        };
-      }
-    } else {
-      const matched = findOption(text);
-      if (matched) return { selected: [matched.value], summary: matched.label };
-    }
-  }
-
-  if (allowFreeText && (q.freeText || q.customFieldId || q.options.length === 0)) {
-    return { selected: [], custom: text, summary: text };
-  }
-  if (allowFreeText && q.options.length > 0) {
-    return { error: `未匹配到选项，请回复 1-${q.options.length} 之间的序号或选项名称。` };
-  }
-  return null;
-}
-
-function parseInputTextReply(
-  text: string,
-  questions: readonly UserQuestion[],
-  explicitQuoted: boolean,
-): { answers: Record<string, string[]>; summary: string } | { cancelled: true } | { error: string } | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const normalized = (trimmed.startsWith('／') ? `/${trimmed.slice(1)}` : trimmed).toLowerCase();
-  if (explicitQuoted && (normalized === '/cancel' || normalized === '取消')) {
-    return { cancelled: true };
-  }
-  if (questions.length === 0) return null;
-
-  if (questions.length === 1) {
-    const q = questions[0];
-    const allowFreeText = explicitQuoted || q.options.length === 0;
-    const res = matchSingleQuestionText(q, trimmed, allowFreeText);
-    if (!res) return null;
-    if ('error' in res) return res;
-    const answers: Record<string, string[]> = {};
-    if (res.selected.length > 0) answers[q.id] = res.selected;
-    if (res.custom) {
-      if (q.customFieldId) answers[q.customFieldId] = [res.custom];
-      else answers[q.id] = [res.custom];
-    }
-    return { answers, summary: res.summary };
-  }
-
-  if (!explicitQuoted) return null;
-  const lines = trimmed.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
-  if (lines.length !== questions.length) {
-    return { error: `共有 ${questions.length} 个问题，请按行回复 ${questions.length} 行答案（每行填序号或文字），或直接点击卡片提交。` };
-  }
-  const answers: Record<string, string[]> = {};
-  const summaries: string[] = [];
-  for (let i = 0; i < questions.length; i++) {
-    const q = questions[i];
-    const res = matchSingleQuestionText(q, lines[i], true);
-    if (!res || 'error' in res) {
-      return { error: `第 ${i + 1} 题回答无效：${res && 'error' in res ? res.error : '请检查格式'}` };
-    }
-    if (res.selected.length > 0) answers[q.id] = res.selected;
-    if (res.custom) {
-      if (q.customFieldId) answers[q.customFieldId] = [res.custom];
-      else answers[q.id] = [res.custom];
-    }
-    summaries.push(`${i + 1}. ${res.summary}`);
-  }
-  return { answers, summary: summaries.join('；') };
-}
-
-/** What a Card 2.0 form collected, question by question, submitted the way the web sheet submits it. */
-function formPicks(questions: readonly UserQuestion[], form: Record<string, unknown>): Array<{ values: Record<string, string[]>; summary: string }> {
-  return questions.map((question, idx) => {
-    const rawSel = form[`q_${idx}`];
-    const selected = Array.isArray(rawSel)
-      ? rawSel.map(String).map(s => s.trim()).filter(Boolean)
-      : typeof rawSel === 'string' && rawSel.trim()
-        ? (question.multiple ? rawSel.split(',').map(s => s.trim()).filter(Boolean) : [rawSel.trim()])
-        : [];
-    const text = typeof form[`c_${idx}`] === 'string' ? String(form[`c_${idx}`]).trim() : '';
-    const values = questionAnswerValues(question, selected, text);
-    const labels = Object.values(values).flat().map(value => question.options.find(o => o.value === value)?.label ?? value);
-    return { values, summary: labels.length > 0 ? (questions.length > 1 ? `${idx + 1}. ${labels.join('、')}` : labels.join('、')) : '' };
-  });
-}
-
 export class FeishuChat {
   private readonly off: () => void;
   private readonly records: FeishuRecord[] = [];
@@ -697,20 +422,11 @@ export class FeishuChat {
   private readonly bound = new Map<string, string>();
   /** Per-turn real-time progress state for in-place status card updates and finalization. */
   private readonly progress = new Map<string, TurnProgress>();
-  /** Active pending approval cards tracked by approvalId. */
-  private readonly approvalCards = new Map<string, TrackedApprovalCard>();
-  /** Active pending input/question cards tracked by inputId. */
-  private readonly inputCards = new Map<string, TrackedInputCard>();
-  /** Reverse lookup from sent card message_id to pending approval/input card. */
-  private readonly cardIndex = new Map<string, { kind: 'approval' | 'input'; id: string }>();
-  /** Recently settled cards so late text replies receive a clear "already handled" message instead of leaking. */
-  private readonly recentlyClosed = new Map<string, RecentlyClosedCard>();
-  /** Dedup sets for approval/input notifications and card action idempotency. */
+  /** Decoupled pure-TS interactive approval & multi-question input card coordinator. */
+  private readonly cards: LarkInteractiveCardTracker;
+  /** Dedup sets for approval/input notifications. */
   private readonly notifiedApprovals = new Set<string>();
   private readonly notifiedInputs = new Set<string>();
-  private readonly handledCardActions = new Map<string, number>();
-  /** Clicks on one card, handled one after another. */
-  private readonly cardActions = new Map<string, Promise<void>>();
   /** Per-sender serial processing queue guaranteeing inbound order across async downloads and commands. */
   private readonly senderQueues = new Map<string, Promise<unknown>>();
   /** Snapshot of thread IDs returned by the most recent `/list` command for deterministic `/use <N>` indexing. */
@@ -718,23 +434,183 @@ export class FeishuChat {
 
   private dropped = 0;
   private realtime: FeishuRealtime = 'off';
+  private botConflict: LarkBotEventConflict | null = null;
+  private cachedAppId: string | null = null;
   private pendingOwner: string | null = null;
   private readonly hinted = new Set<string>();
   private setup: FeishuSetup = { state: 'idle', url: null, reason: null, kind: null };
   private setupChild: ChildProcess | null = null;
-  private consumer: ChildProcess | null = null;
-  private cardConsumer: ChildProcess | null = null;
-  private cardConsumerDisabled = false;
-  private cardRetryTimer: NodeJS.Timeout | null = null;
-  private cardAttempts = 0;
-  private consumerGeneration = 0;
-  private retryTimer: NodeJS.Timeout | null = null;
-  private attempts = 0;
+  private readonly messageSupervisor: LarkEventConsumeSupervisor;
+  private readonly cardSupervisor: LarkEventConsumeSupervisor;
   private stopped = false;
   private readonly abort = new AbortController();
   private signature = '';
 
   constructor(private readonly store: Store, private readonly manager: ThreadManager, private readonly options: FeishuChatOptions = {}) {
+    this.cards = new LarkInteractiveCardTracker({
+      now: () => this.now(),
+      isStopped: () => this.stopped,
+      handledActionStore: {
+        load: () => {
+          try {
+            return this.store.hubSetting<Record<string, number>>(HANDLED_CARD_ACTIONS_SETTING_KEY, {});
+          } catch {
+            return {};
+          }
+        },
+        save: (entries) => {
+          try {
+            this.store.saveHubSetting(HANDLED_CARD_ACTIONS_SETTING_KEY, entries);
+          } catch {
+            // Store may already be closed during teardown.
+          }
+        },
+      },
+      threadUrl: (threadId) => this.threadUrl(threadId),
+      resolveApproval: (approvalId, decision) => this.resolveApproval(approvalId, decision),
+      findLiveApproval: (approvalId) => {
+        const live = this.manager.listPendingApprovals().find((a) => a.approvalId === approvalId);
+        if (!live) return null;
+        return {
+          approvalId: live.approvalId,
+          threadId: live.threadId,
+          threadTitle: this.store.getThread(live.threadId)?.title ?? '会话',
+          title: live.title,
+          options: live.options,
+        };
+      },
+      answerInput: (inputId, submission) => {
+        try {
+          return this.manager.inputs.answer(inputId, submission, true);
+        } catch (e) {
+          return { rejectedReason: e instanceof HttpError ? e.message : '提交回答失败' };
+        }
+      },
+      updateCard: async (messageId, card, callbackToken) => {
+        await this.updateCard(messageId, card, callbackToken);
+      },
+      onReactDone: (replyMessageId) => {
+        void this.react(replyMessageId, 'DONE');
+      },
+      onReplyStale: async ({ replyMessageId, kind, threadId, threadTitle }) => {
+        const title = kind === 'approval' ? '审批已处理' : '提问已处理';
+        const body = kind === 'approval' ? '该审批已在网页端处理或已结束。' : '该提问已在网页端处理或已结束。';
+        await this.replyCard(
+          replyMessageId,
+          buildNoticeCard({ title, body, level: 'neutral' }),
+          `${replyMessageId}:${kind}:stale`,
+          threadId,
+          threadTitle,
+        );
+      },
+      onReplyInputRejected: async ({ replyMessageId, reason, threadId, threadTitle }) => {
+        await this.replyCard(
+          replyMessageId,
+          buildNoticeCard({ title: '无法提交回答', body: reason, level: 'action' }),
+          `${replyMessageId}:input:err`,
+          threadId,
+          threadTitle,
+        );
+      },
+    });
+    const leaseDir = this.options.leaseDir ?? defaultBotEventBusLeaseDir(this.options.env);
+    this.cardSupervisor = new LarkEventConsumeSupervisor({
+      executable: this.options.executable,
+      env: this.options.env,
+      eventKey: 'card.action.trigger',
+      identity: 'bot',
+      profile: FEISHU_PROFILE,
+      preflight: false,
+      onMalformedJson: 'ignore',
+      computeRetryDelayMs: (_status, attempt) =>
+        this.options.retryMs ?? Math.min(300_000, 5_000 * 2 ** Math.min(attempt, 6)),
+      shouldDisableOnClose: ({ code, diagnostics, spawnError }) =>
+        Boolean(spawnError)
+        || code === 2
+        || /unknown EventKey|unsupported|console_event_published|not subscribed/i.test(diagnostics),
+      onEvent: (value, { markLive }) => {
+        markLive();
+        this.handleEventLine(value);
+      },
+    });
+    this.messageSupervisor = new LarkEventConsumeSupervisor({
+      executable: this.options.executable,
+      env: this.options.env,
+      eventKey: 'im.message.receive_v1',
+      identity: 'bot',
+      profile: FEISHU_PROFILE,
+      onMalformedJson: 'ignore',
+      computeRetryDelayMs: (status, attempt) => {
+        const slow = ['busy-elsewhere', 'console-off', 'unavailable'].includes(status);
+        const delay = slow ? 300_000 : Math.min(300_000, 5_000 * 2 ** Math.min(attempt, 6));
+        return this.options.retryMs ?? delay;
+      },
+      beforeConnect: async () => {
+        if (this.stopped || !this.getSettings().enabled) {
+          return { proceed: false, retry: false };
+        }
+        this.cardSupervisor.resetDisabled();
+        if (this.options.botPeers) {
+          const [id, peers] = await Promise.all([
+            this.identity(),
+            Promise.resolve(this.options.botPeers()).catch(() => [] as LarkBotEventPeer[]),
+          ]);
+          if (this.stopped || !this.getSettings().enabled) {
+            return { proceed: false, retry: false };
+          }
+          const conflict = detectBotEventBusConflict({
+            selfOwner: 'workbench-feishu-chat',
+            eventKey: 'im.message.receive_v1',
+            identity: 'bot',
+            profile: FEISHU_PROFILE,
+            appId: id.appId,
+            peers,
+          });
+          this.botConflict = conflict;
+          if (conflict) {
+            return { proceed: false, status: 'busy-elsewhere' };
+          }
+          return { proceed: true, botAppId: id.appId };
+        }
+        this.botConflict = null;
+        const botAppId =
+          this.cachedAppId ?? (this.options.leaseDir ? (await this.identity()).appId : null);
+        return { proceed: true, botAppId };
+      },
+      lease: {
+        leaseDir,
+        ownerStack: 'workbench-daemon',
+        holderId: 'workbench-feishu-chat',
+        onLeaseConflict: (outcome) => {
+          this.botConflict = leaseBlockingOwnerToBotConflict(
+            outcome.blocking_owner,
+            'im.message.receive_v1',
+            'workbench-feishu-chat',
+          );
+        },
+      },
+      onLiveProcessSpawned: () => {
+        // Each live connection asks again so a transient probe failure is never permanent.
+        this.quoteProbe = null;
+        void this.quoteProbeOnce();
+      },
+      onLiveProcessClosed: () => {
+        void this.cardSupervisor.stop('off');
+      },
+      onStatusChange: (next) => {
+        this.setRealtime(next);
+        if (next === 'live') {
+          this.ensureCardConsumerRunning();
+        } else if (next !== 'connecting') {
+          void this.cardSupervisor.stop('off');
+        }
+      },
+      onEvent: (value, { markLive }) => {
+        markLive();
+        this.ensureCardConsumerRunning();
+        this.handleEventLine(value);
+      },
+    });
     this.off = manager.subscribe(e => this.onEvent(e));
   }
 
@@ -790,35 +666,16 @@ export class FeishuChat {
 
   /** Never expose CLI output or execFile error messages: either may contain credentials. */
   private run(args: string[], input = '', opts: { cwd?: string; timeoutMs?: number } = {}): Promise<string> {
-    const { executable, env } = this.process();
-    return new Promise((resolveRun, rejectRun) => {
-      const child = execFile(
-        executable,
-        ['--profile', FEISHU_PROFILE, ...args],
-        {
-          env,
-          ...(opts.cwd ? { cwd: opts.cwd } : {}),
-          timeout: opts.timeoutMs ?? this.options.timeoutMs ?? 15000,
-          killSignal: 'SIGKILL',
-          maxBuffer: 1024 * 1024,
-          signal: this.abort.signal,
-        },
-        (error, stdout, stderr) => {
-          if (error) {
-            // The CLI prints an error as indented JSON, one field per line; read it as a single line.
-            const combined = `${stdout ?? ''}\n${stderr ?? ''}`.replace(/\s+/g, ' ');
-            if ((error as NodeJS.ErrnoException).code === 'ENOENT') rejectRun(new CliRunError('cli_missing'));
-            else if (error.killed) rejectRun(new CliRunError('timeout'));
-            else if (/230028|EMAIL_ADDRESS/i.test(combined)) rejectRun(new CliRunError('sensitive_rejected'));
-            else if (/unknown flag|unsupported.*interactive|invalid.*(?:card|content|param|msg_type)|200621|230001|230025|230099|card.*reject/i.test(combined)) rejectRun(new CliRunError('card_rejected'));
-            else rejectRun(new CliRunError('cli_failed'));
-          } else {
-            resolveRun(stdout);
-          }
-        },
-      );
-      child.stdin?.on('error', () => {});
-      child.stdin?.end(input);
+    return runLarkCli(args, {
+      executable: this.options.executable,
+      env: this.options.env,
+      profile: FEISHU_PROFILE,
+      input,
+      cwd: opts.cwd,
+      timeoutMs: opts.timeoutMs ?? this.options.timeoutMs ?? 15000,
+      killSignal: 'SIGKILL',
+      maxBuffer: 1024 * 1024,
+      signal: this.abort.signal,
     });
   }
 
@@ -852,25 +709,56 @@ export class FeishuChat {
     return this.api('POST', `/open-apis/im/v1/messages/${to}/reply`, { msg_type: msgType, content, uuid });
   }
 
-  private async identity(): Promise<{ cli: boolean; configured: boolean; botReady: boolean; user: string; reason: string | null }> {
+  private async identity(): Promise<{ cli: boolean; configured: boolean; appId: string | null; botReady: boolean; user: string; reason: string | null }> {
     try {
-      const value = JSON.parse(await this.run(['auth', 'status']));
-      const configured = typeof value.appId === 'string' && value.appId !== '';
+      const raw = JSON.parse(await this.run(['auth', 'status']));
+      if (raw && typeof raw === 'object' && raw.ok === false) throw new Error('cli_failed');
+      const value = raw?.data && typeof raw.data === 'object' && !Array.isArray(raw.data) ? raw.data : raw;
+      const appId = typeof value.appId === 'string' && value.appId.trim() ? value.appId.trim() : null;
+      const configured = appId !== null;
+      this.cachedAppId = appId;
       const botReady = configured && value.identities?.bot?.available === true && value.identities?.bot?.verified !== false;
       const user = value.identities?.user;
-      return { cli: true, configured, botReady, user: user?.available === true && typeof user.openId === 'string' ? user.openId : '', reason: !configured ? null : botReady ? null : 'bot_not_ready' };
+      return { cli: true, configured, appId, botReady, user: user?.available === true && typeof user.openId === 'string' ? user.openId : '', reason: !configured ? null : botReady ? null : 'bot_not_ready' };
     } catch (e) {
+      this.cachedAppId = null;
       const reason = e instanceof SyntaxError ? 'invalid_status' : (e as Error).message;
       // A profile that does not exist yet answers with an error: the CLI is there, the bot is not.
-      return { cli: reason !== 'cli_missing', configured: false, botReady: false, user: '', reason: reason === 'cli_failed' ? null : reason };
+      return { cli: reason !== 'cli_missing', configured: false, appId: null, botReady: false, user: '', reason: reason === 'cli_failed' ? null : reason };
     }
+  }
+
+  /** Reports this bot's active identity to sibling `LarkEvents` preflight checks so two bot consumers never fight over one Feishu App. */
+  async activeBotPeers(): Promise<LarkBotEventPeer[]> {
+    if (this.stopped || !this.getSettings().enabled || this.botConflict) return [];
+    const id = await this.identity();
+    if (!id.botReady) return [];
+    return [{ owner: 'workbench-feishu-chat', profile: FEISHU_PROFILE, appId: id.appId, active: true }];
   }
 
   async status(summary = false) {
     const id = await this.identity();
+    let botConflict = this.botConflict;
+    if (!botConflict && !this.getSettings().enabled && id.configured && this.options.botPeers) {
+      try {
+        const peers = await this.options.botPeers();
+        botConflict = detectBotEventBusConflict({
+          selfOwner: 'workbench-feishu-chat',
+          eventKey: 'im.message.receive_v1',
+          identity: 'bot',
+          profile: FEISHU_PROFILE,
+          appId: id.appId,
+          peers,
+        });
+      } catch {
+        botConflict = null;
+      }
+    }
     return {
-      cli: id.cli, configured: id.configured, botReady: id.botReady, reason: id.reason,
-      realtime: this.realtime, setup: { ...this.setup }, pendingOwner: this.pendingOwner,
+      cli: id.cli, configured: id.configured, profile: FEISHU_PROFILE,
+      botReady: id.botReady, reason: id.reason,
+      realtime: this.realtime, botConflict,
+      setup: { ...this.setup }, pendingOwner: this.pendingOwner,
       records: (summary ? this.records.slice(0, 1) : this.records).map(r => ({ ...r })), dropped: this.dropped,
     };
   }
@@ -945,47 +833,35 @@ export class FeishuChat {
     if (this.stopped) return;
     const settings = this.getSettings();
     const signature = JSON.stringify([settings.enabled]);
-    if (!settings.enabled) { this.stopConsumer(); this.realtime = 'off'; this.signature = ''; return; }
-    if (this.consumer || this.retryTimer || signature === this.signature && this.realtime === 'unavailable') return;
+    if (!settings.enabled) {
+      this.stopConsumer();
+      this.botConflict = null;
+      this.realtime = 'off';
+      this.signature = '';
+      return;
+    }
+    if (
+      this.messageSupervisor.isRunning()
+      || (signature === this.signature && this.realtime === 'unavailable')
+    ) {
+      return;
+    }
     this.signature = signature;
-    this.connect();
+    this.messageSupervisor.start();
   }
-  private setRealtime(next: FeishuRealtime) { if (!this.stopped) this.realtime = next; }
-  private connect(): void {
+
+  private setRealtime(next: FeishuRealtime): void {
+    if (!this.stopped) this.realtime = next;
+  }
+
+  private ensureCardConsumerRunning(): void {
     if (this.stopped || !this.getSettings().enabled) return;
-    this.setRealtime('connecting');
-    this.cardConsumerDisabled = false;
-    this.launch(true);
+    this.cardSupervisor.start();
   }
-  private retry(): void {
-    if (this.stopped || this.retryTimer || !this.getSettings().enabled) return;
-    const slow = ['busy-elsewhere', 'console-off', 'unavailable'].includes(this.realtime);
-    const delay = slow ? 300_000 : Math.min(300_000, 5000 * 2 ** Math.min(this.attempts++, 6));
-    this.retryTimer = setTimeout(() => { this.retryTimer = null; this.connect(); }, this.options.retryMs ?? delay);
-    this.retryTimer.unref();
-  }
-  private killChild(child: ChildProcess | null): void {
-    if (!child) return;
-    child.kill('SIGTERM');
-    const t = setTimeout(() => child.kill('SIGKILL'), 2000);
-    t.unref();
-    child.once('close', () => clearTimeout(t));
-  }
-  private stopCardConsumer(): void {
-    if (this.cardRetryTimer) clearTimeout(this.cardRetryTimer);
-    this.cardRetryTimer = null;
-    const child = this.cardConsumer;
-    this.cardConsumer = null;
-    this.killChild(child);
-  }
+
   private stopConsumer(): void {
-    this.consumerGeneration++;
-    if (this.retryTimer) clearTimeout(this.retryTimer);
-    this.retryTimer = null;
-    const child = this.consumer;
-    this.consumer = null;
-    this.killChild(child);
-    this.stopCardConsumer();
+    void this.cardSupervisor.stop('off');
+    void this.messageSupervisor.stop('off');
   }
 
   private handleEventLine(value: unknown): void {
@@ -1007,101 +883,6 @@ export class FeishuChat {
         if (this.senderQueues.get(message.sender) === next) this.senderQueues.delete(message.sender);
       });
     }
-  }
-
-  private launchCardConsumer(generation: number): void {
-    if (this.stopped || this.cardConsumer || this.cardConsumerDisabled || !this.getSettings().enabled) return;
-    if (generation !== this.consumerGeneration) return;
-    const { executable, env } = this.process();
-    const child = spawn(executable, ['--profile', FEISHU_PROFILE, 'event', 'consume', 'card.action.trigger', '--as', 'bot'], {
-      env,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-    this.cardConsumer = child;
-    const current = () => generation === this.consumerGeneration && !this.stopped;
-    let diagnostics = '';
-    child.stderr!.on('data', chunk => {
-      diagnostics = (diagnostics + String(chunk)).slice(-8_000);
-      if (/\bready\b/i.test(diagnostics)) this.cardAttempts = 0;
-    });
-    createInterface({ input: child.stdout!, crlfDelay: Infinity }).on('line', line => {
-      if (!current() || !line.trimStart().startsWith('{')) return;
-      let value: unknown;
-      try { value = JSON.parse(line); } catch { return; }
-      this.cardAttempts = 0;
-      this.handleEventLine(value);
-    });
-    child.on('error', () => {
-      if (current()) this.cardConsumerDisabled = true;
-    });
-    child.on('close', code => {
-      if (!current()) return;
-      if (this.cardConsumer === child) this.cardConsumer = null;
-      // Do not degrade primary message reception when card callback subscription is unavailable.
-      if (code === 2 || /unknown EventKey|unsupported|console_event_published|not subscribed/i.test(diagnostics)) {
-        this.cardConsumerDisabled = true;
-        return;
-      }
-      if (this.cardRetryTimer || !this.getSettings().enabled) return;
-      const delay = Math.min(300_000, 5000 * 2 ** Math.min(this.cardAttempts++, 6));
-      this.cardRetryTimer = setTimeout(() => {
-        this.cardRetryTimer = null;
-        this.launchCardConsumer(generation);
-      }, this.options.retryMs ?? delay);
-      this.cardRetryTimer.unref();
-    });
-  }
-
-  private launch(preflight: boolean): void {
-    const { executable, env } = this.process();
-    const generation = ++this.consumerGeneration;
-    const child = spawn(executable, ['--profile', FEISHU_PROFILE, 'event', 'consume', 'im.message.receive_v1', '--as', 'bot', ...(preflight ? ['--dry-run'] : [])],
-      { env, stdio: ['pipe', 'pipe', 'pipe'], ...(preflight ? { timeout: 20_000 } : {}) });
-    this.consumer = child;
-    // Each connection asks again, so a probe that failed once is not final.
-    if (!preflight) { this.quoteProbe = null; void this.quoteProbeOnce(); }
-    const current = () => generation === this.consumerGeneration && !this.stopped;
-    let output = '', diagnostics = '';
-    const becomeLive = () => {
-      if (this.realtime === 'connecting') this.setRealtime('live');
-      this.attempts = 0;
-      if (!preflight) this.launchCardConsumer(generation);
-    };
-    const diagnose = (text: string) => {
-      if (!current()) return;
-      if (/another event bus is already connected/i.test(text)) { this.setRealtime('busy-elsewhere'); child.kill('SIGTERM'); }
-      else if (/console_event_published[^\n]*(?:blocked|missing|not.ok)|event types not subscribed|subscribe.*event.*console/i.test(text)) this.setRealtime('console-off');
-      else if (/not logged in|credentials.*(?:missing|unavailable)|login required/i.test(text)) this.setRealtime('unavailable');
-      else if (!preflight && /\bready\b/i.test(text) && this.realtime === 'connecting') becomeLive();
-    };
-    child.stderr!.on('data', chunk => { diagnostics = (diagnostics + String(chunk)).slice(-16_000); diagnose(diagnostics); });
-    if (preflight) child.stdout!.on('data', chunk => { output = (output + String(chunk)).slice(-128_000); diagnose(output); });
-    else {
-      createInterface({ input: child.stdout!, crlfDelay: Infinity }).on('line', line => {
-        if (!current() || !line.trimStart().startsWith('{')) return;
-        let value: unknown;
-        try { value = JSON.parse(line); } catch { return; }
-        becomeLive();
-        this.handleEventLine(value);
-      });
-    }
-    child.on('error', error => { if (current()) this.setRealtime((error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error'); });
-    child.on('close', code => {
-      if (!current()) return;
-      this.consumer = null;
-      this.stopCardConsumer();
-      if (preflight && output.trimStart().startsWith('{')) {
-        try {
-          const decision = object(object(JSON.parse(output).data).decision);
-          const conditions: Array<Record<string, unknown>> = Array.isArray(decision.preconditions) ? decision.preconditions : [];
-          if (conditions.some(c => c.name === 'console_event_published' && c.status !== 'ok')) this.setRealtime('console-off');
-          else if (conditions.some(c => c.name === 'credentials_available' && c.status !== 'ok')) this.setRealtime('unavailable');
-          else if (code === 0 && decision.status === 'ready') { this.launch(false); return; }
-          else this.setRealtime('error');
-        } catch { this.setRealtime('error'); }
-      } else if (!['busy-elsewhere', 'console-off', 'unavailable'].includes(this.realtime)) this.setRealtime('error');
-      this.retry();
-    });
   }
 
   private record(key: string, direction: FeishuRecord['direction'], threadId: string | null, title: string, result: FeishuRecord['result'], reason: string | null = null): FeishuRecord {
@@ -1445,11 +1226,11 @@ export class FeishuChat {
   private async tryResolveInteractionByText(message: Inbound, quoted: QuoteTarget, explicitCommand = false): Promise<{ handled: true; dropped?: string } | null> {
     const text = message.text.trim();
     if (!text) return null;
-    this.pruneRecentlyClosed();
+    this.cards.pruneRecentlyClosed();
 
     // 1. Direct quote reply to a tracked or recently closed approval/input card.
     if (message.parent) {
-      const closed = this.recentlyClosed.get(message.parent);
+      const closed = this.cards.getRecentlyClosed(message.parent);
       if (closed) {
         const kindLabel = closed.kind === 'approval' ? '审批' : '提问';
         await this.replyCard(
@@ -1462,9 +1243,9 @@ export class FeishuChat {
         return { handled: true };
       }
 
-      const ref = this.cardIndex.get(message.parent);
+      const ref = this.cards.cardIndex.get(message.parent);
       if (ref?.kind === 'approval') {
-        const tracked = this.approvalCards.get(ref.id);
+        const tracked = this.cards.approvals.get(ref.id);
         if (!tracked || tracked.closed) {
           await this.replyCard(
             message.messageId,
@@ -1475,7 +1256,7 @@ export class FeishuChat {
           );
           return { handled: true };
         }
-        const matched = matchApprovalText(text, tracked.options, true);
+        const matched = matchApprovalTextReply(text, tracked.options, true);
         if (!matched) {
           await this.replyCard(
             message.messageId,
@@ -1486,12 +1267,12 @@ export class FeishuChat {
           );
           return { handled: true };
         }
-        await this.completeApproval(tracked, matched.decision, matched.outcome, matched.label, message.messageId);
+        await this.cards.completeApproval(tracked, matched.decision, matched.outcome, matched.label, message.messageId);
         return { handled: true };
       }
 
       if (ref?.kind === 'input') {
-        const tracked = this.inputCards.get(ref.id);
+        const tracked = this.cards.inputs.get(ref.id);
         if (!tracked || tracked.closed) {
           await this.replyCard(
             message.messageId,
@@ -1514,7 +1295,7 @@ export class FeishuChat {
           );
           return { handled: true };
         }
-        await this.completeInput(
+        await this.cards.completeInput(
           tracked,
           'cancelled' in parsed ? { cancelled: true } : { answers: parsed.answers },
           'cancelled' in parsed ? 'cancelled' : 'answered',
@@ -1535,18 +1316,18 @@ export class FeishuChat {
     const scopeThreadId = quoted.kind === 'bound' ? quoted.threadId : this.getActiveThreadId();
     if (!scopeThreadId) return null;
 
-    const pendingApproval = [...this.approvalCards.values()]
+    const pendingApproval = [...this.cards.approvals.values()]
       .filter(c => !c.closed && c.threadId === scopeThreadId)
       .sort((a, b) => b.at - a.at)[0];
     if (pendingApproval) {
-      const matched = matchApprovalText(text, pendingApproval.options, explicitCommand);
+      const matched = matchApprovalTextReply(text, pendingApproval.options, explicitCommand);
       if (matched) {
         // This message may be answering a card of another conversation: it is not let at this one's.
         if (quoted.kind === 'unknown') {
           await this.holdUnverifiedQuote(message, 'approval');
           return { handled: true, dropped: 'quote_target_unknown' };
         }
-        await this.completeApproval(pendingApproval, matched.decision, matched.outcome, matched.label, message.messageId);
+        await this.cards.completeApproval(pendingApproval, matched.decision, matched.outcome, matched.label, message.messageId);
         return { handled: true };
       }
     }
@@ -1555,7 +1336,7 @@ export class FeishuChat {
     if (explicitCommand) {
       const liveApproval = this.manager.listPendingApprovals().filter(a => a.threadId === scopeThreadId).at(-1);
       if (liveApproval) {
-        const matched = matchApprovalText(text, liveApproval.options, true);
+        const matched = matchApprovalTextReply(text, liveApproval.options, true);
         if (matched) {
           const ok = this.resolveApproval(liveApproval.approvalId, matched.decision);
           await this.replyCard(
@@ -1575,7 +1356,7 @@ export class FeishuChat {
     }
 
     if (!explicitCommand) {
-      const pendingInput = [...this.inputCards.values()]
+      const pendingInput = [...this.cards.inputs.values()]
         .filter(c => !c.closed && c.threadId === scopeThreadId)
         .sort((a, b) => b.at - a.at)[0];
       if (pendingInput) {
@@ -1585,7 +1366,7 @@ export class FeishuChat {
             await this.holdUnverifiedQuote(message, 'input');
             return { handled: true, dropped: 'quote_target_unknown' };
           }
-          await this.completeInput(
+          await this.cards.completeInput(
             pendingInput,
             'cancelled' in parsed ? { cancelled: true } : { answers: parsed.answers },
             'cancelled' in parsed ? 'cancelled' : 'answered',
@@ -1599,132 +1380,6 @@ export class FeishuChat {
     return null;
   }
 
-  private async completeApproval(
-    tracked: TrackedApprovalCard,
-    decision: ApprovalDecision,
-    outcome: 'approved' | 'denied' | 'cancelled',
-    label: string,
-    replyMessageId?: string,
-    callbackToken?: string,
-  ): Promise<void> {
-    tracked.resolvedLocally = true;
-    const ok = this.resolveApproval(tracked.approvalId, decision);
-    tracked.closed = true;
-    this.approvalCards.delete(tracked.approvalId);
-    const resolvedOutcome = ok ? outcome : 'web';
-    await tracked.sending.catch(() => undefined);
-    if (tracked.cardMessageId) {
-      this.cardIndex.delete(tracked.cardMessageId);
-      this.recordRecentlyClosed(tracked.cardMessageId, 'approval', tracked.threadId, ok ? `已${outcome === 'approved' ? '批准' : '拒绝'}` : '已在网页端处理');
-      const updated = buildResolvedApprovalCard({
-        threadTitle: tracked.threadTitle,
-        title: tracked.title,
-        outcome: resolvedOutcome,
-        chosenLabel: ok ? label : undefined,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
-      });
-      await this.updateCard(tracked.cardMessageId, updated, callbackToken);
-    }
-    if (replyMessageId) {
-      void this.react(replyMessageId, 'DONE');
-      if (!ok) {
-        await this.replyCard(
-          replyMessageId,
-          buildNoticeCard({ title: '审批已处理', body: '该审批已在网页端处理或已结束。', level: 'neutral' }),
-          `${replyMessageId}:approval:stale`,
-          tracked.threadId,
-          tracked.threadTitle,
-        );
-      }
-    }
-  }
-
-  /**
-   * Settles one question. Resolves false when the answer was rejected: the question then stays
-   * pending, and the reason is said where the answer was given.
-   */
-  private async completeInput(
-    tracked: TrackedInputCard,
-    body: { answers: Record<string, string[]> } | { cancelled: true },
-    outcome: 'answered' | 'cancelled',
-    summary?: string,
-    replyMessageId?: string,
-    callbackToken?: string,
-  ): Promise<boolean> {
-    // Marked first: accepting the answer announces `input.resolved` at once, and that must not read as the web.
-    tracked.resolvedLocally = true;
-    let ok = false;
-    try {
-      ok = this.manager.inputs.answer(tracked.inputId, body, true);
-    } catch (e) {
-      tracked.resolvedLocally = false;
-      await this.rejectInput(tracked, e instanceof HttpError ? e.message : '提交回答失败', replyMessageId, callbackToken);
-      return false;
-    }
-    tracked.closed = true;
-    this.inputCards.delete(tracked.inputId);
-    const resolvedOutcome = ok ? outcome : 'web';
-    await tracked.sending.catch(() => undefined);
-    if (tracked.cardMessageId) {
-      this.cardIndex.delete(tracked.cardMessageId);
-      this.recordRecentlyClosed(tracked.cardMessageId, 'input', tracked.threadId, ok ? (outcome === 'answered' ? '已回答' : '已取消') : '已在网页端处理');
-      const updated = buildResolvedInputCard({
-        threadTitle: tracked.threadTitle,
-        title: tracked.title || tracked.questions[0]?.question || '待回答问题',
-        outcome: resolvedOutcome,
-        answerSummary: ok ? summary : undefined,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
-      });
-      await this.updateCard(tracked.cardMessageId, updated, callbackToken);
-    }
-    if (replyMessageId) {
-      void this.react(replyMessageId, 'DONE');
-      if (!ok) {
-        await this.replyCard(
-          replyMessageId,
-          buildNoticeCard({ title: '提问已处理', body: '该提问已在网页端处理或已结束。', level: 'neutral' }),
-          `${replyMessageId}:input:stale`,
-          tracked.threadId,
-          tracked.threadTitle,
-        );
-      }
-    }
-    return true;
-  }
-
-  /**
-   * A rejected answer leaves its question pending. A text reply is answered with the reason; a card
-   * submission returns to the same card, which stays answerable and carries the reason.
-   */
-  private async rejectInput(tracked: TrackedInputCard, reason: string, replyMessageId?: string, callbackToken?: string): Promise<void> {
-    if (replyMessageId) {
-      await this.replyCard(
-        replyMessageId,
-        buildNoticeCard({ title: '无法提交回答', body: reason, level: 'action' }),
-        `${replyMessageId}:input:err`,
-        tracked.threadId,
-        tracked.threadTitle,
-      );
-      return;
-    }
-    if (!tracked.cardMessageId || tracked.closed) return;
-    await this.updateCard(
-      tracked.cardMessageId,
-      buildInputCard({
-        inputId: tracked.inputId,
-        threadId: tracked.threadId,
-        threadTitle: tracked.threadTitle,
-        title: tracked.title,
-        kind: tracked.kind,
-        plan: tracked.plan,
-        questions: tracked.questions,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
-        error: reason,
-      }),
-      callbackToken,
-    );
-  }
-
   private handleCardAction(action: CardActionEvent): void {
     if (this.stopped) return;
     const settings = this.getSettings();
@@ -1733,155 +1388,30 @@ export class FeishuChat {
       this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'dropped', 'not_owner');
       return;
     }
-    // Clicks on one card are taken one after another: a second one that arrives while the first is still
-    // being handled waits its turn instead of being lost.
-    const previous = this.cardActions.get(action.messageId) ?? Promise.resolve();
-    const next = previous.catch(() => undefined).then(() => this.settleCardAction(action));
-    this.cardActions.set(action.messageId, next);
-    // A failure here reaches no one unless it is recorded: the person only sees a button that did nothing.
-    void next.catch(() => {
-      this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'failed', 'failed');
-    }).finally(() => {
-      if (this.cardActions.get(action.messageId) === next) this.cardActions.delete(action.messageId);
-    });
+    void this.cards
+      .enqueueCardMessageAction(action.messageId, () => this.settleCardAction(action))
+      .catch(() => {
+        this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'failed', 'failed');
+      });
   }
 
   private async settleCardAction(action: CardActionEvent): Promise<void> {
     if (this.stopped) return;
-    // A click that already settled is not repeated.
     const dedupKey = `${action.messageId}:${action.actionId}`;
-    if (this.handledCardActions.has(dedupKey)) return;
+    if (this.cards.hasHandledAction(dedupKey)) return;
+    if (await this.cards.settleInteractiveCardAction(action)) return;
+
     const value = action.actionValue;
-    let kind = typeof value.a === 'string' ? value.a : '';
-    let targetId = typeof value.id === 'string' ? value.id : '';
-
-    // Form submissions in Card 2.0 may omit button `value`; recover the pending input card via messageId.
-    if (!kind && action.messageId) {
-      const ref = this.cardIndex.get(action.messageId);
-      if (ref?.kind === 'input') {
-        targetId = ref.id;
-        kind = action.actionName === 'submit_custom' || 'custom_text' in action.formValue ? 'input_custom' : 'input_form';
-      }
-    }
-
-    if (kind === 'approval' && targetId) {
-      const optId = typeof value.opt === 'string' ? value.opt : '';
-      const tracked = this.approvalCards.get(targetId);
-      this.markCardActionHandled(dedupKey);
-      if (!tracked || tracked.closed) {
-        const live = this.manager.listPendingApprovals().find(a => a.approvalId === targetId);
-        if (!live) {
-          // A card that already shows how its approval ended is left as it is: pressing an old button changes nothing.
-          if (!this.recentlyClosed.has(action.messageId)) {
-            await this.updateCard(
-              action.messageId,
-              buildResolvedApprovalCard({ threadTitle: '会话', title: '审批操作', outcome: 'web' }),
-              action.token,
-            );
-          }
-          return;
-        }
-        const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
-        const ok = this.resolveApproval(targetId, decision);
-        const opt = live.options.find(o => o.optionId === optId);
-        const outcome = !ok ? 'web' : optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-        await this.updateCard(
-          action.messageId,
-          buildResolvedApprovalCard({
-            threadTitle: this.store.getThread(live.threadId)?.title ?? '会话',
-            title: live.title,
-            outcome,
-            chosenLabel: opt ? approvalOptionLabel(opt) : undefined,
-            threadUrl: this.threadUrl(live.threadId) ?? undefined,
-          }),
-          action.token,
-        );
-        return;
-      }
-      const opt = tracked.options.find(o => o.optionId === optId);
-      const decision: ApprovalDecision = optId === '__cancel__' ? { cancelled: true } : { optionId: optId };
-      const outcome = optId === '__cancel__' ? 'cancelled' : (opt?.kind || '').toLowerCase().startsWith('reject') ? 'denied' : 'approved';
-      await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : optId, undefined, action.token);
-      return;
-    }
-
-    // From here on a question is only settled by an answer the manager accepts. Each click is
-    // remembered once it settled, so a rejected one can be corrected and sent again.
-    const settledInput = async (tracked: TrackedInputCard, answer: { answers: Record<string, string[]> } | { cancelled: true }, outcome: 'answered' | 'cancelled', summary?: string) => {
-      if (await this.completeInput(tracked, answer, outcome, summary, undefined, action.token)) this.markCardActionHandled(dedupKey);
-    };
-    const goneInput = async () => {
-      this.markCardActionHandled(dedupKey);
-      // A card that already shows how its question ended is left as it is.
-      if (this.recentlyClosed.has(action.messageId)) return;
-      await this.updateCard(
-        action.messageId,
-        buildResolvedInputCard({ threadTitle: '会话', title: '提问', outcome: 'web' }),
-        action.token,
-      );
-    };
-
-    if (kind === 'input_opt' && targetId) {
-      const qId = typeof value.q === 'string' ? value.q : '';
-      const optValue = typeof value.v === 'string' ? value.v : '';
-      const tracked = this.inputCards.get(targetId);
-      if (!tracked || tracked.closed) {
-        await goneInput();
-        return;
-      }
-      const q = tracked.questions.find(item => item.id === qId) ?? tracked.questions[0];
-      if (!q) return;
-      const label = q.options.find(o => o.value === optValue)?.label ?? optValue;
-      await settledInput(tracked, { answers: { [q.id]: [optValue] } }, 'answered', label);
-      return;
-    }
-
-    if (kind === 'input_custom' && targetId) {
-      const tracked = this.inputCards.get(targetId);
-      if (!tracked || tracked.closed) {
-        await goneInput();
-        return;
-      }
-      const customText = String(action.formValue.custom_text ?? action.inputValue ?? '').trim();
-      const q = tracked.questions.find(item => item.id === value.q) ?? tracked.questions[0];
-      if (!q) return;
-      const cf = (typeof value.cf === 'string' && value.cf) ? value.cf : (q.customFieldId ?? '');
-      // Words left empty go to the manager as an empty answer: a required question is then named on this card.
-      await settledInput(tracked, { answers: customText ? { [cf || q.id]: [customText] } : {} }, 'answered', customText || undefined);
-      return;
-    }
-
-    if (kind === 'input_form' && targetId) {
-      const tracked = this.inputCards.get(targetId);
-      if (!tracked || tracked.closed) {
-        await goneInput();
-        return;
-      }
-      const picks = formPicks(tracked.questions, action.formValue);
-      const answers = Object.assign({}, ...picks.map(pick => pick.values)) as Record<string, string[]>;
-      // An empty form is the manager's to judge too: a required question then reports back on this card.
-      await settledInput(tracked, { answers }, 'answered', picks.map(pick => pick.summary).filter(Boolean).join('；'));
-      return;
-    }
-
-    if (kind === 'input_cancel' && targetId) {
-      const tracked = this.inputCards.get(targetId);
-      if (!tracked || tracked.closed) {
-        await goneInput();
-        return;
-      }
-      await settledInput(tracked, { cancelled: true }, 'cancelled');
-      return;
-    }
+    const kind = typeof value.a === 'string' ? value.a : '';
 
     if (kind === 'stop' && typeof value.tid === 'string' && value.tid) {
-      this.markCardActionHandled(dedupKey);
+      this.cards.markActionHandled(dedupKey);
       try { await this.manager.cancelTurn(value.tid); this.forgetQueued(value.tid); } catch { /* already idle or removed */ }
       return;
     }
 
     if (kind === 'use_thread' && typeof value.tid === 'string' && value.tid) {
-      this.markCardActionHandled(dedupKey);
+      this.cards.markActionHandled(dedupKey);
       const liveId = this.liveThreadId(value.tid);
       if (liveId) {
         this.setActiveThreadId(liveId);
@@ -1900,23 +1430,6 @@ export class FeishuChat {
           );
         }
       }
-    }
-  }
-
-  private markCardActionHandled(key: string): void {
-    this.handledCardActions.set(key, this.now());
-    trimBoundedMap(this.handledCardActions);
-  }
-
-  private recordRecentlyClosed(messageId: string, kind: 'approval' | 'input', threadId: string, label: string): void {
-    this.recentlyClosed.set(messageId, { kind, threadId, label, at: this.now() });
-    trimBoundedMap(this.recentlyClosed, 200);
-  }
-
-  private pruneRecentlyClosed(): void {
-    const cutoff = this.now() - RECENT_CLOSED_TTL_MS;
-    for (const [id, entry] of this.recentlyClosed) {
-      if (entry.at < cutoff) this.recentlyClosed.delete(id);
     }
   }
 
@@ -2270,58 +1783,16 @@ export class FeishuChat {
   }
 
   private closeTurnPendingCards(threadId: string, turnId: string): void {
-    for (const tracked of [...this.approvalCards.values()]) {
+    for (const tracked of [...this.cards.approvals.values()]) {
       if (tracked.threadId === threadId && tracked.turnId === turnId && !tracked.closed) {
-        this.closeTrackedApproval(tracked, 'ended');
+        this.cards.closeTrackedApproval(tracked, 'ended');
       }
     }
-    for (const tracked of [...this.inputCards.values()]) {
+    for (const tracked of [...this.cards.inputs.values()]) {
       if (tracked.threadId === threadId && tracked.turnId === turnId && !tracked.closed) {
-        this.closeTrackedInput(tracked, 'ended');
+        this.cards.closeTrackedInput(tracked, 'ended');
       }
     }
-  }
-
-  private closeTrackedApproval(tracked: TrackedApprovalCard, outcome: 'web' | 'ended', chosenLabel?: string): void {
-    if (tracked.closed) return;
-    tracked.closed = true;
-    this.approvalCards.delete(tracked.approvalId);
-    if (tracked.resolvedLocally) return;
-    const label = outcome === 'ended' ? '已结束' : '已在网页端处理';
-    void tracked.sending.catch(() => undefined).then(async () => {
-      if (this.stopped || !tracked.cardMessageId) return;
-      this.cardIndex.delete(tracked.cardMessageId);
-      this.recordRecentlyClosed(tracked.cardMessageId, 'approval', tracked.threadId, label);
-      const rendered = buildResolvedApprovalCard({
-        threadTitle: tracked.threadTitle,
-        title: tracked.title,
-        outcome,
-        chosenLabel,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
-      });
-      await this.updateCard(tracked.cardMessageId, rendered);
-    });
-  }
-
-  private closeTrackedInput(tracked: TrackedInputCard, outcome: 'web' | 'ended', answerSummary?: string): void {
-    if (tracked.closed) return;
-    tracked.closed = true;
-    this.inputCards.delete(tracked.inputId);
-    if (tracked.resolvedLocally) return;
-    const label = outcome === 'ended' ? '已结束' : '已在网页端处理';
-    void tracked.sending.catch(() => undefined).then(async () => {
-      if (this.stopped || !tracked.cardMessageId) return;
-      this.cardIndex.delete(tracked.cardMessageId);
-      this.recordRecentlyClosed(tracked.cardMessageId, 'input', tracked.threadId, label);
-      const rendered = buildResolvedInputCard({
-        threadTitle: tracked.threadTitle,
-        title: tracked.title,
-        outcome,
-        answerSummary,
-        threadUrl: this.threadUrl(tracked.threadId) ?? undefined,
-      });
-      await this.updateCard(tracked.cardMessageId, rendered);
-    });
   }
 
   private onEvent(ev: StoredEvent): void {
@@ -2351,14 +1822,14 @@ export class FeishuChat {
 
     if (ev.type === 'approval.resolved') {
       const approvalId = String(ev.data.approvalId ?? '');
-      const tracked = this.approvalCards.get(approvalId);
+      const tracked = this.cards.approvals.get(approvalId);
       if (tracked && !tracked.resolvedLocally) {
         const decision = object(ev.data.decision);
         const opt = typeof decision.optionId === 'string'
           ? tracked.options.find(o => o.optionId === decision.optionId)
           : undefined;
         const outcome = decision.cancelled ? 'ended' : 'web';
-        this.closeTrackedApproval(tracked, outcome, opt ? approvalOptionLabel(opt) : undefined);
+        this.cards.closeTrackedApproval(tracked, outcome, opt ? approvalOptionLabel(opt) : undefined);
       }
       const prog = ev.turnId ? this.progress.get(ev.turnId) : undefined;
       if (prog && !prog.ended && prog.phase === 'waiting') {
@@ -2370,10 +1841,10 @@ export class FeishuChat {
 
     if (ev.type === 'input.resolved') {
       const inputId = String(ev.data.inputId ?? '');
-      const tracked = this.inputCards.get(inputId);
+      const tracked = this.cards.inputs.get(inputId);
       if (tracked && !tracked.resolvedLocally) {
         const outcome = ev.data.reason === 'ended' ? 'ended' : 'web';
-        this.closeTrackedInput(tracked, outcome);
+        this.cards.closeTrackedInput(tracked, outcome);
       }
       const prog = ev.turnId ? this.progress.get(ev.turnId) : undefined;
       if (prog && !prog.ended && prog.phase === 'waiting') {
@@ -2471,12 +1942,12 @@ export class FeishuChat {
         closed: false,
         at: this.now(),
       };
-      if (approvalId) this.approvalCards.set(approvalId, tracked);
+      if (approvalId) this.cards.approvals.set(approvalId, tracked);
 
       tracked.sending = this.replyCard(target, rendered, `${threadId}:${ev.seq}`, threadId, title).then(sentId => {
         if (sentId) {
           tracked.cardMessageId = sentId;
-          if (!tracked.closed && approvalId) this.cardIndex.set(sentId, { kind: 'approval', id: approvalId });
+          if (!tracked.closed && approvalId) this.cards.bindCardMessage(sentId, 'approval', approvalId);
         } else {
           this.options.onCarryFailed?.(ev);
         }
@@ -2530,12 +2001,12 @@ export class FeishuChat {
         closed: false,
         at: this.now(),
       };
-      if (inputId) this.inputCards.set(inputId, tracked);
+      if (inputId) this.cards.inputs.set(inputId, tracked);
 
       tracked.sending = this.replyCard(target, rendered, `${threadId}:${ev.seq}`, threadId, title).then(sentId => {
         if (sentId) {
           tracked.cardMessageId = sentId;
-          if (!tracked.closed && inputId) this.cardIndex.set(sentId, { kind: 'input', id: inputId });
+          if (!tracked.closed && inputId) this.cards.bindCardMessage(sentId, 'input', inputId);
         } else {
           this.options.onCarryFailed?.(ev);
         }
@@ -2660,7 +2131,7 @@ export class FeishuChat {
   ): Promise<string | null> {
     const record = this.record(key, 'out', threadId, title, 'failed');
     const idempotency = createHash('sha1').update(key).digest('hex').slice(0, 40);
-    let lastKind: RunErrorKind = 'cli_failed';
+    let lastKind: LarkCliErrorKind = 'cli_failed';
 
     for (let attempt = 0; attempt < 3 && !this.stopped; attempt++) {
       try {
@@ -2771,6 +2242,7 @@ export class FeishuChat {
     this.stopped = true;
     this.off();
     this.stopConsumer();
+    this.cards.clear();
     for (const prog of this.progress.values()) this.stopProgressTimers(prog);
     this.progress.clear();
     this.setupChild?.kill('SIGTERM'); this.setupChild = null;

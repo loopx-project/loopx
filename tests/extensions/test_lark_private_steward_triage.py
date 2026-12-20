@@ -17,7 +17,7 @@ import pytest
 from test_native_steward_private import finish, steward as steward
 
 from loopx.capabilities.native_chat import steward_triage
-from loopx.chat_action_store import ActionConflictError
+from loopx.control_plane.collaboration.action_store import ActionConflictError
 from loopx.extensions.lark import private_steward_triage
 from loopx.extensions.lark.conversation_identity import identity_ref
 from loopx.extensions.lark.goal_topic_runtime import stream_lark_goal_topic_profile
@@ -440,7 +440,7 @@ def test_chat_callback_service_preserves_operation_owner_and_private_session(ste
     import test_lark_goal_channel_operation as operation_fixture
     from datetime import datetime, timezone
     from loopx.capabilities.native_chat.project_context import coordination_runtime_root
-    from loopx.extensions.lark import goal_channel_operation, goal_topic_runtime, goal_topic_runtime_service
+    from loopx.extensions.lark import goal_channel_operation, goal_topic_runtime
 
     store, runtime, provider, transport, binding, capture, _ = steward
     profile = "steward-app"
@@ -514,8 +514,7 @@ def test_chat_callback_service_preserves_operation_owner_and_private_session(ste
         return {"ok": True}
 
     monkeypatch.setattr(goal_topic_runtime, "stream_lark_goal_topic_profile", stream)
-    monkeypatch.setattr(goal_topic_runtime_service, "try_exclusive_file_lock",
-                        lambda path, **kwargs: try_exclusive_file_lock(tmp_path / "consumer-locks" / path.name, **kwargs))
+    monkeypatch.setenv("LOOPX_LARK_EVENT_BUS_LEASE_DIR", str(tmp_path / "consumer-locks"))
     service = LarkGoalTopicRuntimeService(
         snapshot_provider=lambda: {"private_profiles": {
             name: config for name, config in transport.profiles().items() if name == profile
@@ -681,8 +680,9 @@ def test_private_callback_recovers_without_restarting_messages(steward, monkeypa
     ready_key = profile, app_id
     app_lease = hashlib.sha256(app_id.encode()).hexdigest()[:32]
     lock_path = workspace.parent / "lark-consumers" / app_lease
-    profiles = transport.profiles()
-    snapshot = {"private_profiles": profiles}
+    monkeypatch.setenv("LOOPX_LARK_EVENT_BUS_LEASE_DIR", str(lock_path.parent))
+    # This fixture provides one message pipe, for the Steward App only.
+    snapshot = {"private_profiles": {profile: transport.profiles()[profile]}}
     if shared_app:
         targets_path = workspace / "targets.json"
         binding_path = workspace / "group-binding.json"
@@ -766,16 +766,12 @@ def test_private_callback_recovers_without_restarting_messages(steward, monkeypa
         assert "Decide whether to accept the prepared report" in json.dumps(card, ensure_ascii=False)
         assert "全部正常" not in json.dumps(card, ensure_ascii=False)
 
-    def isolate_consumer_lock(path, **kwargs):
-        assert path.name == app_lease
-        return try_exclusive_file_lock(lock_path, **kwargs)
-
     monkeypatch.setattr(goal_topic_runtime, "_default_process_factory", start)
-    monkeypatch.setattr("loopx.extensions.lark.goal_topic_runtime_service.try_exclusive_file_lock", isolate_consumer_lock)
     service.start()
     with closing(service):
         messages.ready()
         assert failed_spawn.wait(5)
+        assert lock_path.with_suffix(".lock").is_file()
         eventually(lambda: callback_error() == "lark_review_callback_source_start_failed")
         rejected = callbacks.get(timeout=5)
         rejected.emit({"ok": False, "error": {

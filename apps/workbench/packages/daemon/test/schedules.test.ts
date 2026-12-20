@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { AgentAdapter, AgentSession, TurnInput, TurnHooks } from '../src/adapters/types.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { Scheduler } from '../src/scheduler.js';
@@ -179,6 +180,206 @@ after(async () => {
     rmSync(workroot, { recursive: true, force: true });
   }
 });
+
+
+test('only ordinary conversations accept timers, even across binding changes, manual runs and catch-up', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loop-schedule-cutover-'));
+  const hub = await openHub(dir, stubAdapter);
+  t.after(async () => { await hub.closeHub(); rmSync(dir, { recursive: true, force: true }); });
+  const { manager, scheduler, store } = hub;
+  const loop = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const ordinary = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const input = { ...scheduleBody, mode: 'same', threadId: loop.id, enabled: false, catchUp: true };
+  const legacy = await scheduler.create(input);
+  const manual = await scheduler.create(input);
+  const future = await scheduler.create(input);
+  const sibling = await scheduler.create({ ...input, threadId: ordinary.id });
+  const fresh = await scheduler.create({ ...input, mode: 'new', threadId: null });
+  const service = new LoopxService({ dataDir: dir, adapters: new Map([['stub', stubAdapter]]), dirs: manager.dirs });
+  manager.loopx = service;
+  service.attach(manager);
+  const binding = { goalId: 'g-demo', goalAgentId: 'stub', managedAgentId: 'member', goalInstanceId: 'a',
+    workspace: workroot, permission: 'read_only' as const, basis: 'workbench' as const, source: 'launch' as const };
+  service.bindings.set(loop.id, binding);
+  const post = await hub.api('/api/schedules', { method: 'POST', body: JSON.stringify(input) });
+  assert.equal(post.status, 409, 'even disabled Loop timers are invalid');
+  await assert.rejects(scheduler.update(sibling.id, { threadId: loop.id }), /普通对话/);
+  assert.equal((await scheduler.runNow(manual.id)).status, 'skipped');
+  assert.ok(!store.getSchedule(manual.id));
+  service.bindings.set(loop.id, { ...binding, managedLaunch: { sessionId: 'a'.repeat(32), confirmed: true } });
+  store.updateSchedule(legacy.id, { enabled: true, lastFiredAt: '2025-01-01T00:00:00Z' });
+  scheduler.dispose();
+  scheduler.start();
+  await scheduler.tick();
+  assert.ok(!store.getSchedule(legacy.id));
+  assert.ok(!store.getSchedule(future.id));
+  assert.deepEqual(store.listSchedules().map(s => s.id).sort(), [sibling.id, fresh.id].sort());
+  assert.equal(store.listEvents(loop.id).some(e => e.type === 'turn.started'), false);
+  assert.ok(service.binding(loop.id)?.managedLaunch?.confirmed);
+});
+
+async function bindMonthly(t: TestContext, threadId: string) {
+  const schedule = await createSchedule({ ...scheduleBody, mode: 'same', threadId, cron: '0 9 1 * *', timezone: 'UTC' });
+  t.after(() => scheduler.remove(schedule.id));
+  return schedule;
+}
+
+function enableAutoArchive(t: TestContext) {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-01-02T09:00:00Z') });
+  const settings = manager.generalSettings();
+  manager.saveGeneralSettings({ ...settings, autoArchiveDays: 7 });
+  t.after(() => { manager.saveGeneralSettings(settings); });
+  return () => t.mock.timers.setTime(Date.parse('2026-01-10T09:00:00Z'));
+}
+
+async function tickMonthly(t: TestContext, schedule: ScheduleJson, at: string) {
+  const ended = deferred();
+  const unsubscribe = manager.subscribe(e => {
+    if (e.threadId === schedule.threadId && (e.type === 'turn.done' || e.type === 'turn.error')) ended.resolve();
+  });
+  try {
+    t.mock.timers.setTime(Date.parse(at));
+    await scheduler.tick();
+    if (store.runningScheduleRun(schedule.id)) await ended.promise;
+    return await runsOf(schedule.id);
+  } finally {
+    unsubscribe();
+  }
+}
+
+test('schedules: auto archive keeps the same thread for the next monthly fire', { timeout: 5000 }, async t => {
+  const advanceToSweep = enableAutoArchive(t);
+  const { id } = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const schedule = await bindMonthly(t, id);
+  assert.equal(schedule.enabled, true);
+  const thread = manager.getThread(id);
+  assert.deepEqual([thread.status, thread.unread, thread.pinned, thread.doneAt], ['idle', false, false, null]);
+  const other = await manager.createThread({ agent: 'stub', cwd: workroot });
+
+  advanceToSweep();
+  await scheduler.tick();
+  assert.ok(manager.getThread(other.id).archivedAt, 'the sweep ran before the next fire');
+  const archived = manager.getThread(id).archivedAt;
+  assert.deepEqual(await runsOf(schedule.id), []);
+
+  const started = t.mock.method(stubAdapter, 'start');
+  const runs = await tickMonthly(t, schedule, '2026-02-01T09:00:00Z');
+  assert.deepEqual({ archived, starts: started.mock.callCount(), statuses: runs.map(r => r.status) },
+    { archived: null, starts: 1, statuses: ['done'] });
+  assert.equal(runs[0].threadId, id);
+  const starts = store.listEventsOfType(id, 'turn.started');
+  assert.equal(starts.length, 1);
+  const [turn] = starts;
+  assert.ok(turn?.turnId);
+  assert.deepEqual(store.listEventsOfType(id, 'turn.done').map(e => e.turnId), [turn.turnId]);
+  assert.equal(store.findScheduleRunByTurn(turn.turnId)?.id, runs[0].id);
+  assert.equal(store.getSchedule(schedule.id)?.runCount, 1);
+});
+
+test('schedules: auto archive keeps a read failure available for the next monthly fire', { timeout: 5000 }, async t => {
+  enableAutoArchive(t);
+  const session = stubSession();
+  const prompt = t.mock.method(session, 'prompt');
+  prompt.mock.mockImplementationOnce(async () => ({ stopReason: 'error', error: 'temporary failure' }));
+  t.mock.method(stubAdapter, 'start', async () => session);
+  const { id } = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const schedule = await bindMonthly(t, id);
+  const [failed] = await tickMonthly(t, schedule, '2026-02-01T09:00:00Z');
+  assert.equal(failed.status, 'error');
+  assert.equal(failed.threadId, id);
+  assert.equal(manager.getThread(id).unread, true);
+  const read = await api(`/api/threads/${id}`, { method: 'PATCH', body: JSON.stringify({ unread: false }) });
+  assert.equal(read.status, 200);
+  const thread = manager.getThread(id);
+  assert.deepEqual([thread.status, thread.unread, thread.doneAt], ['error', false, null]);
+  assert.equal(store.getSchedule(schedule.id)?.enabled, true);
+
+  const other = await manager.createThread({ agent: 'stub', cwd: workroot });
+  t.mock.timers.setTime(Date.parse('2026-02-09T09:00:00Z'));
+  await scheduler.tick();
+  assert.ok(manager.getThread(other.id).archivedAt);
+  const archived = manager.getThread(id).archivedAt;
+  const runs = await tickMonthly(t, schedule, '2026-03-01T09:00:00Z');
+  assert.deepEqual({ archived, prompts: prompt.mock.callCount(), statuses: runs.map(r => r.status) },
+    { archived: null, prompts: 2, statuses: ['done', 'error'] });
+  assert.equal(runs[1].id, failed.id);
+  assert.equal(runs[0].threadId, id);
+  const completed = store.listEventsOfType(id, 'turn.done');
+  assert.equal(completed.length, 1);
+  assert.ok(completed[0].turnId);
+  assert.equal(store.findScheduleRunByTurn(completed[0].turnId)?.id, runs[0].id);
+  assert.equal(store.getSchedule(schedule.id)?.runCount, 2);
+});
+
+for (const action of ['manual archive', 'new binding']) {
+  test(`schedules: auto archive counts only its own writes after a ${action} during close`, { timeout: 5000 }, async t => {
+    const advanceToSweep = enableAutoArchive(t);
+    const archive = holdArchive(t);
+    const { id } = await manager.createThread({ agent: 'stub', cwd: workroot });
+    const ended = deferred();
+    t.after(manager.subscribe(e => { if (e.threadId === id && e.type === 'turn.done') ended.resolve(); }));
+    await manager.startTurn(id, { text: 'open a session' });
+    await ended.promise;
+    await manager.updateThread(id, { unread: false });
+    const other = await manager.createThread({ agent: 'stub', cwd: workroot });
+    advanceToSweep();
+    const sweep = manager.autoArchiveOldThreads();
+    await archive.closing;
+    if (action === 'new binding') {
+      await bindMonthly(t, id);
+    } else {
+      await manager.updateThread(id, { archived: true });
+    }
+    archive.release();
+    assert.equal(await sweep, 1);
+    assert.ok(manager.getThread(other.id).archivedAt);
+    assert.equal(!!manager.getThread(id).archivedAt, action === 'manual archive');
+  });
+}
+
+test('schedules: auto archive respects explicit closure and ignores inactive bindings', async t => {
+  const advanceToSweep = enableAutoArchive(t);
+  const bind = async () => {
+    const { id } = await manager.createThread({ agent: 'stub', cwd: workroot });
+    const schedule = await bindMonthly(t, id);
+    return { id, scheduleId: schedule.id };
+  };
+  const manual = await bind(), done = await bind(), moved = await bind(), active = await bind();
+  await manager.updateThread(manual.id, { archived: true });
+  assert.ok(manager.getThread(manual.id).archivedAt);
+  await manager.updateThread(done.id, { done: true });
+  await scheduler.update(moved.scheduleId, { threadId: active.id });
+  await scheduler.update(active.scheduleId, { enabled: false });
+
+  advanceToSweep();
+  await manager.autoArchiveOldThreads();
+  assert.ok(manager.getThread(done.id).archivedAt);
+  assert.ok(manager.getThread(moved.id).archivedAt);
+  assert.equal(manager.getThread(active.id).archivedAt, null, 'one remaining active binding is enough');
+});
+
+for (const { reason, patch, keep } of [
+  { reason: 'disabled', patch: { enabled: false }, keep: false },
+  { reason: 'deadline reached', patch: { endAt: '2026-01-10T09:00:00.000Z' }, keep: false },
+  { reason: 'max runs reached', patch: { runCount: 1, maxRuns: 1 }, keep: false },
+  { reason: 'invalid cron', patch: { cron: 'invalid' }, keep: false },
+  { reason: 'invalid timezone', patch: { timezone: 'Invalid/Zone' }, keep: false },
+  { reason: 'missing agent', patch: { agent: 'gone' }, keep: false },
+  { reason: 'February 30', patch: { cron: '0 0 30 2 *' }, keep: false },
+  { reason: 'leap day beyond the preview window', patch: { cron: '0 0 29 2 *' }, keep: true },
+  { reason: 'Fridays in February still match', patch: { cron: '0 0 30 2 fri' }, keep: true },
+]) {
+  test(`schedules: auto archive checks the stored binding (${reason})`, async t => {
+    const advanceToSweep = enableAutoArchive(t);
+    const { id } = await manager.createThread({ agent: 'stub', cwd: workroot });
+    const schedule = await bindMonthly(t, id);
+    // Exercise cleanup before another tick has disabled stale rows.
+    store.updateSchedule(schedule.id, patch);
+    advanceToSweep();
+    await manager.autoArchiveOldThreads();
+    assert.equal(manager.getThread(id).archivedAt === null, keep);
+  });
+}
 
 test('schedules: create, list, preview; the page shows words and next runs', async () => {
   const created = await createSchedule(scheduleBody);
@@ -404,7 +605,7 @@ function holdArchive(t: TestContext) {
     async close() { closing.resolve(); await closed.promise; },
   }));
   const updates = t.mock.method(manager, 'updateThread');
-  return { closing: closing.promise, async finish(threadId: string) {
+  return { closing: closing.promise, release: closed.resolve, async finish(threadId: string) {
     closed.resolve();
     const archive = updates.mock.calls.find(c => c.arguments[0] === threadId && c.arguments[1].archived);
     assert.ok(archive);

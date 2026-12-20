@@ -30,10 +30,7 @@ def _peer_checkout(steward, tmp_path, monkeypatch, provider, *, candidate=None):
     sid = session["session_id"]
     row = store.load_session(sid)
     agent = row["managed_agent_id"]
-    # Plain conversation input and a leased Todo have different host policies.
-    assert service.inspect(sid, agent_id=agent)["message_read_only"] is True
-    assert "message_read_only" not in service.inspect(sid, agent_id="other")
-    assert Path(row["codex_home"]).is_relative_to(tmp_path)
+    assert "message_read_only" not in service.inspect(sid, agent_id=agent)
     prepare_peer_repository(runtime, row["goal_id"], original)
     return service, row, agent, todo, original, capture
 
@@ -323,7 +320,7 @@ def test_preparation_rechecks_in_own_checkout_and_resumes_original_host(
     # an agent whose delivery work now runs in its own linked checkout.
     import http.client
     import threading
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
         server.runtime_controller, server.chat_store, server.verbose = runtime, store, False

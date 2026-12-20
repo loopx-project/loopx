@@ -364,6 +364,14 @@ def test_replan_guidance_survives_cli_and_host_compaction_without_new_authority(
     # Legacy callers without a capture keep their complete source guidance.
     # Transport equality, not dated wording, is the invariant here.
     assert guidance and all(isinstance(item, str) and item for item in guidance)
+    advice = " ".join(guidance)
+    assert "capability list --outcomes" in advice
+    assert "agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>" in advice
+    assert "configure-goal" not in advice
+    assert "capability show <id>" in advice
+    assert "capability inspect --goal-id <goal> --setting <setting-id> --format json" in advice
+    assert "--capability-candidate-json" not in advice
+    assert "capability invoke" not in advice
     compact = compact_quota_should_run_cli_payload(source)
     envelope = build_turn_envelope(source)
     for packet in (compact, envelope):

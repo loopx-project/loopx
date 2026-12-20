@@ -1704,6 +1704,11 @@ export class Store {
     return rows.map((r) => r.thread_id);
   }
 
+  threadTodoIds(threadId: string): string[] {
+    const rows = this.db.prepare('SELECT todo_id FROM todo_threads WHERE thread_id = ? ORDER BY linked_at DESC, rowid DESC').all(threadId) as Array<{ todo_id: string }>;
+    return rows.map((r) => r.todo_id);
+  }
+
   linkTodoThread(todoId: string, threadId: string): void {
     this.db.prepare('INSERT INTO todo_threads (todo_id, thread_id, linked_at) VALUES (?, ?, ?) ON CONFLICT(todo_id, thread_id) DO UPDATE SET linked_at = excluded.linked_at').run(todoId, threadId, new Date().toISOString());
   }
@@ -2152,6 +2157,11 @@ export class Store {
 
   hasBoundSchedule(threadId: string): boolean {
     return !!this.db.prepare("SELECT 1 FROM schedules WHERE mode = 'same' AND thread_id = ? LIMIT 1").get(threadId);
+  }
+
+  enabledBoundSchedules(threadId: string): ScheduleRecord[] {
+    const rows = this.db.prepare("SELECT * FROM schedules WHERE mode = 'same' AND thread_id = ? AND enabled = 1").all(threadId);
+    return (rows as unknown as ScheduleRow[]).map(toSchedule);
   }
 
   getSchedule(id: string): ScheduleRecord | null {

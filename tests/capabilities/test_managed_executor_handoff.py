@@ -33,13 +33,17 @@ def _source(steward, tmp_path, monkeypatch, provider):
 
     def post(**kw):
         row = store.load_session(sid)
-        handler._read_json = lambda: {
+        body = {
             "goal_id": row["goal_id"], "managed_agent_id": agent, "goal_instance_id": row.get("goal_instance_id"),
             "if_session_updated_at": row["updated_at"], "from_executor": "codex", "executor": "agy-cli",
             "agent_model_id": "gemini-4-carbon", "agent_reasoning_effort": "high", "confirm_unrestricted": True,
             "if_permission_mode": "unrestricted_explicit",
             **kw,
         }
+        if "permission_only" in kw:
+            body.pop("agent_model_id")
+            body.pop("agent_reasoning_effort")
+        handler._read_json = lambda: body
         responses = []
         handler._send_json = lambda value: responses.append((200, value))
         handler._send_error = lambda message, status, **_: responses.append((status, message))
@@ -148,6 +152,74 @@ def test_handoff_keeps_source_on_unavailable_target_or_a_competing_request(stewa
     assert post()[0] == 409 and len(client.opens) == 2
 
 
+def test_failed_replan_projection_keeps_the_original_managed_receiver(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    source = runtime._ensure_adapter(before, work_dir=observed_worktree(store, before), objective="Review")
+    before = store.load_session(sid)
+    original = codec.project_replan_semantics
+
+    def unavailable(request):
+        if request.get("operation") == "executor_handoff":
+            raise RuntimeError("projection unavailable")
+        return original(request)
+
+    with monkeypatch.context() as local:
+        local.setattr(codec, "project_replan_semantics", unavailable)
+        assert post()[0] == 503
+    assert store.load_session(sid) == before and runtime.adapters[sid] is source
+    assert not client.live_sessions and not client.prompts
+    assert post()[0] == 200
+    assert store.load_session(sid)["upstream_thread_id"] != before["upstream_thread_id"]
+
+
+def test_managed_cutover_rejects_a_changed_ledger_before_publication(steward, tmp_path, monkeypatch):
+    from loopx.capabilities.native_chat.steward_commands import native_goal_source
+    from loopx.control_plane.turn_driver.session_recovery import observe_turn_executor_activity
+    from loopx.control_plane.work_items import replan_semantics_codec as codec
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    _, root = native_goal_source(runtime, before["goal_id"])
+    original = codec.project_replan_semantics
+
+    def competing_turn(request):
+        planned = original(request)
+        if request.get("event") == "cutover":
+            observe_turn_executor_activity(root, goal_id=before["goal_id"], agent_id=before["managed_agent_id"],
+                                           host="codex-app-server", turn_committed=True)
+        return planned
+
+    with monkeypatch.context() as local:
+        local.setattr(codec, "project_replan_semantics", competing_turn)
+        assert post()[0] == 409
+    assert not client.live_sessions and store.load_session(sid) == before
+    assert post()[0] == 200
+
+
+def test_ledger_io_failure_after_publication_keeps_the_new_adapter(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver import session_recovery
+
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    original = store.load_session(sid)
+
+    def fail_write(*args):
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(session_recovery, "_write_handoff_ledger", fail_write)
+    assert post()[0] == 503
+    saved = store.load_session(sid)
+    assert saved["upstream_thread_id"] != original["upstream_thread_id"]
+    assert runtime.adapters[sid].upstream_thread_id == saved["upstream_thread_id"]
+    assert client.live_sessions and not client.prompts
+    assert post()[0] == 409 and len(client.opens) == 1
+
+
 @pytest.mark.parametrize("executor", ["codex", "pi", "opencode"])
 def test_change_executor_again_without_another_conversation(steward, tmp_path, monkeypatch, executor):
     store, runtime, *_ = steward
@@ -178,7 +250,7 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
     assert second.get("continue_goal") == original.get("continue_goal")
     assert [row["thread_id"] for row in second["upstream_context_history"]] == [
         original["upstream_thread_id"], first["upstream_thread_id"]]
-    assert ("managed_permission" in result["session"]) == (executor != "codex")
+    assert result["session"]["managed_permission"]["required_mode"] == config["if_permission_mode"]
     assert observed_worktree(store, second) == checkout
     assert service.inspect(sid, agent_id=second["managed_agent_id"])["available"] is True
     assert not client.prompts
@@ -192,7 +264,7 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
 @pytest.mark.parametrize(("provider", "failure"), [
     ("file", "lock_acquire_timeout"), ("sqlite", "quota_canonical_source_changed"),
     ("file", "interrupted"), ("sqlite", "interrupted"), ("sqlite", "unbound"),
-    ("file", "receiver"), ("sqlite", "receiver"),
+    ("file", "receiver"), ("sqlite", "receiver"), ("file", "both_before"), ("sqlite", "both_before"),
 ])
 def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, provider, failure):
     from threading import Event
@@ -237,12 +309,15 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
             return {"message": "{}"}
 
     retry_receiver = failure == "receiver"
+    both_before = failure == "both_before"
+    if both_before:
+        failure = "unbound"
     if retry_receiver:
         failure = "interrupted"
     with monkeypatch.context() as start:
         if failure in {"interrupted", "unbound"}:
             start.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
-            minutes = 1442 if retry_receiver else 721
+            minutes = 1442 if retry_receiver or both_before else 721
             start.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - minutes * 60 * 10**9))
         else:
             start.setattr(turn, "handle_turn_command", denied)
@@ -260,6 +335,18 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **k: True)
     if failure == "interrupted":
         assert prior["response"] is None and not check(operation, prior)
+    if both_before:
+        # Both selectors ran before cutover. Repeating a wake on that same
+        # executor cannot create another slot.
+        with monkeypatch.context() as second:
+            second.setattr(CodexAppServerAdapter, "start_native_task_turn", select)
+            second.setattr(turn_cadence, "time", SimpleNamespace(time_ns=lambda: time.time_ns() - 721 * 60 * 10**9))
+            clear_steward_monitor_check_hints(runtime, sid)
+            intermediate, = pump_managed_session_monitors(runtime)
+            failed = finish(runtime, intermediate)
+        assert failed["client_turn_id"] == prior["client_turn_id"] + ".precommit-retry"
+        assert failed["response"]["native_loopx"]["agent_selection"]["todo_id"] is None
+        assert not check(operation + ".precommit-retry", failed)
     assert post()[0] == 200
     assert store.load_session(sid)["upstream_context_history"][-1]["agent_id"] == "codex"
     assert check(operation, prior)
@@ -279,6 +366,9 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
                 assert not check(operation, prior)
 
     suffix = ".precommit-retry"
+    if both_before:
+        assert check(operation + suffix, failed)
+        suffix += ".admission-retry"
     if retry_receiver:
         # An unbound observation on the new executor uses a real start.
         # Advance only the fixture clock, retaining the 12h interval.
@@ -324,3 +414,311 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
     assert retry is None and retained["turn_id"] == final["turn_id"]
     clear_steward_monitor_check_hints(runtime, sid)
     assert not pump_managed_session_monitors(runtime) and len(client.prompts) == 2 + retry_receiver
+
+
+def test_handoff_after_prior_native_work_triggers_core_replan_and_preserves_lane_separation(
+    steward, tmp_path, monkeypatch
+):
+    """After prior native work, handoff activates Core `executor_handoff_replan_required` and chat lane never suppresses native orientation."""
+    from loopx.capabilities.native_chat.managed_handoff import delivered_context, previous_context
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.turn_driver.session_recovery import pending_executor_handoff_replan_request
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    row = store.load_session(sid)
+    agent = row["managed_agent_id"]
+    configured = configure_goal(
+        registry_path=runtime.registry_path,
+        goal_id=row["goal_id"],
+        write_scope=["**"],
+        boundary_authority_scopes=["**"],
+        boundary_authority_source="goal_creation_review",
+        boundary_authority_decision_id="test-handoff-replan",
+        boundary_authority_recorded_at="2026-01-01T00:00:00Z",
+        execute=True,
+    )
+    assert configured["ok"], configured
+
+    # Simulate a completed native_loopx turn on the predecessor executor before cutover.
+    prior_turn = store.accept_managed_turn(
+        sid,
+        client_turn_id="managed.prior-work",
+        message="Advance work",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        loopx_request=service._request(sid, agent, "prior-work", todo),
+    ).turn
+    store.update_turn(
+        sid,
+        prior_turn["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:00Z",
+        response={"message": "Done step 1", "native_loopx": {"ok": True, "status": "committed"}},
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="agent", text="Completed prior step 1.", turn_id=prior_turn["turn_id"])
+
+    status, _ = post()
+    assert status == 200
+    moved = store.load_session(sid)
+    adapter = runtime.adapters[sid]
+
+    # Core ledger now holds an active `executor_handoff_replan_required` obligation.
+    pending = pending_executor_handoff_replan_request(
+        runtime.coordination_runtime_root,
+        goal_id=moved["goal_id"],
+        agent_id=agent,
+        unbound=True,
+    )
+    assert pending is not None and pending["agent_id"] == agent
+
+    # Interactive chat probe (`lane="chat"`) sees orientation once, and acknowledging `"chat"`
+    # MUST NOT suppress `"native_loopx"` orientation for the governed Turn lane!
+    chat_prompt = previous_context(
+        store, moved, adapter, "Hello in chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "Mandatory post-handoff checks before ordinary edits" in chat_prompt
+    delivered_context(adapter, lane="chat")
+    assert previous_context(
+        store, moved, adapter, "Second chat", lane="chat", runtime_root=runtime.coordination_runtime_root,
+    ) == "Second chat"
+    native_prompt = previous_context(
+        store, moved, adapter, "Governed turn", lane="native_loopx", runtime_root=runtime.coordination_runtime_root,
+    )
+    assert "Mandatory post-handoff checks before ordinary edits" in native_prompt
+
+
+def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unlock(
+    steward, tmp_path, monkeypatch
+):
+    """Unprompted OAR sessions rotate on `oar_resume_cwd_unlisted`; cross-executor `.precommit-retry` failure unlocks 1 `.admission-retry`."""
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.chat.session_open import _should_rotate_oar_resume_thread
+    from loopx.hosts.errors import CodexChatAgentError
+    from loopx.hosts.oar_client import OarHostError
+
+    store, runtime, *_ = steward
+    sid, _client, post, _service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    worktree = observed_worktree(store, moved)
+    assert worktree is not None
+
+    unlisted_exc = CodexChatAgentError("resume failed", error_code="provider_unavailable", gate=None)
+    unlisted_exc.__cause__ = OarHostError(
+        code="oar_resume_cwd_unlisted", message="session not listed yet", failure_kind="session_missing",
+    )
+    # Unprompted OAR thread rotates safely on unlisted resume.
+    assert _should_rotate_oar_resume_thread(unlisted_exc, store=store, session=moved, work_dir=worktree) is True
+
+    # Once a prompt turn has run on the current upstream_thread_id, unlisted refusal must NOT silently discard history.
+    t_ran, _ = store.create_queued_turn(sid, client_turn_id="chat-1", message="hi")
+    store.update_turn(
+        sid,
+        t_ran["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:01Z",
+        upstream_turn_id="oar-turn-1",
+        response={"message": "hello"},
+    )
+    assert _should_rotate_oar_resume_thread(
+        unlisted_exc, store=store, session=store.load_session(sid), work_dir=worktree,
+    ) is False
+
+    # Cross-executor `.precommit-retry` zero-write `host_failure` on prior host unlocks one `.admission-retry` slot.
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": moved["goal_id"],
+        "goal_instance_id": moved.get("goal_instance_id"),
+        "session_id": sid,
+        "agent_id": moved["managed_agent_id"],
+        "workspace_path": str(worktree),
+    }
+    base_token = "advancement.1111111111111111111111111111111111111111"
+    t0 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_token}",
+        message="advance",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "actor": actor,
+            "turn_instance_id": f"managed-session.{base_token}",
+            "todo_id": todo,
+            "work_kind": "native_turn",
+            "validation_command": None,
+        },
+    ).turn
+    store.update_turn(
+        sid,
+        t0["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:02Z",
+        response={
+            "message": "failed",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "scheduler_acknowledged": False,
+                    "quota_spent": False,
+                },
+            },
+        },
+    )
+    t1 = store.accept_managed_turn(
+        sid,
+        client_turn_id=f"managed.{base_token}.precommit-retry",
+        message="advance",
+        display_message="推进一次 LoopX 任务。",
+        origin="native_loopx",
+        loopx_execution=True,
+        automatic_continuation=True,
+        loopx_request={
+            "operation": "native_turn",
+            "host": "codex-app-server",
+            "actor": actor,
+            "turn_instance_id": f"managed-session.{base_token}.precommit-retry",
+            "todo_id": todo,
+            "work_kind": "native_turn",
+            "validation_command": None,
+        },
+    ).turn
+    store.update_turn(
+        sid,
+        t1["turn_id"],
+        status="completed",
+        completed_at="2026-12-19T00:00:03Z",
+        response={
+            "message": "failed",
+            "native_loopx": {
+                "ok": False,
+                "status": "failed",
+                "result_kind": "host_failure",
+                "effects": {
+                    "host_invoked": True,
+                    "state_written": False,
+                    "scheduler_acknowledged": False,
+                    "quota_spent": False,
+                },
+            },
+        },
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    t0_saved = store.load_turn(sid, t0["turn_id"])
+    next_slot, prev_turn = managed_retry.retry_candidate(
+        store, actor, base_token, t0_saved, lambda _key, _turn: True,
+    )
+    assert next_slot == f"{base_token}.precommit-retry.admission-retry"
+    assert prev_turn["turn_id"] == t1["turn_id"]
+
+
+def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch):
+    """After handoff, a retry of a selection must honor the same reset as the first attempt."""
+    from datetime import datetime, timezone
+
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    agent = store.load_session(sid)["managed_agent_id"]
+    store.update_session(sid, continue_goal=True)
+    choices = {todo: "advancement." + "a" * 40, "todo_other": "advancement." + "b" * 40}
+    slot = retry.choice_operation(choices)
+    op = slot + ".precommit-retry"
+    request = {**service._request(sid, agent, op, None), "advancement_choices": choices}
+    actor = request["actor"]
+    turn = store.accept_managed_turn(
+        sid, client_turn_id="managed." + op, message="advance", display_message="Advance",
+        origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
+    ).turn
+    completed = datetime(2026, 1, 15, 10, tzinfo=timezone.utc)
+    native = {
+        "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+        "effects": {"host_invoked": True, "state_written": False, "scheduler_acknowledged": False, "quota_spent": False},
+        "effects_scope": "current_invocation", "agent_selection": {"host_invoked": True, "todo_id": None},
+        "error_code": "quota_exhausted", "error": "Individual quota reached. Resets in 2h30m0s.",
+        "quota_reset_seconds": None,
+    }
+    store.update_turn(
+        sid, turn["turn_id"], status="completed", completed_at=completed.isoformat(),
+        started_at="2026-01-15T09:59:40Z", first_event_at="2026-01-15T09:59:42Z",
+        response={"native_loopx": native},
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    prior = store.turn_for_client(sid, "managed." + op)
+    probe = retry.quota_recovery_probe(service, actor, choices=choices)
+    due_ms = int(completed.timestamp() + 9000) * 1000
+    assert retry.quota_cooldown_due_ms(prior, quota_attempt=2) == due_ms
+    monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
+    assert probe(slot, op, prior) is None
+    for hint in (False, 0, -1, "unknown"):
+        invalid = {**native, "quota_reset_seconds": hint}
+        assert probe(slot, op, {**prior, "response": {"native_loopx": invalid}}) is None
+    assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
+    monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert probe(slot, op, prior) == slot + ".quota-retry.1"
+    for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
+        assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
+    assert probe(slot + ".progress.2", op, prior) is None
+    assert not client.prompts
+
+
+def test_idle_codex_permission_is_versioned_and_bound_to_original_member(steward, tmp_path, monkeypatch):
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store = steward[0]
+    before = store.load_session(sid)
+    request = dict(executor="codex", permission_only=True)
+    for invalid in ({"confirm_unrestricted": False}, {"confirm_unrestricted": 1}, {"managed_agent_id": "peer"},
+                    {"if_session_updated_at": "old"}, {"subscription_slot": "a"}, {"if_permission_mode": "unknown"}):
+        assert post(**request, **invalid)[0] in {400, 409}
+        assert store.load_session(sid) == before
+    for mode in ("unrestricted_explicit", "read_only", "workspace_write"):
+        code, result = post(**request, if_permission_mode=mode, confirm_unrestricted=mode == "unrestricted_explicit")
+        assert code == 200, result
+        assert result["session"]["managed_permission"] == {"required_mode": mode, "adapter_mode": None}
+        after = store.load_session(sid)
+        assert after == {**before, "updated_at": after["updated_at"], "managed_permission_mode": mode}
+        assert after["updated_at"] != before["updated_at"]
+        assert post(**request, if_session_updated_at=before["updated_at"])[0] == 409
+    assert not client.opens
+    with pytest.raises(ValueError, match="unsupported chat session fields"):
+        store.update_session(sid, managed_permission_mode="unrestricted_explicit")
+
+
+def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_members(tmp_path):
+    from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path)
+    args = dict(goal_id="demo", agent_id="codex", adapter_kind="codex_app_server", upstream_mode="chat")
+    member = dict(channel_id="agent.writer", managed_agent_id="writer", managed_workspace_path=str(tmp_path))
+    before = store.create_session(**args, **member, upstream_thread_id="before")
+    assert before["managed_permission_mode"] == "workspace_write"
+    config = {"schema_version": "managed_loop_defaults_v1", "permission_mode": "unrestricted_explicit",
+              "confirm_unrestricted": False}
+    options = dict(runtime_root=tmp_path, registry=build_builtin_machine_configuration_registry(),
+                   configuration={"schema_version": "loopx_machine_configuration_v0", "namespaces": {"managed_loop": config}})
+    with pytest.raises(ValueError):
+        configure_machine_configuration(**options)
+    config["confirm_unrestricted"] = True
+    config["all_supported_executors"] = "true"
+    with pytest.raises(ValueError):
+        configure_machine_configuration(**options)
+    config["all_supported_executors"] = True
+    plan = configure_machine_configuration(**options)
+    configure_machine_configuration(**options, expected_plan_revision=plan["plan_revision"], execute=True)
+    assert store.load_session(before["session_id"])["managed_permission_mode"] == "workspace_write"
+    assert "managed_permission_mode" not in store.create_session(**args, upstream_thread_id="ordinary")
+    assert store.create_session(**args, **member, upstream_thread_id="after")["managed_permission_mode"] == "unrestricted_explicit"

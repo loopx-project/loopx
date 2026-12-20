@@ -32,6 +32,7 @@ from .ingress_queue import (
 )
 from .ingress_receipts import (
     create_ingress_receipt as _create_ingress_receipt,
+    has_delivered_live_steer as _has_delivered_live_steer,
     loopx_ingress as _loopx_ingress,
     steering_delivery_lock as _steering_delivery_lock,
     strict_ingress_receipt as _strict_ingress_receipt,
@@ -274,6 +275,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         origin: str = "external",
         external_agent_target: Mapping[str, object] | None = None,
         collaboration_request: Mapping[str, object] | None = None,
+        managed_instruction: Mapping[str, object] | None = None,
         validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one follow-up without replacing the active Turn."""
@@ -288,6 +290,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             origin=origin,
             external_agent_target=external_agent_target,
             collaboration_request=collaboration_request,
+            managed_instruction=managed_instruction,
             validate_session=validate_session,
             max_pending=as_int(SESSION_QUEUE_MAX_PENDING, 20),
             lock_fn=exclusive_file_lock,
@@ -354,3 +357,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     def loopx_ingress(self, session_id: str) -> list[dict[str, object]]:
         """Read the existing ingress ledger; no second queue or delivery truth."""
         return _loopx_ingress(self, session_id)
+
+    def has_delivered_live_steer(self, session_id: str, turn_id: str) -> bool:
+        """Return True when this Turn received a delivered live-steering ingress."""
+        return _has_delivered_live_steer(self, session_id, turn_id)

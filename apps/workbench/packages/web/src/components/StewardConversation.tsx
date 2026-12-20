@@ -10,7 +10,7 @@ import { LoopCycleIcon } from './LoopCycleIcon';
 import type { DraftNote } from './Composer';
 import { MessageMore, PointMessageMenu, SelectMessage, useMessageGestures, type MessageAction } from './MessageActions';
 import { SentNotes } from './NoteMarks';
-import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardLedgerSnapshot, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
+import type { Api, StewardLedgerItem, StewardLedgerPhase, StewardSessionFindHit, StewardSessionsFindResult, StewardSurfaceSnapshot } from '../api';
 import { editMemberMention, memberMentions, mentionAt } from '../mentions';
 import { IconCheck, IconClose, IconCopy, IconQuote, IconRead, IconSend, IconStop } from './icons';
 import {
@@ -20,7 +20,7 @@ import {
   StewardInlineCards,
   type EscalationResolvedReceipt,
 } from './StewardInlineCards';
-import { useStewardSurface, type StewardBoardLaneId, type StewardBoardModel } from '../loopx/steward-board';
+import { useStewardSurface } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
@@ -190,7 +190,6 @@ export function StewardConversation({
   deferSessionOpen = false,
   onOpened,
   api,
-  ledger,
   ledgerCapture = true,
   surface: controlledSurface,
   onRefreshSurface,
@@ -213,22 +212,15 @@ export function StewardConversation({
   deferSessionOpen?: boolean;
   onOpened?: () => void;
   api?: Api;
-  ledger?: StewardLedgerSnapshot | null;
   ledgerCapture?: boolean;
   surface?: StewardSurfaceSnapshot | null;
   onRefreshSurface?: () => void;
-  boardModel?: StewardBoardModel | null;
-  onOpenBoard?: (lane?: StewardBoardLaneId) => void;
-  boardOpen?: boolean;
   onPeekSession?: (target: StewardLedgerItem['jumpTarget'], title?: string) => void;
   waitingGoals?: StewardWaitingItem[];
   entities?: readonly EntityLinkItem[];
   onOpenEntity?: (target: EntityTarget) => void;
-  stewardGoalId?: string | null;
-  stewardMonitorCount?: number;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
-  onOpenGoalsOverview?: () => void;
   noteTargetKey?: string;
   note?: (DraftNote & { nonce: number }) | null;
   onNoteConsumed?: (id: string) => void;
@@ -450,16 +442,13 @@ export function StewardConversation({
       setError(t('loopx.goalSteward.unavailable'));
       return null;
     }
+    setCapabilities(null);
     setError(managerErrorText(cause, null));
+    if (cause instanceof ManagerError && cause.code === 'wrong_manager_session') return null;
     const failedAgent = (cause instanceof ManagerError && (cause.code === 'agent_endpoint_unavailable' || cause.code === 'manager_runtime_endpoint_unsupported'))
       ? parseUnavailableEndpoint(cause)?.agentId ?? null
       : null;
-    let caps: ManagerCapabilities | null = null;
-    try {
-      caps = await readManagerCapabilities(token, failedAgent, signal);
-    } catch {
-      return null;
-    }
+    const caps = await readManagerCapabilities(token, failedAgent, signal);
     if (signal?.aborted || !caps) return null;
     const autoTarget = !autoRecoveredRef.current
       ? selectUnconfiguredStewardAutoRecovery(cause, caps, selectedAgentRef.current)
@@ -467,7 +456,6 @@ export function StewardConversation({
     if (autoTarget) {
       autoRecoveredRef.current = true;
       setError(null);
-      setCapabilities(null);
       try {
         const opened = await openManagerSession(token, signal, autoTarget.agentId);
         if (signal?.aborted) return null;
@@ -1130,7 +1118,7 @@ export function StewardConversation({
             setSwitchingAgent('restore-profile');
             restoreTrustedOwnerProfile(token)
               .then(() => readManagerCapabilities(token, null))
-              .then(caps => { if (caps) setCapabilities(caps); })
+              .then(setCapabilities)
               .catch(cause => recordOpenFailure(cause))
               .finally(() => setSwitchingAgent(null));
           }}>{t('loopx.stewardRestoreTrustedOwner')}</button>
@@ -1621,6 +1609,7 @@ function defaultAgentLabel(agentId: string): string {
 function managerErrorText(cause: unknown, capabilities: ManagerCapabilities | null = null): string {
   if (cause instanceof ManagerError) {
     if (cause.status === 502 || cause.body.error === 'loopx_core_unavailable') return t('loopx.coreDown');
+    if (cause.code === 'wrong_manager_session') return t('loopx.stewardSessionUnavailable');
     if (cause.code === 'session_queue_full') return t('loopx.queueFull');
     if (cause.code === 'agent_endpoint_unavailable') {
       const parsed = parseUnavailableEndpoint(cause);

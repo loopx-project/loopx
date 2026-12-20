@@ -1016,7 +1016,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/chat_store.py::CHAT_SESSION_MODES",
+        "python": "loopx/chat/store.py::CHAT_SESSION_MODES",
         "typescript": "loopx/control_plane/collaboration/session_quota_fabric_contract.ts::SESSION_MODES"
       },
       "values": [
@@ -1024,8 +1024,8 @@
         "attached_host"
       ],
       "value_notes": {
-        "managed_runtime": "Default execution mode in loopx/chat_store.py when creating a LoopX-owned runtime session; preserved across governed session handover without implicit mode switching.",
-        "attached_host": "Explicitly bound execution mode when attaching an external host session with a non-empty host_surface in loopx/chat_store.py; preserved across governed session handover without implicit mode switching."
+        "managed_runtime": "Default execution mode in loopx/chat/store.py when creating a LoopX-owned runtime session; preserved across governed session handover without implicit mode switching.",
+        "attached_host": "Explicitly bound execution mode when attaching an external host session with a non-empty host_surface in loopx/chat/store.py; preserved across governed session handover without implicit mode switching."
       }
     },
     "session_fabric_ssh_connection_state": {

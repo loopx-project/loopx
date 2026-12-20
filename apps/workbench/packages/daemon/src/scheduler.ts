@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { AgentAdapter } from './adapters/types.js';
-import { countCronFires, cronMatches, describeCron, isValidTimezone, nextCron, parseCron, zonedParts, type CronFields } from './cron.js';
+import { countCronFires, cronMatches, describeCron, hasCalendarDate, isValidTimezone, nextCron, parseCron, zonedParts, type CronFields } from './cron.js';
 import type { StoredEvent } from './events.js';
 import { HttpError } from './errors.js';
 import { turnOutcome, type TurnEnd } from './lifecycle.js';
@@ -61,6 +61,31 @@ const minuteKey = (at: Date, tz?: string | null) => {
 };
 
 type ChangeListener = () => void;
+
+function scheduleExpired(schedule: ScheduleRecord, now: Date): boolean {
+  return schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
+    || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+}
+
+function scheduleConfig(s: ScheduleRecord, adapters: ReadonlyMap<string, AgentAdapter>) {
+  let fields: CronFields | null = null;
+  let problem: string | null = null;
+  try {
+    fields = parseCron(s.cron);
+  } catch (err) {
+    problem = err instanceof Error ? err.message : 'cron 表达式无效';
+  }
+  if (s.timezone && !isValidTimezone(s.timezone)) problem ??= '时区无效';
+  if (!adapters.has(s.agent)) problem ??= 'agent 实例已不存在';
+  return { fields, problem };
+}
+
+/** Housekeeping must recognize stale bindings even before the next tick disables them. */
+export function keepsThreadActive(schedule: ScheduleRecord, now: Date, adapters: ReadonlyMap<string, AgentAdapter>): boolean {
+  if (scheduleExpired(schedule, now)) return false;
+  const { fields, problem } = scheduleConfig(schedule, adapters);
+  return !problem && fields !== null && hasCalendarDate(fields);
+}
 
 /**
  * Runs recurring tasks: on each tick, every enabled schedule whose cron matches the minute gets
@@ -175,7 +200,7 @@ export class Scheduler {
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
     }
     const toCatchUp: string[] = [];
-    for (const s of this.store.listSchedules()) {
+    for (const s of this.conversationSchedules()) {
       if (this.expired(s, now) || !s.enabled || !s.lastFiredAt) continue;
       let fields: CronFields;
       try {
@@ -225,7 +250,7 @@ export class Scheduler {
   }
 
   private async runTick(now: Date): Promise<void> {
-    for (const s of this.store.listSchedules()) {
+    for (const s of this.conversationSchedules()) {
       if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;
       try {
@@ -306,7 +331,7 @@ export class Scheduler {
     this.quietArchives.delete(threadId);
     // A notice sent during the turn is still something the person should see.
     if (!thread || thread.unread) return;
-    void this.manager.updateThread(threadId, { archived: true }, scheduledTurnId ?? undefined).catch(() => undefined);
+    void this.manager.updateThread(threadId, { archived: true }, scheduledTurnId ? { quietTurnId: scheduledTurnId } : undefined).catch(() => undefined);
   }
 
   /** Due one-shot follow-ups share turn execution and run history with recurring schedules. */
@@ -392,6 +417,10 @@ export class Scheduler {
 
   private async fireReady(s: ScheduleRecord, at: Date, manual: boolean): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
     s = this.schedule(s.id);
+    if (this.targetsLoop(s)) {
+      this.store.deleteSchedule(s.id);
+      return { status: 'skipped', message: '定时消息只能发给普通对话，请选择其他对话' };
+    }
     if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
     if (!manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
     const now = at.toISOString();
@@ -432,6 +461,7 @@ export class Scheduler {
         // startTurn invokes this inside the same transaction as turn.started. A failed commit
         // rolls back both the reservation and run row; errors after a committed start still count.
         const current = this.schedule(s.id);
+        this.checkTarget(current);
         if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
         if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
@@ -473,16 +503,8 @@ export class Scheduler {
 
   list(): ScheduleView[] {
     const latest = this.store.latestScheduleRuns();
-    return this.store.listSchedules().map((s) => {
-      let fields: CronFields | null = null;
-      let problem: string | null = null;
-      try {
-        fields = parseCron(s.cron);
-      } catch (err) {
-        problem = err instanceof Error ? err.message : 'cron 表达式无效';
-      }
-      if (s.timezone && !isValidTimezone(s.timezone)) problem ??= '时区无效';
-      if (!this.adapters.has(s.agent)) problem ??= 'agent 实例已不存在';
+    return this.store.listSchedules().filter(s => !this.targetsLoop(s)).map((s) => {
+      let { fields, problem } = scheduleConfig(s, this.adapters);
       if (s.mode === 'same' && s.threadId) {
         const bound = this.store.getThread(s.threadId);
         if (!bound) problem ??= '绑定的对话已删除';
@@ -521,8 +543,24 @@ export class Scheduler {
     return { description: describeCron(fields), fires };
   }
 
-  private checkTarget({ mode, threadId, enabled }: ScheduleRecord): void {
+  private targetsLoop({ mode, threadId }: ScheduleRecord): boolean {
+    return mode === 'same' && !!threadId && !!this.manager.loopx?.binding(threadId);
+  }
+
+  // A conversation can become a Loop after a schedule was saved. Retire those
+  // definitions before catch-up and each clock pass, including disabled ones.
+  private conversationSchedules(): ScheduleRecord[] {
+    return this.store.listSchedules().filter(schedule => {
+      if (!this.targetsLoop(schedule)) return true;
+      this.store.deleteSchedule(schedule.id);
+      return false;
+    });
+  }
+
+  private checkTarget(schedule: ScheduleRecord): void {
+    const { enabled, mode, threadId } = schedule;
     if (enabled && mode === 'same' && threadId) this.manager.requireSourceAvailable(threadId);
+    if (this.targetsLoop(schedule)) throw new HttpError(409, '定时消息只能发给普通对话，请选择其他对话');
   }
 
   async create(input: Record<string, unknown>): Promise<ScheduleView> {
@@ -617,8 +655,7 @@ export class Scheduler {
   // ---------- validation, shared by create and update ----------
 
   private expired(schedule: ScheduleRecord, now: Date): boolean {
-    const expired = schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
-      || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+    const expired = scheduleExpired(schedule, now);
     if (expired && schedule.enabled) this.store.updateSchedule(schedule.id, { enabled: false });
     return expired;
   }

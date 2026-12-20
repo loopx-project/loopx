@@ -14,7 +14,7 @@ from test_lark_manager_returns import _source_readback
 from loopx.capabilities.manager_context import _root, _write, acknowledge, roundtrip
 from loopx.capabilities.manager_context.roundtrip import drain, report
 from loopx.capabilities.native_chat.transports import ChatConversationTransports
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 from loopx.extensions.lark import manager_returns
 from loopx.extensions.lark.event_inbox import (

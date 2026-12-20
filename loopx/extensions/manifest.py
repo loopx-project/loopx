@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Any
 
 from ..capabilities.documentation import normalize_documentation_contract
+from .ts_runtime import (
+    is_typescript_callable_reference,
+    parse_typescript_callable_reference,
+    validate_typescript_module_specifier,
+)
 
 EXTENSION_MANIFEST_SCHEMA_VERSION = "loopx_extension_manifest_v0"
 EXTERNAL_CAPABILITY_PROFILE_SCHEMA_VERSION = (
@@ -107,6 +112,22 @@ def _presentation_text(
     return value
 
 
+def _validate_callable_reference(
+    value: str,
+    *,
+    context: str,
+    label: str,
+) -> None:
+    if is_typescript_callable_reference(value):
+        parse_typescript_callable_reference(value, context=f"{context} {label}")
+        return
+    if not _PYTHON_CALLABLE_RE.fullmatch(value):
+        raise ValueError(
+            f"{context} {label} must be a `<python.module>:<callable>` or "
+            "`ts:<module.ts>:<export>` reference"
+        )
+
+
 def _presentation_surfaces(
     raw: Mapping[str, Any],
     *,
@@ -154,11 +175,11 @@ def _presentation_surfaces(
             "view_validator",
             context=item_context,
         )
-        if not _PYTHON_CALLABLE_RE.fullmatch(view_validator):
-            raise ValueError(
-                f"{item_context} view_validator must be a "
-                "`<python.module>:<callable>` reference"
-            )
+        _validate_callable_reference(
+            view_validator,
+            context=item_context,
+            label="view_validator",
+        )
         visibility = _required_string(item, "visibility", context=item_context)
         if visibility not in _PRESENTATION_SURFACE_VISIBILITIES:
             raise ValueError(
@@ -247,10 +268,11 @@ def _hook_adapters(
             raise ValueError(
                 f"{item_context} phase must be `{_HOOK_ADAPTER_PHASE}`"
             )
-        if _PYTHON_CALLABLE_RE.fullmatch(factory) is None:
-            raise ValueError(
-                f"{item_context} factory must be a `<python.module>:<callable>` reference"
-            )
+        _validate_callable_reference(
+            factory,
+            context=item_context,
+            label="factory",
+        )
 
         required_permissions = _string_list(
             item,
@@ -304,17 +326,24 @@ def _runtime_contract(
         )
     entrypoint_raw = value.get("entrypoint")
     python_module_raw = value.get("python_module")
-    if (entrypoint_raw is None) == (python_module_raw is None):
+    ts_module_raw = value.get("ts_module")
+    selected_count = sum(
+        candidate is not None
+        for candidate in (entrypoint_raw, python_module_raw, ts_module_raw)
+    )
+    if selected_count != 1:
         raise ValueError(
-            f"{runtime_context} requires exactly one of `entrypoint` or `python_module`"
+            f"{runtime_context} requires exactly one of `entrypoint`, "
+            "`python_module`, or `ts_module`"
         )
     entrypoint: str | None = None
     python_module: str | None = None
+    ts_module: str | None = None
     if entrypoint_raw is not None:
         entrypoint = _required_string(value, "entrypoint", context=runtime_context)
         if "\x00" in entrypoint:
             raise ValueError(f"{runtime_context} entrypoint contains an invalid byte")
-    else:
+    elif python_module_raw is not None:
         python_module = _required_string(
             value,
             "python_module",
@@ -324,6 +353,11 @@ def _runtime_contract(
             raise ValueError(
                 f"{runtime_context} python_module must be a dotted Python module name"
             )
+    else:
+        ts_module = validate_typescript_module_specifier(
+            _required_string(value, "ts_module", context=runtime_context),
+            context=f"{runtime_context} ts_module",
+        )
     args = _string_list(value, "args", context=runtime_context)
     doctor_args = _string_list(value, "doctor_args", context=runtime_context)
     required_permissions = _string_list(
@@ -348,9 +382,12 @@ def _runtime_contract(
         "required_permissions": required_permissions,
         "timeout_seconds": timeout_seconds,
     }
-    runtime["entrypoint" if entrypoint is not None else "python_module"] = (
-        entrypoint if entrypoint is not None else python_module
-    )
+    if entrypoint is not None:
+        runtime["entrypoint"] = entrypoint
+    elif python_module is not None:
+        runtime["python_module"] = python_module
+    else:
+        runtime["ts_module"] = ts_module
     return runtime
 
 

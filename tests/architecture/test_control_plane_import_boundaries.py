@@ -538,8 +538,10 @@ def test_lazy_report_and_lark_exports_preserve_original_owner_identity() -> None
     for facade, exports, package in (
         (reports, reports._EXPORTS, reports.__name__),
         (renderers, renderers._EXPORTS, renderers.__name__),
-        (lark_reports, {name: mod.lstrip(".") for name, mod in lark_reports._EXPORTS.items()},
-         lark_reports.__name__),
+        (lark_reports, {
+            name: resolve_name(mod, lark_reports.__name__)
+            for name, mod in lark_reports._EXPORTS.items()
+        }, ""),
         (lark_commands, lark_commands._LAZY_HOST_EXPORTS, ""),
         (report_requests, {
             "discover_extension_hook_adapters": "loopx.extensions.hook_adapters",

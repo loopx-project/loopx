@@ -493,7 +493,7 @@ def resolve_fresh_steward_flexible_allocation(
         or fallback not in {"antigravity", "codex"}
     ):
         return fallback, None
-    from ...chat_manager import (
+    from ...chat.manager import (
         manager_executor_allocation,
         operator_credential_resolution,
         steward_machine_defaults,
@@ -508,7 +508,6 @@ def resolve_fresh_steward_flexible_allocation(
         or defaults.get("source") != "machine_configuration"
         or defaults.get("selection_policy") != "flexible"
         or primary not in {"antigravity", "codex"}
-        or primary == fallback
         or not isinstance(eligible, list)
         or set(eligible) != {"antigravity", "codex"}
     ):
@@ -528,3 +527,16 @@ def resolve_fresh_steward_flexible_allocation(
     ):
         return primary, {str(key): value for key, value in allocation.items()}
     return fallback, None
+
+
+def steward_session_retains_flexible_channel(session: Mapping[str, object] | None) -> bool:
+    """Return True when a steward Session retains flexible-pool or pre-allocation topic continuity."""
+    if not isinstance(session, Mapping):
+        return False
+    allocation = session.get("manager_executor_allocation")
+    if isinstance(allocation, Mapping):
+        return allocation.get("selection_policy") == "flexible"
+    if allocation is not None:
+        return False
+    saved = session.get("steward_context")
+    return isinstance(saved, Mapping) and bool(saved.get("topic_ref"))

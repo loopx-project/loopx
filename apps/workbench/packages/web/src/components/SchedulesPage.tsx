@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent } from 'react';
 import type { AgentInfo, Api, Schedule, ScheduleRun, Thread } from '../api';
 import { PERMISSION_LABELS, PERMISSION_ORDER, startingPermission } from '../permissions';
+import { isLoopxRow } from '../sidebar';
 import { folderName } from '../paths';
 import { Dialog } from './Dialog';
 import { SettingsSection, usePageDraft } from './PageNavigation';
@@ -400,7 +401,7 @@ function ScheduleEditor({ api, schedule, agents, workdirs, onCancel, onSaved, on
     let stale = false;
     setThreadRead(read => ({ threads: read.threads, loading: true }));
     void api.threads().then(value => {
-      if (!stale) setThreadRead({ threads: value.filter(thread => !thread.archivedAt), loading: false });
+      if (!stale) setThreadRead({ threads: value.filter(thread => !thread.archivedAt && !isLoopxRow(thread)), loading: false });
     }, e => {
       if (!stale) setThreadRead(read => ({ ...read, loading: false, error: String(e) }));
     });

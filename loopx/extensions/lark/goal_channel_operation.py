@@ -9,7 +9,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...chat_action_store import (
+from ...control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,
@@ -32,7 +32,7 @@ from .card_callback import (
 )
 from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
-from .goal_channel_delivery_contract import (
+from .ts_bridge import (
     goal_channel_binding_digest,
     goal_channel_delivery_route,
 )

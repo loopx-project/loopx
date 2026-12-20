@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { HttpError } from '../errors.js';
+import { errorHttpStatus, HttpError } from '../errors.js';
 
 export const agentLoginRequired = (label: string): HttpError =>
   new HttpError(409, `${label} is not signed in`, { code: 'agent_login_required' });
@@ -44,7 +44,8 @@ export function cliDiagnostic(command: string[], env: Record<string, string>, pr
 export function diagnosticFailure(error: unknown): { state: string; message: string } {
   const code = (error as { details?: { code?: unknown } } | null)?.details?.code;
   const message = String(error);
-  if (code === 'agent_login_required' || /unauthori[sz]ed|authentication|not (?:logged|signed) in|sign.?in required|未登录|凭据|401/i.test(message)) {
+  const status = errorHttpStatus(message, (error as { status?: unknown } | null)?.status);
+  if (status === 401 || code === 'agent_login_required' || /unauthori[sz]ed|authentication|not (?:logged|signed) in|sign.?in required|未登录|凭据/i.test(message)) {
     return { state: 'authentication', message: '登录或凭据校验失败，请在该实例的原生 CLI 中检查登录状态。' };
   }
   if (code === 'agent_unsupported' || /method not found|unsupported|protocol|升级|不支持|无效的协议/i.test(message)) {

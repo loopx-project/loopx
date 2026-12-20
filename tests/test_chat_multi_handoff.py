@@ -8,7 +8,7 @@ from loopx.capabilities.manager_context.execution import handoff_response
 from loopx.capabilities.manager_context.inspection import ManagerInspection, TOOL_NAME
 from loopx.capabilities.manager_context import POLICY_SCHEMA, _root, _write, acknowledge, register_ingress
 from loopx.capabilities.manager_context.roundtrip import drain, report, project_chat_session_snapshot
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration.peers import read_inbox
 
 
@@ -150,7 +150,7 @@ def test_cross_goal_batch_independent_returns_replay_and_partial_revocation(tmp_
 @pytest.mark.parametrize("kind", ["manager", "goal"])
 def test_runtime_routes_one_turn_to_both_without_a_relay_or_second_model(tmp_path, monkeypatch, kind):
     from loopx.chat.session_open import open_chat_session
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     registry = tmp_path / "registry.json"
     registry.write_text(json.dumps({"goals": [{"id": "research", "repo": str(tmp_path),
         "coordination": {"registered_agents": ["analyst", "builder"]}},

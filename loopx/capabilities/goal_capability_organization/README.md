@@ -22,7 +22,7 @@ packaged runtime fingerprint boundary. No machine-level override is introduced.
 loopx configure-goal --goal-id example --capability-improvement-mode bounded \
   --capability-discovery-budget-minutes 5 --capability-max-trials 1
 # Inspect preview, then explicitly repeat with --execute to apply.
-loopx capability inspect --goal-id example --format json
+loopx capability inspect --goal-id example --setting goal_capability_organization --format json
 loopx configure-goal --goal-id example --clear-capability-improvement-configuration
 # Explicit --execute clears the override and restores default off.
 ```
@@ -45,9 +45,26 @@ most eight candidate observations from their original owners:
 
 ```sh
 loopx agent-context --goal-id example --agent-id coordinator --phase before_plan \
-  --capability-planning-trigger replan --capability-gap-ref example/gap \
+  --todo-id todo_example0001 --capability-planning-trigger replan --capability-gap-ref example/gap \
   --capability-candidate-json '{"capability_id":"example-source","applicable":true,"enabled":false,"configuration_ref":"owner/config-v1","effect_ref":"experiment/baseline","rollback_ref":"owner/rollback"}'
 ```
+
+When managed Turn or attached quota supplies `agent_context.scope.todo_id`,
+pass that ID on both the proposal and feedback reads. Omit `--todo-id` for a
+Goal-wide read. Changing or dropping the ID makes task-specific feedback stale.
+The caller supplies this scope for `before_plan` only. The read neither verifies
+ownership nor claims work. It does not retrieve prior feedback automatically.
+
+Use the setting ID from `capability show <id>` when available. For example,
+`explore` uses `explore_harness`. If needed, list IDs with
+`loopx capability inspect --goal-id example --setting` and append the exact ID.
+When one Goal setting fully describes the relevant configuration, use that
+row's `effective_configuration.effective_revision` as `configuration_ref`.
+An unrelated edit can change `goal_configuration_revision`, while a catalog
+entry can stay unchanged across mode changes. For other candidates, get the
+reference from the configuration owner. Leave unknowns unset and verify the
+specific operation separately. Explore evidence mode allows graph reads
+and leaves branch planning disabled.
 
 The policy recommends inspecting an applicable already-enabled capability first.
 If none exists, a trial proposal requires explicit applicability, disabled state,
@@ -60,9 +77,15 @@ call, installation, configuration mutation, order, signing or transfer.
 
 ### Trial feedback through the same planning entry
 
-Trial proposals now return `trial_basis_digest`. After its original owner records
-the outcome, the caller can attach optional `trial_feedback` to the same candidate
-in `--capability-candidate-json`, for example:
+Save the proposal's scope, gap and `trial_basis_digest`. If two versions share
+the same capability and references, use the selected `candidate_revision` in
+the proposal. Leave it absent when the original candidate had no revision.
+Only supply public-safe revision identifiers.
+
+For a later read, recheck applicability and enabled state with the original
+owner. Keep the selected version, configuration, effect and rollback references
+together. Once the owner records a result, attach `trial_feedback` to that
+candidate in `--capability-candidate-json` using the original digest.
 
 ```json
 {"outcome_ref":"owner/outcome-v1","trial_basis_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","status":"failed"}
@@ -84,7 +107,11 @@ reference format. The digest has 64 lowercase hexadecimal characters after
 | No feedback | Preserve the existing trial proposal behavior |
 | Malformed feedback | Isolate optional advice failure; a fresh owner observation can recover it |
 
-A later independent candidate without feedback remains eligible. An enabled
+Within one request, a catalog row and a feedback row can describe the same
+trial. The planner computes each eligible row's current basis digest. A row
+with feedback takes precedence over copies without feedback in either order.
+Changing the revision or any owner reference gives the trial a distinct basis.
+An independent candidate without feedback remains eligible. An enabled
 direct candidate wins before feedback validation; off skips feedback entirely.
 The digest identifies declarations. Original admission and effect review
 remain required. Records, retirement and rollback stay with their existing owners.

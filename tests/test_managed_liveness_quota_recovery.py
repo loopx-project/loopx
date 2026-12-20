@@ -519,6 +519,67 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
     ready = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 1_200_000))
     assert ready["retry_allowed"] is True
 
+    assert ready["retry_operation"] == base_op + ".quota-retry.1"
+
+    # Only the executor changes. A timestamped handoff preserves both the
+    # original task's retry sequence and its outstanding cooldown.
+    def received(**options: Any) -> dict[str, Any]:
+        params = make_params(now_ms=completed_ms + 1_200_000, **options)
+        params["request"] = {**req, "host": "codex-app-server"}
+        params["session"].update(
+            agent_id="codex", executor_endpoint_id="codex", adapter_kind="codex_app_server",
+            upstream_thread_id="receiver",
+            upstream_context_history=[
+                {"agent_id": "codex", "thread_id": "first", "handoff_at": "2026-01-15T09:00:00Z"},
+                {"agent_id": "agy-cli", "thread_id": "source", "handoff_at": "2026-01-15T10:10:00Z"},
+            ],
+        )
+        return params
+
+    admit = "collaboration.session.managed_turn.admit"
+    assert effect_runtime_result(admit, received()) == ready
+    assert effect_runtime_result(admit, received(failure_kind="unknown")) == ready
+    delayed = received(quota_reset_seconds=7200)
+    assert effect_runtime_result(admit, delayed) == {
+        "retry_allowed": False, "next_eligible_at_ms": completed_ms + 7_200_000,
+    }
+    for invalid in (received(state_written=True), received(journal="absent"), received(failure_kind="timeout")):
+        assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    for change in ({"handoff_at": None}, {"handoff_at": "2026-01-15T09:59:59Z"},
+                   {"handoff_at": "2026-01-15T10:21:00Z"}, {"thread_id": "receiver"}, {"agent_id": "codex"}):
+        invalid = received()
+        invalid["session"]["upstream_context_history"][-1].update(change)
+        assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    invalid = received()
+    invalid["session"]["upstream_context_history"][0]["handoff_at"] = "2026-01-15T10:01:00Z"
+    assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    invalid = received()
+    invalid["request"]["todo_id"] = "todo_sibling"
+    assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+
+    # The recorded operation fixes both the delay and successor. No caller-supplied count is needed.
+    for suffix, seconds, next_number in (
+        (".precommit-retry.admission-retry", 2400, 1),
+        (".admission-retry", 1200, 1),
+        (".quota-retry.1", 2400, 2),
+        (".quota-retry.2", 3600, 3),
+        (".quota-retry.12", 3600, 13),
+    ):
+        due = completed_ms + seconds * 1000
+        params = make_params(now_ms=due - 1)
+        retry = params["continuation_retry"]
+        del retry["quota_attempt"]
+        params["request"] = {**req, "turn_instance_id": "managed-session." + base_op + suffix}
+        retry["prior"]["loopx_request"] = params["request"]
+        retry["prior"]["client_turn_id"] = "managed." + base_op + suffix
+        assert effect_runtime_result("collaboration.session.managed_turn.admit", params) == {
+            "retry_allowed": False, "next_eligible_at_ms": due,
+        }
+        retry["now_ms"] = due
+        assert effect_runtime_result("collaboration.session.managed_turn.admit", params) == {
+            "retry_allowed": True, "retry_operation": base_op + f".quota-retry.{next_number}",
+        }
+
     # Explicit quota_reset_seconds (4h) overrides fallback backoff.
     reset_early = effect_runtime_result(
         "collaboration.session.managed_turn.admit",
@@ -536,6 +597,7 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
 
     # Strict fail-closed negative cases must NEVER schedule or allow retry.
     for bad in [
+        make_params(now_ms=completed_ms + 10_000_000, quota_attempt=1),
         make_params(now_ms=completed_ms + 10_000_000, error_code="runtime_error", failure_kind="unknown"),
         make_params(now_ms=completed_ms + 10_000_000, error_code="quota_exhausted", failure_kind="contract_rejected"),
         make_params(now_ms=completed_ms + 10_000_000, state_written=True),
@@ -592,25 +654,11 @@ def test_quota_retry_chain_and_history_progress_across_multiple_waves() -> None:
             return turns.get(cid)
 
     store = _Store()
-    seen_attempts: list[tuple[str, int]] = []
-
-    def _admit(op: str, _turn: Any, attempt: int) -> bool:
-        seen_attempts.append((op, attempt))
-        return True
-
-    # Wave 1 after .precommit-retry -> .quota-retry.1 (attempt=2)
-    cand1 = mr.quota_retry_candidate(store, actor, slot_op, slot_op + ".precommit-retry", turns["managed." + slot_op + ".precommit-retry"], _admit)
-    assert cand1 == slot_op + ".quota-retry.1"
-    assert seen_attempts[-1] == (slot_op + ".precommit-retry", 2)
-
-    # Wave 2 after .quota-retry.1 -> .quota-retry.2 (attempt=3)
+    cand1, cand2 = slot_op + ".quota-retry.1", slot_op + ".quota-retry.2"
     turns["managed." + cand1] = make_quota_turn(cand1)
-    cache: dict[str, Any] = {slot_op: turns["managed." + slot_op], slot_op + ".precommit-retry": turns["managed." + slot_op + ".precommit-retry"]}
+    cache = {slot_op: turns["managed." + slot_op], slot_op + ".precommit-retry": turns["managed." + slot_op + ".precommit-retry"]}
     latest = latest_advancement_attempt(store, actor, slot_op, cache)
     assert latest is not None and latest[0] == cand1
-    cand2 = mr.quota_retry_candidate(store, actor, slot_op, latest[0], latest[1], _admit)
-    assert cand2 == slot_op + ".quota-retry.2"
-    assert seen_attempts[-1] == (cand1, 3)
 
     # Suffix validation and ManagedHistory gap detection
     assert is_advancement_attempt_suffix(".quota-retry.1") is True
@@ -724,10 +772,14 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
     ready = effect_runtime_result("collaboration.session.managed_turn.admit", make_params(now_ms=completed_ms + 240_000))
     assert ready["retry_allowed"] is True
 
+    assert ready["retry_operation"] == "advancement." + "c" * 40 + ".quota-retry.2"
+
     # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
     for bad in [
         make_params(now_ms=completed_ms + 10_000_000, op="advancement." + "c" * 40 + ".precommit-retry"),
         make_params(now_ms=completed_ms + 10_000_000, error_code="protocol_error"),
+        make_params(now_ms=completed_ms + 10_000_000, op="advancement." + "c" * 40 + ".quota-retry.01"),
+        make_params(now_ms=completed_ms + 10_000_000, op="advancement.choice." + "c" * 40 + ".quota-retry.1"),
         make_params(now_ms=completed_ms + 10_000_000, journal="zero_write"),
         make_params(now_ms=completed_ms + 10_000_000, upstream_turn_id="upstream-1"),
     ]:

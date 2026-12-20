@@ -12,7 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ...chat_action_store import (
+from ...control_plane.collaboration.action_store import (
     AUTHENTICATED_LARK_CARD_CALLBACK,
     HUMAN_ACTOR_CLASS,
     ActionConflictError,
@@ -38,7 +38,7 @@ from .goal_channel_contracts import (
     default_goal_channel_binding_path,
     read_goal_channel_binding,
 )
-from .goal_channel_delivery_contract import (
+from .ts_bridge import (
     goal_channel_binding_digest,
     goal_channel_delivery_route,
 )
@@ -62,7 +62,7 @@ from .manager_reply_delivery import (
     write_delivery as write_manager_delivery,
 )
 from .cli_transport import CommandRunner, default_subprocess_runner
-from .presentation.team_plan import (
+from .ts_bridge import (
     TEAM_PLAN_CARD_ACTION_SCHEMA_VERSION,
     build_team_plan_result_card,
     build_team_plan_review_card,

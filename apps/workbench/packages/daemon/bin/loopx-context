@@ -255,15 +255,19 @@ try {
         scopeMode = value;
         continue;
       }
-      if (input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
+      if (key !== 'eventKinds' && input[key] !== undefined) throw new Error(`Invalid argument: ${flag}`);
       if (['exitCode', 'limit', 'offset', 'maxChars'].includes(key)) {
         const parsed = Number(value);
         if (!Number.isSafeInteger(parsed)) throw new Error(`Invalid integer for ${flag}: ${value}`);
         if ((key === 'maxChars' || key === 'limit') && parsed <= 0) throw new Error(`${flag} must be positive`);
         if (key === 'offset' && parsed < 0) throw new Error('--offset must be non-negative');
         input[key] = parsed;
+      } else if (key === 'eventKinds') {
+        const kinds = value.split(',').map((s) => s.trim());
+        if (kinds.some((s) => !s)) throw new Error(`Invalid argument: ${flag}`);
+        input.eventKinds = [...(input.eventKinds ?? []), ...kinds];
       } else {
-        input[key] = key === 'eventKinds' ? [value] : value;
+        input[key] = value;
       }
     }
 
