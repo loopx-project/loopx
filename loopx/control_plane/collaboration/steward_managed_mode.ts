@@ -997,19 +997,20 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
-  if (request.material_review_page_ref !== undefined) {
+  const page = request.material_review_page_ref;
+  if (page !== undefined || request.idle_delegation !== undefined) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
-      request.creation_request !== undefined || request.registered_watch !== undefined || request.idle_delegation !== undefined ||
-      session.continue_goal !== true || (turn && turn._automatic_continuation !== true) ||
-      typeof request.material_review_page_ref !== "string" || !ENVELOPED_SHA256_PATTERN.test(request.material_review_page_ref)) {
-      throw new EffectRuntimeRequestError("inbox review requires an automatic idle Session and the original page");
+      request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
+      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
     }
+  }
+  if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
+    throw new EffectRuntimeRequestError("inbox review requires the original page");
   }
   if (request.idle_delegation !== undefined) {
     const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
-    if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
-      request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || !/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
       Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {

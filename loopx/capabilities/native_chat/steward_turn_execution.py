@@ -584,9 +584,9 @@ def execute_steward_turn(
             and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
-        from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
-
         if review_page is not None or dispatch_work_lane:
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
             # The idle observation binds the page. Only the fresh work contract can authorize it.
             active_page, limit = operator_inbox_material_review_lane_fields(authority)
             if not dispatch_work_lane or not active_page or active_page != review_page:

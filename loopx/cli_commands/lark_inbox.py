@@ -150,9 +150,13 @@ def capture_material_review_work_lane(
         )
         if not inbox_config:
             return {"error": "goal does not configure a Lark event inbox for material review verification"}
+        limit = max(1, min(int(limit), 100))
         page = _host_export("material_review_page")(
-            project=inbox_project, config_path=inbox_config, limit=max(1, min(int(limit), 100)), expected=page_ref,
+            project=inbox_project, config_path=inbox_config, limit=limit, expected=page_ref,
         )
+        if (not isinstance(page, dict) or page.get("material_review_page_ref") != page_ref
+                or not isinstance(page.get("items"), list) or not 1 <= len(page["items"]) <= limit):
+            return {"error": "the original inbox page is unavailable or changed"}
         existing = _host_export("material_review_page_existing_receipts")(
             project=inbox_project, config_path=inbox_config, page=page,
         )
@@ -172,30 +176,37 @@ def capture_material_review_work_lane(
 
 
 def verify_material_review_work_lane(
-    captured_page_state: dict[str, Any] | Any, expected_page_ref: str,
+    captured_page_state: object, expected_page_ref: str,
 ) -> dict[str, Any]:
     def fail(msg: str) -> dict[str, Any]:
         return {"status": "failed", "validator_kind": "work_lane", "recovery_kind": "repair_required", "summary": msg}
 
-    if not expected_page_ref:
+    if not isinstance(expected_page_ref, str) or not expected_page_ref:
         return fail("operator inbox material review plan is missing material_review_page_ref")
+    if not isinstance(captured_page_state, dict):
+        return fail("original material review page capture is missing")
     if captured_page_state.get("error"):
         return fail(str(captured_page_state["error"]))
-    if captured_page_state.get("expected") != expected_page_ref or not isinstance(captured_page_state.get("page"), dict):
+    page = captured_page_state.get("page")
+    items = page.get("items") if isinstance(page, dict) else None
+    if (captured_page_state.get("expected") != expected_page_ref or not isinstance(items, list)
+            or not 1 <= len(items) <= 100 or page.get("material_review_page_ref") != expected_page_ref
+            or not captured_page_state.get("project") or not captured_page_state.get("config_path")):
         return fail("original material review page capture is missing or does not match the planned page")
     try:
         verification = _host_export("verify_material_review_page")(
             project=captured_page_state["project"], config_path=captured_page_state["config_path"],
-            page=captured_page_state["page"], expected=expected_page_ref,
+            page=page, expected=expected_page_ref,
         )
     except (OSError, ValueError) as exc:
         return fail(f"operator inbox material review page verification failed: {exc}")
-    if not isinstance(verification, dict) or verification.get("material_review_page_ref") != expected_page_ref:
+    if (not isinstance(verification, dict) or verification.get("material_review_page_ref") != expected_page_ref
+            or verification.get("schema_version") != "lark_material_review_page_verification_v0"
+            or verification.get("write_performed") is not False):
         return fail("the verifier did not confirm the original inbox page")
     settled, total = verification.get("settled_count"), verification.get("item_count")
-    items = captured_page_state["page"].get("items")
-    if (not isinstance(items, list) or type(settled) is not int or type(total) is not int
-            or total != len(items) or total < 1 or not 0 <= settled <= total
+    # Validate the extension response without coercing booleans or fractional counts into integers.
+    if (type(settled) is not int or type(total) is not int or total != len(items) or not 0 <= settled <= total
             or verification.get("ok") is not (settled == total)):
         return fail("the inbox verification counts are inconsistent")
     if verification.get("ok") is True:
