@@ -8,6 +8,8 @@ import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
 
 (globalThis as unknown as { React: typeof React }).React = React;
+const fixtureToken = 'token';
+const refreshedToken = 'new';
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const flush = async () => { for (let i = 0; i < 5; i++) await tick(); };
 
@@ -136,7 +138,7 @@ async function renderPicker(
   const changed: StewardModelChange[] = [];
   let renderer!: ReactTestRenderer;
   await act(async () => {
-    renderer = create(<StewardModelPicker token="token" hostId={null} sessionId="session-1"
+    renderer = create(<StewardModelPicker token={fixtureToken} hostId={null} sessionId="session-1"
       modelSettingsSupported onModelChanged={change => changed.push(change)} {...props} />);
     await flush();
   });
@@ -310,7 +312,7 @@ test('cross-executor switch is blocked while busy and saves, notifies and closes
   assert.equal(fx.applies().length, 0);
 
   await act(async () => {
-    renderer.update(<StewardModelPicker token="token" hostId={null} sessionId="session-1"
+    renderer.update(<StewardModelPicker token={fixtureToken} hostId={null} sessionId="session-1"
       modelSettingsSupported busy={false} onModelChanged={change => changed.push(change)} />);
     await flush();
   });
@@ -464,7 +466,7 @@ test('the trigger tracks initial binding, replacement and later snapshots withou
     ['two', { endpoint: 'claude-code' }, 'claude-code · claude-opus-4-6 · medium'],
   ] as const) {
     await act(async () => {
-      renderer.update(<StewardModelPicker token="token" hostId={null} sessionId={sessionId} sessionSelection={sessionSelection} />);
+      renderer.update(<StewardModelPicker token={fixtureToken} hostId={null} sessionId={sessionId} sessionSelection={sessionSelection} />);
       await flush();
     });
     assert.equal(byTestId(renderer.root, 'steward-model-trigger').props.title, title);
@@ -493,7 +495,7 @@ test('a superseded refresh cannot unlock the latest one and a new token cancels 
   assert.equal(byTestId(renderer.root, 'steward-model-executor-claude-code').props.disabled, true);
   await pressEffort(renderer, 'ArrowLeft');
   assert.equal(fx.applies().length, 0);
-  await act(async () => { renderer.update(<StewardModelPicker token="new" sessionId="session-1" />); await flush(); });
+  await act(async () => { renderer.update(<StewardModelPicker token={refreshedToken} sessionId="session-1" />); await flush(); });
   assert.equal(gates[1]!.signal?.aborted, true);
 });
 
@@ -514,7 +516,7 @@ for (const phase of ['preview', 'apply']) {
     await open(renderer);
     await pressEffort(renderer, 'Home');
     assert.equal(parked, true);
-    await act(async () => { renderer.update(<StewardModelPicker token="token" hostId="host-b" sessionId="session-1" />); await flush(); });
+    await act(async () => { renderer.update(<StewardModelPicker token={fixtureToken} hostId="host-b" sessionId="session-1" />); await flush(); });
     await act(async () => { release(); await flush(); });
     assert.equal(fx.applies().length, phase === 'preview' ? 0 : 1);
     assert.equal(fx.sessionCalls().length, 0);
