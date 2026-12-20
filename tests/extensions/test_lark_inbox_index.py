@@ -286,3 +286,131 @@ def test_disposable_index_rebuilds_on_ingest_and_never_on_read(tmp_path):
     (config.parent / "om_000001.json").unlink()
     remaining = event_inbox.inspect_lark_event_inbox(**args, limit=0)
     assert [item["message_id"] for item in remaining["items"]] == ["om_000002"]
+
+
+def _urgency_config(project):
+    path = _write_config(project, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/inbox/demo/inbox.json")
+    payload = json.loads(path.read_text())
+    payload["reply"].update(enabled=True, sender_profile="demo-bot", sender_identity="bot", chat_id="oc_demo_1")
+    path.write_text(json.dumps(payload))
+    return dict(project=project, config_path=path)
+
+
+def test_urgency_reuses_ingested_ambient_files_and_checks_live_attention(tmp_path, monkeypatch):
+    args = _urgency_config(tmp_path)
+    inbox = args["config_path"].parent
+    events = [dict(_event_payload(i), attachment_count=i % 3) for i in range(30)]
+    events[-1].update(content="Can you check this?", mentions=[{"name": "Demo Bot"}])
+    events[-2].update(parent_id="om_parent", reply_context_verified=True, reply_to_bot=True)
+    event_inbox.ingest_lark_event_inbox(**args, events=events, execute=True)
+    cache = inbox / ".state" / INBOX_INDEX_FILENAME
+    before = cache.read_bytes()
+    reads = []
+    original = Path.read_text
+
+    def observe(path, *a, **kw):
+        if path.parent == inbox.resolve() and path.stem.startswith("om_"):
+            reads.append(path.name)
+        return original(path, *a, **kw)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    for _ in range(2):
+        reads.clear()
+        result = event_inbox.project_lark_event_inbox_urgency(**args)
+        assert result["pending_count"] == 30
+        assert result["direct_question_count"] == result["reply_to_bot_count"] == 1
+        assert result["reply_due"] and result["attention_required_count"] == 2
+        assert result["material_review_count"] == 28
+        assert result["material_attachment_count"] == sum(i % 3 for i in range(28))
+        assert not result["local_private_content_returned"]
+        assert sorted(reads) == ["om_000028.json", "om_000029.json"]
+
+    event_inbox.acknowledge_lark_event_inbox(**args, message_ids=["om_000028", "om_000029"], execute=True)
+    reads.clear()
+    after = event_inbox.project_lark_event_inbox_urgency(**args)
+    assert after["pending_count"] == 28 and not after["reply_due"]
+    assert reads == [] and cache.read_bytes() == before
+
+
+def test_urgency_rechecks_replaced_files_and_uses_the_same_source_as_drain(tmp_path):
+    import os
+
+    args = _urgency_config(tmp_path)
+    inbox = args["config_path"].parent
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1, content="Is this ready?")], execute=True)
+    assert not event_inbox.project_lark_event_inbox_urgency(**args)["reply_due"]
+    path = inbox / "om_000001.json"
+    old = json.loads(path.read_text())
+    alternate = path.with_suffix(".new")
+    alternate.write_text(json.dumps({**old, "addressed_to_bot": True}, separators=(",", ":")))
+    stamp = path.stat()
+    assert alternate.stat().st_size <= stamp.st_size
+    with alternate.open("ab") as stream:
+        stream.write(b" " * (stamp.st_size - alternate.stat().st_size))
+    os.utime(alternate, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    alternate.replace(path)
+    assert path.stat().st_size == stamp.st_size and path.stat().st_mtime_ns == stamp.st_mtime_ns
+    assert event_inbox.project_lark_event_inbox_urgency(**args)["reply_due"]
+    (inbox / "00-legacy.json").write_text(json.dumps(old))
+    assert event_inbox.inspect_lark_event_inbox(**args)["items"][0]["addressed_to_bot"]
+    assert event_inbox.project_lark_event_inbox_urgency(**args)["direct_question_count"] == 1
+
+
+def test_urgency_retries_failed_reads_and_respects_addressed_only(tmp_path, monkeypatch):
+    args = _urgency_config(tmp_path)
+    config = args["config_path"]
+    inbox = config.parent
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1, content="Ready?")], execute=True)
+    assert not event_inbox.project_lark_event_inbox_urgency(**args)["reply_due"]
+    obj = json.loads(config.read_text())
+    obj.update(capture_scope="addressed_only", material_review={"enabled": False})
+    config.write_text(json.dumps(obj))
+    cache = inbox / ".state" / INBOX_INDEX_FILENAME
+    cache.write_text("{")
+    original = Path.read_text
+
+    def unavailable(path, *a, **kw):
+        if path.name == "om_000001.json":
+            raise OSError("transient")
+        return original(path, *a, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", unavailable)
+        assert event_inbox.project_lark_event_inbox_urgency(**args)["pending_count"] == 0
+    assert event_inbox.project_lark_event_inbox_urgency(**args)["direct_question_count"] == 1
+    assert cache.read_text() == "{"
+
+
+@pytest.mark.parametrize("flag", ["historical_context_only", "worker_co_addressed", "bot_loop_guarded"])
+def test_context_only_question_cannot_wake_reply_even_on_addressed_routes(tmp_path, flag):
+    args = _urgency_config(tmp_path)
+    config = args["config_path"]
+    obj = json.loads(config.read_text())
+    obj.update(capture_scope="addressed_only", material_review={"enabled": False})
+    config.write_text(json.dumps(obj))
+    event = dict(_event_payload(1, content="Reply?"), parent_id="om_parent",
+                 reply_context_verified=True, reply_to_bot=True, addressed_to_bot=True)
+    event[flag] = True
+    (config.parent / "om_000001.json").write_text(json.dumps(event))
+    result = event_inbox.project_lark_event_inbox_urgency(**args)
+    assert not result["reply_due"] and not result["attention_required_count"]
+    assert result["material_review_count"] == result["pending_count"] == 1
+
+
+def test_urgency_handles_old_and_invalid_index_entries_without_writing(tmp_path):
+    args = _urgency_config(tmp_path)
+    inbox = args["config_path"].parent
+    event = dict(_event_payload(1, content="Please check?"), mentions=[{"name": "Demo Bot"}])
+    event_inbox.ingest_lark_event_inbox(**args, events=[event], execute=True)
+    cache = inbox / ".state" / INBOX_INDEX_FILENAME
+    original = json.loads(cache.read_text())["om_000001"]
+    for entry in (original[:2], [*original[:2], True], [*original[:2], -1], [*original[:2], 51]):
+        cache.write_text(json.dumps({"om_000001": entry}))
+        before = cache.read_bytes()
+        assert event_inbox.project_lark_event_inbox_urgency(**args)["reply_due"]
+        assert cache.read_bytes() == before
+    (inbox / "processed.json").write_text(json.dumps({
+        "schema_version": event_inbox.PROCESSED_SCHEMA_VERSION, "message_ids": "om_000001",
+    }))
+    with pytest.raises(ValueError, match="processed-state"):
+        event_inbox.project_lark_event_inbox_urgency(**args)
