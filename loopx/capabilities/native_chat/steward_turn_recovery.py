@@ -495,6 +495,33 @@ def frozen_report_contract_recovery(
         parsed = _find_matching_editorial_candidate(events, expected_digest=generation.get("request_digest"))
         if parsed is None:
             continue
+        normalized = normalize_report_candidate(parsed)
+        plan = as_optional_dict(journal.get("plan"))
+        if plan is not None and isinstance(plan.get("work_contract"), Mapping):
+            from ...control_plane.turn_driver.executor import (
+                build_loopx_turn_host_request,
+                validate_loopx_turn_host_result,
+            )
+            from ...control_plane.turn_driver.host_candidate import build_result
+
+            try:
+                native_request = build_loopx_turn_host_request(plan)
+                built = build_result(
+                    native_request,
+                    dict(normalized),
+                    host_name="Codex app-server",
+                    allow_completion=True,
+                )
+                validation = validate_loopx_turn_host_result(
+                    plan,
+                    as_dict(built),
+                    completion_lifecycle_configured=True,
+                    from_journal=False,
+                )
+            except (KeyError, TypeError, ValueError, RuntimeError):
+                continue
+            if not validation.get("ok"):
+                continue
         proof: dict[str, object] = {
             "turn_key": key,
             "result_kind": "validation_failed",
@@ -503,7 +530,7 @@ def frozen_report_contract_recovery(
             "generation_verified": True,
             "saved_candidate_verified": True,
         }
-        return proof, normalize_report_candidate(parsed)
+        return proof, normalized
     return None
 
 

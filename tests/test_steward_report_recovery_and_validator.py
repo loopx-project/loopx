@@ -378,6 +378,77 @@ def test_frozen_report_recovers_host_result_contract_failure_without_model_call(
     assert task["status"] == "done"
 
 
+def test_frozen_report_recovery_prevalidates_candidate_without_burning_attempt_before_upgrade(
+    steward, tmp_path, monkeypatch, caplog,
+):
+    from loopx.capabilities.native_chat.steward_monitor import StewardMonitor
+    import loopx.capabilities.native_chat.steward_turn as steward_turn_mod
+    from loopx.configure_goal import configure_goal
+    from loopx.control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
+
+    _, runtime, _, transport, binding, _, _ = steward
+    point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
+
+    class CalendarClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return point.astimezone(tz) if tz else point.replace(tzinfo=None)
+
+    monkeypatch.setattr(report_host, "datetime", CalendarClock)
+    monkeypatch.setattr(cadence_runtime, "datetime", CalendarClock)
+    sid, actor, reports, _ = configured(steward, tmp_path, monkeypatch, "sqlite")
+    owner = binding["binding_id"]
+    assert configure_goal(
+        registry_path=runtime.registry_path, goal_id=actor["goal_id"],
+        execution_replan_after_turns=6, execute=True,
+    )["ok"]
+    install_model(steward, tmp_path, sid)
+    helper = tmp_path / "report_model.py"
+    helper.write_text(
+        helper.read_text(encoding="utf-8").replace(
+            '"delivery_batch_scale": "single_surface"',
+            '"delivery_batch_scale": "multi_surface_or_implementation"',
+        ),
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as unnormalized:
+        unnormalized.setattr(
+            steward_turn_mod,
+            "_normalize_report_kernel_candidate",
+            lambda candidate: {k: v for k, v in candidate.items() if k != "editorial_response"} | {
+                "result_kind": "validated_completion",
+            },
+        )
+        failed = finish(runtime, pump_steward_monitors(runtime)[0])
+        native = failed["response"]["native_loopx"]
+        assert native["status"] == "failed"
+        assert native["validation_stage"] == "host_result_contract"
+        turn_key = native["resume_turn_key"]
+        # Pump once BEFORE the normalizer upgrade: pre-validation must fail closed
+        # without consuming the single allowed host_attempt_count == 1 replay.
+        runtime._steward_monitor_next_check.clear()
+        assert not pump_steward_monitors(runtime)
+        journal = load_turn_journal(turn_journal_path(reports.root, goal_id=actor["goal_id"], turn_key=turn_key))
+        assert journal is not None
+        assert journal["host_attempt_count"] == 1
+
+    # Once the upgraded normalizer is active, the preserved attempt=1 journal settles cleanly without a model call.
+    model_calls = steward[5].read_bytes()
+    runtime._steward_monitor_next_check.clear()
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        assert not pump_steward_monitors(runtime)
+    assert "An original steward report is unavailable" not in caplog.text
+    assert steward[5].read_bytes() == model_calls
+    assert transport.steward_reports.reconcile() == 1
+    assert reports.health(owner)["publication_verified"]
+    task = next(
+        row for row in StewardMonitor(runtime).todos(actor)
+        if row["todo_id"] == failed["loopx_request"]["todo_id"]
+    )
+    assert task["status"] == "done"
+
+
 def _flexible_executor(defaults):
     return {
         "schema_version": "manager_executor_allocation_v0",
