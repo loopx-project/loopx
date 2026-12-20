@@ -1231,7 +1231,8 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
         requests.clear()
         op = continuation._next_advancement(
             store, actor, base=base, todo_ids=set(ids), max_turns=limit,
-            decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append, on_wait=observed.append,
+            decision_for=lambda tid, _: observed.append(tid), on_limit=observed.append,
+            on_wait=lambda read_only, deadline: observed.append((read_only, deadline)),
         )
         assert requests == ["progress_history"]
         return op, observed
@@ -1259,8 +1260,8 @@ def test_distinct_receipts_across_choices_before_quota_or_budget(middle, monkeyp
     assert check(3) == (None, [])
     assert check(4) == (None, [])
     runs[1], runs[2] = runs[2], wait
-    assert check(3) == (None, [False])
-    assert check(4) == (None, [False])
+    assert check(3) == (None, [(False, None)])
+    assert check(4) == (None, [(False, None)])
 
 
 def test_progress_history_batches_receipts_and_checks_provenance_before_quota(monkeypatch):
