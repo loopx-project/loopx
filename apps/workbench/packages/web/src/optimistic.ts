@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { ApiError, type AgentMention, type Api, type MemberDefault, type QueuedMessage, type Thread, type WorkMode, type WritingStage } from './api';
+import { ApiError, AuthError, type AgentMention, type Api, type MemberDefault, type QueuedMessage, type Thread, type WorkMode, type WritingStage } from './api';
 import { referencePreview, sameReferencedMessage } from './context-references';
 import { t } from './i18n';
 import type { PreparedImage } from './images';
@@ -299,6 +299,9 @@ export interface PendingThreadCreation {
   promise: Promise<string>;
   cancelled: boolean;
 }
+
+/** Only the turn POST can leave a queued send unconfirmed. Uploads and prompts precede it. */
+export class UnconfirmedTurnError extends ApiError {}
 
 export type FailedFirstTurnOutcome =
   | { kind: 'accepted'; thread: Thread; events: StoredEvent[] }
@@ -624,6 +627,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       : [];
     const result = await api.startTurn(id, text, outgoingImages, {
       queue: true, mentions, collaboration, references, videos: uploadedVideos,
+    }).catch((error: unknown) => {
+      if ((args.mode !== 'queue' && args.mode !== 'steer') || error instanceof AuthError || !isUnknownDeliveryError(error)) throw error;
+      if (error instanceof ApiError) throw new UnconfirmedTurnError(error.message, error.details, error.status);
+      throw new UnconfirmedTurnError(error instanceof Error ? error.message : String(error));
     });
     if ('turnId' in result) {
       if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);
