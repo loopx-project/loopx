@@ -1,6 +1,6 @@
 import { GoalDispatchOverview, type GoalDispatchProps } from './GoalDispatchedAgentsStrip';
 import { TurnFeedback, TurnPermission, type GoalTurns } from './GoalInlineTurns';
-import { Fragment, lazy, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
+import { Fragment, lazy, Suspense, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import type { Api, Thread } from '../api';
 import { type GoalSurfaceChangedEvent, readGoalSurfaceMode, surfaceModeStorage, writeGoalSurfaceMode } from '../a2ui/goal-surface';
 import { failureLabel, loopxFailureOf, type LoopxAttention, type LoopxGoal } from '../loopx/status';
@@ -35,6 +35,7 @@ import {
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
+import { ManagedHandoffOwner } from './ManagedExecutorHandoff';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron, IconPlus, IconSurface } from './icons';
 
@@ -457,6 +458,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
   /** Suppress overview lines already shown in a surrounding sidebar header/summary. */
   compactOverview?: { hideStatus?: boolean; hideObjective?: boolean; hideTodoProgress?: boolean };
 }) {
+  const owner = useContext(ManagedHandoffOwner);
   const conversations = goalConversations(goalId, threads);
   const bound = conversations[0] ?? null;
   const chats = { conversations, agents, onSelectConversation, onNewConversation };
@@ -669,7 +671,15 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       />
     ) },
     { id: 'governance', label: t('loopx.tabGovernance'), open: section === 'governance', body: (
-      <GoalGovernance token={token} goalId={goalId} cadenceContext={{ api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread }} machineAvailable={machineAvailable} readOnly={!bound} onChanged={handleMutated} />
+      <GoalGovernance
+        token={token}
+        goalId={goalId}
+        cadenceContext={{ api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread }}
+        machineAvailable={machineAvailable}
+        readOnly={!bound}
+        operatorsReadOnly={!machineAvailable || !token || Boolean(hostId) || goalStopped || bound?.loopx?.permission === 'read_only' || (!bound && !owner)}
+        onChanged={handleMutated}
+      />
     ) },
   ];
 
