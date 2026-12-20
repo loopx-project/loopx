@@ -169,6 +169,51 @@ export function attachedSlice(token: string, threadId: string, event: number, of
 const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
 export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
   call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
+
+export type HandoffTaskSource = Pick<AgentHandoffPreview, 'goalId' | 'agentId'> & (
+  { threadId: string; revision: string } | { sessionId: string; instance: string | null; updatedAt: string | null }
+);
+
+interface ClaimRead {
+  ok: boolean; goal_id: string; agent_id: string; goal_instance_id: string | null;
+  provider_revision: string; claimed_count: number;
+  preview: null | {
+    goal_id: string; agent_id: string; provider_revision: string; claimed_by: string; todo_id: string;
+    note_state: 'current' | 'stale' | 'missing'; failed_attempt_count: number | null;
+  };
+}
+
+/** Only the owner read. Never use a claim snapshot as input to a session change. */
+export async function handoffTasks(token: string, source: HandoffTaskSource, signal: AbortSignal) {
+  if (getLoopxHostId()) throw new Error('Local handoff required');
+  const path = 'threadId' in source
+    ? handoffPath(source.threadId) + '/managed-handoff?' + new URLSearchParams({ revision: source.revision })
+    : '/api/loopx/api/chat/todo/handoff?' + new URLSearchParams({ goal_id: source.goalId,
+      agent_id: source.agentId, goal_instance_id: source.instance ?? '', session_id: source.sessionId,
+      if_session_updated_at: source.updatedAt ?? '' });
+  const data = await call<ClaimRead>(token, path, undefined, signal, null);
+  const { claimed_count: count, preview } = data;
+  if (data.ok !== true || data.goal_id !== source.goalId || data.agent_id !== source.agentId
+    || ('instance' in source && data.goal_instance_id !== source.instance)
+    || typeof data.provider_revision !== 'string' || !data.provider_revision.trim()
+    || !Number.isSafeInteger(count) || count < 0) throw new Error('Invalid claim summary');
+  if (count !== 1) {
+    if (preview !== null) throw new Error('Unexpected task selection');
+    return { count };
+  }
+  if (!preview || typeof preview.todo_id !== 'string' || !preview.todo_id.trim()
+    || preview.claimed_by !== source.agentId || preview.agent_id !== data.agent_id
+    || preview.goal_id !== data.goal_id || preview.provider_revision !== data.provider_revision) {
+    throw new Error('Task source changed');
+  }
+  const { note_state: note, failed_attempt_count: failures } = preview;
+  if (!['current', 'stale', 'missing'].includes(note)
+    || (failures !== null && (note !== 'current' || !Number.isSafeInteger(failures) || failures < 0))) {
+    throw new Error('Invalid task history');
+  }
+  return { count, note, failures };
+}
+
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 

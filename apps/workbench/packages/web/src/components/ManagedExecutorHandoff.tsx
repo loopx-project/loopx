@@ -1,6 +1,8 @@
 import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
+import { handoffTasks, type HandoffTaskSource } from '../loopx/launch';
+import { getLoopxHostId } from '../loopx/host-url';
 import {
   changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
@@ -9,6 +11,39 @@ import { HandoffPicker, LoopPermission, permissionLabel, type HandoffSelection }
 import { Dialog } from './Dialog';
 
 export const ManagedHandoffOwner = createContext(false);
+
+type TaskSummary = Awaited<ReturnType<typeof handoffTasks>>;
+
+function summaryLabel({ count, note, failures }: TaskSummary) {
+  if (!count) return t('loopx.handoff.noClaims');
+  const claims = t('loopx.handoff.claims', count);
+  if (count !== 1) return claims;
+  const history = note === 'stale' ? t('loopx.handoff.staleNote') : note === 'missing' ? t('loopx.handoff.missingNote')
+    : failures == null ? t('loopx.handoff.unrecorded') : t('loopx.handoff.attempts', failures);
+  return claims + ' · ' + history;
+}
+
+export function HandoffTasks({ token, source }: { token: string; source: HandoffTaskSource }) {
+  const local = useContext(ManagedHandoffOwner) && !getLoopxHostId();
+  const [attempt, setAttempt] = useState(0);
+  const [result, setResult] = useState<TaskSummary | null>();
+  useLayoutEffect(() => {
+    setResult(undefined);
+    if (!local) return;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]);
+    void handoffTasks(token, source, signal).then(value => {
+      if (!controller.signal.aborted) setResult(value);
+    }).catch(() => { if (!controller.signal.aborted) setResult(null); });
+    return () => controller.abort();
+  }, [token, source, local, attempt]);
+  if (!local) return null;
+  return <span className="handoff-tasks" role="status">
+    {result === null ? <>{t('loopx.handoff.tasksUnavailable')}{' '}
+      <button type="button" onClick={() => setAttempt(n => n + 1)}>{t('common.retry')}</button></>
+      : result ? summaryLabel(result) : t('loopx.handoff.readingTasks')}
+  </span>;
+}
 
 const title = (options: HandoffDestination[]) => options.length === 1
   ? t('loopx.switch.open', options[0].label) : t('loopx.switch.choose');
@@ -168,6 +203,7 @@ export function ManagedHandoffReview({ source, destinations, token, blocked, clo
       <div className="handoff-origin">
         <strong>{source.agentId}</strong>
         <span>{t('loopx.switch.current')} · {[source.executorId, source.modelId, source.effort].filter(Boolean).join(' · ')}</span>
+        {!problem && !busy && <HandoffTasks token={token} source={source} />}
       </div>
       <HandoffPicker token={token} goalId={source.goalId} selection={selection} change={setSelection}
         preferredEffort={source.effort} locked={busy || !!problem} destinations={destinations} />
