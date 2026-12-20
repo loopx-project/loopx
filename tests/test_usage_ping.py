@@ -451,7 +451,8 @@ def test_claude_smoke_environment_disables_real_cli_and_sender(
     else:
         monkeypatch.setenv('LOOPX_USAGE_PING', parent_opt_out)
     smoke = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'examples/claude-install-optin-smoke.py'))
-    env = smoke['_isolated_host_env'](isolated / 'home')
+    env = smoke['_isolated_host_env'](isolated / 'home', temp_root=isolated)
+    assert all(env[key] == str(isolated) for key in ('TMPDIR', 'TMP', 'TEMP'))
     # Even a regression may only reach this disposable collector.
     env['LOOPX_USAGE_PING_ENDPOINT'] = endpoint
     setup = (
