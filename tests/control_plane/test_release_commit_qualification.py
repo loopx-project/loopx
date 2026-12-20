@@ -141,6 +141,13 @@ def test_exact_release_manifest_qualifies_required_release_checks() -> None:
     assert receipt["read_boundary"]["release_mutation_invoked"] is False
 
 
+def test_empty_risk_canary_cannot_qualify_an_otherwise_passing_release() -> None:
+    manifest = _manifest()
+    manifest["qualifications"]["risk_canary"]["summary"]["selected_check_count"] = 0
+    with pytest.raises(ValueError, match=r"risk_canary\.selected_check_count"):
+        build_exact_release_commit_qualification(manifest, observed_source=_source())
+
+
 def test_source_identity_drift_and_dirty_checkout_fail_closed() -> None:
     manifest = _manifest()
     manifest["qualifications"]["full_public"]["source"]["git_tree"] = "4" * 40
