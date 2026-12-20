@@ -503,14 +503,13 @@ export function OriginalConversationComposer({
           if (event.shiftKey) return;
           if (event.metaKey || event.ctrlKey) {
             event.preventDefault();
-            void submit(retry ? undefined : (secondaryMode ?? primaryMode));
-            return;
+            return submit(retry ? undefined : (secondaryMode ?? primaryMode));
           }
           const fine = typeof window === 'undefined' || typeof window.matchMedia !== 'function'
             || window.matchMedia('(pointer: fine)').matches;
           if (!fine) return;
           event.preventDefault();
-          void submit();
+          return submit();
         }}
         onPaste={event => {
           const files = clipboardImageFiles(event.clipboardData);
@@ -555,7 +554,7 @@ export function OriginalConversationComposer({
               : { 'data-original-composer-queue': 'true' })}
             title={secondaryTitle}
             disabled={secondaryDisabled}
-            onClick={() => void submit(secondaryMode)}
+            onClick={() => submit(secondaryMode)}
           >
             {secondaryLabel}
           </button>
