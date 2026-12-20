@@ -12,7 +12,7 @@ GOAL_CAPABILITY_ORGANIZATION_CATALOG_ENTRY = {
     "commands": [{"command": "loopx configure-goal --goal-id <goal> --capability-improvement-mode bounded",
                   "purpose": "Preview a change to the Goal's improvement policy.", "write_boundary": "preview without --execute"},
                  {"command": "loopx agent-context --goal-id <goal> --agent-id <agent> --phase before_plan --capability-gap-ref <gap-ref>",
-                  "purpose": "Project bounded improvement advice without enabling a capability or starting work.", "write_boundary": "read-only"}],
+                  "purpose": "Read bounded advice. When planning a selected Todo, pass --todo-id <todo> on both proposal and feedback reads. No enablement or execution.", "write_boundary": "read-only"}],
     "implemented_protocols": [{"schema_version": "goal_capability_improvement_plan_v0",
                                "module": "loopx.control_plane.capabilities.goal_capability_organization",
                                "doc": "loopx/capabilities/goal_capability_organization/README.md"}],
