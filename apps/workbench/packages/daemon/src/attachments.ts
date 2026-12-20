@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { copyFile } from 'node:fs/promises';
-import { constants, cpSync, existsSync, mkdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { constants, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join, relative } from 'node:path';
 import { HttpError } from './errors.js';
 import { cleanFileName, FILE_TYPE, MAX_UPLOADS, MAX_VIDEOS, storeFile, storeVideo, VIDEO_EXTENSIONS } from './videos.js';
@@ -87,6 +87,23 @@ export class AttachmentStore {
 
   constructor(dataDir: string) {
     this.root = join(dataDir, 'attachments');
+  }
+
+  static launchStaging(dataDir: string) {
+    return new AttachmentStore(join(dataDir, 'loopx-launch'));
+  }
+
+  // The previous daemon's previews were in memory. Only their unadopted copies live here.
+  static retireAbandonedLaunches(dataDir: string): void {
+    const staging = AttachmentStore.launchStaging(dataDir);
+    try {
+      for (const dir of [dirname(staging.root), staging.root]) {
+        if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return;
+      }
+      for (const entry of readdirSync(staging.root, { withFileTypes: true })) {
+        if (entry.isDirectory()) staging.removeThread(entry.name);
+      }
+    } catch { console.warn('loopx: could not retire abandoned launch uploads'); }
   }
 
   async saveVideo(threadId: string, source: AsyncIterable<Uint8Array>, name: string): Promise<StoredVideo> {

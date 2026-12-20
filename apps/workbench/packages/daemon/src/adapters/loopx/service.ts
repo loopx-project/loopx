@@ -229,7 +229,7 @@ export class LoopxService implements LoopxHooks {
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
     // Staging ids are client supplied. They must never resolve to a conversation's files.
-    this.launchUploads = new AttachmentStore(join(deps.dataDir, 'loopx-launch'));
+    this.launchUploads = AttachmentStore.launchStaging(deps.dataDir);
     this.attached = new AttachedSessions(deps, this.bindings);
     this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli, executor => {
       const matches = this.capabilities(true).filter(row => row.reviewedLaunch?.executorId === executor);

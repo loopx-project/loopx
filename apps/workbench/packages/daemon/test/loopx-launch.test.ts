@@ -451,6 +451,28 @@ test('file notes and native image metadata count toward the limit before applyin
   } finally { store.close(); }
 });
 
+test('restarting retires abandoned staging without touching adopted files or linked directories', async () => {
+  const { service, dataDir } = harness();
+  const { stagingId, videos: [id] } = await uploadFile(service);
+  const root = join(dataDir, 'loopx-launch', 'attachments');
+  const staged = join(root, stagingId, id!, 'sample.txt');
+  const adopted = join(dataDir, 'attachments', stagingId);
+  mkdirSync(adopted, { recursive: true });
+  writeFileSync(join(adopted, 'keep.txt'), 'keep');
+  const linked = join(root, randomUUID());
+  symlinkSync(adopted, linked, 'dir');
+  mkdirSync(join(root, 'unknown'));
+  assert.ok(existsSync(staged));
+  AttachmentStore.retireAbandonedLaunches(dataDir);
+  assert.ok(!existsSync(join(root, stagingId)));
+  assert.ok(existsSync(join(root, 'unknown')));
+  assert.equal(readFileSync(join(linked, 'keep.txt'), 'utf8'), 'keep');
+  renameSync(root, root + '-old');
+  symlinkSync(join(dataDir, 'attachments'), root, 'dir');
+  AttachmentStore.retireAbandonedLaunches(dataDir);
+  assert.equal(readFileSync(join(adopted, 'keep.txt'), 'utf8'), 'keep');
+});
+
 test('an interrupted image capability check keeps the staged file and retry creates one thread', async () => {
   receiver = defaultReceiver();
   const { service, manager, store, dataDir } = joinHarness();
