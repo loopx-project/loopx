@@ -1413,7 +1413,9 @@ test('squad performance loads only on demand and compares matched runs without l
     assert.deepEqual(body,{operation:'squad_performance'});
     reads++;
     if (reads===1) return route.fulfill({status:503,json:{}});
-    return route.fulfill({json:{ok:true,session_id,name,skipped:0,truncated:false,runs}});
+    const { projectSquadReport } = await import('../../../../../loopx/control_plane/collaboration/squad_performance.ts');
+    const history = {ok:true,session_id,name,skipped:0,truncated:false,runs};
+    return route.fulfill({json:{...history,...projectSquadReport(history)}});
   });
   await openUi(page, daemon);
   await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');

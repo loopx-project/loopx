@@ -9,11 +9,11 @@ from __future__ import annotations
 from datetime import datetime
 import hashlib
 import json
-from pathlib import Path
-from typing import Any
 import os
+from pathlib import Path
 
 from .codex_goal import parse_native_goal_command
+from .squads import core
 from ..codex_app_thread_activity import indexed_active_codex_rollout
 from ..control_plane.collaboration.delegation_results import operation_brief
 from ..control_plane.collaboration.inbox import _read_file
@@ -24,10 +24,6 @@ from ..control_plane.turn_driver.journal_store import load_turn_journal, turn_jo
 
 _LIMIT = 12
 _UNAVAILABLE = (OSError, ValueError, TypeError, AttributeError, KeyError, RuntimeError, RecursionError)
-
-
-def _digest(value: Any) -> str:
-    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
 def _time(value):
@@ -105,7 +101,7 @@ def _usage(home, thread, start, end, *, expected_turn=None):
         return None
 
 
-def _coverage(artifacts):
+def _evaluations(artifacts):
     """Optional, domain-neutral checklist from one hash-bound accepted report."""
     reports = []
     for item in artifacts:
@@ -120,14 +116,7 @@ def _coverage(artifacts):
             continue
         if isinstance(report, dict) and "evaluation" in report:
             reports.append(report["evaluation"])
-    if len(reports) != 1 or not isinstance(reports[0], dict):
-        return None
-    suite, checks = reports[0].get("suite"), reports[0].get("checks")
-    if (not isinstance(suite, str) or not suite.strip() or len(suite) > 160
-            or not isinstance(checks, dict) or not 1 <= len(checks) <= 256
-            or any(not k.strip() or len(k) > 160 or type(v) is not bool for k, v in checks.items())):
-        return None
-    return {"basis": _digest([suite, sorted(checks)]), "covered": sum(checks.values()), "possible": len(checks)}
+    return reports
 
 
 def _member(service, event, chat, turn, lesson, start, end):
@@ -141,14 +130,13 @@ def _member(service, event, chat, turn, lesson, start, end):
     agent = binding["agent_id"]
     if agent != event["agent_id"] or binding["todo_id"] != event["todo_id"]:
         raise ValueError("member changed")
-    accepted = event["status"] == "accepted" and row["status"] == "accepted"
-    data = {"agent": agent, "accepted": accepted, "forwarded": None, "usage": None, "coverage": None}
+    data = {"agent": agent, "status": event["status"], "row_status": row["status"]}
     if lesson:
         try:
-            data["forwarded"] = lesson in operation_brief(service, row)["context"]
+            data["context"] = operation_brief(service, row)["context"]
         except _UNAVAILABLE:
             pass
-    if not accepted or not row.get("turn_key"):
+    if row["status"] != "accepted" or not row.get("turn_key"):
         return data
     key = row["turn_key"]
     journal = load_turn_journal(turn_journal_path(service.root, goal_id=service.goal_id, turn_key=key))
@@ -158,7 +146,7 @@ def _member(service, event, chat, turn, lesson, start, end):
             or journal["plan"]["transaction"]["turn_instance_id"] != row.get("turn_instance_id")
             or journal["plan"]["delegation_operation_locator"]["operation_id"] != op):
         return data
-    data["coverage"] = _coverage(row.get("artifacts", []))
+    data["reports"] = _evaluations(row.get("artifacts", []))
     if journal.get("host_attempt_count") == 1 and journal["plan"]["session"].get("action") == "start_new":
         doc = load_codex_cli_session(service.root, lineage=lineage)
         if doc and doc.get("operation_transport") == "app-server-operation-tools-v0":
@@ -171,38 +159,21 @@ def _run(mode, session, turn, squad):
     settings = req["settings"]
     service, directory, _, _ = mode._execution(session, settings)
     lessons = {m["agent_id"]: m["lesson"] for m in squad["members"]}
-    if {b["agent_id"] for b in directory["bindings"]} != set(lessons):
-        raise ValueError("roster changed")
     start, end = _time(turn["started_at"]), _time(turn["completed_at"])
-    if end < start:
-        raise ValueError("invalid interval")
-    operations = {}
-    native = {}
-    lead_settings = set()
+    operations, native, observations = {}, {}, []
     for event in mode.store.events_after(session["session_id"], turn["turn_id"], None):
         data = event["payload"]
         if event["kind"] == "collaboration.execution":
             operations[data["operation_id"]] = data
         elif event["kind"] == "turn.started":
-            model, effort = data.get("lead_model_id"), data.get("lead_reasoning_effort")
-            known = all(isinstance(v, str) and v.strip() for v in (model, effort))
-            lead_settings.add((model, effort) if known else None)
+            observations.append([data.get("lead_model_id"), data.get("lead_reasoning_effort")])
         elif event["kind"] == "native_goal.status":
             native = data
-    if (native.get("status") != "complete" or len(operations) > 32
-            or any(e["agent_id"] not in lessons for e in operations.values())):
-        raise ValueError("incomplete run")
-    members = []
-    for m in squad["members"]:
-        agent = m["agent_id"]
-        rows = [e for e in operations.values() if e["agent_id"] == agent]
-        info = {"agent": agent, "accepted": False, "usage": None, "coverage": None, "forwarded": None}
-        if len(rows) == 1:
-            info = _member(service, rows[0], session, turn, lessons[agent], start, end)
-        info["role"] = m["role"]
-        info["lesson"] = _digest(lessons[agent]) if lessons[agent] else None
-        info["operations"] = len(rows)
-        members.append(info)
+    # Keep host reads bounded. Core decides whether a receipt can contribute.
+    if len(operations) > 32:
+        raise ValueError("too many delivery records")
+    deliveries = [_member(service, event, session, turn, lessons[event["agent_id"]], start, end)
+                  for event in operations.values()]
     usage = None
     if turn.get("upstream_turn_id"):
         usage = _usage(session.get("codex_home"), session.get("upstream_thread_id"), start, end,
@@ -210,18 +181,13 @@ def _run(mode, session, turn, squad):
     command = parse_native_goal_command(turn["message"])
     if not command or command.operation != "start" or not command.objective:
         raise ValueError("missing squad objective")
-    # Native goals may span several turns. Legacy, incomplete and mixed
-    # observations are useful history but cannot support a comparison.
-    lead = next(iter(lead_settings)) if len(lead_settings) == 1 else None
-    roster = sorted((m["agent_id"], m["role"]) for m in squad["members"])
-    return {
-        "task": _digest(command.objective),
-        "id": _digest([session["session_id"],turn["turn_id"]]),
-        "goal": session["goal_id"], "started": turn["started_at"], "seconds": round(end - start, 2),
-        "version": squad["id"], "lead": usage, "budget_used": native.get("tokensUsed"),
-        "basis": _digest([turn["message"], settings["agent_id"], *lead, roster]) if lead else None,
-        "members": members,
-    }
+    return core("squad.run", session_id=session["session_id"], turn_id=turn["turn_id"],
+                version=squad["id"], members=squad["members"],
+                coordinator=settings["agent_id"], agents=[b["agent_id"] for b in directory["bindings"]],
+                goal=session["goal_id"], message=turn["message"], objective=command.objective,
+                started=turn["started_at"], start=start, end=end, observations=observations,
+                status=native.get("status"), budget_used=native.get("tokensUsed"), lead=usage,
+                deliveries=deliveries)
 
 
 def performance(mode, current):
@@ -261,5 +227,6 @@ def performance(mode, current):
             runs.append(_run(mode, session, turn, squad))
         except _UNAVAILABLE:
             skipped += 1
-    return {"ok": True, "session_id": current["session_id"], "name": name,
-            "runs": runs, "skipped": skipped, "truncated": len(candidates) > _LIMIT}
+    history = {"ok": True, "session_id": current["session_id"], "name": name,
+               "runs": runs, "skipped": skipped, "truncated": len(candidates) > _LIMIT}
+    return {**history, **core("squad.report", **history)}

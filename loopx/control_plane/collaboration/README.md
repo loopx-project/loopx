@@ -19,6 +19,22 @@ manager's conversation return adapter.
 | Source context authorization | `source_grants.ts`, `source_grant_observation.py`, `peer_context.ts` | Typed sender/Goal/recipient rules, provider observations and peer admission; no execution authority |
 | Owner conversation and external audience | `capabilities/manager_context` | Intent extraction, Chat/Lark routing and display; no peer scheduling |
 
+### Goal steward squad reports and rechecks
+
+The local owner selects a saved squad and confirms a recheck. `squad_library.ts`
+validates immutable revisions, paused lessons and the current roster. The Python
+adapter reads and atomically writes the existing private library under its file
+lock. `squad_run.ts` projects one execution from bound receipts and observed lead
+settings. `squad_performance.ts` pairs runs and returns both token views and
+lesson recommendations. The browser renders those projections. Recommendations
+never write to the library.
+
+`artifact_flow.ts` supplies the version graph and candidate reviewer check.
+`artifact_recheck.ts` rebuilds the plan from current evidence and restricts tool
+calls to the confirmed operation. Host adapters still verify file availability,
+session ownership, journal provenance and Codex counters. An unavailable Core
+cannot fall back to a local decision.
+
 The existing `manager-context` capability lifecycle, `manager-inbox` CLI and
 `.local/manager-context` record address are retained for compatibility. They do
 not make the manager an execution authority. Old Python entrypoints re-export

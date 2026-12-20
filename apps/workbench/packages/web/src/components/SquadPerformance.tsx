@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { LessonReview } from './LessonReview';
 import { t } from '../i18n';
 import { squadPerformance } from '../loopx/manager';
-import { coverage, lessonResults, pairRuns, teamUsage, type SquadReport, type SquadRun, type UsageReading } from '../loopx/squad-performance';
+import { type SquadReport, type SquadRun, type UsageReading } from '../loopx/squad-performance';
 import { IconChevron, IconRefresh } from './icons';
 
 function number(value: number | null) {
@@ -25,9 +25,9 @@ function Measure({label, values, unit}: {label: string; values: (number | null)[
   </div>;
 }
 
-function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading; reference?: string}) {
+function Run({run, field, row}: {run: SquadRun; field: keyof UsageReading; row: SquadReport['analysis']['rows'][number]}) {
   const [expanded, setExpanded] = useState(false);
-  const covered = coverage(run);
+  const {coverage: covered, reference} = row;
   const supplied = run.members.some(m => m.lesson);
   return <div className="gp-run">
     <button type="button" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
@@ -35,7 +35,7 @@ function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading;
       <span className="gp-condition" data-on={supplied}>{t(supplied ? 'gp.on' : 'gp.off')}</span>
       <span>{covered ? covered.covered + ' / ' + covered.possible : '—'}</span>
       <span>{number(run.seconds)} s</span>
-      <span>{number(teamUsage(run,field))}</span>
+      <span>{number(row[field])}</span>
       <IconChevron size={16} open={expanded}/>
     </button>
     {expanded && <div className="gp-detail">
@@ -55,45 +55,32 @@ function Run({run, field, reference}: {run: SquadRun; field: keyof UsageReading;
 
 function Overview({report, session, token}: {report: SquadReport; session?: string; token?: string}) {
   const [field, setField] = useState<keyof UsageReading>('uncached');
-  const pairs = pairRuns(report.runs);
-  const methods = lessonResults(pairs, field);
-  function averages(metric: (r: SquadRun) => number | null) {
-    return (['withLessons','baseline'] as const).map(key => {
-      const values = pairs.map(pair => metric(pair[key]));
-      return values.every((v): v is number => v !== null) ? values.reduce((a,b) => a+b,0)/values.length : null;
-    });
-  }
+  const view = report.analysis;
+  const costs = view[field];
   return <>
     {(report.skipped > 0 || report.truncated) && <p role="status">{t('gp.limits',report.skipped)}</p>}
     {!report.runs.length ? <p>{t('gp.empty')}</p> : <>
       <div className="gp-bar">
-        <strong>{t('gp.pairs',pairs.length)}</strong>
+        <strong>{t('gp.pairs',view.pairs)}</strong>
         <div className="gt-filters">{(['uncached','total'] as const).map(f =>
           <button type="button" key={f} aria-pressed={field===f} onClick={() => setField(f)}>{t(f==='total' ? 'gp.all' : 'gp.net')}</button>)}</div>
       </div>
-      {pairs.length ? <>
+      {view.pairs ? <>
         <div className="gp-legend"><span>{t('gp.on')}</span><span>{t('gp.off')}</span></div>
         <div className="gp-metrics">
-          <Measure label={t('gp.coverage')} values={averages(r => {
-            const c = coverage(r);
-            return c ? 100*c.covered/c.possible : null;
-          })} unit="%"/>
-          <Measure label={t('gp.wall')} values={averages(r => r.seconds)} unit=" s"/>
-          <Measure label={t('gp.team')} values={averages(r => teamUsage(r,field))}/>
+          <Measure label={t('gp.coverage')} values={view.coverage} unit="%"/>
+          <Measure label={t('gp.wall')} values={view.seconds} unit=" s"/>
+          <Measure label={t('gp.team')} values={costs.average}/>
         </div>
         <p>{t('gp.method')}</p>
         <h4>{t('gp.lessons')}</h4>
-        {methods.map(m => <LessonReview key={JSON.stringify([m.agent,m.role,m.id])} item={m} token={token} session={session}
-          delta={m.measured === m.better + m.same + m.worse && m.off > 0 ? percent((m.on/m.off-1)*100) : '—'}/>)}
+        {costs.lessons.map(m => <LessonReview key={JSON.stringify([m.agent,m.role,m.id])} item={m} token={token} session={session}
+          delta={m.delta !== null ? percent(m.delta) : '—'}/>)}
         <p>{t('gp.caution')}</p>
       </> : <p>{t('gp.needPair')}</p>}
       <h4>{t('gp.recent',report.runs.length)}</h4>
       <div className="gp-head"><span>{t('gp.goal')}</span><span>{t('gp.lesson')}</span><span>{t('gp.coverage')}</span><span>{t('gp.wall')}</span><span>{t('gp.team')}</span></div>
-      {report.runs.map(run => {
-        const pair = pairs.find(p => p.withLessons === run || p.baseline === run);
-        return <Run key={run.id} run={run} field={field}
-          reference={pair && (pair.baseline === run ? pair.withLessons : pair.baseline).goal}/>;
-      })}
+      {report.runs.map((run, i) => <Run key={run.id} run={run} field={field} row={view.rows[i]}/>)}
       <p>{t('gp.explain')}</p>
     </>}
   </>;

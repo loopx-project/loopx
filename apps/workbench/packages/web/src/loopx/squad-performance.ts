@@ -1,144 +1,29 @@
-export interface UsageReading {total: number; uncached: number}
-export interface MemberReading {
-  agent: string;
-  role: string;
-  operations: number;
-  accepted: boolean;
-  lesson: string | null;
-  forwarded: boolean | null;
-  coverage: {basis: string; covered: number; possible: number} | null;
-  usage: UsageReading | null;
-}
-export interface SquadRun {
-  id: string;
-  goal: string;
-  task?: string;
-  started: string;
-  version: string;
-  basis: string | null;
-  seconds: number;
-  lead: UsageReading | null;
-  budget_used: number | null;
-  members: MemberReading[];
-}
-export interface SquadReport {name: string; skipped: number; truncated: boolean; runs: SquadRun[]}
+import { isSquadHistory, type SquadReport, type LessonResult } from '../../../../../../loopx/control_plane/collaboration/squad_performance.ts';
+export type { SquadReport, SquadRun, UsageReading, LessonResult } from '../../../../../../loopx/control_plane/collaboration/squad_performance.ts';
 
-const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
-const text = (s: unknown): s is string => typeof s === 'string' && !!s;
-function usage(u: UsageReading | null) {
-  return u === null || (u && count(u.total) && count(u.uncached) && u.uncached <= u.total);
+const metric = (value: unknown) => value === null || (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+function readings(values: unknown) {
+  return Array.isArray(values) && values.length === 2 && values.every(metric);
 }
-function member(m: MemberReading) {
-  return m && text(m.agent) && typeof m.role === 'string' && count(m.operations) && typeof m.accepted === 'boolean'
-    && (m.lesson === null || text(m.lesson)) && (m.forwarded === null || typeof m.forwarded === 'boolean')
-    && usage(m.usage) && (m.coverage === null || (m.coverage && m.accepted && text(m.coverage.basis)
-      && count(m.coverage.possible) && m.coverage.possible > 0 && count(m.coverage.covered)
-      && m.coverage.covered <= m.coverage.possible));
+
+function lesson(item: LessonResult) {
+  return item && typeof item.agent === 'string' && typeof item.id === 'string' && typeof item.role === 'string'
+    && ['keep','retire','watch','insufficient'].includes(item.advice)
+    && [item.distinct,item.better,item.same,item.worse].every(Number.isSafeInteger)
+    && (item.delta === null || Number.isFinite(item.delta))
+    && Array.isArray(item.comparisons) && item.comparisons.every(c => c && typeof c.id === 'string'
+      && typeof c.version === 'string' && typeof c.withGoal === 'string' && typeof c.baseline === 'string'
+      && [c.before,c.after,c.possible].every(Number.isSafeInteger));
 }
-function run(r: SquadRun) {
-  return r && text(r.id) && (r.basis === null || text(r.basis)) && text(r.version) && text(r.goal) && (r.task === undefined || text(r.task))
-    && text(r.started) && Number.isFinite(Date.parse(r.started)) && Number.isFinite(r.seconds) && r.seconds >= 0
-    && usage(r.lead) && (r.budget_used === null || count(r.budget_used))
-    && Array.isArray(r.members) && r.members.length > 0 && r.members.every(member)
-    && new Set(r.members.map(m => m.agent)).size === r.members.length;
-}
+
 export function isSquadReport(value: unknown, session: string, name: string): value is SquadReport {
-  const v = value as SquadReport & {ok: boolean; session_id: string};
-  return !!v && v.ok === true && v.session_id === session && v.name === name && count(v.skipped)
-    && typeof v.truncated === 'boolean' && Array.isArray(v.runs) && v.runs.length <= 12
-    && v.runs.every(run) && new Set(v.runs.map(r => r.id)).size === v.runs.length;
-}
-
-export function teamUsage(r: SquadRun, field: keyof UsageReading) {
-  if (!r.lead || r.members.some(m => !m.usage || m.operations !== 1)) return null;
-  const sum = r.members.reduce((n, m) => n + m.usage![field], r.lead[field]);
-  return count(sum) ? sum : null;
-}
-
-export function coverage(r: SquadRun) {
-  if (!r.members.every(m => m.accepted && m.operations === 1 && m.coverage)) return null;
-  return r.members.reduce((sum, m) => ({
-    covered: sum.covered + m.coverage!.covered, possible: sum.possible + m.coverage!.possible,
-  }), {covered:0, possible:0});
-}
-
-export type RunPair = {withLessons: SquadRun; baseline: SquadRun};
-
-// Pair newest first within the same launch brief, roster and evaluation keys.
-// Never reuse a baseline or count a configured but unconfirmed lesson as sent.
-export function pairRuns(runs: SquadRun[]): RunPair[] {
-  const buckets = new Map<string, {on: SquadRun[]; off: SquadRun[]}>();
-  for (const r of [...runs].sort((a,b) => Date.parse(b.started) - Date.parse(a.started))) {
-    if (!r.basis || !coverage(r) || r.members.some(m => m.lesson && m.forwarded !== true)) continue;
-    const basis = r.members.map(m => [m.agent, m.coverage!.basis, m.coverage!.possible]).sort();
-    const key = JSON.stringify([r.basis,basis]);
-    const bucket = buckets.get(key) ?? {on:[], off:[]};
-    if (!buckets.has(key)) buckets.set(key,bucket);
-    const target: SquadRun[] = r.members.some(m => m.lesson) ? bucket.on : bucket.off;
-    target.push(r);
-  }
-  return [...buckets.values()].flatMap(({on,off}) =>
-    on.slice(0,off.length).map((withLessons,i) => ({withLessons,baseline:off[i]})));
-}
-
-interface LessonDelta {
-  agent: string;
-  id: string;
-  role: string;
-  on: number;
-  off: number;
-  measured: number;
-  better: number;
-  same: number;
-  worse: number;
-  comparisons: {
-    id: string; basis: string; version: string; withGoal: string; baseline: string;
-    before: number; after: number; possible: number;
-  }[];
-}
-
-// Repeated pairs for one task are useful context but cannot create more votes.
-// A reversal anywhere is grounds for review, even if a majority points one way.
-function assess(item: LessonDelta) {
-  const bases = new Set(item.comparisons.map(c => c.basis));
-  const improved = new Set(item.comparisons.filter(c => c.after > c.before).map(c => c.basis));
-  const declined = new Set(item.comparisons.filter(c => c.after < c.before).map(c => c.basis));
-  const advice: 'insufficient' | 'keep' | 'retire' | 'watch' = bases.has('legacy') || bases.size < 3 ? 'insufficient'
-    : improved.size >= 2 && !declined.size ? 'keep'
-    : declined.size >= 2 && !improved.size ? 'retire' : 'watch';
-  return {...item, distinct:bases.size, advice};
-}
-
-export type LessonResult = ReturnType<typeof assess>;
-
-export function lessonResults(pairs: RunPair[], field: keyof UsageReading) {
-  const lessons = new Map<string, LessonDelta>();
-  for (const {withLessons,baseline} of pairs) {
-    for (const m of withLessons.members) {
-      if (!m.lesson || !m.forwarded || !m.coverage) continue;
-      const other = baseline.members.find(b => b.agent === m.agent);
-      if (!other?.coverage || other.coverage.basis !== m.coverage.basis) continue;
-      const key = JSON.stringify([m.agent,m.role,m.lesson]);
-      const item: LessonDelta = lessons.get(key) ?? {
-        agent:m.agent, id:m.lesson, role:m.role, on:0, off:0, measured:0,
-        better:0, same:0, worse:0, comparisons:[],
-      };
-      if (m.usage && other.usage) {
-        item.on += m.usage[field];
-        item.off += other.usage[field];
-        item.measured++;
-      }
-      const diff = m.coverage.covered - other.coverage.covered;
-      if (diff > 0) item.better++;
-      else if (diff < 0) item.worse++;
-      else item.same++;
-      item.comparisons.push({
-        id:withLessons.id, basis: withLessons.task ?? "legacy",
-        version:withLessons.version, withGoal:withLessons.goal, baseline:baseline.goal,
-        before:other.coverage.covered, after:m.coverage.covered, possible:m.coverage.possible,
-      });
-      lessons.set(key,item);
-    }
-  }
-  return [...lessons.values()].map(assess);
+  if (!isSquadHistory(value, session, name)) return false;
+  const view = (value as SquadReport).analysis;
+  return !!view && Number.isSafeInteger(view.pairs) && view.pairs >= 0
+    && readings(view.coverage) && readings(view.seconds)
+    && Array.isArray(view.rows) && view.rows.length === value.runs.length
+    && view.rows.every((r, i) => r && r.id === value.runs[i].id
+      && (r.reference === null || typeof r.reference === 'string') && metric(r.total) && metric(r.uncached)
+      && (r.coverage === null || (r.coverage && Number.isSafeInteger(r.coverage.covered) && Number.isSafeInteger(r.coverage.possible))))
+    && [view.total, view.uncached].every(v => v && readings(v.average) && Array.isArray(v.lessons) && v.lessons.every(lesson));
 }

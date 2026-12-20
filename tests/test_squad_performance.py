@@ -15,17 +15,33 @@ def artifact(report):
     return {"ref": "report.json", "text": raw, "sha256": hashlib.sha256(raw.encode()).hexdigest()}
 
 
+def observed_run(artifacts, **changes):
+    facts = dict(session_id="sid", turn_id="t", name="QA", version="v1", goal="test",
+                 members=[{"agent_id": "reviewer", "role": "QA", "lesson": "method"}],
+                 coordinator="lead", agents=["reviewer"], message="start", objective="private objective",
+                 start=0, end=9, started="2026-01-01T00:00:00Z", observations=[["model", "high"]],
+                 status="complete", lead=None, budget_used=None, deliveries=[{
+                     "agent": "reviewer", "status": "accepted", "row_status": "accepted",
+                     "context": "apply method", "reports": panel._evaluations(artifacts),
+                 }])
+    return panel.core("squad.run", **{**facts, **changes})
+
+
+def coverage(artifacts):
+    return observed_run(artifacts)["members"][0]["coverage"]
+
+
 def test_report_coverage_counts_covered_checks_not_observed_faults():
     report = {"suite": "basic", "checks": {"near": False, "equal": True}}
     item = artifact(report)
-    summary = panel._coverage([item])
+    summary = coverage([item])
     assert summary["covered"] == 1 and summary["possible"] == 2
-    assert panel._coverage([artifact({"suite":"basic", "checks":{"equal":False, "near":False}})])["basis"] == summary["basis"]
-    assert panel._coverage([artifact({**report, "suite":"other"})])["basis"] != summary["basis"]
-    assert panel._coverage([artifact({"suite":"basic","checks":{"equal":1}})]) is None
-    assert panel._coverage([item, item]) is None
-    assert panel._coverage([{**item,"text":"{}"}]) is None
-    assert panel._coverage([]) is None
+    assert coverage([artifact({"suite":"basic", "checks":{"equal":False, "near":False}})])["basis"] == summary["basis"]
+    assert coverage([artifact({**report, "suite":"other"})])["basis"] != summary["basis"]
+    assert coverage([artifact({"suite":"basic","checks":{"equal":1}})]) is None
+    assert coverage([item, item]) is None
+    assert coverage([{**item,"text":"{}"}]) is None
+    assert coverage([]) is None
 
 
 def test_cost_needs_a_single_native_task_with_matching_identity_and_interval(tmp_path, monkeypatch):
@@ -158,7 +174,47 @@ def test_history_requires_the_original_session_and_only_projects_same_named_comp
         store.update_turn(sid, turn["turn_id"], status=status)
         if i == 0:
             source = store.load_session(sid)
-    monkeypatch.setattr(panel, "_run", lambda _, session, turn, squad: {"same":session["session_id"] == source["session_id"]})
+    observed = observed_run([])
+    reads = []
+
+    def read(_, session, turn, squad):
+        reads.append(session["session_id"])
+        return observed
+
+    monkeypatch.setattr(panel, "_run", read)
     result = panel.performance(SimpleNamespace(store=store), source)
-    assert result["runs"] == [{"same":True}] and result["skipped"] == 0
-    assert "private content" not in json.dumps(result)
+    assert reads == [source["session_id"]]
+    assert result["runs"] == [observed] and result["skipped"] == 0
+    assert result["analysis"]["pairs"] == 0
+    assert result["analysis"]["rows"][0]["total"] is None
+    for private in ("private content", "private objective", "apply method"):
+        assert private not in json.dumps(result)
+
+
+def test_run_projection_retains_observed_settings_and_excludes_ambiguous_history():
+    report = artifact({"suite": "checks", "checks": {"a": True}})
+    original = observed_run([report])
+    assert original["basis"] and original["members"][0]["forwarded"] is True
+    assert observed_run([report], observations=[["model", "high"]] * 2) == original
+    assert observed_run([report], observations=[["model", "low"]])["basis"] != original["basis"]
+    for observations in ([], [["model", None]], [["model", "high"], ["other", "high"]]):
+        run = observed_run([report], observations=observations)
+        assert run["basis"] is None and run["id"] == original["id"]
+
+
+def test_report_compares_only_matching_tasks_and_never_exposes_raw_evidence():
+    def run(index, learned):
+        member = {"agent_id": "reviewer", "role": "QA", "lesson": "method" if learned else ""}
+        return observed_run([artifact({"suite": "checks", "checks": {"a": learned}})],
+                            turn_id=f"{index}-{learned}", members=[member],
+                            objective=f"private task {index}", message=f"start private task {index}")
+
+    runs = [run(i, flag) for i in range(3) for flag in (True, False)]
+    data = panel.core("squad.report", ok=True, name="QA", session_id="sid", runs=runs, skipped=0, truncated=False)
+    analysis = data["analysis"]
+    assert analysis["pairs"] == 3 and analysis["coverage"] == [100, 0]
+    for metric in ("total", "uncached"):
+        assert analysis[metric]["average"] == [None, None]
+        lesson, = analysis[metric]["lessons"]
+        assert lesson["advice"] == "keep" and lesson["distinct"] == 3 and lesson["delta"] is None
+    assert all(private not in json.dumps(data) for private in ("private task", "apply method", "checks"))
