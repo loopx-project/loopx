@@ -81,9 +81,24 @@ function message(source: NativeSource, row: any): { role: Entry['role']; text: s
     }
     if (row.type === 'PLANNER_RESPONSE') return { role: 'agent', text: row.content };
   }
-  if (source.host === 'codex-app' && row?.type === 'event_msg' && typeof row.payload?.message === 'string') {
-    if (row.payload.type === 'user_message') return { role: 'user', text: row.payload.message };
-    if (row.payload.type === 'agent_message') return { role: 'agent', text: row.payload.message };
+  if (source.host === 'codex-app' && row?.type === 'event_msg') {
+    const event = row.payload;
+    if (typeof event?.message === 'string') {
+      if (event.type === 'user_message') return { role: 'user', text: event.message };
+      if (event.type === 'agent_message') return { role: 'agent', text: event.message };
+    }
+    // Desktop also journals visible messages as completed items. Never replay
+    // response_item copies, which can include internal instructions and tool data.
+    if (event?.type !== 'item_completed') return null;
+    const item = event.item;
+    const user = item?.type === 'UserMessage';
+    if (!user && item?.type !== 'AgentMessage') return null;
+    if (event.thread_id !== source.sessionId) throw new Error('Wrong session');
+    if (!Array.isArray(item.content)) return null;
+    const textType = user ? 'text' : 'Text';
+    const text = item.content.map((part: any) =>
+      part?.type === textType && typeof part.text === 'string' ? part.text : '').join('');
+    return { role: user ? 'user' : 'agent', text };
   }
   return null;
 }
