@@ -335,6 +335,55 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_path, monkeypatch, provider):
+    from loopx.file_lock import LockAcquireTimeoutError
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    commit = spend_commit.effect_runtime_result
+
+    def locked(method, request, **kwargs):
+        if method == "quota.spend.commit" and request.get("execute") is True:
+            raise LockAcquireTimeoutError(incident={}, incident_recorded=False, incident_channel="test")
+        return commit(method, request, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(spend_commit, "effect_runtime_result", locked)
+        submitted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="spend-lock", todo_id=tid)
+        assert created
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=45)
+    failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
+    assert failed["error_code"] == "lock_acquire_timeout"
+    saved = capture.read_bytes()
+    facts = progress._settlement_facts(service, turn, failed, root)
+    assert facts["writeback_confirmed"] and not facts["spend_run"]
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    for group, field, invalid in (
+        ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
+        ("attempt", "effect_ref", "foreign#quota_spend"), ("attempt", "status", "aborted"),
+        ("spend_observation", "recorded", True), ("spend_observation", "failure", None),
+        ("spend_run", "agent_id", "another"), ("identity", "effect_id", "foreign"),
+    ):
+        altered = deepcopy(facts)
+        altered[group][field] = invalid
+        assert not service.admit(req, progress_settlement=altered)["resume_progress"], (group, field)
+    for altered in ({"writeback_confirmed": False}, {"spend_observation": None}, {"later": []}):
+        assert not service.admit(req, progress_settlement={**facts, **altered})["resume_progress"]
+    assert progress.settle_idle_progress(service, req["actor"])
+    assert not progress.settle_idle_progress(service, req["actor"])
+    assert progress.recovered_progress(store, turn, controller=runtime)
+    journal = progress.load_turn_journal(progress.turn_journal_path(
+        root, goal_id=actor["goal_id"], turn_key=failed["resume_turn_key"]))
+    assert journal["status"] == "committed" and journal["host_attempt_count"] == 1
+    assert saved == capture.read_bytes()
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert [row["effect_ref"] for row in rows if row["classification"] == "quota_slot_spent"] == [
+        facts["identity"]["effect_id"] + "#quota_spend"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_progress_rechecks_current_todo_under_the_writeback_lock(steward, tmp_path, monkeypatch, provider):
     service, original, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
