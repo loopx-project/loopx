@@ -686,7 +686,8 @@ Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-
 
 同一干净 Core 环境还验证最小内核的关闭态边界：无 Node 或运行中的 Effect runtime 时，
 help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_unavailable`，
-`capability list` 将缺失的 capability 包报告为不可用而 Core 命令保持可用。
+`capability list` 将缺失的 capability 包报告为不可用而 Core 命令保持可用；
+深度 Doctor 同时验证 Core 发行归属，并拒绝复制出的可执行文件或缺失的运行时文件。
 
 同一步骤还使用该 wheelhouse 运行已安装 Standard 发行测试，验证
 `loopx-core[standard]` 只添加三个同版 capability wheel、移除伴生包后仍保留待处理任务

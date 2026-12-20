@@ -107,6 +107,8 @@ jobs:
               tests/test_core_distribution.py::test_installed_core_connect_reports_missing_node_before_writes \
               tests/test_core_distribution.py::test_installed_core_identity_help_and_unavailable_workspace \
               tests/test_core_distribution.py::test_installed_core_lists_benchmark_as_unavailable \
+              tests/test_core_distribution.py::test_installed_core_deep_doctor_verifies_distribution_ownership \
+              tests/test_core_distribution.py::test_installed_core_deep_doctor_rejects_missing_runtime_file \
               tests/control_plane/test_installed_core_context.py -q
           LOOPX_STANDARD_TEST_WHEELHOUSE="$wheelhouse" \
             python -m pytest tests/test_core_standard_distribution.py -q

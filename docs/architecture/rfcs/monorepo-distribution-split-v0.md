@@ -951,7 +951,8 @@ The same clean Core environment verifies the minimal-kernel off-state
 boundaries: without Node or a running Effect runtime, help and empty status
 succeed, `connect` reports `node_unavailable` before writing a registry, and
 `capability list` reports absent capability packages as unavailable while Core
-commands remain available.
+commands remain available. Deep Doctor also verifies Core distribution
+ownership and rejects a copied executable or a missing runtime file.
 
 The same step runs the installed Standard distribution tests against that
 wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
