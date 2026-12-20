@@ -1,3 +1,4 @@
+import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
@@ -396,7 +397,7 @@ async function launchEmployee(
     }
   }
   try {
-    const ack = await runManagedTurn(session, token, signal, crypto.randomUUID(), stamp);
+    const ack = await runManagedTurn(session, token, signal, randomUuid(), stamp);
     // A recovered receipt may already be terminal. Let history render it without opening a live stream.
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
@@ -931,7 +932,7 @@ function AgentConversations({
     setControlError(null);
     // A manual Turn cannot confirm or repair a failed continuation setting.
     try {
-      const ack = await runManagedTurn(selected, token, signal, crypto.randomUUID());
+      const ack = await runManagedTurn(selected, token, signal, randomUuid());
       if (signal.aborted || actionGenRef.current !== gen) return;
       attachTurn({
         turnId: ack.turnId,

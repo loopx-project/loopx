@@ -188,6 +188,8 @@ async function main(): Promise<void> {
   });
   const collaborationServer = coordinationServer(coordination);
   if (!await listenPrivate(collaborationServer, coordinationPath)) throw new Error('Collaboration socket is already in use');
+  // Own the data directory before cleanup, and finish before accepting new uploads.
+  AttachmentStore.retireAbandonedLaunches(config.dataDir);
   const toolsPath = join(config.dataDir, 'tools', 'calli.sock');
   const borrowing = new BorrowingService(store, manager, adapters, config.dataDir, toolsPath);
   const toolsServer = borrowingServer(borrowing);

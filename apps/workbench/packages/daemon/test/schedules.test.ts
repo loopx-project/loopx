@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import type { AgentAdapter, AgentSession, TurnInput, TurnHooks } from '../src/adapters/types.js';
+import { LoopxService } from '../src/adapters/loopx/service.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
 import { Scheduler } from '../src/scheduler.js';
@@ -178,6 +179,43 @@ after(async () => {
     rmSync(dataDir, { recursive: true, force: true });
     rmSync(workroot, { recursive: true, force: true });
   }
+});
+
+
+test('only ordinary conversations accept timers, even across binding changes, manual runs and catch-up', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loop-schedule-cutover-'));
+  const hub = await openHub(dir, stubAdapter);
+  t.after(async () => { await hub.closeHub(); rmSync(dir, { recursive: true, force: true }); });
+  const { manager, scheduler, store } = hub;
+  const loop = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const ordinary = await manager.createThread({ agent: 'stub', cwd: workroot });
+  const input = { ...scheduleBody, mode: 'same', threadId: loop.id, enabled: false, catchUp: true };
+  const legacy = await scheduler.create(input);
+  const manual = await scheduler.create(input);
+  const future = await scheduler.create(input);
+  const sibling = await scheduler.create({ ...input, threadId: ordinary.id });
+  const fresh = await scheduler.create({ ...input, mode: 'new', threadId: null });
+  const service = new LoopxService({ dataDir: dir, adapters: new Map([['stub', stubAdapter]]), dirs: manager.dirs });
+  manager.loopx = service;
+  service.attach(manager);
+  const binding = { goalId: 'g-demo', goalAgentId: 'stub', managedAgentId: 'member', goalInstanceId: 'a',
+    workspace: workroot, permission: 'read_only' as const, basis: 'workbench' as const, source: 'launch' as const };
+  service.bindings.set(loop.id, binding);
+  const post = await hub.api('/api/schedules', { method: 'POST', body: JSON.stringify(input) });
+  assert.equal(post.status, 409, 'even disabled Loop timers are invalid');
+  await assert.rejects(scheduler.update(sibling.id, { threadId: loop.id }), /普通对话/);
+  assert.equal((await scheduler.runNow(manual.id)).status, 'skipped');
+  assert.ok(!store.getSchedule(manual.id));
+  service.bindings.set(loop.id, { ...binding, managedLaunch: { sessionId: 'a'.repeat(32), confirmed: true } });
+  store.updateSchedule(legacy.id, { enabled: true, lastFiredAt: '2025-01-01T00:00:00Z' });
+  scheduler.dispose();
+  scheduler.start();
+  await scheduler.tick();
+  assert.ok(!store.getSchedule(legacy.id));
+  assert.ok(!store.getSchedule(future.id));
+  assert.deepEqual(store.listSchedules().map(s => s.id).sort(), [sibling.id, fresh.id].sort());
+  assert.equal(store.listEvents(loop.id).some(e => e.type === 'turn.started'), false);
+  assert.ok(service.binding(loop.id)?.managedLaunch?.confirmed);
 });
 
 async function bindMonthly(t: TestContext, threadId: string) {

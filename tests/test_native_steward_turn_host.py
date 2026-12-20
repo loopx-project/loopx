@@ -390,32 +390,25 @@ def test_native_check_reentry_rejects_changes_but_accepts_progress(steward, tmp_
             assert native["validation"]["status"] == "failed", native
 
 
-@pytest.mark.parametrize("fault", ["checker"])
-def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, tmp_path, monkeypatch, fault):
-    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
+
     service, session, actor, todo_id, observation, _ = managed_fixture(steward, tmp_path, monkeypatch)
     runtime = steward[1]
-    if fault == "checker":
-        checker, _ = configure_native_goal_check(runtime, actor, todo_id, observation)
-    create = ManagedSessionTurn.validator
+    checker, _ = configure_native_goal_check(runtime, actor, todo_id, observation)
+    build = CanonicalTurnTaskValidation.build_validator
     observed = []
 
-    def interrupted(self, *args, **kwargs):
-        validate = create(self, *args, **kwargs)
+    def interrupted(self, **kwargs):
+        validate = build(self, **kwargs)
 
         def after_model(plan, result):
             checks = self.task_validator
 
             def changed_after_checks(plan, result):
                 receipt = checks(plan, result)
-                assert receipt["status"] == "passed", receipt
-                if fault == "checker":
-                    checker.write_text("raise SystemExit(0)\n")
-                else:
-                    cli(runtime, "todo", "update", "--goal-id", actor["goal_id"], "--todo-id", todo_id,
-                        "--agent-id", actor["agent_id"], "--update-operation-id", "after-check-work",
-                        "--text", "A different task after successful validation")
                 observed.append(receipt["status"])
+                checker.write_text("raise SystemExit(0)\n")
                 return receipt
 
             self.task_validator = changed_after_checks
@@ -423,7 +416,7 @@ def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, t
 
         return after_model
 
-    monkeypatch.setattr(ManagedSessionTurn, "validator", interrupted)
+    monkeypatch.setattr(CanonicalTurnTaskValidation, "build_validator", interrupted)
     accepted, _ = service.submit(session["session_id"], agent_id=actor["agent_id"],
         operation_id="post-check-fence", todo_id=todo_id)
     native = finish(runtime, accepted)["response"]["native_loopx"]
@@ -654,6 +647,14 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
                     "--text", "Check the next source.", "--action-kind", "validate",
                     "--claimed-by", actor["agent_id"], "--execute")["todo_id"]
 
+    # A launch can reach its first native invocation while only planning is admitted.
+    from loopx.chat.attachments import persist_session_initial_input
+    from loopx.chat.store import _atomic_write_json
+    persist_session_initial_input(
+        store._session_dir(sid), initial_input={"text": "original launch context", "attachments": []},
+        atomic_write=_atomic_write_json, now_iso=session["created_at"],
+    )
+
     # The model tries to complete work while only a replan is admitted.
     # Its completion must be rejected after a read-only invocation.
     before = capture.stat().st_size
@@ -672,6 +673,8 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert invocations[0]["sandboxPolicy"]["type"] == "readOnly"
     text = invocations[0]["input"][0]["text"]
     assert "Steward governance replan context" in text
+    assert text.count("original launch context") == 1
+    assert store.load_unconsumed_initial_input(sid) is None
     assert "You are the execution agent for a confirmed LoopX Task" not in text
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 

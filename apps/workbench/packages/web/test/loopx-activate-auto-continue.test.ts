@@ -21,13 +21,12 @@ import { setLocale, t } from '../src/i18n/index.js';
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-const LIMITS = { maxLength: 1000, detailOverhead: 13 };
 const CAPS: GoalAgentCapability[] = [
   {
     agent: 'codex',
     goalAgentId: 'codex',
     available: true,
-    managedLaunch: LIMITS,
+    managedLaunch: { subscriptions: true },
     permissions: [
       { id: 'read_only', available: true },
       { id: 'workspace_auto', available: true, isDefault: true, sandboxed: true },
@@ -38,7 +37,17 @@ const CAPS: GoalAgentCapability[] = [
     agent: 'agy',
     goalAgentId: 'agy-cli',
     available: true,
-    reviewedLaunch: { ...LIMITS, executorId: 'agy-cli' },
+    reviewedLaunch: { executorId: 'agy-cli' },
+    permissions: [
+      { id: 'workspace_auto', available: true, isDefault: true, sandboxed: false },
+      { id: 'full_access', available: true },
+    ],
+  },
+  {
+    agent: 'claude',
+    goalAgentId: 'claude-code',
+    available: true,
+    reviewedLaunch: { executorId: 'claude-code' },
     permissions: [
       { id: 'workspace_auto', available: true, isDefault: true, sandboxed: false },
       { id: 'full_access', available: true },
@@ -90,6 +99,7 @@ const makeThread = (overrides: Partial<Thread> = {}): Thread => ({
 
 test('coreAutoContinueUpgrade checks ownerView, basis, goal activation, permission, and capability strictly', () => {
   assert.deepEqual(coreAutoContinueUpgrade(makeBinding(), 'codex', 'active', CAPS, true), { kind: 'managed' });
+  assert.deepEqual(coreAutoContinueUpgrade(makeBinding({ permission: 'full_access' }), 'codex', 'active', CAPS, true), { kind: 'managed' });
   assert.deepEqual(
     coreAutoContinueUpgrade(makeBinding({ goalAgentId: 'agy-cli', permission: 'workspace_auto' }), 'agy', 'active', CAPS, true),
     { kind: 'reviewed', executorId: 'agy-cli' },
@@ -97,6 +107,10 @@ test('coreAutoContinueUpgrade checks ownerView, basis, goal activation, permissi
   assert.deepEqual(
     coreAutoContinueUpgrade(makeBinding({ goalAgentId: 'agy-cli', permission: 'full_access' }), 'agy', 'active', CAPS, true),
     { kind: 'reviewed', executorId: 'agy-cli' },
+  );
+  assert.deepEqual(
+    coreAutoContinueUpgrade(makeBinding({ goalAgentId: 'claude-code', permission: 'full_access' }), 'claude', 'active', CAPS, true),
+    { kind: 'reviewed', executorId: 'claude-code' },
   );
 
   // Ineligible cases
@@ -109,7 +123,6 @@ test('coreAutoContinueUpgrade checks ownerView, basis, goal activation, permissi
   assert.equal(coreAutoContinueUpgrade(makeBinding(), 'codex', 'stopped', CAPS, true), null);
   assert.equal(coreAutoContinueUpgrade(makeBinding(), 'codex', undefined, CAPS, true), null);
   assert.equal(coreAutoContinueUpgrade(makeBinding({ permission: 'read_only' }), 'codex', 'active', CAPS, true), null);
-  assert.equal(coreAutoContinueUpgrade(makeBinding({ permission: 'full_access' }), 'codex', 'active', CAPS, true), null);
   assert.equal(coreAutoContinueUpgrade(makeBinding({ goalAgentId: 'agy-cli', permission: 'read_only' }), 'agy', 'active', CAPS, true), null);
   assert.equal(coreAutoContinueUpgrade(makeBinding(), 'codex-work', 'active', CAPS, true), null);
   assert.equal(coreAutoContinueUpgrade(makeBinding({ goalAgentId: 'other' }), 'agy', 'active', CAPS, true), null);

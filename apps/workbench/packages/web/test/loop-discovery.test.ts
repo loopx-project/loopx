@@ -7,9 +7,8 @@ import { en } from '../src/i18n/locales/en';
 import { ja } from '../src/i18n/locales/ja';
 import { LoopDiscoverySession, type DiscoveryView } from '../src/loopx/discovery-session';
 import { discoveryErrorText, discoveryIsRunning, stepReasonText, visibleCandidates, type LoopDiscoveryCandidate, type LoopDiscoveryStatus } from '../src/loopx/discovery';
-import { boundedSchedule, cadenceLabel, cronLabel, defaultMaxRuns, goalPrefill, starterTemplates } from '../src/loopx/starter-templates';
+import { goalPrefill, starterTemplates } from '../src/loopx/starter-templates';
 import { goalDraftInput } from '../src/loopx/goal-draft';
-import { createConfirmedGoal } from '../src/loopx/goal-creation';
 import { previewGoal } from '../src/loopx/launch';
 
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -22,7 +21,6 @@ const candidate: LoopDiscoveryCandidate = {
   title: 'Synthetic feedback task', summary: 'Fixture summary', evidence: 'Fixture evidence: synthetic issue #1',
   objective: 'Review authorized feedback', completion: 'Link each finding to its evidence', boundary: 'Do not publish',
   suggestedPermission: 'read_only',
-  schedule: { label: 'Daily', cron: '0 10 * * *', prompt: 'Review feedback', maxRuns: 7, endAt: '2027-01-01T00:00:00.000Z' },
 };
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -53,31 +51,20 @@ test('three starters and candidate prefill preserve complete editable fields in 
       assert.deepEqual(templates.map(row => row.id), ['feedback', 'ui', 'launch']);
       for (const row of templates) {
         for (const field of ['title', 'summary', 'objective', 'completion', 'boundary'] as const) assert.ok(row[field].trim());
-        assert.ok(row.schedule.prompt.trim());
-        assert.equal(row.schedule.cron.trim().split(/\s+/).length, 5);
-        // Every starter comes with a cadence that stops by itself, worded on the card in the language on screen.
-        assert.ok(row.schedule.maxRuns != null || row.schedule.endAt != null, row.id);
-        assert.ok(!cadenceLabel(row.schedule).includes('*'), `${row.id}: ${cadenceLabel(row.schedule)}`);
+        assert.ok(!('schedule' in row));
         assert.deepEqual(goalPrefill(row, '/workspace'), {
           text: row.objective, initialTitle: row.title, initialCompletion: row.completion, initialBoundary: row.boundary,
-          initialPermission: row.suggestedPermission, initialCwd: '/workspace', suggestedSchedule: row.schedule,
+          initialPermission: row.suggestedPermission, initialCwd: '/workspace',
         });
       }
       assert.equal(templates[0].suggestedPermission, 'read_only');
       assert.equal(templates[1].suggestedPermission, 'workspace_auto');
     }
-    // Cadence defaults by the nature of the work, each bounded and editable afterwards.
     setLocale('zh');
-    assert.deepEqual(starterTemplates().map(row => [row.id, row.schedule.cron, row.schedule.maxRuns, row.schedule.endAt ?? null]), [
-      ['feedback', '0 10 * * 1-5', 20, null], ['ui', '0 10 * * 1', 8, null], ['launch', '0 10 * * 1-5', 20, null],
-    ]);
-    assert.deepEqual(starterTemplates().map(row => cadenceLabel(row.schedule)), ['每个工作日 10:00 · 最多 20 次', '每周一 10:00 · 最多 8 次', '每个工作日 10:00 · 最多 20 次']);
     assert.equal(goalPrefill({ ...candidate, cwd: '/candidate-workspace' }, '/draft').initialCwd, '/candidate-workspace');
     assert.equal(goalPrefill(candidate, '/draft').initialCwd, '/draft');
-    // A candidate's own cadence is used; one without a stop condition gets the default cap.
-    assert.equal(goalPrefill(candidate, '/draft').suggestedSchedule, candidate.schedule);
-    assert.deepEqual(goalPrefill({ ...candidate, schedule: { cron: '0 9 * * 3', prompt: 'Weekly', maxRuns: null } }, '/draft').suggestedSchedule, { cron: '0 9 * * 3', prompt: 'Weekly', maxRuns: 8 });
-    const keys = Object.keys(zh).filter(key => key.startsWith('loopStarter.') || key.startsWith('loopDiscovery.') || key.startsWith('loopx.goal.schedule')) as Array<keyof typeof zh>;
+    assert.ok(!('suggestedSchedule' in goalPrefill(candidate, '/draft')));
+    const keys = Object.keys(zh).filter(key => key.startsWith('loopStarter.') || key.startsWith('loopDiscovery.')) as Array<keyof typeof zh>;
     for (const dictionary of [en, ja]) for (const key of keys) assert.equal(typeof dictionary[key], typeof zh[key], key);
     assert.equal(en['loopDiscovery.cached'](1), 'View 1 candidate');
     assert.equal(en['loopDiscovery.cached'](2), 'View 2 candidates');
@@ -149,12 +136,12 @@ test('discovery API preserves authenticated methods, cwd encoding, payloads and 
   }
 });
 
-test('preview sends title, objective, acceptance, boundary and permission together', async context => {
+test('preview sends title, objective, acceptance, boundary and permission together on Core managed_runtime', async context => {
   let sent: unknown;
-  context.mock.method(globalThis, 'fetch', async (_: unknown, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return Response.json({ proposalId: 'preview-test' }); });
+  context.mock.method(globalThis, 'fetch', async (_: unknown, init?: RequestInit) => { sent = JSON.parse(String(init?.body)); return Response.json({ proposalId: 'preview-test', executionOwner: 'core_turn' }); });
   const input = { agent: 'test-agent', cwd: '/workspace', permission: 'read_only' as const, title: 'Edited title', objective: 'Edited objective', completion: 'Edited acceptance', boundary: 'Edited boundary' };
   await previewGoal('test-token', input);
-  assert.deepEqual(sent, input);
+  assert.deepEqual(sent, { ...input, executionOwner: 'core_turn' });
 });
 
 test('initialization is read-only; opening supersedes stale GET and always POSTs, including cached results', async () => {
@@ -265,69 +252,4 @@ test('directory/session disposal aborts scan and dismiss; late results never not
   assert.equal(views.length, count);
   old.open(true); old.initialize();
   assert.equal(mock.posts.length, 1);
-});
-
-const goalInput = { token: 'test-token', title: 'Test goal', apply: { proposalId: 'proposal-test', agent: 'draft-agent', permission: 'read_only' as const } };
-
-test('automation off creates only the Goal; apply failure never attempts a schedule', async context => {
-  let applies = 0;
-  context.mock.method(globalThis, 'fetch', async () => { applies++; return Response.json({ threadId: 'thread-test', goalId: 'goal-test' }); });
-  const api = { thread: async () => { throw new Error('unexpected thread read'); }, createSchedule: async () => { throw new Error('unexpected schedule'); }, updateSchedule: async () => { throw new Error('unexpected enable'); } };
-  const done = await createConfirmedGoal({ ...goalInput, api, schedule: null });
-  assert.equal(done.threadId, 'thread-test');
-  assert.equal(done.scheduleError, undefined);
-  assert.equal(applies, 1);
-  context.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'Apply denied' }, { status: 403 }));
-  await assert.rejects(createConfirmedGoal({ ...goalInput, api, schedule: candidate.schedule! }), /Apply denied/);
-});
-
-test('schedule binds the new thread with actual permissions and limits, disabled until readback', async context => {
-  const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
-  let schedule: Record<string, unknown>;
-  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
-    const url = String(input), body = init?.body ? JSON.parse(String(init.body)) : {};
-    calls.push({ url, body });
-    if (url.endsWith('/launch/apply')) return Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
-    if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default' });
-    if (url.endsWith('/api/schedules')) { schedule = { ...body, id: 'schedule-test' }; return Response.json(schedule); }
-    if (url.endsWith('/api/schedules/schedule-test')) return Response.json({ ...schedule, enabled: true });
-    throw new Error(`Unexpected URL: ${url}`);
-  });
-  const done = await createConfirmedGoal({ ...goalInput, api: new Api('test-token'), schedule: candidate.schedule! });
-  assert.equal(done.scheduleError, undefined);
-  assert.deepEqual(calls.map(call => call.url), ['/api/loopx/launch/apply', '/api/threads/thread-test', '/api/schedules', '/api/schedules/schedule-test']);
-  assert.deepEqual(calls[2].body, {
-    name: 'Test goal', agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default', mode: 'same', threadId: 'thread-test',
-    enabled: false, prompt: candidate.schedule!.prompt, cron: candidate.schedule!.cron, maxRuns: 7, endAt: candidate.schedule!.endAt,
-  });
-  assert.deepEqual(calls[3].body, { enabled: true });
-});
-
-test('schedule errors retain the created Goal and unsupported limit readback never enables it', async context => {
-  for (const failure of ['create', 'limits', 'binding', 'permission', 'enable'] as const) {
-    let applies = 0, enables = 0;
-    let schedule: Record<string, unknown>;
-    context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
-      const url = String(input), body = init?.body ? JSON.parse(String(init.body)) : {};
-      if (url.endsWith('/launch/apply')) { applies++; return Response.json({ threadId: 'thread-test', goalId: 'goal-test' }); }
-      if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/workspace', permissionMode: 'default' });
-      if (url.endsWith('/api/schedules')) {
-        if (failure === 'create') return Response.json({ error: 'Schedule unavailable' }, { status: 503 });
-        schedule = { ...body, id: 'schedule-test' };
-        if (failure === 'limits') delete schedule.maxRuns;
-        if (failure === 'binding') schedule.threadId = 'wrong-thread';
-        if (failure === 'permission') schedule.permissionMode = 'bypassPermissions';
-        return Response.json(schedule);
-      }
-      enables++;
-      return Response.json({ ...schedule, enabled: false });
-    });
-    const done = await createConfirmedGoal({ ...goalInput, api: new Api('test-token'), schedule: candidate.schedule! });
-    assert.equal(done.threadId, 'thread-test', failure);
-    assert.equal(done.goalId, 'goal-test', failure);
-    assert.ok(done.scheduleError, failure);
-    assert.equal(applies, 1, failure);
-    assert.equal(enables, failure === 'enable' ? 1 : 0, failure);
-    assert.ok(t('loopx.goal.scheduleFailed', done.scheduleError).includes(done.scheduleError));
-  }
 });

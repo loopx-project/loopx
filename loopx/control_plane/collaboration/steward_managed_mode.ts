@@ -449,8 +449,8 @@ function codexTaskPermission(mode: unknown): boolean {
   return mode === "read_only" || mode === "workspace_write" || mode === "unrestricted_explicit";
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
-const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "claude-code", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "claude", "pi", "opencode"]);
 
 function managedEndpoint(agent: unknown) {
   if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
@@ -2579,7 +2579,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   if (params.host === "oar"
       && (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id))) {
     throw new EffectRuntimeRequestError(
-      "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+      "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, claude, pi, or opencode)",
     );
   }
 

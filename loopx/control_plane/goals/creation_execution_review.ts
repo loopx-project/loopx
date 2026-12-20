@@ -22,8 +22,11 @@ export function normalizeGoalCreationExecution(params: JsonObject): JsonObject {
   // session may bind the first Todo to a different, canonical member.
   if (params.managed_agent_id !== undefined) {
     const member = params.managed_agent_id;
+    const allowedPermission = params.agent_id === "codex"
+      ? (params.permission === "read_only" || params.permission === "workspace_write_on_confirmation")
+      : params.permission === "workspace_write_on_confirmation";
     if (params.open_session !== false || typeof params.agent_id !== "string" || !params.agent_id.trim()
-        || params.permission !== "workspace_write_on_confirmation" || params.start_execution === true
+        || !allowedPermission || params.start_execution === true
         || params.native_token_budget != null || (params.heartbeat as JsonObject | undefined)?.enabled === true
         || typeof member !== "string" || !/^[a-z][a-z0-9_.:@-]{0,79}$/.test(member)) {
       throw new EffectRuntimeRequestError("managed_agent_id requires a canonical member and host-managed Goal creation");

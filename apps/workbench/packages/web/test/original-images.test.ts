@@ -181,7 +181,7 @@ test('image-only steering pins an uncertain retry to the original turn across re
   const steerNow = async () => {
     await act(async () => {
       const steerBtn = ui.root.findAllByProps({ 'data-original-composer-steer': 'true' })[0];
-      if (steerBtn) steerBtn.props.onClick();
+      if (steerBtn) await steerBtn.props.onClick();
       else await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
     });
   };
@@ -263,12 +263,12 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   await act(async () => editor().props.onChange({ target: { value: 'queued follow-up' } }));
   let prevented = false;
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: true, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() { prevented = true; },
     });
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: true, keyCode: 229 },
       preventDefault() { prevented = true; },
@@ -279,7 +279,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
 
   // 3. Default Enter queues with delivery='queue' (including pasted image).
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() { prevented = true; },
@@ -308,7 +308,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   assert.equal(ui.root.findAllByType('img').length, 1);
   await act(async () => editor().props.onChange({ target: { value: 'steer right now' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
@@ -328,7 +328,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
 
   await act(async () => editor().props.onChange({ target: { value: 'enter steers when swapped' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
@@ -339,7 +339,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
 
   await act(async () => editor().props.onChange({ target: { value: 'cmd+enter queues when swapped' } }));
   await act(async () => {
-    editor().props.onKeyDown({
+    await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false,
       nativeEvent: { isComposing: false, keyCode: 13 },
       preventDefault() {},
