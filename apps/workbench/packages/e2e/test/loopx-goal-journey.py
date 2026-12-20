@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 ROOT = Path(__file__).resolve().parents[5]
@@ -90,6 +91,13 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
             )
             assert result.returncode == 0, result.stdout + result.stderr + "\n" + core_log.read_text()
             report = json.loads(result.stdout)
+            store = ChatSessionStore(runtime, startup_maintenance=False, compact_on_init=False)
+            session = store.load_session(report["managedSessionId"])
+            assert session and session["goal_id"] == report["goalId"] and session["managed_agent_id"]
+            initial = store.load_unconsumed_initial_input(report["managedSessionId"])
+            assert initial and initial["text"] == report["initialText"]
+            images = ["data:image/png;base64," + report.pop("imageData")] if with_picture else []
+            assert [item["data_url"] for item in initial["attachments"]] == images
             assert report["withPicture"] == with_picture
             marker = runtime / "authority" / f"provider-{hashlib.sha256(report['goalId'].encode()).hexdigest()}.json"
             assert json.loads(marker.read_text())["provider"] == "sqlite"
