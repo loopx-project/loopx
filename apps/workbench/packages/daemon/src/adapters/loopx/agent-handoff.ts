@@ -81,7 +81,7 @@ export class AgentHandoff {
   }
 
   /** Re-read the adapter after slow Core operations, including recovery after a restart. */
-  private async verifyPause(manager: ThreadManager, id: string, { source, revision }: HandoffCheckpoint, observedRevision = revision) {
+  private async verifyPause(manager: ThreadManager, id: string, { source, revision }: Pick<HandoffCheckpoint, 'source' | 'revision'>, observedRevision = revision) {
     if (source.host !== 'pi') return;
     const { pi, sessionId, path } = await locateSession(this.deps, manager, this.bindings.get(id), id);
     requireHandoff(manager.handoffIdle(id) && sessionId === source.sessionId && pi && pi.agentId === source.agentId
@@ -97,6 +97,22 @@ export class AgentHandoff {
     const efforts: string[] = models[0]?.efforts ?? [];
     requireHandoff(models.length === 1 && this.reviewedAgent(choice.executor) === agent
       && (choice.effort === null ? !efforts.length : efforts.includes(choice.effort)), 'destination');
+  }
+
+  /** Optional owner read. Bind it to the reviewed transcript without advancing the checkpoint. */
+  async claimedTasks(manager: ThreadManager, id: string, revision: string) {
+    try {
+      const binding = this.bindings.get(id);
+      requireHandoff(binding && !this.locked(id), 'busy');
+      const { origin, native } = await this.source(manager, id, binding.handoff);
+      requireHandoff(native.revision === revision, 'changed');
+      const result = await this.core.claimedTasks(origin);
+      if (origin.host === 'pi') await this.verifyPause(manager, id, { source: origin, revision });
+      else requireHandoff((await nativeSource(origin, native.path)).revision === revision, 'changed');
+      requireHandoff(this.bindings.get(id) === binding && !this.locked(id) && manager.handoffIdle(id)
+        && manager.getThread(id).agentSessionId === origin.sessionId, 'changed');
+      return result;
+    } catch (err) { throw handoffFailure(err); }
   }
 
   async preview(manager: ThreadManager, id: string) {

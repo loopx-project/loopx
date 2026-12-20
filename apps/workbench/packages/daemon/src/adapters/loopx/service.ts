@@ -2073,6 +2073,11 @@ export class LoopxService implements LoopxHooks {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const id = decodeURIComponent(handoff[1]);
       const input = method === 'POST' ? await body(req, 4096) : undefined;
+      const revision = url.searchParams.get('revision');
+      if (method === 'GET' && handoff[2] && owner && url.searchParams.size === 1 && revision) {
+        send(res, 200, await this.handoffs.claimedTasks(this.manager, id, revision));
+        return true;
+      }
       if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
         throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
       }

@@ -67,6 +67,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = {
+    duringRead: undefined as (() => void) | undefined,
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
     transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
     dropPreparation: '' as string | Record<string, unknown>,
@@ -90,6 +91,12 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : null;
     switch (path) {
+      case '/api/chat/todo/handoff':
+        assert.equal(req.method, 'GET');
+        assert.deepEqual(Object.fromEntries(searchParams), { ...row, goal_instance_id: 'edition' });
+        facts.duringRead?.();
+        return ok({ goal_id: 'book', agent_id: facts.actor, goal_instance_id: 'edition',
+          provider_revision: 'snapshot', claimed_count: 1, preview: { todo_id: 'todo_a', failed_attempt_count: 1 } });
       case '/api/attached-sessions':
         return ok({ managed_upstream_complete: !facts.incomplete, managed_upstream_sessions: [],
           bindings: released && !facts.failReadback ? peers : facts.clash ? [row, { ...row, session_id: 'sibling' }] : [row, ...peers] });
@@ -270,14 +277,35 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     });
     return { status: res.status, ...await res.json() as any };
   };
+  const claims = (revision: string, auth = token) => fetch(new URL(
+    '/api/loopx/agent-handoff/' + thread.id + '/managed-handoff?' + new URLSearchParams({ revision }), url),
+    { headers: { Authorization: 'Bearer ' + auth } });
   const selection = async () => {
     const preview = await call();
     assert.equal(preview.status, 200, preview.error);
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { stream, activityReads, call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { stream, activityReads, call, claims, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
 }
+
+for (const host of ['agy', 'pi'] as const) test(host + ': only the reviewed source can read task continuity', async t => {
+  const { selection, claims, facts, link, append, pause, registryGoal } = await setup(t, host);
+  const { revision } = await selection();
+  assert.equal((await claims(revision, link)).status, 403);
+  const response = await claims(revision);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).preview, { todo_id: 'todo_a', failed_attempt_count: 1 });
+  facts.actor = 'other';
+  assert.equal((await claims(revision)).status, 409);
+  facts.actor = 'writer';
+  facts.duringRead = () => host === 'pi' ? pause({ generation: 8 }) : append('A newer outcome');
+  assert.equal((await claims(revision)).status, 409);
+  facts.duringRead = undefined;
+  assert.equal((await claims(revision)).status, 409);
+  assert.equal(facts.opens + facts.prepares + facts.turns + facts.transfers + facts.enables, 0);
+  assert.ok(!registryGoal().released);
+});
 
 test('a Core attachment is a pointer, including after viewing, searching, syncing and reading a newer host message', async t => {
   const { call, append, manager, thread, store, link } = await setup(t);

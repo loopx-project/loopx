@@ -50,11 +50,21 @@ test('managed handoff requires a local owner and does not change ordinary sessio
   assert.equal(await post(node + attached, token), 403);
   assert.equal(await post(hub + attached, operator), 403);
   assert.equal(await post(hub + '/api/hosts/other/proxy' + attached.slice(4), token), 403);
+  const preview = '/api/loopx/api/chat/todo/handoff';
+  const read = async (url: string, bearer: string) =>
+    (await fetch(url, { headers: { Authorization: 'Bearer ' + bearer } })).status;
+  for (const link of [reader, operator]) {
+    assert.equal(await read(hub + preview + '?goal_id=book', link), 403);
+    assert.equal(await read(hub + preview + ';view', link), 403);
+  }
+  assert.equal(await read(node + preview, token), 403);
+  assert.equal(await read(hub + '/api/hosts/other/proxy' + preview.slice(4), token), 403);
   assert.equal(remote.mock.callCount(), 0);
   const bare = await run(createServer((req, res) => void proxyToCore(req, res, handoff, '', coreUrl)));
   assert.equal(await post(bare), 403);
   assert.deepEqual(received, []);
   assert.equal(await post(hub + path, token), 409);
   assert.equal(await post(hub + '/api/loopx' + session + '/turns', operator), 409);
-  assert.deepEqual(received, [handoff, session + '/turns']);
+  assert.equal(await read(hub + preview, token), 409);
+  assert.deepEqual(received, [handoff, session + '/turns', '/api/chat/todo/handoff']);
 });

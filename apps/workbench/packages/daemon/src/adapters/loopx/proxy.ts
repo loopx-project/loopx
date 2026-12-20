@@ -69,7 +69,7 @@ export function attachedHandoff(path: string) {
 
 /** Core strips trailing slashes and final path parameters when dispatching session actions. */
 export function isManagedHandoff(path: string | null): boolean {
-  return path !== null && /^\/api\/chat\/sessions\/[^/]+\/managed-handoff\/*(?:;[^/]*)?$/.test(path);
+  return path !== null && /^\/api\/chat\/(?:sessions\/[^/]+\/managed-handoff|todo\/handoff)\/*(?:;[^/]*)?$/.test(path);
 }
 
 export interface ProxyToCoreOptions {
