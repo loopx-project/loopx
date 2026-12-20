@@ -648,7 +648,7 @@ def build_turn_settlement_callbacks(
     runtime_root: Path,
     runtime_root_arg: str | None,
     goal_ref: Any,
-    delivery_workspace_path: Path | None,
+    workspace: TurnCompletionWorkspace,
     settlement_identity: SettlementIdentity,
     native_task: bool,
     replan_guard_scoped: bool,
@@ -669,7 +669,9 @@ def build_turn_settlement_callbacks(
     # Bind the admission and debit to the original work even on an explicit retry.
     work = settlement_identity
     obligation = work.replan_obligation_id or work.work_lane_obligation_id or work.request_subject is not None
-    todo = work.todo_id if native_task and work.todo_id and not obligation else None
+    # A report can finish in a shared checkout even when the next task needs
+    # a worktree. Bind the debit to the admitted task and its own evidence.
+    todo = work.todo_id if (native_task or workspace.delivery_exempt) and not obligation else None
     source = (quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
               if todo or obligation else None)
 
@@ -692,7 +694,7 @@ def build_turn_settlement_callbacks(
             execute=True,
             source=source or "adapter",
             agent_id=args.agent_id,
-            workspace_path=delivery_workspace_path,
+            workspace_path=workspace.delivery_path,
             todo_id=todo,
             replan_obligation_id=work.replan_obligation_id,
             turn_instance_id=work.turn_instance_id if source else None,
