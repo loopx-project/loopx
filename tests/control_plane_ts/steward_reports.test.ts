@@ -1122,6 +1122,12 @@ test("managed recovery requires the exact zero-delivery pre-host attempt and cur
       selection_event: selection, ...change},
   }).retry_allowed;
   assert.equal(resume(), true);
+  const stoppedSelection = {...selection, error_code: "interrupted"};
+  assert.equal(resume({}, {}, {selection_event: stoppedSelection}), true);
+  assert.equal(resume({}, {status: "completed", response: {native_loopx: stoppedSelection}},
+    {selection_event: stoppedSelection}), false);
+  assert.equal(resume({upstream_context_history: []}, {}, {selection_event: stoppedSelection}), false);
+  assert.equal(resume({}, {}, {selection_event: {...selection, error_code: "unknown_failure"}}), false);
   assert.throws(() => resume({active_turn_id: "busy"}), /busy/u);
   for (const patch of [{upstream_context_history: []}, {upstream_thread_id: "native"},
       {upstream_context_history: [{...predecessor, handoff_at: started}]}]) assert.equal(resume(patch), false);

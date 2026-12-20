@@ -447,7 +447,8 @@ def test_receiver_rechecks_only_unstarted_work(steward, tmp_path, monkeypatch, p
             corrupt.setattr(store, "recovery_events", lambda *a, **kw: events[:-1])
             assert not check(operation, prior)
             for change in ({"agent_selection": {"host_invoked": True, "todo_id": todo}},
-                           {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}}):
+                           {"effects": {**event["effects"], "quota_spent": True}}, {"receipt": {}},
+                           {"error_code": "unknown_failure"}):
                 mutated = [*events[:-2], {**events[-2], "payload": {**event, **change}}, events[-1]]
                 corrupt.setattr(store, "recovery_events", lambda *a, **kw: mutated)
                 assert not check(operation, prior)
