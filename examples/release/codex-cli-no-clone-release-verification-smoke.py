@@ -220,6 +220,7 @@ def main() -> None:
         with tarfile.open(archive, "w:gz") as tar:
             for name in (
                 "loopx",
+                "packages/loopx-lark/src",
                 "scripts",
                 "skills",
                 "docs",

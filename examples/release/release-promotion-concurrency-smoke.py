@@ -328,6 +328,9 @@ def assert_incomplete_candidate_does_not_replace_default(root: Path) -> None:
     broken_root = root / "broken-source"
     shutil.copytree(REPO_ROOT / "loopx", broken_root / "loopx")
     shutil.copytree(REPO_ROOT / "scripts", broken_root / "scripts")
+    # Keep the Lark runtime intact so the missing quota module reaches doctor.
+    lark_src = Path("packages/loopx-lark/src")
+    shutil.copytree(REPO_ROOT / lark_src, broken_root / lark_src)
     for filename in ("LICENSE", "README.md", "pyproject.toml", "package.json", "package-lock.json"):
         shutil.copy2(REPO_ROOT / filename, broken_root / filename)
     (broken_root / "loopx" / "quota.py").unlink()
