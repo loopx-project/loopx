@@ -30,7 +30,7 @@ from .managed_retry import (
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
-    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS,
+    ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
     _past_precommit_cooldown,
     advancement_turn_id,
@@ -867,7 +867,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # Already delivered via steering or enqueue. Recheck once with reply
         # preemption cleared, keeping the same execution context for binding.
     drift_facts = _inbox_binding_drift_facts(guard)
-    operation: str | None
+    operation: str | None = None
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
@@ -1019,10 +1019,19 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
 
     if len(rows) > 1 and action_portfolio_requires_explicit_selection(guard):
-        # Existing retained attempts stay retained. With a single remaining
-        # candidate preserve the original bound continuation and retry identity.
-        rows = [row for row in rows if operation_for(row, allow_retry=False) is not None]
-        while len(rows) > 1:
+        # Core already bound a numbered quota retry. Reopening selection
+        # would discard its task and attempt identity. Keep Core's ordering.
+        selectable = []
+        for row in rows:
+            candidate = operation_for(row, allow_retry=False)
+            if candidate is None:
+                continue
+            if ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
+                bound, operation = str(row["todo_id"]), candidate
+                break
+            selectable.append(row)
+        rows = selectable
+        while operation is None and len(rows) > 1:
             revisions = {str(row["todo_id"]): revisions[str(row["todo_id"])] for row in rows}
             base = choice_operation(revisions)
             followup: dict[str, Any] = {}
@@ -1053,7 +1062,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
                 continue
             choices = revisions
             break
-    if choices is None:
+    if operation is None:
         for todo in rows:
             operation = operation_for(todo, allow_retry=True)
             if operation is not None:
