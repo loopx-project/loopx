@@ -303,3 +303,66 @@ def test_project_asset_deferred_resume_candidates_stay_claimant_fair() -> None:
     assert "todo_unclaimed_1" in kept_ids
     assert "todo_ops_0" in kept_ids
     assert "todo_scout_0" in kept_ids
+
+
+def test_project_asset_summary_is_public_safe_matches_canonical_regex_across_all_surfaces() -> None:
+    from loopx.control_plane.runtime.public_safety import (
+        LOCAL_PATH_SURFACE_PATTERN,
+        SECRET_LIKE_SURFACE_PATTERN,
+    )
+    from loopx.control_plane.work_items.project_asset import (
+        project_asset_summary_is_public_safe,
+    )
+
+    samples = [
+        {"title": "Clean advancement task", "task_class": "advancement_task", "next_action": "Run tests"},
+        {"note": "Bearer AbCdEf0123456789xyz"},
+        {"note": "https://alice:s3cr3tpass@example.com/repo"},
+        {"note": "api_key=abc12345"},
+        {"note": "AWS_SECRET_ACCESS_KEY: supersecretvalue"},
+        {"note": "ak=mykeyvalue"},
+        {"note": "sk_1234567890abcd"},
+        {"note": "prefix\u4e2dak_1234567890abcd"},
+        {"note": "ghp_0123456789abcdef012345"},
+        {"note": "github_pat_0123456789abcdef012345"},
+        {"note": "AKIA0123456789ABCDEF"},
+        {"note": "xoxb-0123456789abcdef"},
+        {"note": "sk-ant-0123456789abcdefghijklmnop"},
+        {"note": "access_token=0123456789abcdef"},
+        {"note": "token: 0123456789abcdef"},
+        {"note": "password=my_long_secret_password"},
+        {"note": "secret: my_long_secret_value"},
+        {"note": "-----BEGIN RSA PRIVATE KEY-----\nabc\n-----END RSA PRIVATE KEY-----"},
+        {"note": "/Users/demo/workspace/app.py"},
+        {"note": "/tmp/run-artifact.json"},
+        {"note": "C:\\repo\\project\\main.py"},
+        {"note": "\\\\fileserver\\share\\file.txt"},
+        {"note": "safe relative src/app.py and key=short and task_class=advancement_task"},
+    ]
+    for sample in samples:
+        raw = repr(sample)
+        expected = (
+            LOCAL_PATH_SURFACE_PATTERN.search(raw) is None
+            and SECRET_LIKE_SURFACE_PATTERN.search(raw) is None
+        )
+        assert project_asset_summary_is_public_safe(sample) is expected, sample
+
+
+def test_registry_private_markers_early_exit_matches_full_scan() -> None:
+    from loopx.registry import registry_private_markers
+
+    payload = {
+        "goals": [
+            {
+                "id": f"goal-{idx}",
+                "repo": f"/workspace/project-{idx}",
+                "url": f"https://example.invalid/doc/{idx}",
+                "placeholder": "/path/to/example",
+            }
+            for idx in range(40)
+        ]
+    }
+    markers = registry_private_markers(payload)
+    assert len(markers) == 25
+    assert markers[0] == {"path": "goals[0].repo", "kind": "local_path"}
+    assert markers[1] == {"path": "goals[0].url", "kind": "raw_source_reference"}

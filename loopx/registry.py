@@ -276,37 +276,79 @@ def _iter_registry_values(value: Any, prefix: str = "") -> list[tuple[str, Any]]
     return rows
 
 
+_REGISTRY_LOCAL_PATH_KEY_NAMES = frozenset({
+    "repo",
+    "source_registry",
+    "json_path",
+    "markdown_path",
+    "index_path",
+    "common_runtime_root",
+    "global_registry",
+})
+_REGISTRY_RAW_SOURCE_REF_KEY_NAMES = frozenset({
+    "url",
+    "doc_url",
+    "wiki_url",
+    "document_id",
+    "wiki_node_token",
+    "source_ref",
+})
+_REGISTRY_PRIVATE_MARKER_LIMIT = 25
+
+
 def registry_private_markers(payload: dict[str, Any]) -> list[dict[str, str]]:
     markers: list[dict[str, str]] = []
-    for key_path, value in _iter_registry_values(payload):
+    stack: list[tuple[str, Any]] = [("", payload)]
+    local_path_keys = _REGISTRY_LOCAL_PATH_KEY_NAMES
+    raw_source_keys = _REGISTRY_RAW_SOURCE_REF_KEY_NAMES
+    local_path_search = LOCAL_PATH_RE.search
+    private_text_search = PRIVATE_REGISTRY_TEXT_RE.search
+    isabs = os.path.isabs
+    while stack:
+        key_path, value = stack.pop()
         if value is None:
             continue
-        if isinstance(value, (dict, list)):
+        if isinstance(value, dict):
+            if value:
+                items = list(value.items())
+                for key, item in reversed(items):
+                    if item is not None:
+                        stack.append((f"{key_path}.{key}" if key_path else str(key), item))
             continue
-        key_name = key_path.split(".")[-1].lower()
-        text = str(value)
+        if isinstance(value, list):
+            if value:
+                for index in range(len(value) - 1, -1, -1):
+                    item = value[index]
+                    if item is not None:
+                        stack.append((f"{key_path}[{index}]" if key_path else f"[{index}]", item))
+            continue
+        dot = key_path.rfind(".")
+        key_name = (key_path[dot + 1 :] if dot >= 0 else key_path).lower()
+        if isinstance(value, (bool, int, float)):
+            if key_name in raw_source_keys:
+                markers.append({"path": key_path, "kind": "raw_source_reference"})
+                if len(markers) >= _REGISTRY_PRIVATE_MARKER_LIMIT:
+                    break
+            continue
+        text = value if isinstance(value, str) else str(value)
         if text.startswith("/path/to/"):
             continue
-        if key_name in {
-            "repo",
-            "source_registry",
-            "json_path",
-            "markdown_path",
-            "index_path",
-            "common_runtime_root",
-            "global_registry",
-        } and (Path(text).is_absolute() or LOCAL_PATH_RE.search(text)):
+        has_path_char = "/" in text or "~" in text
+        if key_name in local_path_keys and (
+            isabs(text) or (has_path_char and local_path_search(text))
+        ):
             markers.append({"path": key_path, "kind": "local_path"})
-            continue
-        if key_name in {"url", "doc_url", "wiki_url", "document_id", "wiki_node_token", "source_ref"}:
+        elif key_name in raw_source_keys:
             markers.append({"path": key_path, "kind": "raw_source_reference"})
-            continue
-        if LOCAL_PATH_RE.search(text):
+        elif has_path_char and local_path_search(text):
             markers.append({"path": key_path, "kind": "local_path"})
-            continue
-        if PRIVATE_REGISTRY_TEXT_RE.search(text):
+        elif len(text) >= 5 and private_text_search(text):
             markers.append({"path": key_path, "kind": "private_text"})
-    return markers[:25]
+        else:
+            continue
+        if len(markers) >= _REGISTRY_PRIVATE_MARKER_LIMIT:
+            break
+    return markers
 
 
 def _registry_role(payload: dict[str, Any]) -> str:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from functools import partial
+import re
 from typing import Literal
 
 from ..runtime.public_safety import (
@@ -34,6 +35,26 @@ PROJECT_ASSET_HANDOFF_STATE_TRACE_CHECK_KEYS: tuple[str, ...] = (
     "handoff_sanitized_surface",
 )
 
+_LOCAL_PATH_LITERAL_ANCHORS = (
+    "/Users/", "/home/", "/Volumes/", "/private/", "/tmp/", "/var/", "/etc/",
+    "/opt/", "/srv/", "/mnt/", "/root/", "/data/", "/workspace/", "/workspaces/",
+    ":/", ":\\", "\\\\",
+)
+_SECRET_PROVIDER_LITERAL_ANCHORS = (
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "akia", "asia",
+    "xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-", "aiza", "sk_live_", "sk_test_",
+    "rk_live_", "rk_test_", "sk-proj-", "sk-svcacct-", "sk-admin-", "sk-ant_",
+    "sk-ant-", "npm_", "pypi-", "eyj",
+)
+_SECRET_WINDOW_SCANS: tuple[tuple[str, re.Pattern[str], int, bool], ...] = (
+    ("bearer", re.compile(r"bearer\s+[a-z0-9._~+/=-]{16,}"), 1, False),
+    ("key", re.compile(r"key[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+"), 32, False),
+    ("ak", re.compile(r"ak(?:[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|[-_=:][a-z0-9_=-]{10,})"), 1, True),
+    ("sk", re.compile(r"sk(?:[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|[-_=:][a-z0-9_=-]{10,})"), 1, True),
+    ("token", re.compile(r"token[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}"), 16, False),
+    ("password", re.compile(r"password[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}"), 1, False),
+    ("secret", re.compile(r"secret[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}"), 1, False),
+)
 SupportMode = Literal["reward_capture", "decision_support", "read_only_observer", "selective_assist"]
 
 _ACTIVE_STATE_WARNING_KEYS: tuple[str, ...] = (
@@ -369,9 +390,42 @@ def attach_active_state_project_asset_fields(
     return attached
 
 
+def _has_local_path_surface_fast(text: str) -> bool:
+    if not any(anchor in text for anchor in _LOCAL_PATH_LITERAL_ANCHORS):
+        return False
+    return LOCAL_PATH_SURFACE_PATTERN.search(text) is not None
+
+
+def _has_secret_like_surface_fast(text: str) -> bool:
+    lower = text.lower()
+    if "://" in lower and "@" in lower:
+        if SECRET_LIKE_SURFACE_PATTERN.search(text) is not None:
+            return True
+    for anchor, pattern, lookback, ascii_word_guard in _SECRET_WINDOW_SCANS:
+        if anchor not in lower:
+            continue
+        for match in pattern.finditer(lower):
+            pos = match.start()
+            if ascii_word_guard and pos > 0:
+                prev = lower[pos - 1]
+                if prev.isascii() and (prev.isalnum() or prev == "_"):
+                    continue
+            if SECRET_LIKE_SURFACE_PATTERN.search(text, max(0, pos - lookback), match.end()) is not None:
+                return True
+    if "private key" in lower and "---" in lower:
+        if SECRET_LIKE_SURFACE_PATTERN.search(text) is not None:
+            return True
+    for anchor in _SECRET_PROVIDER_LITERAL_ANCHORS:
+        if anchor in lower:
+            if SECRET_LIKE_SURFACE_PATTERN.search(text) is not None:
+                return True
+            break
+    return False
+
+
 def project_asset_summary_is_public_safe(project_asset: Mapping[str, object]) -> bool:
     text = repr(project_asset)
-    return not LOCAL_PATH_SURFACE_PATTERN.search(text) and not SECRET_LIKE_SURFACE_PATTERN.search(text)
+    return not _has_local_path_surface_fast(text) and not _has_secret_like_surface_fast(text)
 
 
 def project_asset_handoff_check_projection(item: dict[str, object]) -> dict[str, object] | None:
