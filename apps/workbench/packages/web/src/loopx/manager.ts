@@ -414,17 +414,19 @@ export async function applyMachineNamespace(token: string | undefined, namespace
   if (source && preview.current_revision !== source.revision) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
   if (!revision) return null;
-  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
+  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown; status?: unknown; action?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration, expected_plan_revision: revision }),
     signal,
   }, source?.hostId);
   if (typeof applied.transaction_id === 'string' && applied.transaction_id) return applied.transaction_id;
   if (typeof applied.rollback_id === 'string' && applied.rollback_id) return applied.rollback_id;
+  if (applied.status === 'unchanged' || applied.action === 'unchanged') return 'unchanged';
   return null;
 }
 
 async function rollbackMachineTransaction(token: string | undefined, transactionId: string): Promise<void> {
+  if (!transactionId || transactionId === 'unchanged') return;
   try {
     const preview = await call<{ rollback_allowed?: unknown; plan_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/rollback', {
       method: 'POST',

@@ -359,6 +359,13 @@ export function StewardModelPicker({
       setStatus('');
       setModelsError('');
       setPreview(undefined);
+      void readStewardModel(token, hostId).then(latest => {
+        if (!mountedRef.current) return;
+        const schema = latest.config.schema_version;
+        if (schema !== V0_SCHEMA && schema !== V1_SCHEMA) return;
+        sourceRef.current = latest;
+        setSource(latest);
+      }).catch(() => {});
       void fetchModels(choice.endpoint);
     }}
     trigger={<>

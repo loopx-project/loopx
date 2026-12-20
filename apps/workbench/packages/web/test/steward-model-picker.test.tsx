@@ -357,3 +357,33 @@ test('deduplicates antigravity LS when agy-cli is ready unless antigravity is ac
   const noCli = base.map(row => row.value === 'agy-cli' ? { ...row, available: false } : row);
   assert.deepEqual(visibleStewardExecutors(noCli, 'codex').map(row => row.value), ['antigravity', 'codex']);
 });
+
+test('unchanged machine-configuration apply still succeeds when switching back to matching disk defaults', async () => {
+  setLoopxHostId(null);
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.endsWith('/api/chat/machine-configuration/apply')) {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { namespace_configuration: typeof fx.stored };
+      fx.stored = { ...body.namespace_configuration };
+      return new Response(JSON.stringify({ ok: true, status: 'unchanged', action: 'unchanged', transaction_id: null, rollback_id: null }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } });
+    }
+    return baseFetch(input, init);
+  }) as typeof fetch;
+  let renderer: ReactTestRenderer | undefined;
+  try {
+    const mounted = await renderPicker({ sessionSelection: { endpoint: 'agy-cli', model: 'gemini-3.1-pro', effort: 'high' } });
+    renderer = mounted.renderer;
+    await open(renderer);
+    await act(async () => { byTestId(renderer!.root, 'steward-model-executor-codex').props.onClick(); });
+    await waitFor(() => mounted.changed.length === 1);
+    assert.equal(mounted.changed[0]?.endpoint, 'codex');
+    assert.equal(mounted.changed[0]?.executorChanged, true);
+    assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+  } finally {
+    await act(async () => renderer?.unmount());
+    fx.restore();
+  }
+});
