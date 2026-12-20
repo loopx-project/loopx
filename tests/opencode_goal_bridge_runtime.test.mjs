@@ -166,7 +166,7 @@ function harness(initialDecision, { lockStore = memoryLockStore(), store = memor
     quotaProbe: async () => {
       calls.quota += 1
       if (decision instanceof Error) throw decision
-      return decision
+      return typeof decision === "function" ? decision(calls.quota) : decision
     },
     setTimer: (callback, delay) => {
       const timer = { callback, cleared: false, delay, unref() {} }
@@ -231,6 +231,22 @@ test("gates active and quiet idle turns through LoopX quota", async () => {
   await hooks.event({ event: { type: "session.idle", properties: { sessionID: "session-idle" } } })
   assert.equal(fixture.calls.event, 1)
   assert.equal(fixture.scheduled.at(-1).delay, 180_000)
+
+  // A due recheck shortens the next wait without authorizing a turn.
+  fixture.setDecision({
+    should_run: false,
+    scheduler_hint: {
+      reset_policy: { reset_token: "wait-1" },
+      cold_path_detail: {
+        local_scheduler: { example_progression_minutes: [3, 6, 12], recheck_after_seconds: 150 },
+        frontier_recheck: { frontier_recheck_after_seconds: 90 },
+      },
+    },
+  })
+  await fixture.scheduled.at(-1).callback()
+  assert.equal(fixture.scheduled.at(-1).delay, 90_000)
+  assert.equal((await fixture.store.read("session-idle")).unchangedPolls, 2)
+  assert.equal(fixture.calls.event, 1)
 })
 
 
@@ -591,6 +607,94 @@ test("validated closure stops timers and subsequent idle events cannot restart i
   await hooks.event(idle)
   assert.equal(fixture.calls.event, 0)
   assert.equal(fixture.calls.quota, 1)
+})
+
+
+function quietDecision(token = "idle") {
+  return {
+    ok: true,
+    should_run: false,
+    scheduler_hint: {
+      action: "backoff_until_state_change",
+      reset_policy: { reset_token: token },
+      cold_path_detail: { local_scheduler: { example_progression_minutes: [30, 60, 120] } },
+      unchanged_poll: {
+        limits: { local_scheduler: 3 },
+        after_limits: { local_scheduler: "stop_tick_loop" },
+        final_quota_replan_check_enabled: true,
+        final_quota_replan_check_action: "rerun_quota_should_run_once",
+      },
+    },
+  }
+}
+
+
+test("idle limit probes once more and dispatches only on fresh admission", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+  for (const final of [quiet, run, quietDecision("changed")]) {
+    const fixture = harness(count => count <= 3 ? quiet : final)
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    const sessionID = "idle-limit"
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    for (const minutes of [30, 60]) {
+      assert.equal(fixture.scheduled.at(-1).delay, minutes * 60_000)
+      await fixture.scheduled.at(-1).callback()
+    }
+    assert.equal(fixture.calls.quota, 4)
+    assert.equal(fixture.calls.event, final === run ? 1 : 0)
+    assert.equal(fixture.calls.pause, final === quiet ? 1 : 0)
+    const binding = await fixture.store.read(sessionID)
+    if (final.scheduler_hint.reset_policy?.reset_token === "changed") {
+      assert.equal(binding.unchangedPolls, 1)
+      assert.equal(binding.schedulerToken, "changed")
+      assert.equal(fixture.scheduled.at(-1).delay, 30 * 60_000)
+    }
+  }
+})
+
+
+test("a pause during the final check wins over a grant or retry", async () => {
+  for (const fail of [false, true]) {
+    const sessionID = "pause-final"
+    const fixture = harness(async count => {
+      if (count < 4) return quietDecision()
+      const binding = await fixture.store.read(sessionID)
+      await fixture.store.write(sessionID, { ...binding, autoResume: false })
+      if (fail) throw new Error("probe lost")
+      return { should_run: true, scheduler_hint: { action: "run_now" } }
+    })
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    await fixture.scheduled.at(-1).callback()
+    await fixture.scheduled.at(-1).callback()
+    assert.equal(fixture.calls.quota, 4)
+    assert.equal(fixture.calls.event, 0)
+    assert.equal(fixture.scheduled.length, 2)
+    assert.equal((await fixture.store.read(sessionID)).autoResume, false)
+  }
+})
+
+
+test("repeated final probe failures keep their backoff until a successful check", async () => {
+  const fixture = harness(count => {
+    if (count === 4 || count === 6) throw new Error("unavailable")
+    return quietDecision()
+  })
+  const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+  const sessionID = "retry-limit"
+  await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+  await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+  for (const minutes of [30, 60, 3, 6]) {
+    assert.equal(fixture.scheduled.at(-1).delay, minutes * 60_000)
+    await fixture.scheduled.at(-1).callback()
+  }
+  assert.equal(fixture.calls.quota, 8)
+  assert.equal(fixture.calls.event, 0)
+  assert.equal(fixture.calls.pause, 1)
+  assert.equal((await fixture.store.read(sessionID)).probeRetryCount, 0)
 })
 
 

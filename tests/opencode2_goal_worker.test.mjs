@@ -6,6 +6,8 @@ import path from "node:path"
 import { promisify } from "node:util"
 import test from "node:test"
 
+import { isTerminalNoFollowup as bridgeTerminal } from "../loopx/hosts/opencode/goal-bridge-runtime.mjs"
+import { isTerminalNoFollowup as piTerminal } from "../loopx/hosts/pi/pi-goal-loop-runtime.mjs"
 import {
   continuationPrompt,
   createApiTransport,
@@ -205,8 +207,8 @@ function makeWorkerOverrides({ decisions, transport, stateStore, sleepMs = [] } 
       if (decision instanceof Error) throw decision
       return decision
     },
-    sleepImpl: async () => {
-      sleepMs.push("slept")
+    sleepImpl: async ms => {
+      sleepMs.push(ms)
     },
   }
 }
@@ -329,6 +331,19 @@ test("retryPlan backs off exponentially with a ceiling", () => {
 })
 
 
+for (const [host, terminal] of Object.entries({ opencode: bridgeTerminal, opencode2: isTerminalNoFollowup, pi: piTerminal })) {
+  test("standalone hosts require validated closure on " + host, () => {
+    const decision = terminalDecision()
+    assert.equal(terminal(decision), true)
+    assert.equal(terminal({ ...decision, ok: false }), false)
+    for (const status of [null, "unverified", "failed", "accepted"]) {
+      decision.goal_frontier_projection.source_completeness.goal_acceptance = status
+      assert.equal(terminal(decision), status === "accepted")
+    }
+  })
+}
+
+
 test("decision helpers recognize terminal closure and run_now", () => {
   assert.equal(isTerminalNoFollowup(terminalDecision()), true)
   assert.equal(shouldRunNow({ should_run: true, scheduler_hint: { action: "run_now" } }), true)
@@ -377,19 +392,99 @@ test("worker waits quietly between quota polls without prompting", async () => {
   const stateStore = memoryStateStore()
   const transport = fakeTransport()
   const sleepMs = []
+  const due = waitDecision()
+  due.scheduler_hint.cold_path_detail = {
+    local_scheduler: { example_progression_minutes: [3, 6, 12], recheck_after_seconds: 90 },
+    frontier_recheck: { frontier_recheck_after_seconds: 150 },
+  }
   const overrides = makeWorkerOverrides({
     transport,
     stateStore,
     sleepMs,
-    decisions: [waitDecision(), terminalDecision(), goalNotFoundDecision()],
+    decisions: [waitDecision(), due, waitDecision(), terminalDecision(), goalNotFoundDecision()],
   })
   const result = await runWorker({ goalId: "goal-wait", directory: "/workspace", taskBody: "Task.", ...overrides })
   assert.equal(result.kind, "paused_state")
   assert.equal(transport.calls.prompts.length, 0)
-  assert.ok(sleepMs.length >= 1)
+  assert.deepEqual(sleepMs, [180_000, 90_000, 720_000])
   const state = await stateStore.read("goal-wait")
   assert.equal(state.phase, "paused")
   assert.equal(state.autoResume, false)
+})
+
+
+function quietDecision(token = "idle") {
+  return {
+    ok: true,
+    should_run: false,
+    scheduler_hint: {
+      action: "backoff_until_state_change",
+      reset_policy: { reset_token: token },
+      cold_path_detail: { local_scheduler: { example_progression_minutes: [30, 60, 120] } },
+      unchanged_poll: {
+        limits: { local_scheduler: 3 },
+        after_limits: { local_scheduler: "stop_tick_loop" },
+        final_quota_replan_check_enabled: true,
+        final_quota_replan_check_action: "rerun_quota_should_run_once",
+      },
+    },
+  }
+}
+
+
+test("worker applies the final decision once, including changed cadence and fresh admission", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+  const failure = new Error("unavailable")
+  for (const [tail, delays, kind] of [
+    [[quiet], [], "limit_stopped"],
+    [[run], [], "turn_limit"],
+    [[quietDecision("changed"), terminalDecision()], [30], "paused_state"],
+    [[failure, quiet, failure, quiet, quiet], [3, 6], "limit_stopped"],
+  ]) {
+    const stateStore = memoryStateStore()
+    const transport = fakeTransport()
+    const sleepMs = []
+    const decisions = [quiet, quiet, quiet, ...tail]
+    const overrides = makeWorkerOverrides({ transport, stateStore, sleepMs, decisions })
+    let probes = 0
+    const result = await runWorker({
+      ...overrides, goalId: "g", directory: "/workspace", taskBody: "Task", maxTurns: 1,
+      quotaProbe: async () => ++probes > decisions.length ? terminalDecision() : overrides.quotaProbe(),
+    })
+    assert.equal(result.kind, kind)
+    assert.equal(probes, decisions.length)
+    assert.deepEqual(sleepMs, [30, 60, ...delays].map(minutes => minutes * 60_000))
+    assert.deepEqual(transport.calls.prompts, kind === "turn_limit" ? ["Task"] : [])
+    assert.equal((await stateStore.read("g")).probeRetryCount, 0)
+  }
+})
+
+
+test("a replacement session cannot inherit a final grant or retry", async () => {
+  for (const fail of [false, true]) {
+    const stateStore = memoryStateStore()
+    const transport = fakeTransport()
+    let probes = 0
+    const result = await runWorker({
+      stateStore, transport, goalId: "g", directory: "/workspace", taskBody: "Task", maxTurns: 1,
+      sleepImpl: async () => {},
+      quotaProbe: async state => {
+        if (++probes < 4) return quietDecision()
+        if (probes > 4) return terminalDecision()
+        await stateStore.write("g", { ...state, sessionID: "replacement" })
+        if (fail) throw new Error("unavailable")
+        return { should_run: true, scheduler_hint: { action: "run_now" } }
+      },
+    })
+    assert.equal(result.kind, "paused_state")
+    assert.equal(probes, 4)
+    assert.equal(transport.calls.prompts.length, 0)
+    const current = await stateStore.read("g")
+    assert.equal(current.sessionID, "replacement")
+    assert.equal(current.autoResume, true)
+    assert.equal(current.probeRetryCount, 0)
+  }
 })
 
 
