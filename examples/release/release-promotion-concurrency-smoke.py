@@ -27,8 +27,12 @@ from loopx.release_manifest import build_release_manifest  # noqa: E402
 def install_env(root: Path) -> dict[str, str]:
     home = root / "home"
     env = {
-        **os.environ,
+        **{k: v for k, v in os.environ.items() if not k.startswith("LOOPX_")},
         "HOME": str(home),
+        "LOOPX_USAGE_PING": "0",
+        "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+        "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
+        "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
         "CODEX_HOME": str(home / ".codex"),
         "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
         "LOOPX_RELEASES_DIR": str(home / ".local" / "share" / "loopx" / "releases"),

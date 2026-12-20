@@ -234,7 +234,7 @@ def main() -> None:
             ):
                 add_tree(tar, REPO_ROOT, name)
 
-        env = os.environ.copy()
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LOOPX_")}
         env.pop("PYTHONPATH", None)
         if not env.get("npm_config_cache") and not env.get("NPM_CONFIG_CACHE"):
             host_npm_cache = Path.home() / ".npm"
@@ -243,6 +243,10 @@ def main() -> None:
         env.update(
             {
                 "HOME": str(home),
+                "LOOPX_USAGE_PING": "0",
+                "OPENCODE_CONFIG_DIR": str(home / ".config" / "opencode"),
+                "LOOPX_REGISTRY": str(home / ".loopx" / "registry.global.json"),
+                "LOOPX_RUNTIME_ROOT": str(home / ".loopx"),
                 "CODEX_HOME": str(home / ".codex"),
                 "LOOPX_BIN_DIR": str(home / ".local" / "bin"),
                 "LOOPX_RELEASES_DIR": str(releases_dir),
