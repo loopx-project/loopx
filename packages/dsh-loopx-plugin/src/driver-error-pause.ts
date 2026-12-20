@@ -12,7 +12,6 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
 
 const PAUSE_SCHEMA_VERSION = 1
-const PAUSE_RECORD_MARKER = 'resume_pause_'
 
 interface PersistedPauseRecord {
   readonly throughSeq: number
@@ -24,12 +23,6 @@ type PauseFileRead =
   | { readonly kind: 'absent' }
   | { readonly kind: 'valid'; readonly record: PersistedPauseRecord }
   | { readonly kind: 'corrupt' }
-
-type DiagnosticScanResult =
-  | { readonly kind: 'absent' }
-  | { readonly kind: 'empty' }
-  | { readonly kind: 'ok'; readonly matched: number }
-  | { readonly kind: 'error' }
 
 export interface WriteErrorPauseResult {
   readonly ok: boolean
@@ -78,18 +71,9 @@ export function errorPausePendingClearFile(home: string | undefined, session: Ag
   return join(home, 'dsh-loopx-driver-pauses', `${sessionHash(session.id)}.pending-clear`)
 }
 
-export function errorPauseFallbackFile(home: string | undefined, session: Agent['session']): string | undefined {
-  if (home === undefined) return undefined
-  return join(home, 'dsh-loopx-driver-pause-fallback', sessionHash(session.id))
-}
-
 export function errorPauseLogDirFile(home: string | undefined, session: Agent['session']): string | undefined {
   if (home === undefined) return undefined
   return join(home, 'logs', `dsh-loopx-driver-pause-${sessionHash(session.id)}.json`)
-}
-
-function errorPauseLogDirFileById(logsDir: string, sessionId: string): string {
-  return join(logsDir, `dsh-loopx-driver-pause-${sessionHash(sessionId)}.json`)
 }
 
 function lastSessionSeq(session: Agent['session']): number {
@@ -167,115 +151,6 @@ function writeAndVerifyPauseFile(
   }
 }
 
-function scanDiagnosticFilePauseEntries(
-  filePath: string,
-  perSession: Map<string, PersistedPauseRecord>,
-  onlySessionId?: string,
-): DiagnosticScanResult {
-  let exists = false
-  try {
-    const info = statSync(filePath, { throwIfNoEntry: false })
-    if (info === undefined) return { kind: 'absent' }
-    if (!info.isFile()) return { kind: 'error' }
-    exists = true
-    if (info.size === 0) return { kind: 'empty' }
-    const text = readFileSync(filePath, 'utf8')
-    if (text.length === 0) return { kind: 'empty' }
-    if (!text.includes(PAUSE_RECORD_MARKER)) return { kind: 'ok', matched: 0 }
-    let matched = 0
-    for (const line of text.split('\n')) {
-      if (!line.includes(PAUSE_RECORD_MARKER)) continue
-      let parsed: unknown
-      try {
-        parsed = JSON.parse(line)
-      } catch {
-        continue
-      }
-      const entry = recordOf(parsed)
-      const sessionId = typeof entry?.sessionId === 'string' ? entry.sessionId : undefined
-      if (sessionId === undefined) continue
-      if (onlySessionId !== undefined && sessionId !== onlySessionId) continue
-      if (entry?.kind !== 'resume_pause_write_failed' && entry?.kind !== 'resume_pause_cleared') continue
-      if (typeof entry.throughSeq !== 'number' || !Number.isFinite(entry.throughSeq)) continue
-      const parsedTime = typeof entry.updatedAt === 'number' && Number.isFinite(entry.updatedAt)
-        ? entry.updatedAt
-        : (typeof entry.time === 'string' ? Date.parse(entry.time) : Number.NaN)
-      const updatedAt = Number.isFinite(parsedTime) ? parsedTime : undefined
-      const candidate: PersistedPauseRecord = {
-        throughSeq: entry.throughSeq,
-        paused: entry.kind === 'resume_pause_write_failed',
-        ...(updatedAt !== undefined ? { updatedAt } : {}),
-      }
-      const existing = perSession.get(sessionId)
-      if (existing === undefined || candidate.throughSeq > existing.throughSeq) {
-        perSession.set(sessionId, candidate)
-      } else if (candidate.throughSeq === existing.throughSeq) {
-        // Log entries are ordered chronologically; a later verified clear overrides an earlier failure.
-        perSession.set(sessionId, candidate)
-      }
-      matched += 1
-    }
-    return { kind: 'ok', matched }
-  } catch (error: unknown) {
-    if (!exists && (error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { kind: 'absent' }
-    }
-    return { kind: 'error' }
-  }
-}
-
-function readDiagnosticFallbackPause(
-  home: string,
-  sessionId: string,
-): { readonly kind: 'corrupt' } | { readonly kind: 'ok'; readonly record: PersistedPauseRecord | undefined } {
-  const logFile = join(home, 'logs', 'dsh-loopx-driver.jsonl')
-  const perSession = new Map<string, PersistedPauseRecord>()
-  // Scan archived .1 first, then active log in full (never truncated by a rolling tail window).
-  const archiveScan = scanDiagnosticFilePauseEntries(`${logFile}.1`, perSession, sessionId)
-  if (archiveScan.kind === 'error') return { kind: 'corrupt' }
-  const activeScan = scanDiagnosticFilePauseEntries(logFile, perSession, sessionId)
-  if (activeScan.kind === 'error') return { kind: 'corrupt' }
-  return { kind: 'ok', record: perSession.get(sessionId) }
-}
-
-/**
- * Promote any unresolved `resume_pause_write_failed` entries from an about-to-be-overwritten
- * `.1` diagnostic archive into dedicated non-rolling pause files inside `logsDir` so diagnostic
- * rotation can never evict an unrecovered error pause.
- *
- * Returns `false` if `.1` or active diagnostics cannot be reliably inspected or if an unresolved
- * pause record cannot be durably preserved (signaling the caller not to destructively overwrite `.1`).
- */
-export function preserveUnresolvedPauseRecordsBeforeRotation(
-  logsDir: string,
-  logFilePath: string,
-): boolean {
-  const archivePath = `${logFilePath}.1`
-  const perSession = new Map<string, PersistedPauseRecord>()
-  const archiveScan = scanDiagnosticFilePauseEntries(archivePath, perSession)
-  if (archiveScan.kind === 'error') return false
-  if (archiveScan.kind === 'absent' || archiveScan.kind === 'empty' || perSession.size === 0) {
-    return true
-  }
-  const activeScan = scanDiagnosticFilePauseEntries(logFilePath, perSession)
-  if (activeScan.kind === 'error') return false
-  for (const [sessionId, record] of perSession.entries()) {
-    if (!record.paused) continue
-    const target = errorPauseLogDirFileById(logsDir, sessionId)
-    const existing = readPauseFile(target, sessionId)
-    if (existing.kind === 'valid'
-      && existing.record.paused
-      && existing.record.throughSeq >= record.throughSeq) {
-      continue
-    }
-    const updatedAt = record.updatedAt ?? nextPauseTimestamp()
-    if (!writeAndVerifyPauseFile(target, sessionId, record.throughSeq, true, updatedAt)) {
-      return false
-    }
-  }
-  return true
-}
-
 function mergePersistedPause(
   current: PersistedPauseRecord | undefined,
   candidate: PersistedPauseRecord | undefined,
@@ -322,17 +197,12 @@ function readPersistedErrorPauseState(
   for (const file of [
     errorPauseFile(home, session)!,
     errorPausePendingClearFile(home, session)!,
-    errorPauseFallbackFile(home, session)!,
     errorPauseLogDirFile(home, session)!,
   ]) {
     const read = readPauseFile(file, session.id)
     if (read.kind === 'corrupt') return { kind: 'corrupt' }
     if (read.kind === 'valid') persisted = mergePersistedPause(persisted, read.record)
   }
-
-  const diagnosticFallback = readDiagnosticFallbackPause(home, session.id)
-  if (diagnosticFallback.kind === 'corrupt') return { kind: 'corrupt' }
-  persisted = mergePersistedPause(persisted, diagnosticFallback.record)
 
   const latched = unverifiedPauseLatch.get(latchKey(home, session.id))
   if (latched !== undefined) {
@@ -348,11 +218,11 @@ function readPersistedErrorPauseState(
 /**
  * Persist or clear a per-Session error pause with mandatory readback verification.
  *
- * Pause authority is kept independent of rolling diagnostics: if the primary pause
- * directory fails (for example, transiently read-only), atomic readback-verified
- * fallback markers are attempted in both the sibling fallback directory and a
- * dedicated non-rolling pause file inside `<home>/logs/`, alongside an in-process
- * fail-closed latch.
+ * Pause authority is kept strictly separate from rolling diagnostics JSONL: if the
+ * primary pause directory (`<home>/dsh-loopx-driver-pauses/`) fails (for example,
+ * transiently read-only), an atomic readback-verified fallback marker is written to
+ * a dedicated non-rolling pause file inside `<home>/logs/`, alongside an in-process
+ * fail-closed latch. Unreadable or rotated diagnostic logs never affect pause state.
  */
 export function writePersistedErrorPause(
   session: Agent['session'],
@@ -364,8 +234,7 @@ export function writePersistedErrorPause(
   if (home === undefined) return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
   const primary = errorPauseFile(home, session)!
   const pendingClear = errorPausePendingClearFile(home, session)!
-  const fallback = errorPauseFallbackFile(home, session)!
-  const logDirFallback = errorPauseLogDirFile(home, session)!
+  const fallback = errorPauseLogDirFile(home, session)!
   const key = latchKey(home, session.id)
 
   if (paused) {
@@ -373,24 +242,19 @@ export function writePersistedErrorPause(
       unverifiedPauseLatch.delete(key)
       try { rmSync(pendingClear, { force: true }) } catch { /* primary already verified paused */ }
       try { rmSync(fallback, { force: true }) } catch { /* primary already verified paused */ }
-      try { rmSync(logDirFallback, { force: true }) } catch { /* primary already verified paused */ }
       return { ok: true, durable: true, throughSeq, updatedAt, fallbackWritten: false }
     }
     unverifiedPauseLatch.set(key, { throughSeq, updatedAt })
-    const secondaryWritten = writeAndVerifyPauseFile(fallback, session.id, throughSeq, true, updatedAt)
-    const logDirWritten = secondaryWritten
-      ? false
-      : writeAndVerifyPauseFile(logDirFallback, session.id, throughSeq, true, updatedAt)
-    const fallbackWritten = secondaryWritten || logDirWritten
+    const fallbackWritten = writeAndVerifyPauseFile(fallback, session.id, throughSeq, true, updatedAt)
     return { ok: false, durable: fallbackWritten, throughSeq, updatedAt, fallbackWritten }
   }
 
-  // Clearing a pause uses a crash-safe multi-phase commit so neither a failed secondary
+  // Clearing a pause uses a crash-safe multi-phase commit so neither a failed fallback
   // cleanup nor a failed primary readback verification can leave an unguarded `paused=false`
   // record across process restart:
   // 1. Write and readback-verify a cross-process pending-clear pause guard (`paused=true`)
   //    in the primary pause directory BEFORE touching any existing pause file.
-  // 2. Remove or clear every secondary marker (`fallback`, `logDirFallback`).
+  // 2. Remove or clear the non-rolling fallback marker inside `<home>/logs/`.
   // 3. Write and readback-verify primary `paused=false` using the same `updatedAt` timestamp
   //    (so while the guard exists, equal-timestamp fail-closed merge preserves `paused=true`).
   // 4. Remove the pending-clear guard only after primary verification succeeds.
@@ -401,11 +265,7 @@ export function writePersistedErrorPause(
   if (!guardWritten) {
     return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
   }
-  const fallbackCleared = clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)
-  const logDirCleared = fallbackCleared
-    ? clearOptionalPauseFile(logDirFallback, session.id, throughSeq, updatedAt)
-    : false
-  if (!fallbackCleared || !logDirCleared) {
+  if (!clearOptionalPauseFile(fallback, session.id, throughSeq, updatedAt)) {
     return { ok: false, durable: false, throughSeq, updatedAt, fallbackWritten: false }
   }
   const primaryCleared = writeAndVerifyPauseFile(primary, session.id, throughSeq, false, updatedAt)
@@ -424,8 +284,8 @@ export function writePersistedErrorPause(
 }
 
 /**
- * Returns true if any persisted, fallback, diagnostic, or latched error-pause
- * marker currently holds this Session paused (or corrupt/fail-closed).
+ * Returns true if any persisted, fallback, or latched error-pause marker currently
+ * holds this Session paused (or corrupt/fail-closed).
  */
 export function hasPersistedErrorPauseMarker(
   session: Agent['session'],
@@ -446,7 +306,7 @@ export interface SessionErrorPauseInspection {
 }
 
 /**
- * Inspect both the effective error-pause state and whether a persisted/fallback/diagnostic
+ * Inspect both the effective error-pause state and whether a persisted/fallback
  * pause marker is currently active on disk, in a single pass.
  */
 export function inspectSessionErrorPause(
