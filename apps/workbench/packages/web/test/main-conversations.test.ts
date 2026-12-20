@@ -1362,3 +1362,39 @@ test('Core managed sessions join the In Progress and Completed dock pills and op
   assert.equal(failedRow.findByProps({ className: 'wb-managed-chip is-error' }).children.join(''), '∞');
   dock.unmount();
 });
+
+test('new local Loop permissions require owner scope, explicit executor coverage and an available mode', async ctx => {
+  const { defaultGoalPermission, fetchGoalCapabilities } = await import('../src/loopx/launch.js');
+  const agents = ['codex', 'claude', 'agy', 'pi'].map(agent => ({ agent, available: true,
+    managedLaunch: agent === 'codex' ? { fullAccess: true, maxLength: 12, detailOverhead: 1 } : undefined,
+    permissions: [{ id: 'workspace_auto', available: true, isDefault: true }, { id: 'full_access', available: agent !== 'pi' }] }));
+  let localOwner = true;
+  let scope: unknown;
+  let confirmed = true;
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/capabilities')) return Response.json({ agents, localOwner });
+    reads++;
+    return Response.json({ revision: 'v1', machine_configuration: { namespaces: { managed_loop: {
+      schema_version: 'managed_loop_defaults_v1', permission_mode: 'unrestricted_explicit',
+      confirm_unrestricted: confirmed, all_supported_executors: scope,
+    } } } });
+  });
+  const choices = async () => (await fetchGoalCapabilities('test')).map(cap => defaultGoalPermission(cap));
+  const fallback = agents.map(() => 'workspace_auto');
+  const [legacy] = await fetchGoalCapabilities('test');
+  assert.equal(defaultGoalPermission(legacy), 'workspace_auto');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'start', hasMedia: false }), 'full_access');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'start', hasMedia: true }), 'workspace_auto');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'too long for auto-continue', hasMedia: false }), 'workspace_auto');
+  scope = 'true';
+  assert.deepEqual(await choices(), fallback);
+  scope = true;
+  assert.deepEqual(await choices(), ['full_access', 'full_access', 'full_access', 'workspace_auto']);
+  confirmed = false;
+  assert.deepEqual(await choices(), fallback);
+  localOwner = false;
+  confirmed = true;
+  assert.deepEqual(await choices(), fallback);
+  assert.equal(reads, 4);
+});

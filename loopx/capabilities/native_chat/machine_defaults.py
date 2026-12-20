@@ -90,7 +90,8 @@ _LOOP_SCHEMA = "managed_loop_defaults_v1"
 
 
 def _loop_defaults(raw: Mapping[str, Any]) -> dict[str, Any]:
-    if (set(raw) != {"schema_version", "permission_mode", "confirm_unrestricted"}
+    if (set(raw) - {"all_supported_executors"} != {"schema_version", "permission_mode", "confirm_unrestricted"}
+            or type(raw.get("all_supported_executors", False)) is not bool
             or raw["schema_version"] != _LOOP_SCHEMA or raw["permission_mode"] not in MANAGED_CODEX_MODES
             or raw["confirm_unrestricted"] is not (raw["permission_mode"] == "unrestricted_explicit")):
         raise ValueError("Select a supported Loop permission and confirm full access explicitly.")
@@ -101,8 +102,8 @@ def managed_loop_defaults_namespace() -> MachineConfigurationNamespace:
     return MachineConfigurationNamespace(
         namespace="managed_loop", schema_versions=frozenset({_LOOP_SCHEMA}),
         normalize=_loop_defaults, project_public=dict, apply_public_update=lambda _current, update: dict(update),
-        title="New Codex Loop permissions",
-        description="Default for new local Codex Loops. Full access allows network and files outside the workspace. "
+        title="New Loop permissions",
+        description="New local Codex Loops, or all supported Loop executors if chosen. Full access permits network and host files. "
                     "Existing sessions, ordinary Chat and Goal approvals remain unchanged.",
         documentation={"path": "apps/workbench/docs/install-agent.md"},
         default_configuration={"schema_version": _LOOP_SCHEMA, "permission_mode": "workspace_write",

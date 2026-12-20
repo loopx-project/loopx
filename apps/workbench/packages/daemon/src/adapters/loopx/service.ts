@@ -1883,7 +1883,10 @@ export class LoopxService implements LoopxHooks {
       return true;
     }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
-    if (path === '/api/loopx/capabilities' && method === 'GET') { send(res, 200, { agents: this.capabilities(owner) }); return true; }
+    if (path === '/api/loopx/capabilities' && method === 'GET') {
+      send(res, 200, { agents: this.capabilities(owner), ...(owner && localCore(this.core) && { localOwner: true }) });
+      return true;
+    }
     if (path === '/api/loopx/workspaces' && method === 'GET') {
       const granted = await grantedWorkspaces(this.core).catch((err) => { throw new HttpError(502, err.message, { code: 'loopx_core_unavailable' }); });
       const items = granted.map((g) => ({ ...g, path: this.locate(g), granted: true }));

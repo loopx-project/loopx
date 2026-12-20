@@ -695,6 +695,10 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     with pytest.raises(ValueError):
         configure_machine_configuration(**options)
     config["confirm_unrestricted"] = True
+    config["all_supported_executors"] = "true"
+    with pytest.raises(ValueError):
+        configure_machine_configuration(**options)
+    config["all_supported_executors"] = True
     plan = configure_machine_configuration(**options)
     configure_machine_configuration(**options, expected_plan_revision=plan["plan_revision"], execute=True)
     assert store.load_session(before["session_id"])["managed_permission_mode"] == "workspace_write"

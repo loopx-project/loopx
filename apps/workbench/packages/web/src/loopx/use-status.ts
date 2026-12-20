@@ -4,13 +4,24 @@ import {
   fetchLoopxStatus, loopxFailureOf,
   type LoopxStatus, type LoopxStatusFailure,
 } from './status';
-import { fetchGoalCapabilities, type GoalAgentCapability } from './launch';
+import { fetchGoalCapabilities, loopDefaultsChanged, type GoalAgentCapability } from './launch';
 
 const noCapabilities: GoalAgentCapability[] = [];
 
 /** Keep pending, failed and empty capability reads distinct, even across A → B → A. */
 export function useGoalCapabilities(token: string | undefined, hostId: string | null) {
   const [attempt, retry] = useState(0);
+  useEffect(() => {
+    if (hostId || !token || typeof window === 'undefined') return;
+    const refresh = () => retry(value => value + 1);
+    window.addEventListener(loopDefaultsChanged, refresh);
+    const onStorage = (event: StorageEvent) => { if (event.key === loopDefaultsChanged) refresh(); };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(loopDefaultsChanged, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [token, hostId]);
   const scope = useMemo(() => ({ token, hostId, attempt }), [token, hostId, attempt]);
   const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null }>();
   useEffect(() => {

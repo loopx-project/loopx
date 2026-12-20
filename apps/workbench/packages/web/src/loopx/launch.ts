@@ -60,6 +60,7 @@ export interface GoalAgentCapability {
   goalAgentId?: string | null;
   managedLaunch?: { maxLength: number; detailOverhead: number; fullAccess?: boolean };
   loopDefault?: GoalPermission;
+  managedDefaultOnly?: boolean;
   reviewedLaunch?: { executorId: string; maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
@@ -168,8 +169,15 @@ export const previewAgentHandoff = (token: string, threadId: string, signal: Abo
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
+export const loopDefaultsChanged = 'loopx:loop-defaults-changed';
+export function notifyLoopDefaultsChanged() {
+  window.dispatchEvent(new Event(loopDefaultsChanged));
+  // Other windows on this origin only need invalidation, never a stored permission.
+  try { window.localStorage.setItem(loopDefaultsChanged, String(Date.now())); } catch { /* recheck at launch */ }
+}
+
 export type LoopSettings = { revision: string; machine_configuration?: { namespaces?: { managed_loop?: {
-    schema_version: string; permission_mode: unknown; confirm_unrestricted: boolean;
+    schema_version: string; permission_mode: unknown; confirm_unrestricted: boolean; all_supported_executors?: boolean;
   } } }; namespace_catalog?: { namespaces?: { namespace: string }[] } };
 
 export async function readLoopDefault(token?: string, signal?: AbortSignal) {
@@ -181,18 +189,23 @@ export function loopDefault(data: LoopSettings) {
   const stored = data.machine_configuration?.namespaces?.managed_loop;
   if (!data.revision || getLoopxHostId() || (!stored && !data.namespace_catalog?.namespaces?.some(n => n.namespace === 'managed_loop'))) return;
   if (stored && (stored.schema_version !== 'managed_loop_defaults_v1' || !knownPermission(stored.permission_mode)
+    || (stored.all_supported_executors !== undefined && typeof stored.all_supported_executors !== 'boolean')
     || stored.confirm_unrestricted !== (stored.permission_mode === 'unrestricted_explicit'))) return;
-  return { mode: stored && knownPermission(stored.permission_mode) ? stored.permission_mode : 'workspace_write' as const,
-    revision: data.revision };
+  return { configured: !!stored, mode: stored && knownPermission(stored.permission_mode) ? stored.permission_mode : 'workspace_write' as const,
+    revision: data.revision, codexOnly: !!stored && stored.all_supported_executors !== true };
 }
 
 export async function fetchGoalCapabilities(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
-  const { agents } = await call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId);
-  const local = agents.find(a => a.agent === 'codex' && a.managedLaunch?.fullAccess === true);
-  if (local && !hostId && !getLoopxHostId()) {
+  const { agents, localOwner } = await call<{ agents: GoalAgentCapability[]; localOwner?: boolean }>(
+    token, '/api/loopx/capabilities', undefined, signal, hostId);
+  if (localOwner === true && !hostId && !getLoopxHostId()) {
     const observed = await readLoopDefault(token, signal).catch(() => undefined);
-    if (observed) local.loopDefault = observed.mode === 'unrestricted_explicit' ? 'full_access'
-      : observed.mode === 'workspace_write' ? 'workspace_auto' : 'read_only';
+    if (observed?.configured) for (const cap of agents) {
+      if (!cap.available || (observed.codexOnly && cap.agent !== 'codex')) continue;
+      cap.managedDefaultOnly = observed.codexOnly;
+      cap.loopDefault = observed.mode === 'unrestricted_explicit' ? 'full_access'
+        : observed.mode === 'workspace_write' ? 'workspace_auto' : 'read_only';
+    }
   }
   return agents;
 }
@@ -418,8 +431,11 @@ export function submitControllerText(
 }
 
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
-export function defaultGoalPermission(cap: GoalAgentCapability | undefined): GoalPermission {
-  if (cap?.agent === 'codex' && cap.managedLaunch?.fullAccess === true && cap.loopDefault
+export function defaultGoalPermission(cap: GoalAgentCapability | undefined,
+    managed?: { objective: string; hasMedia: boolean }): GoalPermission {
+  if (cap?.available && cap.loopDefault && !getLoopxHostId()
+    && (!cap.managedDefaultOnly || cap.loopDefault !== 'full_access'
+      || (managed && canContinueLaunch(cap.managedLaunch, cap.loopDefault, managed.hasMedia, managed.objective)))
     && cap.permissions.some(p => p.available && p.id === cap.loopDefault)) return cap.loopDefault;
   const available = cap?.permissions.filter(p => p.available && p.id !== 'full_access');
   return available?.find(p => p.isDefault)?.id ?? available?.[0]?.id ?? 'read_only';
