@@ -1020,3 +1020,152 @@ for (const [timezone, previous, resumed] of [
     }
   });
 }
+
+test('schedules: zero-output agent failure automatically falls back to a healthy sibling without double-counting runCount', async () => {
+  const data = mkdtempSync(join(tmpdir(), 'loochat-sched-fallback-'));
+  const db = new Store(data);
+  const brokenAdapter: AgentAdapter = {
+    ...stubAdapter,
+    id: 'agy-broken',
+    label: 'Broken Agy',
+    metadata: { adapter: 'agy', label: 'Agy', icon: '' },
+    async start() {
+      return {
+        agentSessionId: 'broken-session',
+        async prompt() {
+          throw new Error('Eligibility check failed: Your current account is not eligible');
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  } as unknown as AgentAdapter;
+  const healthyAdapter: AgentAdapter = {
+    ...stubAdapter,
+    id: 'agy-healthy',
+    label: 'Healthy Agy',
+    metadata: { adapter: 'agy', label: 'Agy', icon: '' },
+  } as unknown as AgentAdapter;
+  const adapters = new Map<string, AgentAdapter>([
+    ['agy-broken', brokenAdapter],
+    ['agy-healthy', healthyAdapter],
+  ]);
+  const threads = new ThreadManager(
+    db,
+    adapters,
+    [workroot],
+    new AttachmentStore(data),
+    () => [
+      { id: 'agy-broken', adapter: 'agy' },
+      { id: 'agy-healthy', adapter: 'agy' },
+    ],
+  );
+  const sched = new Scheduler(db, threads, adapters);
+  sched.start();
+  try {
+    const s = await sched.create({
+      name: 'UI 定时优化',
+      agent: 'agy-broken',
+      cwd: workroot,
+      prompt: '检查并优化 UI',
+      cron: '0 10 * * 1',
+      mode: 'same',
+      permissionMode: 'full_access',
+      maxRuns: 1,
+    });
+    await sched.runNow(s.id);
+    let runs: ScheduleRunRecord[] = [];
+    for (let i = 0; i < 100; i++) {
+      runs = db.listScheduleRuns(s.id);
+      if (runs.some(r => r.status === 'done')) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    const doneRun = runs.find(r => r.status === 'done');
+    const errRun = runs.find(r => r.status === 'error');
+    assert.ok(errRun, 'original failed run is preserved for audit');
+    assert.ok(doneRun, 'fallback run completed');
+    assert.equal(db.getThread(doneRun.threadId!)?.agent, 'agy-healthy');
+    assert.equal(db.getSchedule(s.id)?.runCount, 1, 'fallback does not double-count runCount');
+    const events = db.listEvents(doneRun.threadId!, 0);
+    assert.ok(events.some(e => e.type === 'agent.notice' && String(e.data.text ?? '').includes('agy-healthy')));
+  } finally {
+    sched.dispose();
+    await threads.shutdown();
+    db.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});
+
+test('schedules: mid-turn error after assistant output does not blindly fall back to another agent', async () => {
+  const data = mkdtempSync(join(tmpdir(), 'loochat-sched-nofallback-'));
+  const db = new Store(data);
+  let fallbackStarts = 0;
+  const partialAdapter: AgentAdapter = {
+    ...stubAdapter,
+    id: 'agy-partial',
+    label: 'Partial Agy',
+    metadata: { adapter: 'agy', label: 'Agy', icon: '' },
+    async start() {
+      return {
+        agentSessionId: 'partial-session',
+        async prompt(_input: TurnInput, hooks: TurnHooks) {
+          hooks.emit({ type: 'message.delta', data: { text: 'already started editing' } });
+          throw new Error('tool failure mid-turn');
+        },
+        async cancel() {},
+        async close() {},
+      };
+    },
+  } as unknown as AgentAdapter;
+  const fallbackAdapter: AgentAdapter = {
+    ...stubAdapter,
+    id: 'agy-backup',
+    label: 'Backup Agy',
+    metadata: { adapter: 'agy', label: 'Agy', icon: '' },
+    async start() {
+      fallbackStarts += 1;
+      return stubSession();
+    },
+  } as unknown as AgentAdapter;
+  const adapters = new Map<string, AgentAdapter>([
+    ['agy-partial', partialAdapter],
+    ['agy-backup', fallbackAdapter],
+  ]);
+  const threads = new ThreadManager(
+    db,
+    adapters,
+    [workroot],
+    new AttachmentStore(data),
+    () => [
+      { id: 'agy-partial', adapter: 'agy' },
+      { id: 'agy-backup', adapter: 'agy' },
+    ],
+  );
+  const sched = new Scheduler(db, threads, adapters);
+  sched.start();
+  try {
+    const s = await sched.create({
+      name: '半途失败不盲目重跑',
+      agent: 'agy-partial',
+      cwd: workroot,
+      prompt: '检查任务',
+      cron: '0 10 * * 1',
+      mode: 'new',
+      permissionMode: 'full_access',
+    });
+    await sched.runNow(s.id);
+    for (let i = 0; i < 60; i++) {
+      const runs = db.listScheduleRuns(s.id);
+      if (runs.some(r => r.status === 'error')) break;
+      await new Promise(r => setTimeout(r, 20));
+    }
+    await new Promise(r => setTimeout(r, 100));
+    assert.equal(fallbackStarts, 0, 'mid-turn failure with assistant output must not re-run on another agent');
+    assert.equal(db.listScheduleRuns(s.id).length, 1);
+  } finally {
+    sched.dispose();
+    await threads.shutdown();
+    db.close();
+    rmSync(data, { recursive: true, force: true });
+  }
+});

@@ -109,7 +109,20 @@ function core(draft: (input: unknown) => Promise<GoalDraftResult> | GoalDraftRes
     const url = String(input), body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
     calls.push({ url, body });
     if (url.endsWith('/api/loopx/goal-draft')) return Response.json(await draft(body));
-    if (url.endsWith('/launch/preview')) return Response.json({ executionOwner: body?.executionOwner, proposalId: `proposal-${String(body?.objective).length}`, title: `Title: ${String(body?.title)}` });
+    if (url.endsWith('/launch/preview')) return Response.json({
+      executionOwner: body?.executionOwner,
+      ...(body?.unrestrictedExecutor ? {
+        goalId: 'goal-test',
+        agent: body.agent,
+        goalAgent: body.unrestrictedExecutor,
+        permission: body.permission,
+        unrestrictedExecutor: body.unrestrictedExecutor,
+        model: body.model ?? null,
+        effort: body.effort ?? null,
+      } : {}),
+      proposalId: `proposal-${String(body?.objective).length}`,
+      title: `Title: ${String(body?.title)}`,
+    });
     if (url.endsWith('/launch/apply')) return options.apply === 'denied' ? Response.json({ error: 'Apply denied' }, { status: 403 }) : Response.json({ threadId: 'thread-test', goalId: 'goal-test' });
     if (url.endsWith('/api/threads/thread-test')) return Response.json({ agent: 'actual-agent', cwd: '/actual-workspace', permissionMode: 'default' });
     if (url.endsWith('/api/schedules')) {
@@ -425,9 +438,37 @@ test('the managed choice survives review and confirmation, but not an edited des
   assert.equal(isReviewedLaunchLimits(launchLimits), false);
   assert.equal(isReviewedLaunchLimits({ ...launchLimits, executorId: '   ' }), false);
   assert.equal(canContinueLaunch({ ...launchLimits, executorId: '' }, 'full_access', false, 'task'), false);
+
+  // Direct composer launch for reviewed OAR executors sends executionOwner + unrestrictedExecutor + model/effort without dialog.
+  h.calls.length = 0;
+  const reviewedLaunch = {
+    ...composer,
+    agent: 'agy',
+    permission: 'full_access' as const,
+    executionOwner: 'core_turn' as const,
+    unrestrictedExecutor: 'agy-cli',
+    model: 'gemini-4-neon',
+    effort: 'high',
+  };
+  const reviewedResult = await createGoalFromComposer({
+    api: h.api, token: 'test-token', launch: reviewedLaunch, model: 'gemini-4-neon', effort: 'high',
+  });
+  assert.equal(h.calls.length, 2);
+  assert.equal(h.calls[0].body?.executionOwner, 'core_turn');
+  assert.equal(h.calls[0].body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(h.calls[0].body?.model, 'gemini-4-neon');
+  assert.equal(h.calls[0].body?.effort, 'high');
+  assert.equal(h.calls[1].body?.executionOwner, 'core_turn');
+  assert.equal(h.calls[1].body?.unrestrictedExecutor, 'agy-cli');
+  // Changing model invalidates retry attempt so a fresh preview is requested.
+  await createGoalFromComposer({
+    api: h.api, token: 'test-token', launch: { ...reviewedLaunch, model: 'gemini-4-carbon' },
+    model: 'gemini-4-carbon', effort: 'high', retry: reviewedResult.attempt,
+  });
+  assert.equal(h.calls.length, 4);
 });
 
-test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfirm when reviewedLimits is active, keeping scheduled starters one-click', async context => {
+test('LoopStarters creates eligible unscheduled discovery candidates directly with reviewedLimits without opening GoalConfirm', async context => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { LoopStarters } = await import('../src/components/LoopStarters');
@@ -471,41 +512,51 @@ test('LoopStarters routes eligible unscheduled discovery candidates to GoalConfi
   const createBtns = () => ui.root.findAllByProps({ className: 'loop-discovery-create' });
   assert.equal(createBtns().length, 4);
 
-  // 1. Unscheduled candidate with full_access (resolved from composer) routes to onCustomize (GoalConfirm) with resolved initialPermission.
+  // 1. Unscheduled candidate with full_access creates directly with reviewed Core auto-continue (no GoalConfirm popup).
   await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(customized[0]!.text, unscheduled.objective);
-  assert.equal(customized[0]!.initialPermission, 'full_access');
-  assert.equal(h.calls.length, 0, 'reviewed candidate must not silently downgrade via one-click create');
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 1);
+  assert.deepEqual(h.calls.map(c => c.url), ['/api/loopx/launch/preview', '/api/loopx/launch/apply']);
+  assert.equal(h.calls[0].body?.executionOwner, 'core_turn');
+  assert.equal(h.calls[0].body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(h.calls[1].body?.executionOwner, 'core_turn');
+  assert.equal(h.calls[1].body?.unrestrictedExecutor, 'agy-cli');
 
   // 2. Scheduled candidate still uses one-click create directly (unchanged).
+  h.calls.length = 0;
   await act(async () => { createBtns()[1]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 1);
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 2);
 
   // 3. Unscheduled read_only candidate is ineligible for reviewed auto-continue -> goes straight to one-click local create.
   h.calls.length = 0;
   await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 2);
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 3);
+  assert.equal(h.calls[0].body?.executionOwner, undefined);
 
   // 4. Unscheduled candidate exceeding maxLength is ineligible -> goes straight to one-click local create.
+  h.calls.length = 0;
   await act(async () => { createBtns()[3]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 3);
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 4);
+  assert.equal(h.calls[0].body?.executionOwner, undefined);
 
-  // 5. When reviewedLimits is undefined (e.g. draftContinue=false or non-owner), unscheduled candidate goes straight to one-click create.
+  // 5. When reviewedLimits is undefined (e.g. draftContinue=false or non-owner), unscheduled candidate goes straight to one-click local create.
+  h.calls.length = 0;
   await act(async () => { ui.update(renderStarters({ reviewedLimits: undefined })); await flush(); });
   await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 4);
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 5);
+  assert.equal(h.calls[0].body?.executionOwner, undefined);
 
   // 6. Scheduled starter template pills remain one-click even when reviewedLimits is set.
+  h.calls.length = 0;
   await act(async () => { ui.update(renderStarters({ reviewedLimits })); await flush(); });
   const templateCard = ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
   await act(async () => { templateCard.props.onClick(); await flush(); });
-  assert.equal(customized.length, 1);
-  assert.equal(created.length, 5);
+  assert.equal(customized.length, 0);
+  assert.equal(created.length, 6);
 });
 
 test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {

@@ -3843,7 +3843,7 @@ export const zh = {
   'loopx.goal.permissionTitle': 'Loop 权限',
   'loopx.goal.launchModeTitle': '执行方式',
   'loopx.goal.autoContinueManagedHint': '默认开启 · Core 自动推进下一轮',
-  'loopx.goal.autoContinueReviewedHint': '默认开启 · 发送前确认无沙箱边界',
+  'loopx.goal.autoContinueReviewedHint': '默认开启 · 使用无沙箱原生执行器自动续跑',
   'loopx.goal.autoContinueOffHint': '已关闭 · 仅作为本机单轮会话启动',
   'loopx.goal.autoContinuePermissionHint': '仅工作区可写权限支持自动续跑',
   'loopx.goal.autoContinueReadOnlyHint': '只读权限不支持自动续跑',

@@ -69,6 +69,7 @@ export async function createLoopOneClick(input: {
   effort?: string | null;
   source: OneClickSource;
   launchLimits?: GoalAgentCapability['managedLaunch'];
+  reviewedLimits?: GoalAgentCapability['reviewedLaunch'];
   /** The attempt an earlier click left for this card: its proposal is confirmed, nothing is drafted or reviewed again. */
   retry?: OneClickAttempt;
   signal?: AbortSignal;
@@ -78,8 +79,17 @@ export async function createLoopOneClick(input: {
   const { row } = input.source;
   const cwd = row.cwd ?? input.source.cwd;
   if (!cwd) throw new OneClickError(t('loopx.goal.workspaceMissing'));
-  // The attempt belongs to the agent, permission and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
-  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission && input.retry.launch.cwd === cwd ? input.retry : undefined;
+  // The attempt belongs to the agent, permission, executor and workspace it was reviewed for; when the composer or the workspace has changed since, the click starts anew.
+  const wantReviewed = !row.schedule
+    && !canContinueLaunch(input.launchLimits, input.permission, false, row.objective, row.completion ?? '', row.boundary ?? '')
+    && canContinueLaunch(input.reviewedLimits, input.permission, false, row.objective, row.completion ?? '', row.boundary ?? '')
+    ? input.reviewedLimits!.executorId
+    : undefined;
+  const retry = input.retry?.launch.agent === input.agent && input.retry.launch.permission === input.permission
+    && input.retry.launch.cwd === cwd
+    && input.retry.launch.unrestrictedExecutor === wantReviewed
+    && (wantReviewed ? (input.retry.launch.model ?? null) === (input.model ?? null) && (input.retry.launch.effort ?? null) === (input.effort ?? null) : true)
+    ? input.retry : undefined;
   let reviewed: Pick<OneClickAttempt, 'launch' | 'schedule' | 'generatedBy'>;
   if (retry) {
     reviewed = retry;
@@ -109,9 +119,17 @@ export async function createLoopOneClick(input: {
       schedule: generated.schedule, generatedBy: generated.generatedBy,
     };
   }
-  if (!retry && !reviewed.schedule && canContinueLaunch(input.launchLimits, input.permission, false,
-      reviewed.launch.objective, reviewed.launch.completion ?? '', reviewed.launch.boundary ?? '')) {
-    reviewed.launch.executionOwner = 'core_turn';
+  if (!retry && !reviewed.schedule) {
+    if (canContinueLaunch(input.launchLimits, input.permission, false,
+        reviewed.launch.objective, reviewed.launch.completion ?? '', reviewed.launch.boundary ?? '')) {
+      reviewed.launch.executionOwner = 'core_turn';
+    } else if (canContinueLaunch(input.reviewedLimits, input.permission, false,
+        reviewed.launch.objective, reviewed.launch.completion ?? '', reviewed.launch.boundary ?? '')) {
+      reviewed.launch.executionOwner = 'core_turn';
+      reviewed.launch.unrestrictedExecutor = input.reviewedLimits!.executorId;
+      reviewed.launch.model = input.model ?? null;
+      reviewed.launch.effort = input.effort ?? null;
+    }
   }
   const { attempt, done } = await confirmGoal({ api: input.api, token: input.token, ...reviewed,
     apply: { agent: input.agent, permission: input.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}) },
@@ -151,7 +169,9 @@ export async function confirmGoal(input: {
   for (let reviewed = 0; ; reviewed++) {
     try {
       return { attempt, done: await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
-        apply: { ...input.apply, executionOwner: attempt.launch.executionOwner, proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
+        apply: { ...input.apply, executionOwner: attempt.launch.executionOwner,
+          ...(attempt.launch.unrestrictedExecutor ? { unrestrictedExecutor: attempt.launch.unrestrictedExecutor } : {}),
+          proposalId: attempt.proposalId }, schedule: attempt.schedule }) };
     } catch (error) {
       // The daemon no longer knows the proposal (it restarted, or this is another daemon): the same content is reviewed once more, and that confirmed.
       if (reviewed > 0 || !(error instanceof LoopxError) || error.code !== 'preview_expired') throw unconfirmed(error, attempt);
@@ -183,7 +203,11 @@ export async function createGoalFromComposer(input: {
 }): Promise<{ attempt: OneClickAttempt; done: Awaited<ReturnType<typeof createConfirmedGoal>> }> {
   const { launch } = input;
   const retry = input.retry?.launch.agent === launch.agent && input.retry.launch.permission === launch.permission
-    && input.retry.launch.executionOwner === launch.executionOwner && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
+    && input.retry.launch.executionOwner === launch.executionOwner
+    && input.retry.launch.unrestrictedExecutor === launch.unrestrictedExecutor
+    && (input.retry.launch.model ?? null) === (launch.model ?? null)
+    && (input.retry.launch.effort ?? null) === (launch.effort ?? null)
+    && input.retry.launch.cwd === launch.cwd && input.retry.launch.objective === launch.objective ? input.retry : undefined;
   return confirmGoal({ api: input.api, token: input.token, launch, schedule: null, retry, signal: input.signal, onAttempt: input.onAttempt,
     apply: { agent: launch.agent, permission: launch.permission, ...(input.model ? { model: input.model } : {}), ...(input.effort ? { effort: input.effort } : {}),
       ...(input.images?.length ? { images: input.images } : {}) } });

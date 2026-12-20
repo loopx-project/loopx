@@ -85,7 +85,19 @@ detach(){
 CORE_PORT="${LOOPX_CORE_PORT:-8767}"
 CORE_PIDF="$STATE/core.pid"
 core_alive(){ [ -f "$CORE_PIDF" ] && kill -0 "$(cat "$CORE_PIDF")" 2>/dev/null; }
+sync_root_oar_deps(){
+  [ -f "$REPO_ROOT/package.json" ] && [ -f "$REPO_ROOT/package-lock.json" ] || return 0
+  local want_oar have_oar
+  want_oar="$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print((p.get("dependencies") or {}).get("@botiverse/oar") or (p.get("devDependencies") or {}).get("@botiverse/oar") or "")' "$REPO_ROOT/package.json" 2>/dev/null || true)"
+  [ -n "$want_oar" ] || return 0
+  have_oar="$(python3 -c 'import json,sys; p=json.load(open(sys.argv[1])); print(p.get("version") or "")' "$REPO_ROOT/node_modules/@botiverse/oar/package.json" 2>/dev/null || true)"
+  if [ "$have_oar" != "$want_oar" ]; then
+    echo "syncing root npm dependencies (@botiverse/oar: ${have_oar:-missing} -> $want_oar)..."
+    ( cd "$REPO_ROOT" && (npm ci --prefer-offline --no-audit --no-fund || npm ci --no-audit --no-fund) )
+  fi
+}
 core_start(){
+  sync_root_oar_deps
   local WS="${LOOPX_GOAL_WORKSPACES:-$REPO_ROOT/loopx}" scan=() assets=() lark_args=() item
   local codex_bin="${LOOPX_CODEX_BIN:-$(resolve_agent_binary codex)}"
   local claude_bin="${LOOPX_CLAUDE_BIN:-$(resolve_agent_binary claude)}"

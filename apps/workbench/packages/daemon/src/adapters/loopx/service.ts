@@ -714,9 +714,10 @@ export class LoopxService implements LoopxHooks {
         this.manager!.announceLoopx(threadId);
       });
       this.bindings.update(threadId, { managedLaunch: { sessionId: opened, confirmed: true } });
-    } catch {
-      // The Goal exists. Show its actual session and controls, even if Core lost a response.
+    } catch (err) {
+      // The Goal exists. Log the failure and show its actual session/controls, even if Core lost a response.
       // Never dispatch locally or let a duplicate confirmation undo an explicit pause.
+      console.error('[loopx] startManaged failed:', source.goalId, source.agentId, err instanceof Error ? err.message : String(err));
       return { threadId, goalId: source.goalId, delivery: 'uncertain' };
     }
     return { threadId, goalId: source.goalId };

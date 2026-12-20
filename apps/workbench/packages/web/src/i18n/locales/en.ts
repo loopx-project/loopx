@@ -3845,7 +3845,7 @@ export const en: Messages = {
   'loopx.goal.permissionTitle': 'Loop permissions',
   'loopx.goal.launchModeTitle': 'Execution',
   'loopx.goal.autoContinueManagedHint': 'On by default · Core advances the next turn',
-  'loopx.goal.autoContinueReviewedHint': 'On by default · Review unrestricted access before starting',
+  'loopx.goal.autoContinueReviewedHint': 'On by default · Auto-continues with unrestricted native executor',
   'loopx.goal.autoContinueOffHint': 'Off · Starts as a single local conversation',
   'loopx.goal.autoContinuePermissionHint': 'Auto-continue requires workspace write permission',
   'loopx.goal.autoContinueReadOnlyHint': 'Auto-continue is unavailable in read-only mode',
