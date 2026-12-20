@@ -1,3 +1,4 @@
+import { StewardPermissionShield } from './StewardPermissionShield';
 import { StewardModelPicker, type StewardModelChoice, type StewardModelChange } from './StewardModelPicker';
 import { delegationState } from '../loopx/goal-dispatch-activity';
 import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -39,7 +40,7 @@ import {
   ManagerError, requiresRestrictedProfile,
   type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
-  type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
+  type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot, type StewardRuntimeProfile,
   type ManagerDelegation, type ManagerMessage, type ManagerTurn,
 } from '../loopx/manager';
 import type { LoopxStatusFailure } from '../loopx/status';
@@ -376,12 +377,15 @@ export function StewardConversation({
   const [modelSaving, setModelSaving] = useState(false);
   const [modelSettings, setModelSettings] = useState<ManagerSessionSnapshot['modelSettings']>();
   const pendingModel = useRef<StewardModelChoice>();
-  const reopenModel = useRef(false);
-  const busy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
+  const pendingProfile = useRef<StewardRuntimeProfile>();
+  const [profileSaving, setProfileSaving] = useState(false);
+  const reopenRequested = useRef(false);
+  const turnBusy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
+  const busy = profileSaving || turnBusy;
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
   const hasComposerContent = draft.trim() !== '' || notes.length > 0 || images.length > 0 || uploads.length > 0;
   const collapsed = narrow && !hasComposerContent && !focused && !mentionActive && !menuOpen
-    && !dragOver && !busy && !files.preparing && !files.error && !resolvingUploads;
+    && !dragOver && !turnBusy && !files.preparing && !files.error && !resolvingUploads;
   useLayoutEffect(() => {
     const el = textareaRef.current;
     if (!el || !el.style) return;
@@ -472,7 +476,13 @@ export function StewardConversation({
     setModelSettings(opened.modelSettings);
     const requested = pendingModel.current;
     pendingModel.current = undefined;
-    reopenModel.current = false;
+    reopenRequested.current = false;
+    const expected = pendingProfile.current;
+    pendingProfile.current = undefined;
+    if (expected && opened.modelSettings?.runtimeProfile !== expected) {
+      setError(t('loopx.permissionShield.mismatch'));
+      return false;
+    }
     const actual = opened.modelSettings?.observed;
     if (requested && actual && ((actual.endpoint && requested.endpoint !== actual.endpoint)
         || (actual.model && requested.model !== actual.model)
@@ -554,6 +564,14 @@ export function StewardConversation({
     showTurn(null);
   };
 
+  const reopenSession = (expected?: StewardRuntimeProfile) => {
+    pendingProfile.current = expected;
+    clearSession();
+    reopenRequested.current = true;
+    setMessages(null);
+    setOpenRetry(previous => previous + 1);
+  };
+
   const modelChanged = (change: StewardModelChange) => {
     const next = { endpoint: change.endpoint, model: change.model, effort: change.effort };
     if (change.sessionApplied) {
@@ -565,10 +583,7 @@ export function StewardConversation({
       selectedAgentRef.current = change.endpoint;
     }
     if (!sessionRef.current || !change.executorChanged) return;
-    clearSession();
-    reopenModel.current = true;
-    setMessages(null);
-    setOpenRetry(previous => previous + 1);
+    reopenSession();
   };
 
   const sessionOwner = useRef(token);
@@ -580,14 +595,15 @@ export function StewardConversation({
       sessionOwner.current = token;
       clearSession();
       pendingModel.current = undefined;
-      reopenModel.current = false;
+      pendingProfile.current = undefined;
+      reopenRequested.current = false;
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
       setMenuOpen(false); setDragOver(false);
       updateNotes([]); setSelectionSheetText(null); setContextMenu(null); setError(null); setCapabilities(null);
       setMessages(deferSessionOpen ? [] : null);
     }
-    if (deferSessionOpen && !reopenModel.current) {
+    if (deferSessionOpen && !reopenRequested.current) {
       if (!sessionRef.current && !turnRef.current) setMessages(current => current === null ? [] : current);
       return;
     }
@@ -1127,7 +1143,7 @@ export function StewardConversation({
     const hasAttachments = Boolean(preparedAttachments?.images.length || preparedAttachments?.uploads.length);
     const active = turnRef.current;
     if ((!text.trim() && notesRef.current.length === 0 && !hasAttachments)
-      || failure || modelSaving || openingSession.current || (active && active.state !== 'idle')) return;
+      || failure || profileSaving || modelSaving || openingSession.current || (active && active.state !== 'idle')) return;
     if (sessionRef.current) { await sendInSession(text, preparedAttachments); return; }
     if (!deferSessionOpen) return;
     const controller = new AbortController();
@@ -1599,7 +1615,9 @@ export function StewardConversation({
               onClickCapture={() => {
                 if (boxPress.current !== null) globalThis.setTimeout(endBoxPress, 0);
               }}
-              onFocus={() => {
+              onFocus={event => {
+                // Focus in either portaled settings panel also bubbles through this composer.
+                if (event?.target.closest?.('.steward-permission-trigger, .steward-permission-panel, .steward-model-trigger, .steward-model-panel')) return;
                 leaving.current?.();
                 leaving.current = null;
                 setFocused(true);
@@ -1739,6 +1757,11 @@ export function StewardConversation({
                     </> : null}
                   </div>}
                 </Popover>
+                {!goalScope && sessionId && modelSettings?.runtimeProfile && !modelSettings.original &&
+                  <StewardPermissionShield token={token} hostId={hostId} sessionId={sessionId}
+                    profile={modelSettings.runtimeProfile} executorId={modelSettings.observed.endpoint}
+                    busy={turnBusy || resolvingUploads || files.preparing} saving={profileSaving}
+                    onSavingChange={setProfileSaving} onReopen={reopenSession} />}
                 {canLookupSessions ? (
                   <button
                     type="button"

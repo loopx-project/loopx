@@ -4741,6 +4741,22 @@ button.goal-distance-chip:hover {
 .steward-model-trigger[aria-busy='true'] { cursor: progress; opacity: 0.68; }
 .steward-model-readonly,
 .steward-model-readonly:hover { cursor: default; opacity: 0.72; }
+.steward-permission-panel .pop-item[aria-checked='true'] { opacity: 1; color: var(--text); }
+.steward-permission-panel .pop-item-check { color: var(--positive); }
+.steward-permission-note {
+  display: grid;
+  gap: 9px;
+  margin: 4px 6px;
+  border-top: 1px solid var(--border);
+  padding: 10px 4px 2px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+.steward-permission-note [role='alert'] { color: var(--danger); }
+.steward-permission-note > div { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.steward-permission-note button { min-height: 40px; }
+.pop-panel.anchored-pop.steward-permission-panel,
 .pop-panel.anchored-pop.steward-model-panel {
   display: block;
   width: min(310px, calc(100vw - 24px));
