@@ -75,9 +75,8 @@ async function renderImages(ctx: import('node:test').TestContext) {
   return { React, act, create, OriginalConversationComposer, store, localStore };
 }
 
-test('mixed paste stays in the draft when inverted to steer-first, while default queue-first allows queuing images', async ctx => {
-  const { React, act, create, OriginalConversationComposer, store, localStore } = await renderImages(ctx);
-  localStore.set('loopx.original.swapQueueSteer', '1');
+test('mixed paste keeps its text separate and queues images normally on a running turn', async ctx => {
+  const { React, act, create, OriginalConversationComposer, store } = await renderImages(ctx);
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
   ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     if (init?.method === 'POST') {
@@ -129,12 +128,12 @@ test('mixed paste stays in the draft when inverted to steer-first, while default
   await act(async () => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
   await paste('diagram ');
   assert.equal(editor().props.value, 'diagram details');
-  assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'send');
-  assert.equal(ui.root.findAllByProps({ role: 'status' }).length, 1);
+  assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'queue');
+  assert.equal(ui.root.findAllByProps({ role: 'status' }).length, 0,
+    'queued images need no live steering channel');
   assert.equal(ui.root.findByType('img').props.src, image.data_url);
-  assert.equal(ui.root.findByProps({ type: 'submit' }).props.disabled, true);
-  await send();
-  assert.equal(sent.length, 0);
+  assert.equal(ui.root.findByProps({ type: 'submit' }).props.disabled, false,
+    'queued image turns do not require the live steering channel');
   assert.equal(store.size, 0);
   await render(true, false);
   assert.equal(sent.length, 0, 'never auto-send a draft');
@@ -180,9 +179,10 @@ test('image-only steering pins an uncertain retry to the original turn across re
   };
   const steerNow = async () => {
     await act(async () => {
-      const steerBtn = ui.root.findAllByProps({ 'data-original-composer-steer': 'true' })[0];
-      if (steerBtn) await steerBtn.props.onClick();
-      else await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+      await ui.root.findByType('textarea').props.onKeyDown({
+        key: 'Enter', metaKey: true, shiftKey: false,
+        nativeEvent: { isComposing: false, keyCode: 13 }, preventDefault() {},
+      });
     });
   };
   await open('first', false);
@@ -213,8 +213,8 @@ test('image-only steering pins an uncertain retry to the original turn across re
   await close();
 });
 
-test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / Cmd+Enter steer shortcuts with swap toggle', async ctx => {
-  const { React, act, create, OriginalConversationComposer, localStore } = await renderImages(ctx);
+test('clipboard items/HTML image paste, Enter queue, Shift+Enter newline, and Cmd+Enter steer without swap controls', async ctx => {
+  const { React, act, create, OriginalConversationComposer } = await renderImages(ctx);
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
   ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     const body = init?.body ? JSON.parse(String(init.body)) : {};
@@ -319,14 +319,9 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
   assert.equal(sent[1]!.body.message, 'steer right now');
   assert.equal((sent[1]!.body.attachments as unknown[]).length, 1);
 
-  // 5. Clicking swap toggle inverts shortcuts: Enter steers, Cmd+Enter queues, and persists in localStorage.
-  const swapBtn = ui.root.findByProps({ 'data-original-composer-swap': 'true' });
-  assert.equal(swapBtn.props['aria-pressed'], false);
-  await act(async () => swapBtn.props.onClick());
-  assert.equal(localStore.get('loopx.original.swapQueueSteer'), '1');
-  assert.equal(ui.root.findByType('form').props['data-original-composer-mode'], 'steer');
-
-  await act(async () => editor().props.onChange({ target: { value: 'enter steers when swapped' } }));
+  // 5. The managed composer has no swap control: Enter always queues and Cmd+Enter steers.
+  assert.equal(ui.root.findAllByProps({ 'data-original-composer-swap': 'true' }).length, 0);
+  await act(async () => editor().props.onChange({ target: { value: 'enter still queues' } }));
   await act(async () => {
     await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: false, ctrlKey: false, altKey: false,
@@ -335,9 +330,10 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
     });
   });
   assert.equal(sent.length, 3);
-  assert.match(sent[2]!.url, /\/turns\/run-1\/steer$/);
+  assert.match(sent[2]!.url, /\/sessions\/s\/native-turn$/);
+  assert.equal(sent[2]!.body.if_permission_mode, 'workspace_write');
 
-  await act(async () => editor().props.onChange({ target: { value: 'cmd+enter queues when swapped' } }));
+  await act(async () => editor().props.onChange({ target: { value: 'cmd+enter still steers' } }));
   await act(async () => {
     await editor().props.onKeyDown({
       key: 'Enter', shiftKey: false, metaKey: true, ctrlKey: false, altKey: false,
@@ -346,8 +342,7 @@ test('clipboard items/HTML image paste and Enter queue / Shift+Enter newline / C
     });
   });
   assert.equal(sent.length, 4);
-  assert.match(sent[3]!.url, /\/sessions\/s\/native-turn$/);
-  assert.equal(sent[3]!.body.if_permission_mode, 'workspace_write');
+  assert.match(sent[3]!.url, /\/turns\/run-1\/steer$/);
   await act(async () => ui.unmount());
 });
 

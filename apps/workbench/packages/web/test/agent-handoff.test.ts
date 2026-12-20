@@ -5,6 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { hasLinkedReceiver, type AgentHandoff } from '../src/loopx/launch';
 import { isLoopxRow } from '../src/sidebar';
 import type { Thread } from '../src/api';
+import { openOriginalTools } from './popover-test-utils';
 
 const source = { goalId: 'book', agentId: 'editor', goalInstanceId: 'edition' };
 const handoff: AgentHandoff = { source, sessionId: 'received', turnId: 'receipt', model: 'example', effort: 'high', phase: 'completed' };
@@ -62,6 +63,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   t.after(async () => { await act(async () => ui.unmount()); });
   const text = () => JSON.stringify(ui.toJSON());
   assert.match(text(), /Finished proofing/);
+  await openOriginalTools(ui);
   const toggle = ui.root.findByProps({ 'data-managed-continue': 'true' });
   assert.equal(toggle.props['aria-checked'], false);
   assert.equal(toggle.props['aria-label'], tr('loopx.handoff.managedContinue'));
@@ -101,7 +103,7 @@ test('the same loop row opens its exact managed conversation and keeps the verif
   assert.equal(ui.root.findByProps({ 'data-managed-advance': 'true' }).props.disabled, false);
   assert.equal(ui.root.findByProps({ 'data-managed-continue': 'true' }).props['aria-checked'], true);
   assert.ok(ui.root.findByProps({ className: 'original-composer' }).findByProps({ type: 'submit' })
-    .children.includes(tr('common.send')));
+    .props['aria-label'] === tr('common.send'));
   turnLimit = '5';
   await act(async () => ui.update(element(false)));
   await act(async () => ui.update(element(true)));
@@ -233,6 +235,7 @@ test('the managed reader keeps the receiver status and its actions together outs
     }));
   });
   t.after(async () => { await act(async () => ui.unmount()); });
+  await openOriginalTools(ui);
   const bar = ui.root.findByProps({ role: 'group', 'aria-label': tr('loopx.handoff.managed') });
   assert.ok(bar.findAllByType('button').some(item => item.children.includes(tr('loopx.attached.source'))));
   assert.equal(bar.findByProps({ role: 'switch' }).props['aria-checked'], true);
@@ -345,6 +348,7 @@ test('a link opens only the bound receiver, shows live progress and keeps owner 
   assert.match(text(), /Latest chapter delivered/);
   assert.equal(openedCount, 1);
   assert.deepEqual(foreground, [reads[0].slice(4), base + '/received']);
+  await openOriginalTools(ui);
   assert.ok(text().includes(tr('loopx.handoff.turnLimit', 8)));
   assert.ok(text().includes(tr('loopx.handoff.linkReadOnly')));
   const techFold = ui.root.findByProps({ className: 'original-tech-fold' });

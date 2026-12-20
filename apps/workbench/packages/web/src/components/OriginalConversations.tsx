@@ -50,8 +50,8 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
 import { permissionLabel } from './HandoffPicker';
-import { ManagedExecutorHandoff, ManagedPermissionButton } from './ManagedExecutorHandoff';
-import { IconChevron, IconCheck, IconCheckCircle } from './icons';
+import { ManagedPermissionButton, useManagedExecutorHandoff } from './ManagedExecutorHandoff';
+import { IconChevron, IconCheck, IconCheckCircle, IconHandover, IconInfo, IconPlay, IconRefresh, IconStop } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
 import { previewAgentHandoff, type AgentHandoff, type GoalBinding, type HandoffCadence } from '../loopx/launch';
@@ -122,21 +122,29 @@ type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps
   steered: SteeringUpdate[];
 };
 
-export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact }: {
-  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean; compact?: boolean;
+export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact, menu = false }: {
+  checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean; compact?: boolean; menu?: boolean;
 }) {
   const label = t(handoff ? 'loopx.handoff.managedContinue' : 'loopx.original.autoContinue');
+  const control = <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
+    data-managed-continue={launching ? undefined : 'true'} data-managed-start-continue={launching ? 'true' : undefined}
+    disabled={disabled} onClick={onChange}><span /></button>;
+  if (menu) return <div className="pop-item original-continue-row">
+    <span className="pop-item-icon"><IconRefresh size={18} /></span>
+    <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.autoContinue')}</span></span>
+    {control}
+  </div>;
   return <label className="original-continue-toggle">
     {!compact && t('loopx.original.autoContinue')}
-    <button type="button" role="switch" className="personal-switch" aria-label={label} aria-checked={checked}
-      data-managed-continue={launching ? undefined : 'true'} data-managed-start-continue={launching ? 'true' : undefined}
-      disabled={disabled} onClick={onChange}><span /></button>
+    {control}
   </label>;
 }
 
 type SessionScopedError = {
   sessionId: string;
   requiresReview?: boolean;
+  /** A launch/configuration failure remains meaningful while its session later runs. */
+  preserveDuringTurn?: boolean;
   message: string;
 };
 
@@ -377,7 +385,7 @@ async function launchEmployee(
     signal.throwIfAborted();
   } catch {
     signal.throwIfAborted();
-    result.controlError = { sessionId, message: t('loopx.original.launchChanged') };
+    result.controlError = { sessionId, message: t('loopx.original.launchChanged'), preserveDuringTurn: true };
     return result;
   }
   if (getLoopxHostId() !== host) throw new ManagedDirectoryChanged();
@@ -392,7 +400,7 @@ async function launchEmployee(
       if (getLoopxHostId() !== host) throw new ManagedDirectoryChanged();
       // A fresh toggle state alone cannot resolve an identity change or a refused write.
       result.startContinueError = { sessionId, message: t('loopx.original.launchChanged'),
-        requiresReview: error instanceof ManagedDirectoryChanged };
+        requiresReview: error instanceof ManagedDirectoryChanged, preserveDuringTurn: true };
       return result;
     }
   }
@@ -402,7 +410,7 @@ async function launchEmployee(
     result.turn = parseManagerActiveTurn(sessionId, { active_turn: { turn_id: ack.turnId, status: ack.status } });
   } catch {
     signal.throwIfAborted();
-    result.controlError = { sessionId, message: t('loopx.original.launchChanged') };
+    result.controlError = { sessionId, message: t('loopx.original.launchChanged'), preserveDuringTurn: true };
   }
   return result;
 }
@@ -500,6 +508,16 @@ function AgentConversations({
   activeRef.current = active;
   const activeTurnRef = useRef<ManagerActiveTurn | null>(activeTurn);
   activeTurnRef.current = activeTurn;
+  const activeTurnId = activeTurn?.turnId;
+  // A failed manual advance can race Core's own wake-up. A newly observed live turn makes that
+  // old 409 historical; errors from an interrupt on the same turn do not re-run this transition.
+  const clearTransientControlErrors = (sessionId: string) => {
+    setControlError(curr => curr?.sessionId === sessionId && !curr.preserveDuringTurn ? null : curr);
+    setStartContinueError(curr => curr?.sessionId === sessionId && !curr.preserveDuringTurn ? null : curr);
+  };
+  useEffect(() => {
+    if (selected?.sessionId && activeTurnId) clearTransientControlErrors(selected.sessionId);
+  }, [selected?.sessionId, activeTurnId]);
   const earlierRef = useRef<((cursor: string) => void) | null>(null);
   const [loadingEarlier, setLoadingEarlier] = useState(false);
   const [earlierError, setEarlierError] = useState(false);
@@ -641,6 +659,7 @@ function AgentConversations({
             if (result.activeTurn) {
               activeTurnRef.current = result.activeTurn;
               setActiveTurn(result.activeTurn);
+              clearTransientControlErrors(selected.sessionId);
               clearTimeout(timer);
             }
           }
@@ -867,6 +886,7 @@ function AgentConversations({
   }
 
   function attachTurn(turn: ManagerActiveTurn) {
+    if (selected) clearTransientControlErrors(selected.sessionId);
     activeTurnRef.current = turn;
     setActiveTurn(turn);
   }
@@ -1012,24 +1032,29 @@ function AgentConversations({
 
   const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
     <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
-      <StewardWorkSteps
-        key={liveTurn.turnId}
-        initiallyOpen
-        live
-        turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
-        startedAt={liveTurn.startedAt}
-        statusSteps={liveTurn.steps}
-        steps={liveTurn.workSteps ?? []}
-        earlierSteps={liveTurn.earlierSteps}
-      />
-      {liveTurn.steered.filter(item => !item.messageId || view.kind !== 'history'
-        || !view.messages.some(message => message.id === item.messageId)).map((item, idx) => (
-        <div key={item.id || idx} className="original-live-steered">
-          <ConversationImages images={item.images} />{item.message}
-        </div>
-      ))}
-      {liveTurn.answer && <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>}
-      {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+      <div className="original-live-surface">
+        <StewardWorkSteps
+          key={liveTurn.turnId}
+          initiallyOpen
+          live
+          turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+          startedAt={liveTurn.startedAt}
+          statusSteps={liveTurn.steps}
+          steps={liveTurn.workSteps ?? []}
+          earlierSteps={liveTurn.earlierSteps}
+          expandCompletedRuns
+        />
+        {liveTurn.steered.filter(item => !item.messageId || view.kind !== 'history'
+          || !view.messages.some(message => message.id === item.messageId)).map((item, idx) => (
+          <div key={item.id || idx} className="original-live-steered">
+            <ConversationImages images={item.images} />{item.message}
+          </div>
+        ))}
+        {liveTurn.answer && <div className="original-live-answer">
+          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>
+        </div>}
+        {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+      </div>
     </div>
   ) : null;
 
@@ -1049,23 +1074,35 @@ function AgentConversations({
     return Boolean(message.turnId && laterAnswer?.turnId && message.turnId !== laterAnswer.turnId);
   };
   const canRetryLatestError = Boolean(canManage && control?.available && !activeTurn && !controlBusy);
-  const runAction = control && (activeTurn ? (
-    <button type="button" className="ghost original-managed-stop" disabled={controlBusy} onClick={() => void handleInterrupt()}>
-      {t('composer.stop')}
+  const interrupt = () => void handleInterrupt();
+  // The single quick action beside the composer is a stop while a turn owns the session.
+  const stopAction = canManage && activeTurn ? (
+    <button type="button" className="ghost original-managed-stop"
+      aria-label={t('composer.stop')} title={t('composer.stopTurn')} disabled={controlBusy}
+      onClick={interrupt}>
+      <span className="original-stop-glyph" aria-hidden="true" />
     </button>
-  ) : (
+  ) : null;
+  const advanceAction = (close: () => void) => control && !activeTurn ? (
     <button
       type="button"
-      className="primary original-managed-advance"
+      role="menuitem"
+      className="pop-item original-managed-advance"
       data-managed-advance="true"
       disabled={controlBusy || !control.available}
-      onClick={() => void handleAdvanceTurn()}
+      onClick={() => {
+        close();
+        void handleAdvanceTurn();
+      }}
     >
-      {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
+      <span className="pop-item-icon"><IconPlay size={18} /></span>
+      <span className="pop-item-text"><span className="pop-item-label">
+        {controlBusy ? t('loopx.original.advancingTurn') : t('loopx.original.advanceTurn')}
+      </span></span>
     </button>
-  ));
+  ) : null;
   const continuationSwitch = control && (
-    <ContinuationSwitch compact handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy}
+    <ContinuationSwitch menu handoff={!!handoff} checked={control.continueGoal} disabled={controlBusy}
       onChange={() => void handleToggleContinue()} />
   );
   // The live continuation owns its next eligible time. Older Cores may only report a cadence.
@@ -1091,63 +1128,155 @@ function AgentConversations({
       {source.onSource && <button className="ghost" type="button" onClick={source.onSource}>{t('loopx.attached.source')}</button>}
     </>
   );
-  const controls = linked && initial ? (
-    <div className="original-managed-bar">
-      <div className="original-managed-summary">
-        <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running') : control
-            ? t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')
-            : t('loopx.handoff.managed')}</strong>
-          {statusNote}
-          {sourceTools}
+  const executorHandoff = useManagedExecutorHandoff({
+    source: !activeTurn && active && token && currentRoute ? currentRoute : null,
+    token: token ?? '',
+    blocked: controlBusy || refreshError,
+    onPending: setHandoffPending,
+    continuation: <>
+      <span>{t(control?.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
+        {control?.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
+      {notice && <span>{notice.text}</span>}
+    </>,
+    onRead: row => {
+      handedOff.current = row;
+      setReceipt(row);
+      setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
+      select(row);
+      setObserved(row);
+      setControl(null);
+    },
+  });
+  const permissionBadge = selected && view.kind === 'history'
+    && observed?.sessionId === selected.sessionId && observed.unrestricted ? (
+      <span role="status" className="original-permission-badge" data-managed-permission="true"
+        title={observed.unrestricted.confirmed && !refreshError
+          ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}>
+        {observed.unrestricted.confirmed && !refreshError
+          ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
+      </span>
+    ) : null;
+  const techDetails = selected ? (
+    <div className="original-selection">
+      <details className="original-tech-fold" open={techOpen || undefined} data-menu-disclosure={techOpen ? 'open' : undefined}
+        onToggle={event => setTechOpen(event.currentTarget.open)}
+        onKeyDown={event => {
+          if (event.key !== 'Escape' || !techOpen) return;
+          event.preventDefault();
+          event.stopPropagation();
+          event.currentTarget.open = false;
+          setTechOpen(false);
+        }}>
+        <summary className="pop-item" role="menuitem">
+          <span className="pop-item-icon"><IconInfo size={18} /></span>
+          <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.techDetails')}</span></span>
+          <IconChevron size={14} open={techOpen} />
+        </summary>
+        <div className="original-tech-body">
+          <div className="original-tech-grid">
+            <div><span className="original-tech-label">{t('loopx.original.agent')}</span>
+              <span className="original-tech-value">{selected.agentId}</span></div>
+            <div><span className="original-tech-label">{t('loopx.original.executor')}</span>
+              <span className="original-tech-value">{observed?.executorId ?? selected.executorId ?? t('common.unknown')}</span></div>
+            <div><span className="original-tech-label">{t('loopx.original.created')}</span>
+              <span className="original-tech-value">{selected.createdAt && Number.isFinite(Date.parse(selected.createdAt))
+                ? <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time>
+                : t('common.unknown')}</span></div>
+            <div><span className="original-tech-label">{t('loopx.original.lastMessage')}</span>
+              <span className="original-tech-value">{lastMessageAt && Number.isFinite(Date.parse(lastMessageAt))
+                ? <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time>
+                : t('common.unknown')}</span></div>
+            <div><span className="original-tech-label">{t('statusPanel.sessionId')}</span>
+              <code className="original-tech-value original-tech-code" title={selected.sessionId}>{selected.sessionId}</code></div>
+            <div><span className="original-tech-label">{t('loopx.goal.model')}</span>
+              <span className="original-tech-value">{observed?.modelId ?? selected.modelId ?? t('common.unknown')}</span></div>
+            <div><span className="original-tech-label">{t('loopx.goal.effort')}</span>
+              <span className="original-tech-value">{observed?.effort ?? selected.effort ?? t('common.unknown')}</span></div>
+            <div><span className="original-tech-label">{t('statusPanel.permission')}</span>
+              <span className="original-tech-value">{observed?.executorId === 'codex' && observed.requiredMode
+              ? permissionLabel(observed.requiredMode) : observed?.unrestricted
+                ? observed.unrestricted.confirmed && !refreshError ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')
+                : t('common.unknown')}</span></div>
+            {canManage && <div><span className="original-tech-label">{t('loopx.original.subscription')}</span>
+              <span className="original-tech-value">{observed?.subscriptionSlot ?? selected.subscriptionSlot ?? t('common.unknown')}</span>
+            </div>}
+          </div>
+          {techOpen && !linked && view.kind === 'history' && selected &&
+            <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
+          {techOpen && view.kind === 'history' && selected && canManage &&
+            <OriginalConversationTask target={selected} token={token} />}
         </div>
-      </div>
+      </details>
     </div>
-  ) : view.kind === 'history' && selected && canManage && control && (
-    <div className="original-managed-bar" data-managed-controls="true">
-      <div className="original-managed-summary">
-        <span className="wb-managed-chip" aria-hidden="true">∞</span>
-        <div className="original-managed-copy">
-          <strong>{activeTurn ? t('status.running')
-            : t(control.continueGoal ? 'loopx.original.autoContinueOn' : 'loopx.original.autoContinueOff')}</strong>
-          {statusNote ?? (control.replyRoutes.length > 0 ? <span className="original-route-tags" data-managed-routes="true">
-            {control.replyRoutes.map(route => (
-              <span key={route} className="original-route-tag">{route}</span>
-            ))}
-          </span> : !activeTurn && !control.available && control.reason
-            ? <span className="original-control-reason">{control.reason}</span> : null)}
-          {sourceTools}
-        </div>
-      </div>
-      <div className="original-managed-actions">
-        {initial && continuationSwitch}
-        {runAction}
-        {active && token && currentRoute && <ManagedExecutorHandoff key={currentRoute.sessionId}
-          token={token} source={currentRoute} onPending={setHandoffPending}
-          continuation={<>
-            <span>{t(control.continueGoal ? 'loopx.handoff.enabled' : 'loopx.handoff.disabled')}
-              {control.continueGoal && source?.cadence && ' · ' + cadenceLabel(source.cadence, { showNext: showCadenceTime })}</span>
-            {notice && <span>{notice.text}</span>}
-          </>}
-          blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
-            handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
-            select(row);
-            setObserved(row);
-            setControl(null);
-          }} />}
-        {!initial && continuationSwitch}
-      </div>
-      {activeStartContinueError && (
-        <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
-      )}
-      {activeControlError && activeControlError !== activeStartContinueError && (
-        <p role="alert" className="goal-failure">{activeControlError}</p>
-      )}
+  ) : null;
+  // All occasional management capability lives in the composer's + menu. The group keeps the
+  // existing test/accessibility name and also serves read-only readers through a standalone +.
+  const managedTools = view.kind === 'history' && selected && (canManage || (linked && initial)) ? (close: () => void) => (
+    <div className="original-managed-tools" {...(canManage ? { 'data-managed-controls': 'true' } : {})}
+      role="group" aria-label={t('loopx.handoff.managed')}>
+      {canManage && <div className="original-control-run">
+        {continuationSwitch}
+        {activeTurn ? (
+          <button type="button" role="menuitem" className="pop-item original-menu-stop"
+            disabled={controlBusy} onClick={() => { close(); interrupt(); }}>
+            <span className="pop-item-icon"><IconStop size={18} /></span>
+            <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.stopRunning')}</span></span>
+          </button>
+        ) : advanceAction(close)}
+        {executorHandoff.eligible && !executorHandoff.permissionChanged && !executorHandoff.failed && executorHandoff.destinations.length > 0 && (
+          <button type="button" role="menuitem" className="pop-item" data-managed-handoff="true"
+            title={executorHandoff.buttonLabel}
+            disabled={controlBusy || refreshError || !executorHandoff.available}
+            onClick={() => { close(); executorHandoff.openReview(); }}>
+            <span className="pop-item-icon"><IconHandover size={18} /></span>
+            <span className="pop-item-text"><span className="pop-item-label">{t('loopx.switch.choose')}</span></span>
+          </button>
+        )}
+        {executorHandoff.failed && <button type="button" role="menuitem" className="pop-item"
+          disabled={controlBusy || refreshError} onClick={executorHandoff.retry}>
+          <span className="pop-item-icon"><IconHandover size={18} /></span>
+          <span className="pop-item-text"><span className="pop-item-label">{t('loopx.switch.retry')}</span></span>
+        </button>}
+        {executorHandoff.permissionChanged && <span className="original-menu-meta" role="alert">
+          {t('loopx.switch.permissionChanged')}
+        </span>}
+        {activeTurn && currentRoute && <span className="original-tool-hint original-menu-meta">{t('loopx.original.handoffWhileRunning')}</span>}
+        {executorHandoff.unavailableReason && <span className="original-control-reason original-menu-meta">
+          {executorHandoff.unavailableReason}
+        </span>}
+        {!statusNote && control && control.replyRoutes.length > 0 ? <span className="original-route-tags original-menu-meta" data-managed-routes="true">
+          {control.replyRoutes.map(route => (
+            <span key={route} className="original-route-tag">{route}</span>
+          ))}
+        </span> : !statusNote && !activeTurn && control && !control.available && control.reason
+          ? <span className="original-control-reason original-menu-meta">{control.reason}</span> : null}
+      </div>}
+      {statusNote}
+      {sourceTools && <>
+        {(canManage || statusNote) && <div className="pop-divider" />}
+        <div className="original-tool-source original-menu-meta">{sourceTools}</div>
+      </>}
+      {(canManage || statusNote || sourceTools) && <div className="pop-divider" />}
+      {techDetails}
     </div>
-  );
+  ) : null;
+  const standaloneTools = managedTools && !(view.kind === 'history' && canReply) ? (
+    <div className="original-tools-standalone">
+      <Popover
+        label={t('loopx.original.composerTools')}
+        triggerClassName="ghost original-tools-summary"
+        triggerTitle={t('loopx.original.composerTools')}
+        triggerLabel={t('loopx.original.composerTools')}
+        triggerTestId="original-standalone-plus-btn"
+        panelClassName="composer-add-menu original-add-menu"
+        placement="below"
+        align="end"
+        trigger={<>{t('loopx.original.composerTools')}<IconChevron size={14} /></>}
+      >
+        {close => <div className="composer-menu-list">{managedTools(close)}</div>}
+      </Popover>
+    </div>
+  ) : null;
   const reply = <>
     {access?.readOnly && initial && view.kind === 'history' && <div className="original-reply-access">
       <span>{t('loopx.handoff.linkReadOnly')}</span>
@@ -1160,6 +1289,8 @@ function AgentConversations({
         token={token}
         target={currentRoute ?? selected}
         activeTurn={activeTurn}
+        toolsMenu={managedTools}
+        stopSlot={stopAction}
         imagesEnabled={view.imagesEnabled}
         steeringImages={view.steeringImages}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
@@ -1192,6 +1323,9 @@ function AgentConversations({
     }
   </>;
   return <div className="goal-files-reader">
+    {executorHandoff.reviewDialog && (typeof document !== 'undefined' && document.body
+      ? createPortal(executorHandoff.reviewDialog, document.body)
+      : executorHandoff.reviewDialog)}
     {externalThreads.length > 0 && <ul className="goal-files-list" data-external-conversations="true">
       {externalThreads.map((row, index) => {
         const observedTime = formatExternalThreadTime(row);
@@ -1209,28 +1343,22 @@ function AgentConversations({
       <div className="handoff-result" role="status"><IconCheckCircle size={16} />
         {t('loopx.switch.done')} {[receipt.executorId, receipt.modelId, receipt.effort].filter(Boolean).join(' · ')}
       </div>}
-    {initial && (sourceTools || controls) && (
-      <div className="attached-tools managed-session-tools" role="group" aria-label={t('loopx.handoff.managed')}>
-        {controls || sourceTools}
+    {/* Back navigation stays above the transcript; permission metadata scrolls with it. */}
+    {selected && !initial && (
+      <div className="original-session-nav">
+        <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
+          {t('references.tab.threads')}
+        </button>
       </div>
     )}
-    {!initial && controls}
-    {/* Back navigation and the unrestricted-execution notice stay above a long transcript. */}
-    {selected && (!initial || (view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted)) &&
-      <div className="original-session-nav">
-        {!initial && <button type="button" className="text-btn original-back-btn" onClick={() => choose(null)}>
-          {t('references.tab.threads')}
-        </button>}
-        {view.kind === 'history' && observed?.sessionId === selected.sessionId && observed.unrestricted &&
-          <span role="status" className="original-permission-badge" data-managed-permission="true">
-            {observed.unrestricted.confirmed && !refreshError
-              ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')}
-          </span>}
-      </div>}
-    {view.kind === 'history' && selected && canManage && !control && activeStartContinueError && (
+    {standaloneTools}
+    {permissionBadge && <div className="original-permission-line">
+      <div className="original-managed-title">{permissionBadge}</div>
+    </div>}
+    {view.kind === 'history' && selected && canManage && activeStartContinueError && (
       <p role="alert" className="goal-failure" data-managed-start-continue-error="true">{activeStartContinueError}</p>
     )}
-    {view.kind === 'history' && selected && canManage && !control && activeControlError && activeControlError !== activeStartContinueError && (
+    {view.kind === 'history' && selected && canManage && activeControlError && activeControlError !== activeStartContinueError && (
       <p role="alert" className="goal-failure">{activeControlError}</p>
     )}
     {view.kind === 'loading' && (initial ? <ConversationSkeleton /> : <p role="status" className="goal-empty">{t('common.loading')}</p>)}
@@ -1269,16 +1397,29 @@ function AgentConversations({
     </div>}
     {directReader && !initial && liveBubble}
     {view.kind === 'history' && (view.messages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(view.messages) : view.messages).map((message, index) =>
-      <li key={message.id} data-message-key={message.id} className={message.role === 'user' ? 'row user' : 'row assistant'}>
+      <li key={message.id} data-message-key={message.id}
+        data-original-system-turn={message.role === 'user' && message.origin === 'native_loopx' ? 'native_loopx' : undefined}
+        className={`${message.role === 'user' ? 'row user' : 'row assistant'}${message.role === 'user' && message.origin === 'native_loopx' ? ' original-loopx-system-turn' : ''}`}>
         {active && message.turnId && !preparationIds.has(message.turnId) && processFor(message)}
-        {message.role === 'user' ? <div className="bubble">
+        {message.role === 'user' ? (message.origin === 'native_loopx' ? (
+          <div className="original-loopx-system">
+            <span className="term-chip original-loopx-system-badge">
+              <span aria-hidden="true">∞</span>LoopX
+            </span>
+            <span className="original-loopx-system-text">
+              {handoff && message.turnId && preparationIds.has(message.turnId)
+                ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
+                    <pre>{message.text}</pre></details>
+                : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
+            </span>
+          </div>
+        ) : <div className="bubble">
           <ConversationImages images={message.images} />
-          {message.origin === 'native_loopx' && <span className="term-chip">LoopX</span>}
           {handoff && message.turnId && preparationIds.has(message.turnId)
             ? linked ? t('loopx.attached.details') : <details className="handoff-details"><summary>{t('loopx.attached.details')}{!initial && <> · {handoff.model} · {handoff.effort}</>}</summary>
                 <pre>{message.text}</pre></details>
             : <ChatMessagePreview text={message.text}>{message.text}</ChatMessagePreview>}
-        </div> : message.role === 'error'
+        </div>) : message.role === 'error'
           ? turnError(message, isPriorError(message),
             canRetryLatestError && message === latestError && !isPriorError(message)
               ? () => void handleAdvanceTurn() : undefined)
@@ -1290,35 +1431,6 @@ function AgentConversations({
       </li>)}</ol>
       : !liveBubble && <p className="goal-empty">{t('loopx.original.noMessages')}</p>)}
     {(!directReader || initial) && liveBubble}
-    {selected && <div className="original-selection">
-      <details className="original-tech-fold" onToggle={event => setTechOpen(event.currentTarget.open)}>
-        <summary>{t('loopx.original.techDetails')}</summary>
-        <div className="original-tech-grid">
-          <div><span>{t('loopx.original.agent')}</span>{selected.agentId}</div>
-          <div><span>{t('loopx.original.executor')}</span>{observed?.executorId ?? selected.executorId ?? t('common.unknown')}</div>
-          <div><span>{t('loopx.original.created')}</span>{selected.createdAt && Number.isFinite(Date.parse(selected.createdAt))
-            ? <time dateTime={selected.createdAt} title={formatDateTime(selected.createdAt)}>{clockLabel(selected.createdAt)}</time>
-            : <span>{t('common.unknown')}</span>}</div>
-          <div><span>{t('loopx.original.lastMessage')}</span>{lastMessageAt && Number.isFinite(Date.parse(lastMessageAt))
-            ? <time dateTime={lastMessageAt} title={formatDateTime(lastMessageAt)}>{clockLabel(lastMessageAt)}</time>
-            : <span>{t('common.unknown')}</span>}</div>
-          <div><span>{t('statusPanel.sessionId')}</span><small>{selected.sessionId}</small></div>
-          <div><span>{t('loopx.goal.model')}</span>{observed?.modelId ?? selected.modelId ?? t('common.unknown')}</div>
-          <div><span>{t('loopx.goal.effort')}</span>{observed?.effort ?? selected.effort ?? t('common.unknown')}</div>
-          <div><span>{t('statusPanel.permission')}</span>{observed?.executorId === 'codex' && observed.requiredMode
-            ? permissionLabel(observed.requiredMode) : observed?.unrestricted
-            ? observed.unrestricted.confirmed && !refreshError ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')
-            : t('common.unknown')}</div>
-          {canManage && <div><span>{t('loopx.original.subscription')}</span>
-            {observed?.subscriptionSlot ?? selected.subscriptionSlot ?? t('common.unknown')}
-          </div>}
-        </div>
-        {techOpen && !linked && view.kind === 'history' && selected &&
-          <OarSessionStatus key={selected.sessionId} source="core" target={selected} token={token} />}
-        {techOpen && view.kind === 'history' && selected && canManage &&
-          <OriginalConversationTask target={selected} token={token} />}
-      </details>
-    </div>}
     {access?.replySlot ? createPortal(reply, access.replySlot) : reply}
   </div>;
 }

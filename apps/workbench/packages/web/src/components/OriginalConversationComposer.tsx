@@ -1,9 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { t } from '../i18n';
 import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
-import { IconClose, IconImage } from './icons';
+import { Popover } from './Popover';
+import { IconClose, IconImage, IconPlus, IconSend } from './icons';
 import {
   originalHistory,
   readOriginalHistory,
@@ -135,6 +136,8 @@ export function OriginalConversationComposer({
   token,
   activeTurn = null,
   permissionControl,
+  toolsMenu,
+  stopSlot,
   imagesEnabled = false,
   steeringImages = imagesEnabled,
   onHistory,
@@ -147,6 +150,10 @@ export function OriginalConversationComposer({
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
   permissionControl?: React.ReactNode;
+  /** Occasional managed controls, rendered inside the + menu. */
+  toolsMenu?: ReactNode | ((close: () => void) => ReactNode);
+  /** Quick stop button supplied by the managed header logic. */
+  stopSlot?: ReactNode;
   imagesEnabled?: boolean;
   steeringImages?: boolean;
   onHistory: (history: ManagerMessage[]) => void;
@@ -164,6 +171,8 @@ export function OriginalConversationComposer({
   const [steeredNotice, setSteeredNotice] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState(false);
   const [dragOver, setDragOver] = useState(false);
+  const [focused, setFocused] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const [swapQueueSteer, setSwapQueueSteer] = useState<boolean>(readSwapQueueSteer);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
@@ -172,6 +181,7 @@ export function OriginalConversationComposer({
   useEffect(() => setPasteBlocked(false), [imagesEnabled]);
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
+  const textarea = useRef<HTMLTextAreaElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
 
   useEffect(() => {
@@ -213,14 +223,27 @@ export function OriginalConversationComposer({
 
   const accepted = Boolean(retry?.turnId);
   const hasActiveTurn = Boolean(activeTurn);
+
+  // Keep the message itself on a full-width first row. Grow only after the browser has laid out
+  // the current value, capped below the toolbar so long drafts never push the actions away.
+  useLayoutEffect(() => {
+    const area = textarea.current;
+    if (!area || area.scrollHeight === 0) return;
+    const resize = () => {
+      area.style.height = 'auto';
+      area.style.height = `${Math.min(area.scrollHeight, 140)}px`;
+      area.style.overflowY = area.scrollHeight > 140 ? 'auto' : 'hidden';
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [draft, busy, accepted]);
   const primaryMode: ComposerSubmitMode = retry
     ? (retry.steerTarget ? 'steer' : retry.queued ? 'queue' : 'send')
-    : hasActiveTurn
-      ? (swapQueueSteer ? 'steer' : 'queue')
-      : 'send';
-  const secondaryMode: ComposerSubmitMode | null = !retry && hasActiveTurn
-    ? (swapQueueSteer ? 'queue' : 'steer')
-    : null;
+    : hasActiveTurn ? 'queue' : 'send';
+  // The visible action is always the ordinary queue during a turn. Cmd/Ctrl+Enter retains the
+  // existing steering API as an undisclosed power shortcut; there is no secondary button.
+  const secondaryMode: ComposerSubmitMode | null = !retry && hasActiveTurn ? 'steer' : null;
   const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
   const canPick = imagesEnabled && canEditImages;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
@@ -240,16 +263,9 @@ export function OriginalConversationComposer({
     return true;
   };
   const disabled = !canSubmitMode(primaryMode);
-  const secondaryDisabled = secondaryMode ? !canSubmitMode(secondaryMode) : true;
   const composerModeAttr: ComposerSubmitMode = primaryMode === 'steer'
     ? (unsupportedPrimarySteer ? 'send' : 'steer')
     : primaryMode;
-
-  function toggleSwapQueueSteer() {
-    const next = !swapQueueSteer;
-    setSwapQueueSteer(next);
-    writeSwapQueueSteer(next);
-  }
 
   async function pick(files: File[]) {
     if (!canPick || !files.length) return;
@@ -398,7 +414,7 @@ export function OriginalConversationComposer({
       : retry
         ? t('common.retry')
         : primaryMode === 'queue'
-          ? t('loopx.original.queue')
+          ? t('loopx.original.queueNext')
           : primaryMode === 'steer' && !unsupportedPrimarySteer
             ? t('loopx.original.steer')
             : t('common.send');
@@ -407,12 +423,13 @@ export function OriginalConversationComposer({
     ? (primaryMode === 'queue' ? t('loopx.original.queueShortcutHint', true) : t('loopx.original.steerShortcutHint', true))
     : undefined;
 
-  const secondaryLabel = secondaryMode === 'steer' ? t('loopx.original.steerShort') : t('loopx.original.queue');
-  const secondaryTitle = secondaryMode === 'steer'
-    ? (steerImageBlocked && imagesEnabled ? t('loopx.original.waitForImages') : t('loopx.original.steerShortcutHint', false))
-    : secondaryMode === 'queue'
-      ? t('loopx.original.queueShortcutHint', false)
-      : undefined;
+  // Empty and unfocused, the whole composer is one quiet pill. Focus, a draft, an attachment,
+  // recovery, or an open + menu expands it into the full composer card.
+  const collapsed = !focused && !draft && images.length === 0 && !retry && !busy;
+  const collapsedPlaceholder = hasActiveTurn
+    ? t('loopx.original.queueCollapsedPlaceholder')
+    : t('loopx.original.speakPlaceholder');
+  const showStop = Boolean(activeTurn && !draft && images.length === 0 && !retry && stopSlot);
 
   return <form className="original-composer" data-original-composer-mode={composerModeAttr}
     data-original-composer-swapped={swapQueueSteer ? 'true' : 'false'}
@@ -430,7 +447,15 @@ export function OriginalConversationComposer({
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
     <div
-      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${dragOver ? ' is-drag-over' : ''}`}
+      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${collapsed ? ' collapsed' : ''}${dragOver ? ' is-drag-over' : ''}`}
+      data-original-menu-open={menuOpen ? 'true' : undefined}
+      onFocus={event => {
+        // Do not expand on pointer-focusing +: the resulting layout shift can cancel the click.
+        if (!event?.target || (event.target as HTMLElement).tagName === 'TEXTAREA') setFocused(true);
+      }}
+      onBlur={event => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false);
+      }}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -460,11 +485,10 @@ export function OriginalConversationComposer({
         setPasteBlocked(true);
       }}
     >
-      {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
-        aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
-        onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
-      {permissionControl}
       <textarea
+        ref={textarea}
+        className="original-composer-input"
+        data-original-composer-input="true"
         rows={1}
         onKeyDown={event => {
           if (event.key !== 'Enter') return;
@@ -498,45 +522,58 @@ export function OriginalConversationComposer({
           setPasteBlocked(true);
         }}
         aria-label={t('loopx.original.message')}
-        placeholder={placeholderText}
+        placeholder={collapsed ? collapsedPlaceholder : placeholderText}
         value={draft}
         readOnly={Boolean(retry)} disabled={busy || accepted || storageFailed}
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
       />
-      <div className="original-composer-actions">
-        {secondaryMode && !accepted && <>
-          <button
-            type="button"
-            className="icon-btn original-composer-swap"
-            data-original-composer-swap="true"
-            aria-pressed={swapQueueSteer}
-            aria-label={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            title={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            disabled={busy || storageFailed}
-            onClick={toggleSwapQueueSteer}
+      <div className="original-composer-bar">
+        <div className="original-composer-tools">
+          {(imagesEnabled || toolsMenu) && <Popover
+            label={t('loopx.original.composerTools')}
+            triggerClassName="icon-btn original-composer-add"
+            triggerTitle={t('loopx.original.composerTools')}
+            triggerLabel={t('loopx.original.composerTools')}
+            triggerTestId="original-plus-btn"
+            panelClassName="composer-add-menu original-add-menu"
+            placement="above"
+            align="start"
+            trigger={<IconPlus size={19} />}
+            onOpenChange={open => {
+              setMenuOpen(open);
+              if (!open && (typeof document === 'undefined' || document.activeElement !== textarea.current)) setFocused(false);
+            }}
           >
-            ⇄
-          </button>
-          <button
-            type="button"
-            className="ghost original-composer-secondary"
-            {...(secondaryMode === 'steer'
-              ? { 'data-original-composer-steer': 'true' }
-              : { 'data-original-composer-queue': 'true' })}
-            title={secondaryTitle}
-            disabled={secondaryDisabled}
-            onClick={() => submit(secondaryMode)}
-          >
-            {secondaryLabel}
-          </button>
-        </>}
-        <button type="submit" className="primary original-composer-submit"
-          title={primaryTitle} disabled={disabled}>
-          {primaryLabel}
-        </button>
-        {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
-          {t('loopx.original.discardAttempt')}
-        </button>}
+            {close => <div className="composer-menu-list">
+              {imagesEnabled && <button type="button" role="menuitem" className="pop-item"
+                disabled={!canPick || images.length >= 4}
+                onClick={() => { close(); picker.current?.click(); }}>
+                <span className="pop-item-icon"><IconImage size={18} /></span>
+                <span className="pop-item-text"><span className="pop-item-label">{t('loopx.original.addImage')}</span></span>
+                {images.length > 0 && <small className="original-menu-count">{images.length}/4</small>}
+              </button>}
+              {imagesEnabled && permissionControl && <div className="pop-divider" />}
+              {permissionControl && <div className="original-permission-menu" role="none">{permissionControl}</div>}
+              {(imagesEnabled || permissionControl) && toolsMenu && <div className="pop-divider" />}
+              {typeof toolsMenu === 'function' ? toolsMenu(close) : toolsMenu}
+            </div>}
+          </Popover>}
+        </div>
+        <div className="original-composer-actions">
+          {showStop ? stopSlot : <button type="submit"
+            className={`primary original-composer-submit${retry ? ' has-label' : ''}`}
+            data-original-composer-submit="true"
+            data-original-composer-queue={primaryMode === 'queue' ? 'true' : undefined}
+            data-original-composer-steer={primaryMode === 'steer' ? 'true' : undefined}
+            title={primaryTitle ?? primaryLabel} aria-label={primaryLabel} disabled={disabled}>
+            {retry ? primaryLabel : busy
+              ? <span className="original-composer-spinner" aria-hidden="true" />
+              : <IconSend size={17} />}
+          </button>}
+          {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
+            {t('loopx.original.discardAttempt')}
+          </button>}
+        </div>
       </div>
     </div>
     {needsPermission && <p role="status" className="original-steer-notice">{t('loopx.original.selectAccess')}</p>}

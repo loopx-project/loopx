@@ -328,7 +328,8 @@ test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, 
     assert.equal(primarySendBtn().props['aria-label'], t('loopx.original.steer'));
     assert.equal(primarySendBtn().props.title, t('loopx.original.steerShortcutHint', true));
     assert.equal(originalUi!.root.findByType('form').props['data-original-composer-swapped'], 'true');
-    assert.equal(originalUi!.root.findByType('form').props['data-original-composer-mode'], 'steer');
+    assert.equal(originalUi!.root.findByType('form').props['data-original-composer-mode'], 'queue',
+      'the managed composer no longer follows the ordinary composer swap state');
 
     // When swapped: Enter steers, Cmd+Enter queues.
     await act(async () => {
@@ -343,11 +344,10 @@ test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, 
       { text: 'swapped cmd+enter queues', mode: 'queue' },
     ]);
 
-    // Toggling ⇄ back in OriginalConversationComposer syncs Composer back to queue-first.
+    // The managed surface has no swap button; the ordinary Composer toggle restores its own default.
     await typeText('back to default');
-    const origSwapBtn = originalUi!.root.findByProps({ 'data-original-composer-swap': 'true' });
     await act(async () => {
-      origSwapBtn.props.onClick();
+      swapBtn().props.onClick();
     });
     assert.equal(env.localData.get(SWAP_QUEUE_STEER_KEY), undefined);
     assert.equal(swapBtn().props['aria-pressed'], false);

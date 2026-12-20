@@ -58,6 +58,8 @@ export interface StewardWorkStepsProps {
   turnState?: ManagerTurnState;
   startedAt?: string | null;
   endedAt?: string | null;
+  /** Show completed tool rows individually instead of folding them into a run summary. */
+  expandCompletedRuns?: boolean;
 }
 
 /** Live progress for both steward and managed turns. */
@@ -71,6 +73,7 @@ export function StewardWorkSteps({
   turnState,
   startedAt = null,
   endedAt = null,
+  expandCompletedRuns = false,
 }: StewardWorkStepsProps) {
   const [expanded, setExpanded] = useState<boolean>();
   const actions = useMemo(() => workActions(steps), [steps]);
@@ -167,7 +170,7 @@ export function StewardWorkSteps({
       {open ? (
         <div id={panelId} className={chronological ? 'work-body core-work-timeline' : 'work-body steward-work-steps-panel'} data-steward-steps-panel="true">
           {chronological
-            ? <CoreWorkTimeline steps={steps} live={live} />
+            ? <CoreWorkTimeline steps={steps} live={live} expandCompletedRuns={expandCompletedRuns} />
             : <StepList groups={groups} live={live} />}
         </div>
       ) : null}
@@ -180,7 +183,9 @@ const WorkNote = memo(function WorkNote({ text }: { text: string }) {
 });
 
 /** Use the chat timeline's note boundaries and call counts, keeping Core's own detail renderer. */
-export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: { steps: readonly ManagerWorkStep[]; live: boolean }) {
+export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live, expandCompletedRuns = false }: {
+  steps: readonly ManagerWorkStep[]; live: boolean; expandCompletedRuns?: boolean;
+}) {
   const byId = new Map(steps.map(step => [step.id, step]));
   const entries: WorkEntry[] = [];
   const summaries = new Set<WorkEntry>();
@@ -217,7 +222,7 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: 
     return spans.map(span => {
       const key = span[0].id;
       const render = () => rows(span.map(step => byId.get(step.id)!));
-      return span.length >= RUN_FOLD_MIN && span[0].status === 'completed'
+      return !expandCompletedRuns && span.length >= RUN_FOLD_MIN && span[0].status === 'completed'
         ? <WorkRun key={key} steps={span}>{render}</WorkRun>
         : <Fragment key={key}>{render()}</Fragment>;
     });

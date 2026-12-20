@@ -21,41 +21,68 @@ type Props = {
   onRead: (row: OriginalConversation) => void;
 };
 
-export function ManagedExecutorHandoff(props: Props) {
+/**
+ * Destination discovery and review lifetime live above the + popover. The menu can therefore
+ * close before the Dialog opens without aborting discovery or unmounting the review.
+ */
+export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { source: OriginalConversation | null | undefined }) {
   const owner = useContext(ManagedHandoffOwner);
   const { source, token, blocked } = props;
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [review, setReview] = useState<OriginalConversation>();
-  const eligible = owner && managedHandoffSource(source);
+  const eligible = Boolean(source && owner && managedHandoffSource(source));
   useLayoutEffect(() => {
     setDestinations([]);
     setFailed(false);
     setReview(undefined);
-    if (!eligible || source.requiredMode === null) return;
+    if (!eligible || !source || source.requiredMode === null) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
       if (!signal.aborted) setDestinations(option);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [eligible, attempt, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
-  if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
-  if (eligible && failed) return <button type="button" className="ghost" disabled={blocked}
-    onClick={() => setAttempt(n => n + 1)}>{t('loopx.switch.retry')}</button>;
-  if (!eligible || !destinations.length) return null;
+  }, [eligible, attempt, token, source?.goalId, source?.instance, source?.agentId, source?.sessionId, source?.executorId, source?.requiredMode]);
   const available = destinations.some(option => option.available);
+  const reviewDialog = review && source && destinations.length ? <ManagedHandoffReview {...props}
+    source={review} destinations={destinations}
+    blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
+  return {
+    source,
+    eligible,
+    failed,
+    retry: () => setAttempt(n => n + 1),
+    destinations,
+    available,
+    buttonLabel: title(destinations),
+    permissionChanged: eligible && source?.requiredMode === null,
+    unavailableReason: !available && destinations.length
+      ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')
+      : '',
+    openReview: () => { if (source) setReview(source); },
+    closeReview: () => setReview(undefined),
+    reviewDialog,
+  };
+}
+
+export function ManagedExecutorHandoff(props: Props) {
+  const { blocked } = props;
+  const handoff = useManagedExecutorHandoff(props);
+  if (handoff.permissionChanged) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
+  if (handoff.failed) return <button type="button" className="ghost" disabled={blocked}
+    onClick={handoff.retry}>{t('loopx.switch.retry')}</button>;
+  if (!handoff.eligible || !handoff.destinations.length) return null;
   return <>
     <button type="button" className="ghost" data-managed-handoff="true"
-      disabled={blocked || !available} onClick={() => setReview(source)}>
-      {title(destinations)}
+      disabled={blocked || !handoff.available} onClick={handoff.openReview}>
+      {handoff.buttonLabel}
     </button>
-    {!available && <span className="original-control-reason">
-      {t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}
+    {handoff.unavailableReason && <span className="original-control-reason">
+      {handoff.unavailableReason}
     </span>}
-    {review && createPortal(<ManagedHandoffReview {...props} source={review} destinations={destinations}
-      blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} />, document.body)}
+    {handoff.reviewDialog && createPortal(handoff.reviewDialog, document.body)}
   </>;
 }
 
@@ -67,7 +94,7 @@ export function ManagedPermissionButton(props: AccessProps) {
   const [editing, setEditing] = useState(false);
   if (!owner || !source.requiredMode) return null;
   return <>
-    <button type="button" className="original-loop-permission" data-permission={source.requiredMode}
+    <button type="button" role="menuitem" className="original-loop-permission" data-permission={source.requiredMode}
       aria-haspopup="dialog" aria-expanded={editing} aria-label={t('statusPanel.permission') + ' · ' + permissionLabel(source.requiredMode)}
       onClick={() => setEditing(true)}>
       {permissionLabel(source.requiredMode)}
