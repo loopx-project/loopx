@@ -442,7 +442,8 @@ def test_idle_employee_submits_native_material_review_and_deduplicates_page(monk
     first = continuation.advance_idle_session(_Service(), actor)
     assert first == {"turn_id": "t_mat", "operation_id": expected_op}
     assert submitted == [
-        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True}
+        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True,
+         "_material_review_page_ref": page_ref}
     ]
     assert calls == [
         {
@@ -524,6 +525,68 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
     monkeypatch.setattr(continuation, "_should_run_guard", fake_stopped)
     assert continuation.advance_idle_session(_Service(), actor) is None
     assert guard_calls == [True]
+
+
+def test_original_material_review_rejects_unrelated_or_inconsistent_verification(monkeypatch, tmp_path):
+    from loopx.cli_commands import lark_inbox
+
+    ref = "sha256:" + "a" * 64
+    page = {"material_review_page_ref": ref, "items": [{}, {}]}
+    captured = {"page": page, "expected": ref, "project": tmp_path, "config_path": "config.json"}
+    proof = {"schema_version": "lark_material_review_page_verification_v0", "material_review_page_ref": ref,
+             "ok": True, "settled_count": 2, "item_count": 2, "write_performed": False}
+    for change in (
+        {"material_review_page_ref": "sha256:" + "b" * 64}, {"schema_version": "other"},
+        {"write_performed": True}, {"write_performed": 0}, {"settled_count": 1, "item_count": 1},
+        {"settled_count": 1}, {"settled_count": True}, {"settled_count": -1}, {"settled_count": 3},
+        {"item_count": "2"}, {"item_count": 2.0}, {"ok": 1},
+    ):
+        monkeypatch.setattr(lark_inbox, "verify_material_review_page", lambda **_: {**proof, **change})
+        result = lark_inbox.verify_material_review_work_lane(captured, ref)
+        assert result["status"] == "failed" and result["recovery_kind"] == "repair_required"
+    monkeypatch.setattr(lark_inbox, "verify_material_review_page", lambda **_: proof)
+    assert lark_inbox.verify_material_review_work_lane(captured, ref)["status"] == "passed"
+    assert lark_inbox.verify_material_review_work_lane({**captured, "page": {}}, ref)["status"] == "failed"
+
+
+def test_material_receipt_batch_keeps_missing_slots_and_does_not_mix_acknowledgements(monkeypatch):
+    from loopx.extensions.lark import routed_inbox
+
+    call = routed_inbox.invoke_ts_module_export
+    batches = []
+
+    def record(specifier, export, rows):
+        batches.append(rows)
+        return call(specifier, export, rows)
+
+    monkeypatch.setattr(routed_inbox, "invoke_ts_module_export", record)
+    monkeypatch.setattr(routed_inbox, "lark_inbox_config_kind", lambda **_: "collector")
+    monkeypatch.setattr(routed_inbox, "_collector_routes", lambda **_: (None, [
+        {"route_key": "enabled", "inbox": {"enabled": True}},
+    ]))
+    monkeypatch.setattr(routed_inbox, "read_material_review", lambda *_, **kw: {
+        "status": "committed", "acknowledged": False,
+    })
+    monkeypatch.setattr(routed_inbox, "read_verified_reply_receipt", lambda _, mid, **kw: {
+        "status": "sent_verified" if mid == "om_3" else "pending", "acknowledged": True,
+    })
+    items = [{"route_key": "absent" if i == 0 else "enabled", "message_id": f"om_{i}",
+              "content": "fixture message"} for i in range(100)]
+    proof = routed_inbox._material_receipts("project", "config", items)
+    assert proof["verification"]["item_count"] == 100 and proof["verification"]["settled_count"] == 1
+    assert proof["receipts"][0] is None
+    assert proof["receipts"][1] == {"receipt_kind": "material_review", "acknowledged": False}
+    assert proof["receipts"][3] == {"receipt_kind": "reply", "acknowledged": True}
+    assert len(batches) == 1 and len(batches[0]) == 100
+    assert all(len(row) == 4 and row[0] in (None, "committed") and row[1] is False
+               and row[2] in (None, "pending", "sent_verified") and type(row[3]) is bool for row in batches[0])
+
+
+def test_material_review_does_not_retry_unknown_effects():
+    for effects in (None, {}, {"state_written": False}, {"quota_spent": False},
+                    {"state_written": False, "quota_spent": 0}, {"state_written": True, "quota_spent": False}):
+        failed = {"status": "completed", "response": {"native_loopx": {"status": "failed", "effects": effects}}}
+        assert not continuation._is_zero_write_material_review_failure(failed)
 
 
 def test_material_review_bounded_recovery_escalates_after_exhaustion():
@@ -1348,7 +1411,8 @@ def test_material_review_exhausted_notice_acks_only_verified_receipts_and_omits_
     monkeypatch.setattr(
         lark_inbox_mod,
         "material_review_page",
-        lambda **_kw: {"items": [{"message_id": "om_verified_1"}, {"message_id": "om_unreviewed_2"}]},
+        lambda **kw: {"material_review_page_ref": kw["expected"],
+                      "items": [{"message_id": "om_verified_1"}, {"message_id": "om_unreviewed_2"}]},
     )
 
     # Case 1: Mixed page (1 verified receipt + 1 unreviewed message).

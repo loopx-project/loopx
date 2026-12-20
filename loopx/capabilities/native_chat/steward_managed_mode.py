@@ -967,6 +967,7 @@ class ManagedSessionTurn:
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
                _idle_delegation: dict[str, str] | None = None,
+               _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
@@ -987,6 +988,10 @@ class ManagedSessionTurn:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
                     request["advancement_choices"] = _advancement_choices
+            if _material_review_page_ref is not None:
+                if not _automatic:
+                    raise ValueError("only automatic continuation can submit an inbox review")
+                request["material_review_page_ref"] = _material_review_page_ref
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:

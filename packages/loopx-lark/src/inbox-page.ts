@@ -86,3 +86,28 @@ export function privateDeliveryHints(rows: readonly PrivateReceipt[]) {
     return { receiptUnknown, imageFollowup, wait: imageFollowup && !imagesDelivered && futureRetry };
   });
 }
+
+type MaterialObservation = readonly [
+  review: string | null, reviewAck: boolean, reply: string | null, replyAck: boolean,
+];
+
+// Positions belong to this captured page only. Even a missing route keeps
+// its slot. A receipt and its acknowledgement must come from the same read.
+export function materialReviewReceipts(rows: readonly MaterialObservation[]) {
+  if (!Array.isArray(rows) || rows.length > 100) throw new RangeError("Invalid material review page");
+  const receipts = rows.map(([review, reviewAck, reply, replyAck]: MaterialObservation) => {
+    if (review === "committed" && (reviewAck === true || reply !== "sent_verified" || replyAck !== true)) {
+      return { receipt_kind: "material_review", acknowledged: reviewAck === true };
+    }
+    return reply === "sent_verified" ? { receipt_kind: "reply", acknowledged: replyAck === true } : null;
+  });
+  const settled = receipts.filter(row => row?.acknowledged === true).length;
+  return {
+    receipts,
+    verification: {
+      schema_version: "lark_material_review_page_verification_v0",
+      ok: rows.length > 0 && settled === rows.length,
+      item_count: rows.length, settled_count: settled, write_performed: false,
+    },
+  };
+}

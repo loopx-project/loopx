@@ -6,7 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from ..ts_runtime import invoke_ts_module_export
+from ..ts_runtime import TsExtensionInvocationError, TsExtensionRuntimeUnavailableError, invoke_ts_module_export
 from .event_collector import (
     SUPPORTED_CONFIG_SCHEMA_VERSIONS as COLLECTOR_SCHEMA_VERSIONS,
 )
@@ -391,39 +391,8 @@ def verify_material_review_page(
     if page.get("material_review_page_ref") != expected or _material_page_ref(project, config_path, page) != expected:
         raise ValueError("original material page does not match the expected reference")
 
-    routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
-    if routed:
-        _, routes = _collector_routes(project=project, config_path=config_path)
-        configs = {r["route_key"]: r["inbox"] for r in routes}
-    else:
-        configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
-
-    settled = 0
-    for item in page["items"]:
-        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
-            raise ValueError("invalid event in the original material page")
-        route = item.get("route_key") if routed else None
-        if routed and not isinstance(route, str):
-            raise ValueError("invalid route in the original material page")
-        config = configs.get(route)
-        if config is None or not config["enabled"]:
-            continue
-        event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
-        observation = read_material_review(config, item["message_id"], reviewed_event=event)
-        if observation.get("status") == "committed" and observation.get("acknowledged") is True:
-            settled += 1
-            continue
-        reply_observation = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
-        if reply_observation.get("status") == "sent_verified" and reply_observation.get("acknowledged") is True:
-            settled += 1
-    return {
-        "ok": settled == len(page["items"]),
-        "schema_version": "lark_material_review_page_verification_v0",
-        "material_review_page_ref": expected,
-        "item_count": len(page["items"]),
-        "settled_count": settled,
-        "write_performed": False,
-    }
+    proof = _material_receipts(project, config_path, page["items"])
+    return {**proof["verification"], "material_review_page_ref": expected}
 
 
 def material_review_page_existing_receipts(
@@ -431,8 +400,19 @@ def material_review_page_existing_receipts(
 ) -> list[dict[str, Any]]:
     """Read existing content-free disposition/reply receipts for a captured material page."""
     items = page.get("items")
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not items:
         return []
+    proof = _material_receipts(project, config_path, items)
+    return [
+        {"message_id": item["message_id"], **receipt}
+        for item, receipt in zip(items, proof["receipts"], strict=True) if receipt is not None
+    ]
+
+
+def _material_receipts(project: str | Path, config_path: str | Path, items: list[Any]) -> dict[str, Any]:
+    """Read private evidence afresh. Only statuses and ACK flags cross the bridge."""
+    if len(items) > 100:
+        raise ValueError("expected a bounded original material page")
     routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
     if routed:
         _, routes = _collector_routes(project=project, config_path=config_path)
@@ -440,31 +420,30 @@ def material_review_page_existing_receipts(
     else:
         configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
 
-    existing: list[dict[str, Any]] = []
+    rows = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
-            continue
+            raise ValueError("invalid event in the original material page")
         route = item.get("route_key") if routed else None
+        if routed and not isinstance(route, str):
+            raise ValueError("invalid route in the original material page")
         config = configs.get(route)
         if config is None or not config["enabled"]:
+            rows.append((None, False, None, False))
             continue
         event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
-        mat = read_material_review(config, item["message_id"], reviewed_event=event)
-        if mat.get("status") == "committed":
-            existing.append({
-                "message_id": item["message_id"],
-                "receipt_kind": "material_review",
-                "acknowledged": bool(mat.get("acknowledged")),
-            })
-            continue
-        rep = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
-        if rep.get("status") == "sent_verified":
-            existing.append({
-                "message_id": item["message_id"],
-                "receipt_kind": "reply",
-                "acknowledged": bool(rep.get("acknowledged")),
-            })
-    return existing
+        review = read_material_review(config, item["message_id"], reviewed_event=event)
+        reply = {}
+        if not review.get("receipt") or review.get("acknowledged") is not True:
+            reply = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
+        rows.append((
+            review.get("status"), review.get("acknowledged") is True,
+            reply.get("status"), reply.get("acknowledged") is True,
+        ))
+    try:
+        return invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "materialReviewReceipts", rows)
+    except (TsExtensionInvocationError, TsExtensionRuntimeUnavailableError) as exc:
+        raise ValueError("material receipt verification unavailable") from exc
 
 
 def project_routed_lark_event_inbox_urgency(

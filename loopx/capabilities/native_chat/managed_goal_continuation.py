@@ -121,9 +121,10 @@ def _is_zero_write_material_review_failure(turn: Any) -> bool:
     if not isinstance(native, dict) or native.get("status") != "failed":
         return False
     effects = native.get("effects")
-    return not (
+    return (
         isinstance(effects, dict)
-        and (effects.get("state_written") is True or effects.get("quota_spent") is True)
+        and effects.get("state_written") is False
+        and effects.get("quota_spent") is False
     )
 
 
@@ -327,7 +328,9 @@ def _submit_idle_replan(
         raise
     if operation is None:
         return None
-    turn, created = service.submit(session, agent_id=agent, operation_id=operation, _automatic=True)
+    turn, created = service.submit(
+        session, agent_id=agent, operation_id=operation, _automatic=True, _material_review_page_ref=page_ref,
+    )
     return turn if created else None
 
 
