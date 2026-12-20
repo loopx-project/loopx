@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -9,9 +9,9 @@ import {
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp, readVerifiedReplyReceipt,
+  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
-  recommendedBotScopeApplyUrl, recordVerifiedReplyReceipt, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
+  recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
@@ -251,51 +251,30 @@ test("@loopx/lark card-kit & interactive-card-tracker enforce 28KB budget, fence
   assert.equal(resolvedCount, 1);
 });
 
-test("@loopx/lark outbound-readback verifies mention identities, 0600 receipts, and provider doctor", () => {
-  const dir = mkdtempSync(join(tmpdir(), "loopx-lark-receipt-"));
-  try {
-    const outboundText = '<at open_id="ou_rev_1">Alice</at> please check';
-    assert.equal(
-      larkReadbackMatchesOutbound({
-        outboundText,
-        message: {
-          content: JSON.stringify({ text: "@_user_1 please check" }),
-          mentions: [{ key: "@_user_1", open_id: "ou_rev_1", name: "Alice" }],
-        },
-      }),
-      true,
-    );
-    assert.equal(
-      larkReadbackMatchesOutbound({
-        outboundText,
-        message: {
-          content: JSON.stringify({ text: "@_user_1 please check" }),
-          mentions: [{ key: "@_user_1", open_id: "ou_impostor", name: "Alice" }],
-        },
-      }),
-      false,
-    );
-    assert.equal(splitLarkOutboundText("a".repeat(1300), { limit: 700 }).length, 2);
-
-    const digest = `sha256:${"a".repeat(64)}`;
-    assert.equal(
-      recordVerifiedReplyReceipt({
-        inboxDir: dir,
-        messageId: "om_src_1",
-        eventId: "evt_1",
-        providerReceipt: digest,
-        replyMessageId: "om_reply_1",
-      }),
-      true,
-    );
-    if (process.platform !== "win32") {
-      assert.equal(statSync(join(dir, "replies", "receipts.json")).mode & 0o777, 0o600);
-    }
-    assert.equal(readVerifiedReplyReceipt({ inboxDir: dir, messageId: "om_src_1", expectedEventId: "evt_1" }).verified, true);
-    assert.equal(doctorLarkTsProvider().ok, true);
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
+test("@loopx/lark verifies mention identities and runs the provider doctor", () => {
+  const outboundText = '<at open_id="ou_rev_1">Alice</at> please check';
+  assert.equal(
+    larkReadbackMatchesOutbound({
+      outboundText,
+      message: {
+        content: JSON.stringify({ text: "@_user_1 please check" }),
+        mentions: [{ key: "@_user_1", open_id: "ou_rev_1", name: "Alice" }],
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    larkReadbackMatchesOutbound({
+      outboundText,
+      message: {
+        content: JSON.stringify({ text: "@_user_1 please check" }),
+        mentions: [{ key: "@_user_1", open_id: "ou_impostor", name: "Alice" }],
+      },
+    }),
+    false,
+  );
+  assert.equal(splitLarkOutboundText("a".repeat(1300), { limit: 700 }).length, 2);
+  assert.equal(doctorLarkTsProvider().ok, true);
 });
 
 test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, cards, callbacks, contracts, explore & kanban", () => {
@@ -311,6 +290,8 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
   });
   assert.equal((preset.header as Record<string, unknown>).template, "red");
   assert.equal(parseCallbackTimestamp("1700000000000", "op"), "2023-11-14T22:13:20Z");
+  assert.equal(parseCallbackTimestamp("1700000000123", "op"), "2023-11-14T22:13:20.123000Z");
+  assert.equal(parseCallbackTimestamp("1700000000123001", "op"), "2023-11-14T22:13:20.123001Z");
   const route = validateGoalChannelBindingRoute("goal-1", {
     goal_id: "goal-1",
     provider: "lark",

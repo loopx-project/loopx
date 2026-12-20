@@ -1,17 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { LARK_MESSAGE_ID_PATTERN, PROVIDER_RECEIPT_DIGEST_PATTERN, externalEventRef } from "./identities.ts";
-
 export type MentionIdentityKind = "user_id" | "open_id" | "union_id";
 export const MENTION_ID_KEYS: readonly MentionIdentityKind[] = ["open_id", "user_id", "union_id"];
 export const LARK_TEXT_REQUEST_MAX_BYTES = 150_000;
 export const LARK_POST_REQUEST_MAX_BYTES = 30_000;
 export const DEFAULT_LARK_TEXT_LIMIT = 1200;
 export const LARK_PART_MARKER_BUDGET = "(999/999) ".length;
-export const REPLY_RECEIPT_LEDGER_SCHEMA_VERSION = "lark_event_inbox_reply_receipt_ledger_v0";
-export const REPLY_RECEIPT_READBACK_SCHEMA_VERSION = "lark_reply_receipt_readback_v0";
-export const REPLY_RECEIPT_PURPOSE_FINAL_ANSWER = "final_answer";
 
 const AT_MENTION_SOURCE = '<at\\s+(user_id|open_id|union_id)="([^"<>]+)">([\\s\\S]*?)<\\/at>';
 const FENCED_CODE_SOURCE = "```[\\s\\S]*?```";
@@ -415,101 +407,6 @@ export function larkReadbackMatchesOutbound(options: {
     actualText = actualText.split(candidates[0]!).join(token);
   }
   return normalizedLarkLines(actualText) === expectedText;
-}
-
-export interface ReplyReceiptEntry {
-  readonly event_ref: string;
-  readonly provider_receipt: string;
-  readonly status: "sent_verified";
-  readonly message_ref?: string;
-  readonly receipt_purpose?: string;
-}
-
-export interface ReplyReceiptLedger {
-  readonly schema_version: typeof REPLY_RECEIPT_LEDGER_SCHEMA_VERSION;
-  readonly receipts: Record<string, ReplyReceiptEntry>;
-  readonly updated_at?: string;
-}
-
-function loadReplyReceiptLedger(inboxDir: string): { ledgerPath: string; ledger: ReplyReceiptLedger } {
-  const ledgerPath = join(inboxDir, "replies", "receipts.json");
-  if (!existsSync(ledgerPath)) {
-    return { ledgerPath, ledger: { schema_version: REPLY_RECEIPT_LEDGER_SCHEMA_VERSION, receipts: {} } };
-  }
-  const parsed = JSON.parse(readFileSync(ledgerPath, "utf-8")) as Record<string, unknown>;
-  if (
-    !parsed || typeof parsed !== "object" || Array.isArray(parsed)
-    || parsed.schema_version !== REPLY_RECEIPT_LEDGER_SCHEMA_VERSION
-    || !parsed.receipts || typeof parsed.receipts !== "object" || Array.isArray(parsed.receipts)
-  ) {
-    raiseValueError("lark reply receipt ledger is invalid");
-  }
-  return { ledgerPath, ledger: parsed as unknown as ReplyReceiptLedger };
-}
-
-export function recordVerifiedReplyReceipt(options: {
-  readonly inboxDir: string;
-  readonly enabled?: boolean;
-  readonly messageId: string;
-  readonly eventId: string;
-  readonly providerReceipt: string;
-  readonly replyMessageId?: string | null;
-  readonly receiptPurpose?: string;
-}): boolean {
-  const message = String(options.messageId ?? "").trim();
-  if ((options.enabled ?? true) === false || !LARK_MESSAGE_ID_PATTERN.test(message)) return false;
-  if (!options.eventId || !PROVIDER_RECEIPT_DIGEST_PATTERN.test(String(options.providerReceipt ?? ""))) return false;
-  if (!existsSync(options.inboxDir) || !statSync(options.inboxDir).isDirectory()) return false;
-
-  const eventRef = externalEventRef(options.eventId);
-  const purpose = (options.receiptPurpose ?? REPLY_RECEIPT_PURPOSE_FINAL_ANSWER).trim();
-  const { ledgerPath, ledger } = loadReplyReceiptLedger(options.inboxDir);
-  const existing = ledger.receipts[message];
-  if (existing && existing.event_ref === eventRef && existing.status === "sent_verified" && (!purpose || existing.receipt_purpose === purpose)) {
-    return false;
-  }
-  const entry: ReplyReceiptEntry = {
-    event_ref: eventRef,
-    provider_receipt: options.providerReceipt,
-    status: "sent_verified",
-    ...(options.replyMessageId ? { message_ref: options.replyMessageId } : {}),
-    ...(purpose ? { receipt_purpose: purpose } : {}),
-  };
-  const repliesDir = join(options.inboxDir, "replies");
-  mkdirSync(repliesDir, { recursive: true, mode: 0o700 });
-  try { chmodSync(repliesDir, 0o700); } catch { /* non-POSIX */ }
-  const tempPath = join(repliesDir, `.receipts.json.tmp.${process.pid}.${randomUUID()}`);
-  writeFileSync(
-    tempPath,
-    `${JSON.stringify({ schema_version: REPLY_RECEIPT_LEDGER_SCHEMA_VERSION, receipts: { ...ledger.receipts, [message]: entry }, updated_at: new Date().toISOString() }, null, 2)}\n`,
-    { encoding: "utf-8", mode: 0o600 },
-  );
-  try { chmodSync(tempPath, 0o600); } catch { /* non-POSIX */ }
-  renameSync(tempPath, ledgerPath);
-  return true;
-}
-
-export function readVerifiedReplyReceipt(options: {
-  readonly inboxDir: string;
-  readonly messageId: string;
-  readonly expectedEventId?: string;
-}): {
-  readonly ok: true;
-  readonly schema_version: typeof REPLY_RECEIPT_READBACK_SCHEMA_VERSION;
-  readonly write_performed: false;
-  readonly message_id: string;
-  readonly verified: boolean;
-  readonly receipt: ReplyReceiptEntry | null;
-} {
-  const message = String(options.messageId ?? "").trim();
-  if (!LARK_MESSAGE_ID_PATTERN.test(message)) raiseValueError("reply receipt readback requires a valid Lark message id");
-  const { ledger } = loadReplyReceiptLedger(options.inboxDir);
-  const receipt = ledger.receipts[message] ?? null;
-  let verified = receipt !== null && receipt.status === "sent_verified";
-  if (verified && receipt !== null && options.expectedEventId) {
-    verified = receipt.event_ref === externalEventRef(options.expectedEventId);
-  }
-  return { ok: true, schema_version: REPLY_RECEIPT_READBACK_SCHEMA_VERSION, write_performed: false, message_id: message, verified, receipt: verified ? receipt : null };
 }
 
 export function outboundRpcDispatch(payload: unknown): unknown {

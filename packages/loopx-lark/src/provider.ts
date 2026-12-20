@@ -8,12 +8,11 @@ import { validateGoalIdForChannel } from "./goal-channel-contract.ts";
 import { compactLarkKanbanSyncReceipt } from "./kanban-receipt.ts";
 import { normalizeLarkMarkdownEmphasis } from "./markdown-post.ts";
 import { normalizeLarkOutboundText, splitLarkOutboundText } from "./outbound-readback.ts";
-import { PERIODIC_REPORT_LARK_SURFACE_VIEW_SCHEMA, buildPeriodicReportSourceReceipt } from "./periodic-report-source.ts";
+import { buildPeriodicReportSourceReceipt } from "./periodic-report-source.ts";
 
 export interface LarkTsProviderDoctorReport {
   readonly ok: true;
   readonly package: "@loopx/lark";
-  readonly verifiedSubsystems: readonly string[];
   readonly pid: number;
 }
 
@@ -70,70 +69,10 @@ export function doctorLarkTsProvider(): LarkTsProviderDoctorReport {
   return {
     ok: true,
     package: "@loopx/lark",
-    verifiedSubsystems: [
-      "identities",
-      "bot-scopes",
-      "cli-runner",
-      "card-kit",
-      "card-templates",
-      "card-callback",
-      "markdown-post",
-      "goal-channel-contract",
-      "explore-projection",
-      "kanban-receipt",
-      "event-bus-lease",
-      "event-bus-guard",
-      "event-consume-supervisor",
-      "interactive-card-protocol",
-      "interactive-card-tracker",
-      "outbound-readback",
-      "periodic-report-source",
-    ],
     pid: process.pid,
   };
 }
 
 export function doctor(): LarkTsProviderDoctorReport {
   return doctorLarkTsProvider();
-}
-
-export function runStandalone(request: Record<string, unknown>): Record<string, unknown> {
-  if (request.operation === "publish_projection") {
-    return {
-      ok: true,
-      pid: process.pid,
-      presentation_projection: {
-        schema_version: "extension_presentation_projection_v0",
-        surface_id: String(request.surface_id ?? "lark-periodic-report-delivery"),
-        goal_id: String(request.goal_id ?? "goal-alpha"),
-        generated_at: String(request.generated_at ?? "2026-12-19T00:00:00Z"),
-        review_due_at: null,
-        lineage: {
-          source_id: String(request.source_id ?? "src-1"),
-          version: 1,
-          row_lifecycle: "active",
-          supersedes: [],
-          superseded_by: null,
-        },
-        view_schema: PERIODIC_REPORT_LARK_SURFACE_VIEW_SCHEMA,
-        view:
-          request.view !== undefined
-            ? request.view
-            : {
-                headline: "Weekly report delivered",
-                report_count: 1,
-                channel_label: "project-bot-channel",
-                last_delivered_at: "2026-12-19T00:00:00Z",
-              },
-      },
-    };
-  }
-  const report = doctorLarkTsProvider();
-  return {
-    ok: true,
-    package: report.package,
-    verified_subsystems: report.verifiedSubsystems,
-    echo_operation: String(request.operation ?? "status"),
-    pid: process.pid,
-  };
 }
