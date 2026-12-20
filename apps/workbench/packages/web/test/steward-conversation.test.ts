@@ -192,6 +192,96 @@ test('a selected or unverified original steward cannot enter local Agent recover
   }
 });
 
+const readOnlyAdapter = {
+  agentId: 'claude-code', displayName: 'Claude Code', available: true, executable: 'claude',
+  unavailableReason: null, trustedOwnerStewardSupported: false,
+};
+
+test('Steward recovery opens a trusted CLI without changing the machine profile', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const writes: unknown[] = [];
+  const opens: unknown[] = [];
+  let profile = 'trusted_owner';
+  let policy = 'preferred';
+  let cliReady: unknown = true;
+  let support: unknown = true;
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
+    if (path.endsWith('/capabilities')) return json({
+      ok: true,
+      manager: { runtime: { runtime_profile: profile },
+        channel_binding: { executor_endpoint: 'codex', selection_policy: policy, eligible_endpoints: ['codex'] } },
+      adapters: [{ agent_id: 'agy-cli', display_name: 'Antigravity CLI', source: 'builtin_oar',
+        available: false, unavailable_reason: 'oar_read_only_unavailable', steward_available: cliReady,
+        trusted_owner_steward_supported: support }],
+    });
+    if (path.endsWith('/sessions')) {
+      const body = JSON.parse(String(init?.body));
+      opens.push(body);
+      return body.agent_id ? json({ session_id: 'new' })
+        : Response.json({ error_code: 'agent_endpoint_unavailable', error: 'Missing' }, { status: 424 });
+    }
+    if (path.endsWith('/sessions/new')) return json({ messages: [] });
+    if (init?.method === 'POST') writes.push(path);
+    return json({});
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardPage, { token: 'test', failure: null })); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  const action = ui.root.findAllByType('button').find(b => b.props.children === t('loopx.stewardSwitchAgent', 'Antigravity CLI'));
+  assert.ok(action);
+  await act(async () => { action.props.onClick(); await tick(); });
+  assert.deepEqual(opens, [{ context_kind: 'manager' }, { context_kind: 'manager', agent_id: 'agy-cli' }]);
+  assert.deepEqual(writes, []);
+  const { bridgeExecutorOptions } = await import('../src/loopx/executor-model.js');
+  const options = async (steward: boolean) => bridgeExecutorOptions('test', null, new AbortController().signal, steward);
+  assert.equal((await options(true))[0].available, true);
+  assert.equal((await options(false))[0].available, false);
+  for (policy of ['pinned', 'flexible']) assert.deepEqual((await readManagerCapabilities('test'))?.availableAlternatives, []);
+  policy = 'preferred';
+  for ([profile, cliReady, support] of [
+    ['restricted', true, true], ['unknown', true, true], ['trusted_owner', 'true', true],
+    ['trusted_owner', undefined, true], ['trusted_owner', true, 'true'], ['trusted_owner', true, false],
+  ] as [string, unknown, unknown][]) {
+    assert.deepEqual((await readManagerCapabilities('test'))?.availableAlternatives, []);
+    assert.equal((await options(true))[0].available, false);
+  }
+
+  profile = 'restricted';
+  cliReady = false;
+  support = true;
+  await act(async () => {
+    ui.update(createElement(StewardPage, { key: 'restricted', token: 'test', failure: null }));
+    await tick();
+  });
+  const buttons = ui.root.findAllByType('button').map(b => b.props.children);
+  assert.ok(buttons.includes(t('loopx.stewardRestoreTrustedOwner')));
+  assert.ok(!buttons.includes(t('loopx.stewardSwitchAgent', 'Antigravity CLI')));
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.stewardAgentTrustedOwnerRequired', 'Antigravity CLI')));
+  assert.deepEqual(writes, []);
+});
+
+test('an unknown or malformed trust capability cannot authorize a machine write', async ctx => {
+  const posts: string[] = [];
+  let support: unknown;
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname.split('/').pop()!;
+    if (init?.method === 'POST') posts.push(path);
+    if (path === 'app-steward') return json({ ok: true, binding_id: null, session_id: null });
+    if (path === 'capabilities') return json({ manager: { runtime: { runtime_profile: 'trusted_owner' } },
+      adapters: [{ agent_id: 'another', available: true, trusted_owner_steward_supported: support }] });
+    if (path === 'sessions') return json({ session_id: 'new' });
+    return json({ messages: [] });
+  });
+  for (support of [undefined, null, 'false', 0, true]) {
+    const caps = await readManagerCapabilities('test');
+    assert.ok(caps);
+    await switchManagerAgent('test', 'another', caps);
+    assert.deepEqual(posts.splice(0), ['sessions']);
+  }
+});
+
 test('when the steward default endpoint is missing, the failure view offers available agents and switches on click', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -224,7 +314,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -247,6 +337,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
     });
     const buttons = renderer!.root.findAllByType('button');
     assert.equal(buttons.length, 2, 'renders Retry and Use Claude Code');
+    assert.equal(buttons[1].props.children, t('loopx.stewardSwitchAgentRestricted', 'Claude Code'));
     assert.match(JSON.stringify(renderer!.toJSON()), /Codex/);
     assert.match(JSON.stringify(renderer!.toJSON()), /Claude Code/);
 
@@ -257,6 +348,8 @@ test('when the steward default endpoint is missing, the failure view offers avai
     });
     assert.equal(configCalls.length, 2, 'Restricts manager_runtime before opening a read-only steward adapter');
     assert.equal(configCalls[0].body.namespace, 'manager_runtime');
+    assert.deepEqual(configCalls[1].body.namespace_configuration,
+      { schema_version: 'manager_runtime_profile_v0', runtime_profile: 'restricted' });
     assert.deepEqual(sessionBodies, [
       { context_kind: 'manager' },
       { context_kind: 'manager', agent_id: 'claude-code' },
@@ -298,7 +391,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -359,7 +452,7 @@ test('when apply encounters a transport failure without a transaction receipt, s
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -383,8 +476,8 @@ test('when apply encounters a transport failure without a transaction receipt, s
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -427,8 +520,8 @@ test('when prior profile was restricted and fallback session fails, concurrent t
         runtimeProfile: 'restricted',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -482,8 +575,8 @@ test('when fallback session fails but configuration was updated concurrently, ro
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -515,7 +608,7 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -543,8 +636,8 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;

@@ -703,9 +703,9 @@ class ChatSessionLifecycleMixin:
         if project_context is not None:
             project_context_policy.validate_project_native_executor(agent_id, project_context)
         if manager_runtime is not None and manager_runtime.get("runtime_profile") == "trusted_owner":
-            from .endpoint_catalog import OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
+            from .endpoint_catalog import TRUSTED_OWNER_STEWARD_AGENT_IDS
 
-            if agent_id not in {"codex", "antigravity", *OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS}:
+            if agent_id not in TRUSTED_OWNER_STEWARD_AGENT_IDS:
                 raise CodexChatAgentError(
                     "The trusted owner manager profile requires Codex, Antigravity or Antigravity CLI.",
                     error_code="manager_runtime_endpoint_unsupported",

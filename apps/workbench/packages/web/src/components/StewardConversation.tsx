@@ -36,7 +36,7 @@ import {
   readManagerCapabilities, readManagerSessionSnapshot, reconcileManagerSnapshot, refreshManagerTail,
   restoreTrustedOwnerProfile, selectUnconfiguredStewardAutoRecovery, sendManagerTurn,
   managerAdapterBlock, streamManagerEvents, switchManagerAgent,
-  ManagerError, TRUSTED_OWNER_ENDPOINTS,
+  ManagerError, requiresRestrictedProfile,
   type ChatUpload,
   type ManagerActiveTurn, type ManagerCapabilities, type ManagerEvent,
   type ManagerHistoryGap, type ManagerHistoryPage, type ManagerSessionSnapshot,
@@ -1194,21 +1194,35 @@ export function StewardConversation({
     </div>;
   }
   if (error && !sessionId) {
-    const alternatives = capabilities?.availableAlternatives ?? [];
-    const isRestricted = capabilities?.runtimeProfile === 'restricted';
+    const profile = capabilities?.runtimeProfile ?? null;
+    const alternatives = (capabilities?.availableAlternatives ?? []).map(alt => ({
+      ...alt, willRestrict: requiresRestrictedProfile(profile, alt),
+    })).sort((a, b) => Number(a.willRestrict) - Number(b.willRestrict));
+    const isRestricted = profile === 'restricted';
+    const unavailable = capabilities?.adapters.flatMap(alt => {
+      const block = managerAdapterBlock(alt);
+      if (!block) return [];
+      const hint = block.kind === 'managedGoalOnly' && alt.trustedOwnerStewardSupported && isRestricted
+        ? t('loopx.stewardAgentTrustedOwnerRequired', alt.displayName)
+        : block.kind === 'managedGoalOnly' ? t('loopx.stewardAgentManagedGoalOnly', alt.displayName)
+        : block.kind === 'notInstalled' ? t('loopx.stewardAgentNotInstalled', alt.displayName, block.executable)
+        : block.kind === 'needEnv' ? t('loopx.stewardAgentNeedEnv', alt.displayName, block.variable)
+        : t('loopx.stewardAgentUnavailable', alt.displayName);
+      return [<span key={alt.agentId} className="steward-agent-state">{hint}</span>];
+    }) ?? [];
     return <div className="steward-chat-failure">
       <p role="alert">{error}</p>
       {isRestricted && (
         <p className="steward-chat-failure-notice">
-          {t('loopx.stewardCurrentProfile', 'restricted')}
+          {t('loopx.stewardCurrentProfile')}
         </p>
       )}
       <div className="steward-chat-failure-actions">
-        <button type="button" disabled={switchingAgent !== null} onClick={() => {
+        <button type="button" className="ghost" disabled={switchingAgent !== null} onClick={() => {
           setOpenRetry(previous => previous + 1);
         }}>{t('common.retry')}</button>
         {isRestricted && (
-          <button type="button" disabled={switchingAgent !== null} onClick={() => {
+          <button type="button" className="ghost" disabled={switchingAgent !== null} onClick={() => {
             setSwitchingAgent('restore-profile');
             restoreTrustedOwnerProfile(token)
               .then(() => readManagerCapabilities(token, null))
@@ -1217,10 +1231,9 @@ export function StewardConversation({
               .finally(() => setSwitchingAgent(null));
           }}>{t('loopx.stewardRestoreTrustedOwner')}</button>
         )}
-        {alternatives.map(alt => {
-          const willRestrict = !TRUSTED_OWNER_ENDPOINTS.has(alt.agentId) && capabilities?.runtimeProfile === 'trusted_owner';
-          return (
-            <button key={alt.agentId} type="button" disabled={switchingAgent !== null} onClick={() => {
+        {alternatives.map(alt => (
+          <button key={alt.agentId} type="button" className={alt.willRestrict ? 'ghost' : 'primary'}
+            disabled={switchingAgent !== null} onClick={() => {
               setSwitchingAgent(alt.agentId); setError(null); setMessages(null);
               switchManagerAgent(token, alt.agentId, capabilities)
                 .then(opened => {
@@ -1233,20 +1246,14 @@ export function StewardConversation({
                 .catch(cause => recordOpenFailure(cause))
                 .finally(() => setSwitchingAgent(null));
             }}>
-              {willRestrict ? t('loopx.stewardSwitchAgentRestricted', alt.displayName) : t('loopx.stewardSwitchAgent', alt.displayName)}
-            </button>
-          );
-        })}
-        {(capabilities?.adapters ?? []).filter(alt => !alternatives.some(other => other.agentId === alt.agentId)).map(alt => {
-          const block = managerAdapterBlock(alt);
-          if (!block) return null;
-          const hint = block.kind === 'managedGoalOnly' ? t('loopx.stewardAgentManagedGoalOnly', alt.displayName)
-            : block.kind === 'notInstalled' ? t('loopx.stewardAgentNotInstalled', alt.displayName, block.executable)
-            : block.kind === 'needEnv' ? t('loopx.stewardAgentNeedEnv', alt.displayName, block.variable)
-            : t('loopx.stewardAgentUnavailable', alt.displayName);
-          return <span key={alt.agentId} className="steward-agent-state">{hint}</span>;
-        })}
+            {alt.willRestrict ? t('loopx.stewardSwitchAgentRestricted', alt.displayName) : t('loopx.stewardSwitchAgent', alt.displayName)}
+          </button>
+        ))}
       </div>
+      {unavailable.length > 0 && <details className="steward-unavailable">
+        <summary>{t('loopx.stewardUnavailableAgents')}</summary>
+        {unavailable}
+      </details>}
     </div>;
   }
 
