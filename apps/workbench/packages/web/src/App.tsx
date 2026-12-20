@@ -208,6 +208,7 @@ import { ConnectDialog, DemoBar } from './components/ConnectDialog';
 import { DemoApi, DemoError } from './demo/DemoApi';
 import { EMPTY_MODEL_PREFERENCE } from '../../daemon/src/model-preferences';
 import { ThreadQuickSwitch } from './components/ThreadQuickSwitch';
+import { IconTooltipLayer } from './components/IconTooltip';
 import { IconDownload, IconCheck, IconBell, AgentMark, IconActivity, IconAgents, IconArchive, IconArrowDown, IconBack, IconClose, IconEdit, IconFolder, IconFork, IconGauge, IconGlobe, IconInfo, IconList, IconMenu, IconSettings, IconMore, IconOverview, IconPalette, IconPlus, IconPuzzle, IconRefresh, IconServer, IconShield, IconSidebar, IconSignIn, IconSignOut, IconSparkle, IconTerminal, IconTrace, IconLanguage, IconWaveform, IconSideChat, LooMark } from './components/icons';
 import { StatReadings } from './components/SessionStats';
 import { ThreadTracePanel } from './components/TracePanel';
@@ -5916,6 +5917,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           else setSideAsk({ text, nonce: Date.now() });
         }}
       />
+      <IconTooltipLayer />
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>
     </ManagedHandoffOwner.Provider>
