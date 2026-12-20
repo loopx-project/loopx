@@ -52,6 +52,10 @@ async function change(store: FileAuthorityStore, patch: Record<string, unknown>)
 test("prepare survives restart; target uses current stable Todo and replayed claim readback", async t => {
   const f = await fixture(t);
   assert.equal((await f.inspect()).note_state, "missing");
+  const peer = await executeTodoContinuation(f.store, {...f.base, agent_id: "agent-b",
+    action: "inspect", session_id: "target-session"});
+  assert.equal((peer.preview as Record<string, unknown>).next_action, "request_note");
+  assert.equal((peer.preview as Record<string, unknown>).execution_authority, null);
   assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
   // Lost prepare response: same operation returns its durable result.
   assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
@@ -136,6 +140,8 @@ test("real Python CLI source/target processes use the file backend and do not au
   assert.equal(saved.ok, true, JSON.stringify(saved));
   const target = cli("inspect", "target");
   assert.equal(target.can_adopt, true);
+  assert.equal(target.preview.next_action, "review_adoption");
+  assert.equal(target.preview.execution_authority, null);
   const adopted = cli("adopt", "target", ["--operation-id", "adopt-cli", "--expected-revision", target.provider_revision]);
   assert.equal(adopted.ok, true, JSON.stringify(adopted));
   assert.equal(adopted.current_authority_verified, true);

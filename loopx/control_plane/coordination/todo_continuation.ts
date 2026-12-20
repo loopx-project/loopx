@@ -50,7 +50,7 @@ function stableFacts(todo: JsonObject): string {
   return canonicalAuthoritySha256(copy);
 }
 
-async function availability(workspace: unknown, artifacts: unknown): Promise<JsonObject> {
+async function availability(workspace: unknown, artifacts: unknown) {
   if (typeof workspace !== "string" || !isAbsolute(workspace)) throw new Error("workspace must be absolute");
   if (!Array.isArray(artifacts) || artifacts.length > 8) throw new Error("at most eight artifacts are supported");
   const inspect = async (path: string, directory: boolean) => {
@@ -196,30 +196,49 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const sameSession = validNote && note!.source_session === sessionId;
   const canAdopt = validNote && environment.ready === true && !sameSession &&
     (!leased || (execution.allowed && !otherTarget));
-  function recoveryStep(): string {
+  // Keep localized displays independent of both recovery prose and task text.
+  // These are inspection hints only. Writes still validate the current head.
+  type InspectionAction = "inspect_with_proof" | "resolve_execution" | "review_transfer" |
+    "restore_inputs" | "inspect_from_receiver" | "prepare_if_agreed" | "request_note" | "review_adoption";
+  const inspectionStep = (): [InspectionAction, unknown] => {
+    if (canAdopt) return ["review_adoption", todo.text];
     if (leased && !execution.allowed) {
       if (owner && execution.reason_code === "lease_fence_required") {
-        return "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version.";
+        return ["inspect_with_proof", "Repeat handoff inspect with your current --task-lease-idempotency-key and --task-lease-expected-version."];
       }
-      return "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim.";
+      return ["resolve_execution", "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim."];
     }
-    if (leased && otherTarget) return "An owner change requires authorized task-lease transfer --transfer-claim. The receiver inspects with its own proof.";
-    if (environment.ready !== true) return "Restore the missing workspace or artifacts and repeat handoff inspect.";
-    if (sameSession) return "The source session cannot adopt its own note. Have the receiving session run handoff inspect.";
+    if (leased && otherTarget) return ["review_transfer",
+      "An owner change requires authorized task-lease transfer --transfer-claim. The receiver inspects with its own proof."];
+    if (!environment.ready) return ["restore_inputs", "Restore the missing workspace or artifacts and repeat handoff inspect."];
+    if (sameSession) return ["inspect_from_receiver",
+      "The source session cannot adopt its own note. Have the receiving session run handoff inspect."];
     return owner
-      ? "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."
-      : "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect.";
-  }
-  const packet: JsonObject = {ok: true, action: "inspect", goal_id: goalId, todo_id: todoId,
-    provider_revision: head.provider_revision, todo_status: todo.status, claimed_by: todo.claimed_by,
+      ? ["prepare_if_agreed", "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."]
+      : ["request_note", "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect."];
+  };
+  const [nextAction, nextStep] = inspectionStep();
+  const facts = {goal_id: goalId, todo_id: todoId, provider_revision: head.provider_revision,
     note_state: validNote ? "current" : note?.kind === CONTINUATION_NOTE_MARKER ? "stale" : "missing",
+    can_adopt: canAdopt};
+  const packet: JsonObject = {ok: true, action: "inspect", ...facts, todo_status: todo.status, claimed_by: todo.claimed_by,
     availability: environment, decision_rationale: validNote ? note!.rationale : null,
     evidence_refs: [`todo:${todoId}`, `revision:${head.provider_revision}`, ...(validNote && Array.isArray(note!.source_refs) ? note!.source_refs as string[] : [])],
-    next_step: canAdopt ? todo.text : recoveryStep(),
+    next_step: nextStep,
     ...(leased ? {execution_authority: execution} : {}),
-    can_adopt: canAdopt,
     digest};
-  if (input.action === "inspect") return packet;
+  if (input.action === "inspect") {
+    // Forward only the allowlisted preview to an authorized display. A missing
+    // or stale account of earlier attempts cannot establish zero failures.
+    const preview = {...facts, agent_id: agentId, claimed_by: todo.claimed_by ?? null,
+      source_session_matches: validNote ? sameSession : null,
+      execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
+      workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,
+      missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
+      failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
+      next_action: nextAction};
+    return {...packet, preview};
+  }
   if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",
       "The source must use task-lease transfer --transfer-claim; the receiver then adopts with its own current lease proof")};
