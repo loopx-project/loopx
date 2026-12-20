@@ -105,6 +105,8 @@ class OarChatAdapter:
     hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
+    # A requested resume id alone does not attest the native thread on a new connection.
+    confirmed_native_id: str | None = field(default=None, init=False, repr=False)
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _accepts_images: bool = field(default=False, init=False, repr=False)
     _accepts_steering_images: bool = field(default=False, init=False, repr=False)
@@ -241,7 +243,9 @@ class OarChatAdapter:
                 and capabilities.get("steer") is True
             )
             self._unhealthy = False
-            native_id = str(opened.get("native_session_id") or "")
+            observed_id = opened.get("native_session_id")
+            self.confirmed_native_id = observed_id if isinstance(observed_id, str) else None
+            native_id = str(observed_id or "")
             if native_id:
                 self.session_id = native_id
             # Record ONLY confirmed values observed from the runtime handshake.

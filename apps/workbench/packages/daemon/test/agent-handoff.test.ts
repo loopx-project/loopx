@@ -69,7 +69,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const facts = {
     duringRead: undefined as (() => void) | undefined,
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
-    transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false,
+    transfer: false, dropTransfer: false, transfers: 0, reconnects: 0, rejectReconnect: false, denyTransfer: false,
     dropPreparation: '' as string | Record<string, unknown>,
     lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
@@ -153,6 +153,17 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
       case '/api/chat/sessions/' + receiver + '/managed-handoff':
         assert.equal(released, true);
         assert.equal(target.continue_goal, false);
+        if (body.reconnect_after_turn_id !== undefined) {
+          assert.equal(target.agent_id, 'agy-cli');
+          assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
+            from_executor: 'agy-cli', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'medium',
+            if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: 'new-stamp',
+            reconnect_after_turn_id: facts.preparationIds[0] });
+          if (facts.rejectReconnect) return res.writeHead(400).end();
+          facts.reconnects++;
+          Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } });
+          return ok({ session: target });
+        }
         assert.equal(target.agent_id, 'codex');
         assert.equal(facts.turns, facts.reread ? 2 : 1);
         assert.equal(facts.prepares, facts.reread ? 2 : 1);
@@ -1265,6 +1276,28 @@ test('a dropped transfer reply only resumes from the same paused target and orig
   assert.equal((await call(request)).status, 200);
   assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, 1]);
   assert.deepEqual(facts.conditions, ['new-stamp']);
+});
+
+for (const autoContinue of [false, true]) test('retry a committed transfer after Core restart, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, target } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue };
+  assert.equal((await call(request)).status, 502);
+  Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null } });
+  assert.equal((await call()).status, 200);
+  assert.equal((await call({ ...request, autoContinue: !autoContinue })).status, 409);
+  facts.laterTurn = true;
+  assert.equal((await call(request)).status, 409);
+  facts.laterTurn = false;
+  facts.rejectReconnect = true;
+  assert.equal((await call(request)).status, 409);
+  assert.deepEqual([facts.transfers, facts.reconnects, facts.enables], [1, 0, 0]);
+  facts.rejectReconnect = false;
+  assert.equal((await call(request)).status, 200);
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.reconnects, facts.enables], [1, 1, 1, 1, Number(autoContinue)]);
+  assert.equal(target.continue_goal, autoContinue);
 });
 
 for (const failure of ['preflight', 'lost reply', 'enable']) {
