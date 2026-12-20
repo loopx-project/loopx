@@ -1295,6 +1295,28 @@ def test_live_steering_completing_while_immediate_post_in_flight_settles_final_a
         == 200
     )
 
+    # Host completion can arrive right after the steer RPC, before the sender
+    # persists delivery. Force that ordering instead of relying on timing.
+    from loopx.capabilities.native_chat import queued_admission
+    from loopx.chat import ingress_receipts
+
+    observed_pending = threading.Event()
+    read_receipt = ingress_receipts.read_chat_json
+    record_delivery = queued_admission.record_steering_delivery
+
+    def observe_read(path):
+        row = read_receipt(path)
+        if row.get("mode") == "live_steering" and row.get("status") == "pending" and row.get("native_steering"):
+            observed_pending.set()
+        return row
+
+    def finish_delivery(*args, **kwargs):
+        assert observed_pending.wait(timeout=8)
+        return record_delivery(*args, **kwargs)
+
+    monkeypatch.setattr(ingress_receipts, "read_chat_json", observe_read)
+    monkeypatch.setattr(queued_admission, "record_steering_delivery", finish_delivery)
+
     immediate_post_entered = threading.Event()
     release_immediate_post = threading.Event()
     lock = threading.Lock()
