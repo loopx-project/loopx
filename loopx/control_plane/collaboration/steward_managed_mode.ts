@@ -2619,12 +2619,6 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
     allowed_scopes: scopes}).allowed_write_scopes;
   if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
-  if (mode === "unrestricted_explicit") {
-    if (params.host_network_disabled !== false) {
-      throw new EffectRuntimeRequestError("the Codex host cannot grant full access");
-    }
-    return {type: "dangerFullAccess"};
-  }
   // Only a current host observation can lift the offline default of older
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);
@@ -2632,6 +2626,11 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && [actor.goal_id, actor.agent_id, identity.todo_id].every(id => typeof id === "string" && id.trim().length > 0)
     && selected?.task_class === "advancement_task" && selected.todo_id === identity.todo_id
     && selected.agent_id === actor.agent_id && selected.claimed_by === actor.agent_id;
+  if (mode === "unrestricted_explicit") {
+    // Full Access also grants network. Keep the same live task and claim checks.
+    if (!networkAccess) throw new EffectRuntimeRequestError("full access requires an owned network-eligible task");
+    return {type: "dangerFullAccess"};
+  }
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
 }

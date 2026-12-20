@@ -90,10 +90,14 @@ test("a network-capable Codex host only gets network on the admitted writable ta
   for (const change of [{task_class: "continuous_monitor"}, {agent_id: "peer"}, {claimed_by: "other"}, {todo_id: "other"}]) {
     const authority = {...input.authority, selected_todo: {...selected, ...change}};
     assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, authority}), {...expected, networkAccess: false});
+    assert.throws(() => canonicalNativeTaskSandboxPolicy({...full, authority}));
   }
   // Equality alone must not admit a blank identity repeated across every proof.
   const blank = JSON.parse(JSON.stringify(input, (_, value) => value === "agent" ? " " : value));
   assert.deepEqual(canonicalNativeTaskSandboxPolicy(blank), {...expected, networkAccess: false});
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...blank, session_permission_mode: "unrestricted_explicit"}));
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...full,
+    authority: {...input.authority, selected_todo: {...selected, claimed_by: null}}}));
   for (const restriction of [true, null, 0, "false"]) {
     assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, host_network_disabled: restriction}),
       {...expected, networkAccess: false});
