@@ -15461,7 +15461,8 @@ button.pet-summon:hover { background: var(--surface-2); color: var(--text); }
 .app:has(.settings-page) .shell > :is(.sidebar, .sidebar-resize-handle) { display: none; }
 .app:has(.settings-page) .shell > .main { transform: none; visibility: visible; }
 body:has(.settings-page, .action-sheet) .pet { display: none; }
-.settings-page { display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; overflow: hidden; background: var(--bg); }
+/* Settings replaces the workspace title bar, so start below the window controls. */
+.settings-page { display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; padding-top: var(--titlebar-row, 0px); overflow: hidden; background: var(--bg); }
 .settings-topbar { display: flex; align-items: center; gap: 16px; flex: none; min-height: 72px; padding: 12px 28px; }
 .settings-topbar h1 { margin: 0; font-size: 20px; font-weight: 600; outline: none; }
 .settings-topbar > .icon-btn { width: 40px; height: 40px; flex: none; }

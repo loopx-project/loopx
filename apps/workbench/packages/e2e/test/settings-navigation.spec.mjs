@@ -6,6 +6,38 @@ import { startDaemon, launchBrowser, openUi, api, closeSettings } from '../harne
 const navigate = (page, path) => page.evaluate(hash => { location.hash = hash; }, path);
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
+test('settings Back clears the installed desktop window controls', async () => {
+  const titlebarHeight = 40;
+  const daemon = await startDaemon();
+  let browser;
+  try {
+    browser = await launchBrowser();
+    for (const width of [1440, 480]) {
+      const context = await browser.newContext({ viewport: { width, height: 800 } });
+      // A test browser cannot enter the installed display mode. Enable the shipped
+      // overlay rules and supply a macOS-style title bar with controls on the left.
+      await context.route('**/*.css', async route => {
+        const response = await route.fetch();
+        const css = await response.text();
+        await route.fulfill({ response, body: css.replaceAll(/\(display-mode:\s*window-controls-overlay\)/g, 'all') });
+      });
+      const page = await context.newPage();
+      await openUi(page, daemon);
+      await page.addStyleTag({ content: `html:root { --titlebar-left: 80px; --titlebar-row: ${titlebarHeight}px; }` });
+      if (width < 900) await page.getByRole('button', { name: '打开对话列表', exact: true }).click();
+      await page.locator('.sidebar').getByRole('button', { name: '配置', exact: true }).click();
+      const back = page.locator('.settings-topbar').getByRole('button', { name: '返回', exact: true });
+      await back.waitFor();
+      const bounds = await back.boundingBox();
+      assert.ok(bounds, 'Back has a rendered position');
+      assert.ok(bounds.y >= titlebarHeight, `Back starts at ${bounds.y}px inside the ${titlebarHeight}px title bar (${width}px window)`);
+      await back.click();
+      await page.locator('.settings-page').waitFor({ state: 'detached' });
+      await context.close();
+    }
+  } finally { await browser?.close(); await daemon.stop(); }
+});
+
 test('settings pages preserve navigation, guard drafts and load details on entry across screen sizes and themes', async () => {
   const daemon = await startDaemon();
   const browser = await launchBrowser();
