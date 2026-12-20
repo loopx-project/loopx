@@ -99,7 +99,7 @@ def test_result_attachment_zone_matches_raw_post_and_flattened_cli_readback():
 
 @pytest.mark.parametrize("flattened", [False, True])
 def test_result_readback_allows_provider_resource_keys_only_for_exact_file_names(flattened):
-    from loopx.extensions.lark.ts_bridge import lark_markdown_readback_attachment_keys
+    from loopx.extensions.ts_runtime import invoke_ts_module_export
 
     uploaded = ("file_upload_first", "file_upload_second")
     names = ("first.pdf", "second.csv")
@@ -109,8 +109,10 @@ def test_result_readback_allows_provider_resource_keys_only_for_exact_file_names
     message = {"msg_type": "post", **({"content": TEXT + '\n\n' + '\n'.join(
         f'<file key="{key}" name="{name}"/>' for key, name in zip(resources, names))}
         if flattened else {"body": {"content": content}})}
-    assert lark_markdown_readback_attachment_keys(text=TEXT, message=message,
-        attachment_keys=uploaded, attachment_names=names) == resources
+    assert invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "postResourceKeys", {
+        "kind": "file", "chatId": "oc_here", "sourceId": "om_source", "parents": [], "text": TEXT,
+        "message": dict(message, chat_id="oc_here"), "keys": uploaded, "names": names,
+    }) == list(resources)
     assert lark_markdown_readback_matches(text=TEXT, message=message,
         attachment_keys=uploaded, attachment_names=names)
     assert not lark_markdown_readback_matches(text=TEXT, message=message, attachment_keys=uploaded)

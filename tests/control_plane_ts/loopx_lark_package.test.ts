@@ -10,7 +10,7 @@ import {
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
-  imagePostMatches, postRequestBytes, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
+  imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
@@ -26,6 +26,23 @@ test("private images keep code intact and number distinct targets in first-use o
   assert.deepEqual(privateAnswerImages({ text, view: "answer" }),
     [code + "\r\n[图片 1](<https://example.test/a b>) 图 图片 2", targets]);
   assert.deepEqual(privateAnswerImages({ text, view: "historical" }), [text.replaceAll("\r\n", "\n"), targets]);
+});
+
+test("file downloads require a live reply in the original chat before accepting remapped keys", () => {
+  const text = "Results";
+  const content = JSON.parse(larkMarkdownPostContent(text));
+  content.files = [{ key: "file_remote", name: "report.csv" }];
+  const check = (change = {}, parents: string[] | null = ["om_source"]) => postResourceKeys({
+    kind: "file", keys: ["file_upload"], names: ["report.csv"], text, chatId: "oc_here", sourceId: "om_source", parents,
+    message: { message_id: "om_reply", chat_id: "oc_here", msg_type: "post", body: { content }, ...change },
+  });
+  assert.deepEqual(check({ sender: { sender_type: "app" }, deleted: false }), ["file_remote"]);
+  assert.deepEqual(check({}, []), ["file_remote"]);
+  for (const change of [
+    { chat_id: null }, { chat_id: "oc_other" }, { message_id: "om_source" }, { deleted: true }, { deleted: "false" },
+    { sender: null }, { sender: { sender_type: "user" } },
+  ]) assert.equal(check(change), null);
+  for (const parents of [null, ["om_other"], ["om_source", "om_other"]]) assert.equal(check({}, parents), null);
 });
 
 test("image receipts check the author and ordered original rows independently of the preview", () => {

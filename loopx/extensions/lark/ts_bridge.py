@@ -105,17 +105,6 @@ def lark_markdown_preview_matches(
     }))
 
 
-def lark_markdown_readback_attachment_keys(
-    *, text: str, message: Mapping[str, Any], attachment_keys: tuple[str, ...] = (),
-    attachment_names: tuple[str, ...] = (), image_keys: tuple[str, ...] = (),
-) -> tuple[str, ...] | None:
-    res = _rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {
-        "op": "readback_attachment_keys", "text": text, "message": dict(message),
-        "attachmentKeys": list(attachment_keys), "attachmentNames": list(attachment_names), "imageKeys": list(image_keys),
-    })
-    return tuple(res) if isinstance(res, list) else None
-
-
 def lark_markdown_readback_matches(
     *, text: str, message: Mapping[str, Any], attachment_keys: tuple[str, ...] = (),
     attachment_names: tuple[str, ...] = (), image_keys: tuple[str, ...] = (),
