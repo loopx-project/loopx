@@ -24,6 +24,7 @@ import {
 const REQUEST_SCHEMA = "loopx_effect_runtime_request_v0";
 const RESPONSE_SCHEMA = "loopx_effect_runtime_response_v1";
 export const MAX_REQUEST_BYTES = 8 * 1024 * 1024;
+export const PRE_ENCODED_RESULT_JSON = Symbol("loopx.effect_runtime.pre_encoded_result_json");
 // Transport eligibility stays shared with the caller. The selected handler owns authority.
 const LOCAL_SNAPSHOT_METHODS = new Set(localSnapshotMethods);
 
@@ -35,6 +36,22 @@ function asParams(value: unknown): JsonObject {
 
 function encode(value: JsonObject): Buffer {
   return Buffer.from(`${JSON.stringify(value)}\n`);
+}
+
+function encodeSuccess(requestId: string, result: JsonObject): Buffer {
+  const preEncoded = (result as Record<symbol, unknown>)[PRE_ENCODED_RESULT_JSON];
+  if (typeof preEncoded === "string") {
+    return Buffer.from(
+      `{"schema_version":${JSON.stringify(RESPONSE_SCHEMA)},"request_id":${JSON.stringify(requestId)},"ok":true,"result":${preEncoded}}\n`,
+      "utf8",
+    );
+  }
+  return encode({
+    schema_version: RESPONSE_SCHEMA,
+    request_id: requestId,
+    ok: true,
+    result,
+  });
 }
 
 function failure(requestId: string, error: unknown): JsonObject {
@@ -151,12 +168,7 @@ export async function exchangeEffectRuntimeFrame(
     const callParams = params;
     params = undefined;
     const result = await dispatchEffectRuntimeMethod(handlers, envelope.method, callParams);
-    encoded = encode({
-      schema_version: RESPONSE_SCHEMA,
-      request_id: requestId,
-      ok: true,
-      result,
-    });
+    encoded = encodeSuccess(requestId, result);
   } catch (error) {
     line = undefined;
     encoded = encode(failure(requestId, error));

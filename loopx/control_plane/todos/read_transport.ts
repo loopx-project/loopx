@@ -2,8 +2,8 @@
 import {createHash} from "node:crypto";
 import {gzipSync} from "node:zlib";
 import {readTodo, TODO_READ_REQUEST, TODO_READ_RESULT} from "./read_projection.ts";
-import {object} from "./read_codec.ts";
 import type {JsonObject} from "../effect_program.ts";
+import {PRE_ENCODED_RESULT_JSON} from "../effect_runtime_exchange.ts";
 import {MAX_INLINE_RESPONSE_BYTES, MAX_LOCAL_SNAPSHOT_BYTES, openPrivateSnapshotSource} from "../effect_runtime_snapshot.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -13,6 +13,21 @@ const completeBytes = MAX_LOCAL_SNAPSHOT_BYTES - 2 * 1024 * 1024;
 const pieceBytes = Math.floor(completeBytes / 4) * 3;
 const inlineBytes = MAX_INLINE_RESPONSE_BYTES - 4096;
 const quotaPieceBytes = Math.floor(inlineBytes / 4) * 3;
+
+function asRecord(value: unknown): JsonObject | null {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as JsonObject)
+    : null;
+}
+
+function attachPreEncodedJson(result: JsonObject, serialized: string): JsonObject {
+  Object.defineProperty(result, PRE_ENCODED_RESULT_JSON, {
+    value: serialized,
+    enumerable: false,
+    configurable: true,
+  });
+  return result;
+}
 
 async function sourceFacts(value: unknown): Promise<JsonObject> {
   const ref = requireJsonObject(value, "Todo fact source reference");
@@ -52,26 +67,38 @@ export async function readTodoRuntime(value: unknown): Promise<JsonObject> {
       ...(input.include_full_source === true ? {items, evaluations} : {}),
       ...(input.include_task_orchestration_authority === true ? {orchestration} : {})};
   }
-  const decoded = Buffer.from(JSON.stringify(result), "utf8");
+  const serialized = JSON.stringify(result);
+  const decodedLength = Buffer.byteLength(serialized, "utf8");
   // Keep one complete source transaction for a large quota bundle. The
   // lossless adapter codec changes no rows or selection/wait semantics.
   // Reads beyond the existing complete-frame budget retain their old paging.
+  const shouldCompressQuota = input.kind === "quota_projection" && decodedLength > inlineBytes && decodedLength <= completeBytes;
+  const shouldTryCompressCanonical = input.kind === "canonical_fields" && decodedLength >= 16 * 1024 && decodedLength <= completeBytes && (() => {
+    const canonicalRecord = asRecord(result.canonical);
+    const acceptance = canonicalRecord?.goal_acceptance_contract;
+    if (acceptance == null) return false;
+    const fieldsRecord = asRecord(result.fields);
+    const summaryRecord = asRecord(fieldsRecord?.agent_todos);
+    return summaryRecord?.goal_acceptance_contract === acceptance;
+  })();
+  if (page === null && !shouldCompressQuota && !shouldTryCompressCanonical && decodedLength <= completeBytes) {
+    return attachPreEncodedJson(result, serialized);
+  }
+  const decoded = Buffer.from(serialized, "utf8");
   let bytes = decoded;
-  if (input.kind === "quota_projection" && decoded.length > inlineBytes && decoded.length <= completeBytes) {
+  if (shouldCompressQuota) {
     bytes = gzipSync(decoded);
-  } else if (input.kind === "canonical_fields" && decoded.length >= 16 * 1024 && decoded.length <= completeBytes) {
+  } else if (shouldTryCompressCanonical) {
     // Configured Goals expose the same acceptance document in both views.
     // Bound synchronous work and keep dense replies inline after base64 overhead.
-    const acceptance = object(result.canonical).goal_acceptance_contract;
-    const summary = object(object(result.fields).agent_todos);
-    if (acceptance != null && summary.goal_acceptance_contract === acceptance) {
-      const candidate = gzipSync(decoded, {level: 1});
-      if (4 * Math.ceil(candidate.length / 3) < decoded.length / 3) bytes = candidate;
-    }
+    const candidate = gzipSync(decoded, {level: 1});
+    if (4 * Math.ceil(candidate.length / 3) < decoded.length / 3) bytes = candidate;
   }
   const compressed = bytes !== decoded;
   const size = compressed ? quotaPieceBytes : pieceBytes;
-  if (page === null && !compressed && bytes.length <= completeBytes) return result;
+  if (page === null && !compressed && bytes.length <= completeBytes) {
+    return attachPreEncodedJson(result, serialized);
+  }
   const digest = createHash("sha256").update(bytes).digest("hex");
   const offset = page === null ? 0 : page.offset;
   if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0 || offset >= bytes.length || offset % size !== 0 ||
