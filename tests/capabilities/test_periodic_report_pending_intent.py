@@ -2045,3 +2045,105 @@ def test_real_cli_editorial_fallback_reads_canonical_work_without_display(
     assert frozen.read_bytes() == before, (
         "retry must retain the same authored-input basis"
     )
+
+
+def test_sidecar_scan_cache_prefilter_invalidation_unicode_and_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx.capabilities.periodic_report import pending_intent as pi
+
+    registry, runtime = _fixture(tmp_path)
+    hooks_dir = runtime / "goals" / GOAL_ID / "post_writeback_hooks"
+    existing = sorted(hooks_dir.glob("*.json"))
+    assert len(existing) == 1
+    valid_path = existing[0]
+    valid_doc = json.loads(valid_path.read_text(encoding="utf-8"))
+
+    # Add 20 synthetic not_applicable sidecars and 1 unicode-escaped intent_recorded sidecar.
+    for idx in range(20):
+        na_id = f"pwh_{idx:064x}"
+        (hooks_dir / f"{na_id}.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": valid_doc["schema_version"],
+                    "dispatch_id": na_id,
+                    "status": "not_applicable",
+                    "hook_id": valid_doc["hook_id"],
+                    "capability_id": valid_doc["capability_id"],
+                    "attempt_count": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
+    escaped_id = f"pwh_{'b' * 64}"
+    escaped_doc = json.loads(json.dumps(valid_doc))
+    escaped_doc["dispatch_id"] = escaped_id
+    escaped_doc["intent"]["idempotency_key"] = "escaped-idem-key"
+    escaped_doc["intent"]["payload"]["stage_completion"]["agent_id"] = "agent-other"
+    raw_escaped = json.dumps(escaped_doc).replace(
+        '"intent_recorded"', r'"\u0069ntent_recorded"'
+    )
+    (hooks_dir / f"{escaped_id}.json").write_text(raw_escaped, encoding="utf-8")
+
+    with pi._SIDECAR_SCAN_CACHE_LOCK:
+        pi._SIDECAR_SCAN_CACHE.clear()
+
+    read_calls = 0
+    json_loads_calls = 0
+    orig_read_bytes = pi._read_sidecar_bytes
+    orig_json_loads = pi.json.loads
+
+    def counted_read_bytes(path: str) -> bytes:
+        nonlocal read_calls
+        read_calls += 1
+        return orig_read_bytes(path)
+
+    def counted_json_loads(s, *args, **kwargs):
+        nonlocal json_loads_calls
+        json_loads_calls += 1
+        return orig_json_loads(s, *args, **kwargs)
+
+    monkeypatch.setattr(pi, "_read_sidecar_bytes", counted_read_bytes)
+    monkeypatch.setattr(pi.json, "loads", counted_json_loads)
+
+    # Cold scan: reads 22 files, but skips json.loads on all 20 not_applicable files.
+    first = pi.pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID
+    )
+    assert len(first) == 1
+    assert read_calls == 22
+    cold_loads = json_loads_calls
+    assert cold_loads < 10
+
+    # Mutating returned intent must not corrupt cached entries.
+    first[0]["payload"]["stage_completion"]["agent_id"] = "mutated-agent"
+
+    # Warm scan for same agent AND different agent: zero additional sidecar file reads.
+    second = pi.pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID
+    )
+    assert len(second) == 1
+    assert second[0]["payload"]["stage_completion"]["agent_id"] == AGENT_ID
+    other = pi.pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id="agent-other"
+    )
+    assert len(other) == 1
+    assert other[0]["idempotency_key"] == "escaped-idem-key"
+    assert read_calls == 22
+
+    # Updating a cached not_applicable file in-place invalidates its stat cache entry.
+    promoted_id = f"pwh_{0:064x}"
+    promoted_doc = json.loads(json.dumps(valid_doc))
+    promoted_doc["dispatch_id"] = promoted_id
+    promoted_doc["intent"]["idempotency_key"] = "promoted-idem-key"
+    promoted_path = hooks_dir / f"{promoted_id}.json"
+    promoted_path.write_text(json.dumps(promoted_doc), encoding="utf-8")
+
+    after_update = pi.pending_periodic_report_intents(
+        registry_path=registry, runtime_root=runtime, goal_id=GOAL_ID, agent_id=AGENT_ID
+    )
+    assert {item["idempotency_key"] for item in after_update} == {
+        valid_doc["intent"]["idempotency_key"],
+        "promoted-idem-key",
+    }
+    assert read_calls == 23

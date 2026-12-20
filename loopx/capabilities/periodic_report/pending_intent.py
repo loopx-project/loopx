@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import os
 import re
 import tempfile
+import threading
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,6 +15,7 @@ from typing import Any
 from ...control_plane.capability_hooks import POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.digest_envelope import sha256_envelope
+from ...control_plane.runtime.json_clone import clone_json_value
 from .field_shapes import (
     REPORT_IDENTITY_PATTERN,
     periodic_report_visible_text,
@@ -48,6 +51,11 @@ from .cadence_journal import cadence_intent, cadence_journal_path, read_cadence_
 
 
 CONSUMPTION_RECEIPT_SCHEMA = "periodic_report_intent_consumption_receipt_v0"
+_SIDECAR_SCAN_CACHE_MAX_ENTRIES = 2048
+_INTENT_RECORDED_MARKER = b"intent_recorded"
+_HOOK_ID_MARKER = PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID.encode("utf-8")
+_SIDECAR_SCAN_CACHE_LOCK = threading.Lock()
+_SIDECAR_SCAN_CACHE: OrderedDict[tuple[str, int, int, int, int], tuple[str, dict[str, Any]] | None] = OrderedDict()
 EDITORIAL_REQUEST_SCHEMA = "periodic_report_editorial_request_v0"
 EDITORIAL_RESPONSE_SCHEMA = "periodic_report_editorial_response_v0"
 _DISPATCH_RE = re.compile(r"^pwh_[0-9a-f]{64}\.json$")
@@ -277,6 +285,20 @@ def _next_attempt_revision(
 def _valid_sidecar_intent(
     value: object, *, dispatch_id: str, goal_id: str, agent_id: str
 ) -> dict[str, Any] | None:
+    if not goal_id or not agent_id:
+        return None
+    parsed = _extract_eligible_sidecar_intent(value, dispatch_id=dispatch_id)
+    if parsed is None:
+        return None
+    stage_agent_id, intent = parsed
+    if stage_agent_id != agent_id:
+        return None
+    return dict(intent)
+
+
+def _extract_eligible_sidecar_intent(
+    value: object, *, dispatch_id: str
+) -> tuple[str, dict[str, Any]] | None:
     if not isinstance(value, Mapping):
         return None
     if (
@@ -303,11 +325,51 @@ def _valid_sidecar_intent(
         return None
     payload = intent.get("payload")
     stage = payload.get("stage_completion") if isinstance(payload, Mapping) else None
-    if not isinstance(stage, Mapping) or stage.get("agent_id") != agent_id:
+    stage_agent_id = stage.get("agent_id") if isinstance(stage, Mapping) else None
+    if not isinstance(stage_agent_id, str) or not stage_agent_id:
         return None
-    if not goal_id or not agent_id:
+    return stage_agent_id, dict(intent)
+
+
+def _read_sidecar_bytes(path: str) -> bytes:
+    with open(path, "rb") as fh:
+        return fh.read()
+
+
+def _read_cached_sidecar_intent(
+    entry: os.DirEntry[str], *, dispatch_id: str
+) -> tuple[str, dict[str, Any]] | None:
+    try:
+        st = entry.stat()
+    except OSError:
         return None
-    return dict(intent)
+    cache_key = (entry.path, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+    with _SIDECAR_SCAN_CACHE_LOCK:
+        if cache_key in _SIDECAR_SCAN_CACHE:
+            _SIDECAR_SCAN_CACHE.move_to_end(cache_key)
+            return _SIDECAR_SCAN_CACHE[cache_key]
+    try:
+        raw = _read_sidecar_bytes(entry.path)
+    except OSError:
+        return None
+    # When raw JSON bytes contain no \u escapes, a matching sidecar receipt must
+    # literally contain both the "intent_recorded" status and periodic-report hook ID.
+    if b"\\u" not in raw and (
+        _INTENT_RECORDED_MARKER not in raw or _HOOK_ID_MARKER not in raw
+    ):
+        parsed: tuple[str, dict[str, Any]] | None = None
+    else:
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        parsed = _extract_eligible_sidecar_intent(value, dispatch_id=dispatch_id)
+    with _SIDECAR_SCAN_CACHE_LOCK:
+        _SIDECAR_SCAN_CACHE[cache_key] = parsed
+        _SIDECAR_SCAN_CACHE.move_to_end(cache_key)
+        while len(_SIDECAR_SCAN_CACHE) > _SIDECAR_SCAN_CACHE_MAX_ENTRIES:
+            _SIDECAR_SCAN_CACHE.popitem(last=False)
+    return parsed
 
 
 def pending_periodic_report_intents(
@@ -355,31 +417,34 @@ def pending_periodic_report_intents(
             pending.append(intent)
 
     sidecars = runtime_root / "goals" / goal_id / "post_writeback_hooks"
-    if sidecars.is_dir():
-        for path in sorted(sidecars.iterdir()):
-            if not path.is_file() or not _DISPATCH_RE.fullmatch(path.name):
-                continue
-            try:
-                value = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
-                continue
-            sidecar_intent = _valid_sidecar_intent(
-                value,
-                dispatch_id=path.stem,
-                goal_id=goal_id,
-                agent_id=agent_id,
-            )
-            if sidecar_intent is None:
-                continue
-            actionable, _revision = _next_attempt_revision(
-                registry_path=registry_path,
-                runtime_root=runtime_root,
-                goal_id=goal_id,
-                agent_id=agent_id,
-                intent=sidecar_intent,
-            )
-            if actionable:
-                pending.append(sidecar_intent)
+    try:
+        with os.scandir(sidecars) as it:
+            candidates = [
+                entry
+                for entry in it
+                if _DISPATCH_RE.fullmatch(entry.name) and entry.is_file()
+            ]
+    except OSError:
+        candidates = []
+    candidates.sort(key=lambda entry: entry.name)
+    for entry in candidates:
+        dispatch_id = entry.name[:-5] if entry.name.endswith(".json") else Path(entry.name).stem
+        parsed = _read_cached_sidecar_intent(entry, dispatch_id=dispatch_id)
+        if parsed is None:
+            continue
+        stage_agent_id, cached_intent = parsed
+        if stage_agent_id != agent_id:
+            continue
+        sidecar_intent = clone_json_value(cached_intent)
+        actionable, _revision = _next_attempt_revision(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            intent=sidecar_intent,
+        )
+        if actionable:
+            pending.append(sidecar_intent)
     # Explicit requests and validated stage reports precede automatic calendars.
     try:
         cadence = _pending_goal_cadence(registry_path=registry_path, runtime_root=runtime_root,
