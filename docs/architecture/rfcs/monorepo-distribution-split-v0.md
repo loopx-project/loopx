@@ -938,7 +938,10 @@ from the verified wheelhouse and runs the existing installed first-checked-task
 and process-loss recovery tests with a synthetic generic-cli host and independent
 validator. The first task checks Todo readback, one host invocation and one
 settlement, original-Turn replay without repeated effects, and refusal of an
-unrelated continuation. The recovery cases kill the owning CLI after a confirmed
+unrelated continuation. The same step also runs the installed Core context
+continuity suite: composed settlement through the Core entrypoint, late
+dependent successor recovery, operation-inbox reads and partial delivery
+revision compaction. The recovery cases kill the owning CLI after a confirmed
 host result is durable and during validation; a resume without a validator
 refuses before writes and preserves the journal, an original-Turn resume with
 the validator settles once without another host invocation and replays without
