@@ -73,7 +73,7 @@ function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject
 
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
-): {lease_key?: string} | null {
+): {lease_key?: string; retry_spend?: true} | null {
   const prior = jsonObject(facts.prior), failure = jsonObject(facts.failure);
   const journal = jsonObject(facts.journal), host = jsonObject(journal?.host);
   const identity = jsonObject(facts.identity), selected = jsonObject(facts.selected);
@@ -106,8 +106,9 @@ export function recoverableProgress(
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
-  const contended = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
-    && failure.result_kind === undefined && observed && preparedWriteback(original);
+  const lockTimeout = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
+    && failure.result_kind === undefined && observed;
+  const contended = lockTimeout && preparedWriteback(original);
   const schedulerRead = interruptedSchedulerRead(failure);
   // A definitive rejection is never authority to retry a debit here. An
   // explicit repair can leave a committed journal behind the original reply.
@@ -134,11 +135,16 @@ export function recoverableProgress(
   if (preparedSpend(inspection)) {
     // A lost reply can also interrupt the spend after lease recovery.
     const attempt = jsonObject(facts.attempt), run = jsonObject(facts.spend_run);
-    return facts.writeback_confirmed === true
-      && typeof identity.effect_id === "string" && attempt?.status === "prepared"
-      && attempt.effect_ref === identity.effect_id + "#quota_spend"
-      && run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
-      && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
+    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+    if (facts.writeback_confirmed !== true || bound?.binding_kind !== "todo"
+        || attempt?.status !== "prepared" || attempt.effect_ref !== bound.effect_id + "#quota_spend") return null;
+    if (run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
+        && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id) return {};
+    // A lock timeout before the original debit differs from an ambiguous
+    // provider reply. Only the journal may resolve the prepared effect again.
+    return lockTimeout && preparedSpend(original) && !displaced && isDeepStrictEqual(run, {})
+      && isDeepStrictEqual(facts.spend_observation, {failure: "receipt_missing", recorded: false})
+      ? {retry_spend: true} : null;
   }
   if (contended || displaced) {
     // A timeout says nothing about delivery. A later attempt needs both

@@ -290,6 +290,10 @@ def _settlement_facts(
             else:
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
+                basis["spend_observation"] = {
+                    "failure": readback.spend.failure.kind.value if readback.spend.failure else None,
+                    "recorded": readback.spend_run is not None or readback.spend_event is not None,
+                }
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis["writeback_attempt"] = attempts.get("durable_writeback")
@@ -340,7 +344,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             args, registry_path=registry, runtime_root_arg=str(root),
             output_format=lambda *_a, **_kw: "json", print_payload=lambda value, *_a: result.update(value),
             native_host_runner=refuse_dispatch, native_task_validator=refuse_dispatch,
-            native_spend_confirmation_only=binding is None,
+            native_spend_confirmation_only=binding is None and facts.get("retry_spend") is not True,
             native_session_binding_resolver=lambda _: {
                 "schema_version": "loopx_turn_session_binding_v0", "goal_id": actor["goal_id"], "agent_id": actor["agent_id"],
             },
