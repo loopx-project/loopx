@@ -933,6 +933,16 @@ resumed the same nonempty Session ID and recalled a random marker omitted from
 the second request. This covers host restart between completed Turns. Mid-turn
 native interruption, end-to-end managed Todo settlement and full R1 remain open.
 
+The Split Release Candidate workflow installs a clean `loopx-core` environment
+from the verified wheelhouse and runs
+`tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text`
+with a synthetic generic-cli host and independent validator. It checks first-task
+completion, Todo readback, one host invocation and one settlement, original-Turn
+replay without repeated effects, and refusal of an unrelated continuation. This
+qualifies a deterministic first checked task on a split candidate; mid-turn
+interruption, restart recovery, real-model Sessions, full R1 and public release
+remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags

@@ -675,6 +675,13 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 第二个进程用新的 Turn key 恢复同一非空 Session ID，并复述第二次请求未提供的随机标记。
 该测试覆盖已完成 Turn 之间的宿主重启，未覆盖原生执行中断、完整受管 Todo 结算或全部 R1。
 
+Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-core` 环境，
+使用合成 generic-cli 宿主与独立校验器运行
+`tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text`。
+该验证检查首次任务完成、Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
+以及拒绝无关续接。这证明拆分候选上的确定性首次受检任务；原生执行中断、重启恢复、
+真实模型 Session、完整 R1 与公开发布仍保持开放。
+
 ## 10. 运维契约
 
 - `loopx doctor` 报告已安装的发行物集合与版本，并标记混合发布列车。

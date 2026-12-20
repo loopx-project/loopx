@@ -85,6 +85,22 @@ jobs:
             --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
             --dest "$wheelhouse" "$wheelhouse"/*.whl
+      - name: Qualify a checked Core task from the split candidate
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
+          journey_dir="$RUNNER_TEMP/split-core-journey-install"
+          version="${RELEASE_TAG#v}"
+          python -m pip install --disable-pip-version-check "pytest>=9.0.3,<10" "packaging>=25"
+          python -m venv "$journey_dir"
+          "$journey_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$wheelhouse" "loopx-core==$version"
+          "$journey_dir/bin/python" -m pip check
+          LOOPX_CORE_TEST_PYTHON="$journey_dir/bin/python" \
+            python -m pytest tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text -q
       - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:
