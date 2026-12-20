@@ -8,8 +8,8 @@ import type { AgentAdapter, ApprovalRequest } from '../types.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { ThreadManager, ThreadView } from '../../threads.js';
 import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor, goalThreadMode, LOOPX_PERMISSIONS, workspaceSandboxed, LoopxBindings, permissionAvailable, type GoalAdapter, type LoopxBinding, type LoopxPermission } from './binding.js';
-import { imagePathNote } from '../../attachments.js';
-import { MAX_FILE_BYTES, MAX_VIDEO_BYTES } from '../../videos.js';
+import { AttachmentStore, imagePathNote } from '../../attachments.js';
+import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
 import { goalContextBlock } from './context.js';
 import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
@@ -66,17 +66,18 @@ const asText = (v: unknown, field: string, max = 4000): string => {
   return v.trim();
 };
 
+type StagedUploads = { stagingId: string; videoIds: string[] };
 const STAGING_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const SUBSCRIPTION_SLOT_RE = /^[a-z][a-z0-9-]{0,23}$/;
 const CORE_NATIVE_IMAGE_MAX_COUNT = 4;
 const CORE_NATIVE_IMAGE_MAX_TOTAL_BYTES = 12 * 1024 * 1024;
 
-// Minimum size on Core's JSON wire. Core also validates the final attachment
-// metadata and any local file notes that can only be produced after adoption.
-function launchText(value: unknown, field: string) {
+// Account for Core's UTF-8 JSON separators and normalized image headers, excluding image data.
+function launchText(value: unknown, field: string, headers: string[] = []) {
   if (typeof value !== 'string') throw new HttpError(400, `${field} must be a string`);
   const text = value.trim();
-  if (Buffer.byteLength(`{"message": ${JSON.stringify(text)}, "attachments": []}`) > 64_000) {
+  const envelope = `{"message": ${JSON.stringify(text)}, "attachments": [${headers.join(', ')}]}`;
+  if (Buffer.byteLength(envelope) > 64_000) {
     throw new HttpError(400, `${field} exceeds Core's 64KB message limit`);
   }
   return text;
@@ -198,6 +199,7 @@ export class LoopxService implements LoopxHooks {
   private manager: ThreadManager | null = null;
   private readonly core: URL;
   private readonly sessions: ManagedSessions;
+  private readonly launchUploads: AttachmentStore;
   private readonly cli: LoopxCli;
   /**
    * What each preview was asked for, by proposal. Confirming a preview dispatches exactly this, never what
@@ -228,6 +230,8 @@ export class LoopxService implements LoopxHooks {
     this.states = new GoalStateCache((goalId) => readGoalState(goalId, cli));
     this.core = deps.core ?? coreUrl();
     this.sessions = new ManagedSessions(this.core);
+    // Staging ids are client supplied. They must never resolve to a conversation's files.
+    this.launchUploads = new AttachmentStore(join(deps.dataDir, 'loopx-launch'));
     this.attached = new AttachedSessions(deps, this.bindings);
     this.handoffs = new AgentHandoff(deps, this.bindings, this.core, cli, executor => {
       const matches = this.capabilities(true).filter(row => row.reviewedLaunch?.executorId === executor);
@@ -1056,32 +1060,24 @@ export class LoopxService implements LoopxHooks {
     }
   }
 
-  private assertStagingNotThread(manager: ThreadManager, stagingId: string): void {
-    const getThread = (manager as { getThread?: (id: string) => unknown }).getThread;
-    if (typeof getThread !== 'function') return;
-    let exists = false;
-    try {
-      exists = Boolean(getThread.call(manager, stagingId));
-    } catch {
-      exists = false;
-    }
-    if (exists) throw new HttpError(409, 'staging id collides with an existing thread', { code: 'launch_owner_mismatch' });
+  private parseStagedUploads(raw: unknown): StagedUploads | null {
+    if (raw === undefined || raw === null) return null;
+    const { stagingId, videos } = raw as { stagingId?: unknown; videos?: unknown };
+    const invalid = () => new HttpError(400, 'Invalid stagedUploads', { code: 'launch_owner_mismatch' });
+    if (typeof stagingId !== 'string' || !STAGING_UUID_RE.test(stagingId)
+        || !Array.isArray(videos) || !videos.length || videos.length > MAX_UPLOADS) throw invalid();
+    const videoIds = videos.map(item => {
+      const id = typeof item === 'string' ? item : item?.id;
+      if (typeof id !== 'string' || !STAGING_UUID_RE.test(id)) throw invalid();
+      return id.toLowerCase();
+    });
+    return { stagingId: stagingId.toLowerCase(), videoIds };
   }
 
-  private parseStagedUploads(manager: ThreadManager, raw: unknown): { stagingId: string; videoIds: string[] } | null {
-    if (raw === undefined || raw === null) return null;
-    if (typeof raw !== 'object' || Array.isArray(raw)) {
-      throw new HttpError(400, 'Invalid stagedUploads', { code: 'launch_owner_mismatch' });
-    }
-    const obj = raw as { stagingId?: unknown; videos?: unknown };
-    if (!Array.isArray(obj.videos) || obj.videos.length === 0) return null;
-    if (typeof obj.stagingId !== 'string' || !STAGING_UUID_RE.test(obj.stagingId)) {
-      throw new HttpError(400, 'Invalid stagingId', { code: 'launch_owner_mismatch' });
-    }
-    this.assertStagingNotThread(manager, obj.stagingId);
-    // Validate that every uploaded file/video exists inside this exact staging directory before creating the Goal.
-    manager.attachments.videos(obj.stagingId, obj.videos);
-    return { stagingId: obj.stagingId, videoIds: obj.videos.map((v: any) => (typeof v === 'string' ? v : String(v?.id ?? ''))) };
+  private releaseUploads(staged: StagedUploads | null) {
+    if (!staged) return;
+    try { this.launchUploads.discardUploads(staged.stagingId, staged.videoIds); }
+    catch { console.warn('loopx: could not clean up staged launch uploads'); }
   }
 
   private validateLaunchImages(manager: ThreadManager, rawImages: unknown): Array<{ data: string; mimeType: string; bytes: Buffer; name?: string }> {
@@ -1106,7 +1102,7 @@ export class LoopxService implements LoopxHooks {
     fullObjective: string | undefined,
     explicitText: string,
     checkedImages: Array<{ data: string; mimeType: string; bytes: Buffer; name?: string }>,
-    staged: { stagingId: string; videoIds: string[] } | null,
+    staged: StagedUploads | null,
   ): Promise<ManagedInitialInput | undefined> {
     const trimmedObjective = fullObjective?.trim() ?? '';
     const objectiveNeedsVerbatimDelivery = Boolean(
@@ -1117,13 +1113,13 @@ export class LoopxService implements LoopxHooks {
     let extraNotes = '';
 
     if (staged) {
-      manager.attachments.copyThread(staged.stagingId, threadId);
-      manager.attachments.removeThread(staged.stagingId);
+      await this.launchUploads.copyUploadsTo(staged.stagingId, staged.videoIds, manager.attachments, threadId);
       const storedVideos = manager.attachments.videos(threadId, staged.videoIds);
       extraNotes += manager.attachments.videoNote(threadId, storedVideos);
     }
 
     const nativeAttachments: ManagedInitialAttachment[] = [];
+    const headers: string[] = [];
     if (checkedImages.length > 0) {
       const checkFn = (manager as { checkImages?: (a: string, m: string | null, imgs: unknown[]) => Promise<void> }).checkImages;
       const reads = typeof checkFn !== 'function'
@@ -1142,8 +1138,12 @@ export class LoopxService implements LoopxHooks {
           if (nativeAttachments.length < CORE_NATIVE_IMAGE_MAX_COUNT
               && totalBytes + img.bytes.length <= CORE_NATIVE_IMAGE_MAX_TOTAL_BYTES) {
             totalBytes += img.bytes.length;
+            const name = Array.from((img.name ?? '').trim().replace(/\s+/gu, ' ')).slice(0, 180).join('').trim()
+              || `image-${nativeAttachments.length + 1}`;
+            // Core assigns a 32-character id on receipt.
+            headers.push(`{"id": "${'0'.repeat(32)}", "mime_type": "${img.mimeType}", "name": ${JSON.stringify(name)}, "size": ${img.bytes.length}}`);
             nativeAttachments.push({
-              ...(img.name ? { name: img.name } : {}),
+              name,
               data_url: `data:${img.mimeType};base64,${img.data}`,
             });
           } else {
@@ -1159,7 +1159,7 @@ export class LoopxService implements LoopxHooks {
       }
     }
 
-    const finalText = `${baseText}${extraNotes}`.trim();
+    const finalText = launchText(baseText + extraNotes, 'text', headers);
     if (!finalText && nativeAttachments.length === 0) return undefined;
     return {
       ...(finalText ? { text: finalText } : {}),
@@ -1192,10 +1192,7 @@ export class LoopxService implements LoopxHooks {
       if (!bound.managedLaunch) {
         throw new HttpError(409, 'Goal execution owner changed', { code: 'launch_owner_mismatch' });
       }
-      if (typeof input.stagedUploads?.stagingId === 'string' && STAGING_UUID_RE.test(input.stagedUploads.stagingId)) {
-        this.assertStagingNotThread(manager, input.stagedUploads.stagingId);
-        manager.attachments?.removeThread?.(input.stagedUploads.stagingId);
-      }
+      this.releaseUploads(this.parseStagedUploads(input.stagedUploads));
       const confirmed = await this.confirmLaunch(bound, input, boundReviewedAgent ? bound.goalAgentId : undefined,
         input.continueGoal !== false, input.subscriptionSlot);
       return {
@@ -1209,7 +1206,9 @@ export class LoopxService implements LoopxHooks {
     const { asked, adapter, selected } = await this.launchSettings(proposalId, input);
     const explicitText = launchText(input.text ?? '', 'text');
     const checkedImages = this.validateLaunchImages(manager, input.images);
-    const staged = this.parseStagedUploads(manager, input.stagedUploads);
+    const staged = this.parseStagedUploads(input.stagedUploads);
+    const threadId = randomUUID();
+    let discardFiles = Boolean(staged || checkedImages.length);
     try {
       const { proposal: reviewed } = await loadProposal(proposalId, this.core);
       const params = reviewed.normalized_parameters ?? {};
@@ -1225,13 +1224,13 @@ export class LoopxService implements LoopxHooks {
       if (asked.reviewed || permission === 'full_access') {
         await this.sessions.executor(asked.reviewed?.unrestrictedExecutor, permission === 'full_access');
       }
-      let done = reviewed;
-      if (reviewed.status !== 'applied') {
-        requireWorkspace();
-        await manager.validateThreadModel(asked.agent, selected, !!asked.reviewed);
-        requireWorkspace();
-        done = (await applyProposal(proposalId, this.core)).proposal;
-      }
+      requireWorkspace();
+      await manager.validateThreadModel(asked.agent, selected, !!asked.reviewed);
+      const initialInput = await this.prepareManagedInitialInput(
+        manager, threadId, asked.agent, selected.model ?? null, asked.fullObjective, explicitText, checkedImages, staged,
+      );
+      requireWorkspace();
+      const done = reviewed.status === 'applied' ? reviewed : (await applyProposal(proposalId, this.core)).proposal;
       if (done.status !== 'applied' || done.receipt?.outcome !== 'goal_created') {
         throw new HttpError(409, '核心没有创建这个 Goal（预览可能已过期），请重新预览', { code: 'proposal_not_applied', status: done.status });
       }
@@ -1248,21 +1247,16 @@ export class LoopxService implements LoopxHooks {
       requireWorkspace();
       const thread = await manager.createThread({
         agent: asked.agent, cwd: asked.path, title: String(params.title ?? goalId), ...threadMode(adapter, asked.permission), ...selected,
-      }).catch(() => {
-        // The durable Goal already exists. A changed catalog or directory after
-        // apply must not direct the user to create another Goal.
+        beforePersist: () => {
+          requireWorkspace();
+          // From this point the thread may exist even if the store loses its acknowledgement.
+          // Only a durable binding permits replay, just as after a daemon restart.
+          this.previews.delete(proposalId);
+          discardFiles = false;
+        },
+      }, undefined, undefined, threadId).catch(() => {
         throw new HttpError(409, 'Check the original Goal before retrying', { code: 'managed_launch_unconfirmed', goalId });
       });
-      const initialInput = await this.prepareManagedInitialInput(
-        manager,
-        thread.id,
-        asked.agent,
-        selected.model ?? (thread as { model?: string | null }).model ?? null,
-        asked.fullObjective,
-        explicitText,
-        checkedImages,
-        staged,
-      );
       this.bindings.set(thread.id, {
         goalId,
         goalAgentId: asked.goalAgentId,
@@ -1276,7 +1270,7 @@ export class LoopxService implements LoopxHooks {
         basis: 'workbench',
         source: 'launch',
       });
-      this.previews.delete(proposalId);
+      this.releaseUploads(staged);
       manager.announceLoopx(thread.id);
       // A handover would move the conversation to another agent and leave the Goal's boundary behind.
       manager.autoHandover.setOverride(thread.id, false);
@@ -1292,7 +1286,11 @@ export class LoopxService implements LoopxHooks {
         },
       );
       return asked.managedAgentId ? { ...started, managedAgentId: member } : started;
-    } catch (err) { return this.fail(err); }
+    } catch (err) {
+      return this.fail(err);
+    } finally {
+      if (discardFiles) manager.attachments.removeThread(threadId);
+    }
   }
 
   /**
@@ -2126,8 +2124,7 @@ export class LoopxService implements LoopxHooks {
     if (launchUpload && method === 'POST') {
       if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
       const [, rawStagingId, kind] = launchUpload;
-      const stagingId = rawStagingId!;
-      this.assertStagingNotThread(this.manager, stagingId);
+      const stagingId = rawStagingId!.toLowerCase();
       const maxBytes = kind === 'videos' ? MAX_VIDEO_BYTES : MAX_FILE_BYTES;
       if (Number(req.headers['content-length']) > maxBytes) {
         throw new HttpError(413, kind === 'videos' ? '视频不能超过 100 MB' : '文件不能超过 100 MB');
@@ -2136,8 +2133,8 @@ export class LoopxService implements LoopxHooks {
       try { name = decodeURIComponent(String(req.headers['x-file-name'] ?? '')); }
       catch { throw new HttpError(400, 'invalid file name'); }
       const saved = kind === 'videos'
-        ? await this.manager.attachments.saveVideo(stagingId, req, name)
-        : await this.manager.attachments.saveFile(stagingId, req, name);
+        ? await this.launchUploads.saveVideo(stagingId, req, name)
+        : await this.launchUploads.saveFile(stagingId, req, name);
       send(res, 201, saved);
       return true;
     }

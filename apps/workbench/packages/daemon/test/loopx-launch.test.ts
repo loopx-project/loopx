@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -13,7 +13,6 @@ import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore, imagePathNote } from '../src/attachments.js';
 import { Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
 import { LoopxBindings } from '../src/adapters/loopx/binding.js';
 import { workspaceRef } from '../src/adapters/loopx/core.js';
 import { HttpError } from '../src/errors.js';
@@ -228,7 +227,14 @@ function fakeManager(fail: Manager['fail'] = 'none', activeAgent = 'codex'): Man
   const api = {
     validateThreadModel: async () => {},
     // Slow enough that two confirmations of one proposal overlap here.
-    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => { await new Promise((r) => setTimeout(r, 20)); const t = { id: `t${m.threads.length + 1}`, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent }; m.threads.push(t); return t; },
+    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string; beforePersist?: () => void },
+      _tree?: unknown, _handover?: unknown, id = randomUUID()) => {
+      await new Promise((r) => setTimeout(r, 20));
+      o.beforePersist?.();
+      const thread = { id, cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent };
+      m.threads.push(thread);
+      return thread;
+    },
     startTurn: async (id: string) => {
       if (m.fail === 'before') { m.fail = 'none'; throw new Error('agent offline'); }
       m.turns.push(id);
@@ -273,16 +279,6 @@ function harness(fail: Manager['fail'] = 'none', opts: { dirs?: Workdirs; regist
 }
 
 const launch = { agent: 'codex', objective: 'Ship it' };
-/** Attachment directories are keyed by UUID thread ids, like the real ThreadManager's. */
-function useUuidThreads(manager: ReturnType<typeof fakeManager>) {
-  Object.assign(manager.api as object, {
-    createThread: async (o: { cwd: string; permissionMode?: string; agent?: string }) => {
-      const t = { id: randomUUID(), cwd: o.cwd, permissionMode: o.permissionMode, agent: o.agent };
-      manager.threads.push(t);
-      return t;
-    },
-  });
-}
 const phases = (turnId: string, ...names: string[]) => names.map((phase) => ({ type: 'turn.phase', turnId, data: { phase } }));
 const interrupted = (turnId: string) => ({ type: 'turn.error', turnId, data: { code: 'interrupted' } });
 const rejects = (p: Promise<unknown>, status: number, code?: string) =>
@@ -423,15 +419,111 @@ test('full access is a Workbench choice confirmed against the reviewed Core writ
   assert.deepEqual(turns, []);
 });
 
+const tinyPicture = { data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', name: '图.png' };
+
+async function uploadFile(service: LoopxService, stagingId = randomUUID(), name = 'sample.txt') {
+  const path = `/api/loopx/launch/uploads/${stagingId}/files`;
+  const req = Object.assign(Readable.from([Buffer.from(name)]), {
+    method: 'POST', headers: { 'x-file-name': encodeURIComponent(name) },
+  });
+  let id = '';
+  const res = {
+    setHeader: () => {}, writeHead: (s: number) => { assert.equal(s, 201); return res; },
+    end: (b: string) => { id = JSON.parse(b).id; },
+  };
+  await service.handle(req as never, res as never, path, new URL(path, 'http://127.0.0.1'));
+  assert.ok(id);
+  return { stagingId, videos: [id] };
+}
+
+test('file notes and native image metadata count toward the limit before applying a staged launch', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const stagedUploads = await uploadFile(service);
+    const text = '图'.repeat(21_300);
+    await rejects(service.apply({ proposalId, text, stagedUploads }), 400);
+    assert.equal(applies, before);
+    assert.equal(store.listThreads().length, 0);
+    manager.checkImages = async () => {};
+    await rejects(service.apply({ proposalId, text, images: [tinyPicture] }), 400);
+    assert.equal(applies, before);
+    assert.equal(store.listThreads().length, 0);
+    const done = await service.apply({ proposalId, text: 'Read this', stagedUploads });
+    assert.equal(done.delivery, undefined);
+    const file = manager.attachments.find(done.threadId, stagedUploads.videos[0]!);
+    assert.equal(readFileSync(file!.path, 'utf8'), 'sample.txt');
+    assert.ok(lastSessionCreateBody.initial_input.text.includes(file!.path));
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 1);
+  } finally { store.close(); }
+});
+
+test('an interrupted image capability check keeps the staged file and retry creates one thread', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store, dataDir } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const stagedUploads = await uploadFile(service);
+    const sibling = await uploadFile(service, stagedUploads.stagingId, 'other.txt');
+    const input = { proposalId, images: [tinyPicture], stagedUploads };
+    manager.checkImages = async () => { throw new Error('catalog offline'); };
+    await assert.rejects(service.apply(input), /catalog offline/);
+    assert.equal(store.listThreads().length, 0);
+    assert.equal(applies, before);
+    assert.deepEqual(readdirSync(join(dataDir, 'attachments')), [], 'no abandoned copies');
+    manager.checkImages = async () => {};
+    const done = await service.apply(input);
+    assert.equal((await service.apply(input)).threadId, done.threadId);
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 1);
+    assert.equal(manager.attachments.find(done.threadId, sibling.videos[0]!), null);
+    assert.ok(existsSync(join(dataDir, 'loopx-launch', 'attachments', sibling.stagingId, sibling.videos[0]!, 'other.txt')));
+    assert.deepEqual(store.listThreads().map(t => t.id), [done.threadId]);
+    assert.equal(lastSessionCreateBody.initial_input.attachments[0].name, tinyPicture.name);
+    assert.match(lastSessionCreateBody.initial_input.text, /sample\.txt/);
+  } finally { store.close(); }
+});
+
+test('lost storage acknowledgement cannot create another launch thread or wake a receiver', async () => {
+  receiver = defaultReceiver();
+  const { service, store } = joinHarness();
+  try {
+    const before = applies;
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const create = store.createThread.bind(store);
+    store.createThread = record => { create(record); throw new Error('store acknowledgement lost'); };
+    for (let i = 0; i < 2; i++) await rejects(service.apply({ proposalId }), 409, 'managed_launch_unconfirmed');
+    assert.equal(store.listThreads().length, 1);
+    assert.equal(applies - before, 1);
+    assert.equal(receiver.opens, 0);
+  } finally { store.close(); }
+});
+
+test('staging cannot consume an existing conversation on retry, even with a different UUID case', async () => {
+  receiver = defaultReceiver();
+  const { service, manager, store } = joinHarness();
+  try {
+    const { proposalId } = await service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
+    const done = await service.apply({ proposalId });
+    const file = await manager.attachments.saveFile(done.threadId, Readable.from([Buffer.from('keep')]), 'keep.txt');
+    const stagedUploads = { stagingId: done.threadId.toUpperCase(), videos: [file.id] };
+    await service.apply({ proposalId, stagedUploads });
+    assert.ok(manager.attachments.find(done.threadId, file.id));
+  } finally { store.close(); }
+});
+
 test('launch delivers images natively as initial_input.attachments for vision models, falls back to disk for non-vision/overflow, and adopts staged videos/files', async () => {
   // 1x1 valid PNG
-  const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC';
+  const pngBase64 = tinyPicture.data;
   const fivePictures = Array.from({ length: 5 }, (_, i) => ({ data: pngBase64, mimeType: 'image/png', name: `mock-${i + 1}.png` }));
 
   // 1. Vision model: first 4 images travel natively in initial_input.attachments; 5th image overflows to disk + imagePathNote.
   receiver = defaultReceiver();
   const seeingManager = fakeManager();
-  useUuidThreads(seeingManager);
   Object.assign(seeingManager.api, { checkImages: async () => {} });
   const seeing = harness('none', { manager: seeingManager });
   const p1 = await seeing.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
@@ -446,7 +538,6 @@ test('launch delivers images natively as initial_input.attachments for vision mo
   // 2. Non-vision model: images are saved to AttachmentStore and noted in initial_input.text without native attachments.
   receiver = defaultReceiver();
   const blindManager = fakeManager();
-  useUuidThreads(blindManager);
   Object.assign(blindManager.api, { checkImages: async () => { throw new HttpError(400, 'no vision'); } });
   const blind = harness('none', { manager: blindManager });
   const p2 = await blind.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
@@ -480,7 +571,7 @@ test('launch delivers images natively as initial_input.attachments for vision mo
   assert.equal(handled, true);
   assert.equal(uploadStatus, 201);
   assert.ok(typeof uploadPayload?.id === 'string' && uploadPayload.id.length > 0);
-  const stagingDir = join(seeing.dataDir, 'attachments', stagingId);
+  const stagingDir = join(seeing.dataDir, 'loopx-launch', 'attachments', stagingId);
   assert.equal(existsSync(stagingDir), true);
 
   const p3 = await seeing.service.preview({ ...launch, cwd: granted, permission: 'workspace_auto' });
@@ -654,7 +745,7 @@ function joinHarness(dirs = new Workdirs([root])) {
   const manager = new ThreadManager(store, new Map([['codex', adapter]]), dirs, new AttachmentStore(dataDir));
   manager.loopx = service;
   service.attach(manager);
-  return { service, cli, adapter, manager, store };
+  return { service, cli, adapter, manager, store, dataDir };
 }
 
 test('a newer registry stop blocks both a new join and replay of its receipt', async () => {
