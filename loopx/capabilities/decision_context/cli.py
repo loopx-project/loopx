@@ -6,30 +6,6 @@ from collections.abc import Callable, Collection
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ...control_plane.effect_runtime import (
-    EffectRuntimeRemoteError,
-    EffectRuntimeStartupError,
-)
-from .assembler import DecisionEvidenceRecords
-from .architecture import build_decision_context_architecture_packet
-from .freshness import render_source_freshness_markdown
-from .profile import (
-    expand_decision_context_path,
-    read_bounded_json_object,
-    resolve_decision_context_activation,
-)
-from .private_state import (
-    load_private_pending_decision_settlement,
-    write_private_pending_decision_settlement,
-)
-from .review_settlement import settle_profile_decision_review
-from .runtime import (
-    assemble_profile_decision_evidence,
-    decision_evidence_records_from_mapping,
-    recall_profile_decision_context,
-)
-from .sources import build_decision_source_manifest
-
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
@@ -39,6 +15,8 @@ AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
 def _load_json_mapping(path: str, *, label: str) -> dict[str, object]:
+    from .profile import read_bounded_json_object
+
     return read_bounded_json_object(path, label=label)
 
 
@@ -77,6 +55,8 @@ def _collection_size(value: object) -> int:
 
 
 def _render(payload: dict[str, object]) -> str:
+    from .freshness import render_source_freshness_markdown
+
     capability = payload.get("capability")
     capability_id = (
         capability.get("capability_id")
@@ -356,6 +336,8 @@ def _resolved_profile_path(
     bound: dict[str, object] | None,
     required: bool,
 ) -> Path | None:
+    from .profile import expand_decision_context_path
+
     raw = getattr(args, "profile", None)
     if raw is not None:
         return expand_decision_context_path(raw, label="--profile")
@@ -376,6 +358,21 @@ def _dispatch_decision_context_command(
     runtime_root: Path | None,
     registry_path: Path | None,
 ) -> dict[str, object]:
+    from .architecture import build_decision_context_architecture_packet
+    from .assembler import DecisionEvidenceRecords
+    from .private_state import (
+        load_private_pending_decision_settlement,
+        write_private_pending_decision_settlement,
+    )
+    from .profile import expand_decision_context_path, resolve_decision_context_activation
+    from .review_settlement import settle_profile_decision_review
+    from .runtime import (
+        assemble_profile_decision_evidence,
+        decision_evidence_records_from_mapping,
+        recall_profile_decision_context,
+    )
+    from .sources import build_decision_source_manifest
+
     if args.decision_context_command == "architecture":
         return build_decision_context_architecture_packet()
 
@@ -691,6 +688,11 @@ def handle_decision_context_command(
 ) -> int | None:
     if args.command != "decision-context":
         return None
+    from ...control_plane.effect_runtime import (
+        EffectRuntimeRemoteError,
+        EffectRuntimeStartupError,
+    )
+
     if args.decision_context_command == "hook":
         from .turn_start_hook import (
             handle_decision_context_hook,

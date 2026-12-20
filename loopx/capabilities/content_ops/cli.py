@@ -10,40 +10,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from .item_lifecycle import (
-    apply_content_ops_item_event,
-    build_content_ops_item_packet,
-    build_content_ops_queue_status_packet,
-    render_content_ops_item_packet_markdown,
-    render_content_ops_queue_status_markdown,
-)
-from .layout import (
-    build_layout_plan_packet,
-    build_layout_template_catalog_packet,
-    build_layout_template_packet,
-    check_layout_packet,
-    render_layout_packet_markdown,
-)
-from .reference import content_reference_operation, inspect_reference_materials, write_reference_artifact
-from .media_cli import handle_media_command, register_media_commands
-from .queue_inventory import handle_queue_inventory_command, register_queue_inventory_commands
-from .surface import (
-    build_content_ops_chatview_report_packet,
-    build_content_ops_exploration_plan_packet,
-    build_content_ops_packet_aggregation_packet,
-    build_content_ops_preview_packet,
-    build_content_ops_private_connector_gate_packet,
-    build_content_ops_public_handle_observation_packet,
-    build_content_ops_walkthrough_artifact_packet,
-    render_content_ops_chatview_report_markdown,
-    render_content_ops_exploration_plan_markdown,
-    render_content_ops_packet_aggregation_markdown,
-    render_content_ops_preview_markdown,
-    render_content_ops_private_connector_gate_markdown,
-    render_content_ops_public_handle_observation_markdown,
-    render_content_ops_walkthrough_artifact_markdown,
-)
-
 MAX_INPUT_BYTES = 16 * 1024 * 1024
 
 
@@ -257,6 +223,9 @@ def register_content_ops_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
+    from .media_cli import register_media_commands
+    from .queue_inventory import register_queue_inventory_commands
+
     content_ops_parser = subparsers.add_parser(
         "content-ops",
         help="Render public-safe creator/content operations preview packets.",
@@ -702,6 +671,44 @@ def handle_content_ops_command(
     output_format: FormatSelector,
     print_payload: PrintPayload,
 ) -> int:
+    from .item_lifecycle import (
+        apply_content_ops_item_event,
+        build_content_ops_item_packet,
+        build_content_ops_queue_status_packet,
+        render_content_ops_item_packet_markdown,
+        render_content_ops_queue_status_markdown,
+    )
+    from .layout import (
+        build_layout_plan_packet,
+        build_layout_template_catalog_packet,
+        build_layout_template_packet,
+        check_layout_packet,
+        render_layout_packet_markdown,
+    )
+    from .media_cli import handle_media_command
+    from .queue_inventory import handle_queue_inventory_command
+    from .reference import (
+        content_reference_operation,
+        inspect_reference_materials,
+        write_reference_artifact,
+    )
+    from .surface import (
+        build_content_ops_chatview_report_packet,
+        build_content_ops_exploration_plan_packet,
+        build_content_ops_packet_aggregation_packet,
+        build_content_ops_preview_packet,
+        build_content_ops_private_connector_gate_packet,
+        build_content_ops_public_handle_observation_packet,
+        build_content_ops_walkthrough_artifact_packet,
+        render_content_ops_chatview_report_markdown,
+        render_content_ops_exploration_plan_markdown,
+        render_content_ops_packet_aggregation_markdown,
+        render_content_ops_preview_markdown,
+        render_content_ops_private_connector_gate_markdown,
+        render_content_ops_public_handle_observation_markdown,
+        render_content_ops_walkthrough_artifact_markdown,
+    )
+
     stdin_used = False
 
     def read_json(path_text: str, *, flag: str = "input") -> dict[str, Any]:
