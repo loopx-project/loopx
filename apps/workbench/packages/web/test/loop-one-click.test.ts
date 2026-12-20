@@ -407,14 +407,54 @@ test('a Goal from the composer is reviewed and confirmed at once, with the agent
   await createGoalFromComposer({ api: plain.api, token: 'test-token', launch: composer });
   assert.deepEqual(plain.calls[1].body, { proposalId: `proposal-${composer.objective.length}`, agent: 'draft-agent', permission: 'read_only', executionOwner: 'core_turn' });
 
-  // Videos/files attached in the composer stream into staging first and attach stagedUploads on confirmation.
+  // Videos/files are staged after review and before confirmation.
   const media = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', media.fetch_);
   const videoFile = new File([new Uint8Array([0, 0, 0, 24])], 'demo.mp4', { type: 'video/mp4' });
   await createGoalFromComposer({ api: media.api, token: 'test-token', launch: { ...composer, objective: '长文本描述\n'.repeat(250) }, videos: [videoFile] });
-  assert.match(media.calls[0]!.url, /\/api\/loopx\/launch\/uploads\/[0-9a-f-]+\/videos$/);
-  assert.equal(media.calls[1]!.body?.executionOwner, 'core_turn');
+  assert.match(media.calls[1]!.url, /\/api\/loopx\/launch\/uploads\/[0-9a-f-]+\/videos$/);
+  assert.equal(media.calls[0]!.body?.executionOwner, 'core_turn');
   assert.deepEqual((media.calls[2]!.body?.stagedUploads as { videos?: string[] })?.videos, ['staged-media-1']);
+});
+
+test('a LAN upload works with getRandomValues alone and waits for an accepted preview', async ctx => {
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
+  const getRandomValues = crypto.getRandomValues.bind(crypto);
+  Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues } });
+  ctx.after(() => { Object.defineProperty(globalThis, 'crypto', saved); });
+  const h = core(() => modelReply());
+  ctx.mock.method(globalThis, 'fetch', h.fetch_);
+  const videos = [new File(['sample'], 'sample.txt')];
+  await createGoalFromComposer({ api: h.api, token: 'test-token', launch: composer, videos });
+  assert.match(h.calls[0]!.url, /\/launch\/preview$/);
+  assert.match(h.calls[1]!.url, /\/uploads\/[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}\/files$/);
+  assert.match(h.calls[2]!.url, /\/launch\/apply$/);
+});
+
+test('an interrupted confirmation keeps its proposal and original uploads across uncertain replies', async ctx => {
+  const h = core(() => modelReply());
+  const applied: unknown[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: unknown, init?: RequestInit) => {
+    if (!String(url).endsWith('/launch/apply')) return h.fetch_(url, init);
+    applied.push(JSON.parse(String(init?.body)));
+    if (applied.length === 1) throw new TypeError('Failed to fetch');
+    if (applied.length === 2) return Response.json({ code: 'managed_launch_unconfirmed', error: 'Check the original Goal' }, { status: 409 });
+    if (applied.length === 3) return Response.json({});
+    return Response.json({ goalId: 'goal-test', threadId: 'thread-test', reused: true });
+  });
+  const file = new File(['sample'], 'sample.txt');
+  const request = { api: h.api, token: 'test-token', launch: composer };
+  let retry;
+  for (let i = 0; i < 3; i++) {
+    const failure = await createGoalFromComposer({ ...request, videos: [file], retry }).catch((e: unknown) => e);
+    assert.ok(failure instanceof OneClickError && failure.attempt);
+    retry = failure.attempt;
+  }
+  const { done } = await createGoalFromComposer({ ...request, videos: [file], retry });
+  assert.equal(done.reused, true);
+  assert.equal(h.calls.filter(row => row.url.includes('/launch/uploads/')).length, 1);
+  assert.equal(h.calls.filter(row => row.url.endsWith('/launch/preview')).length, 1);
+  assert.deepEqual(applied, Array(4).fill(applied[0]));
 });
 
 test('a send whose confirmation did not finish keeps its proposal: the next send of the same words confirms that one, so one Goal; edited words or another agent, permission or directory review anew', async context => {

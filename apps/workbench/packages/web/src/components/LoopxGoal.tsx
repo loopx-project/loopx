@@ -303,7 +303,7 @@ export function GoalConfirm({ api, token, agent: draftAgent, agentLabel, cwd: dr
     setCreating(true); setFailure(null);
     let done;
     try {
-      const stagedUploads = videos?.length ? await uploadLaunchFiles(token, videos) : undefined;
+      const stagedUploads = videos?.length ? await uploadLaunchFiles(token, videos, undefined, currentReview.preview) : undefined;
       done = await createConfirmedGoal({
         api,
         token,

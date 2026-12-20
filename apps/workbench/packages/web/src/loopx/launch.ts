@@ -2,6 +2,7 @@ import { knownPermission, type HandoffDestination, type TransferSelection } from
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
+import { randomUuid } from '../random-id';
 import { isSupportedVideo } from '../videos';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 
@@ -267,13 +268,25 @@ export interface StagedLaunchUploads {
   videos: string[];
 }
 
+// A lost confirmation may leave up to a gigabyte staged. Reuse only this review's
+// immutable File objects on this host. Dropping the attempt releases the cache.
+type LaunchReview = Pick<GoalPreview, 'proposalId'>;
+const stagedByReview = new WeakMap<LaunchReview, {
+  host: string | null; files: readonly File[]; uploads: StagedLaunchUploads;
+}>();
+
 export async function uploadLaunchFiles(
   token: string | undefined,
   files: readonly File[],
   signal?: AbortSignal,
+  review?: LaunchReview,
 ): Promise<StagedLaunchUploads | undefined> {
   if (!files.length) return undefined;
-  const stagingId = crypto.randomUUID();
+  const host = getLoopxHostId();
+  const saved = review && stagedByReview.get(review);
+  if (saved && saved.host === host && saved.files.length === files.length
+      && saved.files.every((file, index) => file === files[index])) return saved.uploads;
+  const stagingId = randomUuid();
   const videos = await Promise.all(
     files.map(async (file) => {
       const isVideo = isSupportedVideo(file);
@@ -297,7 +310,9 @@ export async function uploadLaunchFiles(
       return json.id;
     }),
   );
-  return { stagingId, videos };
+  const uploads = { stagingId, videos };
+  if (review) stagedByReview.set(review, { host, files: [...files], uploads });
+  return uploads;
 }
 
 export interface LaunchInput extends ReviewedLaunch { executionOwner?: 'core_turn'; agent: string; cwd: string; permission: GoalPermission; objective: string; title?: string; completion?: string; boundary?: string }
@@ -342,11 +357,10 @@ export async function applyGoal(token: string | undefined, input: ApplyInput) {
     '/api/loopx/launch/apply',
     { ...input, executionOwner: 'core_turn', model: input.model ?? undefined, effort: input.effort ?? undefined },
   );
-  if (input.managedAgentId && done?.managedAgentId !== input.managedAgentId) {
-    throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
-  }
-  if ((input.unrestrictedExecutor || input.subscriptionSlot) && (getLoopxHostId() || typeof done?.threadId !== 'string' || !done.threadId.trim()
-      || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain'))) {
+  if (((input.unrestrictedExecutor || input.subscriptionSlot) && getLoopxHostId())
+      || (input.managedAgentId && done?.managedAgentId !== input.managedAgentId)
+      || typeof done?.threadId !== 'string' || !done.threadId.trim()
+      || typeof done.goalId !== 'string' || !done.goalId.trim() || (done.delivery !== undefined && done.delivery !== 'uncertain')) {
     throw new LoopxError(t('loopx.goal.checkManagedLaunch'), 409, 'managed_launch_unconfirmed');
   }
   return done;

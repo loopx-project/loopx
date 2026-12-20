@@ -138,6 +138,7 @@ export async function confirmGoal(input: {
   token: string | undefined;
   launch: LaunchInput;
   apply: Omit<ApplyInput, 'proposalId'>;
+  videos?: readonly File[];
   schedule: LoopSuggestedSchedule | null;
   /** What wrote the texts, for the notice after a starter's creation; rules when left out. */
   generatedBy?: OneClickAttempt['generatedBy'];
@@ -153,11 +154,14 @@ export async function confirmGoal(input: {
     attempt = { launch: input.launch, proposalId: preview.proposalId, title: preview.title, schedule: input.schedule, generatedBy: input.generatedBy ?? 'rules' };
   }
   input.onAttempt?.(attempt);
+  const stagedUploads = input.apply.stagedUploads
+    ?? (input.videos?.length ? await uploadLaunchFiles(input.token, input.videos, input.signal, attempt) : undefined);
   for (let reviewed = 0; ; reviewed++) {
     try {
       return { attempt, done: await createConfirmedGoal({ api: input.api, token: input.token, title: attempt.title,
         apply: {
           ...input.apply,
+          ...(stagedUploads ? { stagedUploads } : {}),
           ...(attempt.launch.continueGoal === false ? { continueGoal: false } : {}),
           proposalId: attempt.proposalId,
         }, schedule: attempt.schedule }) };
@@ -201,9 +205,8 @@ export async function createGoalFromComposer(input: {
     && input.retry.launch.objective === launch.objective
     ? input.retry
     : undefined;
-  const stagedUploads = input.stagedUploads
-    ?? (input.videos?.length ? await uploadLaunchFiles(input.token, input.videos, input.signal) : undefined);
   return confirmGoal({
+    videos: input.videos,
     api: input.api,
     token: input.token,
     launch,
@@ -218,7 +221,7 @@ export async function createGoalFromComposer(input: {
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort ? { effort: input.effort } : {}),
       ...(input.images?.length ? { images: input.images } : {}),
-      ...(stagedUploads ? { stagedUploads } : {}),
+      ...(input.stagedUploads ? { stagedUploads: input.stagedUploads } : {}),
     },
   });
 }
@@ -229,4 +232,4 @@ export async function createGoalFromComposer(input: {
  */
 const unconfirmed = (error: unknown, attempt?: OneClickAttempt): OneClickError =>
   new OneClickError(error instanceof Error ? error.message : String(error),
-    attempt && !(error instanceof LoopxError && error.status < 500) ? attempt : undefined);
+    attempt && !(error instanceof LoopxError && error.status < 500 && error.code !== 'managed_launch_unconfirmed') ? attempt : undefined);
