@@ -48,7 +48,8 @@ import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer, type SteeringUpdate } from './OriginalConversationComposer';
 import { Popover } from './Popover';
-import { ManagedExecutorHandoff } from './ManagedExecutorHandoff';
+import { permissionLabel } from './HandoffPicker';
+import { ManagedExecutorHandoff, ManagedPermissionButton } from './ManagedExecutorHandoff';
 import { IconChevron, IconCheck, IconCheckCircle } from './icons';
 import { OarSessionStatus } from './OarSessionStatus';
 import { OriginalConversationTask } from './OriginalConversationTask';
@@ -1161,6 +1162,10 @@ function AgentConversations({
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
         steeringImages={view.steeringImages}
+        permissionControl={canManage && active && token && currentRoute?.requiredMode &&
+          <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
+            onPending={setHandoffPending} blocked={controlBusy || !!activeTurn || refreshError}
+            onRead={row => { setObserved(row); select(row); setControl(null); }} />}
         messageReadOnly={control?.messageReadOnly}
         onHistory={messages => {
           setRefreshError(false);
@@ -1301,7 +1306,8 @@ function AgentConversations({
           <div><span>{t('statusPanel.sessionId')}</span><small>{selected.sessionId}</small></div>
           <div><span>{t('loopx.goal.model')}</span>{observed?.modelId ?? selected.modelId ?? t('common.unknown')}</div>
           <div><span>{t('loopx.goal.effort')}</span>{observed?.effort ?? selected.effort ?? t('common.unknown')}</div>
-          <div><span>{t('statusPanel.permission')}</span>{observed?.unrestricted
+          <div><span>{t('statusPanel.permission')}</span>{observed?.executorId === 'codex' && observed.requiredMode
+            ? permissionLabel(observed.requiredMode) : observed?.unrestricted
             ? observed.unrestricted.confirmed && !refreshError ? t('loopx.original.noSandbox') : t('loopx.original.resumeNoSandbox')
             : t('common.unknown')}</div>
           {canManage && <div><span>{t('loopx.original.subscription')}</span>

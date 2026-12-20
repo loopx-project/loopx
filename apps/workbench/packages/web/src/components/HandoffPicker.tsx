@@ -3,6 +3,7 @@ import { t } from '../i18n';
 import {
   fetchManagedSubscriptions, handoffModels, type HandoffDestination, type ManagedLaunchOption,
 } from '../loopx/original-conversations';
+import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import { Popover } from './Popover';
 import { IconAlertTriangle, IconCheck, IconChevron } from './icons';
 
@@ -23,6 +24,7 @@ export function HandoffChoice({ label, items, value, onChange, locked, placehold
 
 export interface HandoffSelection {
   id: string;
+  permission?: PermissionMode;
   choice?: ManagedLaunchOption;
   slot?: string;
 }
@@ -67,10 +69,24 @@ type PickerProps = {
   preferredEffort?: string;
 };
 
+export const permissionLabel = (value: PermissionMode) => t(value === 'read_only' ? 'loopx.switch.read'
+  : value === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
+
+export function LoopPermission({ value, options = modes, onChange, locked }: {
+  value: PermissionMode; options?: readonly PermissionMode[]; onChange: (value: PermissionMode) => void; locked: boolean;
+}) {
+  return <>
+    <Options label={t('statusPanel.permission')} items={options.map(id => ({ id, label: permissionLabel(id) }))}
+      locked={locked} value={value} onChange={id => { const next = options.find(v => v === id); if (next) onChange(next); }} />
+    {value === 'unrestricted_explicit' && <p className="handoff-warning">
+      <IconAlertTriangle size={16} />{t('loopx.switch.fullNote')}</p>}
+    <p className="agent-handoff-note">{t('loopx.switch.taskOnly')}</p>
+  </>;
+}
+
 export function HandoffPermission({ currentPermission, permissionMode, lowersPermission, label, subscriptions }:
   Pick<HandoffDestination, 'currentPermission' | 'permissionMode' | 'lowersPermission' | 'label' | 'subscriptions'>) {
-  const mode = (id: HandoffDestination['permissionMode']) => t(id === 'read_only' ? 'loopx.switch.read'
-    : id === 'workspace_write' ? 'loopx.switch.workspace' : 'loopx.switch.full');
+  const mode = permissionLabel;
   const unchanged = currentPermission === permissionMode;
   return <div className="handoff-permission">
     <div className="agent-handoff-row">
@@ -99,7 +115,9 @@ export function HandoffPicker({ destinations, reader, ...props }: PickerProps & 
     {target && <>
       {target.available ? <TargetModels key={target.id} target={target} {...props} /> :
         <p role="alert">{t(target.supported ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}</p>}
-      {target.available && <HandoffPermission {...target} currentPermission={reader ? 'read_only' : target.currentPermission} />}
+      {target.available && (target.permissions ? <LoopPermission options={target.permissions} locked={locked}
+        value={selection.permission ?? target.permissionMode} onChange={permission => change({ ...selection, permission })} /> :
+        <HandoffPermission {...target} currentPermission={reader ? 'read_only' : target.currentPermission} />)}
     </>}
   </>;
 }

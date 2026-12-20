@@ -1,9 +1,10 @@
 import { HttpError } from '../../errors.js';
+import { permissionRequest, permissions, supportsTurnPrecondition } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
 type Pointer = { source: ManagedAddress; sessionId?: string };
-type Target = { source: ManagedAddress; unrestrictedExecutor?: string; model?: string; effort?: string; subscriptionSlot?: string };
+type Target = { source: ManagedAddress; fullAccess?: boolean; unrestrictedExecutor?: string; model?: string; effort?: string; subscriptionSlot?: string };
 export interface ManagedSession {
   goal_id: string;
   managed_agent_id: string;
@@ -53,7 +54,7 @@ export class ManagedSessions {
     return result;
   }
 
-  async executor(unrestrictedExecutor?: string) {
+  async executor(unrestrictedExecutor?: string, fullAccess = false) {
     const capabilitiesPath = '/api/chat/capabilities';
     if (unrestrictedExecutor !== undefined) {
       const cap = await this.request<{ adapters: Record<string, unknown>[] }>(capabilitiesPath);
@@ -70,6 +71,13 @@ export class ManagedSessions {
     const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>(capabilitiesPath);
     this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
+    if (fullAccess) {
+      const codex = cap.adapters.find(a => a.agent_id === 'codex') as Record<string, unknown> | undefined;
+      if (!codex || !supportsTurnPrecondition(cap.adapters) || codex.managed_handoff_supported !== true
+        || codex.managed_session_supported !== true || !permissions(codex)?.includes('unrestricted_explicit')) {
+        throw new HttpError(400, 'Full access requires a compatible Core', { code: 'managed_launch_unavailable' });
+      }
+    }
     return cap.adapters;
   }
 
@@ -214,6 +222,10 @@ export class ManagedSessions {
       this.require(session.agent_model_id === original.agent_model_id && session.agent_reasoning_effort === original.agent_reasoning_effort
         && session.agent_service_tier === original.agent_service_tier && (activated || session.updated_at === original.updated_at), 'receiver');
     }
+    if (!receiver.unrestrictedExecutor) {
+      this.require((session.managed_permission?.required_mode ?? 'workspace_write')
+        === (receiver.fullAccess ? 'unrestricted_explicit' : 'workspace_write'), 'receiver');
+    }
     if (receiver.unrestrictedExecutor) {
       const row = await this.unrestrictedReceiver(receiver);
       this.require(row.agent_model_id === session.agent_model_id && row.agent_reasoning_effort === session.agent_reasoning_effort
@@ -234,8 +246,22 @@ export class ManagedSessions {
     const { source } = target;
     const list = await this.sessions(source.goalId, source.agentId);
     this.require(list.goal_instance_id === source.goalInstanceId && !list.sessions.length, 'receiver');
-    const created = await this.openReceiver(target);
+    let created = await this.openReceiver(target);
     const sessionId = created.session_id;
+    if (!target.unrestrictedExecutor) {
+      // The reviewed launch overrides the machine default. Do this only on the
+      // returned idle revision, before any wake, with no retry after a lost reply.
+      const mode = target.fullAccess ? 'unrestricted_explicit' : 'workspace_write';
+      const active = created.managed_permission?.required_mode ?? 'workspace_write';
+      if (mode !== active) {
+        this.require(created.updated_at && created.managed_permission, 'receiver');
+        const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
+          permissionRequest(source.goalId, source.goalInstanceId, source.agentId, created.updated_at, mode));
+        this.require(this.matchesReceiver(result.session, sessionId, target)
+          && result.session.managed_permission?.required_mode === mode && result.session.updated_at !== created.updated_at, 'receiver');
+        created = result.session;
+      }
+    }
     const receiver = { ...target, sessionId };
     const session = await this.launchReceiver(receiver);
     opened(sessionId);
@@ -244,7 +270,7 @@ export class ManagedSessions {
     this.require(created.updated_at === session.updated_at && created.agent_model_id === session.agent_model_id
       && created.agent_reasoning_effort === session.agent_reasoning_effort && created.agent_service_tier === session.agent_service_tier, 'receiver');
     const guarded = await this.prepare(receiver);
-    if (target.unrestrictedExecutor) this.require(guarded === true, 'prepare');
+    if (target.unrestrictedExecutor || target.fullAccess) this.require(guarded === true, 'prepare');
     if (guarded) this.require(typeof created.updated_at === 'string' && created.updated_at.trim(), 'receiver');
     // Older Core versions have only readback. Never retry a guarded write without its condition.
     await this.launchReceiver(receiver, session);

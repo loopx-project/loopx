@@ -9,7 +9,7 @@ import { Dialog } from '../src/components/Dialog';
 import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
-  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
@@ -489,4 +489,30 @@ test('contradictory observed permissions require a new read instead of enabling 
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.permissionChanged')));
   assert.equal(ui.root.findAllByType('button').length, 0);
   act(() => ui.unmount());
+});
+
+test('Codex task access requires an idle local revision and a matching receipt for each new mode', async ctx => {
+  const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
+  let receipt: Record<string, unknown> = {};
+  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: receipt }));
+  for (const mode of modes) {
+    const row = { ...source, requiredMode: mode === 'read_only' ? modes[1] : modes[0] };
+    const save = () => changeManagedPermission(row, mode, 'test', signal);
+    receipt = { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      managed_permission: { required_mode: mode, adapter_mode: null } };
+    assert.equal((await save()).requiredMode, mode);
+    const init = (mock.mock.calls.at(-1)!.arguments as unknown as [string, RequestInit])[1];
+    assert.deepEqual(JSON.parse(String(init.body)), { goal_id: 'site', goal_instance_id: 'first',
+      managed_agent_id: 'writer', if_session_updated_at: row.updatedAt, from_executor: 'codex', executor: 'codex',
+      permission_only: true, if_permission_mode: mode, confirm_unrestricted: mode === 'unrestricted_explicit' });
+    receipt = { ...receipt, updated_at: source.updatedAt };
+    await assert.rejects(save());
+    receipt = { ...receipt, updated_at: session.updated_at, managed_permission: undefined };
+    await assert.rejects(save());
+    const count = mock.mock.callCount();
+    await assert.rejects(changeManagedPermission({ ...row, status: 'busy' }, mode, 'test', signal));
+    setLoopxHostId('remote');
+    try { await assert.rejects(save()); } finally { setLoopxHostId(null); }
+    assert.equal(mock.mock.callCount(), count);
+  }
 });

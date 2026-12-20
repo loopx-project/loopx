@@ -507,7 +507,7 @@ export class LoopxService implements LoopxHooks {
         goalAgentId: goalAgent,
         available: goalAgent !== null,
         ...(executorId ? { reviewedLaunch: { ...managedLaunchLimits, executorId } } : {}),
-        ...(this.supportsManaged(agent, goalAgent) ? { managedLaunch: managedLaunchLimits } : {}),
+        ...(this.supportsManaged(agent, goalAgent) ? { managedLaunch: owner ? { ...managedLaunchLimits, fullAccess: true } : managedLaunchLimits } : {}),
         ...(goalAgent === null ? { reason: '该 agent 还不能承载 LoopX Goal' } : {}),
         permissions: LOOPX_PERMISSIONS.map((id) => ({ id, ...(goalAgent ? permissionAvailable(adapter, id) : { ok: false, reason: '该 agent 还不能承载 LoopX Goal' }) }))
           .map(({ id, ok, reason }) => ({ id, available: ok, ...(reason ? { reason } : {}), isDefault: id === 'workspace_auto',
@@ -627,9 +627,7 @@ export class LoopxService implements LoopxHooks {
     if (input.unrestrictedExecutor !== unrestrictedExecutor) throw new HttpError(400, 'Executor consent mismatch', { code: 'launch_owner_mismatch' });
     const reviewed = unrestrictedExecutor ? { unrestrictedExecutor, ...launchSelection(input) } : undefined;
     const isReviewedOar = Boolean(reviewed && unrestrictedExecutor === goalAgentId);
-    const permissionAllowed = isReviewedOar
-      ? permission === 'workspace_auto' || permission === 'full_access'
-      : permission === 'workspace_auto';
+    const permissionAllowed = permission === 'workspace_auto' || (permission === 'full_access' && owner);
     if (managed && ((!isReviewedOar && !this.supportsManaged(input.agent, goalAgentId)) || !permissionAllowed
         || !fitsManagedObjective(objective, completion, boundary))) {
       throw new HttpError(400, 'This Goal needs a Workbench conversation', { code: 'managed_launch_unavailable' });
@@ -644,7 +642,7 @@ export class LoopxService implements LoopxHooks {
       permission: corePermission(permission), operationId, locale: goalLocale(acceptLanguage),
     };
     try {
-      if (managed) await this.sessions.executor(unrestrictedExecutor);
+      if (managed) await this.sessions.executor(unrestrictedExecutor, permission === 'full_access');
       if (reviewed) {
         if (!this.manager) throw new HttpError(503, 'loopx adapter is not attached');
         await this.manager.validateThreadModel(input.agent, reviewed);
@@ -698,6 +696,9 @@ export class LoopxService implements LoopxHooks {
     if (asked.managed !== managed || asked.managedAgentId !== input.managedAgentId) throw new HttpError(409, 'Goal execution owner changed', { code: 'launch_owner_mismatch' });
     const adapter = this.pick(asked.agent, asked.permission).adapter;
     const selected = launchSelection(input);
+    if (managed && asked.permission === 'full_access' && input.permission !== asked.permission) {
+      throw new HttpError(409, 'Confirm the reviewed permission', { code: 'permission_mismatch' });
+    }
     if ((asked.reviewed && (input.agent !== asked.agent || input.permission !== asked.permission))
         || asked.reviewed?.unrestrictedExecutor !== input.unrestrictedExecutor
         || (asked.reviewed && (asked.reviewed.model !== selected.model || asked.reviewed.effort !== selected.effort))) {
@@ -709,7 +710,8 @@ export class LoopxService implements LoopxHooks {
   private async startManaged(threadId: string, source: ManagedAddress, selected: { model?: string; effort?: string; unrestrictedExecutor?: string }) {
     try {
       if (selected.unrestrictedExecutor) await this.sessions.executor(selected.unrestrictedExecutor);
-      const opened = await this.sessions.start({ source, ...selected }, sessionId => {
+      const opened = await this.sessions.start({ source, ...selected,
+        fullAccess: this.bindings.get(threadId)?.permission === 'full_access' }, sessionId => {
         this.bindings.update(threadId, { managedLaunch: { sessionId } });
         this.manager!.announceLoopx(threadId);
       });
@@ -939,6 +941,9 @@ export class LoopxService implements LoopxHooks {
     const bound = known ? this.bindings.get(known) : undefined;
     const boundReviewedAgent = bound?.managedLaunch ? reviewedAgentForGoalAgent(bound.goalAgentId) : undefined;
     const needsOwner = Boolean(this.previews.get(proposalId)?.reviewed || boundReviewedAgent);
+    if (!owner && managed && (bound?.permission ?? this.previews.get(proposalId)?.permission) === 'full_access') {
+      throw new HttpError(403, 'Owner access required');
+    }
     if (!owner && (needsOwner || input.unrestrictedExecutor !== undefined)) throw new HttpError(403, 'Owner access required');
     if (known && bound) {
       const replayAgent = boundReviewedAgent ?? bound.goalAgentId;
@@ -978,7 +983,9 @@ export class LoopxService implements LoopxHooks {
         || params.workspace_ref !== asked.ref || params.permission !== corePermission(permission)) throw new HttpError(409, '这份预览不是这次发起的 Goal');
       const done = reviewed.status === 'applied' ? reviewed : await (async () => {
         if (this.allowedDir(asked.path) !== asked.path) throw new HttpError(409, '预览里的目录已不在允许的工作区范围内', { code: 'workspace_not_granted' });
-        if (asked.reviewed) await this.sessions.executor(asked.reviewed.unrestrictedExecutor);
+        if (asked.reviewed || (managed && permission === 'full_access')) {
+          await this.sessions.executor(asked.reviewed?.unrestrictedExecutor, permission === 'full_access');
+        }
         await manager.validateThreadModel(asked.agent, selected, !!asked.reviewed);
         return (await applyProposal(proposalId, this.core)).proposal;
       })();
