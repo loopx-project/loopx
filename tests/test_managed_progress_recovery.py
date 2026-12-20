@@ -453,8 +453,25 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
         _repair_failed_turn(registry, root, req, original)
         recovered = progress.recovered_progress(store, turn, controller=runtime)
         assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
+        from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
+
+        if loss == "displaced":
+            row = {"local_private_state_mutated": True, "external_writes_performed": False}
+            hook = {"schema_version": "loopx_turn_start_capability_hook_dispatch_v1",
+                    "phase": "turn_start", "results": [row]}
+            marked = {**original, "effects": {**original["effects"], "state_written": True}}
+            def checked(dispatch):
+                return ValidatedTurnReceipt.from_execution(recovered, interrupted={
+                    **marked, "turn_start_capability_hook_dispatch": dispatch,
+                })
+            assert checked(hook).status == "committed"
+            for invalid in (None, {**hook, "uncertain_local_effects": True},
+                            {**hook, "results": [{**row, "local_private_state_mutated": False}]},
+                            {**hook, "results": [{**row, "external_writes_performed": True}]},
+                            {**hook, "results": [{"local_private_state_mutated": True}]}):
+                with pytest.raises(ValueError):
+                    checked(invalid)
         if choices:
-            from loopx.control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
             for rejected in (
                 {"agent_selection": {"host_invoked": True, "todo_id": sibling}},
                 {"agent_selection": {"host_invoked": False, "todo_id": tid}},
