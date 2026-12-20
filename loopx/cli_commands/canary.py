@@ -7,46 +7,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..capabilities.change_quality.receipt import verify_change_quality_receipt
-from ..canary.planner import (
-    build_catalog_canary_coverage_audit,
-    build_catalog_canary_plan,
-    build_catalog_canary_profiles,
-    build_quality_surface_catalog_audit,
-    render_catalog_canary_coverage_audit_markdown,
-    render_catalog_canary_plan_markdown,
-    render_catalog_canary_profiles_markdown,
-    resolve_canary_catalog_path,
-)
-from ..canary.quality_surface_catalog import (
-    render_quality_surface_catalog_audit_markdown,
-)
-from ..canary.premerge import (
-    PREMERGE_TIERS,
-    apply_change_quality_verification,
-    build_premerge_validation_gate,
-    render_premerge_validation_gate_markdown,
-)
-from ..canary.runner import (
-    build_canary_smoke_suite_profiles,
-    build_canary_smoke_suite_run,
-    build_catalog_canary_run,
-    render_canary_smoke_suite_profiles_markdown,
-    render_canary_smoke_suite_run_markdown,
-    render_catalog_canary_run_markdown,
-)
-from ..canary.smoke_health import (
-    build_smoke_fleet_health,
-    render_smoke_fleet_health_markdown,
-)
-from ..control_plane.projects.registry_codec import ProjectRegistryError, load_registry
-from ..paths import resolve_runtime_root
-from .canary_release_qualification import (
-    build_canary_release_qualification_payload,
-    register_canary_release_qualification_command,
-)
-
-
 PrintPayload = Callable[
     [dict[str, Any], str, Callable[[dict[str, Any]], str]],
     None,
@@ -55,12 +15,24 @@ FormatSelector = Callable[..., str]
 AddFormat = Callable[[argparse.ArgumentParser], None]
 
 
+def __getattr__(name: str) -> Any:
+    if name == "build_premerge_validation_gate":
+        from ..canary.premerge import build_premerge_validation_gate
+
+        globals()[name] = build_premerge_validation_gate
+        return build_premerge_validation_gate
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 def _resolve_optional_premerge_runtime_root(
     *,
     registry_path: Path | None,
     runtime_root_arg: str | None,
 ) -> Path | None:
     """Resolve runtime root for optional premerge advisories without failing on broken registries."""
+
+    from ..control_plane.projects.registry_codec import ProjectRegistryError, load_registry
+    from ..paths import resolve_runtime_root
 
     if runtime_root_arg is not None and str(runtime_root_arg) != "":
         try:
@@ -418,6 +390,9 @@ def register_canary_commands(
     subparsers: argparse._SubParsersAction[argparse.ArgumentParser],
     add_subcommand_format: AddFormat,
 ) -> None:
+    from ..canary.premerge import PREMERGE_TIERS
+    from .canary_release_qualification import register_canary_release_qualification_command
+
     canary_parser = subparsers.add_parser(
         "canary",
         help="Plan or run catalog-informed canary profiles and smoke suites.",
@@ -686,6 +661,44 @@ def handle_canary_command(
 ) -> int | None:
     if args.command != "canary":
         return None
+    from ..canary.planner import (
+        build_catalog_canary_coverage_audit,
+        build_catalog_canary_plan,
+        build_catalog_canary_profiles,
+        build_quality_surface_catalog_audit,
+        render_catalog_canary_coverage_audit_markdown,
+        render_catalog_canary_plan_markdown,
+        render_catalog_canary_profiles_markdown,
+        resolve_canary_catalog_path,
+    )
+    from ..canary.premerge import (
+        apply_change_quality_verification,
+        render_premerge_validation_gate_markdown,
+    )
+    from ..canary.quality_surface_catalog import (
+        render_quality_surface_catalog_audit_markdown,
+    )
+    from ..canary.runner import (
+        build_canary_smoke_suite_profiles,
+        build_canary_smoke_suite_run,
+        build_catalog_canary_run,
+        render_canary_smoke_suite_profiles_markdown,
+        render_canary_smoke_suite_run_markdown,
+        render_catalog_canary_run_markdown,
+    )
+    from ..canary.smoke_health import (
+        build_smoke_fleet_health,
+        render_smoke_fleet_health_markdown,
+    )
+    from ..capabilities.change_quality.receipt import verify_change_quality_receipt
+    from ..control_plane.projects.registry_codec import load_registry
+    from ..paths import resolve_runtime_root
+    from .canary_release_qualification import build_canary_release_qualification_payload
+
+    build_premerge_gate = (
+        globals().get("build_premerge_validation_gate")
+        or __getattr__("build_premerge_validation_gate")
+    )
     if args.canary_command == "profiles":
         payload = build_catalog_canary_profiles(catalog_path=args.catalog)
         renderer = render_catalog_canary_profiles_markdown
@@ -814,7 +827,7 @@ def handle_canary_command(
             registry_path=registry_path,
             runtime_root_arg=runtime_root_arg,
         )
-        payload = build_premerge_validation_gate(
+        payload = build_premerge_gate(
             catalog_path=catalog_path,
             changed_files=changed_files,
             base_ref=str(getattr(args, "git_diff_base", "origin/main") or "origin/main"),

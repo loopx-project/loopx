@@ -5,13 +5,6 @@ import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..agent_registry import registered_agent_ids_for_goal
-from ..control_plane.collaboration.inbox import acknowledge
-from ..control_plane.projects.registry_codec import load_project_registry
-from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
-from ..file_lock import lock_timeout_error_fields
-from ..presentation.answer_instruction import collaboration_answer_instruction
-
 if TYPE_CHECKING:
     from ..control_plane.turn_driver.session_context import InboxDelivery
 
@@ -355,6 +348,8 @@ def register_manager_inbox(subparsers, add_format):
 
 
 def _read_guidance(result: dict, *, exact: bool) -> None:
+    from ..presentation.answer_instruction import collaboration_answer_instruction
+
     result["instruction"] += " " + collaboration_answer_instruction()
     if not exact:
         result["followthrough"] += (
@@ -408,6 +403,12 @@ def _native_opening(args, registry_path, runtime_root, *, session, confirmation,
 
 
 def handle_manager_inbox(args, registry_path, runtime_root):
+    from ..agent_registry import registered_agent_ids_for_goal
+    from ..control_plane.collaboration.inbox import acknowledge
+    from ..control_plane.collaboration.peers import InboxReadResponseAmbiguous
+    from ..control_plane.projects.registry_codec import load_project_registry
+    from ..file_lock import lock_timeout_error_fields
+
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
         context_directory = getattr(args, "codex_context_dir", None)
