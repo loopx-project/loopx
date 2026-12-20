@@ -655,6 +655,18 @@ const truth = (v: unknown): boolean => Array.isArray(v) ? !!v.length : summaryOb
 const get = (v: JsonObject, k: string, fallback: unknown = null): unknown => Object.hasOwn(v, k) ? v[k] : fallback;
 const summaryRows = (v: unknown): JsonObject[] => Array.isArray(v) ? v.filter(summaryObject) : [];
 
+const SUCCESSION_WARNING_FIELDS = [
+  "schema_version", "todo_id", "role", "status", "priority", "title", "archive_state", "source_section",
+  "task_class", "action_kind", "task_domain", "task_repository", "continuation_policy",
+  "required_capabilities", "target_capabilities", "decision_scope", "required_decision_scopes", "claimed_by",
+  "blocks_agent", "excluded_agents", "unblocks_todo_id", "resume_when", "resume_monitor_generation",
+  "resume_condition", "resume_ready", "no_followup", "successor_todo_ids", "target_key", "cadence", "next_due_at",
+  "expires_at", "last_checked_at", "result_hash", "consecutive_no_change", "material_change",
+  "material_change_generation", "material_change_scope", "material_change_scope_generations",
+  "max_no_change_before_replan", "route_continuation_replan_required",
+  "route_continuation_reason", "route_id", "route_key", "completed_at", "updated_at", "superseded_by",
+  "completion_continuation", "completion_recovery", "completion_turn_key", "done", "succession_tracked", "recommended_action",
+] as const;
 /** Materialize facts from the complete source, preserving lane/ordinal lineage.
  * This is the same quota owner, not another Todo eligibility or authority rule. */
 export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null): JsonObject {
@@ -864,18 +876,41 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     summary.other_agent_bound_user_action_open_count = lane("other_agent_bound_user_action_items").length;
     summary.other_agent_bound_user_action_items = display(lane("other_agent_bound_user_action_items").slice(0, 16));
   }
-  function encode(value: any, path: Path): any {
-    if (value && typeof value === "object" && integers.has(value)) {
-      integerCopies.push({value: integers.get(value)!, target: path}); return null;
+  const pathStack: Path = [];
+  function encode(value: any): any {
+    if (value === null || typeof value !== "object") return value;
+    const intVal = integers.get(value);
+    if (intVal !== undefined) {
+      integerCopies.push({value: intVal, target: pathStack.slice()});
+      return null;
     }
-    if (value && typeof value === "object" && refs.has(value)) {
-      copies.push({source: refs.get(value)!, target: path}); return null;
+    const refPath = refs.get(value);
+    if (refPath !== undefined) {
+      copies.push({source: refPath, target: pathStack.slice()});
+      return null;
     }
-    if (Array.isArray(value)) return value.map((row, i) => encode(row, [...path, i]));
-    if (summaryObject(value)) return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, encode(child, [...path, key])]));
+    if (Array.isArray(value)) {
+      const len = value.length;
+      const out = Array(len);
+      for (let i = 0; i < len; i += 1) {
+        pathStack.push(i);
+        out[i] = encode(value[i]);
+        pathStack.pop();
+      }
+      return out;
+    }
+    if (summaryObject(value)) {
+      const out: JsonObject = {};
+      for (const key of Object.keys(value)) {
+        pathStack.push(key);
+        out[key] = encode(value[key]);
+        pathStack.pop();
+      }
+      return out;
+    }
     return value;
   }
-  return {schema_version: "todo_quota_summary_wire_v1", summary: encode(summary, []), source_copies: copies, integer_copies: integerCopies};
+  return {schema_version: "todo_quota_summary_wire_v1", summary: encode(summary), source_copies: copies, integer_copies: integerCopies};
 }
 
 function successionWarning(value: JsonObject, ref: (path: Path) => JsonObject,
@@ -888,18 +923,10 @@ function successionWarning(value: JsonObject, ref: (path: Path) => JsonObject,
     const path: Path = key === "todo_succession_warning" ? [key, "items", index] : [key, index];
     const copy = (name: string) => Object.hasOwn(row, name) ? ref([...path, name]) : null;
     const projected: JsonObject = {index: copy("index"), text: copy("text")};
-    for (const name of [
-      "schema_version", "todo_id", "role", "status", "priority", "title", "archive_state", "source_section",
-      "task_class", "action_kind", "task_domain", "task_repository", "continuation_policy",
-      "required_capabilities", "target_capabilities", "decision_scope", "required_decision_scopes", "claimed_by",
-      "blocks_agent", "excluded_agents", "unblocks_todo_id", "resume_when", "resume_monitor_generation",
-      "resume_condition", "resume_ready", "no_followup", "successor_todo_ids", "target_key", "cadence", "next_due_at",
-      "expires_at", "last_checked_at", "result_hash", "consecutive_no_change", "material_change",
-      "material_change_generation", "material_change_scope", "material_change_scope_generations",
-      "max_no_change_before_replan", "route_continuation_replan_required",
-      "route_continuation_reason", "route_id", "route_key", "completed_at", "updated_at", "superseded_by",
-      "completion_continuation", "completion_recovery", "completion_turn_key", "done", "succession_tracked", "recommended_action",
-    ]) if (row[name] != null) projected[name] = copy(name);
+    for (let i = 0; i < SUCCESSION_WARNING_FIELDS.length; i += 1) {
+      const name = SUCCESSION_WARNING_FIELDS[i]!;
+      if (row[name] != null) projected[name] = copy(name);
+    }
     for (const [name, normalized] of [
       ["decision_scope", readScope(row.decision_scope)], ["required_decision_scopes", readScopes(row.required_decision_scopes)]] as const) {
       if (normalized && (!Array.isArray(normalized) || normalized.length)) projected[name] = normalized;
