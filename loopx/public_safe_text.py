@@ -557,22 +557,129 @@ def _build_remote_location_surface_pattern() -> re.Pattern[str]:
     return re.compile(r"(?i)\b(?:https?|file|s3|gs|tos|hdfs)://")
 
 
+_SECRET_LIKE_PRIVATE_KEY_SOURCE = (
+    r"-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?"
+    r"(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)"
+)
+_SECRET_LIKE_CORE_PREFIX_SOURCE = (
+    r"\bbearer\s+[a-z0-9._~+/=-]{16,}"
+)
+_SECRET_LIKE_CORE_MIDDLE_SOURCE = (
+    r"\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
+    r"\b(?:ak|sk)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
+    r"(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|"
+    + PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE
+    + r"|"
+    r"\b(?:access|refresh)[_-]?token[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}|"
+    r"\b(?:password|secret)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}"
+)
+_SECRET_LIKE_CORE_SUFFIX_SOURCE = (
+    r"\btoken[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}"
+)
+
+
+def _build_secret_like_url_userinfo_pattern() -> re.Pattern[str]:
+    return re.compile(r"(?i)" + _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE)
+
+
+def _build_secret_like_private_key_pattern() -> re.Pattern[str]:
+    return re.compile(r"(?i)" + _SECRET_LIKE_PRIVATE_KEY_SOURCE)
+
+
+def _build_secret_like_core_pattern() -> re.Pattern[str]:
+    return re.compile(
+        r"(?i)(?:"
+        + _SECRET_LIKE_CORE_PREFIX_SOURCE
+        + r"|"
+        + _SECRET_LIKE_CORE_MIDDLE_SOURCE
+        + r"|"
+        + _SECRET_LIKE_CORE_SUFFIX_SOURCE
+        + r")"
+    )
+
+
 def _build_secret_like_surface_pattern() -> re.Pattern[str]:
     return re.compile(
-        r"(?i)(?:\bbearer\s+[a-z0-9._~+/=-]{16,}|"
+        r"(?i)(?:"
+        + _SECRET_LIKE_CORE_PREFIX_SOURCE
+        + r"|"
         + _URL_USERINFO_CREDENTIAL_PATTERN_SOURCE
         + r"|"
-        r"\b(?:(?:aws[_-]?)?secret[_-]?access[_-]?key|(?:access|api|secret)[_-]?key)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
-        r"\b(?:ak|sk)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]+|"
-        r"(?<![a-z0-9_])(?:ak|sk)[-_=:][a-z0-9_=-]{10,}|"
-        + PROVIDER_TOKEN_SHAPE_PATTERN_SOURCE
+        + _SECRET_LIKE_CORE_MIDDLE_SOURCE
         + r"|"
-        r"\b(?:access|refresh)[_-]?token[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}|"
-        r"\b(?:password|secret)[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,}|"
-        r"-{3,}\s*BEGIN (?:[A-Z]+ )?PRIVATE KEY[\s\S]*?"
-        r"(?:-{3,}\s*END (?:[A-Z]+ )?PRIVATE KEY-{3,}|$)|"
-        r"\btoken[\"']?\s*[=:]\s*[\"']?[^\s`'\"<>]{12,})"
+        + _SECRET_LIKE_PRIVATE_KEY_SOURCE
+        + r"|"
+        + _SECRET_LIKE_CORE_SUFFIX_SOURCE
+        + r")"
     )
+
+
+_SECRET_LIKE_ASSIGN_SUBSTRINGS = (
+    "key",
+    "token",
+    "password",
+    "secret",
+    "ak",
+    "sk",
+)
+_SECRET_LIKE_TOKEN_SUBSTRINGS = (
+    "bearer",
+    "ak-",
+    "ak_",
+    "sk-",
+    "sk_",
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "ghr_",
+    "github_pat_",
+    "akia",
+    "asia",
+    "xoxb-",
+    "xoxa-",
+    "xoxp-",
+    "xoxr-",
+    "xoxs-",
+    "aiza",
+    "rk_",
+    "npm_",
+    "pypi-",
+    "eyj",
+)
+
+
+def has_secret_like_surface(value: str) -> bool:
+    """Fast exact predicate equivalent to ``bool(SECRET_LIKE_SURFACE_PATTERN.search(value))``."""
+    if len(value) < 4:
+        return False
+    if not value.isascii() and (
+        "\u0130" in value
+        or "\u0131" in value
+        or "\u017f" in value
+        or "\u212a" in value
+    ):
+        return _lazy("SECRET_LIKE_SURFACE_PATTERN").search(value) is not None
+    has_assign = ("=" in value) or (":" in value)
+    if (
+        has_assign
+        and "://" in value
+        and "@" in value
+        and _lazy("_SECRET_LIKE_URL_USERINFO_PATTERN").search(value)
+    ):
+        return True
+    if "---" in value and _lazy("_SECRET_LIKE_PRIVATE_KEY_PATTERN").search(value):
+        return True
+    lowered = value.lower()
+    if has_assign:
+        for token in _SECRET_LIKE_ASSIGN_SUBSTRINGS:
+            if token in lowered:
+                return _lazy("_SECRET_LIKE_CORE_PATTERN").search(value) is not None
+    if len(value) >= 13:
+        for token in _SECRET_LIKE_TOKEN_SUBSTRINGS:
+            if token in lowered:
+                return _lazy("_SECRET_LIKE_CORE_PATTERN").search(value) is not None
+    return False
 
 # Shared identifier shapes stay here with the sibling public-safe text shapes.
 # They express syntax only: each consuming contract retains its own field names,
@@ -811,6 +918,8 @@ def find_public_safe_local_path(value: str | None) -> re.Pattern[str] | None:
 
     if not value:
         return None
+    if "/" not in value and "\\" not in value:
+        return None
     masked = mask_http_url_paths(value)
     for pattern in _lazy("PUBLIC_SAFE_LOCAL_PATH_PATTERNS"):
         if pattern.search(masked):
@@ -926,6 +1035,9 @@ _LAZY_BUILDERS: dict[str, Callable[[], Any]] = {
     "PRESENTATION_PUBLIC_BOUNDARY_PATTERNS": _build_presentation_public_boundary_patterns,
     "REMOTE_LOCATION_SURFACE_PATTERN": _build_remote_location_surface_pattern,
     "SECRET_LIKE_SURFACE_PATTERN": _build_secret_like_surface_pattern,
+    "_SECRET_LIKE_URL_USERINFO_PATTERN": _build_secret_like_url_userinfo_pattern,
+    "_SECRET_LIKE_PRIVATE_KEY_PATTERN": _build_secret_like_private_key_pattern,
+    "_SECRET_LIKE_CORE_PATTERN": _build_secret_like_core_pattern,
     "_CATEGORIZED_PRIVATE_TEXT_PATTERNS": _build_categorized_private_text_patterns,
     "PRIVATE_TEXT_PATTERNS": _build_private_text_patterns,
     "_SHAPE_DETECTORS": _build_shape_detectors,
