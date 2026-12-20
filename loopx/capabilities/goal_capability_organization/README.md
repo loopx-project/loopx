@@ -84,7 +84,11 @@ reference format. The digest has 64 lowercase hexadecimal characters after
 | No feedback | Preserve the existing trial proposal behavior |
 | Malformed feedback | Isolate optional advice failure; a fresh owner observation can recover it |
 
-A later independent candidate without feedback remains eligible. An enabled
+Within one request, a catalog row and a feedback row can describe the same
+trial. The planner computes each eligible row's current basis digest. A row
+with feedback takes precedence over copies without feedback in either order.
+Changing the revision or any owner reference gives the trial a distinct basis.
+An independent candidate without feedback remains eligible. An enabled
 direct candidate wins before feedback validation; off skips feedback entirely.
 The digest identifies declarations. Original admission and effect review
 remain required. Records, retirement and rollback stay with their existing owners.

@@ -132,6 +132,9 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     assert facts["reason_code"] == "prior_trial_failed"
     assert facts["recommendation"] == "continue_current_work"
     assert facts["outcome_ref"] == "owner/outcome-v1"
+    # A catalog row can arrive alongside the same owner's later observation.
+    for rows in [(candidate, failed), (failed, candidate)]:
+        assert contribution(observe(*rows))["facts"] == facts
     assert contribution(observe({**failed, "configuration_ref": "owner/config-v2"}))["facts"]["reason_code"] == "trial_feedback_stale"
     success = {**candidate, "trial_feedback": {**failed["trial_feedback"], "status": "succeeded"}}
     assert contribution(observe(success))["facts"]["recommendation"] == "inspect_trial_outcome"
@@ -139,6 +142,7 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     independent = contribution(observe(failed, fresh))["facts"]
     assert independent["recommendation"] == "propose_reversible_trial"
     assert independent["trial_basis_digest"] != first["trial_basis_digest"]
+    assert contribution(observe(candidate, failed, fresh))["facts"] == independent
     # Invalid feedback only loses this optional contribution. A fresh original
     # owner read can recover it; neither call changes the registry or admission.
     broken = {**failed, "trial_feedback": {**failed["trial_feedback"], "status": "accepted"}}
