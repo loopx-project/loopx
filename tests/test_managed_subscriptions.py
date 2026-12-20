@@ -2,6 +2,7 @@
 import http.client
 import json
 import threading
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -101,8 +102,9 @@ def test_conditional_member_launch_across_controllers(steward, tmp_path, monkeyp
         handler = ChatRequestHandler.__new__(ChatRequestHandler)
         handler.server = SimpleNamespace(registry_path=runtime.registry_path, chat_store=store,
                                          selected_goal_id=actor["goal_id"], runtime_controller=controller)
-        handler.headers = {}
-        handler._read_json = lambda: body
+        data = json.dumps(body).encode()
+        handler.headers = {"Content-Length": str(len(data))}
+        handler.rfile = BytesIO(data)
         replies = []
         handler._send_json = lambda payload, status=200: replies.append((status, payload))
         handler._create_session()
