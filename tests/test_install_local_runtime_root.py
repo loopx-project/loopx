@@ -349,6 +349,11 @@ def test_install_local_installs_antigravity_skills_by_default_and_respects_expli
     release = Path(base_env["LOOPX_RELEASES_DIR"]) / "antigravity-default-skills"
     card = Path("packages/loopx-lark/src/card-templates.ts")
     assert (release / card).read_bytes() == (REPO_ROOT / card).read_bytes()
+    vendor_dir = REPO_ROOT / "packages/loopx-lark/src/vendor/agent-lark-ui"
+    assert (release / "packages/loopx-lark/src/vendor/agent-lark-ui/index.mjs").is_file()
+    for asset in vendor_dir.iterdir():
+        if asset.is_file():
+            assert (release / asset.relative_to(REPO_ROOT)).read_bytes() == asset.read_bytes()
     agy_skills = home / ".gemini" / "config" / "skills"
     assert (agy_skills / "loopx" / "SKILL.md").is_file()
     assert (agy_skills / "loopx-project" / "SKILL.md").is_file()

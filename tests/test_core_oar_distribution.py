@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -13,6 +14,15 @@ import zipfile
 import pytest
 
 from tests.test_core_distribution import _prepare_module
+
+ROOT = Path(__file__).resolve().parents[1]
+LARK_VENDOR_FILES = (
+    "hitl-card.mjs",
+    "index.d.mts",
+    "index.mjs",
+    "package.json",
+    "table-card.mjs",
+)
 
 
 def test_core_wheel_installs_oar_and_rebuilds_offline(tmp_path, monkeypatch):
@@ -34,12 +44,20 @@ def test_core_wheel_installs_oar_and_rebuilds_offline(tmp_path, monkeypatch):
     build(source, dist)
     artifact = next(dist.glob("*.whl"))
     prefix = "loopx/control_plane/oar/"
+    vendor_prefix = "loopx/packages/loopx-lark/src/vendor/agent-lark-ui/"
+    vendor_assets = {
+        f"{vendor_prefix}{name}": (
+            ROOT / "packages/loopx-lark/src/vendor/agent-lark-ui" / name
+        ).read_bytes()
+        for name in LARK_VENDOR_FILES
+    }
     with zipfile.ZipFile(artifact) as wheel:
         assert prefix + "node_modules/@botiverse/oar/LICENSE" in wheel.namelist()
         assert prefix + "node_modules/@botiverse/oar/assets/brands/NOTICE.md" in wheel.namelist()
         manifest = json.loads(wheel.read(prefix + "npm-runtime-manifest.json"))
         assert manifest["packages"]["node_modules/@botiverse/oar"] == "0.145.0"
         assert not any(name.endswith(".node") for name in wheel.namelist())
+        assert {name: wheel.read(name) for name in vendor_assets} == vendor_assets
         bundled = {name: wheel.read(name) for name in wheel.namelist() if name.startswith(prefix)}
     assert not (source / prefix / "node_modules").exists()
 
@@ -81,6 +99,18 @@ createInterface({ input: process.stdin }).on("line", line => {
     environment = {key: value for key, value in os.environ.items() if key not in {"PYTHONPATH", "NODE_PATH"}}
     environment["OAR_CODEX_BIN"] = str(executable)
     environment["CODEX_HOME"] = str(tmp_path / "codex-home")
+    lark_provider = installed / (
+        "Scripts/loopx-lark-provider.exe" if os.name == "nt" else "bin/loopx-lark-provider"
+    )
+    provider_doctor = subprocess.run(
+        [str(lark_provider), "--doctor"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert provider_doctor.returncode == 0, provider_doctor.stdout + provider_doctor.stderr
     result = subprocess.run([str(python), "-I", "-c", '''
 import importlib.metadata as metadata
 from pathlib import Path
@@ -122,6 +152,7 @@ finally:
     build(rebuilt_source, tmp_path / "rebuilt")
     with zipfile.ZipFile(next((tmp_path / "rebuilt").glob("*.whl"))) as wheel:
         assert {name: wheel.read(name) for name in wheel.namelist() if name.startswith(prefix)} == bundled
+        assert {name: wheel.read(name) for name in vendor_assets} == vendor_assets
     lock = rebuilt_source / "package-lock.json"
     lock.write_bytes(lock.read_bytes() + b"\n")
     rejected = build(rebuilt_source, tmp_path / "rejected", success=False)

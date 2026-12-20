@@ -901,8 +901,8 @@ reserve_release_id
 update_stage copy
 copy_path "$repo_root/loopx" "$release_tmp/loopx"
 if [[ -f "$repo_root/loopx/extensions/lark/extension.toml" ]]; then
-  mkdir -p "$release_tmp/packages/loopx-lark/src"
-  cp "$repo_root"/packages/loopx-lark/src/*.ts "$release_tmp/packages/loopx-lark/src/"
+  mkdir -p "$release_tmp/packages/loopx-lark"
+  copy_path "$repo_root/packages/loopx-lark/src" "$release_tmp/packages/loopx-lark/src"
 fi
 copy_path "$repo_root/scripts" "$release_tmp/scripts"
 copy_path "$repo_root/skills" "$release_tmp/skills"

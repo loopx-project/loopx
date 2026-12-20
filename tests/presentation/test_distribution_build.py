@@ -511,3 +511,37 @@ def test_editable_build_does_not_require_assets_or_clear_outputs(checkout):
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert marker.read_bytes() == b"preserve editable output"
+
+
+def test_wheel_and_sdist_package_vendored_agent_lark_ui_assets(checkout, tmp_path):
+    extension = checkout / "loopx/extensions/lark/extension.toml"
+    extension.parent.mkdir(parents=True, exist_ok=True)
+    extension.write_text('id = "loopx-lark"\n', encoding="utf-8")
+    lark = Path("packages/loopx-lark/src")
+    shutil.copytree(ROOT / lark, checkout / lark)
+    shutil.copyfile(ROOT / "MANIFEST.in", checkout / "MANIFEST.in")
+    (checkout / "package.json").write_text('{"name":"fixture"}\n', encoding="utf-8")
+    (checkout / "package-lock.json").write_text('{"lockfileVersion":3}\n', encoding="utf-8")
+    vendor_files = (
+        "hitl-card.mjs",
+        "index.d.mts",
+        "index.mjs",
+        "package.json",
+        "table-card.mjs",
+    )
+
+    packaged = wheel(checkout, tmp_path / "vendor-wheel")
+    for name in vendor_files:
+        relative = Path("packages/loopx-lark/src/vendor/agent-lark-ui") / name
+        assert f"loopx/{relative.as_posix()}" in packaged, f"wheel omitted {name}"
+        assert packaged[f"loopx/{relative.as_posix()}"] == (ROOT / relative).read_bytes()
+
+    source_output = tmp_path / "vendor-sdist"
+    result = run_setup(checkout, "sdist", "--dist-dir", str(source_output))
+    assert result.returncode == 0, result.stdout + result.stderr
+    with tarfile.open(next(source_output.glob("*.tar.gz"))) as archive:
+        names = set(archive.getnames())
+    root = next(name for name in names if name).split("/", 1)[0]
+    for name in vendor_files:
+        relative = f"packages/loopx-lark/src/vendor/agent-lark-ui/{name}"
+        assert f"{root}/{relative}" in names, f"sdist omitted {name}"
