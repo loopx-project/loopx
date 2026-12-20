@@ -190,7 +190,8 @@ export interface ManagerAdapter {
   unavailableReason: string | null;
   executable: string | null;
   environmentVariable?: string | null;
-  /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
+  /** Missing on older Cores. Absence never justifies a machine profile change. */
+  trustedOwnerStewardSupported?: boolean;
   managedGoalOnly?: boolean;
 }
 
@@ -198,9 +199,9 @@ export interface ManagerAdapter {
 export function managerAdapterBlock(adapter: ManagerAdapter):
   { kind: 'managedGoalOnly' } | { kind: 'notInstalled'; executable: string } | { kind: 'needEnv'; variable: string } | { kind: 'unavailable' } | null {
   if (adapter.available) return null;
-  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
   if (adapter.unavailableReason === 'executable_not_found') return { kind: 'notInstalled', executable: adapter.executable ?? '' };
   if (adapter.unavailableReason === 'api_key_not_set') return { kind: 'needEnv', variable: adapter.environmentVariable ?? '' };
+  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
   return { kind: 'unavailable' };
 }
 
@@ -216,7 +217,39 @@ export interface ManagerCapabilities {
   availableAlternatives: ManagerAdapter[];
 }
 
-export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
+export function requiresRestrictedProfile(profile: ManagerCapabilities['runtimeProfile'], adapter?: ManagerAdapter): boolean {
+  return profile === 'trusted_owner' && adapter?.available === true && adapter.trustedOwnerStewardSupported === false;
+}
+
+export function managerRuntimeProfile(manager: unknown): ManagerCapabilities['runtimeProfile'] {
+  const profile = objectRow(objectRow(manager).runtime).runtime_profile;
+  return profile === 'trusted_owner' || profile === 'restricted' ? profile : null;
+}
+
+/** Ordinary Chat readiness and Steward readiness have different audiences. */
+export function parseChatAdapters(rows: unknown, profile: ManagerCapabilities['runtimeProfile']): ManagerAdapter[] {
+  const adapters: ManagerAdapter[] = [];
+  for (const item of Array.isArray(rows) ? rows : []) {
+    if (typeof item !== 'object' || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const agentId = typeof row.agent_id === 'string' ? row.agent_id : '';
+    if (!agentId) continue;
+    const supported = row.trusted_owner_steward_supported;
+    const stewardReady = profile === 'trusted_owner' && row.source === 'builtin_oar'
+      && supported === true && row.steward_available === true;
+    adapters.push({
+      agentId,
+      displayName: typeof row.display_name === 'string' && row.display_name ? row.display_name : agentId,
+      available: row.available === true || stewardReady,
+      trustedOwnerStewardSupported: typeof supported === 'boolean' ? supported : undefined,
+      unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
+      executable: typeof row.executable === 'string' ? row.executable : null,
+      environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
+      managedGoalOnly: row.source === 'builtin_oar' && !stewardReady,
+    });
+  }
+  return adapters;
+}
 
 export interface StewardHostContainerEnv {
   search?: string;
@@ -390,10 +423,9 @@ export async function readManagerCapabilities(
       headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
       signal,
     });
-    const manager = typeof raw.manager === 'object' && raw.manager !== null ? raw.manager as Record<string, unknown> : {};
-    const runtime = typeof manager.runtime === 'object' && manager.runtime !== null ? manager.runtime as Record<string, unknown> : {};
-    const binding = typeof manager.channel_binding === 'object' && manager.channel_binding !== null ? manager.channel_binding as Record<string, unknown> : {};
-    const runtimeProfile = runtime.runtime_profile === 'trusted_owner' || runtime.runtime_profile === 'restricted' ? runtime.runtime_profile : null;
+    const manager = objectRow(raw.manager);
+    const binding = objectRow(manager.channel_binding);
+    const runtimeProfile = managerRuntimeProfile(manager);
     const selectionPolicy = binding.selection_policy === 'preferred' || binding.selection_policy === 'pinned' || binding.selection_policy === 'flexible'
       ? binding.selection_policy : null;
     const endpointSource = typeof binding.executor_endpoint_source === 'string' && binding.executor_endpoint_source
@@ -403,22 +435,7 @@ export async function readManagerCapabilities(
     const selectedAgentId = typeof binding.executor_endpoint === 'string' && binding.executor_endpoint ? binding.executor_endpoint : (failedAgentId ?? null);
     const eligibleEndpoints = Array.isArray(binding.eligible_endpoints)
       ? binding.eligible_endpoints.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
-    const adapters: ManagerAdapter[] = [];
-    for (const item of Array.isArray(raw.adapters) ? raw.adapters : []) {
-      if (typeof item !== 'object' || item === null) continue;
-      const row = item as Record<string, unknown>;
-      const agentId = typeof row.agent_id === 'string' ? row.agent_id : '';
-      if (!agentId) continue;
-      adapters.push({
-        agentId,
-        displayName: typeof row.display_name === 'string' && row.display_name ? row.display_name : agentId,
-        available: row.available === true,
-        unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
-        executable: typeof row.executable === 'string' ? row.executable : null,
-        environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
-        managedGoalOnly: row.source === 'builtin_oar',
-      });
-    }
+    const adapters = parseChatAdapters(raw.adapters, runtimeProfile);
     const excluded = failedAgentId ?? selectedAgentId;
     const availableAlternatives = selectionPolicy === 'pinned'
       ? []
@@ -488,11 +505,10 @@ export async function switchManagerAgent(
   signal?: AbortSignal,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   await requireLocalSteward(token, signal);
-  const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
 
-  // Read-only adapters (Claude Code, Kiro CLI, DSH, API endpoints) require the restricted manager runtime profile.
-  if (!TRUSTED_OWNER_ENDPOINTS.has(agentId) && priorProfile === 'trusted_owner') {
+  const selected = capabilities?.availableAlternatives.find(row => row.agentId === agentId);
+  if (requiresRestrictedProfile(capabilities?.runtimeProfile ?? null, selected)) {
     const result = await applyMachineNamespace(token, 'manager_runtime', {
       schema_version: 'manager_runtime_profile_v0',
       runtime_profile: 'restricted',
