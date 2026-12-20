@@ -1,4 +1,4 @@
-import type { HandoffDestination, TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { knownPermission, type HandoffDestination, type TransferSelection } from '../../../daemon/src/adapters/loopx/handoff-destination';
 /** The daemon's LoopX Goal routes (`/api/loopx/...`): who can hold a Goal, launching one, and its bar. */
 import type { LoopxBinding } from '../../../daemon/src/adapters/loopx/binding';
 import { localeTag, t } from '../i18n';
@@ -58,7 +58,8 @@ export const goalOf = (thread: object | null | undefined): GoalBinding | null =>
 
 export interface GoalAgentCapability {
   goalAgentId?: string | null;
-  managedLaunch?: { maxLength: number; detailOverhead: number };
+  managedLaunch?: { maxLength: number; detailOverhead: number; fullAccess?: boolean };
+  loopDefault?: GoalPermission;
   reviewedLaunch?: { executorId: string; maxLength: number; detailOverhead: number };
   agent: string;
   available: boolean;
@@ -167,8 +168,34 @@ export const previewAgentHandoff = (token: string, threadId: string, signal: Abo
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
-export const fetchGoalCapabilities = (token: string | undefined, signal?: AbortSignal, hostId?: string | null) =>
-  call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId).then((r) => r.agents);
+export type LoopSettings = { revision: string; machine_configuration?: { namespaces?: { managed_loop?: {
+    schema_version: string; permission_mode: unknown; confirm_unrestricted: boolean;
+  } } }; namespace_catalog?: { namespaces?: { namespace: string }[] } };
+
+export async function readLoopDefault(token?: string, signal?: AbortSignal) {
+  if (getLoopxHostId()) return;
+  return loopDefault(await call<LoopSettings>(token, '/api/loopx/api/chat/machine-configuration', undefined, signal, null));
+}
+
+export function loopDefault(data: LoopSettings) {
+  const stored = data.machine_configuration?.namespaces?.managed_loop;
+  if (!data.revision || getLoopxHostId() || (!stored && !data.namespace_catalog?.namespaces?.some(n => n.namespace === 'managed_loop'))) return;
+  if (stored && (stored.schema_version !== 'managed_loop_defaults_v1' || !knownPermission(stored.permission_mode)
+    || stored.confirm_unrestricted !== (stored.permission_mode === 'unrestricted_explicit'))) return;
+  return { mode: stored && knownPermission(stored.permission_mode) ? stored.permission_mode : 'workspace_write' as const,
+    revision: data.revision };
+}
+
+export async function fetchGoalCapabilities(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
+  const { agents } = await call<{ agents: GoalAgentCapability[] }>(token, '/api/loopx/capabilities', undefined, signal, hostId);
+  const local = agents.find(a => a.agent === 'codex' && a.managedLaunch?.fullAccess === true);
+  if (local && !hostId && !getLoopxHostId()) {
+    const observed = await readLoopDefault(token, signal).catch(() => undefined);
+    if (observed) local.loopDefault = observed.mode === 'unrestricted_explicit' ? 'full_access'
+      : observed.mode === 'workspace_write' ? 'workspace_auto' : 'read_only';
+  }
+  return agents;
+}
 
 /** The directories the core lets a Goal be created in; `path` is where that is here, null when this machine cannot tell. */
 export interface GoalWorkspace { ref: string; title: string; path: string | null; granted?: boolean }
@@ -194,7 +221,7 @@ export function isReviewedLaunchLimits(
 
 /**
  * Reviewed OAR executors run without a sandbox and support both workspace_auto and full_access.
- * Sandboxed managed launches (Codex) stay restricted to workspace_auto so full_access is never silently downgraded.
+ * Codex requires an explicit owner-capable launcher and a verified receiver before activation.
  */
 export function canContinueLaunchPermission(
   limits: ContinueLaunchLimits | undefined,
@@ -202,7 +229,7 @@ export function canContinueLaunchPermission(
 ): boolean {
   if (!limits) return false;
   if (permission === 'workspace_auto') return true;
-  return permission === 'full_access' && isReviewedLaunchLimits(limits);
+  return permission === 'full_access' && (isReviewedLaunchLimits(limits) || limits.fullAccess === true);
 }
 
 // Core works from the reviewed Goal. A scheduled, longer or media-bearing first message needs its own dispatcher.
@@ -392,6 +419,8 @@ export function submitControllerText(
 
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */
 export function defaultGoalPermission(cap: GoalAgentCapability | undefined): GoalPermission {
+  if (cap?.agent === 'codex' && cap.managedLaunch?.fullAccess === true && cap.loopDefault
+    && cap.permissions.some(p => p.available && p.id === cap.loopDefault)) return cap.loopDefault;
   const available = cap?.permissions.filter(p => p.available && p.id !== 'full_access');
   return available?.find(p => p.isDefault)?.id ?? available?.[0]?.id ?? 'read_only';
 }

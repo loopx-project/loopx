@@ -133,6 +133,7 @@ export function OriginalConversationComposer({
   operatorLinkId,
   token,
   activeTurn = null,
+  permissionControl,
   messageReadOnly = false,
   imagesEnabled = false,
   steeringImages = imagesEnabled,
@@ -145,6 +146,7 @@ export function OriginalConversationComposer({
   operatorLinkId?: string;
   token?: string;
   activeTurn?: ManagerActiveTurn | null;
+  permissionControl?: React.ReactNode;
   messageReadOnly?: boolean;
   imagesEnabled?: boolean;
   steeringImages?: boolean;
@@ -456,7 +458,7 @@ export function OriginalConversationComposer({
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
     <div
-      className={`original-composer-pill${dragOver ? ' is-drag-over' : ''}`}
+      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${dragOver ? ' is-drag-over' : ''}`}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -489,6 +491,7 @@ export function OriginalConversationComposer({
       {imagesEnabled && <button type="button" className="icon-btn original-composer-image" disabled={!canPick || images.length >= 4}
         aria-label={t('loopx.original.addImage')} title={t('loopx.original.addImage')}
         onClick={() => picker.current?.click()}><IconImage size={18} /></button>}
+      {permissionControl}
       <textarea
         rows={1}
         onKeyDown={event => {

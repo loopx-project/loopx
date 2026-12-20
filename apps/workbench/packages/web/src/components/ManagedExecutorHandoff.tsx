@@ -2,10 +2,10 @@ import { createContext, useContext, useLayoutEffect, useRef, useState, type Reac
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
 import {
-  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
 } from '../loopx/original-conversations';
-import { HandoffPicker, type HandoffSelection } from './HandoffPicker';
+import { HandoffPicker, LoopPermission, permissionLabel, type HandoffSelection } from './HandoffPicker';
 import { Dialog } from './Dialog';
 
 export const ManagedHandoffOwner = createContext(false);
@@ -59,10 +59,60 @@ export function ManagedExecutorHandoff(props: Props) {
   </>;
 }
 
+export function ManagedPermissionButton(props: Props) {
+  const owner = useContext(ManagedHandoffOwner);
+  const { source, blocked } = props;
+  const [editing, setEditing] = useState<OriginalConversation>();
+  if (!owner || !source.requiredMode) return null;
+  const editable = source.executorId === 'codex' && managedHandoffSource(source) && !blocked;
+  return <>
+    <button type="button" className="original-loop-permission" data-permission={source.requiredMode}
+      disabled={!editable} aria-haspopup="dialog" aria-label={t('statusPanel.permission') + ' · ' + permissionLabel(source.requiredMode)}
+      onClick={() => setEditing(source)}>
+      {permissionLabel(source.requiredMode)}
+    </button>
+    {editing?.requiredMode && editing.sessionId === source.sessionId && createPortal(
+      <PermissionReview {...props} source={editing} blocked={!editable || editing.updatedAt !== source.updatedAt}
+        initial={editing.requiredMode} close={() => setEditing(undefined)} />, document.body)}
+  </>;
+}
+
+function PermissionReview({ source, token, initial, blocked, onPending, onRead, close }: Props & {
+  initial: HandoffDestination['permissionMode']; close: () => void;
+}) {
+  const [mode, setMode] = useState(initial);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const full = mode === 'unrestricted_explicit';
+  const save = async () => {
+    if (blocked || failed || busy || mode === initial) return;
+    setBusy(true);
+    onPending(true);
+    try {
+      onRead(await changeManagedPermission(source, mode, token, AbortSignal.timeout(30_000)));
+      close();
+    } catch { setFailed(true); }
+    finally { setBusy(false); onPending(false); }
+  };
+  return <Dialog className="agent-handoff" title={source.agentId + ' · ' + t('statusPanel.permission')}
+    confirmDisabled={blocked || busy || failed || mode === initial} cancelDisabled={busy} danger={full}
+    confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} onCancel={close} onConfirm={save}>
+    <div className="agent-handoff-content">
+      <LoopPermission value={mode} locked={busy || blocked || failed} onChange={setMode} />
+      {(blocked || failed) && <p role="alert">{t('loopx.switch.changed')}</p>}
+    </div>
+  </Dialog>;
+}
+
 export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {
   const [selection, setSelection] = useState<HandoffSelection>({ id: destinations.length === 1 ? destinations[0].id : '' });
   const { choice, slot } = selection;
-  const destination = destinations.find(option => option.id === selection.id);
+  const endpoint = destinations.find(option => option.id === selection.id);
+  const permission = selection.permission;
+  const destination = permission && endpoint?.permissions?.includes(permission)
+    ? { ...endpoint, permissionMode: permission, unrestricted: permission === 'unrestricted_explicit',
+        lowersPermission: permission !== endpoint.currentPermission && (permission === 'read_only' || endpoint.currentPermission === 'unrestricted_explicit') }
+    : endpoint;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const request = useRef<AbortController>();

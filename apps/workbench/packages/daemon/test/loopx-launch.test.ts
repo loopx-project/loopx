@@ -35,6 +35,8 @@ const oarEndpoint = (agent_id: string) => ({
 const agy = oarEndpoint('agy-cli');
 let endpoint = agy;
 let mode = 'confirmed';
+let fullCodex = false;
+const fullReceipt = () => fullCodex ? { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null } } : {};
 
 before(async () => {
   server = createServer(async (req, res) => {
@@ -44,7 +46,10 @@ before(async () => {
     const send = (status: number, value: unknown) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(value)); };
     const url = req.url ?? '';
     if (url === '/api/chat/capabilities') return send(200, { ok: true, adapters: [endpoint, oarEndpoint('pi'), oarEndpoint('opencode'),
-      { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only' }] });
+      { agent_id: 'codex', adapter_kind: 'codex_app_server', available: true, tool_calls: true, trust_scope: 'read_only',
+        ...(fullCodex && { source: 'builtin', managed_handoff_supported: true, managed_session_supported: true,
+          managed_handoff_permission: 'read_only', supports_turn_precondition: true,
+          managed_handoff_permissions: ['read_only', 'workspace_write', 'unrestricted_explicit'] }) }] });
     if (url.startsWith('/api/chat/sessions')) {
       const latestParams = [...proposals.values()].at(-1).normalized_parameters;
       const goal_id = latestParams.goal_id;
@@ -92,20 +97,20 @@ before(async () => {
         assert.deepEqual(body, { mode: 'new', goal_id, agent_id: 'codex', managed_agent_id: 'codex',
           if_no_managed_session: { goal_instance_id: 'v1', subscription_slot: null }, agent_model_id: 'large', agent_reasoning_effort: 'high' });
         return send(200, { ...ok, resumed: false, schema_version: 'loopx_chat_session_v1', goal_id, agent_id: 'codex',
-          agent_model_id: 'large', session: { ...address, updated_at: 'created', goal_id, goal_instance_id: 'v1',
+          agent_model_id: 'large', session: { ...address, ...fullReceipt(), updated_at: 'created', goal_id, goal_instance_id: 'v1',
             channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
             agent_model_id: 'large', agent_reasoning_effort: 'high', status: 'ready', active_turn_id: null } });
       }
       if (url.startsWith(`/api/chat/sessions/${sessionId}?`)) return send(200, {
-        ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, goal_id, status: 'ready',
+        ...ok, schema_version: 'loopx_chat_store_v1', messages: [], session: { ...address, ...fullReceipt(), goal_id, status: 'ready',
           channel_id: 'agent.codex', agent_id: 'codex', executor_endpoint_id: 'codex', session_mode: 'managed_runtime',
           updated_at: receiver.earlyPause ? 'paused' : 'created', continue_goal: receiver.enabled,
           goal_instance_id: receiver.wrongInstance ? 'v2' : 'v1', agent_model_id: 'large', agent_reasoning_effort: 'high' } });
       if (url.startsWith(`/api/chat/sessions/${sessionId}/native-turn?`)) return send(200,
         { ...ok, available: true, continue_goal: receiver.enabled, can_prepare_continuation: true });
       if (url === `/api/chat/sessions/${sessionId}/native-turn`) {
-        if (body.prepare_continuation) return send(200, { ...ok, continuation: { state: 'waiting' } });
-        assert.deepEqual(body, { agent_id: 'codex', continue_goal: true });
+        if (body.prepare_continuation) return send(200, { ...ok, can_guard_launch: fullCodex || undefined, continuation: { state: 'waiting' } });
+        assert.deepEqual(body, { agent_id: 'codex', continue_goal: true, ...(fullCodex && { if_session_updated_at: 'created' }) });
         receiver.enables++;
         receiver.enabled = true;
         if (receiver.truncated) {
@@ -991,6 +996,25 @@ test('the reviewed Core launcher opens one receiver and never runs a competing l
   }
 });
 
+test('full Codex launch binds owner consent, Core support and the guarded receiver revision', async () => {
+  const { service, turns } = harness();
+  const request = { ...launch, cwd: granted, permission: 'full_access', executionOwner: 'core_turn' };
+  await rejects(service.preview(request, 'en', true), 400);
+  fullCodex = true;
+  receiver = { earlyPause: false, opens: 0, enables: 0, enabled: false, lost: false, wrongInstance: false, truncated: 0 };
+  try {
+    await rejects(service.preview(request), 400);
+    const { proposalId } = await service.preview(request, 'en', true);
+    const input = { proposalId, executionOwner: 'core_turn', model: 'large', effort: 'high' };
+    await rejects(service.apply(input, true), 409);
+    await rejects(service.apply({ ...input, permission: 'full_access' }), 403);
+    await service.apply({ ...input, permission: 'full_access' }, true);
+    assert.equal(receiver.enabled, true);
+    assert.equal(receiver.enables, 1);
+    assert.deepEqual(turns, []);
+  } finally { fullCodex = false; }
+});
+
 test('Core launch cannot replace a different account, permission, or longer initial message', async () => {
   const { service } = harness();
   for (const change of [{ agent: 'codex-custom' }, { permission: 'read_only' }, { permission: 'full_access' }, { objective: 'a'.repeat(1001) }]) {
@@ -1221,7 +1245,7 @@ test('reviewed OAR executors allow full_access auto-continue while codex, read_o
     ]) {
       await rejects(service.preview({ ...request, ...patch }, undefined, true), 400);
     }
-    // Critical invariant: codex and unsupported agents must NEVER allow full_access managed launch,
+    // Core without explicit Codex Task support cannot accept full_access managed launch,
     // even for owner or with a forged unrestrictedExecutor ID.
     for (const isOwner of [false, true]) {
       await rejects(service.preview({

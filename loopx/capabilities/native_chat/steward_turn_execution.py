@@ -554,6 +554,8 @@ def execute_steward_turn(
             }
             if (managed_native and isinstance(adapter, CodexAppServerAdapter)
                     and "registered_watch" not in request and not admitted.get("creation_read_only")):
+                session_row = host.store.load_session(session_id) or {}
+                policy_params["session_permission_mode"] = session_row.get("managed_permission_mode", "workspace_write")
                 policy_params["host_network_disabled"] = adapter.native_task_network_disabled()
             if request["host"] == "oar":
                 policy_params["oar_runtime_id"] = (
@@ -572,7 +574,7 @@ def execute_steward_turn(
             undeclared_task
             and managed_policy is not None
             and (
-                managed_policy.get("type") == "workspaceWrite"
+                managed_policy.get("type") in ("workspaceWrite", "dangerFullAccess")
                 or (
                     managed_policy.get("type") == "unrestricted_explicit"
                     and managed_policy.get("admittedWriteScope") == "workspace_write"
@@ -682,7 +684,12 @@ def execute_steward_turn(
         prompt += undeclared_task_prompt_suffix(
             observation_only=observation_only, write_authorized=write_authorized_undeclared,
         )
-        network_task = False
+        full_task = bool(managed_policy and managed_policy.get("type") == "dangerFullAccess")
+        network_task = full_task
+        if full_task:
+            prompt += ("\nThe local owner selected Full Access for this managed Codex Task. "
+                       "The sandbox permits network and files outside the workspace. Respect the admitted Task, "
+                       "Goal scope, publication, approval and stop conditions.")
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
@@ -725,6 +732,8 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
+                    if full_task and (host.store.load_session(session_id) or {}).get("managed_permission_mode") != "unrestricted_explicit":
+                        raise ValueError("managed Codex permission changed before launch")
                     if (observation_only or write_authorized_undeclared) and managed_turn:
                         managed_turn.recheck_observation(dict(request))
                 except FirstPartyHostRuntimeRejected as exc:
@@ -738,7 +747,7 @@ def execute_steward_turn(
                 yield
 
         guard_owner._launch_guard = (
-            CodexNetworkTaskGuard(launch, adapter.session)
+            CodexNetworkTaskGuard(launch, adapter.session, full_access=full_task)
             if network_task and isinstance(adapter, CodexAppServerAdapter) else launch
         )
         try:

@@ -33,13 +33,17 @@ def _source(steward, tmp_path, monkeypatch, provider):
 
     def post(**kw):
         row = store.load_session(sid)
-        handler._read_json = lambda: {
+        body = {
             "goal_id": row["goal_id"], "managed_agent_id": agent, "goal_instance_id": row.get("goal_instance_id"),
             "if_session_updated_at": row["updated_at"], "from_executor": "codex", "executor": "agy-cli",
             "agent_model_id": "gemini-4-carbon", "agent_reasoning_effort": "high", "confirm_unrestricted": True,
             "if_permission_mode": "unrestricted_explicit",
             **kw,
         }
+        if "permission_only" in kw:
+            body.pop("agent_model_id")
+            body.pop("agent_reasoning_effort")
+        handler._read_json = lambda: body
         responses = []
         handler._send_json = lambda value: responses.append((200, value))
         handler._send_error = lambda message, status, **_: responses.append((status, message))
@@ -246,7 +250,7 @@ def test_change_executor_again_without_another_conversation(steward, tmp_path, m
     assert second.get("continue_goal") == original.get("continue_goal")
     assert [row["thread_id"] for row in second["upstream_context_history"]] == [
         original["upstream_thread_id"], first["upstream_thread_id"]]
-    assert ("managed_permission" in result["session"]) == (executor != "codex")
+    assert result["session"]["managed_permission"]["required_mode"] == config["if_permission_mode"]
     assert observed_worktree(store, second) == checkout
     assert service.inspect(sid, agent_id=second["managed_agent_id"])["available"] is True
     assert not client.prompts
@@ -650,3 +654,49 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
     assert probe(slot + ".progress.2", op, prior) is None
     assert not client.prompts
+
+
+def test_idle_codex_permission_is_versioned_and_bound_to_original_member(steward, tmp_path, monkeypatch):
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store = steward[0]
+    before = store.load_session(sid)
+    request = dict(executor="codex", permission_only=True)
+    for invalid in ({"confirm_unrestricted": False}, {"confirm_unrestricted": 1}, {"managed_agent_id": "peer"},
+                    {"if_session_updated_at": "old"}, {"subscription_slot": "a"}, {"if_permission_mode": "unknown"}):
+        assert post(**request, **invalid)[0] in {400, 409}
+        assert store.load_session(sid) == before
+    for mode in ("unrestricted_explicit", "read_only", "workspace_write"):
+        code, result = post(**request, if_permission_mode=mode, confirm_unrestricted=mode == "unrestricted_explicit")
+        assert code == 200, result
+        assert result["session"]["managed_permission"] == {"required_mode": mode, "adapter_mode": None}
+        after = store.load_session(sid)
+        assert after == {**before, "updated_at": after["updated_at"], "managed_permission_mode": mode}
+        assert after["updated_at"] != before["updated_at"]
+        assert post(**request, if_session_updated_at=before["updated_at"])[0] == 409
+    assert not client.opens
+    with pytest.raises(ValueError, match="unsupported chat session fields"):
+        store.update_session(sid, managed_permission_mode="unrestricted_explicit")
+
+
+def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_members(tmp_path):
+    from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.chat.store import ChatSessionStore
+
+    store = ChatSessionStore(tmp_path)
+    args = dict(goal_id="demo", agent_id="codex", adapter_kind="codex_app_server", upstream_mode="chat")
+    member = dict(channel_id="agent.writer", managed_agent_id="writer", managed_workspace_path=str(tmp_path))
+    before = store.create_session(**args, **member, upstream_thread_id="before")
+    assert before["managed_permission_mode"] == "workspace_write"
+    config = {"schema_version": "managed_loop_defaults_v1", "permission_mode": "unrestricted_explicit",
+              "confirm_unrestricted": False}
+    options = dict(runtime_root=tmp_path, registry=build_builtin_machine_configuration_registry(),
+                   configuration={"schema_version": "loopx_machine_configuration_v0", "namespaces": {"managed_loop": config}})
+    with pytest.raises(ValueError):
+        configure_machine_configuration(**options)
+    config["confirm_unrestricted"] = True
+    plan = configure_machine_configuration(**options)
+    configure_machine_configuration(**options, expected_plan_revision=plan["plan_revision"], execute=True)
+    assert store.load_session(before["session_id"])["managed_permission_mode"] == "workspace_write"
+    assert "managed_permission_mode" not in store.create_session(**args, upstream_thread_id="ordinary")
+    assert store.create_session(**args, **member, upstream_thread_id="after")["managed_permission_mode"] == "unrestricted_explicit"
