@@ -2,9 +2,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime, timezone
+import io
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 from .run_index_source import RunIndexSourceRevision, run_index_source_revision
@@ -140,6 +142,8 @@ def _promotion_artifact_exists(
 
 _JSON_ESCAPABLE_CHARS = frozenset('"\\/\b\f\n\r\t')
 _GLOB_METACHARS = frozenset("*?[")
+_PREFILTER_CHUNK_BYTES = 1 << 20
+_PREFILTER_LINE_BREAK = re.compile(rb"\r\n|\r|\n")
 
 
 def _legacy_promotion_readiness_indexes(
@@ -181,25 +185,90 @@ def _promotion_readiness_rows(
     # An ASCII token without short JSON escapes either appears literally
     # or encodes at least one ASCII character as \\u00XX. Escaped text in
     # other scripts alone need not trigger decoding the entire event.
-    prefilter_tokens = None
+    prefilter_tokens_str: tuple[str, ...] | None = None
+    prefilter_tokens_bytes: tuple[bytes, ...] | None = None
     if classifications and all(
         token and token.isascii() and not any(char in _JSON_ESCAPABLE_CHARS for char in token)
         for token in classifications
     ):
-        prefilter_tokens = tuple(classifications)
+        prefilter_tokens_str = tuple(classifications)
+        prefilter_tokens_bytes = tuple(token.encode("ascii") for token in prefilter_tokens_str)
 
-    single_token = (
-        prefilter_tokens[0]
-        if prefilter_tokens is not None and len(prefilter_tokens) == 1
+    single_token_str = (
+        prefilter_tokens_str[0]
+        if prefilter_tokens_str is not None and len(prefilter_tokens_str) == 1
         else None
     )
-    with index_path.open("r", encoding="utf-8") as handle:
-        for line in handle:
-            if single_token is not None:
-                if single_token not in line and "\\u00" not in line:
+    single_token_bytes = (
+        prefilter_tokens_bytes[0]
+        if prefilter_tokens_bytes is not None and len(prefilter_tokens_bytes) == 1
+        else None
+    )
+    with index_path.open("rb") as handle:
+        if (
+            isinstance(handle, io.BufferedIOBase)
+            and prefilter_tokens_bytes is not None
+        ):
+            while True:
+                chunk = handle.read(_PREFILTER_CHUNK_BYTES)
+                if not chunk:
+                    break
+                if not chunk.endswith(b"\n"):
+                    remainder = handle.readline()
+                    if remainder:
+                        chunk += remainder
+                # Preserve the text reader's strict UTF-8 contract: invalid
+                # bytes anywhere in the ledger abort the read instead of
+                # silently dropping the damaged line. The byte prefilter then
+                # only avoids splitting and JSON-decoding unrelated rows.
+                chunk.decode("utf-8")
+                if single_token_bytes is not None:
+                    if single_token_bytes not in chunk and b"\\u00" not in chunk:
+                        continue
+                else:
+                    if b"\\u00" not in chunk and not any(
+                        token in chunk for token in prefilter_tokens_bytes
+                    ):
+                        continue
+                for line in _PREFILTER_LINE_BREAK.split(chunk):
+                    if single_token_bytes is not None:
+                        if single_token_bytes not in line and b"\\u00" not in line:
+                            continue
+                    else:
+                        if b"\\u00" not in line and not any(
+                            token in line for token in prefilter_tokens_bytes
+                        ):
+                            continue
+                    if not line.strip():
+                        continue
+                    try:
+                        item = json.loads(line.decode("utf-8"))
+                    except json.JSONDecodeError:
+                        continue
+                    if (
+                        isinstance(item, dict)
+                        and str(item.get("classification") or "") in classifications
+                    ):
+                        yield item
+            return
+        text_handle = (
+            io.TextIOWrapper(handle, encoding="utf-8")
+            if isinstance(handle, io.BufferedIOBase)
+            else handle
+        )
+        for raw_line in text_handle:
+            line = (
+                raw_line.decode("utf-8")
+                if isinstance(raw_line, bytes)
+                else raw_line
+            )
+            if single_token_str is not None:
+                if single_token_str not in line and "\\u00" not in line:
                     continue
-            elif prefilter_tokens is not None:
-                if "\\u00" not in line and not any(token in line for token in prefilter_tokens):
+            elif prefilter_tokens_str is not None:
+                if "\\u00" not in line and not any(
+                    token in line for token in prefilter_tokens_str
+                ):
                     continue
             if not line.strip():
                 continue
