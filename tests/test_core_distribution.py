@@ -1626,14 +1626,18 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
         assert (workspace / "host-invocations").read_text().splitlines() == ["called"]
         return
     journal_path = runtime / "goals" / GOAL / "turns" / f"{journal['turn_key'].removeprefix('sha256:')}.json"
-    before = journal_path.read_bytes()
     replay = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=False)
     missing_validator = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
-    assert missing_validator["status"] == "unavailable"
-    assert "--validation-command-json" in missing_validator["reason"]
+    assert missing_validator["status"] == "failed"
+    assert missing_validator["validation"]["status"] == "inconclusive"
+    assert missing_validator["validation"]["validator_kind"] == "undeclared_progress_boundary"
+    assert "undeclared task cannot settle validated_completion" in missing_validator["reason"]
     assert all(value is False for value in missing_validator["effects"].values())
-    assert journal_path.read_bytes() == before
-    result = json.loads(_run(core_python, resume, workspace).stdout)
+    failed_journal = json.loads(journal_path.read_text())
+    assert failed_journal["status"] == "failed"
+    assert failed_journal["host_result"] == journal["host_result"]
+    assert not failed_journal.get("quota_spend")
+    result = json.loads(_run(core_python, [*resume, "--retry-failed-turn"], workspace).stdout)
     _assert_committed(core_python, workspace, runtime, result)
     assert result["effects"]["host_invoked"] is False
     settled = json.loads(_run(core_python, replay, workspace).stdout)

@@ -934,13 +934,16 @@ the second request. This covers host restart between completed Turns. Mid-turn
 native interruption, end-to-end managed Todo settlement and full R1 remain open.
 
 The Split Release Candidate workflow installs a clean `loopx-core` environment
-from the verified wheelhouse and runs
-`tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text`
-with a synthetic generic-cli host and independent validator. It checks first-task
-completion, Todo readback, one host invocation and one settlement, original-Turn
-replay without repeated effects, and refusal of an unrelated continuation. This
-qualifies a deterministic first checked task on a split candidate; mid-turn
-interruption, restart recovery, real-model Sessions, full R1 and public release
+from the verified wheelhouse and runs the existing installed first-checked-task
+and process-loss recovery tests with a synthetic generic-cli host and independent
+validator. The first task checks Todo readback, one host invocation and one
+settlement, original-Turn replay without repeated effects, and refusal of an
+unrelated continuation. The recovery cases kill the owning CLI after a confirmed
+host result is durable and during validation; original-Turn retry with a
+validator resumes without another host invocation, settles once, and replays
+without repeated effects, while lease changes refuse settlement. These qualify
+deterministic first-task and confirmed-result recovery on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1 and public release
 remain open.
 
 ## 10. Operational contract

@@ -100,7 +100,9 @@ jobs:
             --find-links "$wheelhouse" "loopx-core==$version"
           "$journey_dir/bin/python" -m pip check
           LOOPX_CORE_TEST_PYTHON="$journey_dir/bin/python" \
-            python -m pytest tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text -q
+            python -m pytest \
+              tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text \
+              tests/test_core_distribution.py::test_installed_core_recovers_confirmed_result_after_process_loss -q
       - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:

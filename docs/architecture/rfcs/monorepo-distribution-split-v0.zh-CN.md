@@ -676,11 +676,12 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 该测试覆盖已完成 Turn 之间的宿主重启，未覆盖原生执行中断、完整受管 Todo 结算或全部 R1。
 
 Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-core` 环境，
-使用合成 generic-cli 宿主与独立校验器运行
-`tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text`。
-该验证检查首次任务完成、Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
-以及拒绝无关续接。这证明拆分候选上的确定性首次受检任务；原生执行中断、重启恢复、
-真实模型 Session、完整 R1 与公开发布仍保持开放。
+使用合成 generic-cli 宿主与独立校验器运行现有首次受检任务与进程丢失恢复测试。
+首次任务检查 Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
+以及拒绝无关续接。恢复用例在确认的宿主结果落盘后且校验进行中强杀所属 CLI；
+带独立校验器的原 Turn 重试无需再次调用宿主即可恢复，只结算一次，重放不重复副作用；
+租约变化则拒绝结算。这些验证证明拆分候选上的确定性首次任务与确认结果恢复；
+原生执行中断、真实模型 Session、完整 R1 与公开发布仍保持开放。
 
 ## 10. 运维契约
 
