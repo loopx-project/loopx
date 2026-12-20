@@ -86,6 +86,7 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("goal-workspace-create", "goalWorkspaceCreateScenario"),
     ("conversation-image-request", "conversationImageRequestScenario"),
     ("goal-outcome-recovery", None),
+    ("managed-agent-sessions", "managedAgentSessionsScenario"),
 ])
 @pytest.mark.parametrize("installed", [False, True])
 def test_live_scenario_backend_package_origin(
@@ -104,7 +105,8 @@ const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.arg
     ? 'runtime-readiness' : 'goal-workspace-todo';
 const script = resolve('examples/personal-workspace-browser', process.argv[1] === 'conversation-image-request'
   ? 'confirmed-operation-fixtures.py' : process.argv[1] === 'goal-outcome-recovery'
-    ? 'goal-outcome-backend.py' : `${backend}-backend.py`);
+    ? 'goal-outcome-backend.py' : process.argv[1] === 'managed-agent-sessions'
+      ? 'managed_agent_fixture.py' : `${backend}-backend.py`);
 const probe = process.argv[3];
 const stop = new Error('captured backend');
 let observed;
@@ -346,3 +348,14 @@ process.stdout.write(observed.stdout);
     expected = (package if installed else ROOT / "loopx") / "__init__.py"
     assert Path(observed["parent"]).resolve() == expected.resolve()
     assert Path(observed["child"]).resolve() == expected.resolve()
+
+
+def test_chat_runtime_fixture_preserves_selected_import_path(bare_python: Path, tmp_path: Path) -> None:
+    result = launch(
+        "import runpy; before = list(sys.path); "
+        f"fixture = runpy.run_path({str(ROOT / 'examples/loopx-chat-runtime-smoke.py')!r}); "
+        "assert sys.path == before, 'Runtime fixture changed the selected package search path'; "
+        "assert 'thread/resume' in fixture['FAKE_CODEX']",
+        environment(bare_python, tmp_path),
+    )
+    assert result.returncode == 0, result.stderr
