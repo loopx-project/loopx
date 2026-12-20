@@ -439,8 +439,32 @@ test('each delegation is scoped to a Goal, recipient, original request and curre
   assert.deepEqual(rows.map(row => [row.agentId, row.decision, row.returnStatus]), [
     ['writer', 'adopt', null], ['checker', 'adopt', 'delivered'],
   ]);
+  assert.deepEqual(rows.map(row => row.returnedRevision), [undefined, 2]);
   assert.equal(parseManagerHistory(packet)[0]!.delegations?.length, 3);
   assert.equal(parseManagerHistory([{ role: 'agent', collaboration: b }], { goalId: 'preview' })[0]!.delegations?.length, 1);
+});
+
+test('only a current final delivery can anchor a request for evidence', () => {
+  const receipt = {schema_version: 'collaboration_request_readback_v0', goal_id: 'g', agent_id: 'design',
+    request_id: 'mobile', request_revision: 3, decision: 'adopt'};
+  const control = {request_id: 'mobile', revision: 3, control_state: 'open'};
+  const read = (request = {}, result = {}) => parseManagerHistory([{role: 'agent', collaboration: {
+    ...receipt, request_control: control, ...request, returns: [
+      {phase: 'conclusion', status: 'delivered', request_revision: 3, ...result},
+    ],
+  }}], {goalId: 'g'})[0]!.delegations![0]!.returnedRevision;
+  assert.equal(read(), 3);
+  const control_route = {available: true, agent_id: 'design', goal_id: 'g', request_id: 'mobile'};
+  assert.equal(read({control_route}), 3);
+  for (const mismatch of [{available: false}, {agent_id: 'other'}, {goal_id: 'other'}, {request_id: 'other'}]) {
+    assert.equal(read({control_route: {...control_route, ...mismatch}}), undefined);
+  }
+  for (const result of [{has_remaining_work: true}, {request_revision: 2}, {error: 'unavailable'},
+    {status: 'queued'}, {phase: 'progress'}]) assert.equal(read({}, result), undefined);
+  for (const patch of [{control_state: 'cancelled'}, {control_state: 'cancellation_pending'},
+    {revision: 4}, {request_id: 'other'}]) {
+    assert.equal(read({request_control: {...control, ...patch}}), undefined);
+  }
 });
 
 test('returned status updates the original card across pages without duplicating it', () => {
@@ -480,6 +504,11 @@ test('expanding history keeps newer request controls across a cached partial ret
   assert.equal(hasPendingGoalReturns(cached, 'preview'), true);
   assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(cancelled, 'other'), cached), 'preview'), true);
   assert.equal(hasPendingGoalReturns(prependOlderManagerMessages(original(card), tail(cancelled)), 'preview'), false);
+  const delivered = tail({ ...card, returns: [{phase:'conclusion', status:'delivered', request_revision:2}] });
+  assert.equal(delivered[0]?.delegations?.[0]?.returnedRevision, 2);
+  const withdrawn = managerCardMessages(prependOlderManagerMessages(original(cancelled), delivered));
+  assert.equal(withdrawn[0]?.delegations?.[0]?.returnedRevision, undefined);
+  assert.equal(withdrawn[0]?.delegations?.[0]?.resultKey, undefined);
   const revised = { ...card, request_revision: 3, decision: 'pending', returns: [] };
   for (const messages of [prependOlderManagerMessages(original(revised), cached),
     prependOlderManagerMessages(original(card), tail(revised))]) {
