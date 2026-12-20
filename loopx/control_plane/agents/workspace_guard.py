@@ -434,8 +434,6 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     """Identify possible repository work. Only a current workspace guard authorizes repair."""
     if str(candidate.get("task_class") or "").strip().lower() == "continuous_monitor":
         return False
-    if isinstance(candidate.get("task_repository"), str) and candidate["task_repository"].strip():
-        return True
     if candidate.get("required_write_scopes"):
         return True
     action_kind = str(candidate.get("action_kind") or "").strip().lower()
@@ -443,8 +441,9 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
         tuple(f"{prefix}_" for prefix in PEER_WRITE_ACTION_KINDS)
     ):
         return True
+    repository = candidate.get("task_repository")
     if candidate.get("task_class") != "advancement_task" or not candidate.get("todo_id"):
-        return False
+        return bool(isinstance(repository, str) and repository.strip())
     # Missing write declarations do not exempt accountable progress from
     # settlement. Use the same typed exceptions as refresh, including checks.
     from ..quota.settlement_workspace_causality import (
@@ -453,10 +452,12 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     )
 
     contract = build_delivery_workspace_causality(candidate)
-    if not contract or contract["requirement"] == "not_required":
+    if not contract:
+        return bool(repository)
+    if contract["requirement"] == "not_required":
         return False
     return not uses_registered_verification_workspace(
-        contract, task_repository=None, explicit_peer_worktree_requirement=None,
+        contract, task_repository=repository, explicit_peer_worktree_requirement=None,
     )
 
 
@@ -512,6 +513,16 @@ def workspace_guard_missing_task_repository(
         and guard.get("repository_source") == "goal.repo"
         and not guard.get("task_repository")
     )
+
+
+def repository_execution_holds(
+    goal: dict[str, Any], agent_id: str, candidates: list[dict[str, Any]], workspace: Path,
+) -> set[str]:
+    """Narrow a fresh offer without changing ownership, history or settlement recovery."""
+    identity = {"agent_id": agent_id, "registered_agents": registered_agent_ids_for_goal(goal)}
+    return {row["todo_id"] for row in candidates if build_agent_workspace_guard(
+        goal, identity, selected_todo=row, current_path=workspace,
+    )}
 
 
 def build_agent_workspace_guard(

@@ -53,9 +53,8 @@ def prepare_peer_repository(runtime, goal_id, original):
     runtime.registry_path.write_text(json.dumps(registry))
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider):
-    candidate = {
+def _progress_candidate():
+    return {
         "result_kind": "validated_progress", "classification": "implementation",
         "summary": "Checked the readiness source.", "next_action": "Verify the remaining cases.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
@@ -63,8 +62,12 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
         "work_evidence": ["Read managed-source.txt"],
         "validation_evidence": ["The checkout contains the original readiness signal"],
     }
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, monkeypatch, provider):
     service, row, agent, _, original, _ = _peer_checkout(
-        steward, tmp_path, monkeypatch, provider, candidate=candidate,
+        steward, tmp_path, monkeypatch, provider, candidate=_progress_candidate(),
     )
     store, runtime, *_ = steward
     sid = row["session_id"]
@@ -82,6 +85,62 @@ def test_implicit_progress_uses_the_checkout_that_can_settle(steward, tmp_path, 
     assert result["receipt"]["lineage"]["todo_id"] == todo
     assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
     assert original.read_text() == "local edit"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_inspection_repository_is_not_the_sessions_delivery_checkout(steward, tmp_path, monkeypatch, provider):
+    service, row, agent, _, original, _ = _peer_checkout(
+        steward, tmp_path, monkeypatch, provider, candidate={**_progress_candidate(), "classification": "verification",
+            "delivery_batch_scale": "multi_surface"},
+    )
+    store, runtime, *_ = steward
+    sid = row["session_id"]
+    todo = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P0", "--task-class", "advancement_task", "--action-kind", "pr_review",
+        "--task-repository", "git:example.invalid/team/other", "--task-domain", "validation",
+        "--required-capability", "filesystem_read", "--required-capability", "shell",
+        "--text", "Check the readiness signal and record progress.", "--execute")["todo_id"]
+    service.prepare_continuation(sid, agent_id=agent)
+    assert observed_worktree(store, store.load_session(sid)) is None
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    write = cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+        "--priority", "P2", "--task-class", "advancement_task", "--action-kind", "implement",
+        "--task-repository", "git:example.invalid/team/other", "--task-domain", "code",
+        "--text", "Implement an edit in the other repository.", "--execute")["todo_id"]
+    holds = set()
+    actor = service._request(sid, agent, "preview")["actor"]
+    rows = continuation.native_agent_todos(runtime, actor, holds)
+    assert {write, todo}.issubset({r["todo_id"] for r in rows}) and holds == {write}
+    # A newly incompatible explicit binding must also stop before task execution.
+    attempt, created = service.submit(sid, agent_id=agent, operation_id="edit", todo_id=write, _automatic=True)
+    assert created
+    refusal = finish(runtime, attempt)["response"]["native_loopx"]
+    assert refusal.get("error_code") == "agent_workspace_repair", refusal.get("error")
+    assert refusal["effects"]["host_invoked"] is False and refusal["effects"]["quota_spent"] is False
+    assert "journal_observation" not in refusal and "resume_turn_key" not in refusal
+    accepted, created = service.submit(sid, agent_id=agent, operation_id="progress", todo_id=todo, _automatic=True)
+    assert created and accepted["loopx_request"]["actor"]["workspace_path"] == str(original.parent)
+    result = finish(runtime, accepted)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["result_kind"] == "validated_progress", result.get("reason")
+    assert result["receipt"]["lineage"]["todo_id"] == todo
+    assert result["effects"]["state_written"] and result["quota_slot_spend_count"] == 1
+    assert original.read_text() == "local edit"
+
+
+def test_review_with_write_or_unknown_requirements_still_needs_the_producing_repository():
+    from loopx.control_plane.agents.workspace_guard import peer_candidate_requires_worktree
+    from loopx.control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
+
+    review = {"todo_id": "todo_review", "task_class": "advancement_task", "action_kind": "pr_review",
+              "task_repository": "git:example.invalid/team/other", "required_capabilities": ["filesystem_read"]}
+    for patch in (
+        {"required_write_scopes": ["src/**"]}, {"required_capabilities": []}, {"required_capabilities": ["shell"]},
+        {"required_capabilities": ["filesystem_read", "filesystem_write"]}, {"action_kind": "pr_review_fix"},
+        {"action_kind": "verify"}, {"action_kind": "implement"},
+    ):
+        task = {**review, **patch}
+        assert peer_candidate_requires_worktree(task)
+        assert build_delivery_workspace_causality(task)["requirement"] == "required"
 
 
 def _prior_choice_timeout(service, runtime, sid, agent, actor, todos, *, missing_response=False):
@@ -151,7 +210,11 @@ def test_choice_can_pick_repository_work_under_one_long_interval(
 
     def choose(adapter, prompt, sink, policy, **kwargs):
         launches.append((policy["type"], adapter.upstream_thread_id))
-        assert ("permit ordinary in-scope edits" in prompt) == (policy["type"] == "workspaceWrite")
+        writable = policy["type"] == "workspaceWrite"
+        assert ("This Loop permits edits in the delivery checkout." in prompt) == writable
+        if writable:
+            checkout = observed_worktree(store, store.load_session(sid))
+            assert checkout and policy["writableRoots"] == [str(checkout)]
         if policy["type"] == "readOnly":
             with adapter.session._launch_guard():
                 assert set(json.loads(prompt.split("\n", 1)[1])["automatic_todo_ids"]) == {first, second}

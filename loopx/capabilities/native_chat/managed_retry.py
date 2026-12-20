@@ -956,6 +956,8 @@ def _journal_observation(
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
+        if execution.get("result_kind") == "wait" and isinstance(journal.get("host"), Mapping):
+            facts["journal_host"] = journal["host"].get("kind")
         if watch or review:
             facts.update(
                 host=journal["host"],
@@ -1188,12 +1190,18 @@ def advancement_operation(client: object, base: str) -> str | None:
     return base if step == "0" else base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
 
 
+def _executor_window(session: Mapping[str, Any], turn: Mapping[str, Any]) -> dict[str, Any]:
+    from .steward_managed_mode import managed_session_host_for_session
+
+    return executor_window(turn["loopx_request"].get("host"), managed_session_host_for_session(session),
+                           tuple(_executor_handoffs(session)), turn.get("completed_at"),
+                           session.get("last_activity_at"))
+
+
 def _selection_observation(
     controller: Any, session: Mapping[str, Any], turn: Mapping[str, Any], execution: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
     """Transport evidence for the old selector only. Never turn a gap into a successful Turn."""
-    from .steward_managed_mode import managed_session_host_for_session
-
     key, request = execution.get("resume_turn_key"), turn["loopx_request"]
     if (execution.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}
             or turn.get("_automatic_continuation") is not True or not isinstance(key, str) or not key
@@ -1206,9 +1214,7 @@ def _selection_observation(
     ):
         return None
     return dict(selection_only=True, journal=_selection_journal(root, request, turn, key),
-                **executor_window(request["host"], managed_session_host_for_session(session),
-                                  tuple(_executor_handoffs(session)), turn.get("completed_at"),
-                                  session.get("last_activity_at")))
+                **_executor_window(session, turn))
 
 
 def held_choice_ids(
@@ -1245,7 +1251,13 @@ def held_choice_ids(
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
         if execution.get("status") == "stopped":
-            proof = stopped_turn_observation(controller, owner, turn, execution)
+            window = _executor_window(session, turn) if execution.get("result_kind") == "wait" and request.get("host") else {}
+            if controller is not None and window.get("source") != window.get("target"):
+                proof = _journal_observation(controller, owner, turn, execution)
+                if proof:
+                    proof.update(window)
+            else:
+                proof = stopped_turn_observation(controller, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
         elif execution.get("status") == "failed":
             stopped.append(ScheduledTurnCheck(execution))

@@ -2114,7 +2114,15 @@ function turnExecutionContext(decision: JsonObject, projection: JsonObject): Jso
     task_orchestration_contract: projection.task_orchestration_contract};
   const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
   const preparation = object(decision.execution_preparation);
-  return {selected_todo: selectedWorkTodo(work), sha256,
+  // The compact action signature omits the write contract. Recover it
+  // from the same verified decision used by the launch comparison.
+  const selected = selectedWorkTodo(work), source = object(decision.selected_todo);
+  const scopes = typeof selected.todo_id === "string" && selected.todo_id === source.todo_id
+    ? selectedTodoRequiredWriteScopes(decision, selected.todo_id) : null;
+  const contract = scopes === null ? selected : {...selected,
+    ...(source.required_capabilities == null ? {} : {required_capabilities: source.required_capabilities}),
+    ...(Array.isArray(scopes) && scopes.length === 0 ? {} : {required_write_scopes: scopes})};
+  return {selected_todo: contract, sha256,
     selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
     effective_action: decision.effective_action ?? null,
     writeback: object(projection.writeback),

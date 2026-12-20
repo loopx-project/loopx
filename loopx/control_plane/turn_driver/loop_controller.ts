@@ -769,6 +769,11 @@ function witnessedTransition(params: JsonObject, stop: string, start: string): b
   return false;
 }
 
+function changedExecutor(proof: JsonObject): boolean {
+  return proof.source !== proof.target && typeof proof.stop === "string" && typeof proof.start === "string"
+    && witnessedTransition(proof, proof.stop, proof.start);
+}
+
 /** The later receipt consumes its own slot. It cannot settle the earlier
  * attempt. Only an observed zero-debit stop permits a new bound evaluation. */
 function directProgress(params: JsonObject): boolean {
@@ -825,9 +830,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   if (fresh.route !== "replan_required" && decision.effective_action === EffectiveAction.NORMAL_RUN
       && requestedObligation == null && result.ok === false && !has(result, "receipt")
       && observation.scope === "original_turn" && observation.status === "unavailable"
-      && proof.selection_only === true && proof.journal === "absent" && proof.source !== proof.target
-      && typeof proof.stop === "string" && typeof proof.start === "string"
-      && witnessedTransition(proof, proof.stop, proof.start)
+      && proof.selection_only === true && proof.journal === "absent" && changedExecutor(proof)
       && selected.host_invoked === true && typeof selected.todo_id === "string" && selected.todo_id
       && object(result.effects).quota_spent === null && object(result.effects).scheduler_acknowledged === null) {
     return {exclude_todo_id: selected.todo_id};
@@ -872,12 +875,18 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null
       || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
+  // A selector's wait belongs to that executor. A fresh nomination after a
+  // witnessed handoff may use the task's own slot. No retry or step is minted.
+  const nominated = object(decision.selected_todo);
+  if (stopped && result.result_kind === "wait" && changedExecutor(proof)
+      && proof.journal_host === proof.source && stoppedBeforeWriteback(result, proof)
+      && object(receipt.commit_eligibility).scheduler_ack === false
+      && nominated.todo_id === origin.todo_id && nominated.claimed_by === actor.agent_id
+      && nominated.status === "open" && nominated.task_class === "advancement_task") return {};
   // A request for input on one selected task stays visible and cannot be
   // retried here. Only fresh, independently eligible siblings may proceed.
-  const heldChoice = stopped && (result.result_kind === "wait"
-    || (result.result_kind === "user_action_required"
-      && object(result.agent_selection).host_invoked === true
-      && object(receipt.commit_eligibility).scheduler_ack === false));
+  const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
+    || result.result_kind === "user_action_required");
   if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};

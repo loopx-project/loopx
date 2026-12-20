@@ -116,11 +116,20 @@ def native_agent_todos(
     raw_todos = result["todos"]
     if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
         raise TypeError("todos payload must be a sequence")
-    return [
-        {str(k): v for k, v in row.items()}
-        for row in raw_todos
-        if isinstance(row, Mapping)
-    ]
+    rows = [{str(k): v for k, v in row.items()} for row in raw_todos if isinstance(row, Mapping)]
+    workspace = actor.get("workspace_path")
+    if execution_holds is not None and isinstance(workspace, str) and workspace:
+        from ...control_plane.agents.workspace_guard import repository_execution_holds
+
+        targets = [row for row in rows if row.get("task_repository") and row.get("todo_id")
+                   and row.get("claimed_by") == actor["agent_id"] and row.get("status") == "open"
+                   and row.get("task_class") == "advancement_task"]
+        if targets:
+            goal = load_goal_from_registry(registry_path, goal_id)
+            if goal is None:
+                raise ValueError("the managed Goal is unavailable")
+            execution_holds.update(repository_execution_holds(goal, str(actor["agent_id"]), targets, Path(workspace)))
+    return rows
 
 
 def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:
