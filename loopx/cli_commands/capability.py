@@ -228,7 +228,10 @@ def handle_capability_command(
             getattr(args, "goal_id", None)
         )
         scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
-        if uses_durable_goal or scoped_catalog or args.capability_command == "inspect":
+        if (
+            args.capability_command == "inspect"
+            or ((uses_durable_goal or scoped_catalog) and registry_path.is_file())
+        ):
             from ..history import load_registry
 
         if (
