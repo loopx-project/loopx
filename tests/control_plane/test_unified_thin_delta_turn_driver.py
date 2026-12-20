@@ -1126,7 +1126,24 @@ def test_core_turn_quota_executor_handoff_convergence_and_zero_prior_work_safety
         runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=True,
     ) == pending_req
 
-    # A committed replan turn (`replan_committed=True`) durably retires the handoff obligation.
+    # A late result or an earlier obligation for the same executor cannot
+    # acknowledge a new cutover, even when both replans were committed.
+    admitted = decision["autonomous_replan_obligation"]
+    for host, obligation in (
+        ("oar", admitted),
+        ("codex-cli", {"triggers": [{"kind": "executor_handoff_replan_required", "frontier_revision": "a" * 64}]}),
+        ("codex-cli", {"triggers": [{"kind": "periodic_review_due", **pending_req}]}),
+    ):
+        observe_turn_executor_activity(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, host=host,
+            turn_committed=True, committed_replan=obligation,
+        )
+        assert pending_executor_handoff_replan_request(
+            runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=True,
+        ) == pending_req
+        assert render_executor_handoff_orientation(runtime_root, goal_id=goal_id, agent_id=agent_id) == orientation_text
+
+    # Only the admitted, committed replan durably retires this handoff.
     observe_turn_executor_activity(
         runtime_root,
         goal_id=goal_id,
@@ -1134,12 +1151,18 @@ def test_core_turn_quota_executor_handoff_convergence_and_zero_prior_work_safety
         host="codex-cli",
         work_attempted=True,
         turn_committed=True,
-        replan_committed=True,
+        committed_replan=admitted,
     )
     assert pending_executor_handoff_replan_request(
         runtime_root, goal_id=goal_id, agent_id=agent_id, unbound=True,
     ) is None
     assert render_executor_handoff_orientation(runtime_root, goal_id=goal_id, agent_id=agent_id) == ""
+    # The bounded chat window no longer shows work, but Core still has its durable fact.
+    later = record_executor_cutover(
+        runtime_root, goal_id=goal_id, agent_id=agent_id, from_executor="codex-cli",
+        to_executor="agy-cli", has_prior_work=False,
+    )
+    assert later["replan_required"] is True
     _ = extract_turn_authority
 
 

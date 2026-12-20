@@ -288,9 +288,9 @@ def _commit_cutover_in_ledger(
 ) -> dict[str, Any]:
     import json
 
-    effective_prior = (
-        has_prior_work if isinstance(has_prior_work, bool)
-        else bool(ledger.get("has_prior_work")) or _scan_prior_turn_journals(runtime_root, goal_id=goal_id, agent_id=agent_id)[0]
+    # A bounded session view can prove work, but cannot erase a durable positive.
+    effective_prior = ledger.get("has_prior_work") is True or has_prior_work is True or (
+        has_prior_work is None and _scan_prior_turn_journals(runtime_root, goal_id=goal_id, agent_id=agent_id)[0]
     )
     revision = sha256(json.dumps([goal_id, agent_id, source_exec or "attached_handoff", target_exec, str(native_session_id or ""), now], ensure_ascii=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     prev_pending = ledger.get("pending_cutover")
@@ -305,7 +305,7 @@ def _commit_cutover_in_ledger(
         history.append({"from_executor": source_exec, "to_executor": target_exec, "cutover_at": now})
     ledger.update(
         active_executor={"executor_id": target_exec, "host": host or target_exec.split(":", 1)[0], "runtime_id": runtime_id, "native_session_id": native_session_id, "bound_at": now},
-        has_prior_work=bool(ledger.get("has_prior_work") or effective_prior), pending_cutover=pending, cutover_history=history[-16:],
+        has_prior_work=effective_prior, pending_cutover=pending, cutover_history=history[-16:],
     )
     return dict(pending)
 
@@ -386,28 +386,37 @@ def ensure_turn_executor_continuity(
 def observe_turn_executor_activity(
     runtime_root: Path, *, goal_id: str, agent_id: str | None, host: str,
     runtime_id: str | None = None, executor_id: str | None = None, native_session_id: str | None = None,
-    work_attempted: bool = False, turn_committed: bool = False, replan_committed: bool = False,
+    work_attempted: bool = False, turn_committed: bool = False, committed_replan: Mapping[str, Any] | None = None,
 ) -> None:
     """Update Core executor continuity after a Turn attempt; consume handoff duty only on settled commits."""
     current_exec = resolve_turn_executor_id(host, runtime_id=runtime_id, executor_id=executor_id)
 
     def _apply(ledger: dict[str, Any], now: str) -> tuple[bool, None]:
         prior = ledger.get("active_executor")
-        if not isinstance(prior, Mapping) or prior.get("executor_id") != current_exec:
+        pending = ledger.get("pending_cutover")
+        # Only admission or explicit handoff changes owners. A late result
+        # from an earlier executor must not undo a newer cutover.
+        if isinstance(prior, Mapping) and prior.get("executor_id") != current_exec:
+            return False, None
+        dirty = False
+        if not isinstance(prior, Mapping):
             ledger["active_executor"] = {"executor_id": current_exec, "host": host, "runtime_id": runtime_id, "native_session_id": native_session_id, "bound_at": now}
-        elif native_session_id and prior.get("native_session_id") != native_session_id:
-            ledger["active_executor"] = {**prior, "native_session_id": native_session_id}
-        if work_attempted or turn_committed:
-            ledger["has_prior_work"] = True
-        if turn_committed and isinstance(pending := ledger.get("pending_cutover"), Mapping):
-            updated = {**pending, "orientation_acknowledged": True}
-            if replan_committed or not updated.get("replan_required"):
-                rev, acked = updated.get("frontier_revision"), list(ledger.get("acknowledged_revisions") or [])
-                if isinstance(rev, str) and rev and rev not in acked:
-                    acked.append(rev)
-                ledger["acknowledged_revisions"], ledger["pending_cutover"] = acked[-16:], None
-            else:
-                ledger["pending_cutover"] = updated
+            dirty = True
+        if (work_attempted or turn_committed) and ledger.get("has_prior_work") is not True:
+            ledger["has_prior_work"] = dirty = True
+        if not turn_committed or not isinstance(pending, Mapping) or pending.get("to_executor") != current_exec:
+            return dirty, None
+        rev = pending.get("frontier_revision")
+        if pending.get("replan_required") is True and not any(
+            isinstance(item, Mapping) and item.get("kind") == "executor_handoff_replan_required"
+            and item.get("frontier_revision") == rev
+            for item in (committed_replan or {}).get("triggers") or ()
+        ):
+            return dirty, None
+        acked = list(ledger.get("acknowledged_revisions") or [])
+        if isinstance(rev, str) and rev and rev not in acked:
+            acked.append(rev)
+        ledger["acknowledged_revisions"], ledger["pending_cutover"] = acked[-16:], None
         return True, None
 
     _mutate_handoff_ledger(runtime_root, goal_id=goal_id, agent_id=agent_id, operation="executor_handoff_observe", mutate=_apply)
