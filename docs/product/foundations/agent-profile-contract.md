@@ -82,6 +82,40 @@ Those rules vary by task and repository. Encoding them in identity recreates
 durable hierarchy and makes the same peer behave incorrectly when it changes
 tasks.
 
+## Preview a routing change
+
+For a change in how a peer chooses eligible work, use a preference patch.
+`--agent-profile-json` replaces the entire profile, including its Vision
+requirement. A patch can change only `preferred_action_kinds` and
+`avoid_action_kinds`. Omit a list to keep it or pass `[]` to clear it.
+
+An agent can propose a patch for itself. Without explicit configuration
+authority, stop at the preview and return the diff to the registry owner.
+The registered ID selects the target. Neither that ID nor a plan revision
+grants write authority.
+
+```bash
+goal=example
+patch='{"agent_id":"codex-runtime","preferred_action_kinds":["validation_*"]}'
+loopx --format json configure-goal --goal-id "$goal" --agent-preferences-json "$patch"
+```
+
+Review `agent_preference_plan.changes` and the shared registry target.
+An authorized writer can set `revision` to the reviewed
+`agent_preference_plan.plan_revision` and repeat the same request.
+
+```bash
+loopx configure-goal --goal-id "$goal" --agent-preferences-json "$patch" \
+  --expected-preference-revision "${revision:?set from the reviewed preview}" --execute
+```
+
+The writer rechecks the source, peer roster, entire target profile, proposed
+change and projection destination under the registry locks. On conflict,
+read a fresh preview. After a write, check `global_sync.readback.verified`.
+If the source changed but sync failed, follow the returned repair action
+before retrying. A later quota decision uses the preference inside its claim
+bucket. Existing assignments, leases and the shared objective stay intact.
+
 ## Prompt Generation
 
 The common path resolves the registered profile automatically:
