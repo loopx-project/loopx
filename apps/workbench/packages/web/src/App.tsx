@@ -193,7 +193,7 @@ import { ExtensionView } from './extensions/ExtensionView';
 import { machineSummaries, threadMachine, parseThreadLink } from './extensions/project';
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
-import { cachedAgents, cachedDraft, cachedModels, rememberAgents, rememberDraft, rememberModels } from './host-cache';
+import { cachedAgents, cachedDraft, cachedLoopAgent, cachedModels, rememberAgents, rememberDraft, rememberLoopAgent, rememberModels } from './host-cache';
 import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, isLoopxRow, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, effortsForModel, imagesBlocked, imagesNote, modelName, offeredAgent, offeredAgents, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
@@ -727,7 +727,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // A new thread opens where this machine's last one was left: the choice this device kept stands
   // until the machine's own answer says otherwise.
   const keptDraft = keepThreads ? cachedDraft(hostId) : null;
-  const [draftAgent, setDraftAgent] = useState(() => keptDraft?.agent ?? '');
   const [draftCwd, setDraftCwd] = useState(() => typeof start === 'object' && 'draft' in start ? start.draft.project ?? keptDraft?.cwd ?? '' : keptDraft?.cwd ?? '');
   // A new thread may start in a git worktree of its directory; offered only when the directory is in a repository.
   const [draftWorktree, setDraftWorktree] = useState(false);
@@ -748,6 +747,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       storedKind,
     });
   });
+  const [draftAgent, setDraftAgent] = useState(() =>
+    (draftMain && keepThreads ? cachedLoopAgent(hostId) : undefined) ?? keptDraft?.agent ?? '');
+  // Keep the intended choice through the two independent catalog reads, then leave the open draft alone.
+  const pendingLoopAgent = useRef(draftMain ? draftAgent : '');
   const capabilities = useGoalCapabilities(demo || !hostUp ? undefined : token, hostId);
   const goalCaps = capabilities.agents;
   const [draftContinue, setDraftContinue] = useState(true);
@@ -780,9 +783,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // In main-conversation mode, prefer a Goal-capable agent automatically when capabilities load, without downgrading to ordinary chat.
   useEffect(() => {
     if (!draftMain || !goalCaps.length) return;
-    const kept = offeredAgent(agents, draftAgent, loopAgentCapable);
+    const kept = offeredAgent(agents, pendingLoopAgent.current || draftAgent, loopAgentCapable);
+    if (agentsKnown) pendingLoopAgent.current = '';
     if (kept && kept !== draftAgent) selectDraftAgent(kept);
-  }, [draftMain, goalCaps, draftAgent, agents]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [draftMain, goalCaps, draftAgent, agents, agentsKnown]); // eslint-disable-line react-hooks/exhaustive-deps
   const draftChoice = fitDraftModelPreference(modelPreferences.preferences[draftAgent] ?? EMPTY_MODEL_PREFERENCE,
     modelsByAgent[draftAgent] ?? [], draftCaps?.effortLevels ?? [], Boolean(draftCaps?.speed));
   const { model: draftModel, effort: draftEffort, speed: draftSpeed } = draftChoice;
@@ -3450,10 +3454,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     setDraftMain(true);
     const preferredCwd = opts.cwd ?? (draftCwd || roots[0]?.path || '');
     if (preferredCwd) setDraftCwd(preferredCwd);
-    // A loop starts on an agent that is installed here and can carry a Goal; the kept one while it
-    // still qualifies, else the first one that does.
-    const capable = offeredAgent(agents, draftAgent, loopAgentCapable);
-    if (capable && capable !== draftAgent) pickAgent(capable);
+    const preferred = keepThreads && api.ownsLoginCache ? cachedLoopAgent(hostId) : undefined;
+    pendingLoopAgent.current = preferred ?? draftAgent;
+    const capable = offeredAgent(agents, pendingLoopAgent.current, loopAgentCapable);
+    if (capable && capable !== draftAgent) selectDraftAgent(capable);
     setSelectedId(null);
     setView('thread');
     setDrawer(false);
@@ -3590,7 +3594,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       });
   };
 
+  const rememberLoopChoice = (id: string) => {
+    if (keepThreads && api.ownsLoginCache) rememberLoopAgent(hostId, id);
+  };
   const pickAgent = (id: string) => {
+    if (draftMain) {
+      pendingLoopAgent.current = id;
+      rememberLoopChoice(id);
+    }
     selectDraftAgent(id);
   };
 
@@ -5841,7 +5852,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
         directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} />}
       {pendingGoal && (
-        <GoalConfirm continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} initialCapabilities={goalCaps} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftLevel()} prefill={pendingGoal} text={pendingGoal.text}
+        <GoalConfirm onAgentChoice={rememberLoopChoice} continueGoal={ownerView && !pendingGoal.videos?.length ? draftContinue : undefined} initialCapabilities={goalCaps} api={api} token={token} agent={draftAgent} agentLabel={agentLabel} cwd={draftCwd} permission={draftLevel()} prefill={pendingGoal} text={pendingGoal.text}
           model={draftModel} effort={draftEffort} images={pendingGoal.images}
           agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}

@@ -128,3 +128,31 @@ test('another hub, or signing out, clears every machine', t => {
   assert.equal(cachedModels(null), null);
   assert.equal(cachedPet(null), null);
 });
+
+test('an explicit Loop choice survives ordinary drafts and a temporary automatic fallback per host', async t => {
+  const data = storage(t);
+  const cache = await import('../src/host-cache.js');
+  const { offeredAgent } = await import('../src/components/Pickers.js');
+  const agents = [agent('claude'), agent('codex-work')];
+  const openLoop = (available = true) => offeredAgent(agents,
+    cache.cachedLoopAgent(null) ?? cachedDraft(null)?.agent ?? '', a => available || a.id !== 'codex-work');
+  rememberDraft(null, { agent: 'claude', cwd: '', scratch: false });
+  assert.equal(openLoop(), 'claude');
+  cache.rememberLoopAgent(null, 'codex-work');
+  cache.rememberLoopAgent('remote', 'pi');
+  assert.equal(openLoop(), 'codex-work');
+  assert.equal(openLoop(false), 'claude');
+  rememberDraft(null, { agent: 'claude', cwd: '/another', scratch: false });
+  rememberAgents(null, agents);
+  assert.equal(openLoop(), 'codex-work');
+  assert.equal(cache.cachedLoopAgent('remote'), 'pi');
+  const snapshot = new Map(data);
+  clearHostCache();
+  assert.equal(cache.cachedLoopAgent(null), undefined);
+  for (const [key, value] of snapshot) data.set(key, value);
+  assert.equal(openLoop(), 'codex-work', 'restored from device storage after restart');
+  cache.rememberLoopAgent(null, 'claude');
+  assert.equal(openLoop(), 'claude');
+  assert.equal(cache.cachedLoopAgent('remote'), 'pi');
+  assert.equal(cachedDraft(null)?.cwd, '/another');
+});
