@@ -71,6 +71,10 @@ from .runtime.private_permissions import (
     prepare_private_snapshot_file as _prepare_private_snapshot_file,
     protect_private_path, require_private_path,
 )
+from .runtime.process_priority import (
+    reset_child_idle_ioprio as _reset_child_idle_ioprio,
+    should_avoid_publishing_shared_runtime as _should_avoid_publishing_shared_runtime,
+)
 from .runtime.stdio_transport import EffectRuntimeStdio
 from .runtime.tcp_pool import (
     close_pooled_endpoint, encode_rpc_json as _encode_rpc_json,
@@ -1598,6 +1602,7 @@ def _start_runtime(*, fingerprint: str, info_path: Path) -> _RuntimeInfo:
                     "TypeScript Effect runtime process could not be launched",
                     diagnostic_code="runtime_launch_failed",
                 ) from exc
+            _reset_child_idle_ioprio(getattr(process, "pid", None))
             # Once the ready budget expires while the runtime still runs, give
             # it one more bounded window to publish a locator or computed diagnostic.
             try:
@@ -1801,9 +1806,16 @@ def effect_runtime_request(
                 if memoize_info and attempt == 0 and scope is not None:
                     info = cached_info = scope.runtime_info(cache_key)
                 if info is None:
-                    info = _runtime_info_for_request(info_path, fingerprint=fingerprint) or _start_runtime(
-                        fingerprint=fingerprint, info_path=info_path,
-                    )
+                    info = _runtime_info_for_request(info_path, fingerprint=fingerprint)
+                    if info is None:
+                        if _should_avoid_publishing_shared_runtime():
+                            return _request_stdio_runtime(
+                                fingerprint, request_id=request_id, method=method, params=params,
+                                timeout=timeout, large_local_snapshot=large_local_snapshot,
+                            )
+                        info = _start_runtime(
+                            fingerprint=fingerprint, info_path=info_path,
+                        )
                     if memoize_info and scope is not None and method != "runtime.shutdown":
                         scope.remember_runtime_info(cache_key, info)
             except PermissionError as exc:
