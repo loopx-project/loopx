@@ -188,7 +188,7 @@ def _split_artifact_release_pins(
             continue
         name = _canonical_distribution_name(match[0])
         # A Core extra may pin a companion outside Meta's mandatory inventory.
-        # Compare its selection across builds without making the companion mandatory.
+        # Preserve selection across builds; inventory inclusion does not make it a Meta dependency.
         if name not in release_names and not name.startswith("loopx-"):
             continue
         if pin := exact_version.fullmatch(specifier[match.end():].strip()):
@@ -237,13 +237,23 @@ def distribution_files(
             raise ReleaseArtifactError("split metapackage wheel and sdist declare different dependencies")
         _require_matching_python(source_metadata, wheel_metadata, sdist, wheel)
         release_names = names | {identity.name}
-        for name in sorted(names):
+        checked_metadata: list[tuple[Message, Path, ReleaseIdentity]] = []
+        pending = set(names)
+        visited = {identity.name}
+        while pending:
+            name = min(pending)
+            pending.remove(name)
+            if name in visited:
+                continue
+            visited.add(name)
             dependency = ReleaseIdentity(name, identity.version)
             *wheels, source = _distribution_artifacts(dist_dir, dependency, allow_wheel_variants=True)
             source_metadata = _read_split_metadata(source, dependency)
+            checked_metadata.append((source_metadata, source, dependency))
             source_pins = _split_artifact_release_pins(source_metadata, source, dependency, release_names)
             for variant in wheels:
                 metadata = _read_split_metadata(variant, dependency)
+                checked_metadata.append((metadata, variant, dependency))
                 _require_matching_python(source_metadata, metadata, source, variant)
                 pins = _split_artifact_release_pins(metadata, variant, dependency, release_names)
                 if pins != source_pins:
@@ -251,7 +261,20 @@ def distribution_files(
                     raise ReleaseArtifactError(
                         f"split release pins differ between {variant.name} and {source.name}: {differing}"
                     )
+            # Include same-release extras and platform dependencies in the verified
+            # artifact inventory without evaluating markers on this build host or
+            # adding them to the metapackage's default installation requirements.
+            # Follow transitive pins once; valid dependency cycles are harmless.
+            for pin in source_pins:
+                companion = re.split(r"[\[;]", pin, maxsplit=1)[0]
+                if companion not in visited:
+                    pending.add(companion)
             expected.extend((*wheels, source))
+        # Discovery may find a companion after an earlier package referenced a
+        # conflicting version. Validate against the complete inventory so the
+        # answer never depends on package traversal order.
+        for metadata, artifact, dependency in checked_metadata:
+            _split_artifact_release_pins(metadata, artifact, dependency, visited)
     unexpected = sorted(
         path.name
         for path in dist_dir.iterdir()

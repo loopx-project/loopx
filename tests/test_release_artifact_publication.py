@@ -273,6 +273,10 @@ def test_split_platform_wheels_match_static_release_pins(split_artifacts, compan
         variant = packages / f"{prefix}-py3-none-{platform}.whl"
         _write_split_artifact(variant, "loopx-core", pins=(pin.replace("-", "_"),))
 
+    if companion == "loopx-optional-helper":
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", companion)
+
     matching = command("write-checksums", "--output", checksums)
     assert matching.returncode == 0, matching.stderr
     original = checksums.read_bytes()
@@ -281,6 +285,71 @@ def test_split_platform_wheels_match_static_release_pins(split_artifacts, compan
     assert mismatch.returncode == 2, mismatch.stderr
     assert variant.name in mismatch.stderr and companion in mismatch.stderr
     assert checksums.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+def test_split_optional_release_pin_requires_its_artifacts_before_writes(split_artifacts, operation):
+    packages, checksums, command = split_artifacts
+    pin = f'loopx_optional_helper=={SPLIT_VERSION}; extra == "runtime" and sys_platform == "win32"'
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    original = {path.name: path.read_bytes() for path in packages.iterdir()}
+    checksums.write_text("prior manifest\n")
+    arguments = {
+        "normalize-sdist": ["--source-date-epoch", "1700000000"],
+        "write-checksums": ["--output", checksums],
+        "verify-checksums": ["--checksum-file", checksums],
+    }
+    result = command(operation, *arguments[operation])
+    assert result.returncode == 2, result.stderr
+    assert "expected at least one wheel and one sdist for loopx-optional-helper" in result.stderr
+    assert {path.name: path.read_bytes() for path in packages.iterdir()} == original
+    assert checksums.read_text() == "prior manifest\n"
+
+
+@pytest.mark.parametrize("referrer", ["loopx-capability-research", "loopx-workspace"])
+def test_split_optional_pin_conflict_is_independent_of_inventory_order(split_artifacts, referrer):
+    packages, checksums, command = split_artifacts
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(
+            f'loopx-optional-helper=={SPLIT_VERSION}; extra == "runtime"',))
+    for artifact in packages.glob(referrer.replace("-", "_") + "-*"):
+        _write_split_artifact(artifact, referrer, pins=('loopx-optional-helper==1.2.2',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", "loopx-optional-helper")
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert f"split dependency must pin loopx-optional-helper=={SPLIT_VERSION}" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_optional_inventory_follows_transitive_pins_and_cycles(split_artifacts):
+    packages, checksums, command = split_artifacts
+    pin = f'loopx-optional-helper=={SPLIT_VERSION}; extra == "runtime"'
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    for name, pins in (
+        ("loopx-optional-helper", (f'loopx-runtime-data=={SPLIT_VERSION}; sys_platform == "win32"',)),
+        ("loopx-runtime-data", (f"loopx-core=={SPLIT_VERSION}",)),
+    ):
+        prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            _write_split_artifact(packages / f"{prefix}{suffix}", name, pins=pins)
+    # Inventory includes all static release pins without evaluating runner markers
+    # or rewriting the metapackage's mandatory dependencies.
+    meta = {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")}
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 0, result.stderr
+    assert len(checksums.read_text().splitlines()) == 20
+    assert {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")} == meta
+    assert command("verify-checksums", "--checksum-file", checksums).returncode == 0
+    # Optional members retain the ordinary wheel/sdist static-metadata checks.
+    helper = packages / f"loopx_optional_helper-{SPLIT_VERSION}-py3-none-any.whl"
+    _write_split_artifact(helper, "loopx-optional-helper", pins=())
+    rejected = command("write-checksums", "--output", checksums)
+    assert rejected.returncode == 2
+    assert "split release pins differ" in rejected.stderr
+    assert "loopx-runtime-data" in rejected.stderr
 
 
 @pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
