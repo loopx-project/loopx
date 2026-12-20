@@ -1370,7 +1370,6 @@ def _build_active_quota_payload(
     _attach_truthy_fields(
         payload,
         state_projection_gap=prepared.projection_gap,
-        boundary_projection_gap=prepared.boundary_projection_repair,
         operator_question=prepared.item.get("operator_question"),
         missing_gates=prepared.item.get("missing_gates"),
     )

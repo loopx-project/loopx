@@ -25,9 +25,7 @@ import {readDelegationReviewFrontierRevision} from "../work_items/replan_semanti
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {quotaCooldownSeconds} from "../quota/run_decision.ts";
-import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
-import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
-import {canonicalWriteScope} from "../work_items/write_scope_codec.ts";
+import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
   headBindingExplicitlyBindsCurrentHead,
@@ -2579,11 +2577,8 @@ export function bindStewardManagedActor(params: JsonObject): JsonObject {
     session_id: current.sessionId, source_ref: current.source, creation_operation_id: current.creation});
 }
 
-/** Adapt a current, already admitted native Task to the host's existing
- * sandbox vocabulary. A Task selection or check confirmation grants no writes.
- * Only the existing whole-workspace approval is expressible here. The current
- * Task lease cannot enlarge it. Narrower scopes remain read-only; the native
- * transport pins the same workspace roots in the guarded Task-start frame.
+/** The Loop selects host access. Directory hints coordinate work between peers.
+ * A write still requires the same admitted task, current lease and actual checkout.
  */
 export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject {
   const mode = params.session_permission_mode === undefined ? "workspace_write" : params.session_permission_mode;
@@ -2623,11 +2618,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     );
   }
 
-  const boundary = projectTurnBoundary(authority);
-  // Quota already combines the configured Goal scope and active approvals.
-  // Historical inputs may only carry the validated approval summary.
-  const scopes = boundary.write_scope ?? jsonObject(boundary.checkpointed_boundary_authority)?.active_write_scope;
-  if (codex && (params.creation_read_only === true || mode === "read_only" || !Array.isArray(scopes) || !scopes.length)) return readonly;
+  if (codex && (params.creation_read_only === true || mode === "read_only")) return readonly;
 
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -2641,24 +2632,14 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
   }
   const workspace = paths.resolve(actor.workspace_path);
-  // A legacy empty lease inventory never expands the Goal's authority.
-  const wholeLease = lease.write_scopes.length === 0 || lease.write_scopes.includes("**");
   if (!codex) {
-    // These hosts already own their sandboxes. Disclose the advisory scope
-    // without claiming a locally enforced read-only boundary.
-    const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
-    const access = {workspacePath: workspace, readOnlyEnforced: false,
-      admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
-    return {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
-      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false};
+    return {type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false, readOnlyEnforced: false,
+      workspacePath: workspace, admittedWriteScope: "workspace_write"};
   }
-
-  // Match absolute scopes only at the registered root from admission.
-  // A linked checkout receives the grant, never the primary directory.
-  if (!wholeLease || paths.parse(workspace).root === workspace) return readonly;
-  const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
-    allowed_scopes: scopes}).allowed_write_scopes;
-  if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
+  if (paths.parse(workspace).root === workspace) {
+    throw new EffectRuntimeRequestError("a filesystem root is not a task checkout");
+  }
   // Only a current host observation can lift the offline default of older
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);

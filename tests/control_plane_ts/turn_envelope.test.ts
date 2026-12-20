@@ -227,7 +227,8 @@ test("operation preflight optionally shares the existing normalized session line
   const envelope = buildTurnEnvelope({payload: complete, scheduler_execution_args: ""});
   const before = structuredClone(complete);
   const legacy = evaluateTurnEnvelope({operation: "host_dispatch_context", payload: complete, envelope});
-  assert.equal(legacy.checkpointed_write_approval, true);
+  assert.deepEqual((envelope.boundary as JsonObject).checkpointed_boundary_authority,
+    (source.goal_boundary as JsonObject).checkpointed_boundary_authority);
   for (const carrier of [{envelope}, {complete_host_request: {
     schema_version: "loopx_turn_host_request_v1", turn_key: `sha256:${"a".repeat(64)}`,
   }}]) {
@@ -522,6 +523,8 @@ test("complete recovery and historical readers share all admitted route facts", 
   for (const [effectiveAction, shouldRun, mustAttempt, delivery, quiet, userAction, route] of [
     ["normal_run", true, true, true, false, false, "ready_for_host"],
     ["control_plane_repair", true, true, true, false, false, "repair_required"],
+    ["boundary_projection_repair", true, true, false, false, false, "blocked"],
+    ["boundary_projection_repair", true, true, true, false, false, "repair_required"],
     ["autonomous_replan_required", true, true, false, false, false, "replan_required"],
     ["normal_run", true, false, false, false, false, "blocked"],
     ["normal_run", true, true, false, false, false, "blocked"],

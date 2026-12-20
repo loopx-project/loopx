@@ -175,6 +175,9 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
         steward, tmp_path, monkeypatch, validator=False, candidate=candidate if observation else None)
     store, runtime, *_ = steward
     sid = session["session_id"]
+    store.handoff_managed_session(
+        store.load_session(sid), {"managed_permission_mode": "read_only"}, before_publish=lambda: None,
+    )
     start = capture.stat().st_size
     accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="observe", todo_id=todo_id)
     assert created

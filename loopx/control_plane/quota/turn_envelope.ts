@@ -2263,7 +2263,6 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
           request.source_number_tokens)
       : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
-      checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
       ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),
