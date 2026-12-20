@@ -945,6 +945,26 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
         messages = store.messages(sid)
         feedback_rows = [row for row in messages if row["role"] == "user" and "Report feedback" in row["text"]]
         assert len(feedback_rows) == 1 and first["bundle_sha256"] in feedback_rows[0]["text"]
+
+        # Reproduce a writer claiming the Session exactly as a replay checks its route.
+        with monkeypatch.context() as patch:
+            select = bindings.app_steward_session
+
+            def busy_once():
+                patch.setattr(bindings, "app_steward_session", select)
+                with store._session_lock(sid):
+                    return select()
+
+            patch.setattr(bindings, "app_steward_session", busy_once)
+            assert feedback() == accepted
+
+        from loopx.file_lock import exclusive_file_lock
+        with exclusive_file_lock(store._session_path(sid), operation="hold_session_update"):
+            assert "feedback_route" not in read_feedback_route()
+            with pytest.raises(HTTPError) as busy:
+                feedback(text="Do not enqueue while the destination is busy")
+            assert busy.value.code == 503
+        assert store.messages(sid) == messages
         bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
                            executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
         with pytest.raises(ValueError, match="authorized report conversation is unavailable"):
