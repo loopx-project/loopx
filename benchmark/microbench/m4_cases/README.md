@@ -4,7 +4,7 @@ Start with a moment when a successor could waste an experiment, trust an obsolet
 
 Before selecting a case, read [what can leave the machine](OPEN_EVALUATION.md#decide-what-can-leave-the-machine). Public examples and private evaluation use separate task families.
 
-For long histories, [contribute to LoopX-SessionBench](https://huggingface.co/datasets/loopx-long-horizon-research/LoopX-SessionBench/blob/main/CONTRIBUTING.md) on Hugging Face. The JSON pairs here are short regression checks. See [how the two panels differ](LONG_HISTORY.md).
+For long histories use [LoopX-SessionBench](https://github.com/loopx-project/LoopX-SessionBench). [Propose a task](https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=task.yml) or [follow the authoring skill](https://github.com/loopx-project/LoopX-SessionBench/blob/main/skills/loopx-sessionbench/SKILL.md). The JSON pairs here are short regression checks for the Workbench retrieval provider.
 
 Use the [case design worksheet and two worked examples](METHODS.md) to test whether a past observation changes the next check. [中文出题要点](METHODS.md)
 
