@@ -399,6 +399,11 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 raise ValueError("managed Agent identity requires its exact local Core channel")
         elif managed_workspace_path is not None:
             raise ValueError("a managed workspace requires its registered Agent identity")
+        loop_permission = None
+        if (managed_agent_id and agent_id == "codex" and adapter_kind == "codex_app_server"
+                and normalized_mode == CHAT_SESSION_MODE_MANAGED and executor_endpoint_id in (None, "codex")):
+            from ..capabilities.native_chat.machine_defaults import new_loop_permission
+            loop_permission = new_loop_permission(self.root.parent)
         if managed_subscription is not None:
             from ..capabilities.native_chat.managed_subscription import binding
             if (not managed_agent_id or agent_id != "codex" or not codex_home
@@ -410,6 +415,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             "session_id": token,
             "goal_id": normalized_goal_id,
             **({"managed_agent_id": managed_agent_id, "managed_workspace_path": managed_workspace_path} if managed_agent_id is not None else {}),
+            **({"managed_permission_mode": loop_permission} if loop_permission else {}),
             **({"managed_subscription": managed_subscription} if managed_subscription is not None else {}),
             **({"project_context": project_context} if project_context is not None else {}),
             **({"steward_context": steward_context} if steward_context is not None else {}),
@@ -1864,6 +1870,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 "active_turn_id", "last_error_code", "created_at", "updated_at", "last_activity_at",
             )
         } | {
+            **({"managed_permission": {"required_mode": payload.get("managed_permission_mode", "workspace_write"),
+                                       "adapter_mode": None}}
+               if payload.get("managed_agent_id") and payload.get("agent_id") == "codex"
+               and payload.get("adapter_kind") == "codex_app_server" else {}),
             **({"subscription_slot": binding(payload["managed_subscription"])["slot"]}
                if "managed_subscription" in payload else {}),
             **({"managed_agent_id": payload["managed_agent_id"], "goal_instance_id": payload.get("goal_instance_id"),

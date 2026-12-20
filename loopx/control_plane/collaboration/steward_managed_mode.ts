@@ -445,6 +445,10 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
+function codexTaskPermission(mode: unknown): boolean {
+  return mode === "read_only" || mode === "workspace_write" || mode === "unrestricted_explicit";
+}
+
 const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
 const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
 
@@ -536,9 +540,13 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || source.updated_at !== move.if_session_updated_at || !checkout || source.parked_native_working != null
         || (host !== "codex-app-server" && host !== "oar")
         || source.upstream_mode !== (host === "oar" ? "default" : "chat")
-        || move.from_executor !== source.agent_id || move.executor === source.agent_id
-        || (!target && move.executor !== "codex") || move.confirm_unrestricted !== target
-        || move.if_permission_mode !== (target ? "unrestricted_explicit" : "workspace_write")
+        || move.from_executor !== source.agent_id
+        || (move.permission_only === true
+          ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
+          : move.executor === source.agent_id)
+        || (!target && move.executor !== "codex")
+        || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
+        || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
         || (target && move.subscription_slot !== undefined) || params.request != null || params.turn != null) {
       throw new EffectRuntimeRequestError("handoff requires the unchanged idle managed member and a confirmed local executor");
     }
@@ -2538,6 +2546,8 @@ export function bindStewardManagedActor(params: JsonObject): JsonObject {
  * transport pins the same workspace roots in the guarded Task-start frame.
  */
 export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject {
+  const mode = params.session_permission_mode === undefined ? "workspace_write" : params.session_permission_mode;
+  if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
   const actor = requireJsonObject(params.actor, "original native Task actor");
   const authority = requireJsonObject(params.authority, "admitted Task authority");
   const validation = requireJsonObject(params.validation, "current Task validation plan");
@@ -2577,7 +2587,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   // Quota already combines the configured Goal scope and active approvals.
   // Historical inputs may only carry the validated approval summary.
   const scopes = boundary.write_scope ?? jsonObject(boundary.checkpointed_boundary_authority)?.active_write_scope;
-  if (codex && (params.creation_read_only === true || !Array.isArray(scopes) || !scopes.length)) return readonly;
+  if (codex && (params.creation_read_only === true || mode === "read_only" || !Array.isArray(scopes) || !scopes.length)) return readonly;
 
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -2609,6 +2619,12 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
     allowed_scopes: scopes}).allowed_write_scopes;
   if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
+  if (mode === "unrestricted_explicit") {
+    if (params.host_network_disabled !== false) {
+      throw new EffectRuntimeRequestError("the Codex host cannot grant full access");
+    }
+    return {type: "dangerFullAccess"};
+  }
   // Only a current host observation can lift the offline default of older
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);

@@ -181,12 +181,14 @@ def builtin_chat_endpoints(
     Availability itself stays a live probe; nothing is installed or granted.
     """
 
+    from ..capabilities.native_chat.machine_defaults import MANAGED_CODEX_MODES
+
     return [
         {
             "agent_id": "codex",
             "display_name": "Codex",
             "adapter_kind": "codex_app_server",
-            **_handoff_access("workspace_write"),
+            **_handoff_access(*MANAGED_CODEX_MODES),
             **_executable_readiness(codex_bin),
             "streaming": True,
             "resume": True,

@@ -34,7 +34,8 @@ def _launch(controller: Any, selection: dict[str, Any]) -> SessionLaunch:
         raise CodexChatAgentError("The selected executor is unavailable.", error_code="provider_unavailable", gate=None)
     unrestricted = admitted_executor(executor, item, managed=True)
     if (selection["if_permission_mode"] not in item.get("managed_handoff_permissions", ())
-            or unrestricted is not selection["confirm_unrestricted"]):
+            or unrestricted is not (executor != "codex")
+            or selection["confirm_unrestricted"] is not (selection["if_permission_mode"] == "unrestricted_explicit")):
         raise ManagedHandoffConflict("The receiver access has changed.")
     home, defaults = controller.codex_home, {}
     if item.get("managed_subscription_supported") is True:
@@ -94,17 +95,23 @@ def handoff_managed_executor(
     fields = {"goal_id", "goal_instance_id", "managed_agent_id", "if_session_updated_at",
               "from_executor", "executor", "agent_model_id", "agent_reasoning_effort", "confirm_unrestricted",
               "if_permission_mode"}
-    if (not isinstance(body, dict) or set(body) not in (fields, fields | {"subscription_slot"})
+    # A permission-only request has no model, subscription or replacement thread.
+    permission_fields = (fields - {"agent_model_id", "agent_reasoning_effort"}) | {"permission_only"}
+    permission_only = isinstance(body, dict) and set(body) == permission_fields and body["permission_only"] is True
+    if permission_only:
+        selection = {**body, "session_id": session_id}
+    elif (not isinstance(body, dict) or set(body) not in (fields, fields | {"subscription_slot"})
             or not isinstance(body["agent_model_id"], str) or not isinstance(body["executor"], str)
             or not isinstance(body["from_executor"], str) or body["from_executor"] == body["executor"]
             or type(body["confirm_unrestricted"]) is not bool or not isinstance(body["if_permission_mode"], str)
             or ("subscription_slot" in body and not managed_subscription.valid_slot(body["subscription_slot"]))):
         raise ValueError("Select the original member and a different managed executor.")
-    model = normalize_agent_model_id(body["agent_model_id"])
-    effort = body["agent_reasoning_effort"]
-    if effort is not None:
-        effort = normalize_agent_reasoning_effort(effort)
-    selection = {**body, "session_id": session_id, "agent_model_id": model, "agent_reasoning_effort": effort}
+    else:
+        model = normalize_agent_model_id(body["agent_model_id"])
+        effort = body["agent_reasoning_effort"]
+        if effort is not None:
+            effort = normalize_agent_reasoning_effort(effort)
+        selection = {**body, "session_id": session_id, "agent_model_id": model, "agent_reasoning_effort": effort}
     store: ChatSessionStore = controller.store
     with controller._session_adapter_lock(session_id):
         source = store.load_session(session_id)
@@ -112,6 +119,16 @@ def handoff_managed_executor(
             raise KeyError("chat session was not found")
         checkout = _admit(controller, source, selection)
         commit = managed_session_goal_commit(store=store, registry_path=controller.registry_path, session_id=session_id)
+        if permission_only:
+            with commit():
+                if checkout != _admit(controller, source, selection):
+                    raise ManagedHandoffConflict("The managed checkout changed.")
+                try:
+                    return store.handoff_managed_session(
+                        source, {"managed_permission_mode": selection["if_permission_mode"]}, before_publish=lambda: None,
+                    )
+                except RuntimeError as exc:
+                    raise ManagedHandoffConflict("The managed session changed.") from exc
         launch = _launch(controller, selection)
         target = launch.open(controller, work_dir=checkout, goal_id=source["goal_id"], objective=objective,
                              project_coordination=True, check_preparation=True, managed_read_default=True)
@@ -119,6 +136,8 @@ def handoff_managed_executor(
         try:
             _confirm(launch, target, checkout)
             binding = launch.binding(controller, target)
+            if selection["executor"] == "codex":
+                binding["managed_permission_mode"] = selection["if_permission_mode"]
             cutover = _prepare_core_executor_cutover(
                 controller, source=source, receiver={**source, **binding},
                 from_executor=selection["from_executor"], to_executor=selection["executor"],
@@ -152,6 +171,12 @@ def handoff_managed_executor(
 
 def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]) -> dict[str, Any]:
     """Keep all conversation state. Only the verified executor binding is replaced."""
+    if set(binding) == {"managed_permission_mode"}:
+        from .machine_defaults import MANAGED_CODEX_MODES
+        if (row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or not row.get("managed_agent_id")
+                or row.get("agent_id") != "codex" or binding["managed_permission_mode"] not in MANAGED_CODEX_MODES):
+            raise ValueError("Invalid managed permission change.")
+        return {**row, **binding, "updated_at": utc_now()}
     thread = _opaque_id(binding["upstream_thread_id"], field="upstream_thread_id")
     history = row.get("upstream_context_history") or []
     if (row.get("session_mode") != CHAT_SESSION_MODE_MANAGED or not row.get("managed_agent_id")
@@ -171,6 +196,8 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
     )
     updated = {**row, **binding, **settings, "upstream_context_history": [*history, previous],
                "last_error_code": None, "last_activity_at": now, "updated_at": now}
+    if binding["agent_id"] != "codex":
+        updated.pop("managed_permission_mode", None)
     for key in ("managed_subscription", "codex_chat_configuration"):
         if updated.get(key) is None:
             updated.pop(key, None)

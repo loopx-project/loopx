@@ -75,6 +75,16 @@ test("a network-capable Codex host only gets network on the admitted writable ta
   const expected = {type: "workspaceWrite", writableRoots: ["/exercise"], networkAccess: true,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
   assert.deepEqual(canonicalNativeTaskSandboxPolicy(input), expected);
+  const full = {...input, session_permission_mode: "unrestricted_explicit"};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy(full), {type: "dangerFullAccess"});
+  const read = {type: "readOnly", networkAccess: false};
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...full, session_permission_mode: "read_only"}), read);
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...full, creation_read_only: true}), read);
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...full, registered_watch: {todo_id: "original"}}), read);
+  assert.deepEqual(canonicalNativeTaskSandboxPolicy({...full, task_lease: {...input.task_lease, write_scopes: ["one"]}}), read);
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...full, task_lease: {...input.task_lease, owner: "other"}}));
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...full, host_network_disabled: true}));
+  assert.throws(() => canonicalNativeTaskSandboxPolicy({...full, session_permission_mode: "invalid"}));
   assert.deepEqual(canonicalNativeTaskSandboxPolicy({...input, validation: {todo_id: "original", state: "unbound",
     reason: "no_declaration", source: null, canonical_done: false, effects: []}}), expected);
   for (const change of [{task_class: "continuous_monitor"}, {agent_id: "peer"}, {claimed_by: "other"}, {todo_id: "other"}]) {

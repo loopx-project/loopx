@@ -105,6 +105,7 @@ class CodexNetworkTaskGuard:
 
     launch: TurnGuard
     session: CodexChatAgentSession
+    full_access: bool = False
 
     @contextmanager
     def __call__(self) -> Iterator[None]:
@@ -1434,17 +1435,19 @@ def prepare_native_turn_text(session: CodexChatAgentSession, user_message: str, 
     read_only_policy: JsonDict = {"type": "readOnly", "networkAccess": False}
     if native_task:
         network = isinstance(turn_start_guard, CodexNetworkTaskGuard) and turn_start_guard.session is session
+        full = isinstance(turn_start_guard, CodexNetworkTaskGuard) and network and turn_start_guard.full_access
         workspace_policy: JsonDict = {"type": "workspaceWrite", "writableRoots": [str(session.work_dir.resolve())],
                                       "networkAccess": network, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
         if (turn_start_guard is None or session._launch_guard is None or turn_start_guard is not session._launch_guard
                 or sandbox_policy is None or session.execution_mode
-                or not (_matches_policy(sandbox_policy, read_only_policy) or _matches_policy(sandbox_policy, workspace_policy))
+                or not (_matches_policy(sandbox_policy, {"type": "dangerFullAccess"}) if full else
+                        _matches_policy(sandbox_policy, read_only_policy) or _matches_policy(sandbox_policy, workspace_policy))
                 or session.read_only_review or session.project_context is not None
                 or session.permissions_profile is not None or session.sandbox != "read-only"):
             raise ValueError("native Task transport requires the original read-only Session, bound workspace policy and current host launch guard")
         # Refresh before acquiring the transport lock. The launch guard inside
         # the lock cannot issue another RPC on this same connection.
-        if network and sandbox_policy["networkAccess"] and _native_task_network_disabled(session):
+        if network and (full or sandbox_policy["networkAccess"]) and _native_task_network_disabled(session):
             raise ValueError("managed Codex network permission changed before launch")
     elif sandbox_policy is not None and not _matches_policy(sandbox_policy, read_only_policy):
         raise ValueError("an ordinary Chat Turn cannot install a native execution policy")
