@@ -2507,3 +2507,184 @@ test('an opted-in private open adopts one verified page, cursor and stream witho
     { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
   ]) await assert.rejects(openManagerSession('reader'), ManagerError);
 });
+
+// A queued prompt is already stored before its turn starts. Queue membership and promotion come from Core.
+async function runningSteward(ctx: import('node:test').TestContext, goal = false) {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  const posts: { delivery: string; message: string; client_turn_id: string }[] = [];
+  const pending: Array<(value: Response) => void> = [];
+  const signals: AbortSignal[] = [];
+  const session = goal ? { session_id: 's1', goal_id: 'g1', channel_id: 'goal.g1' } : { session_id: 's1', channel_id: 'manager' };
+  const history = [{ message_id: 'u1', turn_id: 't1', role: 'user', text: 'First question' }];
+  const core = {
+    active: 't1' as string | null,
+    waiting: [] as { turn_id: string; preview: string }[],
+    hold: false, read: undefined as ((value: Response) => void) | undefined, queueOwner: 's1',
+    snapshot: () => json({
+      ok: true, session: { ...session, active_turn_id: core.active },
+      active_turn: core.active ? { turn_id: core.active, status: 'running' } : null, messages: history,
+    }),
+  };
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json(goal ? { ...session, context_kind: 'goal', session } : session);
+    if (path.endsWith('/sessions/s1')) {
+      if (core.hold) return new Promise<Response>(resolve => { core.read = resolve; });
+      return core.snapshot();
+    }
+    if (path.endsWith('/sessions/s1/queue')) {
+      return json({ ok: true, session_id: core.queueOwner, active_turn_id: core.active, turns: core.waiting });
+    }
+    if (path.endsWith('/sessions/s1/turns') && init?.method === 'POST') {
+      posts.push(JSON.parse(String(init.body)));
+      signals.push(init.signal!);
+      return new Promise<Response>(resolve => pending.push(resolve));
+    }
+    const match = /\/turns\/([^/]+)\/events$/.exec(path);
+    if (match) return new Response(new ReadableStream({ start(controller) { streams.set(match[1]!, controller); } }));
+    return json({});
+  });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    if (old) Object.defineProperty(globalThis, 'location', old);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const mount = (token = 'test-token') => createElement(StewardPage, {
+    token, failure: null, goalScope: goal ? { goalId: 'g1', registeredAgents: ['review'] } : undefined,
+  });
+  await act(async () => {
+    ui = create(mount(), { createNodeMock: () => ({ scrollIntoView() {} }) });
+    await tick();
+  });
+  assert.ok(streams.has('t1'));
+  const input = () => ui.root.findByType('textarea').props;
+  const type = (value: string) => act(async () => { input().onChange({ target: { value } }); });
+  const submit = () => act(async () => {
+    input().onKeyDown({ key: 'Enter', nativeEvent: {}, preventDefault() {} });
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await tick();
+  });
+  const accept = (turn_id: string, message: string) => {
+    history.push({ message_id: 'u-' + turn_id, role: 'user', text: message, turn_id });
+    return json({ ok: true, session_id: 's1', turn_id, status: 'queued', events_url: '/api/chat/sessions/s1/turns/' + turn_id + '/events' });
+  };
+  const reply = (response: Response) => act(async () => { pending.shift()!(response); await tick(); });
+  const finish = (turn_id: string, next: string | null) => act(async () => {
+    core.active = next;
+    history.push({ message_id: 'a-' + turn_id, role: 'agent', text: 'Final answer ' + turn_id, turn_id });
+    const stream = streams.get(turn_id)!;
+    stream.enqueue(new TextEncoder().encode('event: turn.completed\ndata: {"payload":{}}\n\n'));
+    stream.close();
+    await tick();
+  });
+  const view = () => JSON.stringify(ui.toJSON());
+  const strip = () => ui.root.findAllByProps({ className: 'queue-text' }).map(n => n.children.join(''));
+  return { ui, mount, streams, core, posts, signals, type, input, submit, accept, reply, finish, view, strip };
+}
+
+for (const goal of [false, true]) test('Steward queues once while streaming, retains edits and follows Core promotion in order, goal=' + goal, async ctx => {
+  const h = await runningSteward(ctx, goal);
+  assert.equal(h.input().disabled, false);
+  await h.type('Second question');
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+  await h.submit();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0]!.delivery, 'queue');
+  assert.equal(h.posts[0]!.message, 'Second question');
+  assert.ok(h.posts[0]!.client_turn_id);
+  await h.type('Third question');
+  h.core.waiting = [{ turn_id: 't2', preview: 'Second question' }];
+  await h.reply(h.accept('t2', 'Second question'));
+  assert.equal(h.input().value, 'Third question');
+  assert.deepEqual(h.strip(), ['Second question']);
+  await h.submit();
+  h.core.waiting.push({ turn_id: 't3', preview: 'Third question' });
+  await h.reply(h.accept('t3', 'Third question'));
+  assert.equal(h.input().value, '');
+  assert.deepEqual(h.strip(), ['Second question', 'Third question']);
+  assert.deepEqual([...h.streams.keys()], ['t1']);
+  h.core.waiting.shift();
+  await h.finish('t1', 't2');
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+  assert.match(h.view(), /Final answer t1/);
+  assert.match(h.view(), /Second question/);
+  assert.deepEqual(h.strip(), ['Third question']);
+  assert.equal(h.view().split('Third question').length, 2, 'the history echo is not rendered a second time');
+  h.core.waiting.shift();
+  await h.finish('t2', 't3');
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2', 't3']);
+  assert.deepEqual(h.strip(), []);
+});
+
+for (const hold of [true, false]) test('late queue acceptance follows the promoted turn across history settlement, held=' + hold, async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Slow acknowledgement');
+  await h.submit();
+  h.core.hold = hold;
+  await h.finish('t1', null);
+  const stale = h.core.snapshot();
+  if (hold) assert.ok(h.core.read);
+  h.core.hold = false;
+  h.core.active = 't2';
+  await h.reply(h.accept('t2', 'Slow acknowledgement'));
+  await act(async () => { h.core.read?.(stale); await tick(); });
+  assert.match(h.view(), /Final answer t1/);
+  assert.match(h.view(), /Slow acknowledgement/);
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+  assert.deepEqual(h.strip(), []);
+});
+
+test('Steward preserves the draft and retry identity on an ambiguous queue receipt and shows a definite refusal', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Retry me');
+  await h.submit();
+  await h.reply(json({ ok: true, session_id: 'other', turn_id: 't2', events_url: '/api/chat/sessions/s1/turns/t2/events' }));
+  assert.equal(h.input().value, 'Retry me');
+  assert.match(h.view(), /未确认消息是否送达/);
+  await h.submit();
+  assert.equal(h.posts[0]!.client_turn_id, h.posts[1]!.client_turn_id);
+  await h.reply(new Response(JSON.stringify({ error_code: 'session_queue_full', delivery_state: 'not_delivered' }), { status: 429 }));
+  assert.match(h.view(), /队列已满/);
+  assert.equal(h.input().value, 'Retry me');
+  assert.deepEqual([...h.streams.keys()], ['t1']);
+});
+
+test('queue read and late acceptance cannot leak across a Steward owner change', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('First owner');
+  await h.submit();
+  h.core.queueOwner = 'other';
+  h.core.waiting = [{ turn_id: 't2', preview: 'Private queue' }];
+  await act(async () => { h.ui.update(h.mount('changed-token')); await tick(); });
+  assert.equal(h.signals[0]?.aborted, true);
+  await h.type('Next owner');
+  await h.reply(h.accept('t2', 'First owner'));
+  assert.equal(h.input().value, 'Next owner');
+  assert.doesNotMatch(h.view(), /Private queue|First owner/);
+});
+
+test('a terminal event before promotion watches the queue head without claiming it is running', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Waiting');
+  await h.submit();
+  h.core.waiting = [{ turn_id: 't2', preview: 'Waiting' }];
+  await h.reply(h.accept('t2', 'Waiting'));
+  await h.finish('t1', null);
+  const watcher = h.streams.get('t2')!;
+  assert.ok(watcher);
+  assert.match(h.view(), /Final answer t1/);
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 0);
+  h.core.active = 't3';
+  h.core.waiting = [];
+  await act(async () => {
+    watcher.enqueue(new TextEncoder().encode('event: turn.started\ndata: {}\n\n'));
+    watcher.close();
+    await tick();
+  });
+  assert.ok(h.streams.has('t3'), 'the snapshot alone can name a different active turn');
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+});

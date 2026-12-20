@@ -938,7 +938,7 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string; openingChannel?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string | null; openingChannel?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
   const params = managerHistoryQuery(options);
@@ -969,8 +969,9 @@ export async function readManagerSessionSnapshot(
       }
     }
   }
-  if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
-    && !isManagerTail(sessionId, snapshot, active)) {
+  if (options.afterTurnId !== undefined && active && active.turnId !== options.afterTurnId
+    && (options.goalId ? active.eventsPath !== buildManagerTurnEventsPath(sessionId, active.turnId)
+      : !isManagerTail(sessionId, snapshot, active))) {
     throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
   }
   return parseSessionPage(sessionId, snapshot, active, options.goalId);
@@ -1177,20 +1178,42 @@ export async function uploadStewardFile(
   return upload;
 }
 
+/** Core can echo a prompt in history before it starts. Only the session queue knows what is waiting. */
+export async function readManagerQueue(token: string | undefined, sessionId: string, signal: AbortSignal) {
+  const page = await call<Record<string, unknown>>(token,
+    `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/queue`, { signal });
+  if (page.ok !== true || page.session_id !== sessionId || !Array.isArray(page.turns)) {
+    throw new ManagerError(502, 'bad_queue_answer', 'Invalid session queue');
+  }
+  return page.turns.map(value => {
+    const row = objectRow(value);
+    if (typeof row.turn_id !== 'string' || !row.turn_id.trim() || typeof row.preview !== 'string') {
+      throw new ManagerError(502, 'bad_queue_answer', 'Invalid queued turn');
+    }
+    return { turnId: row.turn_id, preview: Array.from(row.preview).slice(0, 240).join('') };
+  });
+}
+
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
 export async function sendManagerTurn(
   token: string | undefined, sessionId: string, text: string, clientTurnId: string,
-  signal?: AbortSignal, options: { attachments?: ChatImage[]; uploads?: string[] } = {},
+  signal?: AbortSignal, options: { attachments?: ChatImage[]; uploads?: string[]; queue?: boolean } = {},
 ): Promise<{ turnId: string; eventsPath: string; status?: string }> {
-  const accepted = await call<{ turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
+  const accepted = await call<{ ok?: boolean; session_id?: string; turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
     method: 'POST', signal,
     body: JSON.stringify({
       message: text, client_turn_id: clientTurnId,
+      ...(options.queue && { delivery: 'queue' }),
       ...(options.attachments?.length ? { attachments: options.attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
       ...(options.uploads?.length ? { uploads: options.uploads } : {}),
     }),
   });
-  if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
+  if (typeof accepted.turn_id !== 'string' || !accepted.turn_id.trim() || typeof accepted.events_url !== 'string'
+    || !accepted.events_url || accepted.ok === false || (accepted.session_id != null && accepted.session_id !== sessionId)
+    || (options.queue && (accepted.ok !== true || accepted.session_id !== sessionId
+      || accepted.events_url !== `/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(accepted.turn_id)}/events`))) {
+    throw new ManagerError(502, 'bad_turn_answer', 'The Core did not confirm this turn');
+  }
   return {
     turnId: accepted.turn_id,
     eventsPath: proxyPathOfCorePath(accepted.events_url),
