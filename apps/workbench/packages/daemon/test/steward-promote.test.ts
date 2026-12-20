@@ -652,6 +652,44 @@ test('S4 promoteTaskToGoal enforces fence-before-Core, fail-closed rollback, 30s
     assert.equal(ledger.dispatch.getTask(task2.id)?.promotedGoalId, okCreate.goalId);
     assert.equal(loopx.binding(task2.threadId!)?.goalId, okCreate.goalId);
     assert.equal(loopx.binding(task2.threadId!)?.permission, 'workspace_auto');
+
+    // 7. A blank steward title means "use the task name", not "the user explicitly typed that name".
+    // Exercise the real HTTP /promote-goal route for blank, explicit-same-as-task, and consent-off.
+    const titleTasks = await ledger.dispatch.taskPlan({ tasks: [
+      { title: '管家默认任务名', objective: '验证空白标题仍可自动取名', cwd: workdir, doneWhen: ['自动取名建议被调用'] },
+      { title: '显式同名任务', objective: '验证用户显式输入同名标题时不自动取名', cwd: workdir, doneWhen: ['不调用自动取名'] },
+      { title: '关闭授权任务', objective: '验证关闭 Goal 取名授权后不调用模型', cwd: workdir, doneWhen: ['不调用自动取名'] },
+    ] });
+    for (const task of titleTasks.tasks) await waitFor(() => ledger.dispatch.getTask(task.id)?.status === 'idle');
+
+    let goalTitlesAllowed = true;
+    let suggestionCalls = 0;
+    loopx.attachAutoTitle({
+      isGoalAllowed: () => goalTitlesAllowed,
+      async suggestGoalTitle() { suggestionCalls += 1; return null; },
+    });
+    const promoteWithTitle = async (taskId: string, title: string) => {
+      const response = await fetch(`http://127.0.0.1:${httpPort}/api/steward/tasks/${encodeURIComponent(taskId)}/promote-goal`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'create', title, permission: 'workspace_auto' }),
+      });
+      if (response.status !== 200) assert.fail(await response.text());
+      return response.json() as Promise<Record<string, any>>;
+    };
+
+    await promoteWithTitle(titleTasks.tasks[0]!.id, '   ');
+    await waitFor(() => suggestionCalls === 1);
+    assert.equal(suggestionCalls, 1, 'blank requested title retains implicit-title intent');
+
+    await promoteWithTitle(titleTasks.tasks[1]!.id, '显式同名任务');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(suggestionCalls, 1, 'an explicitly supplied title skips naming even when it equals the task name');
+
+    goalTitlesAllowed = false;
+    await promoteWithTitle(titleTasks.tasks[2]!.id, '   ');
+    await new Promise(resolve => setTimeout(resolve, 120));
+    assert.equal(suggestionCalls, 1, 'disabled Goal-title consent makes no suggestion call');
   } finally {
     await manager.shutdown();
     await new Promise<void>((r) => sockServer.close(() => r()));
