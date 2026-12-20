@@ -944,6 +944,8 @@ all welcome.
   [Contributor Tasks](docs/development/contributor-tasks.md), or bring a
   self-contained fix. The [contribution guide](CONTRIBUTING.md) covers setup,
   validation and the PR process; larger changes start with a discussion.
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) measures session retrieval across long tasks.
+  [Contribute a synthetic history or challenge a case](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md) with your agent. Keep real sessions local.
 - **Join the conversation:** [Discord](https://discord.gg/XmGgQyCFZd) ·
   [Lark](docs/assets/loopx-lark-developer-group.png) ·
   [WeChat](docs/assets/loopx-wechat-contact.png).
