@@ -125,7 +125,12 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     before = registry.read_bytes()
     first = contribution(observe(candidate))["facts"]
     assert first["recommendation"] == "propose_reversible_trial"
-    failed = {**candidate, "trial_feedback": {
+    # The receiver gets only the proposal and the original owner's result.
+    # Recheck current applicability and enabled state separately.
+    selected = {k: first[k] for k in ("capability_id", "candidate_revision",
+                                      "configuration_ref", "effect_ref", "rollback_ref")}
+    assert selected["candidate_revision"] == "revision-v1"
+    failed = {**selected, "applicable": True, "enabled": False, "trial_feedback": {
         "outcome_ref": "owner/outcome-v1", "trial_basis_digest": first["trial_basis_digest"],
         "status": "failed"}}
     facts = contribution(observe(failed))["facts"]
@@ -141,6 +146,7 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     fresh = {**candidate, "candidate_revision": "revision-v2"}
     independent = contribution(observe(failed, fresh))["facts"]
     assert independent["recommendation"] == "propose_reversible_trial"
+    assert independent["candidate_revision"] == "revision-v2"
     assert independent["trial_basis_digest"] != first["trial_basis_digest"]
     assert contribution(observe(candidate, failed, fresh))["facts"] == independent
     # Invalid feedback only loses this optional contribution. A fresh original

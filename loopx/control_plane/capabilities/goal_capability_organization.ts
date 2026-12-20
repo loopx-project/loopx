@@ -115,7 +115,11 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
       continue;
     }
     if (observed.has(refs.trial_basis_digest)) continue;
-    return { ...base, ...refs, recommendation: "propose_reversible_trial",
+    // A receiver cannot recover the selected revision from the digest. Keep
+    // it on proposals only, never as a claim about the source of stale feedback.
+    return { ...base, ...refs,
+      ...(trial.candidate_revision == null ? {} : { candidate_revision: trial.candidate_revision }),
+      recommendation: "propose_reversible_trial",
       reason_code: "trial_has_effect_and_rollback_basis" };
   }
   if (reviewed) return reviewed;
@@ -130,7 +134,9 @@ export const improvementContextProvider: AgentContextProvider = {
     const observation = jsonObject(input.observations.capability_improvement) ?? {};
     const plan = planCapabilityImprovement(policy, observation, input.scope);
     return {
-      guidance: ["Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."],
+      guidance: [plan.recommendation === "propose_reversible_trial"
+        ? "Require owner admission and current effect/rollback refs. In trial_feedback copy trial_basis_digest and include verified owner status and outcome_ref. Advice only."
+        : "Use enabled capabilities directly. Trials need original-owner admission and current effect/rollback refs. Feedback is caller-declared: re-read its owner; success is not utility. Refine failed trials only with changed inputs and fresh feedback. Advice grants no authority; empty/failed advice must not stop useful work."],
       facts: {
         planning_trigger: observation.trigger === "replan" ? "replan" : "before_plan",
         ...Object.fromEntries(Object.entries(plan).filter(([key]) => ![
