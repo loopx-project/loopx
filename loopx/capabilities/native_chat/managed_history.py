@@ -101,6 +101,7 @@ class ManagedHistory:
     attempt_count: int = 0
     progress: dict[str, tuple[str, str, str, str, str] | None] = field(default_factory=dict)
     last_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
+    last_quota_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -110,7 +111,11 @@ class ManagedHistory:
     def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
         self.attempt_count += 1
         self.progress[client] = None if client in self.progress else progress
-        base, marker, _ = client.removeprefix("managed.").partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
+        attempt = client.removeprefix("managed.")
+        slot, retry, ordinal = attempt.rpartition(ADVANCEMENT_QUOTA_RETRY_PREFIX)
+        if retry and is_advancement_attempt_suffix(retry + ordinal):
+            self.last_quota_ordinal[slot] = max(self.last_quota_ordinal.get(slot, (0, "")), (len(ordinal), ordinal))
+        base, marker, _ = attempt.partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
         operation = advancement_operation(client, base) if marker else None
         if operation:
             # Canonical decimal strings sort by length then digits. Never use
@@ -122,27 +127,25 @@ class ManagedHistory:
         digits = str(step)
         return self.last_ordinal.get(base, (0, "")) > (len(digits), digits)
 
+    def has_later_quota_retry(self, slot: str, attempt: str) -> bool:
+        """Numbered retries follow every admission and precommit attempt of this slot."""
+        prefix = slot + ADVANCEMENT_QUOTA_RETRY_PREFIX
+        digits = attempt[len(prefix):] if attempt.startswith(prefix) else ""
+        return self.last_quota_ordinal.get(slot, (0, "")) > (len(digits), digits)
+
+    def unretried_progress(self, operation: str) -> tuple[str, str, str, str, str] | None:
+        if operation in self.last_quota_ordinal:
+            return None
+        return self.progress.get("managed." + operation)
+
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""
         if self.has_later_attempt(base, step):
             return True
         if any("managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES):
             return True
-        slot_prefix = "managed." + candidate + ADVANCEMENT_QUOTA_RETRY_PREFIX
-        if any(client.startswith(slot_prefix) and is_advancement_attempt_suffix(client[len("managed." + candidate):])
-               for client in self.progress):
-            return True
-        if ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
-            slot, _, ordinal_text = candidate.rpartition(ADVANCEMENT_QUOTA_RETRY_PREFIX)
-            if ordinal_text.isascii() and ordinal_text.isdecimal() and not ordinal_text.startswith("0"):
-                target_ord = int(ordinal_text)
-                quota_prefix = "managed." + slot + ADVANCEMENT_QUOTA_RETRY_PREFIX
-                for client in self.progress:
-                    if client.startswith(quota_prefix):
-                        other = client[len(quota_prefix):]
-                        if other.isascii() and other.isdecimal() and not other.startswith("0") and int(other) >= target_ord:
-                            return True
-        return False
+        slot = base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "")
+        return self.has_later_quota_retry(slot, candidate)
 
     def prior_progress(
         self, actor: Mapping[str, Any], base: str, todo_ids: set[str],
@@ -156,7 +159,7 @@ class ManagedHistory:
         prefix: dict[int, tuple[str, str]] = {}
         for step in range(len(self.progress)):
             operation = base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "")
-            item = self.progress.get("managed." + operation)
+            item = self.unretried_progress(operation)
             if not item:
                 break
             goal, agent, todo, turn, effect = item
