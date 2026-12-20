@@ -405,9 +405,9 @@ retirement and `loopx-core` retains single-writer authority. The
 [Workbench and Feishu roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
 maps eight user tasks to five end-to-end verification paths, retaining six
 interaction scenarios and the F1–F6 migration exit criteria. First verify one
-Loop from startup through revision and acceptance, including the steward
-returning corrections to the owner. Then verify a small team actually uses the
-revision before expanding to multiple Loops, Feishu and multiple hosts.
+Loop from startup through revision and acceptance. Then verify the steward
+returns corrections to the owner and a small team uses the revision. Finally
+expand to multiple Loops, Feishu and multiple hosts.
 Priority guides test order. Section 3 still governs milestone acceptance.
 
 ### Relationship to Existing Documents
