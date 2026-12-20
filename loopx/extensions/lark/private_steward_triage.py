@@ -16,7 +16,7 @@ from ...capabilities.native_chat.steward_triage import (
 )
 from ...chat.store import RESUMABLE_SESSION_STATES, _atomic_write_json, _read_json
 from ...file_lock import exclusive_file_lock
-from .card_callback import callback_timestamp, read_callback_card_content
+from .card_callback import callback_timestamp, verify_callback_card
 from .conversation_identity import identity_ref
 from .goal_channel_transport import call, find_first_string, json_payload, lark_args
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN, require_card_callback_identity
@@ -148,70 +148,16 @@ def _buttons(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:
             if element.get("tag") == "action" for button in element["actions"]]
 
 
-def _card_element_matches(observed: object, expected: Mapping[str, Any]) -> bool:
-    if observed == expected:
-        return True
-    if expected.get("tag") == "action":
-        if not isinstance(observed, Mapping) or set(observed) != {"tag", "actions"} or observed["tag"] != "action":
-            return False
-        actual, original = observed["actions"], expected.get("actions")
-        if not isinstance(actual, list) or not isinstance(original, list) or len(actual) != len(original):
-            return False
-        identifiers = []
-        for button, source in zip(actual, original):
-            if (not isinstance(button, Mapping)
-                    or set(button) != {"tag", "text", "type", "custom_action_id", "behaviors"}
-                    or set(source) != {"tag", "text", "type", "value"}
-                    or source.get("tag") != "button" or button["tag"] != "button"
-                    or button["type"] != source["type"]
-                    or button["text"] not in (source["text"], {**source["text"], "i18n": {}})
-                    or button["behaviors"] != [{"type": "callback"}]):
-                return False
-            identifier = button["custom_action_id"]
-            if not isinstance(identifier, str) or not identifier or len(identifier) > 200:
-                return False
-            identifiers.append(identifier)
-        return len(set(identifiers)) == len(identifiers)
-    text = expected.get("text")
-    if expected.get("tag") != "div" or not isinstance(text, Mapping) or text.get("tag") != "plain_text":
-        return False
-    return observed == {**expected, "text": {**text, "tag": "lark_md"}}
-
-
 def _read_exact_card(
     transport: LarkPrivateConversations, record: dict[str, Any], selected: dict[str, Any],
 ) -> bool:
     stamp = record["triage"]
-    observed = read_callback_card_content(
+    return verify_callback_card(
+        expected=stamp["card"], steward=True,
         runner=transport.runner, cli_bin=transport.cli_bin, profile=record["profile"],
         message_id=stamp["message_id"], chat_id=record["event"]["chat_id"],
         app_id=selected["observation"]["bot_app_id"],
-    )
-    try:
-        payload = json.loads(observed) if isinstance(observed, str) else observed
-    except ValueError:
-        return False
-    if not isinstance(payload, Mapping) or set(payload) - {"header", "elements", "config"}:
-        return False
-    config = payload.get("config", {})
-    if not isinstance(config, Mapping) or config.get("enable_forward", False) is not False:
-        return False
-    expected = stamp["card"]
-    # The provider can elide callback values, add empty i18n maps and rewrite
-    # plain text div tags. This readback checks the exact App, message, chat
-    # and visible controls. It cannot attest omitted parameters: capture_callback
-    # independently matches the complete authenticated value to the outbound
-    # record and revalidates the current binding and permitted Goal scope.
-    header = expected["header"]
-    observed_header = payload.get("header")
-    if observed_header not in (header, {**header, "title": {**header["title"], "i18n": {}}}):
-        return False
-    elements = payload.get("elements")
-    return (
-        isinstance(elements, list) and len(elements) == len(expected["elements"])
-        and all(_card_element_matches(actual, original)
-                for actual, original in zip(elements, expected["elements"]))
-    )
+    ) is True
 
 
 def capture_callback(

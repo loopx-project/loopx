@@ -39,7 +39,7 @@ def callback_card_content_matches(
     )
 
 
-def read_callback_card_content(
+def verify_callback_card(
     *,
     runner: CommandRunner,
     cli_bin: str,
@@ -47,8 +47,13 @@ def read_callback_card_content(
     message_id: str,
     chat_id: str,
     app_id: str,
-) -> object:
-    """Retry best-effort callback hydration through exact message readback."""
+    expected: Mapping[str, Any],
+    card_content: object = None,
+    steward: bool = False,
+) -> bool | None:
+    """None means unavailable, False means drift. Steward always reads the live card."""
+    if not steward and card_content is not None and card_content != "":
+        return callback_card_content_matches(card_content, expected)
     result = call(
         runner,
         lark_args(
@@ -67,13 +72,13 @@ def read_callback_card_content(
     )
     if result.get("returncode") != 0:
         return None
-    return _call_ts_card_callback({
-        "op": "verify_callback_message_content",
+    return cast(bool | None, _call_ts_card_callback({
+        "op": "verify_callback_card", "expected": dict(expected), "steward": steward,
         "payload": json_payload(result),
         "messageId": message_id,
         "chatId": chat_id,
         "appId": app_id,
-    })
+    }))
 
 
 def operator_membership_verified(
@@ -270,6 +275,6 @@ __all__ = [
     "callback_timestamp",
     "operator_membership_verified",
     "patch_result_card",
-    "read_callback_card_content",
+    "verify_callback_card",
     "update_callback_card",
 ]

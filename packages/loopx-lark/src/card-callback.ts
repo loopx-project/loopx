@@ -186,9 +186,7 @@ export function cardProjectionMatches(
   return obsText !== null && expText !== null && obsText === expText;
 }
 
-function extractMessageCard(value: Record<string, unknown>): Record<string, unknown> | null {
-  const body = value.body;
-  const content = isPlainRecord(body) ? body.content : null;
+function parseCardContent(content: unknown): Record<string, unknown> | null {
   if (isPlainRecord(content)) return content;
   if (typeof content !== "string") return null;
   try {
@@ -205,7 +203,7 @@ export function messageCardMatches(
   allowNormalized = true,
 ): boolean {
   if (!expected) return false;
-  const observed = extractMessageCard(value);
+  const observed = parseCardContent(isPlainRecord(value.body) ? value.body.content : null);
   if (observed && deepEqual(observed, expected)) return true;
   if (!allowNormalized) return false;
   if (observed && cardProjectionMatches(observed, expected)) return true;
@@ -336,45 +334,73 @@ export function findMemberTenantKey(value: unknown, operatorId: string): string 
   return null;
 }
 
-export function verifyCallbackMessageContent(params: {
+// The provider may hide callback values. Compare all visible controls, in order.
+// The click itself must still match a value in the original outbound journal.
+function stewardElementMatches(actual: unknown, original: unknown): boolean {
+  if (deepEqual(actual, original)) return true;
+  if (!isPlainRecord(original) || !isPlainRecord(actual)) return false;
+  if (original.tag === "div" && isPlainRecord(original.text) && original.text.tag === "plain_text") {
+    return deepEqual(actual, { ...original, text: { ...original.text, tag: "lark_md" } });
+  }
+  const buttons = original.actions;
+  if (original.tag !== "action" || actual.tag !== "action" || Object.keys(actual).length !== 2 ||
+      !Array.isArray(actual.actions) || !Array.isArray(buttons) || actual.actions.length !== buttons.length) {
+    return false;
+  }
+  const ids = new Set<string>();
+  return actual.actions.every((button, i) => {
+    const source = buttons[i];
+    if (!isPlainRecord(button) || !isPlainRecord(source) || source.tag !== "button" ||
+        Object.keys(source).length !== 4 || !("value" in source) || !("type" in source) ||
+        !isPlainRecord(source.text)) return false;
+    const id = button.custom_action_id;
+    if (typeof id !== "string" || !id || Array.from(id).length > 200 || ids.has(id)) return false;
+    ids.add(id);
+    return deepEqual(button, {
+      tag: "button", type: source.type, custom_action_id: id, behaviors: [{ type: "callback" }],
+      text: deepEqual(button.text, source.text) ? source.text : { ...source.text, i18n: {} },
+    });
+  });
+}
+
+function stewardCardMatches(content: unknown, expected: Record<string, unknown>): boolean {
+  const card = parseCardContent(content);
+  if (!card || Object.keys(card).some(k => !["config", "header", "elements"].includes(k))) return false;
+  const config = card.config === undefined ? {} : card.config;
+  if (!isPlainRecord(config) || ("enable_forward" in config && config.enable_forward !== false)) return false;
+  const { header, elements } = expected;
+  if (!isPlainRecord(header) || !isPlainRecord(header.title) || !Array.isArray(elements)) return false;
+  return (deepEqual(card.header, header) ||
+      deepEqual(card.header, { ...header, title: { ...header.title, i18n: {} } })) &&
+    Array.isArray(card.elements) && card.elements.length === elements.length &&
+    card.elements.every((item, i) => stewardElementMatches(item, elements[i]));
+}
+
+type CallbackSource = {
   payload: unknown;
   messageId: string;
   chatId: string;
   appId: string;
-}): unknown {
+};
+
+function verifiedCallbackMessage(params: CallbackSource): Record<string, unknown> | null {
   const message = findMessageById(params.payload, params.messageId);
   const sender = message && isPlainRecord(message.sender) ? message.sender : null;
-  if (
-    !message ||
-    String(message.chat_id ?? "") !== params.chatId ||
-    !sender ||
-    sender.sender_type !== "app" ||
-    sender.id !== params.appId
-  ) {
-    return null;
-  }
-  const body = isPlainRecord(message.body) ? message.body : null;
-  return body ? (body.content ?? null) : null;
+  return message && message.deleted !== true && String(message.chat_id ?? "") === params.chatId &&
+    sender?.sender_type === "app" && sender.id === params.appId ? message : null;
 }
 
-export function verifyResultCardReadback(params: {
+export function verifyCallbackMessageContent(params: CallbackSource): unknown {
+  const message = verifiedCallbackMessage(params);
+  return message && isPlainRecord(message.body) ? (message.body.content ?? null) : null;
+}
+
+export function verifyResultCardReadback(params: CallbackSource & {
   payload: Record<string, unknown>;
-  messageId: string;
-  chatId: string;
-  appId: string;
   card: Record<string, unknown>;
 }): boolean {
-  const message = findMessageById(params.payload, params.messageId);
-  const sender = message && isPlainRecord(message.sender) ? message.sender : null;
-  return Boolean(
-    params.payload.ok === true &&
-      message &&
-      String(message.chat_id ?? "") === params.chatId &&
-      sender &&
-      sender.sender_type === "app" &&
-      sender.id === params.appId &&
-      messageCardMatches(message, params.card),
-  );
+  const message = verifiedCallbackMessage(params);
+  return params.payload.ok === true && message !== null && messageCardMatches(message, params.card);
 }
 
 export function cardCallbackRpcDispatch(payload: Record<string, unknown>): unknown {
@@ -400,13 +426,19 @@ export function cardCallbackRpcDispatch(payload: Record<string, unknown>): unkno
         payload.value,
         isPlainRecord(payload.expected) ? payload.expected : {},
       );
-    case "verify_callback_message_content":
-      return verifyCallbackMessageContent({
+    case "verify_callback_card": {
+      if (!isPlainRecord(payload.expected) || typeof payload.steward !== "boolean") return null;
+      const content = verifyCallbackMessageContent({
         payload: payload.payload,
         messageId: String(payload.messageId ?? ""),
         chatId: String(payload.chatId ?? ""),
         appId: String(payload.appId ?? ""),
       });
+      if (content == null || content === "") return null;
+      return payload.steward
+        ? stewardCardMatches(content, payload.expected)
+        : callbackCardContentMatches(content, payload.expected);
+    }
     case "verify_operator_membership": {
       const chatTenant = findFirstTenantKey(payload.chatPayload);
       const memberTenant = findMemberTenantKey(
