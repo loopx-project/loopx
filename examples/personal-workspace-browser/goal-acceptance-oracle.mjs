@@ -89,10 +89,14 @@ try {
   const savedWitness = read().goal_acceptance_contract.verification.results[0].oracle_evidence;
   async function exportWitness() {
     const effectsBefore = commandRequests, receiptBefore = read().goal_acceptance_contract.verification.operation_id;
+    const evidence = page.locator(".goal-overview-evidence");
+    if (!await evidence.evaluate(node => node.open)) await evidence.locator("summary").first().click();
     const review = page.locator(".delivery-review");
-    const refreshed = page.waitForResponse(response => response.url().includes("/api/chat/delivery-review?"));
-    await review.getByRole("button", {name: "刷新快照", exact: true}).click();
-    const snapshot = await (await refreshed).json();
+    const [refreshed] = await Promise.all([
+      page.waitForResponse(response => response.url().includes("/api/chat/delivery-review?")),
+      review.getByRole("button", {name: "刷新快照", exact: true}).click(),
+    ]);
+    const snapshot = await refreshed.json();
     const download = page.waitForEvent("download");
     await review.getByRole("button", {name: "导出交付快照", exact: true}).click();
     const stream = await (await download).createReadStream();
