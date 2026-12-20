@@ -761,15 +761,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 identity_changes["upstream_thread_id"] = _upstream_id(upstream_thread_id)
             if upstream_mode is not None:
                 identity_changes["upstream_mode"] = _opaque_id(upstream_mode, field="upstream_mode")
+            if identity_changes.get("upstream_thread_id") is not None and identity_changes["upstream_thread_id"] != payload.get("upstream_thread_id"):
+                payload.pop("latest_context_usage", None)  # thread rebind invalidates the stale ring
             if payload.get("active_turn_id"):
                 if identity_changes:
                     payload.update(identity_changes)
                     payload["updated_at"] = utc_now()
                     _atomic_write_json(path, payload, preserve_mode=True)
                 return payload
-            payload.update(
-                {"status": "ready", "last_error_code": None, "last_activity_at": utc_now(), **identity_changes}
-            )
+            payload.update({"status": "ready", "last_error_code": None, "last_activity_at": utc_now(), **identity_changes})
             payload["updated_at"] = utc_now()
             _atomic_write_json(path, payload, preserve_mode=True)
             return payload

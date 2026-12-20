@@ -1023,7 +1023,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 self.store.load_turn(session_id, turn_id),
             )
 
+        # The latest normalized reading emitted during this attempt. Turn 1
+        # binds its real native thread id only at turn end, and that identity
+        # write deliberately clears the ring; re-persist the reading captured
+        # here so the first binding never wipes Turn 1's freshly recorded usage.
+        turn_context_usage: dict[str, object] | None = None
+
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
+            nonlocal turn_context_usage
             if kind == "turn.started" and payload.get("upstream_turn_id"):
                 # Bind even if stop won the starting race. This is identity
                 # evidence only: it must not revive an interrupting Core Turn.
@@ -1048,9 +1055,12 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 context_usage = payload.get("context_usage")
                 if isinstance(context_usage, Mapping):
                     try:
-                        from .context_usage import record_context_usage
+                        from .context_usage import coerce_context_usage, record_context_usage
 
-                        record_context_usage(self.store, session_id, context_usage)
+                        normalized_usage = coerce_context_usage(context_usage)
+                        if normalized_usage is not None:
+                            record_context_usage(self.store, session_id, normalized_usage)
+                            turn_context_usage = normalized_usage
                     except (KeyError, ValueError, OSError):
                         logging.getLogger(__name__).debug(
                             "context usage persistence skipped for session %s", session_id,
@@ -1367,6 +1377,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     )
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
+                if turn_context_usage is not None:
+                    # The identity write above intentionally invalidates the
+                    # ring for a real rotation; but Turn 1's placeholder ->
+                    # native binding is that same write, so restore this Turn's
+                    # own freshly recorded reading instead of leaving it wiped.
+                    try:
+                        from .context_usage import record_context_usage
+
+                        record_context_usage(self.store, session_id, turn_context_usage)
+                    except (KeyError, ValueError, OSError):
+                        logging.getLogger(__name__).debug(
+                            "context usage writeback skipped for session %s", session_id,
+                            exc_info=True,
+                        )
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
                     from ..capabilities.steward_memory.runtime import commit_steward_memory_after_turn

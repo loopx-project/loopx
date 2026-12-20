@@ -114,6 +114,35 @@ test('Codex request reading without a write field never fabricates cacheWrite', 
   ]);
 });
 
+test('usageSampleParts omits gross input when cacheRead is unknown but cacheWrite is positive', () => {
+  // Blind-review Round-2 probe: OAR gross input already contains cacheWrite.
+  // Pushing both tiles doubled the input denominator (100500 + 100000).
+  const sample = { input: 100_500, cacheRead: undefined, cacheWrite: 100_000, output: 1_000 };
+  const parts = usageSampleParts(sample);
+  const sum = parts.reduce((total, part) => total + part.value, 0);
+  assert.ok(sum <= 101_500, `parts sum ${sum} must never exceed input + output (101500)`);
+  assert.equal(parts.some((part) => part.key === 'input'), false,
+    'gross input must not overlap the cacheWrite tile');
+  assert.deepEqual(parts, [
+    { key: 'cacheWrite', value: 100_000 },
+    { key: 'output', value: 1_000 },
+  ]);
+  // Strictly disjoint input-side tiles never exceed the reported gross input.
+  const inputSide = parts.filter((part) => part.key !== 'output')
+    .reduce((total, part) => total + part.value, 0);
+  assert.ok(inputSide <= 100_500, 'input-side tiles must be disjoint within gross input');
+
+  // An explicit zero write produces no write tile, so plain gross input stays.
+  const zeroWrite = usageSampleParts({ input: 100_500, cacheRead: undefined, cacheWrite: 0, output: 1_000 });
+  assert.deepEqual(zeroWrite.map((part) => part.key), ['input', 'output']);
+
+  // Neither cache split reported: plain input remains the whole input tile.
+  const noCache = usageSampleParts({ input: 100_500, output: 1_000 });
+  assert.deepEqual(noCache.map((part) => [part.key, part.value]), [
+    ['input', 100_500], ['output', 1_000],
+  ]);
+});
+
 test('usageMeterData returns null sample for zero-only or single-number partial readings', () => {
   // All-zero / unknown readings: no positive breakdown at all.
   assert.deepEqual(usageMeterData(parseContextUsage({

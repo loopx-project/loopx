@@ -93,6 +93,14 @@ def test_oar_extraction_preserves_cache_write_and_session_scope() -> None:
     assert aliased is not None
     assert aliased["cache_write_tokens"] == 100_000
     assert aliased["input_tokens"] == 100_500
+    # Anthropic's cache_read_input_tokens (an explicit zero is a real report)
+    # and the cacheReadTokens camel alias both resolve to cached_input_tokens.
+    assert aliased["cached_input_tokens"] == 0
+    aliased_read_tokens = context_usage_from_oar_result({"usage": {"total": {
+        "cacheReadTokens": 12_345,
+    }}})
+    assert aliased_read_tokens is not None
+    assert aliased_read_tokens["cached_input_tokens"] == 12_345
 
 
 def test_first_present_falls_back_over_explicit_none() -> None:
@@ -373,6 +381,34 @@ def test_update_session_clears_context_usage_on_identity_change(tmp_path: Path) 
     assert store.load_session(session_id)["latest_context_usage"]["context_tokens"] == 920_000
 
 
+def test_restore_managed_session_clears_stale_usage_only_on_thread_change(tmp_path: Path) -> None:
+    store, session_id = _store_with_session(tmp_path)
+    record_context_usage(store, session_id, _stale_reading())
+
+    # Restoring onto a different upstream thread invalidates the old ring.
+    restored = store.restore_managed_session_if_idle(
+        session_id, upstream_thread_id="thread-restored")
+    assert restored["upstream_thread_id"] == "thread-restored"
+    assert "latest_context_usage" not in store.load_session(session_id)
+    assert "context_usage" not in store.public_session(store.load_session(session_id))
+
+    # Restoring with the same thread id preserves a freshly recorded reading.
+    record_context_usage(store, session_id, _stale_reading())
+    store.restore_managed_session_if_idle(session_id, upstream_thread_id="thread-restored")
+    assert store.load_session(session_id)["latest_context_usage"]["context_tokens"] == 920_000
+
+    # Omitting the thread id leaves identity and the ring untouched.
+    store.restore_managed_session_if_idle(session_id, upstream_mode="chat")
+    assert store.load_session(session_id)["latest_context_usage"]["context_tokens"] == 920_000
+
+    # The active-turn restore path applies the same invalidation rule.
+    active_turn, _ = store.create_turn(session_id, client_turn_id="active-one", message="Keep working.")
+    assert store.load_session(session_id)["active_turn_id"] == active_turn["turn_id"]
+    record_context_usage(store, session_id, _stale_reading())
+    store.restore_managed_session_if_idle(session_id, upstream_thread_id="thread-again")
+    assert "latest_context_usage" not in store.load_session(session_id)
+
+
 def test_oar_codex_chat_emits_context_usage_updated(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
@@ -447,3 +483,75 @@ def test_claude_code_adapter_emits_context_usage_updated(tmp_path: Path) -> None
     assert usage_events[0]["usage_scope"] == "session"
     assert usage_events[0]["cache_write_tokens"] == 100_000
     assert usage_events[0]["context_tokens"] == 101_000
+
+
+def test_run_turn_first_native_thread_binding_preserves_turn_usage(tmp_path: Path) -> None:
+    """Turn 1's placeholder -> native thread sync must not wipe its own ring.
+
+    ClaudeCodeAdapter / OarChatAdapter start with a placeholder session key and
+    only learn the real native id during the first turn. The end-of-turn
+    upstream_thread_id write intentionally clears stale rings via
+    update_session; the usage recorded during this same turn must be restored.
+    """
+    from loopx.chat.runtime import ChatRuntimeController
+
+    store = ChatSessionStore(tmp_path)
+    placeholder = "11111111-2222-4333-8444-555555555555"
+    session_id = store.create_session(
+        goal_id="goal-one", agent_id="claude-code",
+        adapter_kind="claude_code", upstream_thread_id=placeholder,
+        upstream_mode="chat",
+    )["session_id"]
+    turn, _ = store.create_turn(
+        session_id, client_turn_id="turn-one", message="First request.",
+    )
+
+    class _FirstBindingAdapter:
+        def __init__(self) -> None:
+            self.upstream_thread_id = placeholder
+
+        def capabilities(self) -> dict[str, Any]:
+            return {}
+
+        def healthcheck(self) -> bool:
+            return True
+
+        def interrupt_turn(self) -> None:
+            pass
+
+        def close_session(self) -> None:
+            pass
+
+        def start_turn(self, message: str, event_sink: Any, **kwargs: Any) -> dict[str, Any]:
+            # The provider reports usage while the adapter still holds the
+            # placeholder key; only afterwards is the native id bound.
+            event_sink("context_usage.updated", {"context_usage": {
+                "context_tokens": 120_000,
+                "context_window": 200_000,
+                "input_tokens": 118_000,
+                "cached_input_tokens": 100_000,
+                "cache_write_tokens": 0,
+                "output_tokens": 2_000,
+                "total_tokens": 120_000,
+                "usage_scope": "request",
+            }})
+            self.upstream_thread_id = "native-session-id-0001"
+            return {"message": "Turn one answer."}
+
+    runtime = ChatRuntimeController(store=store, codex_bin="unused")
+    try:
+        runtime._run_turn(
+            session_id=session_id, turn_id=turn["turn_id"],
+            message=turn["message"], attachments=[],
+            adapter=_FirstBindingAdapter(),
+        )
+    finally:
+        runtime.close()
+
+    session = store.load_session(session_id)
+    assert session["upstream_thread_id"] == "native-session-id-0001"
+    assert session["latest_context_usage"]["context_tokens"] == 120_000
+    public = store.public_session(session)
+    assert public["context_usage"]["context_tokens"] == 120_000
+    assert public["context_usage"]["cached_input_tokens"] == 100_000
+    assert store.load_turn(session_id, turn["turn_id"])["status"] == "completed"

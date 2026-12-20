@@ -81,7 +81,12 @@ export function usageSampleParts(
       // protocol does not split it (Codex), so subtract only the known read.
       const uncached = cacheWrite != null ? input - cacheRead - cacheWrite : input - cacheRead;
       if (uncached > 0) parts.push({ key: 'uncached', value: uncached });
-    } else {
+    } else if (cacheWrite == null || cacheWrite <= 0) {
+      // cacheRead is unknown: a positive cacheWrite tile is already a strict
+      // subset of gross input (input includes cacheWrite). Pushing gross input
+      // here would double-count it, and input - cacheWrite may still contain an
+      // unknowable cacheRead slice, so only use plain input when neither cache
+      // split produced a tile.
       parts.push({ key: 'input', value: input });
     }
   }

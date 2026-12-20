@@ -194,7 +194,12 @@ def context_usage_from_oar_result(result: Any) -> dict[str, Any] | None:
         context_window=_first_present(context, "contextWindow", "context_window"),
         input_tokens=_first_present(totals, "input_tokens", "input"),
         cached_input_tokens=_first_present(
-            totals, "cached_input_tokens", "cacheRead", "cachedInputTokens",
+            totals,
+            "cached_input_tokens",
+            "cacheRead",
+            "cachedInputTokens",
+            "cache_read_input_tokens",
+            "cacheReadTokens",
         ),
         cache_write_tokens=_first_present(
             totals,
