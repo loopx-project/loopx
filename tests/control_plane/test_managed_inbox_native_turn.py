@@ -428,11 +428,7 @@ def _settle_replan_before_inbox_recovery(employee, actor, controller, monkeypatc
     assert advance_idle_session(employee, actor) is None
 
 
-@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
-def test_idle_managed_employee_runs_native_material_review_work_lane_and_deduplicates(
-    environment, cart_host, storage_provider, monkeypatch
-):
-    """When idle with no runnable Todo, ordinary group messages wake a native material-review Turn."""
+def _idle_with_material(environment, cart_host, storage_provider, monkeypatch):
     configure, *_ = environment
     configure(storage_provider)
     _actions, request, controller, _capture, project, runtime = cart_host
@@ -493,6 +489,73 @@ def test_idle_managed_employee_runs_native_material_review_work_lane_and_dedupli
         == 1
     )
 
+    return employee, actor, controller, project, config
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+@pytest.mark.parametrize("change", ["prefix", "new_page", "unreadable"])
+def test_material_review_needs_the_exact_automatic_page(
+    environment, cart_host, storage_provider, monkeypatch, change,
+):
+    from loopx.extensions.lark.event_inbox import inspect_lark_event_inbox
+
+    employee, actor, controller, project, config = _idle_with_material(
+        environment, cart_host, storage_provider, monkeypatch,
+    )
+    sid = actor["session_id"]
+    prompts = []
+
+    def record(*args, **kwargs):
+        prompts.append(kwargs)
+        return {"message": json.dumps({"result_kind": "wait", "next_action": "No action."})}
+
+    monkeypatch.setattr(controller.adapters[sid], "start_turn", record)
+    if change == "prefix":
+        turn, created = employee.submit(sid, agent_id="codex", operation_id="material-review.decoy")
+        assert created
+    elif change == "unreadable":
+        from loopx.cli_commands import lark_inbox
+
+        def unreadable(**kwargs):
+            raise OSError("receipt store unavailable")
+
+        monkeypatch.setattr(lark_inbox, "material_review_page_existing_receipts", unreadable)
+        turn = advance_idle_session(employee, actor)
+        assert turn is not None
+    else:
+        submit = employee.submit
+
+        def change_page(*args, **kwargs):
+            # The first item remains pending, but the batch grew after the idle observation.
+            assert ingest_lark_event_inbox(project=project, config_path=config, events=[{
+                "schema_version": "lark_event_inbox_event_v0", "event_id": "evt_next",
+                "message_id": "om_next", "route_key": "updates", "content": "Another question.",
+            }], execute=True)["accepted_count"] == 1
+            return submit(*args, **kwargs)
+
+        monkeypatch.setattr(employee, "submit", change_page)
+        turn = advance_idle_session(employee, actor)
+        assert turn is not None
+    finished = controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+    assert finished["status"] == "completed", finished.get("error")
+    native = finished["response"]["native_loopx"]
+    assert len(prompts) == 0
+    assert native["effects"]["quota_spent"] is False
+    assert native["effects"]["state_written"] is False
+    assert inspect_lark_event_inbox(project=project, config_path=config, limit=10)["pending_count"] == (
+        2 if change == "new_page" else 1
+    )
+
+
+@pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
+def test_idle_managed_employee_runs_native_material_review_work_lane_and_deduplicates(
+    environment, cart_host, storage_provider, monkeypatch
+):
+    """When idle with no runnable Todo, ordinary group messages wake a native material-review Turn."""
+    employee, actor, controller, project, config = _idle_with_material(
+        environment, cart_host, storage_provider, monkeypatch,
+    )
+    sid = actor["session_id"]
     captured_prompts: list[str] = []
     adapter = controller.adapters[sid]
     phase = {"step": "unsettled_with_unacked_reply"}

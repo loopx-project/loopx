@@ -190,7 +190,14 @@ def verify_material_review_work_lane(
         )
     except (OSError, ValueError) as exc:
         return fail(f"operator inbox material review page verification failed: {exc}")
-    settled, total = int(verification.get("settled_count") or 0), int(verification.get("item_count") or 0)
+    if not isinstance(verification, dict) or verification.get("material_review_page_ref") != expected_page_ref:
+        return fail("the verifier did not confirm the original inbox page")
+    settled, total = verification.get("settled_count"), verification.get("item_count")
+    items = captured_page_state["page"].get("items")
+    if (not isinstance(items, list) or type(settled) is not int or type(total) is not int
+            or total != len(items) or total < 1 or not 0 <= settled <= total
+            or verification.get("ok") is not (settled == total)):
+        return fail("the inbox verification counts are inconsistent")
     if verification.get("ok") is True:
         return {"status": "passed", "validator_kind": "work_lane", "summary": f"operator inbox material review page verified ({settled}/{total} settled)"}
     return fail(f"operator inbox material review page unsettled ({settled}/{total} items have verified disposition/reply receipts and ACK)")

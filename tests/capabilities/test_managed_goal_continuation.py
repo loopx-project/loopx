@@ -442,7 +442,8 @@ def test_idle_employee_submits_native_material_review_and_deduplicates_page(monk
     first = continuation.advance_idle_session(_Service(), actor)
     assert first == {"turn_id": "t_mat", "operation_id": expected_op}
     assert submitted == [
-        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True}
+        {"session_id": "s1", "agent_id": "worker", "operation_id": expected_op, "_automatic": True,
+         "_material_review_page_ref": page_ref}
     ]
     assert calls == [
         {
@@ -524,6 +525,13 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
     monkeypatch.setattr(continuation, "_should_run_guard", fake_stopped)
     assert continuation.advance_idle_session(_Service(), actor) is None
     assert guard_calls == [True]
+
+
+def test_material_review_does_not_retry_unknown_effects():
+    for effects in (None, {}, {"state_written": False}, {"quota_spent": False},
+                    {"state_written": False, "quota_spent": 0}, {"state_written": True, "quota_spent": False}):
+        failed = {"status": "completed", "response": {"native_loopx": {"status": "failed", "effects": effects}}}
+        assert not continuation._is_zero_write_material_review_failure(failed)
 
 
 def test_material_review_bounded_recovery_escalates_after_exhaustion():
