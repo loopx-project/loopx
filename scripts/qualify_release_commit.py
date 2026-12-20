@@ -539,13 +539,23 @@ def _require_clean_source(repo_root: Path) -> dict[str, Any]:
     return source
 
 
+def _packages_chat_bundle(repo_root: Path) -> bool:
+    # Use the candidate's distribution inputs. Neither generated assets nor
+    # the verifier itself are reliable indicators when a checkout is incomplete.
+    with (repo_root / "pyproject.toml").open("rb") as stream:
+        tool = tomllib.load(stream).get("tool", {})
+    packages = tool.get("setuptools", {}).get("package-data", {})
+    return any(pattern.startswith("web/chat/") for pattern in packages.get("loopx", ()))
+
+
 def _ensure_chat_bundle(
     *,
     repo_root: Path,
     python_bin: Path,
+    allow_build: bool,
     extra_bin_dirs: Sequence[Path] = (),
-) -> dict[str, Any]:
-    """Verify the source chat bundle, building and re-verifying if missing or stale."""
+) -> None:
+    """Check source assets before the wave. Only explicit repair may install dependencies."""
     script_path = repo_root / "scripts" / "chat_bundle.py"
     if not script_path.is_file():
         raise RuntimeError(f"chat bundle script not found: {script_path}")
@@ -554,45 +564,34 @@ def _ensure_chat_bundle(
     if env.get("PATH"):
         prefix_bins.append(env["PATH"])
     env["PATH"] = os.pathsep.join(prefix_bins)
-    verify_cmd = [str(python_bin), str(script_path), "verify", "--source"]
-    verify_first = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_first.returncode == 0:
-        return {"verified_initially": True, "built": False}
-    build_cmd = [str(python_bin), str(script_path), "build", "--install"]
-    build_res = subprocess.run(
-        build_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if build_res.returncode != 0:
-        detail = (build_res.stderr or build_res.stdout).strip()
-        raise RuntimeError(
-            f"chat_bundle.py build --install failed (exit {build_res.returncode}): {detail}"
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [str(python_bin), str(script_path), *args],
+            cwd=repo_root, env=env, capture_output=True, text=True, check=False,
         )
-    verify_second = subprocess.run(
-        verify_cmd,
-        cwd=repo_root,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if verify_second.returncode != 0:
-        detail = (verify_second.stderr or verify_second.stdout).strip()
+
+    verified = run("verify", "--source")
+    if verified.returncode == 0:
+        return
+    if not allow_build:
         raise RuntimeError(
-            f"chat_bundle.py verify --source failed after build (exit {verify_second.returncode}): {detail}"
+            f"chat_bundle.py verify --source failed (exit {verified.returncode}). "
+            "Check the candidate assets or retry with --ensure-chat-bundle to install and rebuild. "
+            f"{(verified.stderr or verified.stdout).strip()}"
         )
-    return {"verified_initially": False, "built": True}
+    built = run("build", "--install")
+    if built.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py build --install failed (exit {built.returncode}): "
+            f"{(built.stderr or built.stdout).strip()}"
+        )
+    verified = run("verify", "--source")
+    if verified.returncode != 0:
+        raise RuntimeError(
+            f"chat_bundle.py verify --source failed after build (exit {verified.returncode}): "
+            f"{(verified.stderr or verified.stdout).strip()}"
+        )
 
 
 class _PytestNamespace:
@@ -868,7 +867,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--ensure-chat-bundle",
         action="store_true",
-        help="Verify scripts/chat_bundle.py --source and build+re-verify if missing or stale.",
+        help="Full runs verify packaged Chat assets automatically. Allow build --install and "
+             "re-verification on failure. Also request the check on standalone runs.",
     )
     return parser
 
@@ -893,7 +893,8 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     # A full retry supersedes its aggregate even if preparation or preflight fails.
     # Keep individual shard evidence for validated resume and standalone checks.
     pytest_receipt = output_dir / "receipt-pytest.json"
-    if not args.only_preflight and not args.only_verify_tree:
+    full_run = not args.only_preflight and not args.only_verify_tree
+    if full_run:
         pytest_receipt.unlink(missing_ok=True)
     receipt_path = output_dir / "receipt-verify-tree.json"
     reviewed_revision = args.verify_tree_revision or ""
@@ -923,8 +924,9 @@ def _qualify(parser: argparse.ArgumentParser, args: argparse.Namespace, output_d
     extra_bins = [path.expanduser().resolve() for path in args.extra_bin_dir]
 
     source = _require_clean_source(repo_root)
-    if args.ensure_chat_bundle:
+    if args.ensure_chat_bundle or (full_run and _packages_chat_bundle(repo_root)):
         _ensure_chat_bundle(
+            allow_build=args.ensure_chat_bundle,
             repo_root=repo_root,
             python_bin=python_bin,
             extra_bin_dirs=extra_bins,
