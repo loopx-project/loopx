@@ -313,8 +313,9 @@ def handle_supervisor_control_command(
             status_payload = collect_status(
                 registry_path=agent_registry_path,
                 runtime_root_override=str(runtime_root),
-                limit=5,
+                limit=80,
                 goal_id=goal_id,
+                include_presentation_projections=False,
             )
             status_payload = _hydrate_supervised_agent_projection(
                 status_payload,
@@ -325,15 +326,19 @@ def handle_supervisor_control_command(
                 rollout_event_log_path(runtime_root, goal_id),
                 limit=400,
             )
-            history_runs = goal_history_runs(
-                collect_history(
-                    registry_path=agent_registry_path,
-                    runtime_root=runtime_root,
-                    goal_id=goal_id,
-                    limit=80,
-                ),
-                goal_id,
-            )
+            status_run_history = status_payload.get("run_history")
+            if isinstance(status_run_history, dict) and status_run_history.get("ok") is not False:
+                history_runs = goal_history_runs(status_run_history, goal_id)
+            else:
+                history_runs = goal_history_runs(
+                    collect_history(
+                        registry_path=agent_registry_path,
+                        runtime_root=runtime_root,
+                        goal_id=goal_id,
+                        limit=80,
+                    ),
+                    goal_id,
+                )
             evidence_logs = {
                 peer: build_agent_scoped_evidence_log(
                     goal_id=goal_id,
