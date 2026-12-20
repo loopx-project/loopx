@@ -426,12 +426,12 @@ def _derive_legacy_source_refs(record: Mapping[str, Any]) -> list[str]:
             raise ValueError("source_pr must be a public GitHub pull request URL")
         cleaned_pr = pr_url.strip()
         _reject_local_path_value(cleaned_pr, field="source_pr")
-        from ..issue_fix.github_public import _REPO_PATTERN
+        from ..issue_fix.github_public import GITHUB_PULL_URL
 
-        match = re.fullmatch(rf"https://github\.com/{_REPO_PATTERN.pattern}/pull/(\d+)/?", cleaned_pr)
+        match = GITHUB_PULL_URL.fullmatch(cleaned_pr.removesuffix("/"))
         if match is None:
             raise ValueError("source_pr must match https://github.com/<owner>/<repo>/pull/<number>")
-        pr_token = f"github-pr:{match.group(1)}"
+        pr_token = f"github-pr:{match.group('number')}"
         prior_origin = seen_origins.get(pr_token)
         if prior_origin is not None:
             if prior_origin not in {pr_token, cleaned_pr}:
