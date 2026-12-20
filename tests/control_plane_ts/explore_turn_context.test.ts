@@ -319,6 +319,40 @@ test("task focus rejects missing, foreign and terminal sources and is inert when
   assert.deepEqual(projectExploreTurnContext(off), projectExploreTurnContext({...off, todo_id: null}));
 });
 
+test("the opening points to a hidden task refutation without changing recency or citation scope", () => {
+  const finding = (id: string, node: string, status = "confirmed") => ({
+    finding_id: id, node_id: node, finding: id, status, tags: ["writeback-result"],
+    summary: "The original input alone failed the independent check.",
+  });
+  const linked = finding("old", "current", "refuted");
+  const recent = [finding("new", "other", "refuted"), finding("next", "other"), finding("last", "other")];
+  const request = {goal_id: "research", agent_id: "worker", route: ["loopx"], graph_enabled: true,
+    harness_gate: {enabled: false}, projection: {findings: [...recent, linked]}, plan: {}};
+  const task = {todo_id: "todo_chosen", role: "agent", status: "open", claimed_by: "worker",
+    explore_result_node_refs: ["current"]};
+  const focus = {...request, todo_id: task.todo_id, focus_todo: task};
+  const graph = (input: JsonObject) => asObj(projectExploreTurnContext(input).graph);
+  const result = graph(focus), page = asObj(result.result_page);
+  assert.deepEqual(result.recent_findings, graph(request).recent_findings);
+  assert.deepEqual(page.linked_refutation, {finding_id: "old", node_id: "current"});
+  assert.equal(asObjs(result.writeback_results)[0].summary, linked.summary);
+  assert.match(String(result.guidance), /writeback_results\[0\]/);
+  assert.ok(!JSON.stringify(page).includes(linked.summary));
+  const citation = {revision: page.revision, offset: 0, limit: page.limit, todo_id: task.todo_id};
+  const replay = projectExploreTurnContext({...focus, review_pages: [citation]});
+  assert.equal((asObjs(replay.review_pages)[0].finding_refs as string[])[0], "old");
+  assert.throws(() => projectExploreTurnContext({...focus,
+    review_pages: [{...citation, linked_refutation: page.linked_refutation}]}), /requires revision/);
+
+  for (const other of [request, {...focus, focus_todo: {...task, explore_result_node_refs: []}},
+    {...focus, result_node: "current"}, {...focus, result_offset: 1, result_revision: page.revision},
+    {...focus, projection: {findings: [linked, ...recent]}},
+    {...focus, projection: {findings: [...recent, {...linked, status: "tentative"}]}}]) {
+    assert.ok(!Object.hasOwn(asObj(graph(other).result_page), "linked_refutation"));
+    assert.doesNotMatch(String(graph(other).guidance), /writeback_results\[0\]/);
+  }
+});
+
 for (const counterexample of [false, true]) {
   for (const field of ["writeback_results", "measurement_feedback"]) {
     test(`overlapping planner links cannot reorder current task ${field}, refutation=${counterexample}`, () => {
