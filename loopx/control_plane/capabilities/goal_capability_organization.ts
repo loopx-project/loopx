@@ -60,19 +60,22 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
     return { ...base, recommendation: "bounded_discovery", reason_code: "uncovered_goal_gap" };
   }
   if (observation.candidates.length > 8) throw new Error("improvement candidates exceed the bounded input");
-  const candidates = observation.candidates.map(item => requireJsonObject(item, "improvement candidate"));
-  // Direct use stays under its original owner: this advice never enables it,
-  // replaces readiness checks, or requires a portfolio membership record.
-  const direct = candidates.find(item => identifier(item.capability_id)
-    && identifier(item.configuration_ref) && item.applicable === true && item.enabled === true);
+  const candidates = observation.candidates.map(item => requireJsonObject(item, "improvement candidate"))
+    .filter(item => item.applicable === true && identifier(item.capability_id) && identifier(item.configuration_ref));
+  // Catalog order cannot establish which operation supplies the other's inputs.
+  // Repeated observations of the same inspection target still give one choice.
+  const [direct, ...others] = candidates.filter(item => item.enabled === true);
+  if (others.some(item => item.capability_id !== direct.capability_id
+    || item.configuration_ref !== direct.configuration_ref)) {
+    return none("multiple_direct_capabilities");
+  }
   if (direct) return {
     ...base, recommendation: "inspect_direct_capability", reason_code: "existing_enabled_capability",
     capability_id: direct.capability_id, configuration_ref: direct.configuration_ref,
   };
   if (policy.max_trials === 0) return none("trial_budget_zero");
   const scope = jsonObject(scopeValue) ?? {};
-  const trials = candidates.filter(trial => identifier(trial.capability_id)
-    && trial.applicable === true && trial.enabled === false && identifier(trial.configuration_ref)
+  const trials = candidates.filter(trial => trial.enabled === false
     && identifier(trial.effect_ref) && identifier(trial.rollback_ref)).map(trial => {
     // Leave validation in selection order. A malformed later candidate must
     // not discard an earlier independent proposal.
@@ -141,9 +144,17 @@ function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject):
   if (plan.recommendation === "bounded_discovery") {
     return [
       `Within budget, ${CAPABILITY_DISCOVERY_GUIDANCE}`,
-      "Verify applicability, enabled state and configuration_ref with the owner. If one setting suffices, use its " +
+      "Mark applicable only for the current step with verified inputs. Check enabled state and configuration_ref " +
+        "with the owner. If one setting suffices, use its " +
         "effective_configuration.effective_revision. Repeat agent-context with --capability-candidate-json per option. " +
         "Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+    ];
+  }
+  if (plan.reason_code === "multiple_direct_capabilities") {
+    return [
+      "Use independent capabilities directly under their owners' rules. For dependent steps, start with the one " +
+        "that supplies the missing input. Verify its result, scope and revision before marking the next step applicable. " +
+        "If needed, repeat agent-context with only the options that have verified inputs. Advice grants no authority.",
     ];
   }
   return [plan.recommendation === "propose_reversible_trial"

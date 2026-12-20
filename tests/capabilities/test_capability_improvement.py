@@ -108,6 +108,40 @@ def test_corrupt_policy_is_visible_fail_open_and_clearable(registry):
     assert configuration_summary(json.loads(registry.read_text())["goals"][0]) is None
 
 
+def test_direct_options_depend_on_current_inputs_instead_of_catalog_order(registry):
+    cli(registry, "configure-goal", "--goal-id", "example", "--capability-improvement-mode",
+        "bounded", "--capability-max-trials", "0", "--execute")
+    plan = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator",
+            "--phase", "before_plan", "--todo-id", SCOPE["todo_id"], "--capability-gap-ref", "example/compare"]
+
+    def inspect(*items):
+        args = plan.copy()
+        for item in items:
+            args.extend(["--capability-candidate-json", json.dumps(item)])
+        reply = cli(registry, *args)
+        assert reply["read_only"] and reply["agent_context"]["scope"] == SCOPE
+        return contribution(reply)
+
+    before = registry.read_bytes()
+    source = dict(capability_id="source", configuration_ref="owner/source", enabled=True, applicable=True)
+    compare = dict(capability_id="compare", configuration_ref="owner/compare", enabled=True, applicable=True)
+    choice = inspect(compare, source)
+    assert choice == inspect(source, compare)
+    assert choice["facts"]["reason_code"] == "multiple_direct_capabilities"
+    assert "capability_id" not in choice["facts"]
+    guidance = " ".join(choice["guidance"])
+    assert "applicable" in guidance and "verified inputs" in guidance and "independent" in guidance
+    # Only the caller can establish that a result is available for this step.
+    pending = dict(compare, applicable=False)
+    assert inspect(pending, source)["facts"]["capability_id"] == "source"
+    failed = dict(source, applicable=False)
+    assert inspect(failed, pending)["facts"]["recommendation"] == "continue_current_work"
+    independent = dict(source, capability_id="other", configuration_ref="owner/other")
+    assert inspect(failed, pending, independent)["facts"]["capability_id"] == "other"
+    assert inspect(compare, failed)["facts"]["capability_id"] == "compare"
+    assert registry.read_bytes() == before
+
+
 def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registry):
     cli(registry, "configure-goal", "--goal-id", "example",
         "--capability-improvement-mode", "bounded", "--execute")
