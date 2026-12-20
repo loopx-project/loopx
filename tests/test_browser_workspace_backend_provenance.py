@@ -305,8 +305,9 @@ console.log(JSON.stringify({status:response.status, body, goal_ids:owner.goal_id
     assert observed["closed"] is True
 
 
+@pytest.mark.parametrize("scenario", ["blocked-reason-readback", "monitor-readback"])
 @pytest.mark.parametrize("installed", [False, True])
-def test_blocked_backend_and_nested_cli_keep_the_same_package(bare_python: Path, tmp_path: Path, installed: bool) -> None:
+def test_backend_and_nested_cli_keep_the_same_package(bare_python: Path, tmp_path: Path, installed: bool, scenario: str) -> None:
     # Probe the actual parent and nested command plans, not the server body.
     # An installed package stub makes a checkout fallback observable in the child.
     probe = subprocess.run([str(bare_python), "-I", "-c",
@@ -323,9 +324,11 @@ let observed;
 cp.spawn = (command, args, options) => {
   const selected = [...args];
   const index = selected.indexOf('-c') + 1;
-  selected[index] = selected[index].split('import json, os, runpy, signal, subprocess, sys')[0] + `
+  const marker = process.argv[1] === 'monitor-readback'
+    ? 'import json, runpy, signal, subprocess, sys' : 'import json, os, runpy, signal, subprocess, sys';
+  selected[index] = selected[index].split(marker)[0] + `
 import json, subprocess
-nested = json.loads(sys.argv[3])
+nested = json.loads(sys.argv[${process.argv[1] === 'monitor-readback' ? 2 : 3}])
 nested[nested.index('-c') + 1] = nested[nested.index('-c') + 1].replace('from loopx.entrypoint import main; main()', 'print(loopx.__file__)')
 child = subprocess.run(nested, capture_output=True, text=True)
 assert child.returncode == 0, child.stderr
@@ -335,14 +338,15 @@ print(json.dumps({'parent':loopx.__file__, 'child':child.stdout.strip()}))
   throw stop;
 };
 syncBuiltinESMExports();
-const {blockedReasonReadbackScenario} = await import('./examples/personal-workspace-browser/blocked-reason-readback.mjs');
-try {await blockedReasonReadbackScenario.run({});} catch (error) {if (error !== stop) throw error;}
+const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
+const scenario = process.argv[1] === 'monitor-readback' ? module.monitorReadbackScenario : module.blockedReasonReadbackScenario;
+try {await scenario.run({});} catch (error) {if (error !== stop) throw error;}
 if (!observed || observed.status !== 0) throw new Error(observed?.stderr ?? 'Backend not launched');
 process.stdout.write(observed.stdout);
 """
     env = environment(bare_python, tmp_path, installed=installed)
     env["PYTHONPATH"] = str(ROOT)
-    result = subprocess.run([NODE, "--input-type=module", "-e", runner], cwd=ROOT,
+    result = subprocess.run([NODE, "--input-type=module", "-e", runner, scenario], cwd=ROOT,
         env=env, capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr
     observed = json.loads(result.stdout)
@@ -362,7 +366,7 @@ def test_chat_runtime_fixture_preserves_selected_import_path(bare_python: Path, 
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("scenario", ["configuration-backup", "goal-settings-backend"])
+@pytest.mark.parametrize("scenario", ["configuration-backup", "goal-settings-backend", "automation-cadence", "monitor-readback"])
 @pytest.mark.parametrize("installed", [False, True])
 def test_inline_backend_package_origin(bare_python: Path, tmp_path: Path, installed: bool, scenario: str) -> None:
     runner = """
@@ -375,7 +379,8 @@ cp.spawn = (command, args, options) => {
   const index = selected.indexOf('-c') + 1;
   const marker = selected[index].indexOf(process.argv[1] === 'configuration-backup'
     ? 'import json,pathlib,sys,loopx,subprocess,os'
-    : 'from loopx.chat.server import ChatHTTPServer, ChatRequestHandler');
+    : process.argv[1] === 'monitor-readback' ? 'import json, runpy, signal, subprocess, sys'
+      : 'from loopx.chat.server import ChatHTTPServer, ChatRequestHandler');
   if(marker < 0) throw new Error('Backup backend not found');
   selected[index] = selected[index].slice(0, marker) + 'import loopx; print(loopx.__file__)';
   observed = cp.spawnSync(command, selected, {...options, stdio:'pipe', encoding:'utf8', timeout:10000});
@@ -385,7 +390,9 @@ syncBuiltinESMExports();
 const module = await import(`./examples/personal-workspace-browser/${process.argv[1]}.mjs`);
 try {
   if(process.argv[1] === 'configuration-backup') await module.configurationBackupScenario.run({});
-  else await module.startAuthority();
+  else if(process.argv[1] === 'goal-settings-backend') await module.startAuthority();
+  else if(process.argv[1] === 'automation-cadence') await module.startCadenceAuthority();
+  else await module.monitorReadbackScenario.run({});
 } catch(error) {if(error !== stop) throw error;}
 if(!observed) throw new Error('No backup backend launched');
 console.log(JSON.stringify({status:observed.status, stdout:observed.stdout, stderr:observed.stderr}));
