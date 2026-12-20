@@ -2575,9 +2575,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     return () => window.clearTimeout(timer);
   }, [archivedUndo]);
 
-  // The created-loop row goes by itself when everything worked; a loop whose schedule failed stays until dismissed.
   useEffect(() => {
-    if (!createdLoop || createdLoop.scheduleError) return;
+    if (!createdLoop) return;
     const timer = window.setTimeout(() => setCreatedLoop(null), 8000);
     return () => window.clearTimeout(timer);
   }, [createdLoop]);
@@ -2816,7 +2815,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     try {
       const draftGoalLevel = draftLevel(text, !!(images.length || videos.length));
       const { done } = await createGoalFromComposer({
-        api,
         token,
         launch: {
           agent: draftAgent,
@@ -4818,11 +4816,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         )}
         {createdLoop && (
-          <div className="notice-row" role={createdLoop.scheduleError ? 'alert' : 'status'} key={createdLoop.nonce}>
-            <span>{createdLoop.scheduleError ? t('loopStarter.createdScheduleFailed', createdLoop.title, createdLoop.scheduleError)
-              : createdLoop.cadence ? t('loopStarter.created', createdLoop.title, createdLoop.cadence) : t('loopStarter.createdPlain', createdLoop.title)}</span>
+          <div className="notice-row" role="status" key={createdLoop.nonce}>
+            <span>{t('loopStarter.createdPlain', createdLoop.title)}</span>
             <button className="notice-act" onClick={() => openCreatedLoop(createdLoop)}>{t('loopStarter.adjust')}</button>
-            {createdLoop.scheduleError && <button className="notice-act" onClick={() => { openSchedules(createdLoop.scheduleId ?? ''); setCreatedLoop(null); }}>{t('sidebar.schedules')}</button>}
             <button className="notice-x" aria-label={t('app.dismiss')} onClick={() => setCreatedLoop(null)}>×</button>
           </div>
         )}
@@ -5831,10 +5827,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           model={draftModel} effort={draftEffort} images={pendingGoal.images} videos={pendingGoal.videos?.map(video => video.file)}
           agentEfforts={id => agents.find(a => a.id === id)?.capabilities.effortLevels ?? []}
           onCancel={() => { pendingGoal.reject(new SendCancelled()); setPendingGoal(null); }}
-          onCreated={(threadId, scheduleError, unconfirmed) => {
+          onCreated={(threadId, unconfirmed) => {
             pendingGoal.onCreated?.(threadId); pendingGoal.resolve(); setPendingGoal(null); setDraftMain(false); setSelectedId(threadId); setView('thread'); goalsChanged();
             if (unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: threadId });
-            if (scheduleError) setErrorState({ text: t('loopx.goal.scheduleFailed', scheduleError), thread: threadId });
           }} />
       )}
       {pendingSend && (

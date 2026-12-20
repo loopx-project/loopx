@@ -41,8 +41,6 @@ function makeStubApi(modelsByAgent: Record<string, ModelOption[]>) {
       modelCalls.push(agent);
       return modelsByAgent[agent] ?? [];
     },
-    createSchedule: async () => ({ id: 'sched-1' }),
-    schedules: async () => [],
   } as unknown as Api;
   return { api, modelCalls };
 }
@@ -184,7 +182,7 @@ test('GoalConfirm runs initial preview immediately, collapses optional details, 
   await act(async () => ui.unmount());
 });
 
-test('GoalConfirm auto-expands advanced options when prefill includes a schedule or criteria', async ctx => {
+test('GoalConfirm auto-expands advanced options for prefilled criteria without offering a timer', async ctx => {
   installMinimalDom(ctx);
   ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
     const url = String(input);
@@ -206,8 +204,8 @@ test('GoalConfirm auto-expands advanced options when prefill includes a schedule
       agentLabel: a => a,
       cwd: '/workspace/loopx',
       permission: 'workspace_auto',
-      text: 'Scheduled check',
-      prefill: { text: 'Scheduled check', suggestedSchedule: { cron: '0 10 * * *', prompt: 'Scheduled check', maxRuns: null, endAt: null } },
+      text: 'Review',
+      prefill: { text: 'Review', initialCompletion: 'Check the requested evidence' },
       model: null,
       effort: null,
       onCreated: () => undefined,
@@ -219,6 +217,7 @@ test('GoalConfirm auto-expands advanced options when prefill includes a schedule
 
   const advanced = ui.root.findByProps({ 'data-goal-confirm-advanced': 'true' });
   assert.equal(advanced.props.open, true);
+  assert.equal(advanced.findAllByType('input').some(i => i.props.type === 'checkbox'), false);
   await act(async () => ui.unmount());
 });
 
@@ -267,7 +266,7 @@ test('initial member defaults auto-continue on, allows >1000-char prompts, and k
     ui = create(React.createElement(GoalConfirm, {
       api, token: 'fixture', agent: 'runtime', agentLabel: id => id, cwd: '/workspace/example',
       permission: 'workspace_auto', text: 'Review', model: 'chosen', effort: null, continueGoal: true,
-      onCreated: (_, __, value) => { uncertain = Boolean(value); }, onCancel: () => {},
+      onCreated: (_, value) => { uncertain = Boolean(value); }, onCancel: () => {},
     }));
     await flush();
     await flush();
