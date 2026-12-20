@@ -90,6 +90,7 @@ def test_installed_profile_missing_package_cannot_borrow_checkout(bare_python: P
     ("managed-agent-sessions", "managedAgentSessionsScenario"),
     ("confirmed-operations", "confirmedOperationsScenario"),
     ("completed-history-isolation", "completedHistoryIsolationScenario"),
+    ("report-download", "reportDownloadScenario"),
 ])
 @pytest.mark.parametrize("installed", [False, True])
 def test_live_scenario_backend_package_origin(
@@ -109,7 +110,8 @@ const backend = ['first-goal-home-live', 'goal-draft-live'].includes(process.arg
 const script = resolve('examples/personal-workspace-browser', ['conversation-image-request', 'confirmed-operations'].includes(process.argv[1])
   ? 'confirmed-operation-fixtures.py' : process.argv[1] === 'goal-outcome-recovery'
     ? 'goal-outcome-backend.py' : process.argv[1] === 'goal-acceptance-oracle'
-      ? 'goal-acceptance-oracle-backend.py' : process.argv[1] === 'completed-history-isolation'
+      ? 'goal-acceptance-oracle-backend.py' : process.argv[1] === 'report-download'
+        ? 'report_download_fixture.py' : process.argv[1] === 'completed-history-isolation'
         ? 'completed_history_fixture.py' : process.argv[1] === 'managed-agent-sessions'
       ? 'managed_agent_fixture.py' : `${backend}-backend.py`);
 const probe = process.argv[3];
