@@ -14,6 +14,8 @@
 import {stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
+import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
@@ -50,7 +52,7 @@ function stableFacts(todo: JsonObject): string {
   return canonicalAuthoritySha256(copy);
 }
 
-async function availability(workspace: unknown, artifacts: unknown) {
+async function availability(workspace: unknown, artifacts: unknown, retainedWorkspace: unknown) {
   if (typeof workspace !== "string" || !isAbsolute(workspace)) throw new Error("workspace must be absolute");
   if (!Array.isArray(artifacts) || artifacts.length > 8) throw new Error("at most eight artifacts are supported");
   const inspect = async (path: string, directory: boolean) => {
@@ -66,7 +68,11 @@ async function availability(workspace: unknown, artifacts: unknown) {
     }
     rows.push({ref, available: await inspect(resolve(workspace, ref), false)});
   }
-  return {workspace_available: workspaceAvailable, artifacts: rows,
+  // Context can travel without moving the execution lease. Keep this local
+  // observation out of the receipt and refresh it even on adoption replay.
+  const match = retainedWorkspace == null ? {} : {workspace_matches: workspaceAvailable &&
+    await matchesObservedLeaseWorkspace(retainedWorkspace, () => observeLeaseWorktree(workspace))};
+  return {workspace_available: workspaceAvailable, ...match, artifacts: rows,
     ready: workspaceAvailable && rows.every(row => row.available)};
 }
 
@@ -191,7 +197,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       note_readback_verified: verified, goal_id: goalId, todo_id: todoId,
       provider_revision: current.status === "loaded" ? current.provider_revision : null};
   }
-  const environment = await availability(input.workspace, input.artifacts ?? []);
+  const owner = todo.claimed_by === agentId;
+  const environment = await availability(input.workspace, input.artifacts ?? [],
+    owner && proof && execution.allowed ? projection.leases.get(todoId)?.write_workspace : null);
   const noteValidation: ContinuationNoteValidation = validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
   const validNote = noteValidation.valid;
   const note = noteValidation.note;
@@ -207,7 +215,6 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     open_questions: Array.isArray(note!.open_questions) ? note!.open_questions : undefined,
     source_refs: Array.isArray(note!.source_refs) ? note!.source_refs : undefined,
   } : undefined;
-  const owner = todo.claimed_by === agentId;
   const otherTarget = targetAgentId !== null && targetAgentId !== agentId;
   // Keep inspection and adoption on the same predicates. A missing note is
   // normal for the current owner before any handoff has been agreed.
@@ -219,6 +226,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   type InspectionAction = "inspect_with_proof" | "resolve_execution" | "review_transfer" |
     "restore_inputs" | "inspect_from_receiver" | "prepare_if_agreed" | "request_note" | "review_adoption";
   const inspectionStep = (): [InspectionAction, unknown] => {
+    if (canAdopt && environment.workspace_matches === false) {
+      return ["resolve_execution", `You can adopt the context here. ${LEASE_WORKSPACE_DIVERGENCE.reason}`];
+    }
     if (canAdopt) return ["review_adoption", todo.text];
     if (leased && !execution.allowed) {
       if (owner && execution.reason_code === "lease_fence_required") {
@@ -252,6 +262,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       source_session_matches: validNote ? sameSession : null,
       execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
       workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,
+      ...(environment.workspace_matches === undefined ? {} : {workspace_matches: environment.workspace_matches}),
       missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
       failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
       next_action: nextAction};
