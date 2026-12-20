@@ -725,84 +725,91 @@ def test_premerge_parallel_and_serial_preserve_tracked_write_block_alongside_inh
         assert payload["validation_summary"]["advisory_failure_count"] == 2
 
 
-def test_control_plane_integrated_canary_smoke_is_classified_serial(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    reason = runner._serial_smoke_reason(
-        {"command": "python3 examples/control_plane/control-plane-integrated-canary-smoke.py"}
-    )
-    assert "60s" in reason
-    assert "contention" in reason
-
-    repo = tmp_path / "repo"
-    (repo / "examples" / "control_plane").mkdir(parents=True)
-    (repo / "examples" / "canary").mkdir(parents=True)
-    (repo / "examples" / "control_plane" / "control-plane-integrated-canary-smoke.py").write_text(
-        "print('ok')\n", encoding="utf-8"
-    )
-    (repo / "examples" / "canary" / "fast-parallel-a-smoke.py").write_text(
-        "print('ok')\n", encoding="utf-8"
-    )
-    (repo / "examples" / "canary" / "fast-parallel-b-smoke.py").write_text(
-        "print('ok')\n", encoding="utf-8"
-    )
-
-    execution_order: list[str] = []
-
-    def fake_run_check(
-        check: dict[str, Any],
-        *,
-        timeout_seconds: float,
-        check_index: int | None = None,
-        check_count: int | None = None,
-        repo_root: Path | None = None,
-    ) -> dict[str, Any]:
-        normalized = runner.normalize_canary_command(
-            str(check.get("command") or ""), repo_root=repo_root
-        )
-        script = str(normalized.get("script") or "")
-        execution_order.append(script)
-        return {
-            **check,
-            "normalized": normalized,
-            "ok": True,
-            "status": "passed",
-            "returncode": 0,
-            "duration_seconds": 0.01,
-            "check_index": check_index,
-            "check_count": check_count,
-            "timeout_seconds": timeout_seconds,
-        }
-
-    monkeypatch.setattr(runner, "_tracked_change_paths", lambda **_kwargs: (True, [], ""))
-    monkeypatch.setattr(runner, "_run_check", fake_run_check)
-
-    suite_run = build_canary_smoke_suite_run(
-        suite="full-public",
-        repo_root=repo,
-        scripts=[
-            "control_plane/control-plane-integrated-canary-smoke.py",
-            "canary/fast-parallel-a-smoke.py",
-            "canary/fast-parallel-b-smoke.py",
-        ],
-        execute=True,
-        parallel_jobs=4,
-    )
-
-    assert suite_run["ok"] is True
-    assert suite_run["serial_check_count"] == 1
-    assert suite_run["effective_parallel_jobs"] == 2
-    assert execution_order[-1] == "examples/control_plane/control-plane-integrated-canary-smoke.py"
-    assert set(execution_order[:2]) == {
-        "examples/canary/fast-parallel-a-smoke.py",
-        "examples/canary/fast-parallel-b-smoke.py",
+def test_full_public_isolates_timed_checks_and_keeps_receipts_in_inventory_order(tmp_path: Path) -> None:
+    timed = {
+        "benchmark-dual-model-microbench-smoke.py",
+        "control_plane/control-plane-integrated-canary-smoke.py",
+        "control_plane/status-quota-perf-budget-smoke.py",
+        "macos-dashboard-launchagent-status-smoke.py",
+        "traex-turn-host-adapter-smoke.py",
     }
-    serial_result = next(
-        item
-        for item in suite_run["selected_checks"]
-        if item["normalized"]["script"]
-        == "examples/control_plane/control-plane-integrated-canary-smoke.py"
+    parallel = {"canary/fast-a-smoke.py", "canary/fast-b-smoke.py"}
+    inventory = sorted(timed | parallel)
+    for name in inventory:
+        script = tmp_path / "examples" / name
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("print('ok')\n", encoding="utf-8")
+
+    events: list[dict[str, Any]] = []
+    result = build_canary_smoke_suite_run(
+        suite="full-public", repo_root=tmp_path, parallel_jobs=4, progress_callback=events.append,
     )
-    assert serial_result["serial_execution_required"] is True
-    assert serial_result["serial_execution_reason"] == reason
+    assert result["ok"] is True
+    assert result["serial_check_count"] == len(timed)
+    assert result["effective_parallel_jobs"] == len(parallel)
+    checks = result["selected_checks"]
+    assert [row["normalized"]["script"] for row in checks] == [f"examples/{name}" for name in inventory]
+    for name, row in zip(inventory, checks, strict=True):
+        if name in timed:
+            assert row["serial_execution_required"] is True
+            reason = row["serial_execution_reason"]
+            assert reason
+            if name == "control_plane/control-plane-integrated-canary-smoke.py":
+                assert "60s" in reason and "contention" in reason
+        else:
+            assert not row.get("serial_execution_required")
+
+    # All ordinary jobs must finish before any wall-clock measurement starts.
+    active: set[str] = set()
+    finished: set[str] = set()
+    for event in events:
+        name = inventory[event["check_index"] - 1]
+        if event["event"] == "check_started":
+            assert name not in active | finished
+            if name in timed:
+                assert not active and parallel <= finished
+            active.add(name)
+        else:
+            assert event["event"] == "check_finished"
+            active.remove(name)
+            finished.add(name)
+    assert finished == set(inventory) and not active
+
+
+@pytest.mark.parametrize(
+    ("failure_at", "jobs", "expected_runs"),
+    [("initial", 1, 0), ("initial_diff", 2, 0), ("after", 1, 1), ("final", 2, 2)],
+)
+def test_unavailable_git_guard_keeps_smoke_receipts_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure_at: str, jobs: int, expected_runs: int,
+) -> None:
+    examples = tmp_path / "examples"
+    examples.mkdir()
+    for name in ("a", "b"):
+        (examples / f"{name}-smoke.py").write_text("print('observed')\n", encoding="utf-8")
+
+    calls = 0
+
+    def tracked(*, repo_root: Path) -> tuple[bool, list[bytes], str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1 and failure_at == "initial_diff":
+            return False, [b"partial.txt"], "cached diff failed"
+        if calls == 1 and failure_at == "initial":
+            raise BlockingIOError("cannot start git")
+        if calls == 2:
+            if failure_at == "after":
+                return False, [b"partial.txt"], "cached diff failed"
+            raise BlockingIOError("cannot start git")
+        return True, [], ""
+
+    monkeypatch.setattr(runner, "_tracked_change_paths", tracked)
+    monkeypatch.setattr(runner, "_restore_tracked_paths", lambda *a, **kw: pytest.fail("partial restore"))
+    run = build_canary_smoke_suite_run(suite="full-public", repo_root=tmp_path, parallel_jobs=jobs)
+    assert run["ok"] is False
+    assert run["failure_count"] == run["tracked_side_effect_failure_count"] == 1
+    assert run["executed_check_count"] == len(run["selected_checks"]) == expected_runs
+    assert all(row["ok"] and "observed" in row["stdout_tail"] for row in run["selected_checks"])
+    failure, = run["failures"]
+    assert failure["schema_version"] == runner.CANARY_SMOKE_SUITE_GUARD_FAILURE_SCHEMA_VERSION
+    assert failure_at.split("_")[0] in failure["reason"]
