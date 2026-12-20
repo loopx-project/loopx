@@ -126,6 +126,34 @@ test("adding an unreviewed copy never reopens a reviewed trial basis", () => {
   }
 });
 
+test("a proposal identifies only the selected revision within the shared context budget", () => {
+  const revision = "v".repeat(120);
+  const ref = "r".repeat(120);
+  const candidate = { ...trial, capability_id: ref, configuration_ref: ref, effect_ref: ref,
+    rollback_ref: ref, candidate_revision: revision, private_detail: "withhold" };
+  const packet = evaluateGoalAgentContext({
+    ...input, scope: { goal_id: "g".repeat(40), agent_id: "a".repeat(40), todo_id: "t".repeat(40) },
+    orchestration: { mode: "multi_subagent", spawn_allowed: true, max_children: 6 },
+    observations: { capability_improvement: { gap_ref: ref, candidates: [
+      { ...trial, candidate_revision: "inapplicable", applicable: false },
+      candidate, { ...candidate, candidate_revision: "unselected" },
+    ] } },
+  })!;
+  assert.deepEqual(packet.failures, []);
+  const contributions = packet.contributions as { capability_id: string, facts: Record<string, unknown> }[];
+  assert.equal(contributions.length, 2);
+  const { facts } = contributions.find(row => row.capability_id === "goal_capability_organization")!;
+  assert.equal(facts.candidate_revision, revision);
+  assert.doesNotMatch(JSON.stringify(packet), /inapplicable|unselected|withhold/);
+  const plan = (row: object) => planCapabilityImprovement(policy, {
+    gap_ref: "example/gap", candidates: [row],
+  }, scope);
+  assert.equal(plan(trial).candidate_revision, undefined);
+  assert.deepEqual(plan({ ...trial, candidate_revision: null }), plan(trial));
+  assert.throws(() => plan({ ...trial, candidate_revision: revision + "x" }), /bounded reference/);
+  assert.equal(plan({ ...candidate, enabled: true }).candidate_revision, undefined);
+});
+
 test("trial feedback requires an exact lowercase enveloped digest", () => {
   const plan = (trial_basis_digest: unknown) => planCapabilityImprovement(policy, {
     gap_ref: "example/gap", candidates: [{ ...trial, trial_feedback: {

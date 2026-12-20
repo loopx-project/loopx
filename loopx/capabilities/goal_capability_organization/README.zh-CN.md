@@ -54,8 +54,13 @@ loopx agent-context --goal-id example --agent-id coordinator --phase before_plan
 
 ### 经同一规划入口消费试用反馈
 
-试用提案现在返回 `trial_basis_digest`。原 owner 记录结果后，调用者可在
-`--capability-candidate-json` 的同一候选中附加可选 `trial_feedback`，例如：
+保存提案的作用域、缺口和 `trial_basis_digest`。同一能力的两个版本可能具有相同的引用，
+接收方应按提案中的 `candidate_revision` 辨认选中版本。原候选未声明版本时继续省略该字段。
+只使用可公开的版本标识。
+
+下次读取时，先向原负责人核实适用性和启用状态，保留选中版本及对应的配置、效果与回退引用。
+原负责人记录结果后，在 `--capability-candidate-json` 的同一候选中附上可选的
+`trial_feedback`，使用原提案的摘要。
 
 ```json
 {"outcome_ref":"owner/outcome-v1","trial_basis_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","status":"failed"}
