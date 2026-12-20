@@ -1855,7 +1855,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def public_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         from ..capabilities.native_chat.managed_subscription import binding
+        from .context_usage import project_context_usage
+
         session_mode = str(payload.get("session_mode") or CHAT_SESSION_MODE_MANAGED)
+        context_usage = project_context_usage(payload.get("latest_context_usage"))
         # A receiver can append a result without changing the execution state.
         # Observe the transcript independently of updated_at, without reading it
         # or exposing filesystem identity. This is a read hint, never authority.
@@ -1889,6 +1892,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 hashlib.sha256(str(revision).encode("ascii")).hexdigest()
                 if revision is not None else None
             ),
+            **({"context_usage": context_usage} if context_usage is not None else {}),
             "session_mode": session_mode,
             "model_settings_supported": session_model_settings_supported(payload),
             "executor_endpoint_id": str(

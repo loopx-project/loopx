@@ -12,6 +12,7 @@ import {
 } from './manager';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 import { fetchGoalCapabilities } from './launch';
+import { parseContextUsage, type ContextUsageSnapshot } from './context-usage';
 import type { HostTurnObservation } from './status';
 import type { AgentMarkInfo } from '../thread-cache';
 import { t } from '../i18n';
@@ -33,6 +34,8 @@ export interface OriginalConversation {
   unrestricted?: { confirmed: boolean };
   requiredMode?: PermissionMode | null;
   continueGoal?: boolean;
+  /** Latest provider-reported context/cache reading; null until Core reports one. */
+  contextUsage?: ContextUsageSnapshot | null;
 }
 
 const GENERIC_MANAGED_AGENTS = new Set([
@@ -176,6 +179,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   if (row.executor_endpoint_id != null && row.agent_id != null && row.executor_endpoint_id !== row.agent_id) {
     throw new OriginalSessionUnavailableError('Conflicting conversation executor');
   }
+  const contextUsage = parseContextUsage(row.context_usage);
   return {
     goalId,
     agentId,
@@ -196,6 +200,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
       : typeof row.agent_id === 'string' && row.agent_id.trim()
         ? row.agent_id.trim()
         : null,
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 

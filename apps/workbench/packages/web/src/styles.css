@@ -3004,6 +3004,19 @@ html.list-open body {
   flex: none;
 }
 
+/* The context ring stays immediately left of send in the collapsed phone pill
+   instead of joining the leading mention control's order:-1 group. Tapping it
+   opens the portaled card without flipping the box out of its one-line shape. */
+.composer-box.collapsed .composer-bar > .pop:has(> .usage-trigger) {
+  order: 0;
+  flex: none;
+}
+
+.composer-box.collapsed .usage-trigger {
+  width: 32px;
+  height: 40px;
+}
+
 .spacer {
   flex: 1;
 }

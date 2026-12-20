@@ -769,7 +769,7 @@ export function UsageMeter({ usage, sample, api, threadId, onCompact, onContext,
       label={t('pickers.contextUsage')}
       align="end"
       panelClassName={`context-usage-panel${high ? ' high' : ''}`}
-      triggerClassName={`usage${high ? ' high' : ''}${percent === null ? ' unknown' : ''}`}
+      triggerClassName={`usage usage-trigger${high ? ' high' : ''}${percent === null ? ' unknown' : ''}`}
       triggerLabel={label}
       triggerTitle={label + (high ? t('pickers.contextHigh') : '')}
       trigger={<ContextRing percent={percent} size={20} />}

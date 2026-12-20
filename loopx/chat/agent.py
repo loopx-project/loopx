@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from ..capabilities.native_chat import managed_subscription
 from .attachments import native_user_inputs
+from .context_usage import codex_context_usage_event
 from ..control_plane.turn_driver.codex_worker_identity import CodexWorkerIdentity
 from ..control_plane.turn_driver.native_context_profile import (
     NATIVE_CONTEXT_STDIO_CONFIG_KEY,
@@ -1807,6 +1808,11 @@ class CodexChatAgentSession:
                 same_turn = event_thread_id == self.thread_id and event_turn_id == turn_id
                 if usage is not None:
                     usage.update(params, same_turn=same_turn)
+                if on_event is not None:
+                    context_event = codex_context_usage_event(
+                        params.get("tokenUsage") if isinstance(params, dict) else None)
+                    if context_event is not None:
+                        on_event("context_usage.updated", {"context_usage": context_event})
                 if on_task_completed is not None and same_turn:
                     sample = params.get("tokenUsage") if isinstance(params, dict) else None
                     task_usage = sample if isinstance(sample, dict) else None

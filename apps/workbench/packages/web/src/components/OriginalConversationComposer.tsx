@@ -4,6 +4,7 @@ import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { IconClose, IconImage } from './icons';
+import { ContextUsageMeter } from './ContextUsageMeter';
 import {
   originalHistory,
   readOriginalHistory,
@@ -414,6 +415,11 @@ export function OriginalConversationComposer({
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
       />
       <div className="original-composer-actions">
+        <ContextUsageMeter
+          contextUsage={target.contextUsage}
+          threadId={target.sessionId}
+          running={Boolean(activeTurn)}
+        />
         {activeTurn && !retry
           ? <SplitSendButton key={activeTurn.turnId} {...split} disabled={disabled} />
           : <button type="submit" className="primary original-composer-submit" disabled={disabled}>

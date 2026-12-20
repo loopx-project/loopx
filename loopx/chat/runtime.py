@@ -1040,6 +1040,23 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 if (session_id, turn_id) in self.cancelled_turns:
                     return
+            if kind == "context_usage.updated":
+                # Provider telemetry is persisted on the session record for the
+                # snapshot/read-back projections. It is not a turn event: the
+                # latest reading is all the ring needs, and write-skip keeps
+                # frequent tokenUsage notifications cheap.
+                context_usage = payload.get("context_usage")
+                if isinstance(context_usage, Mapping):
+                    try:
+                        from .context_usage import record_context_usage
+
+                        record_context_usage(self.store, session_id, context_usage)
+                    except (KeyError, ValueError, OSError):
+                        logging.getLogger(__name__).debug(
+                            "context usage persistence skipped for session %s", session_id,
+                            exc_info=True,
+                        )
+                return
             if kind == "turn.native_result":
                 if getattr(adapter, "adapter_kind", None) != "antigravity_ls":
                     raise ValueError("native result capture is unavailable for this adapter")
