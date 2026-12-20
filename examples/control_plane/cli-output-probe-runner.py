@@ -460,6 +460,29 @@ def _ceiling_report(failures: list[dict]) -> str:
         rows.pop()
 
 
+class _PairedOverruns:
+    """Finish a paired matrix once, but never issue a receipt on failure."""
+
+    def __init__(self, base_rows: dict[str, dict] | None):
+        self.base_rows = base_rows
+        self.first: AssertionError | None = None
+        self.failures: list[dict] = []
+
+    def record(self, error: AssertionError, row_id: str, measurement: dict, limits: dict[str, int]) -> None:
+        if self.base_rows is None:
+            raise error
+        deltas = list(_ceiling_deltas(row_id, measurement, limits, self.base_rows.get(row_id, {})))
+        if not deltas:
+            raise error
+        self.first = self.first or error
+        self.failures.extend(deltas)
+
+    def raise_if_failed(self) -> None:
+        if self.first is not None:
+            self.first.add_note(_ceiling_report(self.failures))
+            raise self.first
+
+
 def _default_rows(
     probe: ModuleType,
     semantics: ModuleType,
@@ -469,8 +492,7 @@ def _default_rows(
     base_rows: dict[str, dict] | None = None,
 ) -> list[dict]:
     rows: list[dict] = []
-    first_failure = None
-    failures = []
+    overruns = _PairedOverruns(base_rows)
     measurements: dict[str, dict[str, dict[str, dict]]] = {}
     for scenario in probe.SCENARIOS:
         # Match _measure_scenario: alias each scenario, not its parent. Otherwise
@@ -516,20 +538,12 @@ def _default_rows(
                                 text=text, measurement=measurement,
                             )
                         except AssertionError as error:
-                            if base_rows is None:
-                                raise
                             row_id = f"surface/{surface_id}/{scenario.name}/{output_format}"
                             limits = {
                                 "chars": surface.max_chars[scenario.name][output_format],
                                 "lines": surface.max_lines[scenario.name][output_format],
                             }
-                            deltas = list(_ceiling_deltas(row_id, measurement, limits, base_rows.get(row_id, {})))
-                            if not deltas:
-                                raise
-                            # Finish this matrix without rerunning either arm. A failed
-                            # candidate can never produce a qualification receipt.
-                            first_failure = first_failure or error
-                            failures.extend(deltas)
+                            overruns.record(error, row_id, measurement, limits)
                             continue
                     else:
                         _assert_output_contract(
@@ -558,9 +572,7 @@ def _default_rows(
                             ),
                         ),
                     )
-    if first_failure is not None:
-        first_failure.add_note(_ceiling_report(failures))
-        raise first_failure
+    overruns.raise_if_failed()
     if enforce_budget:
         probe._assert_scenario_matrix(measurements)
     return _link_turn_warning_basis(rows)
@@ -572,7 +584,9 @@ def _variant_rows(
     fixture_root: Path,
     *,
     enforce_budget: bool = True,
+    base_rows: dict[str, dict] | None = None,
 ) -> list[dict]:
+    overruns = _PairedOverruns(base_rows)
     project, runtime, registry_path, state_file = probe._write_fixture(
         fixture_root / "mode_variants",
         probe.SCENARIOS[0],
@@ -601,13 +615,16 @@ def _variant_rows(
             measurement = probe._measure_context_output(text, output_format=output_format)
             if not enforce_budget and variant.parent_surface_id == "quota_should_run":
                 variant = _historical_ordinary_quota_carrier(variant, measurement, output_format, text)
+            row_id = f"variant/{variant_id}/small/{output_format}"
             if enforce_budget:
-                probe.assert_cli_output_mode_variant(
-                    variant,
-                    output_format=output_format,
-                    text=text,
-                    measurement=measurement,
-                )
+                try:
+                    probe.assert_cli_output_mode_variant(
+                        variant, output_format=output_format, text=text, measurement=measurement,
+                    )
+                except AssertionError as error:
+                    limits = {"chars": variant.max_chars[output_format], "lines": variant.max_lines[output_format]}
+                    overruns.record(error, row_id, measurement, limits)
+                    continue
             else:
                 _assert_output_contract(
                     output_format=output_format,
@@ -619,7 +636,7 @@ def _variant_rows(
             rows.append(
                 _receipt_row(
                     semantics=semantics,
-                    row_id=f"variant/{variant_id}/small/{output_format}",
+                    row_id=row_id,
                     surface_id=variant.parent_surface_id,
                     variant_id=variant_id,
                     scenario="small",
@@ -632,6 +649,7 @@ def _variant_rows(
                     text=text,
                 )
             )
+    overruns.raise_if_failed()
     return _link_turn_warning_basis(rows)
 
 
@@ -769,7 +787,7 @@ def main() -> int:
     base_rows = None
     if args.base_receipt is not None:
         base = json.loads(args.base_receipt.read_text(encoding="utf-8"))
-        base_rows = {row["row_id"]: row for row in base["rows"] if row.get("variant_id") is None}
+        base_rows = {row["row_id"]: row for row in base["rows"]}
     _install_pytest_import_stub()
     # Bind the frozen workload's helpers before it imports them. LoopX itself
     # still comes from the product checkout selected for this subprocess.
@@ -800,7 +818,7 @@ def main() -> int:
                 enforce_budget=not args.measurement_only,
             ),
             *_variant_rows(
-                probe, semantics, stable_root,
+                probe, semantics, stable_root, base_rows=base_rows,
                 enforce_budget=not args.measurement_only,
             ),
             *_blocking_gate_rows(
