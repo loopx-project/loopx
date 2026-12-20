@@ -121,7 +121,11 @@ def test_core_staging_excludes_workspace_and_reuses_kernel_bytes(tmp_path):
                  "hosts/zcode_goal_mode/images/native-quota-desktop.png",
                  "extensions/lark/extension.toml"):
         assert (staged / "loopx" / name).read_bytes() == (REPOSITORY / "loopx" / name).read_bytes()
-    for module in (REPOSITORY / "packages/loopx-lark/src").glob("*.ts"):
+    lark_sources = [
+        path for path in (REPOSITORY / "packages/loopx-lark/src").rglob("*") if path.is_file()
+    ]
+    assert (REPOSITORY / "packages/loopx-lark/src/vendor/agent-lark-ui/index.mjs") in lark_sources
+    for module in lark_sources:
         assert (package / module.relative_to(REPOSITORY)).read_bytes() == module.read_bytes()
     assert not (staged / ".loopx").exists()
     assert not (staged / "tests").exists()
