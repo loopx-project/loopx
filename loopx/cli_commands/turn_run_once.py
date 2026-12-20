@@ -798,7 +798,7 @@ def execute_turn_run_once(
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
             goal_ref=goal_ref,
-            delivery_workspace_path=workspace.delivery_path,
+            workspace=workspace,
             settlement_identity=settlement_identity,
             native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,
