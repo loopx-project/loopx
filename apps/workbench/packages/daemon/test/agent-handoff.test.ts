@@ -286,7 +286,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { stream, activityReads, call, claims, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { stream, activityReads, call, claims, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, messages, rpc };
 }
 
 for (const host of ['agy', 'pi'] as const) test(host + ': only the reviewed source can read task continuity', async t => {
@@ -562,6 +562,27 @@ for (const [loss, response] of Object.entries({
     assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
   });
 }
+
+test('a fresh read after missing proof cannot supersede a later receiver turn', async t => {
+  const { facts, call, selection, registryGoal, thread, service, target, messages } = await setup(t);
+  Object.assign(facts, { read: false, guardReading: true });
+  const input = await selection();
+  assert.equal((await call(input)).code, 'handoff_unread');
+  const before = service.binding(thread.id)!.handoff!;
+  assert.deepEqual(before.priorPreparationTurnIds, [facts.preparationIds[0]]);
+
+  facts.read = true;
+  const turn_id = randomUUID().replaceAll('-', '');
+  messages.push({ turn_id, role: 'user', text: 'Check the new draft' }, { turn_id, role: 'agent', text: 'Checked' });
+  target.updated_at = 'newer-turn';
+  const retry = await call(input);
+  assert.equal(retry.status, 409);
+  assert.equal(retry.code, 'handoff_receiver');
+  assert.deepEqual(service.binding(thread.id)!.handoff, before);
+  assert.deepEqual([facts.opens, facts.turns, facts.prepares, facts.enables], [1, 1, 0, 0]);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(target.continue_goal, false);
+});
 
 test('read proof, native eligibility and fresh source are required before retiring the exact writer', async t => {
   const { call, selection, facts, registryGoal, manager, thread, deps } = await setup(t);

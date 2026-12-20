@@ -271,6 +271,10 @@ export class AgentHandoff {
         if (!checkpoint.turnId) {
           requireHandoff(!view.active_turn && !view.session.active_turn_id || view.messages.some(m => m.role === 'user' && m.text === command), 'busy');
           const firstAttempt = checkpoint.promptDigest === undefined;
+          // A fresh timestamp could already belong to someone else's turn. A lost
+          // reply, however, must still be reconciled with the same client ID.
+          const previousRead = checkpoint.priorPreparationTurnIds?.at(-1);
+          if (firstAttempt && previousRead) requireHandoff(view.messages.at(-1)?.turn_id === previousRead, 'receiver');
           const stamp = view.session.updated_at;
           requireHandoff(!guardReading || stamp?.trim(), 'receiver');
           const previousStamp = checkpoint.receiverUpdatedAt;
