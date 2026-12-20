@@ -460,6 +460,7 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     capability_result = handle_capability_command(
         args,
         registry_path=registry_path,
+        registry_was_configured=registry_was_configured,
         runtime_root_arg=args.runtime_root,
         output_format=output_format,
         print_payload=print_payload,
