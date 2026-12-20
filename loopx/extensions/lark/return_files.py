@@ -20,7 +20,7 @@ from .cli_resolution import run_lark_command_with_dispatch_guard
 from .inbox_reply import _default_runner, _json_object, _message
 from .outbound import normalize_lark_outbound_text
 from .post_delivery import attachment_reply
-from .presentation.markdown_post import lark_markdown_readback_attachment_keys, lark_markdown_readback_matches
+from .ts_bridge import lark_markdown_readback_attachment_keys, lark_markdown_readback_matches
 from ...capabilities.native_chat.file_discovery import read_reply_image, reply_image_attachment
 from ...chat.attachments import normalize_chat_image_attachments
 from ...control_plane.collaboration.inbox import _hash, _read, _root, _write

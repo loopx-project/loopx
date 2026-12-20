@@ -6,7 +6,7 @@ from loopx.extensions.lark.outbound import (
     normalize_lark_outbound_text,
     safe_lark_plain_text_fallback,
 )
-from loopx.extensions.lark.presentation.markdown_post import (
+from loopx.extensions.lark.ts_bridge import (
     lark_markdown_post_content, lark_markdown_preview_matches,
     lark_markdown_readback_matches, normalize_lark_markdown_emphasis,
 )
@@ -77,7 +77,7 @@ def test_result_attachment_zone_matches_raw_post_and_flattened_cli_readback():
 
 @pytest.mark.parametrize("flattened", [False, True])
 def test_result_readback_allows_provider_resource_keys_only_for_exact_file_names(flattened):
-    from loopx.extensions.lark.presentation.markdown_post import lark_markdown_readback_attachment_keys
+    from loopx.extensions.lark.ts_bridge import lark_markdown_readback_attachment_keys
 
     uploaded = ("file_upload_first", "file_upload_second")
     names = ("first.pdf", "second.csv")

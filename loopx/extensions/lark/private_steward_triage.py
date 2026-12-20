@@ -20,12 +20,9 @@ from .card_callback import callback_timestamp, read_callback_card_content
 from .conversation_identity import identity_ref
 from .goal_channel_transport import call, find_first_string, json_payload, lark_args
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN, require_card_callback_identity
-from .presentation.message_card import build_lark_markdown_reply_card
-from .presentation.triage_card import (
-    FOCUS_TITLES,
+from .ts_bridge import (
+    build_lark_markdown_reply_card,
     build_steward_triage_card,
-    build_steward_triage_menu,
-    build_steward_triage_projects,
     steward_triage_without_buttons,
 )
 from .private_ingress import private_source_text
@@ -282,41 +279,27 @@ def _render(
     transport: LarkPrivateConversations, record: dict[str, Any], selected: dict[str, Any],
 ) -> dict[str, Any]:
     action = record["triage"]["action"]
-
-    def button(operation: str, **params: str) -> dict[str, str]:
-        return {"schema_version": TRIAGE_CARD_ACTION, "request": record["request_ref"],
-                "operation": operation, **params}
-
     operation = action["operation"]
-    if operation == "menu":
-        return build_steward_triage_menu(button)
-    if operation == "invalid":
-        card = build_steward_triage_menu(button)
-        card["elements"].insert(0, {"tag": "div", "text": {
-            "tag": "plain_text", "content": "无法识别项目参数。",
-        }})
-        return card
-    goals = tuple(action.get("goals", action.get("goal", "")).split())
-    focus = action.get("focus")
-    if focus not in FOCUS_TITLES:
-        raise ValueError("unsupported query focus")
-    if operation == "projects":
-        offset = int(action.get("offset", "0"))
-        available = sorted(selected["context"]["goal_ids"])
-        if offset >= len(available):
-            offset = 0
-        return build_steward_triage_projects(
-            button, available, focus=focus, offset=offset, selected_goal=action.get("goal", ""),
+    focus = action.get("focus", "")
+    goal = action.get("goal", "")
+    projection = None
+    projects = []
+    if operation == "query":
+        goals = tuple(action.get("goals", goal).split())
+        controller = transport.core.controller
+        projection = project_steward_triage(
+            StewardFastPathIntent("triage", focus, goals), selected, registry_path=controller.registry_path,
+            runtime_root_arg=str(controller.coordination_runtime_root),
         )
-    if operation != "query":
+        goal = goals[0] if len(goals) == 1 else "" if not goals else None
+    elif operation == "projects":
+        projects = sorted(selected["context"]["goal_ids"])
+    elif operation not in ("menu", "invalid"):
         raise ValueError("unsupported query operation")
-    controller = transport.core.controller
-    projection = project_steward_triage(
-        StewardFastPathIntent("triage", focus, goals), selected, registry_path=controller.registry_path,
-        runtime_root_arg=str(controller.coordination_runtime_root),
-    )
     return build_steward_triage_card(
-        projection, value=button, navigation_goal=goals[0] if len(goals) == 1 else "" if not goals else None,
+        projection, operation=operation, focus=focus, goal=goal, projects=projects,
+        offset=action.get("offset", "0"),
+        callback={"schema_version": TRIAGE_CARD_ACTION, "request": record["request_ref"]},
     )
 
 

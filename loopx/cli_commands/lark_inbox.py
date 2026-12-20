@@ -640,7 +640,7 @@ def handle_lark_inbox_command(
         project: Path | None = None
         config_path: str | None = None
         if args.lark_inbox_command == "card-templates":
-            from ..extensions.lark.presentation.card_templates import (
+            from ..extensions.lark.ts_bridge import (
                 PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
                 get_preset_card_template,
                 list_preset_card_templates,

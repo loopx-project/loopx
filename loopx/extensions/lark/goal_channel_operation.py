@@ -32,7 +32,7 @@ from .card_callback import (
 )
 from ...control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .goal_channel_contracts import operation_packet
-from .goal_channel_delivery_contract import (
+from .ts_bridge import (
     goal_channel_binding_digest,
     goal_channel_delivery_route,
 )

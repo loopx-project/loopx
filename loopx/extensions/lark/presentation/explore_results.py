@@ -54,7 +54,7 @@ from .kanban import (
     now_lark_datetime,
     parse_lark_base_url,
 )
-from .explore_record_values import (
+from ..ts_bridge import (
     _GOAL_ID_FIELD, _RESULT_ID_FIELD,
     _node_record_values, _edge_record_values, _finding_record_values,
 )
@@ -90,7 +90,7 @@ from .explore_singleflight import (
     TABLE_FINDINGS,
     TABLE_NODES,
 )
-from .message_card import build_lark_markdown_reply_card
+from ..ts_bridge import build_lark_markdown_reply_card
 from .sink_visibility import SINK_VISIBILITY_OWNER_ONLY, SINK_VISIBILITY_SHARED, SINK_VISIBILITIES
 
 LARK_EXPLORE_SCHEMA_VERSION = "loopx_lark_explore_result_board_v0"
@@ -977,7 +977,7 @@ def sync_issue_fix_explore_on_material_change(
         build_issue_fix_executive_visual_projection,
         project_issue_fix_explore_graph,
     )
-    from .explore_source_guard import (
+    from ..ts_bridge import (
         resolve_explore_source_registry,
         source_projection_coverage_guard,
     )

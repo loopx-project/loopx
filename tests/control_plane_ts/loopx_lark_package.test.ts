@@ -1,0 +1,360 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import {
+  FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkEventConsumeSupervisor, LarkInteractiveCardTracker,
+  acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
+  cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
+  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
+  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
+  postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
+  recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
+  resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+} from "../../packages/loopx-lark/src/index.ts";
+
+const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("@loopx/lark cli-runner blocks all 11 inline credential flags and binds explicit --profile", () => {
+  assert.equal(LARK_FORBIDDEN_CREDENTIAL_FLAGS.length, 11);
+  for (const flag of LARK_FORBIDDEN_CREDENTIAL_FLAGS) {
+    assert.equal(findForbiddenLarkCredentialFlag(["im", `${flag}=x`]), flag);
+    assert.throws(() => buildSafeLarkCliArgv(["im", flag, "x"], { profile: "bot_a" }), /forbidden_lark_credential_flag/);
+  }
+  assert.throws(() => buildSafeLarkCliArgv(["im"], { profile: "../bad" }), /invalid_lark_profile/);
+  const built = buildSafeLarkCliArgv(["im", "+messages-send"], { profile: "bot_a" });
+  assert.deepEqual(built.argv, ["lark-cli", "--profile", "bot_a", "im", "+messages-send"]);
+  assert.equal(classifyLarkCliError({ name: "Error", message: "fail" }, '{"code":230028}'), "sensitive_rejected");
+  assert.equal(classifyLarkCliError({ name: "Error", message: "fail" }, '{"code":230099}'), "card_rejected");
+  assert.ok(LARK_IDENTITY_SUCCESS_TTL_MS === 30_000);
+  const transport = new LarkCliTransport();
+  transport.invalidateIdentityCache();
+});
+
+test("@loopx/lark event-bus-lease fences both TS peers and Python Core sha256(app_id)[:32].lock holders", () => {
+  const dir = mkdtempSync(join(tmpdir(), "loopx-lark-lease-"));
+  try {
+    const appId = "cli_a1b2c3d4e5f6";
+    const first = acquireBotEventBusLease({
+      leaseDir: dir, botAppId: appId, profile: "bot_one", ownerStack: "loopx-core",
+      holderId: "core-bridge", pid: 1001, nowMs: 1_000, isProcessAlive: () => true,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.status, "acquired");
+
+    const blocked = acquireBotEventBusLease({
+      leaseDir: dir, botAppId: appId, profile: "bot_alias", ownerStack: "workbench-daemon",
+      holderId: "workbench-feishu-chat", pid: 2002, nowMs: 2_000, isProcessAlive: () => true,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.status, "busy_elsewhere");
+    assert.equal(blocked.blocking_owner?.owner_stack, "loopx-core");
+
+    const renewed = renewBotEventBusLease({ leaseDir: dir, botAppId: appId, leaseToken: first.lease!.lease_token, nowMs: 3_000 });
+    assert.equal(renewed.ok, true);
+    assert.equal(releaseBotEventBusLease({ leaseDir: dir, botAppId: appId, leaseToken: first.lease!.lease_token }).ok, true);
+
+    const pyKey = botAppConsumerLockKey(appId);
+    writeFileSync(join(dir, process.platform === "win32" ? `${pyKey}.lock.holder` : `${pyKey}.lock`), JSON.stringify({ pid: 4242, acquired_at: "2026-12-19T00:00:00Z" }), "utf-8");
+    const fencedByPy = acquireBotEventBusLease({
+      leaseDir: dir, botAppId: appId, profile: "workbench_bot", ownerStack: "workbench-daemon",
+      holderId: "workbench-feishu-chat", pid: 2002, isProcessAlive: (pid) => pid === 4242,
+    });
+    assert.equal(fencedByPy.ok, false);
+    assert.equal(fencedByPy.blocking_owner?.owner_stack, "loopx-core");
+
+    // Pure conflict detector ignores `--as user` and blocks shared-app `--as bot`.
+    assert.equal(
+      detectBotEventBusConflict({
+        selfOwner: "workbench-lark-channel",
+        eventKey: "vc.meeting.all_meeting_ended_v1",
+        identity: "user",
+        appId,
+        peers: [{ owner: "core-lark-bridge", appId, active: true }],
+      }),
+      null,
+    );
+    assert.equal(
+      detectBotEventBusConflict({
+        selfOwner: "workbench-lark-channel",
+        eventKey: "im.message.receive_v1",
+        identity: "bot",
+        appId,
+        peers: [{ owner: "core-lark-bridge", appId, active: true }],
+      })?.conflictingOwner,
+      "core-lark-bridge",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark a new consumer in the same process cannot adopt or revive a prior lease", () => {
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-token-"));
+  try {
+    const app = { leaseDir, botAppId: "cli_lease" };
+    const owner = { ...app, ownerStack: "workbench-daemon", holderId: "chat", ttlMs: 1000 } as const;
+    const first = acquireBotEventBusLease({ ...owner, nowMs: 1000 });
+    assert.equal(acquireBotEventBusLease({ ...owner, nowMs: 1100 }).status, "busy_elsewhere");
+    const stale = { ...app, leaseToken: first.lease!.lease_token };
+    assert.equal(renewBotEventBusLease({ ...stale, nowMs: 2000 }).ok, false);
+    const next = acquireBotEventBusLease({ ...owner, nowMs: 2000 });
+    assert.equal(next.status, "acquired");
+    assert.equal(releaseBotEventBusLease(stale).ok, false);
+  } finally {
+    rmSync(leaseDir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark contention and unreadable leases retry without starting a bot listener", async () => {
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-contention-"));
+  const botAppId = "cli_busy";
+  let spawned = 0;
+  let retries = 0;
+  const supervisor = new LarkEventConsumeSupervisor({
+    identity: "bot", eventKey: "im.message.receive_v1", executable: process.execPath, preflight: false,
+    lease: { leaseDir, ownerStack: "workbench-daemon", holderId: "chat" },
+    beforeConnect: () => ({ proceed: true, botAppId }),
+    onLiveProcessSpawned: () => { spawned++; }, onEvent: () => {},
+    schedule: () => { retries++; return () => {}; },
+  });
+  try {
+    for (const [name, content] of [
+      [".cli_busy.lease.lock", JSON.stringify({ pid: process.pid, ts: Date.now() - 30_000 })],
+      ["cli_busy.lease.json", "{"],
+    ]) {
+      writeFileSync(join(leaseDir, name), content);
+      supervisor.start();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      assert.equal(spawned, 0);
+      assert.equal(supervisor.currentStatus(), "error");
+      await supervisor.stop();
+      rmSync(join(leaseDir, name));
+    }
+    assert.equal(retries, 2);
+  } finally {
+    await supervisor.stop();
+    rmSync(leaseDir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark a retiring bot releases only its token and renewal loss fences the replacement", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const leaseDir = mkdtempSync(join(tmpdir(), "loopx-lark-restart-"));
+  const app = { leaseDir, botAppId: "cli_restart" };
+  let spawned: () => void;
+  let retries = 0;
+  const supervisor = new LarkEventConsumeSupervisor({
+    identity: "bot", eventKey: "im.message.receive_v1", preflight: false, executable: process.execPath,
+    lease: { leaseDir, ownerStack: "workbench-daemon", holderId: "chat", ttlMs: 1000 },
+    beforeConnect: () => ({ proceed: true, botAppId: app.botAppId }),
+    onLiveProcessSpawned: () => spawned(), onEvent: () => {},
+    schedule: () => { retries++; return () => {}; },
+  });
+  // Inspect the real child synchronously at spawn, before its first I/O.
+  const start = () => new Promise<void>((resolve) => { spawned = resolve; supervisor.start(); });
+  try {
+    await start();
+    const first = inspectBotEventBusLease(app)!;
+    const stopped = supervisor.stop();
+    assert.equal(inspectBotEventBusLease(app)?.lease_token, first.lease_token);
+    const restarted = start();
+    await stopped;
+    await restarted;
+    const next = inspectBotEventBusLease(app)!;
+    assert.notEqual(next.lease_token, first.lease_token);
+    releaseBotEventBusLease({ ...app, leaseToken: next.lease_token });
+    const peer = acquireBotEventBusLease({ ...app, ownerStack: "custom", holderId: "peer" });
+    t.mock.timers.tick(334);
+    assert.equal(supervisor.currentStatus(), "busy-elsewhere");
+    await supervisor.stop();
+    assert.equal(retries, 1);
+    assert.equal(inspectBotEventBusLease(app)?.lease_token, peer.lease!.lease_token);
+  } finally {
+    await supervisor.stop();
+    rmSync(leaseDir, { recursive: true, force: true });
+  }
+});
+
+test("@loopx/lark card-kit & interactive-card-tracker enforce 28KB budget, fence safety, redaction, and action idempotency", async () => {
+  assert.equal(maskFeishuEmails("Contact alice@example.com now"), "Contact [email] now");
+  assert.match(maskFeishuSecrets(["Authori", "zation: Bea", "rer ", "abcd1234efgh5678"].join("")), /\[redacted\]/);
+  const clipped = clipMarkdownSafe("> ```ts\n> const x = 1;\n> const y = 2;\n> ```", 24, "\n…");
+  assert.match(clipped, /> ```/);
+
+  const hugeCard = makeCard("Oversized", "info", [mdElement("x".repeat(FEISHU_CARD_MAX_BYTES + 500))]);
+  assert.equal(fitsFeishuCardBudget(hugeCard), false);
+
+  const approvalCard = buildApprovalCard({
+    approvalId: "ap_1",
+    threadId: "th_1",
+    threadTitle: "Deploy",
+    title: "Run command",
+    toolCall: { command: `curl -H '${["Authori", "zation: Bea", "rer "].join("")}${FAKE_VALUE}' https://example.com` },
+    options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+  });
+  assert.equal(fitsFeishuCardBudget(approvalCard.card), true);
+  assert.equal(approvalCard.cardJson.includes(FAKE_VALUE), false);
+
+  const inputCard = buildInputCard({
+    inputId: "in_1",
+    threadId: "th_1",
+    threadTitle: "Plan",
+    title: "Pick mode",
+    questions: [{ id: "q1", question: "Mode?", options: [{ value: "a", label: "Option A" }] }],
+  });
+  assert.equal(fitsFeishuCardBudget(inputCard.card), true);
+
+  let persisted: Record<string, number> = {};
+  let resolvedCount = 0;
+  const tracker = new LarkInteractiveCardTracker({
+    handledActionStore: { load: () => persisted, save: (entries) => { persisted = entries; } },
+    resolveApproval: () => { resolvedCount += 1; return true; },
+    answerInput: () => true,
+    updateCard: async () => {},
+  });
+  tracker.approvals.set("ap_1", {
+    approvalId: "ap_1",
+    threadId: "th_1",
+    turnId: "tu_1",
+    threadTitle: "Deploy",
+    title: "Run",
+    options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }],
+    cardMessageId: "om_card_1",
+    sending: Promise.resolve(),
+    resolvedLocally: false,
+    closed: false,
+    at: Date.now(),
+  });
+  tracker.bindCardMessage("om_card_1", "approval", "ap_1");
+  const ev = cardActionOf({
+    type: "card.action.trigger",
+    operator_id: "ou_owner_1",
+    message_id: "om_card_1",
+    chat_id: "oc_chat_1",
+    action_tag: "button",
+    action_value: { a: "approval", id: "ap_1", opt: "allow" },
+  })!;
+  assert.equal(await tracker.settleInteractiveCardAction(ev), true);
+  assert.equal(resolvedCount, 1);
+
+  // Restarted tracker rehydrates `handledActionStore` and deduplicates replayed clicks.
+  const restarted = new LarkInteractiveCardTracker({
+    handledActionStore: { load: () => persisted, save: () => {} },
+    resolveApproval: () => { resolvedCount += 1; return true; },
+    answerInput: () => true,
+    updateCard: async () => {},
+  });
+  assert.equal(await restarted.settleInteractiveCardAction(ev), true);
+  assert.equal(resolvedCount, 1);
+});
+
+test("@loopx/lark verifies mention identities and runs the provider doctor", () => {
+  const outboundText = '<at open_id="ou_rev_1">Alice</at> please check';
+  assert.equal(
+    larkReadbackMatchesOutbound({
+      outboundText,
+      message: {
+        content: JSON.stringify({ text: "@_user_1 please check" }),
+        mentions: [{ key: "@_user_1", open_id: "ou_rev_1", name: "Alice" }],
+      },
+    }),
+    true,
+  );
+  assert.equal(
+    larkReadbackMatchesOutbound({
+      outboundText,
+      message: {
+        content: JSON.stringify({ text: "@_user_1 please check" }),
+        mentions: [{ key: "@_user_1", open_id: "ou_impostor", name: "Alice" }],
+      },
+    }),
+    false,
+  );
+  assert.equal(splitLarkOutboundText("a".repeat(1300), { limit: 700 }).length, 2);
+  assert.equal(doctorLarkTsProvider().ok, true);
+});
+
+test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, cards, callbacks, contracts, explore & kanban", () => {
+  assert.ok(recommendedBotScopeApplyUrl("cli_a1").includes("clientID=cli_a1"));
+  assert.equal(normalizeLarkMarkdownEmphasis("**标题：**正文"), "**标题**：正文");
+  assert.ok(larkMarkdownPostContent("**a：**b").includes("**a**：b"));
+  assert.equal(sanitizeLarkMdText("<invoke>x</invoke> <at id=ou_1></at>"), "＜invoke＞x＜/invoke＞ <at id=ou_1></at>");
+  assert.equal(buildLarkMarkdownReplyCard({ markdown: "hello" }).header !== undefined, true);
+  const preset = renderPresetCardTemplate("approval_escalation_alert", {
+    title: "Gate",
+    blocker: "Waiting",
+    requested_action: "Approve",
+  });
+  assert.equal((preset.header as Record<string, unknown>).template, "red");
+  assert.equal(parseCallbackTimestamp("1700000000000", "op"), "2023-11-14T22:13:20Z");
+  assert.equal(parseCallbackTimestamp("1700000000123", "op"), "2023-11-14T22:13:20.123000Z");
+  assert.equal(parseCallbackTimestamp("1700000000123001", "op"), "2023-11-14T22:13:20.123001Z");
+  const route = validateGoalChannelBindingRoute("goal-1", {
+    goal_id: "goal-1",
+    provider: "lark",
+    enabled: true,
+    channel: { chat_id: "oc_123" },
+    identity: {
+      mode: "project_bot",
+      sender_identity: "bot",
+      sender_profile: "bot_alpha",
+      bot_app_id: "cli_123",
+      bot_display_name: "Alpha",
+    },
+  });
+  assert.equal(route.chat_id, "oc_123");
+  assert.equal(exploreBoardStyle("semantic_lane_columns").input_format, "svg");
+  assert.equal(
+    sourceProjectionCoverageGuard({ local: {}, projection: { nodes: [], edges: [], findings: [] }, goalId: "g1" }).status,
+    "no_registered_baseline",
+  );
+  assert.equal(compactLarkKanbanSyncReceipt({ ok: true, records: [], commands: [] }).detail_level, "compact");
+  assert.equal(resolveLarkCliExecutable({ explicit: "/nonexistent/lark-cli", probeVersion: false }).available, false);
+});
+
+test("reply titles, bodies and suffixes use Unicode code points without splitting an emoji", () => {
+  for (const delta of [-1, 0, 1]) {
+    for (const [budget, suffix] of [[72, "..."], [3600, "\n\n...truncated."]] as const) {
+      const keep = budget - suffix.length;
+      const text = "字".repeat(keep + delta) + "🚀" + "z".repeat(24);
+      const expected = [...text].slice(0, keep).join("") + suffix;
+      assert.equal(budget === 72 ? compactPlainText(text) : compactMarkdown(text), expected);
+    }
+  }
+  assert.equal(compactPlainText("🚀".repeat(72)), "🚀".repeat(72));
+  assert.equal(compactMarkdown("abcdef", 2, "x🚀!"), "🚀!");
+  assert.equal(compactMarkdown("abcdef", 4, "🚀!"), "ab🚀!");
+  const card = buildLarkMarkdownReplyCard({ title: "🚀".repeat(72), markdown: "🚀".repeat(3600) });
+  assert.equal(cardByteLength(card), Buffer.byteLength(JSON.stringify(card), "utf8"));
+  assert.ok(cardByteLength(card) < FEISHU_CARD_MAX_BYTES);
+});
+
+test("text parts use character budgets and rich posts use the actual request bytes", () => {
+  assert.deepEqual(splitLarkOutboundText("🚀".repeat(1200)), ["🚀".repeat(1200)]);
+  const first = "字".repeat(1189) + "🚀";
+  assert.deepEqual(splitLarkOutboundText(first + "b".repeat(12)), ["(1/2) " + first, "(2/2) " + "b".repeat(12)]);
+  const rows = "🚀\n".repeat(595);
+  assert.deepEqual(splitLarkOutboundText(rows + first), ["(1/2) " + rows, "(2/2) " + first]);
+
+  const post = "🚀".repeat(30);
+  const part = "（1/2）\n\n" + "🚀".repeat(24);
+  const bytes = postRequestBytes(part, {});
+  assert.deepEqual(splitLarkMarkdownPosts(post, {}, bytes), [part, "（2/2）\n\n" + "🚀".repeat(6)]);
+  const smaller = splitLarkMarkdownPosts(post, {}, bytes - 1);
+  assert.deepEqual(smaller, ["（1/2）\n\n" + "🚀".repeat(23), "（2/2）\n\n" + "🚀".repeat(7)]);
+});
+
+test("Kanban receipt and rendered diagnostics keep the last complete code point", () => {
+  const prefix = "a".repeat(1799) + "🚀";
+  for (const field of ["stderr", "stdout"]) {
+    const receipt = compactLarkKanbanSyncReceipt({ records: [{ command: { ok: false, [field]: prefix + "extra" } }] });
+    const [row] = receipt.records as Array<{ error: string }>;
+    assert.equal(row.error, prefix);
+  }
+  const error = "b".repeat(218) + "🚀";
+  const body = renderLarkKanbanMarkdown({ detail_level: "compact", records: [{ error: error + "extra" }] });
+  assert.ok(body.endsWith(error + "..."));
+});

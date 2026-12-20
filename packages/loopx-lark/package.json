@@ -1,0 +1,39 @@
+{
+  "name": "@loopx/lark",
+  "version": "0.1.0",
+  "description": "Unified TypeScript Feishu/Lark capability and provider foundation shared across LoopX Core and Workbench",
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts",
+    "./identities": "./src/identities.ts",
+    "./cli-runner": "./src/cli-runner.ts",
+    "./card-kit": "./src/card-kit.ts",
+    "./event-bus-lease": "./src/event-bus-lease.ts",
+    "./event-bus-guard": "./src/event-bus-guard.ts",
+    "./event-consume-supervisor": "./src/event-consume-supervisor.ts",
+    "./interactive-card-protocol": "./src/interactive-card-protocol.ts",
+    "./interactive-card-tracker": "./src/interactive-card-tracker.ts",
+    "./outbound-readback": "./src/outbound-readback.ts",
+    "./periodic-report-source": "./src/periodic-report-source.ts",
+    "./provider": "./src/provider.ts",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "src/**/*.ts",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=24.21.0"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/loopx-project/loopx.git",
+    "directory": "packages/loopx-lark"
+  },
+  "license": "Apache-2.0"
+}

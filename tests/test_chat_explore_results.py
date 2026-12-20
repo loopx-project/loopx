@@ -396,7 +396,7 @@ def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_pa
     """Recorded method deviations remain visible without certifying benefit."""
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from loopx.extensions.lark.presentation.explore_record_values import _finding_record_values
+    from loopx.extensions.lark.ts_bridge import _finding_record_values
 
     state = tmp_path / "active.md"
     state.write_text("# Read-only feedback\n")
