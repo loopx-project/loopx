@@ -1173,6 +1173,8 @@ Approval needs a reviewed decision, not implementation progress or silence.
 
 ## Appendix A: Execution ledger (non-normative)
 
+- [Installed Core interrupted checkpoint validation](ledger/monorepo-distribution-split-v0/2026-12-20-core-checkpoint-parser.md).
+
 ### 2026-09-26 — RFC opened
 
 - **Baseline:** `3e443ad7c`
