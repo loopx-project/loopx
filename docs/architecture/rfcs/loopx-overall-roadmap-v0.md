@@ -90,8 +90,7 @@ Two adoption routes share engineering assets but qualify independently: **native
 
 [Workbench](../../../apps/workbench/README.md) is the default LoopX.app workspace.
 A user can follow a Goal, inspect work, handle approvals and review evidence
-in one place. The [Workbench roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
-tracks the remaining migration from the legacy dashboard.
+in one place. Choose the next improvement from the [eight user tasks](../../product/roadmaps/digital-worker-workbench-feishu-paths.md#journeys-in-test-order).
 
 | User choice | Who drives execution today | What to verify as support expands |
 | --- | --- | --- |
@@ -403,18 +402,13 @@ default workspace surface to `apps/workbench` (retaining an explicit
 auto-installs/updates `LoopX.app` on macOS, while remaining `deprecated/dashboard`
 governance and research views are absorbed incrementally across `F1`–`F6` before `C2` HTTP
 retirement and `loopx-core` retains single-writer authority. The
-[digital-worker Workbench, frontend convergence, and Feishu collaboration roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
-tracks six human–agent interaction scenarios (dual-lane chat + governed Turn, mid-run
-`Stop`/`Steer`/`Queue`, multi-role 3-tier group binding, busy concurrent `0-Token Fork -> Merge`,
-Controller async HTML reports, and progressive local-to-Goal promotion) and five end-to-end
-verification paths across [native Feishu bridge onboarding](../../integrations/feishu-native-bridge.md)
-([#9899](https://github.com/loopx-project/loopx/pull/9899)), multi-`loop` workspace isolation
-([#10072](https://github.com/loopx-project/loopx/pull/10072)) plus flat ordinary-group
-three-point collaboration and dual-mention deduplication, shared-context foreground
-chat plus governed `native_turn` / `continuous_monitor` / `/stop` execution on one
-`(Goal, Agent)` conversation, isolated-origin async HTML report review plus read-only
-`Explore` multi-arm comparison, and zero-copy migration of existing local sessions
-and attached Goals without claiming unmerged candidate PRs as active `main` behavior.
+[Workbench and Feishu roadmap](../../product/roadmaps/digital-worker-workbench-feishu-paths.md)
+maps eight user tasks to five end-to-end verification paths, retaining six
+interaction scenarios and the F1–F6 migration exit criteria. First verify one
+Loop from startup through revision and acceptance, including the steward
+returning corrections to the owner. Then verify a small team actually uses the
+revision before expanding to multiple Loops, Feishu and multiple hosts.
+Priority guides test order. Section 3 still governs milestone acceptance.
 
 ### Relationship to Existing Documents
 
@@ -738,9 +732,10 @@ reliability, privacy equivalence or conversion rates from this investigation.
 
 #### One first-use journey and one flagship result
 
-1. Install the released package using the existing installation owner; open
-   `loopx dashboard`. Diagnose Python/Node, the host login, selected model/profile
-   and tool readiness in place. A package install alone is not a ready Agent.
+1. Follow the [installation guide](../../guides/installing-loopx.md) and
+   [open Workbench](../../guides/getting-started.md#open-workbench).
+   Check Python/Node, host login, the selected model/profile and tools in place.
+   Show Agent readiness separately from installation and Core connectivity.
 2. Guide explicit configuration of eligible runtimes, model accounts, tools,
    budgets and authority. Honor the user's explicit intent; the Agent chooses and
    allocates eligible routes within that scope. A pinned steward/Chat profile is
