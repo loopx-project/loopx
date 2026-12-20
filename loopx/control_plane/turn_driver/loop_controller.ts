@@ -11,6 +11,7 @@ import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
 import { pythonFieldText } from "../todos/read_codec.ts";
+import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
@@ -474,7 +475,8 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
     && !["receipt", "status", "result_kind", "quota_slot_spend_count", "replayed", "settlement_result",
          "dry_run", "execution_mode"].some(key => has(original, key))
     && effects.host_invoked === (selected ? true : null)
-    && (effects.state_written === null || (selected && effects.state_written === true))
+    && (effects.state_written === null || (effects.state_written === true
+      && (selected || (preparedSpend(observed) && turnStartHookExplainsStateWritten(original, true)))))
     && effects.quota_spent === null && effects.scheduler_acknowledged === null
     && observed.scope === "original_turn" && observed.status === "observed"
     && (preparedSpend(observed) || preparedWriteback(observed) || interruptedSchedulerRead(original));
@@ -527,7 +529,7 @@ function unspentBinding(result: JsonObject, evidence: unknown) {
     ? binding : null;
 }
 
-function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
+function turnStartHookExplainsStateWritten(result: JsonObject, localOnly = false): boolean {
   const dispatch = object(result.turn_start_capability_hook_dispatch);
   if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
       || dispatch.phase !== "turn_start"
@@ -536,6 +538,7 @@ function turnStartHookExplainsStateWritten(result: JsonObject): boolean {
   let mutated = false;
   for (const row of dispatch.results) {
     if (!row || typeof row !== "object" || Array.isArray(row)) return false;
+    if (localOnly && (row as JsonObject).external_writes_performed !== false) return false;
     const flag = (row as JsonObject).local_private_state_mutated;
     if (typeof flag !== "boolean") return false;
     if (flag) mutated = true;
@@ -750,6 +753,59 @@ function closedWatch(result: JsonObject, evidence: unknown, decision: JsonObject
   }
 }
 
+/** Never infer re-entry from the current executor alone. Handoffs are newest
+ * first. A gap or an intervening executor breaks the link to the old attempt. */
+function witnessedTransition(params: JsonObject, stop: string, start: string): boolean {
+  if (!params.source || !params.target) return false;
+  if (params.source === params.target) return true;
+  if (!Array.isArray(params.transitions)) return false;
+  let ceiling = "";
+  for (const item of params.transitions) {
+    const edge = object(item), at = edge.at;
+    if (typeof at !== "string" || at <= stop || (ceiling && at >= ceiling)) return false;
+    if (at <= start) return edge.source === params.source && edge.target === params.target;
+    ceiling = at;
+  }
+  return false;
+}
+
+/** The later receipt consumes its own slot. It cannot settle the earlier
+ * attempt. Only an observed zero-debit stop permits a new bound evaluation. */
+function directProgress(params: JsonObject): boolean {
+  const {stop, start, end, upper} = params;
+  if (typeof stop !== "string" || typeof start !== "string" || typeof end !== "string"
+      || typeof upper !== "string" || !(stop < start && start <= end)) return false;
+  if (params.following ? end >= upper : params.indexed ? end > upper : end !== upper) return false;
+  if (!witnessedTransition(params, stop, start)) return false;
+  const next = object(params.progress);
+  if (next.ok !== true || next.status !== "committed" || next.result_kind !== "validated_progress"
+      || next.replayed !== false || next.dry_run !== false) return false;
+  if (!has(params, "execution")) return true; // Gap eligibility is checked by its original recovery owner.
+  const previous = object(params.execution), effects = object(previous.effects);
+  if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
+  if (params.indexed) {
+    const actor = object(params.actor);
+    if (!originalScheduledExecution(next, actor) || qualifyExecution(next).status !== "committed"
+        || object(object(next.receipt).lineage).todo_id !== params.todo_id) return false;
+  }
+  if (previous.status === "stopped" && previous.ok === true && previous.result_kind === "wait") {
+    if (params.indexed && (!originalScheduledExecution(previous, object(params.actor))
+        || object(object(previous.receipt).lineage).todo_id !== params.todo_id)) return false;
+    return effects.state_written === false || (effects.state_written === true
+      && stoppedBeforeWriteback(previous, params.stop_observation));
+  }
+  const receipt = object(previous.receipt), eligibility = object(receipt.commit_eligibility);
+  const actor = object(params.actor), later = object(next.receipt);
+  return params.indexed === true && previous.status === "failed" && previous.result_kind === "host_failure"
+    && previous.error_code === "quota_exhausted" && object(previous.host_failure).kind === "quota_exhausted"
+    && previous.quota_slot_spend_count === 0 && previous.settlement_result == null
+    && (effects.state_written === true || effects.state_written === false)
+    && eligibility.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+    && originalScheduledExecution(previous, actor, false) && stoppedBeforeWriteback(previous, params.stop_observation)
+    && receipt.turn_key !== later.turn_key && receipt.settlement_effect_id !== later.settlement_effect_id
+    && object(receipt.lineage).todo_id === params.todo_id;
+}
+
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
   requestedObligation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
@@ -761,6 +817,20 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     if (params.exhausted !== true || requestedObligation != null || fresh.route === "replan_required"
         || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
     return exhaustedRecovery(result, params.recovered_progress, actor);
+  }
+  // A selection alone does not establish whether dispatch happened. Keep the
+  // original task held across portfolio changes. This supplies no retry credit.
+  const observation = object(result.journal_observation), selected = object(result.agent_selection);
+  const proof = object(params.stop_observation);
+  if (fresh.route !== "replan_required" && decision.effective_action === EffectiveAction.NORMAL_RUN
+      && requestedObligation == null && result.ok === false && !has(result, "receipt")
+      && observation.scope === "original_turn" && observation.status === "unavailable"
+      && proof.selection_only === true && proof.journal === "absent" && proof.source !== proof.target
+      && typeof proof.stop === "string" && typeof proof.start === "string"
+      && witnessedTransition(proof, proof.stop, proof.start)
+      && selected.host_invoked === true && typeof selected.todo_id === "string" && selected.todo_id
+      && object(result.effects).quota_spent === null && object(result.effects).scheduler_acknowledged === null) {
+    return {exclude_todo_id: selected.todo_id};
   }
   const quotaExhaustedReplan = fresh.route === "replan_required"
     && result.result_kind === "host_failure"
@@ -818,6 +888,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
 export function controllerRequest(params: JsonObject): JsonObject {
   try {
     switch (params.operation) {
+      case "direct_progress": return {ok: true, value: {eligible: directProgress(params)}};
+      case "continuation_candidates": return {ok: true, value: continuationCandidates(params)};
       case "receipt": {
         const value = qualifyExecution(params.execution, object(params.integer_facts), params.request_identity);
         if (has(params, "original_task")) {

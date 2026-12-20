@@ -454,11 +454,19 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     },
     exhausted: false,
   });
+  const gap = {ok: false, agent_selection: {host_invoked: true, todo_id: identity.todo_id},
+    journal_observation: {scope: "original_turn", status: "unavailable"},
+    effects: {quota_spent: null, scheduler_acknowledged: null}};
+  const switched = {selection_only: true, journal: "absent", source: "old", target: "new", stop: "01", start: "03",
+    transitions: [{source: "old", target: "new", at: "02"}]};
   const choiceRes = controllerRequest({
     operation: "scheduled_followup",
     decision: choiceDecision,
     actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
     checks: [
+      {execution: gap}, {execution: gap, stop_observation: {...switched, transitions: []}},
+      {execution: gap, stop_observation: {...switched, journal: "unknown"}},
+      {execution: gap, stop_observation: switched},
       makeChoiceCheck("quota_exhausted", hostFailure),
       makeChoiceCheck("quota_exhausted", legacyHostFailure),
       makeChoiceCheck("runtime_error", legacyHostFailure),
@@ -467,9 +475,65 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   });
   assert.equal(choiceRes.ok, true);
   assert.deepEqual((choiceRes.value as JsonObject).followups, [
+    {}, {}, {},
+    {exclude_todo_id: identity.todo_id},
     {exclude_todo_id: identity.todo_id},
     {exclude_todo_id: identity.todo_id},
     {},
     {},
   ]);
+});
+
+test("wake inventory only narrows claims, including blocked summaries, duplicate and dependent rows", () => {
+  const row = (todo_id: string, extra: JsonObject = {}) => ({
+    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open", actionable: true,
+    priority: "P2", created_at: "2026-01-01", ...extra,
+  });
+  const rows = [
+    row("primary"), row("later"), row("next", {priority: "P0"}), row("first", {created_at: "2025-12-01"}),
+    row("blocked"), row("held", {dependencies: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
+    row("completed", {status: "done"}), row("free", {dependencies: ["completed"]}),
+    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {dependencies: ["ambiguous"]}),
+    row("reserved", {reserved: true}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("report", {action_kind: "generate_periodic_report"}), row("watch", {task_class: "continuous_monitor"}),
+  ];
+  const request = {operation: "continuation_candidates", agent: "worker", selected: "primary", rows,
+    summary: {deferred_resume_candidates: ["blocked"]}};
+  assert.deepEqual(controllerRequest(request).value, {ids: ["primary", "next", "first", "free", "later"]});
+  assert.deepEqual(controllerRequest({...request, selected: "watch"}).value,
+    {ids: ["watch", "next", "first", "free", "later", "primary"]});
+});
+
+test("a later settlement can release quota exhaustion only across a witnessed cutover with an unspent journal", () => {
+  const request_instance = "fixture-instance", binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const base = {schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false};
+  const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true, turn_key: "failed", lineage: identity,
+    status: "failed", result_kind: "host_failure", settlement_effect_id: binding.effect_id,
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false}};
+  const zero = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "failed", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects: zero};
+  const stop_observation = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection};
+  const execution = {...base, ok: false, status: "failed", result_kind: "host_failure", receipt,
+    error_code: "quota_exhausted", host_failure: {kind: "quota_exhausted"}, quota_slot_spend_count: 0,
+    effects: {...zero, state_written: true}, agent_selection: {host_invoked: true, todo_id: identity.todo_id}};
+  const progress = {...base, ok: true, status: "committed", result_kind: "validated_progress",
+    receipt: {schema_version: receipt.schema_version, ok: true, status: "committed", result_kind: "validated_progress",
+      lineage: identity, turn_key: "later", settlement_effect_id: "new"},
+    effects: {host_invoked: true, state_written: true, quota_spent: true}, scheduler: {completed: true},
+    settlement_result: {ok: true, receipts: ["validation", "durable_writeback", "quota_spend"].map(
+      step_kind => ({step_kind, status: "committed", effect_id: "new"}))}};
+  const edge = {source: "a", target: "b", at: "02"};
+  const check = (patch: JsonObject) => controllerRequest({
+    operation: "direct_progress", actor: identity, todo_id: identity.todo_id, execution, progress, stop_observation,
+    stop: "01", start: "02", end: "03", upper: "04", source: "a", target: "b", transitions: [edge], indexed: true, ...patch,
+  }).value;
+  assert.deepEqual(check({}), {eligible: true});
+  for (const bad of [
+    {transitions: []}, {transitions: [{...edge, at: "01"}]}, {transitions: [{...edge, source: "other"}]},
+    {start: "01"}, {upper: "02"}, {stop_observation: null}, {progress: {...progress, replayed: true}},
+    {execution: {...execution, result_kind: "user_action_required"}}, {execution: {...execution, quota_slot_spend_count: 1}},
+    {stop_observation: {...stop_observation, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+  ]) assert.deepEqual(check(bad), {eligible: false});
 });
