@@ -113,6 +113,13 @@ function cardText(card: FeishuCardPayload): string {
   const walk = (els: readonly Record<string, unknown>[]) => {
     for (const el of els) {
       if (el.tag === 'markdown' && typeof el.content === 'string') out.push(el.content);
+      if (el.tag === 'table' && Array.isArray(el.rows)) {
+        for (const row of el.rows as Array<Record<string, unknown>>) {
+          for (const val of Object.values(row)) {
+            if (typeof val === 'string' || typeof val === 'number') out.push(String(val));
+          }
+        }
+      }
       if (Array.isArray(el.elements)) walk(el.elements as Record<string, unknown>[]);
       if (Array.isArray(el.columns)) walk(el.columns as Record<string, unknown>[]);
     }

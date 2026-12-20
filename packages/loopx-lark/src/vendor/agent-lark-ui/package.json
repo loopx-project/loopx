@@ -1,0 +1,8 @@
+{
+  "name": "agent-lark-ui",
+  "version": "0.7.0",
+  "type": "module",
+  "description": "Vendored agent-lark-ui v0.7.0 layout primitives (adaptive table rendering + button layout helpers), pinned for LoopX Workbench Feishu cards. The standalone agent_hitl_v1 decision-protocol renderer was trimmed; Workbench emits its own native callbacks. Source: https://github.com/JustinIanAI/agent-lark-ui",
+  "main": "./index.mjs",
+  "types": "./index.d.mts"
+}
