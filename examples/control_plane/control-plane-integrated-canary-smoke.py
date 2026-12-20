@@ -401,11 +401,14 @@ def assert_refresh_and_spend_state_machine(
     registry_path: Path,
     runtime_root: Path,
     successor_id: str,
+    project: Path,
 ) -> None:
     refresh_payload = run_cli(
         registry_path,
         runtime_root,
         "refresh-state",
+        "--delivery-workspace-path",
+        str(project),
         "--goal-id",
         GOAL_ID,
         "--agent-id",
@@ -765,7 +768,7 @@ def run_fixture_canary(root: Path, *, provider: str) -> None:
     assert_bounded_delivery_state_machine_bundle(quota_payload)
     assert_scheduler_ack_state_machine(registry_path, runtime_root, quota_payload)
     successor_id = assert_todo_completion_successor_state_machine(registry_path, runtime_root, provider=provider)
-    assert_refresh_and_spend_state_machine(registry_path, runtime_root, successor_id)
+    assert_refresh_and_spend_state_machine(registry_path, runtime_root, successor_id, root / "project")
 
     packet_payload = run_cli(
         registry_path,
