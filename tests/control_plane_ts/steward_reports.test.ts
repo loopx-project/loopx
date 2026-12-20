@@ -26,9 +26,22 @@ test("an executor handoff keeps the same registered conversation and requires th
       continue;
     }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    if (to === "codex") {
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),
+        {...identity, executor: "codex"},
+      );
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "unrestricted_explicit", confirm_unrestricted: true}}),
+        {...identity, executor: "codex"},
+      );
+    }
     for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
       {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
-      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {if_permission_mode: "unknown"}, {if_permission_mode: undefined},
+      ...(to === "codex"
+        ? [{if_permission_mode: "read_only", confirm_unrestricted: true}, {if_permission_mode: "unrestricted_explicit", confirm_unrestricted: false}]
+        : [{if_permission_mode: "read_only"}, {if_permission_mode: "workspace_write"}]),
       {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
       assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
     }
