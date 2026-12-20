@@ -231,6 +231,10 @@ def _replace_jsonl(path: Path, rows: list[dict[str, Any]]) -> None:
     os.replace(temporary, path)
 
 
+class ChatSessionBusyError(ValueError):
+    """A writer temporarily owns the Session snapshot fence."""
+
+
 class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     """Filesystem store kept outside project and public LoopX run history."""
 
@@ -488,11 +492,11 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             return
         lock = self._session_lock(session_id)
         if not lock.acquire(blocking=False):
-            raise ValueError("chat session is changing; retry")
+            raise ChatSessionBusyError("chat session is changing; retry")
         try:
             with try_exclusive_file_lock(path, preserve_holder=True) as held:
                 if held is None:
-                    raise ValueError("chat session is changing; retry")
+                    raise ChatSessionBusyError("chat session is changing; retry")
                 yield self.load_session(session_id)
         finally:
             lock.release()
