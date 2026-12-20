@@ -219,9 +219,9 @@ def test_missing_outer_record_does_not_settle_live_leased_cli(service, monkeypat
             assert not process_gone(pid)
             outer = host_process_supervisor_record(record)
             assert until(lambda: json.loads(outer.read_text())["phase"] == "spawned")
+            owned_evidence = record.read_bytes()
             evidence = outer.read_bytes()
             assert json.loads(evidence)["host_pid"] == pid
-            owned_evidence = record.read_bytes()
             outer.unlink()
             if missing_records == "both":
                 record.unlink()
