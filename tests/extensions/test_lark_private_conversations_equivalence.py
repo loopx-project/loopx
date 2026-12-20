@@ -20,7 +20,7 @@ from loopx.capabilities.native_chat.external_conversations import STEWARD_BINDIN
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat import store as chat_store
 from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
-from loopx.extensions.lark import identity_shapes, ts_bridge
+from loopx.extensions.lark import identity_shapes, outbound
 from loopx.extensions.lark import private_conversations as head_mod
 from loopx.extensions.lark.conversation_identity import identity_ref, lark_private_source
 
@@ -53,7 +53,7 @@ def _load_baseline_module(ref: str = BASELINE_COMMIT) -> ModuleType:
         # bind historical import locations while loading the pinned sources.
         with pytest.MonkeyPatch.context() as imports:
             imports.setitem(sys.modules, "loopx.chat_store", chat_store)
-            imports.setitem(sys.modules, "loopx.extensions.lark.presentation.markdown_post", ts_bridge)
+            imports.setitem(sys.modules, "loopx.extensions.lark.presentation.markdown_post", outbound)
             discovery = ModuleType("loopx.extensions.lark.private_delivery_discovery")
             discovery.__package__ = mod.__package__
             imports.setitem(sys.modules, discovery.__name__, discovery)

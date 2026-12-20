@@ -315,26 +315,31 @@ function countOccurrences(haystack: string, needle: string): number {
   return count;
 }
 
+/** An outbound dry run must describe exactly one successful request. */
+export function larkPreviewBody(payload: Record<string, unknown>): Record<string, unknown> | null {
+  if ((payload.ok !== undefined && payload.ok !== true) ||
+      (payload.code !== undefined && payload.code !== 0)) return null;
+  const data = payload.data;
+  const nested = data && typeof data === "object" && "api" in data ? data.api : undefined;
+  if (payload.api !== undefined && nested !== undefined) return null;
+  const calls = payload.api === undefined ? nested : payload.api;
+  if (!Array.isArray(calls) || calls.length !== 1) return null;
+  const body = calls[0]?.body;
+  return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+}
+
+export function textPreviewBodyMatches(body: Record<string, unknown>, text: string): boolean {
+  if (body.msg_type !== undefined && body.msg_type !== "text") return false;
+  const actual = extractContentText(body);
+  return !!actual && normalizedLarkLines(actual) === normalizedLarkLines(text);
+}
+
 export function larkProviderPreviewMatchesOutbound(options: {
   readonly outboundText: string;
   readonly payload: Record<string, unknown>;
 }): boolean {
-  const payload = options.payload;
-  const apiCalls = Array.isArray(payload.api)
-    ? payload.api
-    : payload.data !== null && typeof payload.data === "object" && !Array.isArray(payload.data)
-      ? (payload.data as Record<string, unknown>).api
-      : null;
-  if (!Array.isArray(apiCalls)) return false;
-  const expectedNormalized = normalizedLarkLines(options.outboundText);
-  for (const call of apiCalls) {
-    if (!call || typeof call !== "object" || Array.isArray(call)) continue;
-    const body = (call as Record<string, unknown>).body;
-    if (!body || typeof body !== "object" || Array.isArray(body)) continue;
-    const previewText = extractContentText(body);
-    if (previewText && normalizedLarkLines(previewText) === expectedNormalized) return true;
-  }
-  return false;
+  const body = larkPreviewBody(options.payload);
+  return body !== null && textPreviewBodyMatches(body, options.outboundText);
 }
 
 export function larkReadbackMatchesOutbound(options: {

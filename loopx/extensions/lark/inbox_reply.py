@@ -31,21 +31,15 @@ from .joined_chat_speak_policy import (
     consume_dynamic_joined_inbox_one_shot_grant,
     is_dynamic_joined_inbox_outbound_allowed,
 )
-from .ts_bridge import (
+from .outbound import (
+    _call_ts_outbound,
     lark_markdown_post_content,
     lark_markdown_preview_matches,
-)
-
-from .outbound import (
-    LarkOutboundTextError,
     DEFAULT_LARK_TEXT_LIMIT,
-    LARK_POST_REQUEST_MAX_BYTES,
     expected_lark_mention_identities,
     lark_member_identities,
-    lark_provider_preview_matches_outbound,
     normalize_lark_outbound_text,
     prepare_lark_reply,
-    validate_lark_text_request_size,
 )
 
 CommandRunner = Callable[[Sequence[str]], Mapping[str, Any]]
@@ -839,16 +833,11 @@ def _deliver_lark_inbox_outbound(
 
     if preview is None:
         preview = _call(runner, provider_args + ["--dry-run"])
-    provider_preview_verified = bool(
-        preview.get("returncode") == 0
-        and (
-            lark_markdown_preview_matches(text=reply_text, payload=_json_object(preview.get("stdout")), attachment_keys=attachment_keys, image_keys=image_keys)
-            if markdown else lark_provider_preview_matches_outbound(
-                outbound_text=reply_text, payload=_json_object(preview.get("stdout")),
-            )
-        )
-    )
-    if not provider_preview_verified:
+    plan = _call_ts_outbound({
+        "text": reply_text, "payload": _json_object(preview.get("stdout")), "markdown": markdown,
+        "attachmentKeys": attachment_keys, "imageKeys": image_keys,
+    }, post_export="planLarkReplyPreview") if preview.get("returncode") == 0 else None
+    if plan is None:
         return _result(
             status="gate_required",
             ok=False,
@@ -861,43 +850,30 @@ def _deliver_lark_inbox_outbound(
             format_preflight_passed=True,
             provider_preview_performed=True,
         )
-    preview_payload = _json_object(preview.get("stdout"))
-    preview_data = preview_payload.get("data")
-    api_calls = preview_payload.get("api")
-    if not isinstance(api_calls, list) and isinstance(preview_data, Mapping):
-        api_calls = preview_data.get("api")
-    for call in api_calls if isinstance(api_calls, list) else []:
-        if isinstance(call, Mapping) and isinstance(call.get("body"), Mapping):
-            if not markdown:
-                validate_lark_text_request_size(call["body"])
-            body_bytes = len(json.dumps(call["body"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            if markdown and body_bytes > LARK_POST_REQUEST_MAX_BYTES:
-                from .post_delivery import deliver_post_parts
-                from .ts_bridge import split_lark_markdown_posts
+    if (parts := plan["parts"]) is not None:
+        from .post_delivery import deliver_post_parts
 
-                parts = split_lark_markdown_posts(reply_text, call["body"])
-                if len(parts) < 2:
-                    raise LarkOutboundTextError("provider post serialization cannot fit the rich part plan")
-                if not execute:
-                    return {**_result(status="preview_ready", ok=True, execute=False,
-                        receipt=receipt, placement=placement, format_preflight_passed=True,
-                        provider_preview_performed=True, provider_preview_verified=True),
-                        "content_format": "markdown", "delivery_part_count": len(parts)}
-                # The batch can publish a part or a stall notice before it returns a locator.
-                if before_provider_send is not None:
-                    before_provider_send()
-                return deliver_post_parts(receipt=receipt,
-                    intent_digest=_intent_digest(profile, chat_id, receipt),
-                    template=call["body"], reply_text=reply_text, arguments={
-                        "project": project, "config_path": config_path, "message_id": message_id,
-                        "runner": runner, "before_send": before_send,
-                        "delivery_attempt_recorder": delivery_attempt_recorder,
-                        "source_membership_verifier": source_membership_verifier,
-                        "source_authority_verifier": source_authority_verifier,
-                        **({"reply_placement": reply_placement} if reply_placement is not None else {}),
-                        **({"delivery_id": delivery_id} if delivery_id is not None else {}),
-                        "finalize_reactions": finalize_reactions,
-                        "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
+        if not execute:
+            return {**_result(status="preview_ready", ok=True, execute=False,
+                receipt=receipt, placement=placement, format_preflight_passed=True,
+                provider_preview_performed=True, provider_preview_verified=True),
+                "content_format": "markdown", "delivery_part_count": len(parts)}
+        # The batch can publish a part or a stall notice before it returns a locator.
+        if before_provider_send is not None:
+            before_provider_send()
+        return deliver_post_parts(receipt=receipt,
+            intent_digest=_intent_digest(profile, chat_id, receipt),
+            template=plan["template"], parts=parts, arguments={
+                "text": reply_text,
+                "project": project, "config_path": config_path, "message_id": message_id,
+                "runner": runner, "before_send": before_send,
+                "delivery_attempt_recorder": delivery_attempt_recorder,
+                "source_membership_verifier": source_membership_verifier,
+                "source_authority_verifier": source_authority_verifier,
+                **({"reply_placement": reply_placement} if reply_placement is not None else {}),
+                **({"delivery_id": delivery_id} if delivery_id is not None else {}),
+                "finalize_reactions": finalize_reactions,
+                "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
     original_publisher = publisher.copy()
     configured_app = reply_config.get("bot_app_id")
     if publisher_attempt_recorder is not None and (
@@ -1572,11 +1548,10 @@ def update_lark_inbox_reply(
     # Rich mentions use the existing identity-verified text sender instead.
     if desired.get("content_format") != "markdown":
         return {"ok": False, "reply_verified": False, "blocker": "provider_update_format_unsupported"}
-    text = normalize_lark_outbound_text(text, limit=None, preserve_format=True)
-    content = lark_markdown_post_content(text)
-    body = {"msg_type": "post", "content": content}
-    if len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > LARK_POST_REQUEST_MAX_BYTES:
+    edit = _call_ts_outbound(text, post_export="prepareLarkPostEdit")
+    if edit is None:
         return {"ok": False, "reply_verified": False, "blocker": "provider_update_too_large"}
+    text, content = edit["text"], edit["content"]
     if source_authority_verifier is not None:
         identity, membership = _verified_sender_and_source(
             runner=runner, base=base, profile=profile, chat_id=chat_id, message_id=message_id,

@@ -3,10 +3,10 @@ import json
 
 import pytest
 
-from loopx.extensions.lark.ts_bridge import (
+from loopx.extensions.lark.outbound import (
     lark_markdown_post_content, lark_markdown_preview_matches, lark_markdown_readback_matches,
+    post_request_bytes,
 )
-from loopx.extensions.lark.ts_bridge import post_request_bytes
 
 TEXT = "**Image caption**\n\n```python\nprint('keep indentation')\n```"
 KEYS = ("img_first", "img_second")
