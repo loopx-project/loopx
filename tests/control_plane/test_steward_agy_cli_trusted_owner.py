@@ -124,6 +124,82 @@ def test_trusted_owner_capabilities_model_catalog_and_complete_steward_turn(
     assert client.opens[1]["resume"] == session["upstream_thread_id"]
 
 
+@pytest.mark.parametrize("stale", [None, {"model": "gemini-4-neon"}, {"effort": "high"},
+                                   {"native_session_id": "different-thread"}])
+def test_machine_model_edit_resumes_only_a_confirmed_thread(
+    runtime: ChatRuntimeController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale: dict | None,
+) -> None:
+    """Changing machine settings must not rotate a working Steward thread."""
+    _apply_profile(tmp_path / "runtime", "trusted_owner", model="gemini-4-neon", effort="high")
+    _install_fake_cli(tmp_path, "agy", monkeypatch)
+    client = _FakeOarClient(responses=["Turn one answer.", "Turn two answer."])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: client)
+
+    session, resumed = open_manager_session(
+        controller=runtime, goal_id=MANAGER_AGENT_GOAL_ID, work_dir=tmp_path, mode="new")
+    assert resumed is False
+    sid = session["session_id"]
+    first_thread = session["upstream_thread_id"]
+    assert client.opens[0].get("resume") is None
+    assert (client.opens[0]["model"], client.opens[0]["effort"]) == ("gemini-4-neon", "high")
+
+    accepted1, _ = runtime.submit_turn(
+        session_id=sid, client_turn_id="steward-agy-turn-1",
+        message="Report the completed state.", work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE)
+    finished1 = runtime.wait_for_turn(session_id=sid, turn_id=accepted1["turn_id"], timeout_sec=15)
+    assert finished1["status"] == "completed", finished1
+
+    # The owner edits the machine steward defaults between Turns.
+    _apply_profile(tmp_path / "runtime", "trusted_owner", model="gemini-4-aurora", effort="medium")
+
+    if stale:
+        original_open = client.open_session
+
+        def unconfirmed(params):
+            return {**original_open(params), **stale}
+
+        monkeypatch.setattr(client, "open_session", unconfirmed)
+        with pytest.raises(CodexChatAgentError, match="did not confirm") as caught:
+            runtime._ensure_adapter(
+                runtime.store.load_session(sid), work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE)
+        assert caught.value.error_code == "unsupported_configuration"
+        assert client.opens[1]["resume"] == first_thread
+        assert (client.opens[1]["model"], client.opens[1]["effort"]) == ("gemini-4-aurora", "medium")
+        saved = runtime.store.load_session(sid)
+        assert saved["upstream_thread_id"] == first_thread
+        assert saved["manager_executor_allocation"] == session["manager_executor_allocation"]
+        assert (saved["agent_model_id"], saved["agent_reasoning_effort"]) == ("gemini-4-neon", "high")
+        assert len(client.prompts) == 1
+        return
+
+    accepted2, _ = runtime.submit_turn(
+        session_id=sid, client_turn_id="steward-agy-turn-2",
+        message="Continue with the new model.", work_dir=tmp_path, objective=MANAGER_AGENT_OBJECTIVE)
+    finished2 = runtime.wait_for_turn(session_id=sid, turn_id=accepted2["turn_id"], timeout_sec=15)
+    assert finished2["status"] == "completed", finished2
+
+    saved = runtime.store.load_session(sid)
+    # Thread continuity: the second handshake resumes the exact same native
+    # thread; no replacement/context-less thread was published.
+    assert len(client.opens) == 2
+    assert client.opens[1]["resume"] == first_thread
+    assert saved["upstream_thread_id"] == first_thread
+    assert not saved.get("upstream_context_history")
+    # The new machine allocation and observed handshake both report Y/medium.
+    assert (client.opens[1]["model"], client.opens[1]["effort"]) == (
+        "gemini-4-aurora", "medium")
+    assert saved["agent_model_id"] == "gemini-4-aurora"
+    assert saved["agent_reasoning_effort"] == "medium"
+    assert saved["manager_executor_allocation"]["model"] == "gemini-4-aurora"
+    assert saved["manager_executor_allocation"]["reasoning_effort"] == "medium"
+    # A new transport handle still addresses the original native thread.
+    assert len(client.prompts) == 2
+    second_key = str(client.prompts[1]["sessionKey"])
+    assert client._native_ids[second_key] == first_thread
+    assert "Continue with the new model." in client.prompts[1]["input"]
+    assert "Turn one answer." not in client.prompts[1]["input"]
+
+
 def test_restricted_capabilities_and_open_remain_fail_closed(
     runtime: ChatRuntimeController, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

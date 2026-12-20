@@ -161,6 +161,10 @@ def _can_recover_empty_oar_resume(
             # rotations without a handoff marker cannot prove that boundary.
             from ..control_plane.runtime.time import parse_timestamp
 
+            if not isinstance(history, list) or any(
+                not entry.get("thread_id") or entry["thread_id"] == native_resume for entry in history
+            ):
+                return False
             last = history[-1]
             handoff_at = parse_timestamp(last.get("handoff_at"))
             if (not saved.get("managed_agent_id") or not last.get("agent_id")
@@ -1362,9 +1366,15 @@ class ChatSessionLifecycleMixin:
             session.get("adapter_kind") == "oar_runtime"
             and trusted_owner_oar(selected_agent, manager_runtime)
         )
+        # OAR applies model changes on the resumed thread. Replaying history
+        # on a fresh thread is a separate migration and would lose context.
+        refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if resume_unrestricted_oar:
+        if refresh_oar_model:
+            # The last observed model is not a session pin.
+            requested_model = session.get("requested_agent_model_id")
+        elif resume_unrestricted_oar:
             # A previous handshake may have recorded a provider fallback.
             # Restore an explicit choice before considering the last observation.
             requested_model = session.get("requested_agent_model_id") or last_model
@@ -1383,7 +1393,7 @@ class ChatSessionLifecycleMixin:
             agent_config = None if quota_route else antigravity_resume_config(session)
         else:
             agent_config = executor_model if quota_route else {
-                **(session.get("codex_chat_configuration") or {}),
+                **((executor_model if refresh_oar_model else session.get("codex_chat_configuration")) or {}),
                 **({"model": requested_model} if requested_model else {}),
                 **({"reasoning_effort": session["requested_agent_reasoning_effort"]}
                    if session.get("requested_agent_reasoning_effort") else {}),
@@ -1516,7 +1526,8 @@ class ChatSessionLifecycleMixin:
                 history_restore.resume_working_model(codex_home=selected_codex_home)
             legacy_manager_context = history_restore.manager_migration(
                 refresh=(manager_profile_changed
-                         or (model_allocation is not None and history_restore.working_continuation is None)
+                         or (model_allocation is not None and not refresh_oar_model
+                             and history_restore.working_continuation is None)
                          or quota_fallback or answer_fallback))
             legacy_provider_context = history_restore.provider_migration(stored_messages)
             if (manager_runtime is not None and same_working_route and model_allocation is None and checkpoint_available
@@ -1641,10 +1652,14 @@ class ChatSessionLifecycleMixin:
                 if (selected_agent == "codex" and not quota_route and model_allocation is not None
                         and model_allocation.get("configured_model")):
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
-                observed_settings = self._observed_model_settings(
-                    adapter,
-                    session.get("requested_agent_reasoning_effort") if verify_selection else None,
-                    expected_model)
+                expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
+                if refresh_oar_model:
+                    if native_resume and not recovered_empty_oar_resume and adapter.upstream_thread_id != native_resume:
+                        raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
+                                                  error_code="unsupported_configuration", gate=None)
+                    expected_model = (agent_config or {}).get("model")
+                    expected_effort = (agent_config or {}).get("reasoning_effort")
+                observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
                 if resume_unrestricted_oar and not expected_model:
                     from .oar_chat_adapter import OarChatAdapter
 
@@ -1663,7 +1678,9 @@ class ChatSessionLifecycleMixin:
         except Exception as exc:
             history_restore.finish()
             error_code = exc.error_code if isinstance(exc, CodexChatAgentError) else None
-            preserve_error = error_code == "model_auth_unavailable" or (settings_changed and error_code == "unsupported_configuration")
+            preserve_error = error_code == "model_auth_unavailable" or (
+                (settings_changed or refresh_oar_model) and error_code == "unsupported_configuration"
+            )
             if not history_restore.invalidated:
                 with commit():
                     self.store.update_session(
