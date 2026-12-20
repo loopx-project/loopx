@@ -1225,6 +1225,8 @@ class ChatSessionLifecycleMixin:
         session_id = str(session["session_id"])
         session = self._load_open_session(session_id)
         require_managed_agent_session(self, session, work_dir)
+        from .attachments import _local_owner_steward
+        local_steward = _local_owner_steward(session)
         if session.get("managed_agent_id") and session.get("managed_worktree"):
             from ..capabilities.native_chat.managed_worktree import missing_checkout, observed_worktree
 
@@ -1239,10 +1241,11 @@ class ChatSessionLifecycleMixin:
                 work_dir = observed_worktree(self.store, session) or work_dir
         if session.get("project_context") is not None:
             work_dir, objective = self._validate_project_session(session)
-        elif session.get("steward_context") is not None:
+        elif session.get("steward_context") is not None and not local_steward:
             self.project_contexts.session_context(session)
         manager_runtime, work_dir, objective = self._resolve_manager_channel(
-            session.get("channel_id"), session.get("steward_context"), work_dir, objective)
+            session.get("channel_id"), None if local_steward else session.get("steward_context"),
+            work_dir, objective)
         selected_codex_home = codex_context.checked_session_home(self.codex_home, session)
         if session.get("session_mode") == CHAT_SESSION_MODE_ATTACHED:
             raise CodexChatAgentError(

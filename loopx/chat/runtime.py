@@ -446,6 +446,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         client_turn_id: str,
         message: str,
         attachments: list[AttachmentPayload] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         work_dir: Path,
         objective: str,
         loopx_execution: bool = False,
@@ -458,9 +459,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id)
         if session is None:
             raise KeyError("chat session was not found")
-        from .attachments import require_text_document_route
+        from .attachments import _local_owner_steward, require_text_document_route
         require_text_document_route(session, attachments)
-        if session.get("steward_context") is not None:
+        if session.get("steward_context") is not None and not _local_owner_steward(session):
             raise ValueError("bound steward Chat requires its external source admission")
         if session.get("project_context") is not None:
             if session["project_context"].get("audience") in {"bound_owner", "bound_group"}:
@@ -507,6 +508,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         session = self.loopx_mode.activate_tools(session, work_dir=work_dir, objective=objective)
                     accepted = self.store.accept_managed_turn(
                         session_id, client_turn_id=client_turn_id, message=message, attachments=attachments,
+                        uploads=uploads,
                         display_message=({"start": "开启 LoopX 模式，持续推进当前 Goal。",
                                           "wake": "成员结果已验收，继续推进 LoopX 模式。"}.get(
                                               str((loopx_request or {}).get("operation")), "恢复 LoopX 模式。")
@@ -728,6 +730,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         client_turn_id: str,
         message: str,
         attachments: list[AttachmentPayload] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         work_dir: Path | None,
         objective: str,
         origin: str = "external",
@@ -738,7 +741,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         from ..capabilities.native_chat.queued_admission import enqueue_turn
         return enqueue_turn(self, session_id=session_id, client_turn_id=client_turn_id,
-            message=message, attachments=attachments, work_dir=work_dir, objective=objective,
+            message=message, attachments=attachments, uploads=uploads, work_dir=work_dir, objective=objective,
             origin=origin, external_agent_target=external_agent_target,
             validate_session=validate_session)
 
@@ -1265,7 +1268,17 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 # and waiting boundaries. Do not invent Goal timing for them.
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
-                    from .attachments import local_goal_reply_route
+                    from .attachments import _local_owner_steward, local_goal_reply_route
+                    if current_turn.get("uploads"):
+                        from .steward_uploads import unbound_steward_channel, upload_prompt_block
+
+                        if current_turn.get("origin") != "web" or not (
+                            _local_owner_steward(session) or unbound_steward_channel(session)
+                        ):
+                            raise ValueError("uploaded files require their original local-owner Steward turn")
+                        upload_block = upload_prompt_block(self.store.root, session_id, current_turn.get("uploads"))
+                        if upload_block:
+                            message = f"{message}\n\n{upload_block}" if message else upload_block
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..capabilities.native_chat.managed_handoff import delivered_context, previous_context
 
@@ -1423,13 +1436,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id) or {}
         turn = self.store.load_turn(session_id, turn_id) or {}
         codex_context.checked_session_home(self.codex_home, session)
+        from .attachments import _local_owner_steward
         if session.get("project_context") is not None:
             self._validate_project_session(session)
-        elif session.get("steward_context") is not None:
+        elif session.get("steward_context") is not None and not _local_owner_steward(session):
             self.project_contexts.session_context(session)
         manager = (self.manager_runtime_profile(
             str(session.get("channel_id") or "manager"),
-            steward_context=session.get("steward_context"),
+            steward_context=None if _local_owner_steward(session) else session.get("steward_context"),
         ) if is_manager_channel(session.get("channel_id")) else None)
         native = adapter.session
         facts = {
