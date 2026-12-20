@@ -1,0 +1,12 @@
+[
+  {"step": "preview", "effects": [], "admissions": []},
+  {"step": "reject_stale_commands", "effects": [], "admissions": []},
+  {"step": "writeback_after_return", "effects": ["writeback"], "admissions": []},
+  {"step": "reassign_after_writeback", "effects": ["writeback"], "admissions": []},
+  {"step": "debit_while_away", "effects": ["writeback", "debit"], "admissions": []},
+  {"step": "replay_original", "effects": ["writeback", "debit"], "admissions": []},
+  {"step": "guard_while_away", "effects": ["writeback", "debit"], "admissions": []},
+  {"step": "admit_after_return", "effects": ["writeback", "debit"], "admissions": ["independent-turn"]},
+  {"step": "late_original_replay", "effects": ["writeback", "debit"], "admissions": ["independent-turn"]},
+  {"step": "repeat_independent_guard", "effects": ["writeback", "debit"], "admissions": ["independent-turn"]}
+]
