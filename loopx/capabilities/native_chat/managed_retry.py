@@ -571,7 +571,8 @@ def quota_recovery_probe(
         request = service._request(sid, actor["agent_id"], operation, todo_id)
         if choices is not None:
             request["advancement_choices"] = choices
-        if actor != request["actor"] or prior.get("loopx_request") != request:
+        # Core compares the original request with the receiver and the recorded handoff.
+        if actor != request["actor"]:
             return None
         _, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:

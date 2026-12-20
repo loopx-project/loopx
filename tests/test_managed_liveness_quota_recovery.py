@@ -521,6 +521,42 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
 
     assert ready["retry_operation"] == base_op + ".quota-retry.1"
 
+    # Only the executor changes. A timestamped handoff preserves both the
+    # original task's retry sequence and its outstanding cooldown.
+    def received(**options: Any) -> dict[str, Any]:
+        params = make_params(now_ms=completed_ms + 1_200_000, **options)
+        params["request"] = {**req, "host": "codex-app-server"}
+        params["session"].update(
+            agent_id="codex", executor_endpoint_id="codex", adapter_kind="codex_app_server",
+            upstream_thread_id="receiver",
+            upstream_context_history=[
+                {"agent_id": "codex", "thread_id": "first", "handoff_at": "2026-01-15T09:00:00Z"},
+                {"agent_id": "agy-cli", "thread_id": "source", "handoff_at": "2026-01-15T10:10:00Z"},
+            ],
+        )
+        return params
+
+    admit = "collaboration.session.managed_turn.admit"
+    assert effect_runtime_result(admit, received()) == ready
+    assert effect_runtime_result(admit, received(failure_kind="unknown")) == ready
+    delayed = received(quota_reset_seconds=7200)
+    assert effect_runtime_result(admit, delayed) == {
+        "retry_allowed": False, "next_eligible_at_ms": completed_ms + 7_200_000,
+    }
+    for invalid in (received(state_written=True), received(journal="absent"), received(failure_kind="timeout")):
+        assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    for change in ({"handoff_at": None}, {"handoff_at": "2026-01-15T09:59:59Z"},
+                   {"handoff_at": "2026-01-15T10:21:00Z"}, {"thread_id": "receiver"}, {"agent_id": "codex"}):
+        invalid = received()
+        invalid["session"]["upstream_context_history"][-1].update(change)
+        assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    invalid = received()
+    invalid["session"]["upstream_context_history"][0]["handoff_at"] = "2026-01-15T10:01:00Z"
+    assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+    invalid = received()
+    invalid["request"]["todo_id"] = "todo_sibling"
+    assert effect_runtime_result(admit, invalid)["retry_allowed"] is False
+
     # The recorded operation fixes both the delay and successor. No caller-supplied count is needed.
     for suffix, seconds, next_number in (
         (".precommit-retry.admission-retry", 2400, 1),

@@ -791,6 +791,21 @@ function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
       || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
 }
 
+/** A bound retry can move with the task only when the failed attempt
+ * falls inside the outgoing executor's recorded tenure. */
+function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, nowMs: number): boolean {
+  const history = session.upstream_context_history;
+  if (!Array.isArray(history) || typeof jsonObject(history.at(-1))?.handoff_at !== "string"
+      || !Number.isSafeInteger(nowMs) || !sameWorkAfterHandoff(session, request, prior, BigInt(nowMs) * 1000n)) return false;
+  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
+  const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  if (start === null || end === null || start > end) return false;
+  if (history.length === 1) return true;
+  const entered = jsonObject(history.at(-2))?.handoff_at;
+  const lower = typeof entered === "string" ? parseTodoTimestampMicros(entered) : null;
+  return lower !== null && lower <= start;
+}
+
 /** Multi-wave quota-exhausted recovery for zero-write bound advancements and
  * unbound choice selections. Non-quota and partial-effect failures remain
  * strictly fail-closed; cooldown and backoff are verified here in TS. */
@@ -811,10 +826,10 @@ function quotaRecoveryAttempt(
       || request.registered_watch !== undefined || request.idle_delegation !== undefined
       || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
-      || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true
-      || !isDeepStrictEqual(prior.loopx_request, request)) {
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
     return {retry_allowed: false};
   }
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
@@ -841,7 +856,7 @@ function quotaRecoveryAttempt(
     const validTarget = request.advancement_choices !== undefined
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    const preDispatchQualified = validTarget && ordinal > 0
+    const preDispatchQualified = sameRequest && validTarget && ordinal > 0
       && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
       && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
       && prior.first_event_at === null && basis.journal === "absent";
@@ -859,7 +874,7 @@ function quotaRecoveryAttempt(
   let qualified = false;
   if (request.advancement_choices !== undefined) {
     const event = jsonObject(basis.selection_event);
-    qualified = request.todo_id === null && basis.journal === "absent"
+    qualified = sameRequest && request.todo_id === null && basis.journal === "absent"
       && unboundSelection(prior, request, basis, false)
       && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
   } else if (typeof request.todo_id === "string" && !!request.todo_id) {
@@ -867,6 +882,8 @@ function quotaRecoveryAttempt(
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
     qualified = isQuotaExhaustedHostFailure(result)
+      && (sameRequest || (effects.host_invoked === true && result.replayed === false
+        && boundQuotaHandoff(session, request, prior, nowMs)))
       && result.quota_slot_spend_count === 0 && result.agent_selection == null
       && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
       && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed"
