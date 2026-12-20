@@ -90,7 +90,6 @@ export interface ManagedTurnControlState {
   reason: string | null;
   continueGoal: boolean;
   canPrepare?: boolean;
-  messageReadOnly?: boolean;
   continuation?: { state: string; nextAt: number | null; checkedAt: number | null; worktree: boolean; action: string | null; loginPending?: boolean; taskReadOnly?: boolean; maxTurns?: number };
   replyRoute: string | null;
   replyRoutes: string[];
@@ -878,12 +877,35 @@ export async function inspectManagedTurn(
     available: res.available,
     reason: typeof res.reason === 'string' && res.reason.trim() ? res.reason.trim() : null,
     continueGoal: res.continue_goal === true,
-    ...(res.message_read_only === true && res.managed_agent_id === target.agentId ? { messageReadOnly: true } : {}),
     ...(res.can_prepare_continuation === true ? { canPrepare: true } : {}),
     ...(continuation ? { continuation } : {}),
     replyRoute: replyRoutes[0] ?? null,
     replyRoutes,
   };
+}
+
+/** Plain input goes to the existing managed worker. Only explicit task actions select a Todo. */
+export async function sendManagedInstruction(
+  target: OriginalConversation, token: string | undefined, message: string, operationId: string,
+  signal: AbortSignal, images: ChatImage[],
+) {
+  if (!target.executorId || !knownPermission(target.requiredMode) || target.requiredMode === 'read_only') throw new ManagedDirectoryChanged();
+  const response = await fetch(loopxApiPath(`${base}/${encodeURIComponent(target.sessionId)}/native-turn`), {
+    method: 'POST', signal,
+    headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_id: target.agentId, goal_instance_id: target.instance, operation_id: operationId, message,
+      if_executor_id: target.executorId, if_permission_mode: target.requiredMode,
+      ...(images.length ? { attachments: images.map((image, i) => ({ ...image, id: operationId + '-' + i })) } : {}),
+    }),
+  });
+  const result: unknown = await response.json();
+  if (!response.ok || !object(result) || result.ok !== true || result.session_id !== target.sessionId
+      || result.client_turn_id !== 'managed.input.' + operationId || typeof result.turn_id !== 'string'
+      || !result.turn_id || typeof result.status !== 'string') {
+    throw new Error(object(result) && typeof result.error === 'string' ? result.error : t('loopx.original.sendError'));
+  }
+  return { turnId: result.turn_id, status: result.status, eventsPath: buildManagerTurnEventsPath(target.sessionId, result.turn_id) };
 }
 
 function verifyNativeTurn(
