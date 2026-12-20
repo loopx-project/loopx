@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, MutableMapping
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -321,7 +321,7 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
 ))
 
 
-def _annotate_entry_commands(records: Iterable[MutableMapping[str, object]]) -> None:
+def _annotate_entry_commands(records: Iterable[dict[str, object]]) -> None:
     affected = [record for record in records if record["id"] in _FULL_CLI_ENTRY_IDS]
     if not affected or monolithic_cli_available():
         return

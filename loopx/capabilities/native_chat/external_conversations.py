@@ -43,7 +43,8 @@ from .file_discovery import (
     _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
     later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
     observed_turn_event_summary, recovery_journal_fields, resolve_fresh_steward_flexible_allocation,
-    selection_rows_from_discovery, source_control_fields, strip_turn_attachment_bytes,
+    selection_rows_from_discovery, source_control_fields, steward_session_retains_flexible_channel,
+    strip_turn_attachment_bytes,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -1485,8 +1486,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 if candidates:
                     latest = max(candidates, key=lambda item: str(item.get("created_at") or ""))
                     steward_candidate = controller.store.load_session(latest["session_id"])
-                    allocation = (steward_candidate or {}).get("manager_executor_allocation")
-                    if isinstance(allocation, dict) and allocation.get("selection_policy") == "flexible":
+                    if steward_candidate and steward_session_retains_flexible_channel(steward_candidate):
                         self.bindings.session_context(steward_candidate["steward_context"], session=steward_candidate)
                         current = steward_candidate
         return current, steward_candidate, authority
@@ -1503,13 +1503,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             candidates = []
             for _, session in self.controller.store.iter_session_metadata():
                 saved = session.get("steward_context") or session.get("project_context") or {}
-                allocation = session.get("manager_executor_allocation") or {}
                 if (saved.get("binding_id") == binding["binding_id"]
                         and saved.get("source_ref") == source["source_ref"]
                         and (saved.get("topic_ref") or None) == (source.get("topic_ref") or None)
                         and session.get("status") in RESUMABLE_SESSION_STATES
                         and (session.get("agent_id") == binding["executor_endpoint_id"]
-                            or binding["context_kind"] == "steward" and allocation.get("selection_policy") == "flexible")):
+                            or binding["context_kind"] == "steward" and steward_session_retains_flexible_channel(session))):
                     candidates.append(session)
             current = max(candidates, key=lambda item: str(item.get("created_at") or ""), default=None)
         steerable = session_live_steering_supported(current, controller=self.controller)
