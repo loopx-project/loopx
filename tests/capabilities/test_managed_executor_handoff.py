@@ -530,3 +530,55 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     )
     assert next_slot == f"{base_token}.precommit-retry.admission-retry"
     assert prev_turn["turn_id"] == t1["turn_id"]
+
+
+def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch):
+    """After handoff, a retry of a selection must honor the same reset as the first attempt."""
+    from datetime import datetime, timezone
+
+    from loopx.capabilities.native_chat import managed_retry as retry
+
+    store, runtime, *_ = steward
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    agent = store.load_session(sid)["managed_agent_id"]
+    store.update_session(sid, continue_goal=True)
+    choices = {todo: "advancement." + "a" * 40, "todo_other": "advancement." + "b" * 40}
+    slot = retry.choice_operation(choices)
+    op = slot + ".precommit-retry"
+    request = {**service._request(sid, agent, op, None), "advancement_choices": choices}
+    actor = request["actor"]
+    turn = store.accept_managed_turn(
+        sid, client_turn_id="managed." + op, message="advance", display_message="Advance",
+        origin="native_loopx", loopx_execution=True, automatic_continuation=True, loopx_request=request,
+    ).turn
+    completed = datetime(2026, 1, 15, 10, tzinfo=timezone.utc)
+    native = {
+        "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+        "effects": {"host_invoked": True, "state_written": False, "scheduler_acknowledged": False, "quota_spent": False},
+        "effects_scope": "current_invocation", "agent_selection": {"host_invoked": True, "todo_id": None},
+        "error_code": "quota_exhausted", "error": "Individual quota reached. Resets in 2h30m0s.",
+        "quota_reset_seconds": None,
+    }
+    store.update_turn(
+        sid, turn["turn_id"], status="completed", completed_at=completed.isoformat(),
+        started_at="2026-01-15T09:59:40Z", first_event_at="2026-01-15T09:59:42Z",
+        response={"native_loopx": native},
+    )
+    store.update_session(sid, status="ready", active_turn_id=None)
+    prior = store.turn_for_client(sid, "managed." + op)
+    probe = retry.quota_recovery_probe(service, actor, choices=choices)
+    due_ms = int(completed.timestamp() + 9000) * 1000
+    assert retry.quota_cooldown_due_ms(prior, quota_attempt=2) == due_ms
+    monkeypatch.setattr(retry.time, "time_ns", lambda: (due_ms - 1) * 1_000_000)
+    assert probe(slot, op, prior) is None
+    for hint in (False, 0, -1, "unknown"):
+        invalid = {**native, "quota_reset_seconds": hint}
+        assert probe(slot, op, {**prior, "response": {"native_loopx": invalid}}) is None
+    assert runtime._managed_continuation_checks[sid]["next_eligible_at_ms"] == due_ms
+    monkeypatch.setattr(retry.time, "time_ns", lambda: due_ms * 1_000_000)
+    assert probe(slot, op, prior) == slot + ".quota-retry.1"
+    for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
+        assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
+    assert probe(slot + ".progress.2", op, prior) is None
+    assert not client.prompts

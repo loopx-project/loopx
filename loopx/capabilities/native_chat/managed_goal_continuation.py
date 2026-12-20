@@ -25,7 +25,7 @@ from .managed_retry import (
     ADVANCEMENT_PROGRESS_STEP_PREFIX, QuotaRecover, Recover, automatic_advancement, choice_operation,
     completed_native_execution as _completed_native_execution,
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
-    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe, quota_retry_candidate,
+    progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     stopped_turn_observation, owned_choice_execution,
 )
@@ -612,9 +612,7 @@ def _next_advancement(
                     record_check(controller, actor["session_id"], "scheduled", next_eligible_at_ms=due_ms, **(drift_facts or {}))
         if latest is not None and latest_op != operation and quota_recover is not None:
             past = index is not None and index.has_later_attempt(base, step)
-            quota_retry = None if past else quota_retry_candidate(
-                store, actor, operation, latest_op, latest, quota_recover,
-            )
+            quota_retry = None if past else quota_recover(operation, latest_op, latest)
             if quota_retry is not None:
                 if index is not None and index.missing_attempt_is_gap(base, step, quota_retry):
                     return None
