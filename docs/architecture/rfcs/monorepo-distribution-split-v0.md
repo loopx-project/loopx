@@ -953,10 +953,16 @@ The same step runs the installed Standard distribution tests against that
 wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
 capability wheels, preserves a pending task across companion removal and replay,
 distinguishes Doctor fingerprints and commands, and rejects tampered files or
-invalid companion metadata. These qualify deterministic Core first-task/recovery,
-minimal off-state and Standard installation journeys on a split candidate;
-mid-turn native interruption, real-model Sessions, full R1, full R2 and public
-release remain open.
+invalid companion metadata.
+
+The workflow also runs the installed File and SQLite Workspace journey: a Core
+task is accepted, `loopx-workspace` reads the original task, and removing
+Workspace preserves Core replay without repeated effects. The broader Workspace
+bundle, Doctor and broker coverage remains in package-smoke. These qualify
+deterministic Core first-task/recovery, minimal off-state, Standard and
+Workspace installation journeys on a split candidate; mid-turn native
+interruption, real-model Sessions, full R1, full R2 and public release remain
+open.
 
 ## 10. Operational contract
 

@@ -689,8 +689,12 @@ help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_una
 同一步骤还使用该 wheelhouse 运行已安装 Standard 发行测试，验证
 `loopx-core[standard]` 只添加三个同版 capability wheel、移除伴生包后仍保留待处理任务
 并可按原 Turn 重放、Doctor 指纹与命令随安装变化，以及拒绝被篡改文件或无效伴生元数据。
-这些验证证明拆分候选上的确定性 Core 首次任务/恢复、最小关闭态与 Standard 安装旅程；
-原生执行中断、真实模型 Session、完整 R1、完整 R2 与公开发布仍保持开放。
+
+工作流还运行已安装的 File 与 SQLite Workspace 旅程：Core 接受任务后，
+`loopx-workspace` 读取原任务；移除 Workspace 后 Core 仍可按原 Turn 重放且不重复副作用。
+更完整的 Workspace bundle、Doctor 与 broker 覆盖仍保留在 package-smoke。
+这些验证证明拆分候选上的确定性 Core 首次任务/恢复、最小关闭态、Standard 与 Workspace
+安装旅程；原生执行中断、真实模型 Session、完整 R1、完整 R2 与公开发布仍保持开放。
 
 ## 10. 运维契约
 
