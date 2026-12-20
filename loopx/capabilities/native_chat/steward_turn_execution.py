@@ -712,7 +712,7 @@ def execute_steward_turn(
                 native_session=original_thread, session_id=session_id,
                 identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
-                epoch=adapter.context_generation,
+                epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
                 prune_root=maybe_prune_for_capture_location,
             )
             if compare:
@@ -721,7 +721,6 @@ def execute_steward_turn(
                 # A proven no-start may still have staged a file the receiver never saw.
                 fresh_inbox = intake and client.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
-                                        goal_instance_id=actor.get("goal_instance_id"),
                                         progressive_enabled=progressive, delta_enabled=compare and not fresh_inbox)
         prompt = build_steward_turn_prompt(
             host,
