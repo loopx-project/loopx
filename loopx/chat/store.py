@@ -100,7 +100,7 @@ def public_chat_turn(turn: dict[str, Any] | None) -> dict[str, Any] | None:
         return None
     reserved = scheduled_task_completion_request(turn) is not None
     return {key: value for key, value in turn.items()
-            if key not in ("_acceptance", "_automatic_continuation") and (key != "response" or not reserved)}
+            if key not in ("_acceptance", "_automatic_continuation", "_managed_wake_id") and (key != "response" or not reserved)}
 
 
 def utc_now() -> str:
@@ -1142,17 +1142,14 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         loopx_execution: bool = False,
         loopx_request: dict[str, object] | None = None,
         automatic_continuation: bool | None = None,
+        managed_wake_id: str | None = None,
         expected_updated_at: str | None = None,
     ) -> AcceptedManagedTurn:
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
         normalized_origin = _opaque_id(origin, field="origin")
         execution_message = str(message)
-        visible_message = (
-            str(display_message)
-            if display_message is not None
-            else execution_message
-        )
+        visible_message = execution_message if display_message is None else str(display_message)
         normalized_attachments = attachments or None
         candidate_turn_id = uuid.uuid4().hex
         candidate_message_id = uuid.uuid4().hex
@@ -1241,6 +1238,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     **({"loopx_execution": True, "loopx_request": loopx_request} if loopx_execution else {}),
                     # Server provenance belongs to the first submission. A replay
                     # returns the original Turn without reclassifying it.
+                    **({"_managed_wake_id": managed_wake_id} if loopx_execution and managed_wake_id else {}),
                     **({"_automatic_continuation": automatic_continuation}
                        if loopx_execution and automatic_continuation is not None else {}),
                     "_acceptance": {

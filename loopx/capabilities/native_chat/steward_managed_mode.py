@@ -24,7 +24,7 @@ from ...control_plane.turn_driver.command_validation import (
 )
 from ...file_lock import exclusive_file_lock
 from ...turn_identity import MANAGED_OPERATION_ID_RE
-from .managed_worktree import observed_worktree, renew_binding, verified_worktree
+from .managed_worktree import missing_checkout, observed_worktree, renew_binding, verified_worktree
 
 
 def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -518,8 +518,8 @@ def require_managed_agent_session(controller: Any, session: dict[str, Any], work
         return
     from ...control_plane.collaboration import conversation_scope
     registered = session.get("managed_workspace_path")
-    checkout = observed_worktree(controller.store, session) if "managed_worktree" in session else None
-    if not registered or (registered != str(workspace.resolve()) and workspace.resolve() != checkout):
+    if not registered or (registered != str(workspace.resolve())
+                          and workspace.resolve() != observed_worktree(controller.store, session)):
         raise ValueError("the original managed Agent workspace changed")
     identity = managed_session_identity(controller, goal_id=session["goal_id"], agent_id=session["managed_agent_id"], workspace=Path(registered))
     if (identity["goal_instance_id"] != session.get("goal_instance_id")
@@ -538,6 +538,7 @@ class ManagedSessionTurn:
         self.controller, self.store = controller, controller.store
         self._core_validation: CanonicalTurnTaskValidation | None = None
         self._manual_basis: dict[str, Any] | None = None
+        self._wake_id: str | None = None
         self.validation_unavailable = False
         self._allow_undeclared_progress = False
 
@@ -583,7 +584,8 @@ class ManagedSessionTurn:
             raise ValueError("the original registered Goal is unavailable")
         actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": session["goal_id"],
             "goal_instance_id": session.get("goal_instance_id"), "session_id": session_id,
-            "agent_id": agent_id, "workspace_path": session.get("managed_worktree", goal["workspace_path"])}
+            "agent_id": agent_id, "workspace_path": (goal["workspace_path"] if missing_checkout(self.store, session)
+                else session.get("managed_worktree", goal["workspace_path"]))}
         return {"operation": "native_turn", "host": managed_session_host_for_session(session), "actor": actor,
             "turn_instance_id": "managed-session." + operation_id, "todo_id": todo_id,
             "work_kind": "native_turn", "validation_command": None}
@@ -639,9 +641,19 @@ class ManagedSessionTurn:
                 raise ValueError("the original creation request source is unavailable")
             creation = {"creation_proposal": facts["proposal"],
                 "current_original_task": facts["current_original_task"]}
-        # A missing checkout permits only the typed restore preview, never normal delivery.
-        restoring = repair is not None and "missing_worktree" in repair
-        (checkout, renewal) = (None, None) if restoring else verified_worktree(self.store, session or {})
+        checkout = renewal = None
+        if not (repair and "missing_worktree" in repair):
+            if missing_checkout(self.store, session or {}):
+                from ...control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
+                from ...control_plane.todos.list_readback import list_goal_todos
+
+                report["absent_checkout"] = session["managed_worktree"]
+                if request.get("todo_id"):
+                    task = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root),
+                        goal_id=actor["goal_id"], todo_id=request["todo_id"], role="agent").get("todo")
+                    report["workspace_contract"] = build_delivery_workspace_causality(task)
+            else:
+                checkout, renewal = verified_worktree(self.store, session or {})
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
@@ -861,7 +873,9 @@ class ManagedSessionTurn:
             if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
-            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
+            from .managed_history import wake_turn
+            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id)
+                                              or wake_turn(self.store, session_id, operation_id))
         try:
             self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
             result["available"] = True
@@ -958,6 +972,35 @@ class ManagedSessionTurn:
         return turn
 
     @guard_submission
+    def advance(self, session_id: str, *, agent_id: str, operation_id: str) -> tuple[dict[str, Any], bool]:
+        """An enrolled Loop receives a wake, with the same plan and slot as a timer tick."""
+        from .managed_goal_continuation import advance_idle_session
+        from .managed_history import wake_turn
+        from .managed_worktree import admit_idle_request
+
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
+            raise ValueError("invalid operation identity")
+        prior = wake_turn(self.store, session_id, operation_id)
+        if prior:
+            if prior["loopx_request"]["actor"]["agent_id"] != agent_id:
+                raise ValueError("select the original managed Agent")
+            return prior, False
+        row = self.store.load_session(session_id) or {}
+        if (row.get("continue_goal") is not True
+                or self.store.turn_for_client(session_id, "managed." + operation_id)):
+            return self.submit(session_id, agent_id=agent_id, operation_id=operation_id)
+        request = admit_idle_request(self, session_id, agent_id)
+        worker = ManagedSessionTurn(self.controller)
+        worker._wake_id = operation_id
+        turn = advance_idle_session(worker, request["actor"])
+        if not turn:
+            existing = wake_turn(self.store, session_id, operation_id)
+            if existing:
+                return existing, False
+            raise ValueError("no eligible work for this managed Session")
+        return turn, True
+
+    @guard_submission
     def submit(self, session_id: str, *, agent_id: str, operation_id: str,
                if_session_updated_at: str | None = None,
                todo_id: str | None = None, monitor_deadline: str | None = None,
@@ -974,6 +1017,11 @@ class ManagedSessionTurn:
         controller = self.controller
         with session_owner(controller, session_id), controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
+            if self._wake_id:
+                from .managed_history import wake_turn
+                existing = wake_turn(self.store, session_id, self._wake_id)
+                if existing:
+                    return existing, False
             if _automatic:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
@@ -1082,7 +1130,7 @@ class ManagedSessionTurn:
                     if not self._creation_allowance(request):
                         raise ValueError("the original creation task has no current preparation admission")
                 accepted = self.store.accept_managed_turn(session_id, client_turn_id=client_id,
-                    expected_updated_at=if_session_updated_at,
+                    expected_updated_at=if_session_updated_at, managed_wake_id=self._wake_id,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else

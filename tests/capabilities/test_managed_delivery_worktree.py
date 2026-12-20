@@ -127,6 +127,46 @@ def test_inspection_repository_is_not_the_sessions_delivery_checkout(steward, tm
     assert original.read_text() == "local edit"
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_parked_worktree_does_not_strand_independent_review(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.managed_worktree import admit_idle_request
+
+    service, row, agent, _, original, _ = _peer_checkout(
+        steward, tmp_path, monkeypatch, provider, candidate={**_progress_candidate(),
+            "classification": "verification", "delivery_batch_scale": "multi_surface"},
+    )
+    store, runtime, *_ = steward
+    sid, repo = row["session_id"], original.parent
+    def add(priority, kind, *args):
+        return cli(runtime, "todo", "add", "--goal-id", row["goal_id"], "--role", "agent", "--claimed-by", agent,
+            "--priority", priority, "--task-class", "advancement_task", "--action-kind", kind,
+            "--text", "Observe the project readiness for " + kind, *args, "--execute")["todo_id"]
+
+    write = add("P2", "implement", "--task-domain", "code", "--task-repository", "git:example.invalid/team/project")
+    service.prepare_continuation(sid, agent_id=agent)
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    bound = store.load_session(sid)
+    checkout = observed_worktree(store, bound)
+    (checkout / original.name).write_text("unfinished")
+    parked = checkout.with_name("parked")
+    git(repo, "worktree", "move", str(checkout), str(parked))
+    review = add("P0", "pr_review", "--task-repository", "git:example.invalid/team/other", "--task-domain", "validation",
+                 "--required-capability", "filesystem_read", "--required-capability", "shell")
+    with pytest.raises(ValueError, match="worktree"):
+        service.submit(sid, agent_id=agent, operation_id="edit", todo_id=write, _automatic=True)
+    preview = admit_idle_request(service, sid, agent)
+    assert preview["actor"]["workspace_path"] == str(repo)
+    turn = continuation.advance_idle_session(service, preview["actor"])
+    assert turn and turn["loopx_request"]["todo_id"] == review
+    result = finish(runtime, turn)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["receipt"]["lineage"]["todo_id"] == review
+    assert not checkout.exists() and original.read_text() == "local edit"
+    assert store.load_session(sid)["managed_worktree_registration"] == bound["managed_worktree_registration"]
+    git(repo, "worktree", "move", str(parked), str(checkout))
+    assert observed_worktree(store, store.load_session(sid)) == checkout
+    assert (checkout / original.name).read_text() == "unfinished"
+
+
 def test_review_with_write_or_unknown_requirements_still_needs_the_producing_repository():
     from loopx.control_plane.agents.workspace_guard import peer_candidate_requires_worktree
     from loopx.control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
@@ -445,6 +485,40 @@ def test_minimum_interval_defers_even_authorized_repair(monkeypatch):
     assert status["state"] == "scheduled" and status["next_eligible_at_ms"] == 4070908800000
     assert not status["independent_worktree"]
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_nominated_wait_uses_one_fresh_window_without_chat_replay(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+
+    service, row, _, todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
+    })
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], row["managed_agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    _, guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))
+    assert guard["selected_todo"]["todo_id"] == todo
+    first = continuation.advance_idle_session(service, actor)
+    stopped = finish(runtime, first)["response"]["native_loopx"]
+    assert stopped["result_kind"] == "wait" and stopped["quota_slot_spend_count"] == 0
+    # Keep live Quota admission and move only the host observation clock.
+    assert not continuation.advance_idle_session(service, actor)
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 61_000_000_000))
+    renewed = continuation.advance_idle_session(service, actor)
+    assert renewed["client_turn_id"] == first["client_turn_id"] + ".progress.1"
+    assert renewed["loopx_request"]["todo_id"] == todo
+    second = finish(runtime, renewed)["response"]["native_loopx"]
+    assert second["result_kind"] == "wait" and second["quota_slot_spend_count"] == 0
+    # The original stop remains an unspent historical window on the next tick.
+    third = continuation.advance_idle_session(service, actor)
+    assert third["client_turn_id"] == first["client_turn_id"] + ".progress.2"
+    finish(runtime, third)
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == stopped
+
+
 def test_wait_receipt_is_distinct_from_an_empty_queue_and_never_requests_replay(monkeypatch):
     from unittest.mock import Mock
 
@@ -558,7 +632,10 @@ def test_enrolled_checkout_can_be_recreated_only_when_absent(steward, tmp_path, 
         assert not _legacy_branch_matches(service, request, repo, ref, "0" * 40)
 
     # Restore as part of the production tick. Keep model scheduling under its usual owner.
-    monkeypatch.setattr(continuation, "advance_idle_session", lambda *_: None)
+    def check_only(owner, actor):
+        continuation.check_continuation(owner, actor, (), session=store.load_session(sid))
+
+    monkeypatch.setattr(continuation, "advance_idle_session", check_only)
     pump_managed_session_monitors(runtime)
     current = store.load_session(sid)
     assert observed_worktree(store, current) == checkout

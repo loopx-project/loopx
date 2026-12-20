@@ -1106,7 +1106,17 @@ class ChatSessionLifecycleMixin:
         session = self._load_open_session(session_id)
         require_managed_agent_session(self, session, work_dir)
         if session.get("managed_agent_id") and session.get("managed_worktree"):
-            work_dir = Path(session["managed_worktree"])
+            from ..capabilities.native_chat.managed_worktree import missing_checkout, observed_worktree
+
+            if accepted_turn_id and missing_checkout(self.store, session):
+                accepted = self.store.load_turn(session_id, accepted_turn_id) or {}
+                request = accepted.get("loopx_request") or {}
+                if (accepted_turn_id != session.get("active_turn_id") or not request.get("todo_id")
+                        or request.get("actor", {}).get("workspace_path") != str(work_dir)
+                        or str(work_dir) != session.get("managed_workspace_path")):
+                    raise ValueError("the original managed worktree is unavailable")
+            else:
+                work_dir = observed_worktree(self.store, session) or work_dir
         if session.get("project_context") is not None:
             work_dir, objective = self._validate_project_session(session)
         elif session.get("steward_context") is not None:
