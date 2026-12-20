@@ -158,6 +158,46 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     assert registry.read_bytes() == off_before
 
 
+def test_real_cli_trial_feedback_follows_selected_todo(registry):
+    command = ["agent-context", "--goal-id", "example", "--agent-id", "coordinator"]
+    plan = [*command, "--phase", "before_plan", "--capability-gap-ref", "example/gap"]
+    task = ["--todo-id", SCOPE["todo_id"]]
+    candidate = {"capability_id": "example-source", "applicable": True, "enabled": False,
+                 "configuration_ref": "owner/config", "effect_ref": "experiment/baseline",
+                 "rollback_ref": "owner/rollback"}
+
+    def observe(*scope, item=candidate):
+        return cli(registry, *plan, *scope, "--capability-candidate-json", json.dumps(item))
+
+    assert observe(*task)["agent_context"] is None
+    cli(registry, "configure-goal", "--goal-id", "example",
+        "--capability-improvement-mode", "bounded", "--execute")
+    before = registry.read_bytes()
+    scoped = observe(*task)
+    assert scoped["read_only"] and not scoped["host_receipts_observed"]
+    assert scoped["agent_context"]["scope"] == SCOPE
+    assert scoped["agent_context"]["authority"] == "guidance_only"
+    first = contribution(scoped)["facts"]
+    assert first["recommendation"] == "propose_reversible_trial"
+    failed = {**candidate, "trial_feedback": {
+        "outcome_ref": "owner/outcome", "trial_basis_digest": first["trial_basis_digest"],
+        "status": "failed"}}
+    assert contribution(observe(*task, item=failed))["facts"]["reason_code"] == "prior_trial_failed"
+    for other in ([], ["--todo-id", "todo_example0002"]):
+        facts = contribution(observe(*other, item=failed))["facts"]
+        assert facts["trial_basis_digest"] != first["trial_basis_digest"]
+        assert facts["reason_code"] == "trial_feedback_stale"
+        assert facts["recommendation"] == "inspect_trial_outcome"
+
+    for phase in ("before_delegate", "after_delegate_result"):
+        error = cli(registry, *command, "--phase", phase, *task, success=False)
+        assert "before_plan" in error["error"]
+    for invalid in ("", "invalid id", "x" * 161):
+        error = cli(registry, *plan, "--todo-id", invalid, success=False)
+        assert "context identifier" in error["error"]
+    assert registry.read_bytes() == before
+
+
 class SettingsHandler(GoalConfigurationRequestMixin):
     def __init__(self, registry, body):
         self.path = CHAT_GOAL_CONFIGURATION_PREVIEW_PATH

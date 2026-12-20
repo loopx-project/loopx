@@ -45,9 +45,15 @@ most eight candidate observations from their original owners:
 
 ```sh
 loopx agent-context --goal-id example --agent-id coordinator --phase before_plan \
-  --capability-planning-trigger replan --capability-gap-ref example/gap \
+  --todo-id todo_example0001 --capability-planning-trigger replan --capability-gap-ref example/gap \
   --capability-candidate-json '{"capability_id":"example-source","applicable":true,"enabled":false,"configuration_ref":"owner/config-v1","effect_ref":"experiment/baseline","rollback_ref":"owner/rollback"}'
 ```
+
+When managed Turn or attached quota supplies `agent_context.scope.todo_id`,
+pass that ID on both the proposal and feedback reads. Omit `--todo-id` for a
+Goal-wide read. Changing or dropping the ID makes task-specific feedback stale.
+The caller supplies this scope for `before_plan` only. The read neither verifies
+ownership nor claims work. It does not retrieve prior feedback automatically.
 
 The policy recommends inspecting an applicable already-enabled capability first.
 If none exists, a trial proposal requires explicit applicability, disabled state,

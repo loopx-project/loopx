@@ -38,9 +38,14 @@ Todo、租约、quota、能力／provider readiness 与受保护操作仍由原 
 
 ```sh
 loopx agent-context --goal-id example --agent-id coordinator --phase before_plan \
-  --capability-planning-trigger replan --capability-gap-ref example/gap \
+  --todo-id todo_example0001 --capability-planning-trigger replan --capability-gap-ref example/gap \
   --capability-candidate-json '{"capability_id":"example-source","applicable":true,"enabled":false,"configuration_ref":"owner/config-v1","effect_ref":"experiment/baseline","rollback_ref":"owner/rollback"}'
 ```
+
+当 managed Turn 或 attached quota 给出 `agent_context.scope.todo_id` 时，
+试用提案和反馈两次读取都要带上同一 ID。按 Goal 读取时省略 `--todo-id`。
+换掉或省略原任务 ID，原任务的反馈就会标为过期。该参数仅用于 `before_plan`，
+由调用方提供。读取不核实归属、不认领任务，也不会自动取回历史反馈。
 
 优先建议检查适用且已启用的直接能力。否则，试用提议要求明确适用性、关闭状态、
 配置 owner 引用、效果基线与回滚引用。缺失／未知或试用预算为零时继续当前工作；
