@@ -119,11 +119,12 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     assert managed_history(store, sid, initial).earlier_choices(store, sid, changed, []) == []
 
     # Slot reconstruction uses the last observation before that slot.
-    # A later manual stop controls only current eligibility. A request
-    # without a binding cannot supply positive evidence of manual progress.
-    def explicit(status, *, bound):
+    # A selected task locates a manual submission even without a request
+    # binding. The locator is not proof of progress, and a later unselected
+    # submission must not displace the last task-specific observation.
+    def explicit(status, *, bound, selection=task):
         result = {"status": status, "receipt": {"lineage": {"todo_id": task}},
-                  "agent_selection": {"todo_id": task, "host_invoked": True}}
+                  "agent_selection": {"todo_id": selection, "host_invoked": True}}
         turn = save(f"explicit-{len(turns)}", result, selected=task if bound else None)
         turn["_automatic_continuation"] = False
         store._turn_path(sid, turn["turn_id"]).write_text(json.dumps(turn))
@@ -132,9 +133,10 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     earlier = explicit("committed", bound=True)
     boundary = explicit("committed", bound=False)
     later = explicit("stopped", bound=False)
+    explicit("stopped", bound=False, selection=None)
     index = managed_history(store, sid, initial)
     assert index.explicit_before(task, boundary) == earlier["turn_id"]
-    assert index.explicit_before(task, later) == earlier["turn_id"]
+    assert index.explicit_before(task, later) == boundary["turn_id"]
     assert index.explicit_before(task, None) == later["turn_id"]
     assert index.explicit_before(other, None) is None
     assert index.explicit_before(task, {"created_at": "invalid"}) is None
@@ -182,7 +184,10 @@ def test_long_reopened_chain_rechecks_changed_receipts_and_only_loads_the_fronti
 
     for _ in range(2):
         assert check() == ["managed-session." + base + ".progress.32"]
-        assert reads == ["managed." + base + ".progress.31", "managed." + base + ".progress.32"]
+        # Probe the next numbered Quota retry at the frontier before
+        # advancing. No reads of any of the prior 31 slots are allowed.
+        frontier = "managed." + base + ".progress.31"
+        assert reads == [frontier, frontier + ".quota-retry.1", "managed." + base + ".progress.32"]
     middle = paths["managed." + base + ".progress.13"]
     original = middle.read_bytes()
     for invalid in ({"scheduler_completed": False}, {"turn_key": "turn-0"}, {"effect_id": "effect-31"}):

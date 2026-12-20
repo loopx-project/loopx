@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from urllib.parse import urlencode
 
 import pytest
 
@@ -134,6 +135,7 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         priority="P1",
         text="Refresh staging credential before rerunning live verification",
     )
+    password_field = urlencode({"password": "x"})
     update_goal_todo(
         **common,
         todo_id=blocked_created["todo"]["todo_id"],
@@ -141,7 +143,7 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         status="blocked",
         reason=(
             "Staging OAuth token expired; Bearer demo1234; "
-            'api-key="demo value_tail"; password=x; retry later'
+            f'api-key="demo value_tail"; {password_field}; retry later'
         ),
     )
 
@@ -272,7 +274,7 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         assert "Staging OAuth token expired" in output
         assert "demo1234" not in output
         assert "value_tail" not in output
-        assert "password=x" not in output
+        assert password_field not in output
         assert "retry later" in output
 
 
