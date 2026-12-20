@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { chmodSync, existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { PassThrough } from 'node:stream';
@@ -773,7 +773,29 @@ test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) 
     [
       '#!/bin/sh',
       `printf '%s\\n' "$*" >> ${JSON.stringify(callsLog)}`,
-      'printf \'{"ok":true,"state":"running"}\\n\'',
+      'if [ "${1:-}" = "workbench" ] && [ "${2:-}" = "status" ]; then',
+      '  if [ -n "${FAKE_WB_STATUS_JSON:-}" ]; then',
+      '    printf "%s\\n" "$FAKE_WB_STATUS_JSON"',
+      '  else',
+      '    printf \'{"ok":true,"state":"running"}\\n\'',
+      '  fi',
+      '  exit 0',
+      'fi',
+      'if [ "${1:-}" = "workbench" ] && [ "${2:-}" = "start" ]; then',
+      '  if [ -n "${FAKE_WB_START_FAIL_COUNT_FILE:-}" ] && [ -f "$FAKE_WB_START_FAIL_COUNT_FILE" ]; then',
+      '    remaining="$(cat "$FAKE_WB_START_FAIL_COUNT_FILE")"',
+      '    if [ "${remaining:-0}" -gt 0 ]; then',
+      '      printf "%s\\n" "$((remaining - 1))" > "$FAKE_WB_START_FAIL_COUNT_FILE"',
+      '      if [ -n "${FAKE_WB_START_FAIL_STDOUT:-}" ]; then',
+      '        printf "%s\\n" "$FAKE_WB_START_FAIL_STDOUT"',
+      '      fi',
+      '      exit "${FAKE_WB_START_FAIL_CODE:-1}"',
+      '    fi',
+      '  fi',
+      '  printf \'{"ok":true,"state":"running"}\\n\'',
+      '  exit 0',
+      'fi',
+      'printf \'{"ok":true,"state":"stopped"}\\n\'',
     ].join('\n') + '\n',
     'utf8',
   );
@@ -822,9 +844,10 @@ test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) 
     );
     assert.equal(defaultRes.ok, true);
     assert.equal(statSync(join(defaultState, '.env')).mode & 0o777, 0o600);
-    assert.equal(readCalls().length, 2);
-    assert.ok(readCalls()[0].startsWith('workbench stop --state-dir '));
-    assert.ok(readCalls()[1].startsWith('workbench start --with-core --state-dir '));
+    assert.equal(readCalls().length, 3);
+    assert.equal(readCalls()[0], 'workbench status --format json');
+    assert.ok(readCalls()[1].startsWith('workbench stop --state-dir '));
+    assert.ok(readCalls()[2].startsWith('workbench start --with-core --state-dir '));
     const defaultLaunch = await prepareLaunch(defaultState, {
       action: 'start',
       appDir: stubApp,
@@ -920,7 +943,7 @@ test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) 
           && /custom --env-file outside LoopX config bounds/i.test(bootErr.message);
       },
     );
-    assert.deepEqual(readCalls(), []);
+    assert.deepEqual(readCalls(), ['workbench status --format json']);
     assert.equal(readFileSync(outsideEnv, 'utf8'), outsideOriginal);
     assert.equal(existsSync(join(outsideState, '.env')), false);
 
@@ -942,7 +965,7 @@ test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) 
       ),
       (err: unknown) => (err as Error & { sshCode?: string }).sshCode === 'unsupported_env_file',
     );
-    assert.deepEqual(readCalls(), []);
+    assert.deepEqual(readCalls(), ['workbench status --format json']);
     assert.equal(readFileSync(outsideEnv, 'utf8'), outsideOriginal);
 
     // 6. Malformed launch.json: fails closed before modifying files or stopping/starting.
@@ -962,8 +985,191 @@ test('REMOTE_BOOTSTRAP_SCRIPT updates active envFile (default and saved custom) 
           && /launch\.json/i.test(bootErr.message);
       },
     );
-    assert.deepEqual(readCalls(), []);
+    assert.deepEqual(readCalls(), ['workbench status --format json']);
     assert.equal(existsSync(join(brokenState, '.env')), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('bootstrapRemoteWorkbenchOverSsh honors status state_dir and rolls back failed starts', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'loopx-ssh-bootstrap-rb-'));
+  const fakeHome = join(root, 'home');
+  const fakeBinDir = join(fakeHome, '.local/bin');
+  const callsLog = join(root, 'loopx-calls.log');
+  mkdirSync(fakeBinDir, { recursive: true });
+  const fakeLoopx = join(fakeBinDir, 'loopx');
+  writeFileSync(
+    fakeLoopx,
+    [
+      '#!/bin/sh',
+      `printf '%s\\n' "$*" >> ${JSON.stringify(callsLog)}`,
+      'if [ "${1:-}" = "workbench" ] && [ "${2:-}" = "status" ]; then',
+      '  printf "%s\\n" "$FAKE_WB_STATUS_JSON"',
+      '  exit 0',
+      'fi',
+      'if [ "${1:-}" = "workbench" ] && [ "${2:-}" = "start" ]; then',
+      '  if [ -n "${FAKE_WB_START_FAIL_COUNT_FILE:-}" ] && [ -f "$FAKE_WB_START_FAIL_COUNT_FILE" ]; then',
+      '    remaining="$(cat "$FAKE_WB_START_FAIL_COUNT_FILE")"',
+      '    if [ "${remaining:-0}" -gt 0 ]; then',
+      '      printf "%s\\n" "$((remaining - 1))" > "$FAKE_WB_START_FAIL_COUNT_FILE"',
+      '      printf "%s\\n" "$FAKE_WB_START_FAIL_STDOUT"',
+      '      exit "${FAKE_WB_START_FAIL_CODE:-1}"',
+      '    fi',
+      '  fi',
+      '  printf \'{"ok":true,"state":"running"}\\n\'',
+      '  exit 0',
+      'fi',
+      'printf \'{"ok":true,"state":"stopped"}\\n\'',
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  chmodSync(fakeLoopx, 0o755);
+
+  const runLocalBootstrap = (envOverrides: Record<string, string>) => async (
+    _cmd: string,
+    args: string[],
+    opts?: { input?: string },
+  ): Promise<SshCommandResult> => {
+    const script = args[args.length - 1];
+    const res = spawnSync('/bin/sh', ['-c', script], {
+      input: opts?.input ?? '',
+      encoding: 'utf8',
+      env: {
+        PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+        HOME: fakeHome,
+        XDG_CONFIG_HOME: join(fakeHome, '.config'),
+        XDG_STATE_HOME: join(fakeHome, '.local/state'),
+        ...envOverrides,
+      },
+    });
+    return {
+      code: res.status ?? 1,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    };
+  };
+
+  const readCalls = () => (existsSync(callsLog) ? readFileSync(callsLog, 'utf8').trim().split('\n').filter(Boolean) : []);
+  const clearCalls = () => { if (existsSync(callsLog)) rmSync(callsLog); };
+
+  try {
+    // 1. Custom state_dir reported by `workbench status --format json` takes precedence.
+    const unusedState = join(root, 'state-unused');
+    const statusState = join(root, 'state-from-status');
+    mkdirSync(unusedState, { recursive: true });
+    mkdirSync(statusState, { recursive: true });
+    writeFileSync(join(statusState, '.env'), 'LOOPX_WORKBENCH_TOKEN=status-tok\n', { mode: 0o600 });
+    clearCalls();
+    const statusRes = await bootstrapRemoteWorkbenchOverSsh(
+      { alias: 'devbox', remotePort: 18810, joinToken: 'devbox.tok-status' },
+      {
+        runCommand: runLocalBootstrap({
+          WORKBENCH_STATE_DIR: unusedState,
+          FAKE_WB_STATUS_JSON: JSON.stringify({ ok: true, state: 'running', state_dir: statusState }),
+        }),
+      },
+    );
+    assert.equal(statusRes.ok, true);
+    assert.equal(existsSync(join(unusedState, '.env')), false);
+    assert.match(readFileSync(join(statusState, '.env'), 'utf8'), /LOOPX_WORKBENCH_HUB_URL=http:\/\/127\.0\.0\.1:18810/);
+    assert.deepEqual(readCalls(), [
+      'workbench status --format json',
+      `workbench stop --state-dir ${statusState}`,
+      `workbench start --with-core --state-dir ${statusState} --format json`,
+    ]);
+
+    // 2. Non-zero `workbench start` after stop restores original .env and restarts previous instance.
+    const failExitState = join(root, 'state-fail-exit');
+    mkdirSync(failExitState, { recursive: true });
+    const origEnv = 'LOOPX_WORKBENCH_TOKEN=orig-tok\nLOOPX_WORKBENCH_PORT=11234\n';
+    writeFileSync(join(failExitState, '.env'), origEnv, { mode: 0o600 });
+    const failCountFile1 = join(root, 'fail-count-1');
+    writeFileSync(failCountFile1, '1\n', 'utf8');
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18811, joinToken: 'devbox.tok-fail-1' },
+        {
+          runCommand: runLocalBootstrap({
+            WORKBENCH_STATE_DIR: unusedState,
+            FAKE_WB_STATUS_JSON: JSON.stringify({ ok: true, state: 'running', state_dir: failExitState }),
+            FAKE_WB_START_FAIL_COUNT_FILE: failCountFile1,
+            FAKE_WB_START_FAIL_CODE: '1',
+            FAKE_WB_START_FAIL_STDOUT: JSON.stringify({ ok: false, error: 'port busy' }),
+          }),
+        },
+      ),
+      /port busy/i,
+    );
+    assert.equal(readFileSync(join(failExitState, '.env'), 'utf8'), origEnv);
+    assert.equal(statSync(join(failExitState, '.env')).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(failExitState).filter((name) => name.includes('backup')), []);
+    assert.deepEqual(readCalls(), [
+      'workbench status --format json',
+      `workbench stop --state-dir ${failExitState}`,
+      `workbench start --with-core --state-dir ${failExitState} --format json`,
+      `workbench start --with-core --state-dir ${failExitState}`,
+    ]);
+
+    // 3. Exit-0 `workbench start` returning {"ok":false} also triggers rollback and restart.
+    const failJsonState = join(root, 'state-fail-json');
+    mkdirSync(failJsonState, { recursive: true });
+    writeFileSync(join(failJsonState, '.env'), origEnv, { mode: 0o600 });
+    const failCountFile2 = join(root, 'fail-count-2');
+    writeFileSync(failCountFile2, '1\n', 'utf8');
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18812, joinToken: 'devbox.tok-fail-2' },
+        {
+          runCommand: runLocalBootstrap({
+            WORKBENCH_STATE_DIR: unusedState,
+            FAKE_WB_STATUS_JSON: JSON.stringify({ ok: true, state: 'running', state_dir: failJsonState }),
+            FAKE_WB_START_FAIL_COUNT_FILE: failCountFile2,
+            FAKE_WB_START_FAIL_CODE: '0',
+            FAKE_WB_START_FAIL_STDOUT: JSON.stringify({ ok: false, error: 'healthcheck failed' }),
+          }),
+        },
+      ),
+      /healthcheck failed/i,
+    );
+    assert.equal(readFileSync(join(failJsonState, '.env'), 'utf8'), origEnv);
+    assert.equal(statSync(join(failJsonState, '.env')).mode & 0o777, 0o600);
+    assert.deepEqual(readdirSync(failJsonState).filter((name) => name.includes('backup')), []);
+    assert.deepEqual(readCalls(), [
+      'workbench status --format json',
+      `workbench stop --state-dir ${failJsonState}`,
+      `workbench start --with-core --state-dir ${failJsonState} --format json`,
+      `workbench start --with-core --state-dir ${failJsonState}`,
+    ]);
+
+    // 4. Previously stopped instance with no .env removes newly created .env without calling stop/restart.
+    const stoppedState = join(root, 'state-stopped');
+    mkdirSync(stoppedState, { recursive: true });
+    const failCountFile3 = join(root, 'fail-count-3');
+    writeFileSync(failCountFile3, '1\n', 'utf8');
+    clearCalls();
+    await assert.rejects(
+      bootstrapRemoteWorkbenchOverSsh(
+        { alias: 'devbox', remotePort: 18813, joinToken: 'devbox.tok-fail-3' },
+        {
+          runCommand: runLocalBootstrap({
+            WORKBENCH_STATE_DIR: unusedState,
+            FAKE_WB_STATUS_JSON: JSON.stringify({ ok: true, state: 'stopped', state_dir: stoppedState }),
+            FAKE_WB_START_FAIL_COUNT_FILE: failCountFile3,
+            FAKE_WB_START_FAIL_CODE: '1',
+            FAKE_WB_START_FAIL_STDOUT: JSON.stringify({ ok: false, error: 'start denied' }),
+          }),
+        },
+      ),
+      /start denied/i,
+    );
+    assert.equal(existsSync(join(stoppedState, '.env')), false);
+    assert.deepEqual(readCalls(), [
+      'workbench status --format json',
+      `workbench start --with-core --state-dir ${stoppedState} --format json`,
+    ]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
