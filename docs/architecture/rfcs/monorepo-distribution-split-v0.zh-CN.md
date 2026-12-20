@@ -682,10 +682,14 @@ Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-
 带独立校验器的原 Turn 重试无需再次调用宿主即可恢复，只结算一次，重放不重复副作用；
 租约变化则拒绝结算。
 
+同一干净 Core 环境还验证最小内核的关闭态边界：无 Node 或运行中的 Effect runtime 时，
+help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_unavailable`，
+`capability list` 将缺失的 capability 包报告为不可用而 Core 命令保持可用。
+
 同一步骤还使用该 wheelhouse 运行已安装 Standard 发行测试，验证
 `loopx-core[standard]` 只添加三个同版 capability wheel、移除伴生包后仍保留待处理任务
 并可按原 Turn 重放、Doctor 指纹与命令随安装变化，以及拒绝被篡改文件或无效伴生元数据。
-这些验证证明拆分候选上的确定性 Core 首次任务/恢复与 Standard 安装旅程；
+这些验证证明拆分候选上的确定性 Core 首次任务/恢复、最小关闭态与 Standard 安装旅程；
 原生执行中断、真实模型 Session、完整 R1、完整 R2 与公开发布仍保持开放。
 
 ## 10. 运维契约
