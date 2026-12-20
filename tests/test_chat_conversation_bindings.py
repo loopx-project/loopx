@@ -2666,10 +2666,14 @@ def private_lobby_tail(steward):  # noqa: F811
     thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
 
-    def read(known=None, status=200, *, opening=None):
+    def read(known=None, status=200, *, opening=None, message=None):
         headers = {"X-LoopX-If-Manager-Tail": known} if known else {}
         with closing(http.client.HTTPConnection(*server.server_address, timeout=15)) as connection:
-            if opening is None:
+            if message is not None:
+                connection.request("POST", f"/api/chat/sessions/{sid}/turns", json.dumps({
+                    "message": message, "client_turn_id": "local-steward-turn",
+                }), headers)
+            elif opening is None:
                 connection.request("GET", f"/api/chat/sessions/{sid}?message_order=tail&message_limit=30", headers=headers)
             else:
                 if opening:
@@ -2677,7 +2681,7 @@ def private_lobby_tail(steward):  # noqa: F811
                 connection.request("POST", "/api/chat/sessions", json.dumps({"context_kind": "manager"}), headers)
             response = connection.getresponse()
             payload = json.loads(response.read())
-            assert response.status == status
+            assert response.status == status, payload
             return payload
 
     try:
@@ -2686,6 +2690,53 @@ def private_lobby_tail(steward):  # noqa: F811
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_offline_selected_steward_continues_and_syncs_once(private_lobby_tail, steward, monkeypatch):  # noqa: F811
+    from unittest.mock import Mock
+    from loopx.extensions.lark.private_conversations import LarkPrivateConversations
+
+    store, bindings, binding_id, sid, read = private_lobby_tail
+    _, runtime, provider, transport, _, capture, _ = steward
+    original = store.load_session(sid)
+    bindings.select_app_steward(binding_id, expected_revision=bindings.read()["revision"])
+    transport.reconcile()
+    before = list(provider.writes)
+    message = "Summarize the same chapter offline"
+    with monkeypatch.context() as offline:
+        unavailable = Mock(side_effect=ValueError("provider offline"))
+        offline.setattr(bindings, "observe", unavailable)
+        assert read(opening=True)["session_id"] == sid
+        submitted = read(status=202, message=message)
+        turn = runtime.wait_for_turn(session_id=sid, turn_id=submitted["turn_id"], timeout_sec=15)
+        assert turn["status"] == "completed", turn.get("error")
+        answer = turn["response"]["message"]
+        history = read(opening=True)["history"]["messages"]
+        assert [entry["text"] for entry in history][-2:] == [message, answer]
+        unavailable.assert_not_called()
+        transport._web_projection_scan_at = 0
+        transport.reconcile()
+        assert unavailable.called
+        assert provider.writes == before
+    resumed = store.load_session(sid)
+    for field in ("channel_id", "steward_context", "agent_id", "manager_runtime_profile",
+                  "manager_runtime_sandbox", "upstream_thread_id"):
+        assert resumed[field] == original[field]
+    requests = capture.read_bytes()
+    restarted = LarkPrivateConversations(controller=runtime, runtime_root=transport.runtime_root,
+                                         runner=provider, cli_bin="lark-cli")
+    with monkeypatch.context() as switched:
+        switched.setitem(provider.profile_apps, "steward-app", "cli_replaced_app")
+        restarted.reconcile()
+        assert provider.writes == before
+    for _ in range(3):
+        restarted.reconcile()
+    sent = provider.writes[len(before):]
+    assert [profile for profile, _ in sent] == ["steward-app", "steward-app"]
+    assert message in sent[0][1] and answer in sent[1][1]
+    assert capture.read_bytes() == requests
+    assert len(store.list_sessions()) == 1
+    assert read(opening=True)["session_id"] == sid
 
 
 def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lobby_tail, monkeypatch):
@@ -2713,8 +2764,11 @@ def test_selected_steward_tail_follows_only_the_current_private_lobby(private_lo
     assert changed["manager_tail"] != marker
     assert changed["messages"][-1]["text"] == "Chapter reviewed"
     with monkeypatch.context() as patch:
-        observe = bindings.observe
-        patch.setattr(bindings, "observe", lambda profile: {**observe(profile), "operator_ref": "f" * 24})
+        grant = bindings.read()
+        for row in grant["bindings"]:
+            if row["binding_id"] == binding_id:
+                row["operator_ref"] = "f" * 24
+        patch.setattr(bindings, "read", lambda: grant)
         assert "manager_tail" not in read()
     with monkeypatch.context() as patch:
         selected = bindings.app_steward_session()
@@ -2784,18 +2838,16 @@ def test_private_steward_open_can_include_one_verified_tail(private_lobby_tail, 
     monkeypatch.setattr(bindings, "observe", provider)
     opened = read(opening=True)
     assert opened["session_id"] == sid and opened["resumed"] is True
-    assert provider.call_count == 1
     page = opened["history"]
     assert [m["text"] for m in page["messages"]] == [f"Chapter {i}" for i in range(2, 32)]
     assert read(page["manager_tail"])["unchanged_manager_tail"] == page["manager_tail"]
-    assert provider.call_count == 1
     assert page == read()
-    assert provider.call_count == 2
     assert "history" not in read(opening=False)
-    assert provider.call_count == 3
     provider.side_effect = ValueError("provider offline")
-    assert "history" not in read(opening=True, status=400)
-    assert provider.call_count == 4
+    assert read(opening=True)["history"] == page
+    provider.assert_not_called()
+    with pytest.raises(ValueError, match="provider offline"):
+        bindings.local_sessions(binding_id)
 
 
 @pytest.mark.parametrize("action", ["disconnect", "reselect", "wrong-channel"])

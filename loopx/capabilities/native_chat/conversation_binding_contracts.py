@@ -404,6 +404,7 @@ def session_observation(session: BindingPayloadView) -> BindingPayload:
             "status",
             "project_context",
             "steward_context",
+            "managed_agent_id",
             "manager_executor_allocation",
             "upstream_context_history",
         )
