@@ -1627,6 +1627,7 @@ class ChatRequestHandler(
             GOAL_SOURCE_STRATEGIES_PATH: self._goal_source_strategies,
             GOAL_SOURCE_DOCUMENT_PATH: self._goal_source_document,
             GOAL_SOURCE_EXECUTION_PATH: self._goal_source_execution,
+            "/api/chat/todo/handoff": self._todo_handoff,
             "/api/chat/todo/detail": self._todo_detail,
             "/api/chat/completed-todos": self._completed_todos,
             "/api/chat/explore-results": self._explore_results,
