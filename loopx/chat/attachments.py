@@ -431,6 +431,8 @@ def consume_session_initial_input(
     payload = read_json(path)
     if not isinstance(payload, dict) or payload.get("consumed_turn_id") is not None:
         return
+    payload.pop("text", None)
+    payload.pop("attachments", None)
     payload["consumed_turn_id"] = turn_id
     payload["consumed_at"] = now_iso
     atomic_write(path, payload, preserve_mode=True)

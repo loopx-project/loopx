@@ -775,49 +775,31 @@ def execute_steward_turn(
                     host.store, host.store.load_session(session_id) or {}, adapter, prompt,
                     lane="native_loopx", runtime_root=Path(runtime_root),
                 )
-            if managed_native and dispatch_governance:
-                response = as_mapping(typed_adapter.start_native_task_turn(
-                    prompt, invocation_sink, observation_policy(),
-                ))
-            elif managed_todo_execution:
-                assert managed_policy is not None
+            if managed_todo_execution or (managed_native and dispatch_governance):
                 from ...control_plane.turn_driver.todo_unit_settlement import NativeFoldRequest
 
-                initial_launch_input: dict[str, object] | None = None
-                if managed_native:
-                    load_initial = getattr(host.store, "load_unconsumed_initial_input", None)
-                    if callable(load_initial):
-                        initial_launch_input = load_initial(session_id)
-                        if isinstance(initial_launch_input, dict) and initial_launch_input.get("text"):
-                            prompt += (
-                                "\n\nOriginal owner launch input (complete initial request and attachment notes):\n"
-                                + str(initial_launch_input["text"])
-                            )
-                initial_attachments = (
-                    cast(list[dict[str, object]], initial_launch_input["attachments"])
-                    if isinstance(initial_launch_input, dict)
-                    and isinstance(initial_launch_input.get("attachments"), list)
-                    and initial_launch_input["attachments"]
-                    else None
-                )
-                if (isinstance(native_request, NativeFoldRequest) and isinstance(adapter, CodexAppServerAdapter)
+                policy = observation_policy() if dispatch_governance else managed_policy
+                assert policy is not None
+                # Only an admitted native invocation may claim the launch input.
+                initial = host.store.load_unconsumed_initial_input(session_id) if managed_native else None
+                options: dict[str, Any] = {} if dispatch_governance else dict(usage_callback)
+                if initial:
+                    if initial.get("text"):
+                        prompt += (
+                            "\n\nOriginal owner launch input (complete initial request and attachment notes):\n"
+                            + str(initial["text"])
+                        )
+                    if initial.get("attachments"):
+                        options["attachments"] = initial["attachments"]
+                if (managed_todo_execution and isinstance(native_request, NativeFoldRequest)
+                        and isinstance(adapter, CodexAppServerAdapter)
                         and not adapter.uses_oar_backend and original_thread == adapter.upstream_thread_id):
                     from .codex_task_fold import prepare_codex_task_fold
 
-                    prompt, completed = prepare_codex_task_fold(adapter.session, native_request, prompt)
-                    response = as_mapping(adapter.start_native_task_turn(
-                        prompt, invocation_sink, managed_policy, on_task_completed=completed,
-                        attachments=initial_attachments, **usage_callback,
-                    ))
-                else:
-                    response = as_mapping(typed_adapter.start_native_task_turn(
-                        prompt, invocation_sink, managed_policy,
-                        attachments=initial_attachments, **usage_callback,
-                    ))
-                if initial_launch_input is not None:
-                    mark_consumed = getattr(host.store, "mark_initial_input_consumed", None)
-                    if callable(mark_consumed):
-                        mark_consumed(session_id, turn_id)
+                    prompt, options["on_task_completed"] = prepare_codex_task_fold(adapter.session, native_request, prompt)
+                response = as_mapping(typed_adapter.start_native_task_turn(prompt, invocation_sink, policy, **options))
+                if initial:
+                    host.store.mark_initial_input_consumed(session_id, turn_id)
             else:
                 if (report_work or steward_advancement or dispatch_governance) and isinstance(adapter, AntigravityAdapter):
                     response = as_mapping(

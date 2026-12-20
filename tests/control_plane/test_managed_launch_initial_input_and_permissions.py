@@ -464,6 +464,10 @@ def test_http_managed_codex_session_uses_guarded_permission_and_delivers_initial
         assert image_items1[0]["url"] == screenshot["data_url"]
         assert store.load_unconsumed_initial_input(sid) is None
 
+        receipt = json.loads((store._session_dir(sid) / "initial_input.json").read_text())
+        assert receipt["consumed_turn_id"] == turn1["turn_id"]
+        assert "text" not in receipt and "attachments" not in receipt
+
         # Turn 2 must NOT resend initial_input text or image attachments.
         turn2, ok2 = service.submit(
             sid, agent_id="codex", operation_id=f"turn2-{permission_mode}", todo_id=todo_id,

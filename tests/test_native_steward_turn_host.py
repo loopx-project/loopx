@@ -654,6 +654,14 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
                     "--text", "Check the next source.", "--action-kind", "validate",
                     "--claimed-by", actor["agent_id"], "--execute")["todo_id"]
 
+    # A launch can reach its first native invocation while only planning is admitted.
+    from loopx.chat.attachments import persist_session_initial_input
+    from loopx.chat.store import _atomic_write_json
+    persist_session_initial_input(
+        store._session_dir(sid), initial_input={"text": "original launch context", "attachments": []},
+        atomic_write=_atomic_write_json, now_iso=session["created_at"],
+    )
+
     # The model tries to complete work while only a replan is admitted.
     # Its completion must be rejected after a read-only invocation.
     before = capture.stat().st_size
@@ -672,6 +680,8 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert invocations[0]["sandboxPolicy"]["type"] == "readOnly"
     text = invocations[0]["input"][0]["text"]
     assert "Steward governance replan context" in text
+    assert text.count("original launch context") == 1
+    assert store.load_unconsumed_initial_input(sid) is None
     assert "You are the execution agent for a confirmed LoopX Task" not in text
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
