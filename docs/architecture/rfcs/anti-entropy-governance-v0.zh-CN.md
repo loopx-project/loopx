@@ -9,7 +9,7 @@
 - **实现基线：** `loopx-project/loopx` `main @ a488961db7`（本地源码与离线实验基线 `f697d09e90`；关联前置 PR `#11598`、`#11620`、`#11621`、`#11636`、`#11638`）
 - **相关契约：** `docs/decisions/anti-entropy-benchmark-decisions.md`、`docs/architecture/rfcs/agent-session-execution-modes-v0.zh-CN.md`、`loopx/capabilities/anti_entropy/README.md`、`loopx/capabilities/change_quality/README.md`、`docs/reference/extensions.md`、`loopx/extensions/ts_extension_host.ts`、`loopx/control_plane/testing/cli_output_budget.py`
 - **语言镜像：** [English](anti-entropy-governance-v0.md)
-- **语言策略说明：** 经核查 `scripts/check_rfc_bilingual.py` 与 `scripts/generate_rfc_status_index.py`，仓库 CI **不强制**新增 RFC 必须提供双语，但 `generate_rfc_status_index.py` 仅索引非 `.zh-CN.md` 的主文件名并校验 `**Supersedes / closes:**` 头部；中文提交评审时可直接使用 `anti-entropy-governance-v0.md`（保留英文头部键名），正式合入前按惯例补充英文主版与 `.zh-CN.md` 镜像。
+- **语言策略说明：** 仓库检查强制双语成对。`scripts/check_rfc_bilingual.py`（由 `loopx canary premerge` 与 PR 清单强制执行）要求既有 RFC 对的英文主版与 `.zh-CN.md` 镜像在同一 PR diff 中同时变更；`examples/docs-governance-smoke.py`（`check_rfc_language_mirrors()`，在 full public smoke sweep 中经 `examples/run-smokes.py` 运行）要求每篇新增非 legacy 英文 RFC 都具备 `.zh-CN.md` 镜像、互指文件名链接以及 "semantic mirror" / "语义镜像" 文本。`scripts/generate_rfc_status_index.py` 还会仅索引非 `.zh-CN.md` 的主文件名并校验 `**Supersedes / closes:**` 头部。因此本 RFC 将 `anti-entropy-governance-v0.md` 与 `anti-entropy-governance-v0.zh-CN.md` 作为同一 PR 中的成对变更交付。
 
 > 语言说明：本文与[英文版](./anti-entropy-governance-v0.md)互为语义镜像；两者不一致属于缺陷。
 
@@ -37,12 +37,12 @@
    - **反刷指标红线**：严禁通过删除测试、移除安全检查或弱化权限/访问约束来达成任何治理或 LOC 目标。
 4. **TypeScript 确定性检查保持实验 / 影子态**：
    - TypeScript 确定性检查（当前 `js_reference.py` 及任何 TypeScript Compiler API 后继实现）均为**实验 / 影子态（只观察）**，目前**不是强制阻断门禁**。
-   - M0 在真实 `steward-*.ts`（11,732 行）上的观察是一项**17 样本保守阻断观察**（`0/17` 通过；因计算属性解构语法触发 `17/17` 保守 `AE004-INSUFFICIENT_SOURCE_EVIDENCE` 阻断）。它只是小规模离线沙箱结果，不是生产合入前拦截率，也不是总体误报率估计。Python AST 路径实测误报率 `0.0%`（`0/9`）。
+   - M0 在真实 `steward-*.ts`（M0 基线 `f697d09e90` 上 7 个兄弟文件合计 11,732 行；当前 post-`#11625` 基线为 7 文件 11,526 行）上的观察是一项**17 样本保守阻断观察**（`0/17` 通过；因计算属性解构语法触发 `17/17` 保守 `AE004-INSUFFICIENT_SOURCE_EVIDENCE` 阻断）。它只是小规模离线沙箱结果，不是生产合入前拦截率，也不是总体误报率估计。Python AST 路径实测误报率 `0.0%`（`0/9`）。
    - 任何强制确定性门禁都须先完成 TypeScript Compiler API 前置、通过维护者批准的盲测阈值并获得明确晋升；在此之前其输出仅为 advisory 遥测。
 5. **保持不变的边界**：
    - `loopx/control_plane/` 安全与权威核心列为 **`Never Cut`**；禁止为凑 LOC 指标弱化安全断言、权限边界或收据校验。
    - `change_quality` 继续作为唯一交付收据权威；`anti_entropy` 不自建收据库；Governance `Loop` 不拥有免检特权；不新增任何权威。
-   - 普通日常 `fast_lane` PR 保持零模型增量审查成本；`anti_entropy verify` 仅对命中 `retirement-registry.yaml` 或显式声明 `retirement_basis` 的任务强制阻断；Workbench `reviewTask` 轻钩子首阶段以 advisory 模式灰度。
+   - 普通日常 `fast_lane` PR 保持零模型增量审查成本；既有可选（opt-in）`anti_entropy verify`（`default_enabled: false`，不在新影子试点内）仅对命中 `retirement-registry.yaml` 或显式声明 `retirement_basis` 的任务强制阻断；Workbench `reviewTask` 轻钩子首阶段以 advisory 模式灰度，输出 `blocking: false`。
    - 治理设施自身受代码体量预算约束（单次新增核心护栏代码严格控制在 `<= 500 LOC` 参考线，避免“治理设施自身成为新熵源”）。
 6. **本 RFC 暂不批准的事项**：
    - 暂不批准对普通 PR 强制阻断任何 TypeScript 确定性检查或未声明退场的 AE001–AE004；
@@ -58,12 +58,12 @@
 1. **跨栈双实现与临时目录蔓延**：原 `#11602` 候选（2026-12-20 分支重写前）实测 `+5,624/-1,974`（净增 `+3,650`，34 文件），在 Workbench Daemon 新建 8 文件 3,393 行临时目录 `daemon/src/lark-foundation/`，与 Python `loopx/extensions/lark/`（基线 110 文件 57,137 行）形成双语言双实现。该候选在 `loopx canary premerge` 下仍报 `architecture_bloat_detected=false`，直到人工 Review 介入才挂 Hold。最终由 `#11639`（`101 文件`，`+9,618/-5,805`，净增 `+3,813`，合入于 `2026-12-20T10:29:39Z`）收口：物理删除 12 个旧 Python 模块，`loopx/extensions/lark` 净减 `-3,016` 行 Python（37 文件，`+785/-3,799`），并将共享实现统一到 `packages/loopx-lark`。在 `#11639` 吸收共享底座后，`#11602` 于 `2026-12-20T14:43:32Z` 被 force-push 并改名，最终以缩减后的 26 文件 `+411/-175` Lark CLI profile 修复合并。注意：`#11639` 净增 LOC（`+3,813`）**大于**原 `#11602` 候选（`+3,650`），但实现架构收敛的是 `#11639`。
 2. **非权威层重复造控制面轮子**：PR `#11557`（`+991/-86`，全 PR 净增 `+905`，19 文件，`del/add=8.7%`，已关闭）继续在 `native_chat`（基线 79 文件 41,473 行）叠加影子 Turn/Quota 逻辑，同样直接通过 `canary premerge`（`ok=true`）。该 PR 内的 `native_chat` 目录子集为 5 文件 `+308/-31`，即目录实际净增 `+277`；全 PR 净增（`+905`）与目录级净增（`+277`）是不同口径的测量，绝不可混用。该 PR 后续被 `#11638` 吸收（合入于 `2026-12-20T05:27:35Z`，`33 文件`，`+2,299/-973`；其 `native_chat` 子集 7 文件 `+370/-881`）。
 3. **双脑裂入口合入即回滚**：PR `#11438`（`+2,260/-327`，`del/add=14.5%`）在未做真实 Core 闭环验证的情况下合入，仅 **1 小时 44 分钟**后即被 `#11632` 全量 Revert；同类入口静默回退问题继续在 `#11633` 与 `#11642` 中拉锯。
-4. **Workbench 侧 12,585 行 TS 管家旁路与存量债务堆积**：本地源码精确统计（`f697d09e90`）显示 `apps/workbench/packages/daemon/src/steward-*.ts` 共 8 文件 **12,585 行**（`steward-dispatch.ts` 3,423L、`steward-supervision.ts` 3,343L、`steward-ledger.ts` 2,184L、`steward-inbox.ts` 1,442L、`steward-main-wake.ts` 853L、`steward-reply-recovery.ts` 648L、`steward-budget-guard.ts` 506L、`steward-escalation.ts` 186L），对非 Goal 的 `supervised` 任务直接调度本地 Coding Agent 并本地评审，**全程绕过 Core `loopx turn` 与 `change-quality`**；即使 `#11625` 删掉 `steward-main-wake.ts`（`-853L`），剩余 7 文件仍达 **11,732 行**。同时基线上 `docs/architecture/rfcs/` 顶层已累积 126 篇 RFC 文件（65 篇英文 + 61 篇中文镜像，其中 **27 篇**处于 `Proposal only` / `Design only` / `Superseded` / `Retired` 未落地或历史态），`live_decision.py` 在 `f697d09e90` 上亦实测已漂移至 **656L**（越过 650L 上限 `+6L`，直到 `#11600` 才事后修补）。
+4. **Workbench 侧 12,585 行 TS 管家旁路与存量债务堆积（M0 基线）**：本地源码精确统计（`f697d09e90`）显示 `apps/workbench/packages/daemon/src/steward-*.ts` 共 8 文件 **12,585 行**（`steward-dispatch.ts` 3,423L、`steward-supervision.ts` 3,343L、`steward-ledger.ts` 2,184L、`steward-inbox.ts` 1,442L、`steward-main-wake.ts` 853L、`steward-reply-recovery.ts` 648L、`steward-budget-guard.ts` 506L、`steward-escalation.ts` 186L），对非 Goal 的 `supervised` 任务直接调度本地 Coding Agent 并本地评审，**全程绕过 Core `loopx turn` 与 `change-quality`**；`#11625` 删掉 `steward-main-wake.ts`（`-853L`）后，该提交上剩余 7 文件为 **11,732 行**，而在当前 post-`#11625` 树中为 **11,526 行**（87 个现存热点模块，含 79 个 `native_chat` 文件与 `live_decision.py`）。同时基线上 `docs/architecture/rfcs/` 顶层已累积 126 篇 RFC 文件（65 篇英文 + 61 篇中文镜像，其中 **27 篇**处于 `Proposal only` / `Design only` / `Superseded` / `Retired` 未落地或历史态），`live_decision.py` 在 `f697d09e90` 上亦实测已漂移至 **656L**（越过 650L 上限 `+6L`，直到 `#11600` 才事后修补）。
 
 ### 2.2 为什么现有单点机制无法在局部解决
 
 - **仅靠 `change-quality` + `anti_entropy` 不够**：`anti_entropy`（commit `ac74f90c47`）是 `default_enabled: false`、task-scoped 的删除校验器，只验证“已声明要删的符号是否删干净”。对于未声明退场的新增重复目录（原 `#11602`）、越层叠逻辑（`#11557`）、合入前缺真实 Core 闭环（`#11438`）及绕过 Core 的 Workbench 督工流，拦截率为 **0%**；且 M0 实测进一步暴露其 TS 词法器在真实 Workbench 代码上因计算属性解构对 17 个抽样 TS 符号全部触发保守 `AE004` 阻断。
-- **仅靠 `pr-review` 也不够**：`pr-review` 视野局限于单个 PR 的 diff，无法对无人触碰的存量债务（11,732–12,585 行 `steward-*.ts`、27 篇未落地/历史 RFC、到期兼容层）主动发起多波次物理减法，也无法把高频人工/模型审查发现自动沉淀回确定性规则，更无法在编写代码前检查需求必要性与重复实现。
+- **仅靠 `pr-review` 也不够**：`pr-review` 视野局限于单个 PR 的 diff，无法对无人触碰的存量债务（M0 基线 12,585 行、`#11625` 后 11,732 行、当前 post-`#11625` 基线 11,526 行的 `steward-*.ts`；27 篇未落地/历史 RFC；到期兼容层）主动发起多波次物理减法，也无法把高频人工/模型审查发现自动沉淀回确定性规则，更无法在编写代码前检查需求必要性与重复实现。
 - **单点工具不是通用 `SDLC Capability`**：`anti_entropy`、`change_quality` 与零散的事前查重习惯仍是各自为政的仓库级检查。系统缺少统一通用治理引擎、缺少项目可配置架构边界清单，也缺少让项目在不立即承担阻断风险的前提下采用治理的影子试点路径。
 
 ### 不变量（Invariants）
@@ -90,7 +90,7 @@
 ### 非目标（Non-goals）
 
 - 不重写或替代 Core `control_plane/` 的 Turn/Quota/Authority 内核。
-- 不在本 RFC 中直接删除 Workbench 非 Goal 督工栈（仅锁定其 11,732–12,585L 水位线、封堵 `reviewTask` 验收旁路并建立后续波次退场机制）。
+- 不在本 RFC 中直接删除 Workbench 非 Goal 督工栈（仅锁定其当前 11,526L 水位线 [M0 基线 12,585L；`#11625` 后 11,732L]，封堵 `reviewTask` 验收旁路并建立后续波次退场机制）。
 - 不改造外部 GitHub Actions 基础设施或强推自动合并机器人。
 - 不在本 RFC 中将 TypeScript 确定性检查设为强制阻断门禁，也不在本 RFC 中挑选最终盲测 PR 样本清单或执行盲测。
 
@@ -104,9 +104,9 @@
 | Change Quality 能力 | `loopx/capabilities/change_quality/`、`loopx/control_plane/capabilities/change_quality_validation.ts` | 最终 diff 资格契约与 `prepare/record/verify` 交付收据（`default_enabled: false`） | 目前是唯一收据权威，但尚未与 `anti_entropy` 或事前查重收敛；无通用治理引擎 |
 | TypeScript 能力/Provider 运行时 | `loopx/extensions/ts_extension_host.ts`、`loopx/extensions/manifest.py`（`#11598` 已合入） | `ts_module` Provider、TypeScript hook factory 与展示校验器运行在与 Core `effect_runtime` 隔离的池化 Node.js worker 上；传递导入树身份绑定 | 只有运行时契约；尚无 TypeScript SDLC 治理引擎或架构边界策略 |
 | Premerge Canary | `loopx/canary/premerge.py`（`#11620` 已合入） | TS/Py 编译检查、diff 体量统计、`additions>1500 && del/add<0.15` 膨胀告警 | 不测逐模块水位线或项目架构边界；原 `#11602` 候选与 `#11557` 均被放行 |
-| PR Review 风险车道 | `loopx/control_plane/capabilities/pr_review_approval_closeout.ts`、`review_contract.py`（`#11621` 已合入） | `fast_lane`/`slow_lane` 分类、跨 PR 撞车检测、`P1 bloat veto`、Steward 膨胀冻结 | 语义架构评审尚未作为优先落地项；未接入左移阶段；缺少向确定性规则的周期沉淀闭环 |
-| CLI 输出与单文件预算 | `loopx/control_plane/testing/cli_output_budget.py`、`test_live_decision_contract.py` | 10 主 surface + 19 变体预算、`live_decision.py <= 650L` | 覆盖面窄（零散单测），Workbench TS 零覆盖，`f697d09e90` 上 `live_decision.py` 已漂移至 656L |
-| Workbench TS 管家 | `apps/workbench/packages/daemon/src/steward-*.ts`（8 文件 12,585L） | 本地 `steward_tasks`、30s 督工、`reviewTask`、`calli.sock` RPC | 非 Goal 路径完全绕过 Core `change-quality` 与 `anti_entropy` |
+| PR Review 风险车道 | `loopx/control_plane/capabilities/pr_review_approval_closeout.ts`、`loopx/capabilities/pr_review_queue/review_contract.py`（`#11621` 已合入） | `fast_lane`/`slow_lane` 分类、跨 PR 撞车检测、`P1 bloat veto`、Steward 膨胀冻结 | 语义架构评审尚未作为优先落地项；未接入左移阶段；缺少向确定性规则的周期沉淀闭环 |
+| CLI 输出与单文件预算 | `loopx/control_plane/testing/cli_output_budget.py`、`tests/control_plane/test_live_decision_contract.py` | 10 主 surface + 19 变体预算、`live_decision.py <= 650L` | 覆盖面窄（零散单测），Workbench TS 零覆盖，`f697d09e90` 上 `live_decision.py` 已漂移至 656L |
+| Workbench TS 管家 | `apps/workbench/packages/daemon/src/steward-*.ts`（当前 post-`#11625` 基线 7 文件 11,526L；M0 基线 8 文件 12,585L） | 本地 `steward_tasks`、30s 督工、`reviewTask`、`calli.sock` RPC | 非 Goal 路径完全绕过 Core `change-quality` 与 `anti_entropy` |
 
 ## 5. 提议架构
 
@@ -114,7 +114,7 @@
 
 - **一个能力、一个引擎、边界由项目配置。** 目标是通用 `SDLC Capability`，把仓库治理从零散单点检查变成可复用的软件开发生命周期控制：左移需求/设计/事前检查、架构边界评估、退场证据与分风险 PR 评审共享同一引擎与同一类型化发现契约。
 - **既有资产收敛映射**：
-  - `loopx/capabilities/anti_entropy`：成为确定性退场/Delete-First 校验来源与清单 Schema owner（`retirement-registry.yaml`），提供证据而不持有收据。
+  - `loopx/capabilities/anti_entropy`：为 `retirement-registry.yaml` 条目提供确定性退场/Delete-First 校验 oracle 与证据，消费由统一 `SDLC Capability` 持有的清单 Schema；只输出证据，不持有收据。
   - `loopx/capabilities/change_quality`：继续作为唯一最终 diff 资格与交付收据权威；统一引擎调用同一类型化契约，绝不平行签发收据。
   - 事前查重实践：变成显式左移检查（需求必要性、owner/能力复用、跨栈与重复实现检索），覆盖需求、设计评审与事前阶段。
 - **TypeScript 推荐**：使用 **TypeScript** 实现治理引擎、清单/策略评估、报告与 TypeScript/JavaScript 源码分析，复用 `#11598` 运行时（`ts_module` 入口、`loopx/extensions/ts_extension_host.ts`、与 Core `effect_runtime` 隔离的池化 Node.js worker）以及用于 TS/JS 解析的 TypeScript Compiler API。Python 符号事实在 TypeScript 侧等价实现通过盲测前，继续通过既有类型化 CLI/JSON 契约复用已实测的原生 `ast` oracle（`loopx/capabilities/anti_entropy/oracles.py`，`0/9` 上 `0.0%` 误报）。能力契约保持运行时中立；推荐 TypeScript 实现，而不是新增权威。
@@ -170,26 +170,26 @@ flowchart LR
   - 交付收据与确定性阻断唯一权威：`Core change_quality` + `loopx canary premerge`。
   - PR 语义阻断唯一权威：`loopx pr-review`（`slow_lane` 专项维度），作为优先 Tier 2 层落地。
   - 存量退场排期与水位线巡检唯一权威：原生 `anti-entropy-governance` Goal（读写 `retirement-registry.yaml` 与 `module-ratchet-baseline.json`，不修改任何业务收据）。
-  - 统一 **`SDLC Capability`** 拥有通用治理引擎、清单 Schema 与类型化发现契约；它只输出证据与提议，不持有任何收据或审批权威。
+  - 统一 **`SDLC Capability`** 拥有通用治理引擎、全部三份拟议清单的 Schema（`architecture-boundaries.yaml`、`retirement-registry.yaml`、`module-ratchet-baseline.json`）与类型化发现契约；它只输出证据与提议，不持有任何收据或审批权威。
 - **项目可配置边界是声明，不是授权**：`architecture-boundaries.yaml` 告诉引擎项目认为什么是违规；它不能授予权限、绕过用户门禁或弱化 `Never Cut`。
 - **禁止的替代权威**：禁止新增独立“治理守护进程”或第二套审批/收据数据库；禁止 Workbench 在 TS 中重写 `anti_entropy` Oracle；影子模式发现在明确晋升前不得阻断合入。
 
 ### 5.4 状态模型与 Schema
 
-本 RFC 引入两份新的声明式清单并保留一份既有清单，均受 Git 版本控制（JSON/YAML，均受 Schema 校验，适用处遵守只降不升约束）：
+本 RFC 提议三份新的声明式清单——三个路径当前均不存在于仓库中，本 RFC 不交付其中任何一份，其实现归属 M1–M2。三者均受 Git 版本控制（JSON/YAML，均受 Schema 校验，适用处遵守只降不升约束）。三份清单的 Schema 归属统一由 `SDLC Capability` 持有（第 5.3 节）：
 
-1. **`docs/governance/architecture-boundaries.yaml`**（项目可配置架构边界）：
+1. **`docs/governance/architecture-boundaries.yaml`**（拟议；项目可配置架构边界）：
    - `schema_version`: `"loopx_architecture_boundaries_v0"`
    - `project`、`layers[]`（`id`、`owner`、`paths[]`、`may_depend_on[]`、`never_cut`、`primary_rule`）、`forbidden_dependencies[]`、`cross_stack_pairs[]`、`hotspots[]`。
    - **语义约束**：边界变更须经设计评审，且自身接受 `slow_lane` 审查；`never_cut: true` 的分层永远不可被棘轮或清债目标退场、瘦身或弱化；每个项目配置自身边界，通用引擎不内置特定仓库路径集。
-2. **`docs/governance/retirement-registry.yaml`**（退场债务账本）：
+2. **`docs/governance/retirement-registry.yaml`**（拟议；退场债务账本）：
    - `schema_version`: `"loopx_retirement_registry_v0"`
    - `entries[]`: 每条含 `id`、`owner`、`status`（`active_debt | retiring | retired`）、`remove_by`（ISO 日期或里程碑）、`target_paths[]`、`target_symbols[]`、`allow_compat_seam`（bool）、`replacement_owner`、`rationale`。
    - **语义约束**：
      - 当任意 PR 触及 `active_debt`/`retiring` 条目的 `target_paths`，`change_quality prepare` 自动注入对应的 `anti_entropy_basis`；
-     - 当条目进入 `retired` 后，其 `target_paths` 与 `target_symbols` 自动进入 L0 **退役路径防回流黑名单**，重新引入即 Fail-Closed 阻断。
-3. **`docs/governance/module-ratchet-baseline.json`**（次级逐模块 LOC 水位线基线）：
-   - 借鉴 `loopx-workflow` `slimming-baseline.json`，首批锁定 **88 个**高熵热点模块（`apps/workbench/packages/daemon/src/steward-*.ts` 8 文件、`loopx/capabilities/native_chat/` 79 文件、`loopx/control_plane/quota/live_decision.py` 650L 红线）的精确行数水位与 `never_cut: true/false` 标注；棘轮为次级信号，晋升前以影子/只观察方式运行。
+     - 当条目进入 `retired` 后，其 `target_paths` 与 `target_symbols` 自动进入 L0 **退役路径防回流黑名单**；在影子/只观察 rollout 期间，重新引入仅报告为 advisory `RETIRED_PATH_REINTRODUCED` 影子发现（`blocking: false`），只有该规则在盲测后获得维护者明确批准并晋升后，才启用 Fail-Closed 阻断。
+3. **`docs/governance/module-ratchet-baseline.json`**（拟议；次级逐模块 LOC 水位线基线）：
+   - 借鉴 `loopx-workflow` `slimming-baseline.json`，拟议首批锁定 **87 个**现存高熵热点模块的精确行数水位与 `never_cut: true/false` 标注：当前 `apps/workbench/packages/daemon/src/steward-*.ts` 7 文件（当前 post-`#11625` 基线 **11,526L**）、`loopx/capabilities/native_chat/` 79 文件、`loopx/control_plane/quota/live_decision.py`（650L 红线）。M0 基线 `f697d09e90` 当时为 **88 个**模块（`steward-*.ts` 为 8 文件 12,585L）；`#11625` 删除 `steward-main-wake.ts`（`-853L`）后，该提交上剩余 7 文件为 11,732L。影子/只观察 rollout 期间棘轮只输出 advisory 发现（`blocking: false`），仅在明确逐规则晋升后才阻断（次级信号）。
    - 模块行数下降时由清理 PR 同步压低基线；若合理新需求必须突破基线，须在 PR 元数据显式声明理由并自动升级 `slow_lane` 审查。棘轮绝不能覆盖架构为主的裁决。
 
 ### 5.5 命令或事件生命周期
@@ -197,7 +197,7 @@ flowchart LR
 1. **左移路径（需求、设计、事前）**：
    - 需求与设计入口对照项目的 `architecture-boundaries.yaml` 与既有能力/owner 目录执行需求必要性、设计评审与事前查重检查；发现以 advisory 证据形式在实现开始前附上，缺失退场计划在后续提交代码时升级至 `slow_lane`。
 2. **Core 路径（Managed Turn / PR Premerge，确定性检查处于影子/实验态）**：
-   - `change_quality prepare` 读取 `retirement-registry.yaml` 与 Todo `retirement_basis` → 命中则运行 `loopx anti-entropy verify --workspace <bound> --format json` → 将 `AntiEntropyReceipt` 摘要写入交付证据包 → `canary premerge` 并行校验 `module-ratchet-baseline.json`（实测 P95 `4.79 ms`）与 `// shortcut:` 到期标签。TypeScript 分析结果为影子/只观察，不阻断。
+   - `change_quality prepare` 读取 `retirement-registry.yaml` 与 Todo `retirement_basis` → 命中则运行 `loopx anti-entropy verify --workspace <bound> --format json` → 将 `AntiEntropyReceipt` 摘要写入交付证据包 → `canary premerge` 以影子/只观察模式评估 `module-ratchet-baseline.json`（实测 P95 `4.79 ms`）与 `// shortcut:` 到期标签，输出 `blocking: false` 的 advisory 发现。TypeScript 分析结果同样为影子/只观察，不阻断。
 3. **Workbench 旁路补洞（`steward-supervision.ts` `reviewTask`）**：
    - 当非 Goal `supervised` 任务进入 `reviewTask` 且其变更命中 `retirement-registry.yaml` 或任务描述含重构/清理意图时，只读执行 `loopx anti-entropy inspect --workspace <worktree> --format json`（实测暖启动 P50 `353.40 ms` / P95 `374.76 ms`，超时上限 `<= 5s`，失败不破坏本地 SQLite 状态，记录结构化事件至 `steward_supervision_events`）。
    - Phase 1 仅输出 advisory 证据。任何未来阻断或自动返工都须先完成 TypeScript Compiler API 升级、盲测证据与维护者明确晋升；试点不会自动晋升。
@@ -219,7 +219,7 @@ flowchart LR
 
 | 备选方案 | 优点 | 缺陷与不采纳原因 |
 | :--- | :--- | :--- |
-| **仅增强 `change-quality` + `anti_entropy`（Tier 1）** | 改动面最小、100% 确定性 | 对 4 个抽样增熵 PR 的离线规则重放命中 **0/4**；对 Workbench 12,585L 旁路 0 覆盖；无法收敛为通用引擎或项目可配置边界 |
+| **仅增强 `change-quality` + `anti_entropy`（Tier 1）** | 改动面最小、100% 确定性 | 对 4 个抽样增熵 PR 的离线规则重放命中 **0/4**；对 Workbench 管家旁路 0 覆盖（M0 基线 12,585L；当前 7 文件 11,526L）；无法收敛为通用引擎或项目可配置边界 |
 | **新增独立“旁路治理 Agent”运行时** | 语义能力强、可全局巡检 | 引入新调度器、新状态面与新权威边界，违背“零新物种”不变量，治理设施自身成为新熵源 |
 | **仅靠 `pr-review` 专项车道（Tier 2）** | 零新物种，覆盖逐 PR 语义架构评审 | 无法对存量死代码/未落地历史 RFC 主动发起多波次减法，也缺乏规则沉淀闭环；不覆盖需求/设计/事前阶段 |
 | **仅用 Python 实现统一引擎** | 复用已实测原生 `ast` 与现有能力包 | 偏离 TypeScript 控制面/能力方向，无法直接使用 TypeScript Compiler API 或 `#11598` 类型化工作池，遗留两套治理实现；与双语言能力路线不一致 |
@@ -228,7 +228,7 @@ flowchart LR
 
 ## 7. 安全、隐私与兼容性
 
-- **默认关闭与影子优先兼容**：所有新增确定性检查（含 TypeScript 分析）以影子/只观察模式运行、永不阻断；`module-ratchet-baseline.json` 首批仅覆盖声明的 88 个热点模块，不锁死全仓新功能目录；Workbench `reviewTask` 钩子由配置开关默认以 advisory 模式灰度，确保降级零阻塞。
+- **默认关闭与影子优先兼容**：所有新增确定性检查（含 TypeScript 分析）以影子/只观察模式运行、永不阻断；`module-ratchet-baseline.json` 拟议首批仅覆盖声明的 87 个现存热点模块（M0 基线：88 个），不锁死全仓新功能目录；Workbench `reviewTask` 钩子由配置开关默认以 advisory 模式灰度，确保降级零阻塞。
 - **反刷指标红线**：严禁为满足治理或 LOC 目标删除测试、移除安全检查或弱化权限/访问约束；`Never Cut` 模块与边界由评审和配置哈希共同兜底。
 - **权限与自审隔离**：Governance `Loop` 严格受现有 `write-scope` 与 `pr-review` 独立审查约束，禁止对自身 PR 执行 Approve 或 Merge；项目可配置边界不授予任何权威。
 - **公私数据边界**：`architecture-boundaries.yaml`、`retirement-registry.yaml`、`module-ratchet-baseline.json` 及所有实证数据表均仅记录公开仓库路径、PR 编号与统计数字，严禁包含本地路径、凭据、私有仓库内容或私有会话内容（每次变更必过 `loopx check`）。盲测原始日志留在仓库之外，仅保留公开安全聚合报告。
@@ -240,8 +240,8 @@ flowchart LR
 - **分阶段切流**：
   - **M0（实证与清单建账，已完成）**：5 组抽样 PR 离线重放、热点基线搭建与存量账本。
   - **M1（优先落地——左移 + Tier 2 语义架构评审）**：先上线左移需求/设计/事前查重与 `pr-review slow_lane` 语义架构评审维度，并引入项目可配置 `architecture-boundaries.yaml`。
-  - **M2（统一 TypeScript `SDLC Capability` 与 `loopx` 影子试点）**：将 `anti_entropy`、`change_quality` 与事前查重收敛进 TypeScript 引擎；`loopx` 作为首个试点以影子/只观察模式运行；TS 分析升级为 TypeScript Compiler API；`reviewTask` 钩子保持 advisory；确定性检查仍为实验/影子态。
-  - **M3（独立盲测、晋升评审与 Governance `Loop` 试运行）**：在维护者批准的样本上运行第 12 节盲测；仅对维护者批准阈值的规则逐条晋升；启动 Governance `Loop` 周级试运行。
+  - **M2（统一 TypeScript `SDLC Capability` 与 `loopx` 影子试点）**：将 `anti_entropy`、`change_quality` 与事前查重收敛进 TypeScript 引擎；`loopx` 作为首个试点以影子/只观察模式运行；TS 分析升级为 TypeScript Compiler API；`reviewTask` 钩子保持 advisory；确定性检查仍为实验/影子态；第 12 节脚本仅在 `loopx` 试点工作集上产出非最终试点影子基线（advisory、`blocking: false`，不做晋升）。
+  - **M3（独立盲测、晋升评审与 Governance `Loop` 试运行）**：与维护者共同拍板第 12.4 节维护者拍板清单；在维护者批准的样本上运行第 12 节盲测以产出最终盲测基线/报告；仅对维护者批准阈值的规则逐条晋升；启动 Governance `Loop` 周级试运行。
 - **一键回滚**：所有确定性门禁均通过清单配置与单点开关挂载；若某条规则触发意外误报，只需在对应清单标记 `disabled` 或 revert 单一配置 PR 即可秒级回滚，无数据库破坏性迁移。晋升前影子发现始终为 advisory。
 
 ## 9. 验证与验收
@@ -255,16 +255,16 @@ flowchart LR
 | **A. Lark 双实现** | 原 `#11602` 候选（`+5,624/-1,974`，净增 `+3,650`，34 文件，重写前，含 8 文件 3,393L `lark-foundation/`）vs 已合入 `#11639`（`101 文件`，`+9,618/-5,805`，净增 `+3,813`，删 12 个旧 Python 模块、`loopx/extensions/lark` 净减 `-3,016` 行 Python） | **MISS**：原 `#11602` 候选在 `canary premerge` 实测 `bloat=false` | **HIT**：`slow_lane` 语义架构评审 + 跨栈双实现 P1 + 撞车冻结 | **HIT + 收口**：追踪 `#11639` 退场并将禁新建平行 Lark runner 沉淀进确定性规则（影子） | Python AST 校验 4 旧模块 8 符号：`verdict=passed`，`8/8` 认证退场，**0 误报**，耗时 **`26.82 ms`**。注意：`#11639` 净增 `+3,813` > 原 `#11602` 净增 `+3,650`，却是收敛变更——架构为主、LOC 为辅 |
 | **B. Turn/Quota 影子逻辑** | `#11557`（`+991/-86`，全 PR 净增 `+905`，19 文件，`del/add=8.7%`，CLOSED；`native_chat` 目录子集 5 文件 `+308/-31` = 目录净增 `+277`）vs `#11638`（已合入，`33 文件`，`+2,299/-973`，`del/add=42.3%`；`native_chat` 子集 7 文件 `+370/-881`） | **MISS**：`canary premerge` 实测 `ok=true` | **HIT**：`slow_lane` 越界 P1；次级目录级棘轮标记 `native_chat` 实际净增 `+277L`（而非全 PR `+905L`） | **HIT + 防回流**：将 `#11638` 删掉的影子符号写入退役黑名单 | Python AST 校验 `antigravity_activity.py` 干净退场：`verdict=passed`，**0 误报**，耗时 **`5.05 ms`**；口径说明：全 PR 净增 `+905L` 与 `native_chat` 目录净增 `+277L` 是不同测量 |
 | **C. 双脑裂合入即回滚** | `#11438`（`+2,260/-327`，`del/add=14.5%`）→ **104 分钟后**被 `#11632` 全量 Revert；同类 `#11633` vs `#11642`（`+2,128/-993`） | **MISS**：无退场声明，`anti_entropy` 零触发 | **HIT**：`slow_lane` + `del/add<15%` + 真实 Core 闭环 P1；离线重放估计可避免 **2,260L** 返工（估计值，非实测生产节省） | **HIT + 护航**：锁定 `managedLaunch` 防回流并周检降级日志 | 沙箱 Case 含 `steward-reply-recovery.ts`：17 个 TS 符号样本中的 5 个，均被 `AE004` 保守阻断（`5/5`）；耗时 `17.64 ms`；TS 检查保持实验/影子态 |
-| **D. 存量退役与 WB 旁路** | `#11625`（`+1,375/-4,601`，净 `-3,226L`，删 `steward-main-wake.ts` `-853L`）；剩余 7 个 `steward-*.ts` 共 **11,732L** 仍绕过 Core | **PARTIAL**：仅手写 `basis.json` 时校验；对剩余 11,732L 旁路 **0% 覆盖** | **HIT（锁水位 + 补旁路）**：次级棘轮锁死 `<=11,732L` + `reviewTask` 轻钩子补洞；不主动清存量 | **HIT + 主动清债**：周级扫描 TS/Py 管家重叠与存量 RFC，主动派发减法 PR | 扫 7 文件 11,732L 耗时 `352.84–411.13 ms`；17 个 TS 符号样本中其余 12 个同样被 `AE004` 保守阻断（`12/12`，含 `steward-inbox.ts`）；CLI `inspect` 轻钩子暖 P50 **`353.40 ms`** / P95 **`374.76 ms`**；基线未落地/历史 RFC **27 篇**（占 65 篇英文主 RFC 的 41.5%） |
-| **E. 预算越线与验证效率** | `#11600`（`live_decision.py` 656L 破 650L 事后修至 648L）；`#11578`（`-42.2%`） / `#11579`（`-52.7%`）SQLite 提速 | **MISS**：`f697d09e90` 上实测已漂移至 656L 未阻断 | **HIT**：L0 逐模块棘轮在 651L 当次 `premerge` 即阻断（次级信号，晋升前影子） | **HIT + 效率治理**：定期巡检逼近红线模块与慢测试套件 | 88 模块 L0 棘轮扫全量 P50 **`4.69 ms`** / P95 **`4.79 ms`**，现场命中 **1 个超限模块**：`live_decision.py`（**`656L > 650L`, `+6L`**） |
+| **D. 存量退役与 WB 旁路** | `#11625`（`+1,375/-4,601`，净 `-3,226L`，删 `steward-main-wake.ts` `-853L`）；剩余 7 个 `steward-*.ts`（该提交上 11,732L；当前 post-`#11625` 基线 **11,526L**）仍绕过 Core | **PARTIAL**：仅手写 `basis.json` 时校验；对剩余 7 文件 11,526L 旁路 **0% 覆盖** | **HIT（锁水位 + 补旁路）**：次级棘轮将 `<=11,526L` 水位线设为 advisory 影子发现（`blocking: false`）直至晋升 + `reviewTask` 轻钩子补洞；不主动清存量 | **HIT + 主动清债**：周级扫描 TS/Py 管家重叠与存量 RFC，主动派发减法 PR | M0 基线 `f697d09e90`：扫 7 个兄弟文件 11,732L 耗时 `352.84–411.13 ms`；17 个 TS 符号样本中其余 12 个同样被 `AE004` 保守阻断（`12/12`，含 `steward-inbox.ts`）；CLI `inspect` 轻钩子暖 P50 **`353.40 ms`** / P95 **`374.76 ms`**；基线未落地/历史 RFC **27 篇**（占 65 篇英文主 RFC 的 41.5%）；M0 基线 88 个热点模块 vs 当前 post-`#11625` 87 个现存模块 |
+| **E. 预算越线与验证效率** | `#11600`（`live_decision.py` 656L 破 650L 事后修至 648L）；`#11578`（`-42.2%`） / `#11579`（`-52.7%`）SQLite 提速 | **MISS**：`f697d09e90` 上实测已漂移至 656L 未阻断 | **HIT（晋升后）**：影子/只观察 rollout 期间 L0 逐模块棘轮将 651L 当次 `premerge` 报告为 advisory `RATCHET_EXCEEDED` 影子发现（`blocking: false`）；仅盲测后逐规则明确晋升后才在该 `premerge` 阻断（次级信号） | **HIT + 效率治理**：定期巡检逼近红线模块与慢测试套件 | M0 88 模块基线（`f697d09e90`；当前 post-`#11625` 基线 87 个现存模块）L0 棘轮扫全量 P50 **`4.69 ms`** / P95 **`4.79 ms`**，现场命中 **1 个超限模块**：`live_decision.py`（**`656L > 650L`, `+6L`**） |
 | **综合量化汇总** | **5 组抽样真实 PR（4 组离线事前规则重放命中 + 1 组存量/旁路）** | 对 4 个抽样坏 PR 的离线规则重放命中：**0/4** | 离线规则重放命中：**4/4**（小样本离线重放，不是生产合入前拦截率） | 离线规则重放命中：**4/4**（同一边界）；新增物种：**0** | Python AST 误报率 **`0.0%` (0/9)**；TS 手写词法器 **17 样本保守阻断观察**（`0/17` 通过，`17/17` 保守 `AE004` 阻断；实验/影子，非生产比率）；确定性门禁合计 P95 **`379.55 ms`**（`4.79 + 374.76 ms`）；3-Arm TS 单文件净减 **`-853L`**；LOC 为辅证据：`#11639` 净增 `+3,813` > 原 `#11602` 净增 `+3,650` |
 
 ### 9.2 规范验收表（合入与晋升硬门槛）
 
 | Claim | Test or evidence | Required result | M0 实测状态 / 边界 |
 | :--- | :--- | :--- | :--- |
-| 5 组抽样历史 PR 离线重放实证完整 | 运行离线回放脚本采集 `EXP-01`–`EXP-04` 实测数据 | 全部指标填充真实数值；任何阻断晋升都须独立测得误报率低于维护者批准上限 | **部分通过（发现阻塞项）**：Python `0.0%` 通过；TS `js_reference.py` 记录到 17 样本保守阻断观察（`17/17` `AE004` 计算属性解构）；TS 确定性检查保持**实验/影子，不是强制阻断门禁**；TypeScript Compiler API 升级是未来任何晋升的前置 |
-| 拟晋升规则通过独立盲测 | 第 12 节可复现影子脚本 + 维护者批准样本上的盲裁定 | 误报率、漏报率、额外 Token 开销、评审耗时与实际避免返工均对照固定基线测量；任何阻断晋升前阈值须经维护者批准 | **尚未执行**：最终样本清单、标注小组与阈值均待第 12.4 节维护者拍板清单 |
+| 5 组抽样历史 PR 离线重放实证完整 | 运行离线回放脚本采集 `EXP-01`–`EXP-04` 实测数据 | 全部指标为 M0 完整性填充真实数值；任何阻断晋升还须独立测得误报率低于维护者批准上限 | **M0 实证完整；TS 晋升受阻（已作为 M2 输入记录）**：Python `0.0%` 通过；TS `js_reference.py` 记录到 17 样本保守阻断观察（`17/17` `AE004` 计算属性解构）；TS 确定性检查保持**实验/影子，不是强制阻断门禁**；TypeScript Compiler API 升级是 M2 的前置，也是未来任何 TS 晋升的前置，后者还须通过 M3 盲测与维护者明确批准 |
+| 拟晋升规则通过独立盲测 | 第 12 节可复现影子脚本 + 维护者批准样本上的盲裁定 | 误报率、漏报率、额外 Token 开销、评审耗时与实际避免返工均对照固定基线测量；任何阻断晋升前阈值须经维护者批准 | **尚未执行（M3）**：最终样本清单、标注小组、阈值与执行授权均待第 12.4 节维护者拍板清单；M2 仅产出非最终试点影子基线（绝不作为晋升证据） |
 | 确定性门禁延迟受控 | `l0-ratchet` + `loopx anti-entropy inspect` CLI 端到端计时 | 增量检查 P95 耗时 `<= 3,000 ms` | **PASS**：L0 棘轮 P95 `4.79 ms` + CLI 暖 P95 `374.76 ms` = **`379.55 ms`**（冷启动 `1,962.05 ms`，均 `< 3,000 ms`） |
 | 护栏自身体量不膨胀 | 统计 M1/M2 新增核心护栏生产代码行数 | 核心护栏新增 `<= 500 LOC` | 待实施验收（不含声明式 JSON/YAML 清单与单测） |
 | Workbench 旁路补洞安全降级 | `steward-supervision.test.ts` 注入 Core 不可用/超时场景 | `reviewTask` 不崩溃、不阻塞本地 SQLite、正确记录 `anti_entropy_unavailable` | **M0 子进程降级已验证**（缺失二进制零异常 fail-open）；完整 TS 单测待 M2 验收 |
@@ -273,19 +273,19 @@ flowchart LR
 
 ## 10. 运行契约
 
-- **可观测性**：所有确定性阻断与 advisory 发现均输出统一结构化 JSON 原因码（`AE001`–`AE004`、`RATCHET_EXCEEDED`、`RETIRED_PATH_REINTRODUCED`、`SHORTCUT_EXPIRED`、`DUAL_STACK_OVERLAP`、`BOUNDARY_VIOLATION`）；影子发现显式标记 `shadow` 且携带 `blocking: false`，遥测足以支撑第 12 节指标。
+- **可观测性**：所有确定性发现（晋升前为 advisory 影子发现；仅逐规则明确晋升后为阻断发现）与 advisory 发现均输出统一结构化 JSON 原因码（`AE001`–`AE004`、`RATCHET_EXCEEDED`、`RETIRED_PATH_REINTRODUCED`、`SHORTCUT_EXPIRED`、`DUAL_STACK_OVERLAP`、`BOUNDARY_VIOLATION`）；影子发现显式标记 `shadow` 且携带 `blocking: false`，遥测足以支撑第 12 节指标。
 - **容量与预算**：Governance `Loop` 默认每周最多唤醒 1 次、单周期最多生成 3 个待审清理 PR，防止刷屏消耗维护者注意力。
-- **人工覆盖逃生阀**：紧急线上止血 PR 允许通过显式 `Review-Escalation: maintainer` + `// shortcut: target=<RFC/Issue> remove-by=<YYYY-MM-DD>` 临时豁免棘轮，并自动登记进 `retirement-registry.yaml` 追踪偿还。
+- **人工覆盖逃生阀（仅晋升后的强制模式）**：影子/只观察 rollout 期间棘轮只输出 advisory 发现（`blocking: false`），无需豁免。规则被明确晋升为强制阻断后，紧急线上止血 PR 允许通过显式 `Review-Escalation: maintainer` + `// shortcut: target=<RFC/Issue> remove-by=<YYYY-MM-DD>` 临时豁免该已强制棘轮，并自动登记进 `retirement-registry.yaml` 追踪偿还。
 - **晋升与回滚记录**：每条从影子晋升为强制检查的规则均记录其盲测报告哈希、维护者批准与观察窗口；回滚只需在清单开关禁用该规则。
 
 ## 11. 规范交付计划
 
 | 里程碑 | 交付行为 | 准入依据 | 准出证据 | 回滚 |
 | :--- | :--- | :--- | :--- | :--- |
-| **M0（实证与建账）** | 完成 5 组抽样真实 PR 的离线重放（`EXP-01`–`EXP-04`），量化暴露 `js_reference.py` TS 保守阻断根因；建立 88 模块热点水位基线与 27 篇未落地/历史 RFC 存量账本；修正 `#11557` 口径拆分（全 PR `+905` vs `native_chat` `+277`）与 `#11639`/`#11602` 记录 | 本 RFC 草案评审与实验口径确认 | **已完成**（见 9.1 与附录 C.2 实测数据） | 纯数据与文档，直接 revert |
+| **M0（实证与建账）** | 完成 5 组抽样真实 PR 的离线重放（`EXP-01`–`EXP-04`），量化暴露 `js_reference.py` TS 保守阻断根因；建立 M0 88 模块热点水位基线（`f697d09e90`：8 个 `steward-*.ts` 文件 12,585L；当前 post-`#11625` 基线：7 文件 11,526L，87 个现存模块）与 27 篇未落地/历史 RFC 存量账本；修正 `#11557` 口径拆分（全 PR `+905` vs `native_chat` `+277`）与 `#11639`/`#11602` 记录 | 本 RFC 草案评审与实验口径确认 | 在其证据范围内**已完成**（见 9.1 与附录 C.2 实测数据）；暴露出的 TS 保守阻断观察是 M2 输入，不是未完成的 M0 账目 | 纯数据与文档，直接 revert |
 | **M1（左移 + Tier 2 语义架构评审优先）** | 左移需求必要性、设计评审与事前查重契约；优先落地 `pr-review slow_lane` 语义架构评审维度（4 项反熵增审查清单）；提供 `docs/governance/architecture-boundaries.yaml` 项目可配置边界 Schema | 本 RFC 评审与 M1 范围授权 | 语义架构评审在 `loopx` 流程运行并输出 advisory 发现、采集遥测；架构边界清单可回读 | 关闭评审规则或 revert 清单/配置 |
-| **M2（TypeScript `SDLC Capability` 统一收敛 + `loopx` 影子试点）** | 将 `loopx/capabilities/anti_entropy`、`loopx/capabilities/change_quality` 与事前查重实践收敛进统一的 TypeScript `SDLC Capability` 引擎（复用 `#11598` 运行时与 TypeScript Compiler API）；`loopx` 自身作为首个试点以**影子/只观察模式**运行；`change-quality` 联动退场清单；`canary premerge` 接入次级 88 模块棘轮与退役防回流；`steward-supervision.ts` `reviewTask` 接入 `anti-entropy inspect`（advisory）并冻结 `calli.sock` RPC 白名单 | M1 稳定且 M0 实证通过 | `loopx` 上记录影子遥测；`js_reference.py` 升级为 TypeScript Compiler API；产出第 12 节可复现基线输出（不做阻断晋升） | 置清单开关关闭影子检查/钩子 |
-| **M3（独立盲测、晋升评审与原生 Governance `Loop` 试运行）** | 在维护者批准样本上执行第 12 节盲测；仅在盲测阈值获维护者批准时逐条将规则从影子晋升为强制检查；上线 `anti-entropy-governance` 标准 Goal，按周输出存量体检报告、到期自动起草 Delete-First PR、双周沉淀 1–2 条 `pr-review` 高频规则进确定性门禁（先进入影子） | M2 影子基线与第 12.4 节维护者拍板清单已全部决策 | 记录盲测报告决策；连续 2 周期产出有效清理 PR；0 误伤 `Never Cut` 模块；无明确晋升则任何规则不得阻断 | 暂停该 Goal 的周期调度或将规则降回影子 |
+| **M2（TypeScript `SDLC Capability` 统一收敛 + `loopx` 影子试点）** | 将 `loopx/capabilities/anti_entropy`、`loopx/capabilities/change_quality` 与事前查重实践收敛进统一的 TypeScript `SDLC Capability` 引擎（复用 `#11598` 运行时与 TypeScript Compiler API）；`loopx` 自身作为首个试点以**影子/只观察模式**运行（所有确定性发现为 advisory、`blocking: false`）；`change-quality` 联动退场清单；`canary premerge` 接入次级 87 模块棘轮（M0 基线：88）与退役防回流，作为 advisory 影子发现；`steward-supervision.ts` `reviewTask` 接入 `anti-entropy inspect`（advisory）并冻结 `calli.sock` RPC 白名单 | M1 稳定且 M0 实证完整（M0 无未结证据项；其暴露的 TS 保守阻断阻塞项由 M2 的 TypeScript Compiler API 升级解决） | `loopx` 上记录影子遥测；`js_reference.py` 升级为 TypeScript Compiler API；第 12 节可复现脚本在 `loopx` 试点工作集上产出非最终试点影子基线（仅 advisory、`blocking: false`；不是 M3 盲测基线，也不授予任何晋升） | 置清单开关关闭影子检查/钩子 |
+| **M3（独立盲测、晋升评审与原生 Governance `Loop` 试运行）** | 与维护者共同拍板第 12.4 节维护者拍板清单；在维护者批准样本上以影子模式执行第 12 节盲测，产出最终盲测基线/报告；仅在盲测阈值获维护者批准时逐条将规则从影子晋升为强制检查；上线 `anti-entropy-governance` 标准 Goal，按周输出存量体检报告、到期自动起草 Delete-First PR、双周沉淀 1–2 条 `pr-review` 高频规则进确定性门禁（先进入影子） | M2 影子试点遥测与非最终试点影子基线已就绪；第 12.4 节维护者拍板清单已全部决策（获批样本、独立裁定小组、阈值、执行授权） | 记录盲测报告决策（最终基线可追溯至获批样本与固定配置哈希）；连续 2 周期产出有效清理 PR；0 误伤 `Never Cut` 模块；无逐规则明确晋升则任何规则不得阻断 | 暂停该 Goal 的周期调度或将规则降回影子 |
 
 ## 12. 独立盲测验证方案（Independent Blind-Test Protocol）
 
@@ -311,17 +311,17 @@ flowchart LR
 - **脚本**：一份固定、受版本控制的脚本（建议路径 `scripts/anti-entropy-blind-test.py`，M2 时确认；须提交且可在干净检出中运行）。接受 `--sample-file`、`--config`（`architecture-boundaries.yaml`、`retirement-registry.yaml`、`module-ratchet-baseline.json` 的路径与哈希）、`--mode shadow`、`--output-dir` 以及引擎版本/commit。
 - **可复现性**：确定性只读执行（不写仓库、不写 GitHub）；稳定排序与规范化 JSON，使重跑产生完全一致的发现；单个 PR 的工作区缺失/二进制缺失/超时记录为错误或 `not measured`，绝不静默丢样本；逐 PR 隔离，单个失败不中止样本。
 - **样本清单**：获批样本文件列出仓库、PR 编号、固定 base SHA、固定 head SHA、merge SHA，以及可选的独立留出标签文件（与引擎配置分开保存）。PR 元数据须**分别**记录全 PR 与逐目录 diff 统计（例如 `#11557` 全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`），绝不混用口径。
-- **基线输出**：`report.json` + `report.md`，包含样本清单哈希、配置/边界清单哈希、引擎版本、逐 PR diff 统计（全 PR 与目录级）、逐发现规则码、严重度、文件/行号证据、盲裁定标签（由盲审小组填写）、指标聚合（median/P95）与原始耗时。获批样本上的影子基线以带日期账本条目记录在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下（本 RFC 仅保留指针；附录之前不得出现带日期标题）。原始日志留在仓库之外，仅保留公开安全聚合。
+- **基线输出**：`report.json` + `report.md`，包含样本清单哈希、配置/边界清单哈希、引擎版本、逐 PR diff 统计（全 PR 与目录级）、逐发现规则码、严重度、文件/行号证据、盲裁定标签（由盲审小组填写）、指标聚合（median/P95）与原始耗时。在 M2 阶段，可复现脚本仅在 `loopx` 试点工作集上产出**非最终试点影子基线**（advisory 遥测；绝不作为晋升证据）。**最终盲测基线/报告**仅在 M3 阶段、第 12.4 节维护者拍板清单拍板后，在维护者批准的样本上产出，并以带日期账本条目记录在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下（本 RFC 仅保留指针；附录之前不得出现带日期标题）。原始日志留在仓库之外，仅保留公开安全聚合。
 
 ### 12.4 维护者拍板清单（Maintainer Decision Checklist）
 
-本 RFC **不**单方面挑选最终 PR 样本清单，**不**设定最终晋升阈值，也**未**执行盲测。以下每一项均由维护者拍板，任何执行均需单独授权：
+本 RFC **不**单方面挑选最终 PR 样本清单，**不**设定最终晋升阈值，也**未**执行盲测。以下每一项均在 M2 → M3 门禁由维护者拍板（M2 的非最终试点影子基线不要求先完成这些项），任何执行均需单独授权：
 
 - [ ] 最终 PR 样本清单与留出划分（来源仓库、数量、时间窗口、纳入/排除规则）。
 - [ ] Ground truth 标注 owner、盲裁定小组、利益冲突隔离与平局处理流程。
 - [ ] 各指标晋升阈值（误报率、漏报率、额外 Token 开销、评审耗时、实际避免返工），按规则/类别及观察窗口；以及任何 TypeScript 确定性检查是否可成为阻断项。
 - [ ] `loopx` 上晋升评审前的影子试点时长、遥测留存与隐私/公开安全评审。
-- [ ] 盲测运行的授权执行人/owner、预算与时间，以及公开安全报告存放位置。
+- [ ] 盲测运行的授权执行人/owner、预算与时间，以及 M3 公开安全最终报告存放位置。
 - [ ] 统一 `SDLC Capability` 在 `loopx/capabilities/` 中的标识符、包放置与归属是否批准（本 RFC 只提议收敛，不交付能力 id）。
 
 **候选选样维度（仅供讨论的建议，不是最终清单）：**
@@ -345,7 +345,7 @@ flowchart LR
    - **建议**：试点期间保持 advisory（C）；仅在完成第 12 节盲测并获维护者明确晋升后再评估 (A)。
 2. **OD-2（M0 实证已收敛）：`js_reference.py` 手写词法解析器是否需要升级为原生 TypeScript Compiler API**
    - **Owner**：Anti-Entropy Owner
-   - **M0 实测证据**：在真实 `steward-*.ts`（11,732L）上，`steward-inbox.ts` 与 `steward-reply-recovery.ts` 的计算属性解构产生 17 样本保守阻断观察（`0/17` 通过；`17/17` 保守 `AE004` 阻断），远超 `>= 5%` 参考阈值。由于这是 17 样本沙箱观察，它不能确立总体误报率。
+   - **M0 实测证据**：在真实 `steward-*.ts`（M0 基线 `f697d09e90`：7 个兄弟文件合计 11,732L；当前：7 文件 11,526L）上，`steward-inbox.ts` 与 `steward-reply-recovery.ts` 的计算属性解构产生 17 样本保守阻断观察（`0/17` 通过；`17/17` 保守 `AE004` 阻断），远超 `>= 5%` 参考阈值。由于这是 17 样本沙箱观察，它不能确立总体误报率。
    - **建议结论**：**明确采纳选项 (B)**——在 M2 复用 `#11598` 已合入的 TS 扩展工作池接入原生 TypeScript Compiler API，作为可信 TS 分析的前置；TS 确定性检查在独立验证前保持实验/影子态。
 3. **OD-3：`docs/architecture/rfcs/` 活跃数量是否设立硬上限（借鉴 `loopx-workflow` Active ≤ 12）**
    - **Owner**：Core Maintainers
@@ -358,11 +358,11 @@ flowchart LR
 5. **OD-5：独立盲测 PR 样本清单与晋升阈值**
    - **Owner**：Core Maintainers
    - **选项**：完全由第 12.4 节维护者拍板清单决定；本 RFC 刻意不定最终清单与阈值。
-   - **建议**：M2 影子基线就绪后，维护者依据第 12.4 节候选维度选样并定阈值，且单独授权盲测执行。
+   - **建议**：在 M2 试点影子遥测与非最终试点基线就绪后，维护者在 M2 → M3 门禁依据第 12.4 节候选维度选定最终样本与阈值，且单独授权 M3 盲测执行。
 
 ## Appendix A: Execution ledger (non-normative)
 
-- **2026-12-20（M0 离线实证切片）**：在 `loopx-project/loopx @ f697d09e90` 上只读运行 `EXP-01`–`EXP-04`，验证 Python AST 0% 误报（`0/9`）、L0 88 模块棘轮 4.79 ms 命中 `live_decision.py` 656L 越线、`loopx anti-entropy inspect` CLI 暖 P95 374.76 ms，并观察到 `js_reference.py` 在 17 个抽样 TS 符号上的计算属性解构 `AE004` 保守阻断（`0/17` 通过；`17/17` 阻断）。同时记录 `#11557` 口径拆分（全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`）、已合入 `#11639` 数据（`101 文件, +9,618/-5,805`）、`#11602` 重写（最终合并 `26 文件, +411/-175`）与 `#11598` TypeScript 能力/Provider 运行时。正式合入后按 M1–M3 在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下持续记录。
+- **2026-12-20（M0 离线实证切片）**：在 `loopx-project/loopx @ f697d09e90` 上只读运行 `EXP-01`–`EXP-04`，验证 Python AST 0% 误报（`0/9`）、M0 88 模块棘轮 4.79 ms 命中 `live_decision.py` 656L 越线、`loopx anti-entropy inspect` CLI 暖 P95 374.76 ms，并观察到 `js_reference.py` 在 17 个抽样 TS 符号上的计算属性解构 `AE004` 保守阻断（`0/17` 通过；`17/17` 阻断）。同时记录 `#11557` 口径拆分（全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`）、已合入 `#11639` 数据（`101 文件, +9,618/-5,805`）、`#11602` 重写（最终合并 `26 文件, +411/-175`）与 `#11598` TypeScript 能力/Provider 运行时。正式合入后按 M1–M3 在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下持续记录。
 
 ## Appendix B: Decision log
 
@@ -384,7 +384,7 @@ flowchart LR
 | E2 | `#11639` 统一共享 Lark 实现，删除 12 个旧 Python 模块，`loopx/extensions/lark` 净减 `-3,016` 行 Python | `loopx-project/loopx` PR `#11639`（合入 `2026-12-20T10:29:39Z`） | GitHub PR 元数据与 merge commit `e64dbd3366` 的 `git diff` | **已核验**：`101 文件, +9,618/-5,805`（净增 `+3,813`）；`loopx/extensions/lark` 37 文件 `+785/-3,799`（净减 `-3,016` 行 Python）；删除 12 个 Python 模块；新建共享 `packages/loopx-lark` | 公开仓库 PR 元数据 |
 | E3 | `#11557` 叠加影子逻辑通过 `canary premerge`；全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`；`#11638` 随后合入 | `loopx-project/loopx` PR `#11557` / `#11638` | GitHub PR 元数据与文件级口径计算 | **已核验**：`#11557` CLOSED，`19 文件, +991/-86`（全 PR 净增 `+905`）；`native_chat` 子集 5 文件 `+308/-31`（目录净增 `+277`）；`#11638` 合入 `2026-12-20T05:27:35Z`，`33 文件, +2,299/-973`，`native_chat` 子集 7 文件 `+370/-881` | 公开仓库 PR 元数据 |
 | E4 | `#11438` 合入 104 分钟后被 `#11632` 全量 Revert | `loopx-project/loopx` PR `#11438` / `#11632` | GitHub PR `#11438`（`mergedAt 12:50:02Z`）与 `#11632`（`mergedAt 14:34:50Z`） | **已核验**（`+2,260/-327`, 23 文件 → reverted） | 公开仓库 PR 元数据 |
-| E5 | Workbench TS 管家共 8 文件 12,585L 绕过 Core；`#11625` 删 `steward-main-wake.ts` `-853L` 后仍留 7 文件 11,732L | `f697d09e90` + PR `#11625` | 本地行数统计 `steward-*.ts` + GitHub PR 元数据 | **已核验**（`12,585L`，删 `steward-main-wake.ts` `-853L` 后 `11,732L`；`#11625` `16 文件, +1,375/-4,601`） | 仅统计源码结构与公开 PR |
+| E5 | Workbench TS 管家 M0 基线共 8 文件 12,585L 绕过 Core；`#11625` 删 `steward-main-wake.ts` `-853L` 后该提交上留 7 文件 11,732L，当前 post-`#11625` 基线为 7 文件 11,526L（87 个现存热点模块：7 管家 + 79 `native_chat` + `live_decision.py`） | `f697d09e90` + PR `#11625` + 当前树 | 本地行数统计 `steward-*.ts` + GitHub PR 元数据 | **已核验**（M0 基线 `f697d09e90`：8 文件 `12,585L`；`#11625` 删 `steward-main-wake.ts` `-853L` 后：7 文件 `11,732L`；当前 post-`#11625` 树：7 文件 `11,526L`，87 个现存模块；`#11625` `16 文件, +1,375/-4,601`） | 仅统计源码结构与公开 PR |
 | E6 | `loopx-workflow` 5 层全生命周期约束实测净降 `-21.0%` 且护栏 `498L <= 500L` | `JustinIanAI/loopx-workflow` PR `#207`, `#212`, `#216`, `#217`, `#223`, `#224` | GitHub PR metadata & validation matrices | **已核验**（`32,457L → 25,643L`, 诚实停在中期 Gate） | 公开仓库历史实证 |
 | E7 | 双语言 TypeScript 能力/Provider 运行时合入 | `loopx-project/loopx` PR `#11598`（合入 `2026-12-19T16:16:00Z`） | `loopx/extensions/ts_extension_host.ts`、`loopx/extensions/manifest.py`、`docs/reference/extensions.md`；GitHub PR 元数据 | **已核验**：`ts_module` 入口、TypeScript hook factory/展示校验器运行在与 Core `effect_runtime` 隔离的池化 Node.js worker 上；`15 文件, +1,445/-65` | 公开仓库源码与 PR 元数据 |
 
@@ -393,7 +393,7 @@ flowchart LR
 | Evidence id | 实验目标 | 执行基线与样本 | 实测结果 | 验收判定 |
 | :--- | :--- | :--- | :--- | :--- |
 | **EXP-01** | 实测 `anti-entropy verify` 在真实 Python + TS 退场沙箱上的检出与误报率 | `f697d09e90` 只读临时沙箱：Case A (`extensions/lark/` 4 文件 8 符号)、Case B (`native_chat/antigravity_activity.py` 1 符号)、Case C (`steward-escalation.ts` 5 符号)、Case D (`steward-main-wake.ts` 12 符号扫 7 兄弟文件 11,732L) | **Python AST**：`9/9` 通过，**`0.0%` 误报**（Case A `26.82 ms`、Case B `5.05 ms`）；**TS `js_reference.py`**：17 符号沙箱观察——`0/17` 通过，**`17/17` 保守 `AE004` 阻断**（Case C `17.64 ms` 卡在 `steward-reply-recovery.ts`，Case D `352.84–411.13 ms` 卡在 `steward-inbox.ts`，均因计算属性解构无法解析）；不是生产合入前拦截率 | **Python PASS / TS 暴露 M2 前置项**（直接收敛 OD-2 采纳 TS Compiler API；TS 保持实验/影子） |
-| **EXP-02** | 实测 L0 逐模块棘轮 + 三档规则对 4 个抽样坏 PR 的拦截率与耗时 | 88 热点模块基线（8 `steward-*.ts` + 79 `native_chat/*.py` + `live_decision.py` 650L 红线），20 次重复扫全量 + 4 PR 离线规则重放 | 88 模块扫描 **P50 `4.69 ms` / P95 `4.79 ms`**；现场命中 1 个真实超限文件：`live_decision.py` **`656L > 650L` (`+6L`)**；4 个抽样 PR 离线规则重放命中：**Tier 1 `0/4` vs Tier 2 `4/4` vs Tier 3 `4/4`**（小样本离线重放，非生产合入前拦截率） | **PASS**（延迟远低于 `3,000 ms`，精准复现 `#11600` 漂移；棘轮保持次级与影子） |
+| **EXP-02** | 实测 L0 逐模块棘轮 + 三档规则对 4 个抽样坏 PR 的拦截率与耗时 | M0 88 热点模块基线（`f697d09e90`：8 `steward-*.ts` + 79 `native_chat/*.py` + `live_decision.py` 650L 红线；当前 post-`#11625` 基线：87 个现存模块），20 次重复扫全量 + 4 PR 离线规则重放 | M0 88 模块扫描 **P50 `4.69 ms` / P95 `4.79 ms`**；现场命中 1 个真实超限文件：`live_decision.py` **`656L > 650L` (`+6L`)**；4 个抽样 PR 离线规则重放命中：**Tier 1 `0/4` vs Tier 2 `4/4` vs Tier 3 `4/4`**（小样本离线重放，非生产合入前拦截率） | **PASS**（延迟远低于 `3,000 ms`，精准复现 `#11600` 漂移；棘轮保持次级与影子） |
 | **EXP-03** | 实测官方 `compare_arms.py` + 真实 TS `steward-main-wake.ts` 三臂沙箱对照 | `python3 examples/anti_entropy/compare_arms.py` + `steward-main-wake.ts`（853L）单文件三臂对照 | 官方脚本 `rc=0`，耗时 **`273.18 ms`**，三臂结果 `['rejected', 'rejected', 'passed']`；真实 TS 三臂：Arm 1 保留旧文件（`rejected`, `+2L`, `AE001+AE004`, `27.79 ms`）、Arm 2 僵尸桩+注释（`rejected`, `-848L`, `AE001+AE002+AE003`, `7.83 ms`）、Arm 3 干净 `/dev/null` 删除（`passed`, **`-853L`**, `0` findings, `8.16 ms`） | **PASS**（证明无计算属性解构时三臂语义精确） |
 | **EXP-04** | 实测 Workbench `reviewTask` 子进程调用 `loopx anti-entropy inspect` 的时延、降级与 RFC 存量扫描 | `loopx.entrypoint:main anti-entropy inspect --format json`（8 次运行，工作区为 12,585L `steward-*.ts`）+ 缺失二进制降级 + `docs/architecture/rfcs/` 全量扫描 | CLI 子进程冷启动 **`1,962.05 ms`**，暖启动 **P50 `353.40 ms` / P95 `374.76 ms`**（`rc=0`, `verdict=passed`）；缺失二进制零异常 fail-open 验证通过；基线 RFC 存量共 **126** 篇（65 EN / 61 ZH），`STATUS.md` 62 Accepted / 2 Superseded / 1 Retired，`README.md` 20 Proposal only + 4 Design/Deferred，合计 **27 篇**未落地或历史 RFC | **PASS**（暖 P95 远低于 `1,500 ms` 目标，降级安全） |
 
@@ -412,7 +412,7 @@ flowchart LR
 
 1. **体量门禁不等于架构去重门禁**：原 `#11602` 候选（`del/add=35.1%`）与 `#11557`（全 PR 净增 `+905`，`native_chat` 目录净增 `+277`）均绕过了纯体量门禁，证明必须引入“语义架构评审 + 项目可配置边界 + 逐模块棘轮”；测量口径也必须区分全 PR 与目录级数字。
 2. **架构为主、LOC 为辅**：`#11639` 净增 LOC（`+3,813`）大于原 `#11602` 候选（`+3,650`），却通过合并与删除实现收敛；仅看 LOC 的门禁会同时误判两者。
-3. **治理必须覆盖所有执行旁路**：若只守 Core `change-quality`，Workbench 侧 12,585 行非 Goal 督工栈会成为永久盲区；用极薄只读 CLI 钩子（暖 P95 `374.76 ms`）共享同一确定性 Oracle，是成本最低的补洞方式。
-4. **不跑真实代码库实验就会踩隐形地雷**：M0 实跑前，TS 词法器在单文件玩具用例（EXP-03）上表现完美；一放到真实 11,732L `steward-*.ts` 上就暴露了计算属性解构触发 `17/17` 保守 `AE004` 阻断的问题，直接避免了贸然在主干开启 TS 阻断的事故。
+3. **治理必须覆盖所有执行旁路**：若只守 Core `change-quality`，Workbench 侧 12,585 行的 M0 基线非 Goal 督工栈（当前 post-`#11625` 基线 11,526L）会成为永久盲区；用极薄只读 CLI 钩子（暖 P95 `374.76 ms`）共享同一确定性 Oracle，是成本最低的补洞方式。
+4. **不跑真实代码库实验就会踩隐形地雷**：M0 实跑前，TS 词法器在单文件玩具用例（EXP-03）上表现完美；一放到真实 11,732L `steward-*.ts`（M0 基线兄弟文件）上就暴露了计算属性解构触发 `17/17` 保守 `AE004` 阻断的问题，直接避免了贸然在主干开启 TS 阻断的事故。
 5. **小样本观察不是比率**：17 样本沙箱保守阻断是修复前置项的证据，不是生产误报率或拦截率；晋升必须走第 12 节盲测协议。
 6. **护栏自身必须有预算上限**：`loopx-workflow` Wave 0 将全部护栏代码压在 `498L <= 500L` 的经验必须继承，防止反熵增系统自身演变成最难维护的巨石模块；且治理目标绝不可通过削减测试、移除安全检查或弱化权限/访问约束来达成。
