@@ -152,6 +152,38 @@ def test_fixture_offline_detects_dirty_tree_forbidden_note_path_and_version_mism
         run_preflight(repo_root=repo, selected_surfaces=("core",))
 
 
+@pytest.fixture(scope="module")
+def published_repo(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    # Only the readers share a checkout. Tests that edit notes or metadata create their own.
+    return _create_fixture_repo(tmp_path_factory.mktemp("published"))
+
+
+def _published_release(_repo: str, tag: str) -> dict[str, Any]:
+    published = {"available": True, "exists": True, "is_draft": False}
+    if tag == "v2.4.0":
+        return {
+            **published,
+            "body": "## Release Decision\nGuide: https://my.feishu.cn/docx/FixtureDoc123\n\n### 升级决策\n验证完成。\n",
+            "asset_names": [
+                "DESKTOP-SHA256SUMS",
+                "LoopX.app.tar.gz",
+                "LoopX.app.tar.gz.sig",
+                "LoopX.app.zip",
+                "LoopX_2.4.0_aarch64.dmg",
+                "LoopX_2.4.0_x64-setup.exe",
+                "LoopX_2.4.0_x64_en-US.msi",
+                "SHA256SUMS",
+                "desktop-updater.json",
+                "loopx-2.4.0-py3-none-any.whl",
+                "loopx-2.4.0.tar.gz",
+            ],
+        }
+    if tag == "desktop-stable":
+        return {**published, "asset_names": ["desktop-updater.json"]}
+    assert tag == "dsh-loopx-plugin-v0.1.1-beta.7"
+    return {**published, "asset_names": ["dsh-loopx-plugin-0.1.1-beta.7.tgz"]}
+
+
 @pytest.mark.parametrize(
     ("npm_status", "npm_payload", "expected_state", "expected_code", "expected_published"),
     [
@@ -177,7 +209,7 @@ def test_fixture_offline_detects_dirty_tree_forbidden_note_path_and_version_mism
     ],
 )
 def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
-    tmp_path: Path,
+    published_repo: Path,
     npm_status: int,
     npm_payload: dict[str, Any],
     expected_state: str,
@@ -186,46 +218,14 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
 ) -> None:
     mod = runpy.run_path(str(SCRIPT_PATH))
     run_preflight = mod["run_preflight"]
-    repo = _create_fixture_repo(tmp_path)
 
     expected_dsh_tarball = "https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.7/dsh-loopx-plugin-0.1.1-beta.7.tgz"
 
+    reads: list[str] = []
+
     def fake_gh_release(_gh_repo: str, tag: str) -> dict[str, Any]:
-        if tag == "v2.4.0":
-            return {
-                "available": True,
-                "exists": True,
-                "is_draft": False,
-                "body": "## Release Decision\nGuide: https://my.feishu.cn/docx/FixtureDoc123\n\n### 升级决策\n验证完成。\n",
-                "asset_names": [
-                    "DESKTOP-SHA256SUMS",
-                    "LoopX.app.tar.gz",
-                    "LoopX.app.tar.gz.sig",
-                    "LoopX.app.zip",
-                    "LoopX_2.4.0_aarch64.dmg",
-                    "LoopX_2.4.0_x64-setup.exe",
-                    "LoopX_2.4.0_x64_en-US.msi",
-                    "SHA256SUMS",
-                    "desktop-updater.json",
-                    "loopx-2.4.0-py3-none-any.whl",
-                    "loopx-2.4.0.tar.gz",
-                ],
-            }
-        if tag == "desktop-stable":
-            return {
-                "available": True,
-                "exists": True,
-                "is_draft": False,
-                "asset_names": ["desktop-updater.json"],
-            }
-        if tag == "dsh-loopx-plugin-v0.1.1-beta.7":
-            return {
-                "available": True,
-                "exists": True,
-                "is_draft": False,
-                "asset_names": ["dsh-loopx-plugin-0.1.1-beta.7.tgz"],
-            }
-        return {"available": True, "exists": False, "asset_names": []}
+        reads.append(tag)
+        return _published_release(_gh_repo, tag)
 
     def fake_http(url: str) -> tuple[int | None, str, str | None]:
         if "pypi.org/pypi/loopx/json" in url:
@@ -248,13 +248,14 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
         return 404, "", "HTTP 404"
 
     result = run_preflight(
-        repo_root=repo,
+        repo_root=published_repo,
         selected_surfaces=("core", "desktop", "dsh", "notes"),
         online=True,
         require_published=True,
         http_get=fake_http,
         gh_release=fake_gh_release,
     )
+    assert sorted(reads) == ["desktop-stable", "dsh-loopx-plugin-v0.1.1-beta.7", "v2.4.0"]
     assert result["surfaces"]["dsh"]["online"]["npm"]["state"] == expected_state
     assert result["surfaces"]["dsh"]["published_ok"] is expected_published
     assert result["surfaces"]["desktop"]["online"]["updater_feed_version"] == "2.4.0"
@@ -271,6 +272,43 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
                 item["action"] for item in result["remediations"] if item["code"] == "npm_bootstrap_required"
             )
             assert "Allow npm publish" in bootstrap_msg
+
+
+def test_release_readback_never_combines_two_partial_publications(published_repo: Path) -> None:
+    run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+    overrides: list[dict[str, Any]] = [{"body": ""}, {"asset_names": []}, {}]
+
+    def changing_release(_repo: str, tag: str) -> dict[str, Any]:
+        return {**_published_release(_repo, tag), **overrides.pop(0)}
+
+    for core, guide in ((True, False), (False, True), (True, True)):
+        result = run(
+            repo_root=published_repo, selected_surfaces=("core", "notes"), online=True, require_published=True,
+            gh_release=changing_release, http_get=lambda url: (200, '{"releases":{"2.4.0":[{}]}}', None),
+        )
+        assert result["ok"] is (core and guide)
+        assert result["surfaces"]["core"]["published_ok"] is core
+        assert result["surfaces"]["notes"]["published_ok"] is guide
+
+
+def test_unreachable_endpoints_do_not_recommend_republishing(published_repo: Path) -> None:
+    run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+
+    def offline(_repo: str, tag: str) -> dict[str, Any]:
+        return {"available": True, "exists": False, "error": "timeout"}
+
+    for release in (_published_release, offline):
+        result = run(
+            repo_root=published_repo, selected_surfaces=("core", "desktop", "dsh", "notes"),
+            online=True, require_published=True, gh_release=release, http_get=lambda url: (None, "", "timeout"),
+        )
+        assert result["ok"] is result["published_complete"] is False
+        assert result["ready_for_local_qualification"] is True
+        failed = {"core", "desktop", "dsh"}
+        if release is offline:
+            failed.add("notes")
+        assert {r["surface"] for r in result["remediations"]} == failed
+        assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
 
 
 def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(
@@ -295,26 +333,10 @@ def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(
     )
 
     def stale_gh(_gh_repo: str, tag: str) -> dict[str, Any]:
+        release = _published_release(_gh_repo, tag)
         if tag == "v2.4.0":
-            return {
-                "available": True,
-                "exists": True,
-                "is_draft": False,
-                "body": "## Release Decision\n\n### 升级决策\nMissing feishu link.\n",
-                "asset_names": [
-                    "DESKTOP-SHA256SUMS",
-                    "LoopX.app.tar.gz",
-                    "LoopX.app.tar.gz.sig",
-                    "LoopX.app.zip",
-                    "LoopX_2.4.0_aarch64.dmg",
-                    "LoopX_2.4.0_x64-setup.exe",
-                    "LoopX_2.4.0_x64_en-US.msi",
-                    "desktop-updater.json",
-                ],
-            }
-        if tag == "desktop-stable":
-            return {"available": True, "exists": True, "is_draft": False, "asset_names": ["desktop-updater.json"]}
-        return {"available": True, "exists": False, "asset_names": []}
+            release["body"] = "## Release Decision\n\n### 升级决策\nMissing feishu link.\n"
+        return release
 
     def stale_http(url: str) -> tuple[int | None, str, str | None]:
         if "desktop-updater.json" in url:

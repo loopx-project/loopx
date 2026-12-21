@@ -650,13 +650,20 @@ serially:
 
 ### Stage 0: Fast Upfront Preflight (`< 5s`)
 
-Run one static & online inventory command before starting long qualification
-runs so version skew, missing signing secrets, or npm bootstrap prerequisites
-surface immediately:
+The five-second target covers local inventory. Before long qualification runs,
+include the online checks for version drift, desktop configuration and npm
+bootstrap requirements. Allow additional time for network requests.
 
 ```bash
 uv run --extra test python scripts/release_multi_surface_preflight.py --online
 ```
+
+Each invocation reads a GitHub release once per repository and tag. The Core
+packages, desktop installers and bilingual notes must coexist in that response.
+If a source is unavailable, check access and rerun the command. Pass
+`--keep-proxy` when the network requires the configured proxy. A timeout cannot
+establish that an asset is missing. Always run the required online check again
+before promotion.
 
 Before paid calls or long suites, scan the clean candidate with a fresh local
 runtime. Stop on errors, including credential-shaped test literals. Keep this
@@ -770,7 +777,7 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 
 完整发布协同 **Core CLI / PyPI 与 `stable` 分支**、**Desktop 应用与签名热更新**、**`dsh-loopx-plugin`（GitHub Release + npm + `awesome-dsh-plugin`）** 及 **双语 Release Notes 与个人飞书使用指南**，按 5 个阶段并行推进：
 
-1. **阶段 0（5 秒前置巡检）：** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，在耗时资格化前暴露版本漂移、桌面配置缺失或 npm 首包前置门禁。
+1. **阶段 0（前置巡检）** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，核对版本、桌面配置和 npm 首包要求。5 秒是本地检查目标，联网耗时另计。每次执行按仓库和标签读取一次发布记录，安装包和说明必须同时存在。超时先核对连接再重查，依赖代理时加 `--keep-proxy`。推广前重新做线上验收。
 2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`）全链路，以及 `qualify_release_commit.py` 的私仓 VerifyTree 全包验证与单波分片 pytest。按下文固定私仓提交，将九项回执汇总至 `loopx canary release-qualification`。
 3. **阶段 2（触发发布构建）** 推送核心版本标签后，发布对应的 GitHub Release。三个构建与更新工作流由 `release.published` 触发，单推标签不会启动构建。DSH 插件有变动时，单独发布插件版本并手动触发 `dsh-plugin-publish.yml`。构建期间并行准备个人飞书指南与插件目录更新。
 4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。

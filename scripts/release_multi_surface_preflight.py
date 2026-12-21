@@ -20,6 +20,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -111,6 +112,15 @@ def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
         "body": str(payload.get("body") or ""),
         "asset_names": sorted(a["name"] for a in assets if isinstance(a.get("name"), str)),
         "assets": assets,
+    }
+
+
+def _unavailable(surface: str, source: str) -> dict[str, str]:
+    return {
+        "surface": surface,
+        "code": "release_readback_unavailable",
+        "action": f"Check access to {source} and retry the read before changing the release. "
+        "Use --keep-proxy if your network requires the configured proxy.",
     }
 
 
@@ -224,7 +234,9 @@ def _check_core(
             },
         }
         surface["published_ok"] = github_release_ok and pypi_has_version
-        if not github_release_ok:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("core", f"GitHub release {expected_tag}"))
+        elif not github_release_ok:
             remediations.append(
                 {
                     "surface": "core",
@@ -232,7 +244,9 @@ def _check_core(
                     "action": f"Publish non-draft tag {expected_tag} via release-artifacts.yml with wheel, sdist, and SHA256SUMS.",
                 }
             )
-        if not pypi_has_version:
+        if code not in (200, 404) or (code == 200 and (err or not body)):
+            remediations.append(_unavailable("core", "PyPI"))
+        elif not pypi_has_version:
             remediations.append(
                 {
                     "surface": "core",
@@ -361,7 +375,9 @@ def _check_desktop(
             and checksum_present
             and updater_feed_ok
         )
-        if missing_assets or not checksum_present:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("desktop", f"GitHub release {expected_tag}"))
+        elif missing_assets or not checksum_present:
             remediations.append(
                 {
                     "surface": "desktop",
@@ -369,7 +385,9 @@ def _check_desktop(
                     "action": f"Dispatch desktop-release-artifacts.yml for tag {expected_tag} (missing: {missing_assets}).",
                 }
             )
-        if not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty:
+        if updater_info.get("error") or feed_code not in (200, 404):
+            remediations.append(_unavailable("desktop", "the desktop-stable release and updater feed"))
+        elif not gh_info.get("error") and (not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty):
             remediations.append(
                 {
                     "surface": "desktop",
@@ -377,7 +395,7 @@ def _check_desktop(
                     "action": "Verify desktop-updater.yml published desktop-updater.json under desktop-stable and LoopX.app.tar.gz(.sig) + desktop-updater.json under the versioned release tag.",
                 }
             )
-        elif feed_version != core_version:
+        elif feed_code == 200 and feed_platforms_non_empty and feed_version != core_version:
             remediations.append(
                 {
                     "surface": "desktop",
@@ -513,7 +531,9 @@ def _check_dsh(
         }
         surface["published_ok"] = gh_tarball_ok and npm_state == "published" and catalog_ok
 
-        if not gh_tarball_ok:
+        if gh_info.get("error"):
+            remediations.append(_unavailable("dsh", f"GitHub release {expected_tag}"))
+        elif not gh_tarball_ok:
             remediations.append(
                 {
                     "surface": "dsh",
@@ -521,7 +541,9 @@ def _check_dsh(
                     "action": f"Publish GitHub Release {expected_tag} with {expected_tarball_name}.",
                 }
             )
-        if npm_state == "bootstrap_required":
+        if npm_state == "error":
+            remediations.append(_unavailable("dsh", "npm"))
+        elif npm_state == "bootstrap_required":
             remediations.append(
                 {
                     "surface": "dsh",
@@ -545,7 +567,9 @@ def _check_dsh(
                     ),
                 }
             )
-        if not catalog_ok:
+        if cat_code not in (200, 404):
+            remediations.append(_unavailable("dsh", "the plugin catalog"))
+        elif not catalog_ok:
             remediations.append(
                 {
                     "surface": "dsh",
@@ -656,7 +680,9 @@ def _check_notes(
                     "action": "Publish the companion Personal Feishu Release Guide and link its URL in bilingual sections.",
                 }
             )
-        if not (release_exists and release_bilingual and not release_boundary_hits and (not feishu_present or release_links_feishu)):
+        if gh_info.get("error"):
+            remediations.append(_unavailable("notes", f"GitHub release {expected_tag}"))
+        elif not (release_exists and release_bilingual and not release_boundary_hits and (not feishu_present or release_links_feishu)):
             remediations.append(
                 {
                     "surface": "notes",
@@ -679,6 +705,9 @@ def run_preflight(
     http_get: Callable[[str], tuple[int | None, str, str | None]] = _http_get_text,
     gh_release: Callable[[str, str], dict[str, Any]] = _gh_release_view,
 ) -> dict[str, Any]:
+    # The installers, Python packages and notes must coexist on the same release.
+    # Cache failures too. A separate invocation always starts with a fresh read.
+    gh_release = cache(gh_release)
     core_meta = _load_core_metadata(repo_root)
     surfaces: dict[str, Any] = {}
     remediations: list[dict[str, str]] = []
