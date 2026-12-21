@@ -1148,3 +1148,80 @@ def test_launch_quota_snapshot_reloads_only_typed_conflicts(tmp_path, monkeypatc
         with pytest.raises(ValueError if fault == "untyped" else StaleCanonicalQuotaSourceError):
             inspect()
     assert decisions == ([(1, "work")] if fault == "untyped" else [(1, "work"), (2, "work")])
+
+
+def test_advance_idle_session_submits_unbound_advancement_choice_without_selected_todo(
+    steward, tmp_path, monkeypatch,
+):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from test_managed_displaced_progress import _add_sibling
+
+    service, session, owner, first_todo, _, _ = managed_fixture(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    sid, agent = session["session_id"], owner["agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    second_todo = _add_sibling(runtime, actor)
+
+    def unbound_guard(*args, **kwargs):
+        return {
+            "ok": True,
+            "should_run": True,
+            "effective_action": "normal_run",
+            "agent_todo_summary": {"open_count": 2, "first_open_items": []},
+            "action_portfolio": {
+                "schema_version": "quota_action_portfolio_v2",
+                "selection_policy": {
+                    "decision_owner": "agent",
+                    "mode": "explicit_turn_binding",
+                    "recommendation_role": "none",
+                    "requires_explicit_turn_binding": True,
+                    "direct_delivery_before_selection": False,
+                },
+                "suggested_actions": [
+                    {"todo_id": first_todo, "priority": "P1"},
+                    {"todo_id": second_todo, "priority": "P2"},
+                ],
+            },
+        }
+
+    monkeypatch.setattr(continuation, "_should_run_guard", unbound_guard)
+    submitted: list[dict] = []
+
+    def fake_submit(session_id, **kwargs):
+        submitted.append({"session_id": session_id, **kwargs})
+        return {"turn_id": "turn-unbound-choice", "client_turn_id": kwargs["operation_id"]}, True
+
+    monkeypatch.setattr(service, "submit", fake_submit)
+    turn = continuation.advance_idle_session(service, actor)
+    assert turn is not None
+    assert len(submitted) == 1
+    choices = submitted[0].get("_advancement_choices")
+    assert isinstance(choices, dict) and set(choices) == {first_todo, second_todo}
+
+    # Fail closed when selected_todo is absent without an unbound recommendation_role=none choice.
+    monkeypatch.setattr(
+        continuation,
+        "_should_run_guard",
+        lambda *a, **kw: {
+            "ok": True,
+            "should_run": True,
+            "effective_action": "normal_run",
+            "action_portfolio": {
+                "selection_policy": {
+                    "mode": "explicit_turn_binding",
+                    "recommendation_role": "primary",
+                    "requires_explicit_turn_binding": True,
+                },
+            },
+        },
+    )
+    assert continuation.advance_idle_session(service, actor) is None
+
+    # Fail closed on monitor_due even if action_portfolio sets recommendation_role=none.
+    monkeypatch.setattr(
+        continuation,
+        "_should_run_guard",
+        lambda *a, **kw: {**unbound_guard(), "effective_action": "monitor_due"},
+    )
+    assert continuation.advance_idle_session(service, actor) is None
