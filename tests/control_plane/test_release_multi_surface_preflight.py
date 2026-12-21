@@ -291,24 +291,43 @@ def test_release_readback_never_combines_two_partial_publications(published_repo
         assert result["surfaces"]["notes"]["published_ok"] is guide
 
 
-def test_unreachable_endpoints_do_not_recommend_republishing(published_repo: Path) -> None:
+@pytest.mark.parametrize(
+    ("github_unavailable", "status", "body"),
+    [
+        (True, None, ""),
+        (False, None, ""),
+        (False, 200, "[]"),
+        (False, 200, '{"releases":["2.4.0"],"versions":[],"dist-tags":{}}'),
+        (False, 200, "<html>Sign in</html>"),
+    ],
+)
+def test_unverified_reads_do_not_recommend_republishing(
+    published_repo: Path, github_unavailable: bool, status: int | None, body: str,
+) -> None:
     run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
 
-    def offline(_repo: str, tag: str) -> dict[str, Any]:
-        return {"available": True, "exists": False, "error": "timeout"}
+    def release(repo: str, tag: str) -> dict[str, Any]:
+        if github_unavailable:
+            return {"available": True, "exists": False, "error": "timeout"}
+        return _published_release(repo, tag)
 
-    for release in (_published_release, offline):
-        result = run(
-            repo_root=published_repo, selected_surfaces=("core", "desktop", "dsh", "notes"),
-            online=True, require_published=True, gh_release=release, http_get=lambda url: (None, "", "timeout"),
-        )
-        assert result["ok"] is result["published_complete"] is False
-        assert result["ready_for_local_qualification"] is True
-        failed = {"core", "desktop", "dsh"}
-        if release is offline:
-            failed.add("notes")
-        assert {r["surface"] for r in result["remediations"]} == failed
-        assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
+    def http(url: str) -> tuple[int | None, str, str | None]:
+        if status == 200 and url.endswith("desktop-updater.json"):
+            return 200, "<html>Gateway</html>", None
+        return status, body, "timeout" if status is None else None
+
+    result = run(
+        repo_root=published_repo, selected_surfaces=("core", "desktop", "dsh", "notes"),
+        online=True, require_published=True, gh_release=release, http_get=http,
+    )
+    assert result["ok"] is result["published_complete"] is False
+    assert result["ready_for_local_qualification"] is True
+    failed = {"core", "desktop", "dsh"}
+    if github_unavailable:
+        failed.add("notes")
+    assert {name for name, s in result["surfaces"].items() if not s["published_ok"]} == failed
+    assert {r["surface"] for r in result["remediations"]} == failed
+    assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
 
 
 def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(

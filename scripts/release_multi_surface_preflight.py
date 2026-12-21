@@ -66,6 +66,13 @@ def _http_get_text(url: str, *, timeout: float = 15.0, attempts: int = 2) -> tup
     return None, "", last_err
 
 
+def _json_object(text: str, *mapping_keys: str) -> dict[str, Any]:
+    data = json.loads(text)
+    if not isinstance(data, dict) or any(not isinstance(data.get(key), dict) for key in mapping_keys):
+        raise ValueError("unexpected metadata structure")
+    return data
+
+
 def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
     if not shutil.which("gh"):
         return {"available": False, "error": "gh CLI not found"}
@@ -91,8 +98,10 @@ def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
             "error": (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}",
         }
     try:
-        payload = json.loads(proc.stdout)
-    except json.JSONDecodeError as exc:
+        payload = _json_object(proc.stdout)
+        if payload.get("tagName") != tag or not isinstance(payload.get("assets"), list):
+            raise ValueError("expected the requested release tag and an asset list")
+    except ValueError as exc:
         return {"available": True, "exists": False, "error": f"invalid gh json: {exc}"}
     assets = [
         {
@@ -214,11 +223,10 @@ def _check_core(
 
         code, body, err = http_get(f"https://pypi.org/pypi/{urllib.parse.quote(core_meta['name'])}/json")
         pypi_has_version = False
-        if code == 200 and body:
+        if code == 200:
             try:
-                pypi_data = json.loads(body)
-                pypi_has_version = version in (pypi_data.get("releases") or {})
-            except json.JSONDecodeError:
+                pypi_has_version = version in _json_object(body, "releases")["releases"]
+            except ValueError:
                 err = "invalid PyPI json"
         surface["online"] = {
             "github_release": {
@@ -244,7 +252,7 @@ def _check_core(
                     "action": f"Publish non-draft tag {expected_tag} via release-artifacts.yml with wheel, sdist, and SHA256SUMS.",
                 }
             )
-        if code not in (200, 404) or (code == 200 and (err or not body)):
+        if code not in (200, 404) or (code == 200 and err):
             remediations.append(_unavailable("core", "PyPI"))
         elif not pypi_has_version:
             remediations.append(
@@ -346,16 +354,15 @@ def _check_desktop(
         feed_code, feed_body, feed_err = http_get(feed_url)
         feed_version: str | None = None
         feed_platforms_non_empty = False
-        if feed_code == 200 and feed_body:
+        if feed_code == 200:
             try:
-                feed_payload = json.loads(feed_body)
-                if isinstance(feed_payload, dict):
-                    raw_ver = feed_payload.get("version")
-                    feed_version = str(raw_ver) if isinstance(raw_ver, str) else None
-                    platforms = feed_payload.get("platforms")
-                    feed_platforms_non_empty = isinstance(platforms, dict) and bool(platforms)
-            except json.JSONDecodeError as exc:
-                feed_err = f"invalid updater json: {exc}"
+                feed_payload = _json_object(feed_body)
+                raw_ver = feed_payload.get("version")
+                feed_version = raw_ver if isinstance(raw_ver, str) else None
+                platforms = feed_payload.get("platforms")
+                feed_platforms_non_empty = isinstance(platforms, dict) and bool(platforms)
+            except ValueError:
+                feed_err = "invalid updater json"
         updater_feed_ok = bool(
             updater_assets_present and feed_code == 200 and feed_platforms_non_empty and feed_version == core_version
         )
@@ -385,7 +392,7 @@ def _check_desktop(
                     "action": f"Dispatch desktop-release-artifacts.yml for tag {expected_tag} (missing: {missing_assets}).",
                 }
             )
-        if updater_info.get("error") or feed_code not in (200, 404):
+        if updater_info.get("error") or feed_code not in (200, 404) or (feed_code == 200 and feed_err):
             remediations.append(_unavailable("desktop", "the desktop-stable release and updater feed"))
         elif not gh_info.get("error") and (not updater_assets_present or feed_code != 200 or not feed_platforms_non_empty):
             remediations.append(
@@ -479,15 +486,18 @@ def _check_dsh(
         npm_maintainers: list[str] = []
         if npm_code == 404:
             npm_state = "bootstrap_required"
-        elif npm_code == 200 and npm_body:
+        elif npm_code == 200:
             try:
-                npm_data = json.loads(npm_body)
-                versions = list((npm_data.get("versions") or {}).keys())
-                latest_tag = (npm_data.get("dist-tags") or {}).get("latest")
+                npm_data = _json_object(npm_body, "versions", "dist-tags")
+                maintainers = npm_data.get("maintainers") or []
+                if not isinstance(maintainers, list):
+                    raise ValueError("expected a maintainer list")
+                versions = list(npm_data["versions"])
+                latest_tag = npm_data["dist-tags"].get("latest")
                 npm_has_version = version in versions
                 npm_maintainers = [
                     str(m.get("name") or m.get("username"))
-                    for m in (npm_data.get("maintainers") or [])
+                    for m in maintainers
                     if isinstance(m, dict) and (m.get("name") or m.get("username"))
                 ]
                 if versions == ["0.0.0-stage"]:
@@ -496,7 +506,7 @@ def _check_dsh(
                     npm_state = "published"
                 else:
                     npm_state = "tag_or_version_mismatch"
-            except json.JSONDecodeError:
+            except ValueError:
                 npm_err = "invalid npm json"
 
         cat_url = (
@@ -504,8 +514,13 @@ def _check_dsh(
             f"loopx-project__loopx--packages-dsh-loopx-plugin.yml"
         )
         cat_code, cat_body, cat_err = http_get(cat_url)
-        cat_match = re.search(r"^tarball:\s*(.+)$", cat_body, flags=re.MULTILINE) if cat_code == 200 else None
-        catalog_tarball = cat_match.group(1).strip() if cat_match else None
+        catalog_tarball = None
+        if cat_code == 200:
+            entries = re.findall(r"^tarball:(.*)$", cat_body, flags=re.MULTILINE)
+            if len(entries) == 1 and re.fullmatch(r"https?://\S+", entries[0].strip()):
+                catalog_tarball = entries[0].strip()
+            else:
+                cat_err = "expected a single catalog tarball URL"
         catalog_ok = catalog_tarball == expected_tarball_url
 
         surface["online"] = {
@@ -567,7 +582,7 @@ def _check_dsh(
                     ),
                 }
             )
-        if cat_code not in (200, 404):
+        if cat_code not in (200, 404) or (cat_code == 200 and cat_err):
             remediations.append(_unavailable("dsh", "the plugin catalog"))
         elif not catalog_ok:
             remediations.append(
