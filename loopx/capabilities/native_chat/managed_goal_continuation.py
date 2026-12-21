@@ -591,15 +591,17 @@ def _next_advancement(
             result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
                 final_recovery = result
-        substituted = result is None
-        if substituted:
-            key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
-            if choices and controller is not None and first is turn:
-                result = progress_after_failed_choice(
-                    controller, store, actor, choices, key, turn, following, index=index,
-                )
-            elif len(todo_ids) == 1:
-                result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
+        slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
+        substituted = False
+        if choices and controller is not None and first is turn and (
+            result is None or (max_turns is None and result.get("result_kind") == "repair_required")
+        ):
+            later = progress_after_failed_choice(controller, store, actor, choices, slot, turn, following, index=index)
+            if later:
+                result, substituted = later, True
+        elif result is None and len(todo_ids) == 1:
+            result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
+            substituted = True
         if result is None:
             # A missing earlier selection in an already advanced sequence
             # is an admission failure, not the wait of an excluded sibling.
@@ -630,7 +632,6 @@ def _next_advancement(
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
-            slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 observation = task_stop_observation(controller, session, owner, turn, result)
                 if i == len(attempts) - 1:

@@ -813,8 +813,8 @@ function changedExecutor(proof: JsonObject): boolean {
     && witnessedTransition(proof, proof.stop, proof.start);
 }
 
-/** The later receipt consumes its own slot. It cannot settle the earlier
- * attempt. Only an observed zero-debit stop permits a new bound evaluation. */
+/** A later receipt consumes its own slot. A recovered selection can return
+ * to normal admission without changing the previous attempt or its debit. */
 function directProgress(params: JsonObject): boolean {
   const {stop, start, end, upper} = params;
   if (typeof stop !== "string" || typeof start !== "string" || typeof end !== "string"
@@ -826,12 +826,22 @@ function directProgress(params: JsonObject): boolean {
       || next.replayed !== false || next.dry_run !== false) return false;
   if (!has(params, "execution")) return true; // Gap eligibility is checked by its original recovery owner.
   const previous = object(params.execution), effects = object(previous.effects);
-  if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   if (params.indexed) {
     const actor = object(params.actor);
     if (!originalScheduledExecution(next, actor) || qualifyExecution(next).status !== "committed"
         || object(object(next.receipt).lineage).todo_id !== params.todo_id) return false;
+    const proof = object(params.stop_observation);
+    if (proof.automatic === true) {
+      const todo = text(params.todo_id), selected = object(previous.agent_selection);
+      const receipt = object(previous.receipt), later = object(next.receipt);
+      return !!todo && selected.todo_id === todo && selected.host_invoked === true
+        && (interruptedSelection(previous) || (isSelectedRepair(previous) && originalScheduledExecution(previous, actor)
+          && object(receipt.lineage).todo_id === todo))
+        && selectionBinding(actor, proof, previous, todo) === true
+        && proof.turn_key !== later.turn_key && object(proof.identity).effect_id !== later.settlement_effect_id;
+    }
   }
+  if (previous.replayed !== false || effects.quota_spent !== false || effects.scheduler_acknowledged !== false) return false;
   if (previous.status === "stopped" && previous.ok === true && previous.result_kind === "wait") {
     if (params.indexed && (!originalScheduledExecution(previous, object(params.actor))
         || object(object(previous.receipt).lineage).todo_id !== params.todo_id)) return false;
@@ -852,9 +862,7 @@ function directProgress(params: JsonObject): boolean {
 
 // A fresh, separately admitted task can reconcile its predecessor. This
 // neither retries the old invocation nor makes its receipt count as progress.
-function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
-    result: JsonObject, todo: string): JsonObject {
-  const held = {exclude_todo_id: todo};
+function selectionBinding(actor: JsonObject, proof: JsonObject, result: JsonObject, todo: string): boolean | null {
   const inspection = object(proof.inspection);
   const binding = settlementIdentityFromPlan({settlement_plan: {identity: proof.identity}}).value;
   if (proof.automatic !== true || !proof.source || proof.source !== proof.journal_host
@@ -863,15 +871,35 @@ function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonO
       || inspection.journal_consistent !== true || inspection.turn_key_matches !== true
       || inspection.goal_matches !== true || inspection.owner_matches !== true
       || binding?.binding_kind !== "todo" || binding.goal_id !== actor.goal_id || binding.agent_id !== actor.agent_id
-      || binding.todo_id !== todo || binding.turn_instance_id !== proof.request_instance) return {};
+      || binding.todo_id !== todo || binding.turn_instance_id !== proof.request_instance) return null;
   if (has(result, "receipt")) {
     const receipt = object(result.receipt);
     if (inspection.journal_status !== "committed" || !isDeepStrictEqual(proof.receipt, receipt)
-        || receipt.turn_key !== proof.turn_key || receipt.settlement_effect_id !== binding.effect_id) return held;
-  } else if (proof.receipt !== null || !unresolvedHostStart(inspection)) return {};
+        || receipt.turn_key !== proof.turn_key || receipt.settlement_effect_id !== binding.effect_id) return false;
+  } else if (proof.receipt !== null || !unresolvedHostStart(inspection)) return null;
+  return turnStartHookMutation(result) !== null;
+}
+
+function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
+    result: JsonObject, todo: string): JsonObject {
+  const held = {exclude_todo_id: todo};
+  const bound = selectionBinding(actor, proof, result, todo);
+  if (bound === null) return {};
+  if (!bound) return held;
   const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
-  return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due
-    && turnStartHookMutation(result) !== null ? {resume_todo_id: todo} : held;
+  return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due ? {resume_todo_id: todo} : held;
+}
+
+function interruptedSelection(result: JsonObject): boolean {
+  const observation = object(result.journal_observation), effects = object(result.effects);
+  return result.ok === false && !has(result, "receipt") && effects.host_invoked === true
+    && effects.quota_spent === null && effects.scheduler_acknowledged === null
+    && observation.scope === "original_turn" && observation.status === "observed" && unresolvedHostStart(observation);
+}
+
+function isSelectedRepair(result: JsonObject): boolean {
+  return result.status === "committed" && result.result_kind === "repair_required"
+    && object(result.agent_selection).host_invoked === true && object(object(result.receipt).commit_eligibility).writeback === true;
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
@@ -897,8 +925,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       && observation.scope === "original_turn") {
     if (observation.status === "unavailable" && proof.selection_only === true
         && proof.journal === "absent" && changedExecutor(proof)) return {exclude_todo_id: selected.todo_id};
-    if (object(result.effects).host_invoked === true && observation.status === "observed"
-        && unresolvedHostStart(observation)) return retainedSelection(decision, actor, proof, result, selected.todo_id);
+    if (interruptedSelection(result)) return retainedSelection(decision, actor, proof, result, selected.todo_id);
   }
   const quotaExhaustedReplan = fresh.route === "replan_required"
     && result.result_kind === "host_failure"
@@ -960,9 +987,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
     || result.result_kind === "user_action_required");
   // A committed repair retains its own obligation, never continuation credit.
-  const repair = result.status === "committed" && result.result_kind === "repair_required"
-    && selected.host_invoked === true && object(receipt.commit_eligibility).writeback === true;
-  if (repair) return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
+  if (isSelectedRepair(result)) return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
   if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};
