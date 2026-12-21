@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from typing import cast
 
 from ..goals.goal_vision_policy import COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD
+from ..runtime.json_clone import clone_json_value
 from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
@@ -552,7 +552,7 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
-    include_execution_holds: bool = False,
+    include_execution_holds: bool = False, monitor_history: PayloadView | None = None,
     consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
@@ -572,6 +572,8 @@ def select_quota_todo_contexts(
             available_capabilities=available_capabilities, resolve_capacity=True,
             summary_kind=kind, consume_display_views=role == "agent", include_source_reference=not authority_checks,
         )
+        if role == "agent" and monitor_history:
+            cast(Payload, request["selection"])["monitor_history"] = monitor_history
         summary_req = attach_backlog_hygiene_request(
             request, consume_backlog_hygiene=role == "agent" and consume_backlog_hygiene,
             hygiene_ack_sources=hygiene_ack_sources,
@@ -680,5 +682,5 @@ def select_task_orchestration_authority_items(
         return selected
     if fallback_source_items is not None:
         # Preserve the independent mutable display returned by the old call.
-        return deepcopy(fallback_source_items)
+        return clone_json_value(fallback_source_items)
     return select_quota_todo_source_items(canonical_value, project_asset_value)

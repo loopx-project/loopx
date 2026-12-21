@@ -26,6 +26,9 @@ import {extractTriagedBacklogHygieneDigests, isCleanTodoBacklogHygieneProjection
   projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 import {reportReviewDigest} from "../presentation/report_review_binding.ts";
 
+// Age changes the next offer only. It cannot make a monitor due or executable.
+const OVERDUE_GRACE_SECONDS = 24 * 60 * 60;
+
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
   bound: string | null; blocks: string | null; excluded: readonly string[];
@@ -185,6 +188,38 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   if (observedAt !== null) admittedDue.sort((a, b) => executionRank(a, b) ||
     a.schedule!.dueAt! - b.schedule!.dueAt! || a.index - b.index);
   const watchOnlyMonitors = monitors.filter(row => row.watchOnly);
+  const ordinaryDue = admittedDue.filter(row => !row.watchOnly);
+  const first = executable[0];
+  const history = summaryObject(request.monitor_history) ? request.monitor_history : {};
+  const checks = summaryRows(history.checks);
+  const needsCheck = (row: Row) => {
+    const due = row.schedule?.dueAt;
+    if (observedAt === null || due == null || due > observedAt - OVERDUE_GRACE_SECONDS) return false;
+    const checked = (value: unknown) => {
+      const instant = timestamp(value);
+      return instant !== null && Number(instant) / 1e6 >= due;
+    };
+    return !checked(row.payload.last_checked_at) && !checks.some(check =>
+      check.agent_id === (row.claim ?? agent) && check.todo_id === row.payload.todo_id && checked(check.generated_at));
+  };
+  // Never interrupt P0, displace an urgent poll, or borrow a peer's work.
+  // A poll breaks the delivery anchor, even when it changed the target.
+  const head = ordinaryDue[0];
+  const deliveredAt = timestamp(history.delivered_at);
+  let catchUp: Row | undefined;
+  if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
+      deliveredAt !== null && history.previous_delivery_todo_id && first.payload.todo_id === history.previous_delivery_todo_id &&
+      head && head.priority >= first.priority) {
+    for (const row of ordinaryDue) {
+      if (bucket(row, agent) !== bucket(head, agent) || row.profileRank !== head.profileRank) break;
+      if (row.payload.todo_id && needsCheck(row) && Number(deliveredAt) / 1e6 >= row.schedule!.dueAt! &&
+          (!catchUp || row.schedule!.dueAt! < catchUp.schedule!.dueAt!)) catchUp = row;
+    }
+    if (catchUp && catchUp !== head) {
+      ordinaryDue.splice(ordinaryDue.indexOf(catchUp), 1);
+      ordinaryDue.unshift(catchUp);
+    }
+  }
   // Gap presentation keeps source priority/index order, independent of the
   // claim/profile buckets used to select executable work.
   const monitorSet = new Set(monitors);
@@ -212,6 +247,25 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ? Math.max(Number(request.source_open_count), displayed.length) : displayed.length;
   const claimVisibility = visibility(blocking, agent, backlog, visibilityLimit);
   if (agent && !userMode) {
+    if (catchUp) claimVisibility.overdue_monitor_turn = {
+      todo_id: catchUp.payload.todo_id, after_todo_id: first!.payload.todo_id,
+    };
+    // Missing check evidence is a reason to inspect readiness, never to
+    // infer that a dependency cleared or that the peer has not worked.
+    if (sourceComplete && observedAt !== null && source.some(row =>
+        row.claim && row.claim !== agent && row.watchOnly && row.due)) {
+      const counts = new Map<string, number>();
+      for (const row of source) if (row.claim) counts.set(row.claim, (counts.get(row.claim) ?? 0) + 1);
+      const stale = source.filter(row => row.claim && row.claim !== agent && counts.get(row.claim) === 1 &&
+        row.taskClass === "continuous_monitor" && row.actionable && row.watchOnly && row.due && needsCheck(row) &&
+        row.payload.todo_id && !row.payload.last_checked_at);
+      if (stale.length) claimVisibility.stale_peer_watches = {
+        count: stale.length, items: stale.slice(0, diagnostic).map(row => ({
+          claimed_by: row.claim, todo_id: row.payload.todo_id, next_due_at: row.payload.next_due_at,
+        })),
+        action: "Verify peer readiness. Its only claimed watch is overdue with no recorded check.",
+      };
+    }
     const completeCount = claimedAdvancementCountFromIndex(request.frontier_revision_index, agent);
     if (completeCount !== null) claimVisibility.current_agent_claimed_advancement_count = completeCount;
   }
@@ -227,7 +281,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ...(observedAt === null ? {} : {monitor_schedule_gap_items: payloads(scheduleGaps)}),
     watch_only_monitor_items: payloads(watchOnlyMonitors),
     watch_only_monitor_due_items: payloads(admittedDue.filter(row => row.watchOnly)),
-    non_watch_only_monitor_due_items: payloads(admittedDue.filter(row => !row.watchOnly)),
+    non_watch_only_monitor_due_items: payloads(ordinaryDue),
     monitor_capability_blocked_due_items: due.filter(row => row.missing.length).map(row => ({...row.display, missing_capabilities: [...row.missing]})),
     claimed_open_items: payloads(blocking.filter(row => row.rawClaimed)),
     display_open_items: payloads(userMode ? [...open, ...actions] : open),
@@ -601,6 +655,18 @@ const truth = (v: unknown): boolean => Array.isArray(v) ? !!v.length : summaryOb
 const get = (v: JsonObject, k: string, fallback: unknown = null): unknown => Object.hasOwn(v, k) ? v[k] : fallback;
 const summaryRows = (v: unknown): JsonObject[] => Array.isArray(v) ? v.filter(summaryObject) : [];
 
+const SUCCESSION_WARNING_FIELDS = [
+  "schema_version", "todo_id", "role", "status", "priority", "title", "archive_state", "source_section",
+  "task_class", "action_kind", "task_domain", "task_repository", "continuation_policy",
+  "required_capabilities", "target_capabilities", "decision_scope", "required_decision_scopes", "claimed_by",
+  "blocks_agent", "excluded_agents", "unblocks_todo_id", "resume_when", "resume_monitor_generation",
+  "resume_condition", "resume_ready", "no_followup", "successor_todo_ids", "target_key", "cadence", "next_due_at",
+  "expires_at", "last_checked_at", "result_hash", "consecutive_no_change", "material_change",
+  "material_change_generation", "material_change_scope", "material_change_scope_generations",
+  "max_no_change_before_replan", "route_continuation_replan_required",
+  "route_continuation_reason", "route_id", "route_key", "completed_at", "updated_at", "superseded_by",
+  "completion_continuation", "completion_recovery", "completion_turn_key", "done", "succession_tracked", "recommended_action",
+] as const;
 /** Materialize facts from the complete source, preserving lane/ordinal lineage.
  * This is the same quota owner, not another Todo eligibility or authority rule. */
 export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null): JsonObject {
@@ -810,18 +876,41 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     summary.other_agent_bound_user_action_open_count = lane("other_agent_bound_user_action_items").length;
     summary.other_agent_bound_user_action_items = display(lane("other_agent_bound_user_action_items").slice(0, 16));
   }
-  function encode(value: any, path: Path): any {
-    if (value && typeof value === "object" && integers.has(value)) {
-      integerCopies.push({value: integers.get(value)!, target: path}); return null;
+  const pathStack: Path = [];
+  function encode(value: any): any {
+    if (value === null || typeof value !== "object") return value;
+    const intVal = integers.get(value);
+    if (intVal !== undefined) {
+      integerCopies.push({value: intVal, target: pathStack.slice()});
+      return null;
     }
-    if (value && typeof value === "object" && refs.has(value)) {
-      copies.push({source: refs.get(value)!, target: path}); return null;
+    const refPath = refs.get(value);
+    if (refPath !== undefined) {
+      copies.push({source: refPath, target: pathStack.slice()});
+      return null;
     }
-    if (Array.isArray(value)) return value.map((row, i) => encode(row, [...path, i]));
-    if (summaryObject(value)) return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, encode(child, [...path, key])]));
+    if (Array.isArray(value)) {
+      const len = value.length;
+      const out = Array(len);
+      for (let i = 0; i < len; i += 1) {
+        pathStack.push(i);
+        out[i] = encode(value[i]);
+        pathStack.pop();
+      }
+      return out;
+    }
+    if (summaryObject(value)) {
+      const out: JsonObject = {};
+      for (const key of Object.keys(value)) {
+        pathStack.push(key);
+        out[key] = encode(value[key]);
+        pathStack.pop();
+      }
+      return out;
+    }
     return value;
   }
-  return {schema_version: "todo_quota_summary_wire_v1", summary: encode(summary, []), source_copies: copies, integer_copies: integerCopies};
+  return {schema_version: "todo_quota_summary_wire_v1", summary: encode(summary), source_copies: copies, integer_copies: integerCopies};
 }
 
 function successionWarning(value: JsonObject, ref: (path: Path) => JsonObject,
@@ -834,18 +923,10 @@ function successionWarning(value: JsonObject, ref: (path: Path) => JsonObject,
     const path: Path = key === "todo_succession_warning" ? [key, "items", index] : [key, index];
     const copy = (name: string) => Object.hasOwn(row, name) ? ref([...path, name]) : null;
     const projected: JsonObject = {index: copy("index"), text: copy("text")};
-    for (const name of [
-      "schema_version", "todo_id", "role", "status", "priority", "title", "archive_state", "source_section",
-      "task_class", "action_kind", "task_domain", "task_repository", "continuation_policy",
-      "required_capabilities", "target_capabilities", "decision_scope", "required_decision_scopes", "claimed_by",
-      "blocks_agent", "excluded_agents", "unblocks_todo_id", "resume_when", "resume_monitor_generation",
-      "resume_condition", "resume_ready", "no_followup", "successor_todo_ids", "target_key", "cadence", "next_due_at",
-      "expires_at", "last_checked_at", "result_hash", "consecutive_no_change", "material_change",
-      "material_change_generation", "material_change_scope", "material_change_scope_generations",
-      "max_no_change_before_replan", "route_continuation_replan_required",
-      "route_continuation_reason", "route_id", "route_key", "completed_at", "updated_at", "superseded_by",
-      "completion_continuation", "completion_recovery", "completion_turn_key", "done", "succession_tracked", "recommended_action",
-    ]) if (row[name] != null) projected[name] = copy(name);
+    for (let i = 0; i < SUCCESSION_WARNING_FIELDS.length; i += 1) {
+      const name = SUCCESSION_WARNING_FIELDS[i]!;
+      if (row[name] != null) projected[name] = copy(name);
+    }
     for (const [name, normalized] of [
       ["decision_scope", readScope(row.decision_scope)], ["required_decision_scopes", readScopes(row.required_decision_scopes)]] as const) {
       if (normalized && (!Array.isArray(normalized) || normalized.length)) projected[name] = normalized;

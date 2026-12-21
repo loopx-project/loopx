@@ -12,6 +12,7 @@ from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qs, urlparse
 
+from .todo_source import resolve_chat_todo_source
 from ..paths import resolve_runtime_root
 from ..capabilities.native_chat.project_context import coordination_runtime_root
 from ..control_plane.runtime.time import chronology_key
@@ -179,11 +180,14 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
             reader[1](parts[3])
         return True
 
-    def _goal_result_scope(self, goal_id):
+    def _allow_goal_results(self) -> bool:
         if not is_loopback_host(str(self.server.server_address[0])):
             self._send_error("Goal results require a loopback LoopX Chat server.", status=403)
-            return None
-        if not self._require_loopback_origin():
+            return False
+        return self._require_loopback_origin()
+
+    def _goal_result_scope(self, goal_id):
+        if not self._allow_goal_results():
             return None
         registry, _goal = self._registry_and_goal(goal_id)
         return coordination_runtime_root(
@@ -193,21 +197,25 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
         )
 
     def _goal_results(self) -> None:
-        query = parse_qs(urlparse(self.path).query)
-        goal_id = query.get("goal_id", [""])[0]
-        cursor = query.get("cursor", [""])[0]
+        if not self._allow_goal_results():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         try:
-            runtime_root = self._goal_result_scope(goal_id)
-            if runtime_root is None:
-                return
+            goal_id, = query.get("goal_id", [])
+            cursor, = query.get("cursor", [""])
+            source = resolve_chat_todo_source(self.server, goal_id)
             page = self.server.completed_todo_pages.page(
-                scope=("accepted_goal_results", goal_id), cursor=cursor,
-                load=lambda: _goal_result_candidates(runtime_root=runtime_root, goal_id=goal_id),
+                scope=("accepted_goal_results", goal_id, source.source_identity, source.registry_sha256),
+                cursor=cursor,
+                load=lambda: _goal_result_candidates(runtime_root=source.runtime_root, goal_id=goal_id),
             )
-            self._send_json(_verify_goal_result_page(
-                page=page, registry_path=self.server.registry_path,
-                runtime_root=runtime_root, goal_id=goal_id,
-            ))
+            verified = _verify_goal_result_page(
+                page=page, registry_path=source.registry_path,
+                runtime_root=source.runtime_root, goal_id=goal_id,
+            )
+            if resolve_chat_todo_source(self.server, goal_id) != source:
+                raise ValueError("Goal source changed")
+            self._send_json({**verified, "source_identity": source.source_identity})
         except ValueError as exc:
             expired = str(exc) == "history_cursor_expired"
             self._send_error("history_cursor_expired" if expired else
@@ -218,17 +226,23 @@ class CompletedTodoRequestMixin(ReportReviewsRequestMixin):
     def _goal_result(self, todo_id: str) -> None:
         from ..control_plane.todos.completion_result import read_completion_result
 
-        goal_id = parse_qs(urlparse(self.path).query).get("goal_id", [""])[0]
+        if not self._allow_goal_results():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         try:
-            runtime_root = self._goal_result_scope(goal_id)
-            if runtime_root is None:
-                return
+            goal_id, = query.get("goal_id", [])
+            source = resolve_chat_todo_source(self.server, goal_id)
+            # Direct loopback reads may omit the list identity. A listed row must still match.
+            if query.get("source_identity", [source.source_identity]) != [source.source_identity]:
+                raise ValueError("Goal source changed")
             result = read_completion_result(
-                registry_path=self.server.registry_path, runtime_root=runtime_root,
+                registry_path=source.registry_path, runtime_root=source.runtime_root,
                 goal_id=goal_id, todo_id=todo_id,
             )
+            if resolve_chat_todo_source(self.server, goal_id) != source:
+                raise ValueError("Goal source changed")
             self._send_json({
-                "ok": True, "goal_id": goal_id, "todo_id": todo_id,
+                "ok": True, "goal_id": goal_id, "todo_id": todo_id, "source_identity": source.source_identity,
                 "result": result["result"], "text": result["text"],
             })
         except ValueError:

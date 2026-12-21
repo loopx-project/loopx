@@ -5,7 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalTodoInspector } from '../src/components/GoalTodoInspector';
 import { ManagedHandoffOwner } from '../src/components/ManagedExecutorHandoff';
 import { HandoffChoice } from '../src/components/HandoffPicker';
-import { t } from '../src/i18n';
+import { formatDateTime, t } from '../src/i18n';
 import { setLoopxHostId } from '../src/loopx/host-url';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
@@ -270,4 +270,156 @@ test('prepare one idle note without a receiver, then reload before a separate tr
   await choose('editor');
   assert.ok(has(t('loopx.handoff.workSummary')));
   assert.ok(ui.root.findAllByType('button').find(item => item.children.includes(t('loopx.handoff.previewNote')))?.props.disabled);
+});
+
+const completed = { ...task, status: 'done', claimed_by: 'editor', evidence: 'Reviewed pages' };
+const first = { phase: 'conclusion', status: 'delivered', requester_disposition: 'accepted', request_revision: 1 };
+const second = { ...first, result_key: 'conclusion-00000001', requester_disposition: 'rejected', request_revision: 2 };
+const linked = { request_id: 'request1', source_agent_id: 'writer', agent_id: 'editor', request_revision: 2,
+  decision: { status: 'adopt' }, delivery: { status: 'delivered' }, evidence_count: 2, has_warnings: false,
+  return_count: 2, return_replies: [first, second] };
+const history = { ok: true, goal_id: 'book', todo_id: 'chapter', review_basis: basis, offset: 0,
+  coverage: { scan_complete: true, legacy_audience_scan_complete: true, unreadable: 0 }, matched: 1, rows: [linked] };
+
+test('request history is private, lazy and scoped to the exact result, even after task completion', async ctx => {
+  const calls: URL[] = [];
+  let input: unknown = completed;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    const url = new URL(path, 'https://example.invalid');
+    if (url.pathname.endsWith('/detail')) return Response.json(input);
+    calls.push(url);
+    assert.equal(init.method ?? 'GET', 'GET');
+    assert.equal(init.cache, 'no-store');
+    return Response.json(history);
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view({ owner: false })); });
+  const { has, click } = controls(ui);
+  const toggle = t('loopx.returns.title');
+  assert.ok(has(completed.evidence) && !has(toggle));
+  setLoopxHostId('peer');
+  try {
+    await act(async () => ui.update(view()));
+    assert.ok(!has(toggle));
+  } finally { setLoopxHostId(null); }
+  for (const [index, invalid] of [{ role: 'user' }, { review_basis: {} }, { goal_id: 'another' }, { todo_id: 'appendix' }].entries()) {
+    input = { ...completed, ...invalid };
+    await act(async () => ui.update(view({ refreshKey: index + 1 })));
+    assert.ok(!has(toggle));
+  }
+  input = completed;
+  await act(async () => ui.update(view({ refreshKey: 20 })));
+  assert.equal(calls.length, 0);
+  assert.ok(has(toggle));
+  await click(toggle);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].pathname, '/api/loopx/api/chat/todo/returns');
+  assert.deepEqual(Object.fromEntries(calls[0].searchParams), { ...basis, goal_id: 'book', todo_id: 'chapter', offset: '0' });
+  const replies = ui.root.findAllByProps({ className: 'task-return' }).map(node =>
+    node.findAllByType('span').flatMap(span => span.children.map(c => typeof c === 'string' ? c : c.children.join(''))).join(' '));
+  assert.equal(replies.length, 2);
+  assert.ok(replies[0].includes(t('loopx.returns.accepted')) && replies[0].includes(t('loopx.returns.revision', 1)));
+  assert.ok(replies[1].includes(t('loopx.returns.rejected')) && replies[1].includes(t('loopx.returns.revision', 2)));
+  assert.ok(has(t('loopx.returns.adopt')) && has(t('loopx.returns.references', 2)));
+  await act(async () => ui.update(view({ owner: false, refreshKey: 20 })));
+  assert.ok(!has(toggle) && !has(linked.request_id));
+  act(() => ui.unmount());
+});
+
+test('failed, partial, stale and empty request reads have different recovery paths', async ctx => {
+  let details = 0;
+  const pages = [{ goal_id: 'other' }, { review_basis: { ...basis, provider_revision: 'r2' } },
+    { offset: 8 }, { todo_id: 'other' }, { rows: [] }, { matched: 2, rows: [linked, linked] },
+    { rows: [{ ...linked, return_replies: [first, first] }] }];
+  const empty = { ...history, rows: [], matched: 0 };
+  const reads = [...pages.map(p => Response.json({ ...history, ...p })),
+    Response.json({ error: 'raw diagnostic' }, { status: 502 }),
+    Response.json({ ...empty, coverage: { ...history.coverage, unreadable: 1 } }),
+    Response.json(empty), Response.json({}, { status: 409 })];
+  ctx.mock.method(globalThis, 'fetch', async (path: string) => {
+    if (path.includes('/detail?')) { details++; return Response.json(completed); }
+    return reads.shift()!;
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view()); });
+  const { click, has } = controls(ui);
+  await click(t('loopx.returns.title'));
+  for (let i = 0; i <= pages.length; i++) {
+    assert.ok(has(t('loopx.returns.error')) && !has(t('loopx.returns.empty')) && !has('raw diagnostic'));
+    await click(t('common.retry'));
+  }
+  assert.ok(has(t('loopx.returns.partial')) && !has(t('loopx.returns.empty')));
+  await click(t('loopx.returns.reload'));
+  assert.ok(!has(t('loopx.returns.partial')) && has(t('loopx.returns.empty')));
+  await click(t('loopx.returns.reload'));
+  assert.ok(has(t('loopx.returns.stale')));
+  await click(t('loopx.handoff.refreshTask'));
+  assert.equal(details, 2);
+  assert.ok(!has(t('loopx.returns.stale')));
+  act(() => ui.unmount());
+});
+
+test('replace pages, mark bounded results and drop a late answer after switching tasks', async ctx => {
+  const offsets: string[] = [];
+  const many = Array.from({ length: 8 }, (_, i) => ({ ...linked, request_id: 'batch' + i }));
+  const tail = Array.from({ length: 16 }, (_, i) => ({ ...first, result_key: 'conclusion-' + String(i + 4).padStart(8, '0'),
+    status: 'explicit_unverified' }));
+  let finish!: (res: Response) => void;
+  let signal!: AbortSignal;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    const query = new URL(path, 'https://example.invalid').searchParams;
+    if (path.includes('/detail?')) return Response.json({ ...completed, todo_id: query.get('todo_id') });
+    offsets.push(query.get('offset')!);
+    if (offsets.length === 1) return Response.json({ ...history, rows: many, matched: 9 });
+    if (offsets.length === 2) return Response.json({ ...history, offset: 8, matched: 9,
+      rows: [{ ...linked, return_count: 20, return_replies: tail, has_warnings: true }] });
+    signal = init.signal!;
+    return new Promise<Response>(resolve => { finish = resolve; });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view()); });
+  const { click, has } = controls(ui);
+  await click(t('loopx.returns.title'));
+  assert.ok(has('batch7'));
+  await click(t('loopx.turnCosts.next'));
+  assert.ok(!has('batch7') && has(t('loopx.returns.warning')) && has(t('loopx.returns.limited', 16, 20)));
+  assert.ok(has(t('loopx.returns.unknown')) && !has(t('loopx.returns.accepted')));
+  await click(t('loopx.turnCosts.previous'));
+  assert.deepEqual(offsets, ['0', '8', '0']);
+  await act(async () => ui.update(view({ todoId: 'appendix' })));
+  assert.ok(signal.aborted);
+  await act(async () => finish(Response.json(history)));
+  assert.ok(!has(linked.request_id) && !has(t('loopx.returns.accepted')));
+  act(() => ui.unmount());
+});
+
+test('task diagnostics show who changed a validation rule without treating it as acceptance', async ctx => {
+  const at = '2026-01-02T01:02:03Z';
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (path: string) => {
+    reads.push(new URL(path, 'https://example.invalid').pathname);
+    return Response.json({
+      ...task, status: 'open', completion_validation_required: true,
+      completion_validation_revision: 2, completion_validation_sha256: 'b'.repeat(64),
+      completion_validation_revision_history: [
+        { revision: 1, actor_agent_id: 'editor', revised_at: at, declaration_sha256: 'a'.repeat(64) },
+        { revision: 2, actor_agent_id: 'writer', declaration_sha256: 'b'.repeat(64) },
+        { outcome: 'accepted', status: 'passed', validation_command_argv: ['private-command'] },
+      ],
+    });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view()); });
+  ctx.after(() => { act(() => ui.unmount()); });
+  const panel = ui.root.findByProps({ 'data-testid': 'todo-protocol-diagnostics' });
+  const versions = panel.findAllByType('dt').filter(term => term.children.includes(t('loopx.tasks.inspector.ruleChange')));
+  assert.deepEqual(versions.map(term => term.findByType('code').children[0]), ['1', '2', t('common.unknown')]);
+  assert.equal(panel.findAllByType('code').filter(el => el.children[0] === 'bbbbbbbbbbbb').length, 1);
+  const first = versions[0].parent!;
+  assert.deepEqual(first.findAllByType('dd').slice(0, 2).map(cell => cell.children[0]),
+    [t('loopx.tasks.inspector.ruleEditedBy', 'editor'), formatDateTime(at)]);
+  assert.deepEqual(first.findAllByType('code').map(cell => cell.children[0]), ['1', 'aaaaaaaaaaaa']);
+  const { has } = controls(ui);
+  assert.ok(!has('private-command') && !has('passed') && !has('accepted'));
+  assert.deepEqual(reads, ['/api/loopx/api/chat/todo/detail']);
 });

@@ -144,7 +144,7 @@
     "loopx/control_plane/todos/todo_summary.py": {
       "any_count": 0,
       "dict_any_count": 0,
-      "lines": 691
+      "lines": 704
     },
     "loopx/control_plane/work_items/interaction_contract.py": {
       "any_count": 0,
@@ -200,7 +200,7 @@
     "loopx/quota.py": {
       "any_count": 0,
       "dict_any_count": 0,
-      "lines": 1427
+      "lines": 1431
     },
     "loopx/self_update.py": {
       "any_count": 0,

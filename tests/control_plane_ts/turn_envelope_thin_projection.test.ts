@@ -332,6 +332,29 @@ test("captured host opening carries quota's original unread pointer and the curr
 });
 
 
+test("replan exposes the peer watch count even when Quota samples the items", () => {
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  raw.effective_action = "autonomous_replan_required";
+  raw.replan_action_packet = {schema_version: "replan_action_packet_v0", decision: "replan_required",
+    obligation_id: "watch-review"};
+  const signal = {count: 7, items: [{claimed_by: "observer", todo_id: "todo_watch"}]};
+  const summary = raw.agent_todo_summary as Record<string, unknown>;
+  const project = (count: unknown, readable = true) => {
+    summary.stale_peer_watches = {...signal, count};
+    const decision = evaluateTurnEnvelope({operation: "compose_complete", payload: raw, scheduler_execution_args: ""});
+    const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "2".repeat(64),
+      source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash};
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+      original_context_readable: readable, include_model_context: true});
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    return (view.agent_todo_summary as Record<string, unknown>).stale_peer_watches;
+  };
+  assert.deepEqual(project(7), {count: 7, diagnostic_only: true, pointer: "/agent_todo_summary/stale_peer_watches"});
+  assert.deepEqual(project(7, false), signal);
+  for (const count of [0, -1, "7", 0.5]) assert.equal(project(count), undefined);
+});
+
 test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
   const hygiene = {
     schema_version: "todo_backlog_hygiene_v0",

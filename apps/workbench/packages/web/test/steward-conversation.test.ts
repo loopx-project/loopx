@@ -1061,13 +1061,14 @@ test('live steward turn merges 16 noisy status events and work steps into one co
     const bar = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     const collapsedSerialized = JSON.stringify(renderer!.toJSON());
     assert.match(collapsedSerialized, /处理中/);
-    assert.match(collapsedSerialized, /正在执行命令/);
+    assert.equal(bar.props['aria-expanded'], true);
+    assert.doesNotMatch(collapsedSerialized, /读取管家状态|SKILL\.md/);
     assert.match(collapsedSerialized, /4 步/);
     assert.match(collapsedSerialized, /1 步失败/);
     assert.doesNotMatch(collapsedSerialized, /Agent 返回了处理状态/);
 
     // Expand and verify no liveOnly subtitle and no exit-0 spam.
-    await act(async () => { bar.props.onClick(); });
+    await act(async () => renderer!.root.findByProps({ className: 'step-head run-head' }).props.onClick());
     const serialized = JSON.stringify(renderer!.toJSON());
     assert.doesNotMatch(serialized, /仅当前实时预览/);
     assert.doesNotMatch(serialized, /Agent 返回了处理状态/);
@@ -1096,6 +1097,8 @@ test('live steward turn merges 16 noisy status events and work steps into one co
       streamController.close();
       await tick();
     });
+    assert.match(JSON.stringify(renderer!.toJSON()), /Read the plan.*已运行 1 条命令.*Final stored reply/);
+    await act(async () => renderer!.root.findByProps({ className: 'step-head run-head' }).props.onClick());
     const replay = JSON.stringify(renderer!.toJSON());
     assert.match(replay, /Read the plan.*运行测试.*Final stored reply/);
     const command = renderer!.root.findByProps({ 'data-work-step': 's1' });
@@ -1287,7 +1290,8 @@ test('mounting StewardConversation with an active_turn immediately attaches SSE,
     assert.equal(renderer!.root.findAllByProps({ 'data-steward-progress-bar': 'steps' }).length, 1);
     const stepJson = JSON.stringify(renderer!.toJSON());
     assert.match(stepJson, /处理中 · 1[89] 秒/);
-    assert.match(stepJson, /运行中：读取 Goal 状态/);
+    assert.match(stepJson, /1 步 · 运行中/);
+    assert.doesNotMatch(stepJson, /读取 Goal 状态/);
 
     finished = true;
     await act(async () => {
