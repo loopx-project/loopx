@@ -4820,6 +4820,7 @@ export const ja: Messages = {
   'loopx.handoff.binding': '元の会話と登録 ID を特定できません。目標の紐付けを確認してください。',
   'loopx.handoff.release': '紐付けや起動設定の解除が未確認です。元の会話を再開せずに確認をやり直してください。',
   'loopx.handoff.executor': 'モデルまたは推論の強度が利用できません。ローカルのモデル一覧を確認してください。',
+  'loopx.handoff.quota': '選択した実行環境の利用上限に達したか、認証を利用できません。利用枠または認証を復旧してから、同じ選択で再試行してください。',
   'loopx.handoff.receiver': '引き継ぎ先の ID、モデル、最新のターンを確認してください。',
   'loopx.handoff.failed': '引き継ぎの状態が未確認です。ローカル接続を確認してください。',
   'loopx.attached.source': '元の会話',

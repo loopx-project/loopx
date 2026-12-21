@@ -4822,6 +4822,7 @@ export const zh = {
   'loopx.handoff.binding': '无法确认唯一的原会话和注册身份。请检查目标中的会话绑定。',
   'loopx.handoff.release': '旧绑定或唤醒状态尚未核实。请重试核对，暂时不要启动原会话。',
   'loopx.handoff.executor': '模型或思考强度不可用。请检查本机模型列表后重试。',
+  'loopx.handoff.quota': '当前执行器用量达到上限或认证不可用。请恢复用量或认证后，重试原选择。',
   'loopx.handoff.receiver': '暂时无法核实接手会话。请检查其身份、模型和最近一轮结果。',
   'loopx.handoff.failed': '交接状态未确认。请检查本机 LoopX 连接后重试。',
   'loopx.attached.source': '原会话',

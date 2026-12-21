@@ -689,3 +689,104 @@ test('a late response cannot replace a new Goal incarnation with the same receiv
   assert.match(JSON.stringify(ui.toJSON()), /Reply for replacement/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Reply for edition/);
 });
+
+test('AgentHandoffDialog offers direct jump to Goal managed sessions on handoff_conflict', async t => {
+  const { AgentHandoffDialog } = await import('../src/components/AgentHandoffDialog');
+  const { t: tr } = await import('../src/i18n');
+  const priorReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  const priorDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+  t.mock.method(globalThis, 'fetch', async (path: string) => {
+    assert.equal(path, '/api/loopx/agent-handoff/external');
+    return Response.json({ error: 'conflict', code: 'handoff_conflict' }, { status: 409 });
+  });
+  const openedGoals: string[] = [];
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (priorReact) Object.defineProperty(globalThis, 'React', priorReact);
+    else Reflect.deleteProperty(globalThis, 'React');
+    if (priorDoc) Object.defineProperty(globalThis, 'document', priorDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  await act(async () => {
+    ui = create(React.createElement(AgentHandoffDialog, {
+      thread: { id: 'external', title: 'Project review', loopx: { goalId: 'sample-project' } } as any,
+      token: 'test',
+      onClose() {},
+      onOpen() {},
+      onOpenConflict: (goalId) => openedGoals.push(goalId),
+    }));
+  });
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), tr('loopx.handoff.conflict'));
+  const jump = ui.root.findByProps({ 'data-open-conflict': 'true' });
+  assert.equal(jump.children.join(''), tr('loopx.handoff.open'));
+  act(() => jump.props.onClick());
+  assert.deepEqual(openedGoals, ['sample-project']);
+});
+
+test('Codex-only quota recovery keeps the original selection and asks the user to restore access', async t => {
+  const { AgentHandoffDialog } = await import('../src/components/AgentHandoffDialog');
+  const { t: tr } = await import('../src/i18n');
+  const priorReact = Object.getOwnPropertyDescriptor(globalThis, 'React');
+  const priorDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+  const source = { goalId: 'book', agentId: 'editor', goalInstanceId: 'edition' };
+  const completed = { source, sessionId: 'receiver', turnId: 'receipt', model: 'example', effort: 'high', phase: 'completed' };
+  const base = { agentId: 'editor', goalId: 'book', revision: 'revision', updatedAt: 'now',
+    cadence: { minIntervalMinutes: 0, eligibleNow: true, nextEligibleAtMs: null },
+    continuation: { hostWake: false, parked: false, schedules: 0, resume: false, autoHandover: false },
+    models: [{ id: 'example', label: 'Example', efforts: ['high'] }], destinations: [] };
+  let reads = 0;
+  let writes = 0;
+  t.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    assert.equal(path, '/api/loopx/agent-handoff/external');
+    if (init.method === 'GET') {
+      reads++;
+      return Response.json(reads === 1 ? base : { ...base,
+        handoff: { source, sessionId: 'receiver', phase: 'reading', model: 'example', effort: 'high' } });
+    }
+    writes++;
+    if (writes === 1) return Response.json({ error: 'quota', code: 'handoff_quota' }, { status: 409 });
+    return Response.json({ handoff: completed });
+  });
+  let opened: unknown;
+  let ui!: ReactTestRenderer;
+  t.after(async () => {
+    await act(async () => ui?.unmount());
+    if (priorReact) Object.defineProperty(globalThis, 'React', priorReact);
+    else Reflect.deleteProperty(globalThis, 'React');
+    if (priorDoc) Object.defineProperty(globalThis, 'document', priorDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+  });
+  await act(async () => {
+    ui = create(React.createElement(AgentHandoffDialog, {
+      thread: { id: 'external', title: 'Project review' } as Thread, token: 'test',
+      onClose() {}, onOpen(result) { opened = result; },
+    }));
+  });
+  assert.equal(reads, 1);
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(writes, 1);
+  assert.equal(ui.root.findByProps({ role: 'alert' }).children.join(''), tr('loopx.handoff.quota'));
+  assert.doesNotMatch(tr('loopx.handoff.quota'), /切换其他执行器/);
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(reads, 2);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findByProps({ className: 'primary' }).children.join(''), tr('loopx.handoff.resume'));
+  await act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  assert.equal(writes, 2);
+  assert.deepEqual(opened, completed);
+});
+
+test('handoff quota guidance never suggests changing the locked executor', async () => {
+  const { en } = await import('../src/i18n/locales/en');
+  const { ja } = await import('../src/i18n/locales/ja');
+  const { zh } = await import('../src/i18n/locales/zh');
+  assert.doesNotMatch(en['loopx.handoff.quota'], /another executor/i);
+  assert.doesNotMatch(zh['loopx.handoff.quota'], /切换其他执行器/);
+  assert.doesNotMatch(ja['loopx.handoff.quota'], /別の実行環境/);
+  assert.match(en['loopx.handoff.quota'], /same selection/i);
+  assert.match(zh['loopx.handoff.quota'], /重试原选择/);
+  assert.match(ja['loopx.handoff.quota'], /同じ選択/);
+});

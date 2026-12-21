@@ -5876,7 +5876,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       )}
 
       {agentHandoff && token && !hostId && <AgentHandoffDialog thread={agentHandoff} token={token}
-        onClose={() => setAgentHandoff(null)} onOpen={result => openReceiver(agentHandoff, result)} />}
+        onClose={() => setAgentHandoff(null)} onOpen={result => openReceiver(agentHandoff, result)}
+        onOpenConflict={goalId => { setAgentHandoff(null); openGoalDetailReader(goalId, 'conversations'); }} />}
       {threadActions.layer}
       {remoteMenu && <RemoteThreadMenu key={remoteMenu.machine ?? 'local'} api={remoteMenu.api} target={remoteMenu} board={Boolean(boardExt?.enabled)}
         onChange={updated => updateMachineThread(remoteMenu.machine, updated)}

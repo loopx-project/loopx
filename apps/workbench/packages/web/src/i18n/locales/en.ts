@@ -4824,6 +4824,7 @@ export const en: Messages = {
   'loopx.handoff.binding': 'Could not verify a unique source and Agent. Check the Goal’s session bindings.',
   'loopx.handoff.release': 'Detachment or wake-up status is unverified. Retry the check before starting the original session.',
   'loopx.handoff.executor': 'The model or reasoning effort is unavailable. Check the local model list and retry.',
+  'loopx.handoff.quota': 'The selected executor reached its usage limit or lacks active credentials. Restore access or credentials, then retry the same selection.',
   'loopx.handoff.receiver': 'Could not verify the receiver. Check its identity, model and latest turn.',
   'loopx.handoff.failed': 'Handoff status is unknown. Check the local LoopX connection and retry.',
   'loopx.attached.source': 'Original session',
