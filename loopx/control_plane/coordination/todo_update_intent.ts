@@ -33,6 +33,8 @@ export interface CoordinationTodoUpdateInput {
   readonly expected_provider_revision?: string;
   readonly expected_registry_sha256?: string;
   readonly continuation_draft_id?: string;
+  /** Internal to the reviewed handoff route. Never decoded from general Todo edits. */
+  readonly idle_continuation?: true;
   readonly active_goal_registry_path?: string;
   readonly lifecycle_grants?: readonly JsonObject[];
   readonly authority_reason?: string | null;

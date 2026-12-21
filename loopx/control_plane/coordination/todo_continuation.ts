@@ -15,11 +15,11 @@ import {realpath, stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {DEFAULT_TASK_LEASE_TTL_SECONDS, LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
-import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
+import {matchesObservedLeaseWorkspace, observeLeaseWorktree, sameLeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
-import {executeCoordinationTodoUpdate} from "./todo_update.ts";
+import {executeCoordinationTodoUpdate, idleDraftOperation} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA, executeCoordinationTodoClaim, todoClaimRequestIdentity} from "./todo_claim.ts";
@@ -296,11 +296,16 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     return reject("invalid_continuation_request", "Claim summaries are read-only and take no Task or execution proof");
   }
   const drafting = input.draft !== undefined || input.draft_id !== undefined;
+  const idle = input.idle === true;
+  if (input.idle !== undefined && (!idle || !drafting || input.lease_proof !== undefined)) {
+    return reject("invalid_continuation_request", "Use idle only with a reviewed draft and no execution proof");
+  }
   if (drafting && (claims || input.target_agent_id != null ||
       !(input.action === "inspect" && input.draft === true && input.draft_id === undefined ||
         input.action === "prepare" && input.draft === undefined && typeof input.draft_id === "string") ||
       Object.keys(input).some(k => !requestFields.includes(k) &&
-        !["draft", "draft_id", "lease_proof", "context"].includes(k)))) {
+        !["draft", "draft_id", "lease_proof", "context"].includes(k) &&
+        !(idle && ["idle", "registry_source", "expected_registry_sha256"].includes(k))))) {
     return reject("invalid_continuation_request", "Review or confirm one current owner draft without a receiver");
   }
   const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
@@ -367,7 +372,14 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     if (todo.claimed_by !== agentId) return reject("continuation_owner_required", "Only the current Todo owner can prepare a continuation note");
     // A leased handoff requires execution authority. Ordinary note-edit admission
     // cannot replace this check; the update below pins the same source CAS.
-    if (leased && !execution.allowed) return reject(execution.reason_code,
+    if (idle && (head.head.handoff_mode !== "hard_lease" || todo.role !== "agent" || !observeWorkspace)) {
+      return reject("continuation_not_ready", "Idle preparation requires a local hard-lease Agent task");
+    }
+    const retained = projection.leases.get(todoId);
+    if (idle && retained && leaseIsActive(canonicalTaskLease(retained, goalId, todoId), common.now)) {
+      return reject("todo_lease_conflict", "An execution holds the task. Wait for it to finish");
+    }
+    if (!idle && leased && !execution.allowed) return reject(execution.reason_code,
       "Preparation requires the current execution lease and admission; inspect the reported authority gap");
     let context: ContinuationNoteContext;
     if (drafting) {
@@ -384,18 +396,63 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
         "Review the current plain note. Supply work_summary if absent. Keep existing or stale handoff records separate.");
       const workspace = requireAuthorityStoreId(input.workspace, "workspace");
       const artifacts = input.artifacts ?? [];
-      const inputs = await availability(workspace, artifacts, projection.leases.get(todoId)?.write_workspace);
+      const inputs = await availability(workspace, artifacts, retained?.write_workspace);
       const outputs = await recordedOutputs(workspace, draft);
       if (!inputs.ready || inputs.workspace_matches === false || !outputs.ready) return reject("continuation_not_ready",
         "Restore the original workspace and required inputs and outputs before reviewing or preparing.");
+      const registry = idle ? requireReviewedRegistrySha256(input.expected_registry_sha256) : null;
+      const checkout = idle && observeWorkspace && todo.task_domain === "code" && todo.task_repository
+        ? await observeWorkspace() : null;
       const id = canonicalAuthoritySha256({goalId, todoId, agentId, sessionId, revision, workspace,
+        ...(idle ? {registry, source: input.registry_source, registered, checkout} : {}),
         artifacts, proof, context: draft});
-      if (input.action === "inspect") {
-        return {ok: true, action: "inspect", goal_id: goalId, todo_id: todoId, agent_id: agentId,
-          provider_revision: revision, draft: {id, context: draft, failed_attempt_count: failedAttempts(draft),
-            recorded_outputs: outputs}};
+      const inspect = input.action === "inspect";
+      if (!inspect && input.draft_id !== id) return reject("continuation_not_ready", "Review the changed draft before preparing");
+      const scope = {goal_id: goalId, todo_id: todoId, agent_id: agentId};
+      const preview = {ok: true, action: "inspect", ...scope, provider_revision: revision,
+        draft: {id, context: draft, failed_attempt_count: failedAttempts(draft), recorded_outputs: outputs}};
+      if (registry !== null && observeWorkspace) {
+        const sourceCurrent = registryAuthoritySourceCheck(input, true, registry);
+        const ready = async () => await sourceCurrent() &&
+          (await availability(workspace, artifacts, null)).ready && (await recordedOutputs(workspace, draft)).ready;
+        const checkWorkspace: ClaimWorkspaceObserver = async scopes => {
+          const current = await observeWorkspace(scopes);
+          if (!sameLeaseWorkspace(current, checkout)) throw new Error("Reviewed worktree changed");
+          return current;
+        };
+        const operation = inspect ? "handoff-preview:" + id : requireAuthorityStoreId(input.operation_id, "operation id");
+        const note = JSON.stringify(buildContinuationNote(draft, sessionId, computeContinuationTodoFacts(todo)));
+        const result = await executeCoordinationTodoUpdate(store, {...common, now: new Date(), dry_run: inspect,
+          operation_id: operation, expected_provider_revision: revision, expected_registry_sha256: registry,
+          continuation_draft_id: id, idle_continuation: true, patch: {note}, clear_fields: []}, ready, checkWorkspace);
+        // The underlying update diagnostics can include lease keys. Expose
+        // only the selected note on preview and a bounded receipt on save.
+        if (!inspect && result.status === "ambiguous") {
+          return {ok: false, status: result.status, reason_code: result.reason_code,
+            reason: "Save may have committed. Retry the identical request with the original operation id.",
+            recovery: {operation_id: operation, retry_with_same_operation_id: true}};
+        }
+        if (inspect ? result.status !== "planned" : !accepted.has(String(result.status))) {
+          return reject(String(result.reason_code ?? result.conflict_kind ?? "continuation_not_ready"),
+            "Check current ownership, registration, execution and files before reviewing the task again");
+        }
+        if (inspect) return preview;
+        const current = await store.loadAuthority();
+        const index = current.status === "loaded" ? indexCoordinationProjection(current.head, goalId) : null;
+        const saved = index?.todos.get(todoId);
+        const lease = index?.leases.get(todoId);
+        const verified = current.status === "loaded" && current.head.handoff_mode === "hard_lease" &&
+          current.provider_revision === result.provider_revision && saved?.claimed_by === agentId && saved.note === note &&
+          validateContinuationNote(note, computeContinuationTodoFacts(saved)).valid &&
+          lease?.status === "released" && lease.owner === agentId &&
+          lease.idempotency_key === claimExecutionKey(goalId, todoId, agentId, idleDraftOperation(id)) &&
+          await matchesObservedLeaseWorkspace(checkout, observeWorkspace) && await ready();
+        return {ok: verified, action: "prepare", ...scope, result: {operation_id: operation, status: result.status},
+          note_readback_verified: verified, provider_revision: current.status === "loaded" ? current.provider_revision : null,
+          ...(!verified ? {reason_code: "continuation_not_ready",
+            reason: "Save recorded. Inspect the current note and execution before transferring."} : {})};
       }
-      if (input.draft_id !== id) return reject("continuation_not_ready", "Review the changed draft before preparing");
+      if (inspect) return preview;
       context = draft;
     } else {
       context = buildContextFromInput(input);
