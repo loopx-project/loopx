@@ -526,6 +526,60 @@ def test_configure_continuation_accepts_joined_wildcard_and_rejects_arbitrary_wi
         )
 
 
+def test_running_grant_change_revisits_pending_mention_without_new_inbox_file(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from loopx.extensions.lark import managed_inbox_steering as steering
+
+    project = _init_project(tmp_path)
+    cfg = _write_collector(project)
+    chat = "oc_livegrant001"
+    route = joined_chat_route_key(chat)
+    mid = "om_pending_live"
+    _run_collector_events(tmp_path, project, cfg, [{
+        "schema_version": "lark_event_inbox_event_v0", "event_id": "evt_live_grant",
+        "message_id": mid, "chat_id": chat, "sender_type": "user", "sender_id": "ou_peer_hot00001",
+        "content": json.dumps({"text": "@SyntheticBot please investigate"}),
+        "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
+    }])
+    policy = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    state = json.loads(policy.read_text())
+    row = state["chats"][chat]
+    row["approved_message_ids"] = ["om_unrelated"]
+    policy.write_text(json.dumps(state))
+    directory = policy.parent / route
+    stamp = directory.stat().st_mtime_ns
+
+    svc = Mock()
+    session = dict(session_id="sid", managed_agent_id="worker", goal_id="demo", continue_goal=True,
+                   continuation_reply_routes=[JOINED_CHAT_WILDCARD_ROUTE], active_turn_id="turn")
+    turn = dict(turn_id="turn", status="running", upstream_turn_id="running", origin="lark",
+                client_turn_id="inbox.initial", started_at="2020-01-01T00:00:00Z")
+    svc.store.load_session.return_value = session
+    svc.store.turn_for_client.return_value = {"status": "running"}
+    monkeypatch.setattr(steering, "native_goal_source", lambda *_: (tmp_path / "registry", tmp_path))
+    monkeypatch.setattr(steering, "resolve_goal_project_route", lambda **kw: ({}, project, cfg))
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda *a, **kw: cfg)
+    monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *a, **kw: None)
+    monkeypatch.setattr(steering, "_reconcile_existing_ingress_if_settled", lambda *a, **kw: None)
+    observations = {}
+
+    def poll():
+        if observations:
+            observations["sid"] = ("turn", 0, observations["sid"][2])
+        steering.steer_running_inbox(svc, session, turn, observations)
+
+    poll()
+    svc.admit.assert_not_called()
+    row["approved_message_ids"].append(mid)
+    policy.write_text(json.dumps(state))
+    assert directory.stat().st_mtime_ns == stamp
+    poll()
+    svc.store.turn_for_client.assert_called_once_with("sid", steering._mention_ingress_id(route, mid))
+    poll()
+    svc.admit.assert_called_once()
+
+
 def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_idle_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -644,6 +698,25 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
     assert steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE) is None
     assert not submitted
     ack.unlink()
+
+    # A grant withdrawn after route lookup must still block the actual message.
+    policy = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
+    granted = policy.read_text()
+    inspect = steering.inspect_loaded_inbox
+
+    def revoke_before_dispatch(*args, **kwargs):
+        result = inspect(*args, **kwargs)
+        state = json.loads(granted)
+        state["chats"][owner_chat].update(speak_policy="observe_only", approved_message_ids=[])
+        policy.write_text(json.dumps(state))
+        return result
+
+    with monkeypatch.context() as context:
+        context.setattr(steering, "inspect_loaded_inbox", revoke_before_dispatch)
+        assert steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE) is None
+        assert policy.read_text() != granted
+        assert not submitted
+    policy.write_text(granted)
     delivered = steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE)
     assert delivered is not None and delivered["turn_id"] == "turn-joined-1"
     assert len(submitted) == 1

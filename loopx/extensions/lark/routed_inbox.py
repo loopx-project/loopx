@@ -5,7 +5,7 @@ import json
 from collections.abc import Collection, Mapping, Sequence
 from functools import partial
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from ..ts_runtime import TsExtensionInvocationError, TsExtensionRuntimeUnavailableError, invoke_ts_module_export
 from .event_collector import (
@@ -688,14 +688,17 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
             return {"ok": status == "not_captured", "schema_version": "lark_material_review_readback_v0",
                     "status": status, "write_performed": False}
         return read_material_review(next(iter(matches.values())), message)
-    selected = resolve_routed_lark_inbox_route(
+    selected = resolve_routed_lark_inbox_source(
         project=project, config_path=config_path, route_key=route_key, include_observe_only=True,
     )
-    try:
-        config = load_lark_event_inbox_config(project=project, config_path=selected)
-    except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
-        raise LarkInboxConfigUnavailableError(str(exc)) from exc
-    return read_material_review(config, message)
+    return read_material_review(selected.config, message)
+
+
+class ResolvedInbox(NamedTuple):
+    ref: str
+    config: dict[str, Any]
+    # Poll invalidation only. Actual dispatch still checks the current message grant.
+    grant_key: tuple[str, tuple[str, ...]] | None = None
 
 
 def resolve_routed_lark_inbox_route(
@@ -707,23 +710,39 @@ def resolve_routed_lark_inbox_route(
 ) -> str:
     """Resolve one explicit top-level route without exposing its target."""
 
+    return resolve_routed_lark_inbox_source(
+        project=project, config_path=config_path, route_key=route_key, include_observe_only=include_observe_only,
+    ).ref
+
+
+def resolve_routed_lark_inbox_source(
+    *,
+    project: str | Path,
+    config_path: str | Path,
+    route_key: str | None,
+    include_observe_only: bool = False,
+) -> ResolvedInbox:
+    """Keep the validated target and its reference together for a single read."""
+
     kind, source = _load_inbox_source(project, config_path)
     requested = str(route_key or "").strip()
     if kind == "inbox":
         if requested not in {"", "default"}:
             raise ValueError("single Lark inbox accepts only the default route")
-        return str(config_path)
+        return ResolvedInbox(str(config_path), source)
     routes = source["routes"]
     matches = [
-        str(route["event_inbox_config_ref"])
+        ResolvedInbox(str(route["event_inbox_config_ref"]), route["inbox"])
         for route in routes
         if str(route["route_key"]) == requested
     ]
     if not matches and is_joined_chat_route_key(requested):
         for dyn in joined_routes_for_collector(source):
             if dyn["route_key"] == requested and (include_observe_only or joined_route_has_grant(dyn)):
-                _joined_inbox_config(project, dyn)
-                matches.append(str(dyn["event_inbox_config_ref"]))
+                matches.append(ResolvedInbox(
+                    str(dyn["event_inbox_config_ref"]), _joined_inbox_config(project, dyn),
+                    (dyn["speak_policy"], tuple(dyn["approved_message_ids"])),
+                ))
     if not requested or len(matches) != 1:
         raise ValueError(
             "routed Lark inbox requires exactly one configured route_key"

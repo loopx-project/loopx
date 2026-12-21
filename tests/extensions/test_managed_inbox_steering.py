@@ -267,17 +267,9 @@ def test_deliver_idle_mention_converts_bound_mention_and_skips_already_steered(
         {"turn_id": "t_idle", "origin": "lark"},
         True,
     )
-    monkeypatch.setattr(
-        steering,
-        "_resolve_route_inbox",
-        lambda _svc, _act, route: (
-            tmp_path / "registry.json",
-            tmp_path / "runtime",
-            {"control_plane": {}},
-            tmp_path,
-            inbox_a if route == "group_a" else inbox_b,
-        ),
-    )
+    monkeypatch.setattr(steering, "native_goal_source", lambda *_: (tmp_path / "registry.json", tmp_path / "runtime"))
+    monkeypatch.setattr(steering, "resolve_goal_project_route", lambda **kw: ({}, tmp_path, collector))
+    monkeypatch.setattr(steering, "goal_inbox_config", lambda *a, **kw: collector)
     monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *_a, **_kw: {"ok": True})
 
     delivered = steering.deliver_idle_mention(service, actor, "group_a")

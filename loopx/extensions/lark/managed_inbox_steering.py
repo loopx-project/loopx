@@ -66,7 +66,7 @@ from .joined_chat_speak_policy import (
 )
 from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
-from .routed_inbox import resolve_routed_lark_inbox_route
+from .routed_inbox import ResolvedInbox, resolve_routed_lark_inbox_source
 
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
@@ -499,7 +499,7 @@ def _resolve_route_inbox(
     service: Any,
     actor: Mapping[str, Any],
     route: str,
-) -> tuple[Path, Path, Mapping[str, Any], Path, str] | None:
+) -> tuple[Path, Path, Mapping[str, Any], Path, ResolvedInbox] | None:
     registry, runtime = native_goal_source(service.controller, actor["goal_id"])
     goal, project, _ = resolve_goal_project_route(
         registry_path=registry, goal_id=actor["goal_id"]
@@ -507,16 +507,16 @@ def _resolve_route_inbox(
     config = goal_inbox_config(goal, agent_id=actor["agent_id"])
     if not config:
         return None
-    ref = resolve_routed_lark_inbox_route(
+    target = resolve_routed_lark_inbox_source(
         project=project, config_path=config, route_key=route
     )
-    source = load_lark_event_inbox_config(project=project, config_path=ref)
+    source = target.config
     if not source["enabled"] or not source["inbox_path"].is_dir():
         return None
     reply_cfg = source.get("reply")
     if not isinstance(reply_cfg, Mapping) or reply_cfg.get("enabled") is not True:
         return None
-    return registry, runtime, goal, project, ref
+    return registry, runtime, goal, project, target
 
 
 def _expand_session_reply_routes(
@@ -755,35 +755,38 @@ def steer_running_inbox(
     prev_snapshot = previous[2] if previous and previous[0] == tid else None
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
-    route_targets: list[tuple[str, Path, Path, Mapping[str, Any], Path, str, Path, int]] = []
+    route_targets = []
     for route in _expand_session_reply_routes(service, actor, routes):
         try:
             resolved = _resolve_route_inbox(service, actor, route)
+            if resolved is None:
+                continue
+            *_, target = resolved
+            directory = target.config["inbox_path"]
+            stamp = (route, directory, directory.stat().st_mtime_ns, target.grant_key)
         except (OSError, ValueError):
             continue
-        if resolved is None:
-            continue
-        registry, runtime, goal, project, ref = resolved
-        directory = load_lark_event_inbox_config(project=project, config_path=ref)["inbox_path"]
-        route_targets.append((route, registry, runtime, goal, project, ref, directory, directory.stat().st_mtime_ns))
+        route_targets.append((stamp, resolved))
 
     if not route_targets:
+        observations[sid] = (tid, tick + 5, None)
         return
-    snapshot = tuple((route, directory, mtime_ns) for route, *_mid, directory, mtime_ns in route_targets)
+    # A one-shot grant updates the policy outside the inbox directory.
+    snapshot = tuple(stamp for stamp, _ in route_targets)
     if prev_snapshot == snapshot:
         return
 
     started = datetime.fromisoformat(str(turn["started_at"]).replace("Z", "+00:00"))
     now = datetime.now(timezone.utc)
-    delivery_root = _managed_delivery_root(service.controller, fallback_runtime=route_targets[0][2])
 
     complete = True
-    for route, registry, runtime, goal, project, ref, _directory, _mtime_ns in route_targets:
+    for (route, *_), (registry, runtime, goal, project, target) in route_targets:
+        ref, source_cfg = target.ref, target.config
+        delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
         # Use the enrolled route's private pending projection. Old material in any
         # collector page must not crowd a new mention out of the public drain limit.
         _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
         try:
-            source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
             rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
         except (OSError, ValueError):
             # Repairing an ACK in place need not change the directory mtime.
@@ -1039,11 +1042,11 @@ def deliver_idle_mention(
         return None
     if resolved is None:
         return None
-    registry, runtime, goal, project, ref = resolved
+    registry, runtime, goal, project, target = resolved
+    ref, source_cfg = target.ref, target.config
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
     is_dynamic = is_joined_chat_route_key(route)
     try:
-        source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
         rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
     except (OSError, ValueError):
         return None
