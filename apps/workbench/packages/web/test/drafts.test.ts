@@ -67,6 +67,51 @@ test('a pending send keeps its original operation and scope when the draft is re
   assert.equal(readDrafts(restored).controller.sending, undefined);
 });
 
+test('a recalled draft is stored alongside its pending send until settlement', () => {
+  const storage = memory();
+  const sending = { text: 'pending', after: 'previous' };
+  const followUp = { text: 'recalled', notes: [{ quote: 'quoted', comment: 'keep' }] };
+  const pending = { text: sending.text, notes: [], sending };
+  const edited = { ...followUp, videos: ['memory only'] };
+  writeDraft(storage, 'a', { ...pending, followUp: edited }, 1);
+  assert.equal(storage.getItem(DRAFTS_KEY)?.includes('memory only'), false);
+  writeDraft(storage, 'b', { text: 'other', notes: [] }, 2);
+  assert.deepEqual(readDrafts(storage).a, { ...pending, followUp, at: 1 });
+  const unconfirmed = [{ ...pending, images: ['memory only'] }];
+  writeDraft(storage, 'a', { text: '', notes: [], unconfirmed }, 3);
+  assert.deepEqual(readDrafts(storage).a, { text: '', notes: [], unconfirmed: [pending], at: 3 });
+  writeDraft(storage, 'a', followUp, 4);
+  assert.deepEqual(readDrafts(storage).a, { ...followUp, at: 4 });
+});
+
+test('a recalled message survives saving again after an attachment-only send lost its bytes on reload', () => {
+  const storage = memory();
+  const followUp = { text: 'recalled', notes: [] };
+  const pending = { text: '', notes: [], sending: { text: '', after: null }, images: [{}], followUp };
+  writeDraft(storage, 'a', pending, 1);
+  const saved = readDrafts(storage).a;
+  assert.equal(storedDraftKeys(storage).has('a'), true);
+  writeDraft(storage, 'a', saved, 2);
+  assert.deepEqual(readDrafts(storage).a.followUp, followUp);
+});
+
+test('only a valid pending send can carry a separate recalled draft', () => {
+  const body = { text: 'primary', notes: [], at: 1 };
+  const sending = { text: body.text, after: null };
+  const followUp = { text: 'recalled', notes: [] };
+  for (const [fields, expected] of [
+    [{}, body],
+    [{ sending }, { ...body, sending }],
+    [{ followUp }, body],
+    [{ unconfirmed: [null, { ...body, sending: 'broken' }] }, body],
+    [{ sending: 'broken', followUp }, body],
+    [{ sending, followUp: { text: 3 } }, { ...body, sending }],
+  ]) {
+    const storage = memory({ [DRAFTS_KEY]: JSON.stringify({ a: { ...body, ...fields } }) });
+    assert.deepEqual(readDrafts(storage).a, expected);
+  }
+});
+
 test('a noted passage keeps its file and the conversation it came from', () => {
   const s = memory();
   const note = { quote: 'q', comment: '', file: 'a.md', source: { threadId: 'th', turnId: 'turn' } };

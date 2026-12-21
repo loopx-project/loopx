@@ -24,6 +24,7 @@ from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
 )
+from ..file_lock import LockAcquireTimeoutError
 from ..paths import effective_runtime_root
 
 
@@ -31,10 +32,16 @@ def refresh_from_current_source(
     refresh: Callable[..., dict[str, Any]], /, *,
     original: SettlementIdentity | None = None, root: Path | None = None, **request: Any,
 ) -> dict[str, Any]:
-    """Restart one invalidated read, never the caller's work or a delivered write."""
+    """Share one fresh admission across source drift and index contention."""
     try:
         return refresh(**request)
-    except StaleCanonicalQuotaSourceError:
+    except (StaleCanonicalQuotaSourceError, LockAcquireTimeoutError) as error:
+        # Only an original task can retry accounting admission. Nested
+        # maintenance locks must still yield immediately to the other writer.
+        if isinstance(error, LockAcquireTimeoutError) and (
+            not error.waited_for("refresh-state") or original is None or not original.todo_id or request.get("dry_run")
+        ):
+            raise
         goal, agent = request["goal_id"], request.get("agent_id")
         todo, review = request.get("todo_id"), request.get("replan_obligation_id")
         turn = request.get("turn_instance_id")

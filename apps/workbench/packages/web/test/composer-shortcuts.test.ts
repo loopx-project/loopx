@@ -374,7 +374,8 @@ test('runOptimisticMainSend forwards mode=steer to api.sendQueuedNow instead of 
 
   let threads: Thread[] = [makeThread()];
   const steered: Array<{ threadId: string; queuedId: string }> = [];
-  let failWith404 = false;
+  let promotionError: Error | undefined;
+  const errors: unknown[] = [];
   let refreshCount = 0;
   let seq = 0;
   const optimistic: OptimisticTurnsController = {
@@ -396,7 +397,7 @@ test('runOptimisticMainSend forwards mode=steer to api.sendQueuedNow instead of 
     startTurn: async () => ({ queued: true as const, id: `q-${++seq}`, position: 1 }),
     sendQueuedNow: async (threadId: string, queuedId: string) => {
       steered.push({ threadId, queuedId });
-      if (failWith404) throw new ApiError('no such waiting message', {}, 404);
+      if (promotionError) throw promotionError;
     },
     uploadVideo: async () => { throw new Error('unused'); },
     deleteThread: async () => undefined,
@@ -447,6 +448,7 @@ test('runOptimisticMainSend forwards mode=steer to api.sendQueuedNow instead of 
     optimistic,
     pendingCreations: { current: new Map<string, PendingThreadCreation>() },
     refreshThreads: () => { refreshCount += 1; },
+    onSteerError: error => { errors.push(error); },
   });
 
   // Queue mode keeps the item in threads[0].queued without calling sendQueuedNow.
@@ -462,8 +464,17 @@ test('runOptimisticMainSend forwards mode=steer to api.sendQueuedNow instead of 
   assert.equal(threads[0]!.queued.length, 0);
 
   // A 404 from sendQueuedNow (turn ended and already popped q-3) settles cleanly without throwing.
-  failWith404 = true;
+  promotionError = new ApiError('no such waiting message', {}, 404);
   await send('steer as turn finishes', 'steer');
   assert.deepEqual(steered.at(-1), { threadId: 't-running', queuedId: 'q-3' });
   assert.equal(refreshCount, 3);
+  assert.deepEqual(errors, []);
+
+  // Enqueue succeeded. A failed promotion must not reject the whole send and restore a duplicate.
+  promotionError = new ApiError('turn changed', {}, 409);
+  await send('already queued', 'steer');
+  assert.deepEqual(errors, [promotionError]);
+  assert.equal(refreshCount, 4);
+  assert.equal(seq, 4);
+  assert.deepEqual(steered.at(-1), { threadId: 't-running', queuedId: 'q-4' });
 });
