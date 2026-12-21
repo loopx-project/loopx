@@ -7,8 +7,9 @@ import re
 import tempfile
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ...control_plane.capability_hooks import POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
 from ...control_plane.effect_runtime import effect_runtime_result
@@ -21,22 +22,10 @@ from ...registry import (
     atomic_write_json,
 )
 from ...file_lock import LockAcquisitionPolicy, exclusive_file_lock
-from .core import _reject_raw_keys
-from .post_writeback_hook import (
-    PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID,
-    evaluate_periodic_report_trigger_evaluation_intent,
-)
-from .request_action import (
-    PeriodicReportRequestPorts,
-    periodic_report_request_intents,
-    request_entry_for_intent,
-    settle_periodic_report_request,
-)
 from .goal_configuration import (
     managed_session_report_destination,
     uses_default_review_destination,
 )
-from .machine_defaults import build_periodic_report_delivery_authority
 from .runtime_hooks import (
     CAPABILITY_ID as CAPABILITY_ID,
     HOOK_ID as HOOK_ID,
@@ -45,6 +34,34 @@ from .runtime_hooks import (
     read_active_delivery_subscription as _active_delivery_subscription,
 )
 from .cadence_journal import cadence_intent, cadence_journal_path, read_cadence_journal
+
+if TYPE_CHECKING:
+    from .request_action import PeriodicReportRequestPorts
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID": (".post_writeback_hook", "PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID"),
+    "PeriodicReportRequestPorts": (".request_action", "PeriodicReportRequestPorts"),
+    "_reject_raw_keys": (".core", "_reject_raw_keys"),
+    "build_periodic_report_delivery_authority": (".machine_defaults", "build_periodic_report_delivery_authority"),
+    "evaluate_periodic_report_trigger_evaluation_intent": (".post_writeback_hook", "evaluate_periodic_report_trigger_evaluation_intent"),
+    "periodic_report_request_intents": (".request_action", "periodic_report_request_intents"),
+    "request_entry_for_intent": (".request_action", "request_entry_for_intent"),
+    "settle_periodic_report_request": (".request_action", "settle_periodic_report_request"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 CONSUMPTION_RECEIPT_SCHEMA = "periodic_report_intent_consumption_receipt_v0"
@@ -283,7 +300,7 @@ def _valid_sidecar_intent(
         value.get("schema_version") != POST_WRITEBACK_HOOK_RECEIPT_SCHEMA_VERSION
         or value.get("dispatch_id") != dispatch_id
         or value.get("status") != "intent_recorded"
-        or value.get("hook_id") != PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID
+        or value.get("hook_id") != _lazy("PERIODIC_REPORT_POST_WRITEBACK_HOOK_ID")
         or value.get("capability_id") != CAPABILITY_ID
         or value.get("error_code") is not None
         or type(value.get("attempt_count")) is not int
@@ -296,7 +313,7 @@ def _valid_sidecar_intent(
     if intent.get("source_receipt_id") != value.get("source_receipt_id"):
         return None
     try:
-        decision = evaluate_periodic_report_trigger_evaluation_intent(intent)
+        decision = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
     except ValueError:
         return None
     if decision.get("eligible") is not True:
@@ -327,13 +344,13 @@ def pending_periodic_report_intents(
             goal_id=goal_id, agent_id=agent_id, subscription=subscription)
         return [cadence] if cadence is not None else []
     pending: list[dict[str, Any]] = []
-    for intent in periodic_report_request_intents(
+    for intent in _lazy("periodic_report_request_intents")(
         runtime_root=runtime_root,
         goal_id=goal_id,
         agent_id=agent_id,
     ):
         try:
-            decision = evaluate_periodic_report_trigger_evaluation_intent(intent)
+            decision = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
         except ValueError:
             continue
         if decision.get("eligible") is not True:
@@ -805,7 +822,7 @@ def _load_editorial_response(
         raise ValueError("periodic-report editorial response is unreadable") from exc
     if not isinstance(response, Mapping):
         raise ValueError("periodic-report editorial response must be an object")
-    _reject_raw_keys(response, "periodic-report editorial response")
+    _lazy("_reject_raw_keys")(response, "periodic-report editorial response")
     if (
         response.get("schema_version") != EDITORIAL_RESPONSE_SCHEMA
         or response.get("request_digest") != request.get("request_digest")
@@ -1028,11 +1045,11 @@ def _consume_pending_periodic_report_intent(
             "status": "original_conversation_required", "goal_id": goal_id,
             "agent_id": agent_id, "external_writes_performed": False}
     intent = intents[0]
-    trigger = evaluate_periodic_report_trigger_evaluation_intent(intent)
+    trigger = _lazy("evaluate_periodic_report_trigger_evaluation_intent")(intent)
     payload = intent["payload"]
     report_request = payload.get("report_request")
     request_entry = (
-        request_entry_for_intent(
+        _lazy("request_entry_for_intent")(
             runtime_root=runtime_root,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -1081,7 +1098,7 @@ def _consume_pending_periodic_report_intent(
             and isinstance(durable, Mapping)
             and durable.get("status") == "delivery_ready"
         ):
-            settlement = settle_periodic_report_request(
+            settlement = _lazy("settle_periodic_report_request")(
                 registry_path=registry_path,
                 runtime_root=runtime_root,
                 goal_id=goal_id,
@@ -1226,7 +1243,7 @@ def _consume_pending_periodic_report_intent(
         document=document, artifacts=[markdown, html]
     )
     generation = bundle["generation_receipt"]
-    delivery_authority = None if steward_review else build_periodic_report_delivery_authority(subscription)
+    delivery_authority = None if steward_review else _lazy("build_periodic_report_delivery_authority")(subscription)
     result: dict[str, Any] = {
         "ok": True,
         "schema_version": CONSUMPTION_RECEIPT_SCHEMA,
@@ -1367,7 +1384,7 @@ def _consume_pending_periodic_report_intent(
     }
     atomic_write_json(receipt_path, durable)
     if request_entry is not None:
-        settlement = settle_periodic_report_request(
+        settlement = _lazy("settle_periodic_report_request")(
             registry_path=registry_path,
             runtime_root=runtime_root,
             goal_id=goal_id,
