@@ -477,6 +477,27 @@ function requireDeliveryWorktree(params: JsonObject, agentId: unknown): void {
   }
 }
 
+/** Reconnecting transports never proves a read. A failed reader must present
+ * its own client id in addition to the committed turn, then read again. */
+function reconnectProofMatches(move: JsonObject): boolean {
+  const stored = jsonObject(move.reconnect_evidence);
+  if (!stored || !Array.isArray(stored.tail) || stored.session_id !== move.session_id
+      || stored.turn_id !== move.reconnect_after_turn_id) return false;
+  const last = jsonObject(stored.tail.at(-1));
+  if (!last || last.turn_id !== stored.turn_id) return false;
+  if (move.failed_read_client_turn_id === undefined) {
+    return last.role === "agent" && stored.status === "completed";
+  }
+  const first = jsonObject(stored.tail.at(-2));
+  return typeof move.failed_read_client_turn_id === "string" && !!move.failed_read_client_turn_id.trim()
+    && stored.client_turn_id === move.failed_read_client_turn_id && stored.origin === "web"
+    && stored.status === "failed" && typeof stored.completed_at === "string" && !!stored.completed_at.trim()
+    && stored.same_request === true && stored.delta_count === 0 && stored.has_response === false && stored.turn_messages === 2
+    && first?.role === "user" && first.turn_id === stored.turn_id && last.role === "error"
+    && (stored.error_code === "usage_limit_exceeded" || stored.error_code === "quota_exhausted"
+      || stored.error_code === "model_auth_unavailable");
+}
+
 /** Registration and current Goal lifetime are observed by the host, never by
  * a message or the selected executor/model. This creates no scheduling grant. */
 export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
@@ -528,6 +549,9 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
     const host = managedSessionHostForSession(source);
     const target = typeof move.executor === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(move.executor);
     const reconnect = move.reconnect_after_turn_id !== undefined;
+    if (!reconnect && (move.reconnect_evidence !== undefined || move.failed_read_client_turn_id !== undefined)) {
+      throw new EffectRuntimeRequestError("only a reconnection may carry turn evidence");
+    }
     if (reconnect) {
       const history = source.upstream_context_history;
       const prior = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
@@ -539,6 +563,7 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
           || typeof prior.thread_id !== "string" || !prior.thread_id.trim() || source.upstream_thread_id === prior.thread_id
           || source.managed_subscription != null
           || typeof move.reconnect_after_turn_id !== "string" || !/^[a-f0-9]{32}$/.test(move.reconnect_after_turn_id)
+          || !reconnectProofMatches(move)
           || source.agent_model_id !== move.agent_model_id || source.requested_agent_model_id !== move.agent_model_id
           || (source.requested_agent_reasoning_effort ?? null) !== move.agent_reasoning_effort) {
         throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
@@ -565,7 +590,8 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || (target && move.subscription_slot !== undefined) || params.request != null || params.turn != null) {
       throw new EffectRuntimeRequestError("handoff requires the unchanged idle managed member and a confirmed local executor");
     }
-    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, executor: move.executor};
+    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, executor: move.executor,
+      ...(reconnect && {reconnect_after_turn_id: move.reconnect_after_turn_id})};
   }
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }

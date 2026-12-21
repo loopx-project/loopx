@@ -158,7 +158,8 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
             from_executor: 'agy-cli', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'medium',
             if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: 'new-stamp',
-            reconnect_after_turn_id: facts.preparationIds[0] });
+            reconnect_after_turn_id: facts.preparationIds[0],
+            ...(facts.codexQuotaError && { failed_read_client_turn_id: [...submitted.keys()][0] }) });
           if (facts.rejectReconnect) return res.writeHead(400).end();
           facts.reconnects++;
           Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } });
@@ -223,7 +224,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
           target.updated_at = 'quota-blocked';
           facts.preparationIds.push(turn_id);
           submitted.set(body.client_turn_id, turn_id);
-          messages.push({ turn_id, role: 'user', text: body.message });
+          messages.push({ turn_id, role: 'user', text: body.message }, { turn_id, role: 'error', text: 'No response' });
           return ok({ session_id: receiver, turn_id });
         }
         if (target.agent_id === 'agy-cli') target.updated_at = 'agy-read-stamp';
@@ -1459,4 +1460,65 @@ test('Codex-only handoff surfaces handoff_quota on usage_limit_exceeded and reti
   assert.equal(target.session_id, receiver);
   assert.equal(target.continue_goal, true);
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
+});
+
+for (const autoContinue of [false, true]) test('cold retry of a quota-blocked reader, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, target, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: true, codexQuotaError: 'usage_limit_exceeded' });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue };
+  assert.equal((await call(request)).status, 502);
+  Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null } });
+  assert.equal((await call()).status, 200);
+  assert.equal((await call({ ...request, autoContinue: !autoContinue })).status, 409);
+  facts.laterTurn = true;
+  assert.equal((await call(request)).status, 409);
+  facts.laterTurn = false;
+  facts.rejectReconnect = true;
+  assert.equal((await call(request)).status, 409);
+  assert.equal(registryGoal().released, undefined);
+  assert.deepEqual([facts.turns, facts.transfers, facts.reconnects, facts.enables], [1, 1, 0, 0]);
+  facts.rejectReconnect = false;
+  assert.equal((await call(request)).status, 200);
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.reconnects, facts.enables], [1, 2, 1, 1, Number(autoContinue)]);
+  assert.equal(registryGoal().released, true);
+  assert.equal(target.continue_goal, autoContinue);
+});
+
+for (const autoContinue of [false, true]) test('cold reader reconnect requires the latest reviewed transcript, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, append, target, registryGoal, service, thread } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: true, codexQuotaError: 'usage_limit_exceeded' });
+  let race = 0;
+  t.mock.method(manager, 'listModels', async () => {
+    if (race && --race === 0) append('Another correction');
+    return [{ id: 'carbon', efforts: ['medium'] }];
+  });
+  const original = { ...await selection(), destination, autoContinue };
+  assert.equal((await call(original)).status, 502);
+  Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null } });
+  const pending = service.binding(thread.id)!.handoff!;
+  append('Revised chapter');
+  assert.equal((await call(original)).code, 'handoff_changed');
+  const fresh = { ...original, ...await selection() };
+  assert.notEqual(fresh.revision, original.revision);
+  let reviewed = fresh;
+  if (autoContinue) {
+    race = 2;
+    assert.equal((await call(fresh)).code, 'handoff_changed');
+    assert.equal(race, 0);
+    reviewed = { ...original, ...await selection() };
+    assert.notEqual(reviewed.revision, fresh.revision);
+  }
+  assert.equal(registryGoal().released, undefined);
+  assert.deepEqual([facts.transfers, facts.reconnects, facts.turns, facts.enables], [1, 0, 1, 0]);
+  const result = await call(reviewed);
+  assert.equal(result.status, 200, JSON.stringify(result));
+  assert.equal(result.handoff.sessionId, pending.sessionId);
+  assert.equal(result.handoff.revision, reviewed.revision);
+  assert.deepEqual(result.handoff.priorPreparationTurnIds, [pending.turnId]);
+  assert.equal(result.handoff.phase, 'completed');
+  assert.equal((await call(reviewed)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.reconnects, facts.enables], [1, 2, 1, 1, Number(autoContinue)]);
+  assert.equal(registryGoal().released, true);
 });
