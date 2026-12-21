@@ -540,7 +540,10 @@ def _check_dsh(
                 if not isinstance(maintainers, list):
                     raise ValueError("expected a maintainer list")
                 versions = list(npm_data["versions"])
-                latest_tag = npm_data["dist-tags"].get("latest")
+                tags = npm_data["dist-tags"]
+                if "latest" in tags and (not isinstance(tags["latest"], str) or not tags["latest"].strip()):
+                    raise ValueError("invalid npm latest tag")
+                latest_tag = tags.get("latest")
                 if version in versions:
                     target = npm_data["versions"][version]
                     if not isinstance(target, dict) or target.get("version") != version:

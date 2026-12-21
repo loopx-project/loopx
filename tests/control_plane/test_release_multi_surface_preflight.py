@@ -191,6 +191,13 @@ def _published_release(_repo: str, tag: str) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("npm_status", "npm_payload", "expected_state", "expected_code", "expected_published"),
     [
+        (
+            200,
+            {"dist-tags": {"latest": None}, "versions": {"0.1.1-beta.7": {"version": "0.1.1-beta.7"}}},
+            "error",
+            "release_readback_unavailable",
+            False,
+        ),
         (404, {}, "bootstrap_required", "npm_bootstrap_required", False),
         (
             200,
