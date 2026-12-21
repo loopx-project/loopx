@@ -5,7 +5,7 @@ import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { GoalTodoInspector } from '../src/components/GoalTodoInspector';
 import { ManagedHandoffOwner } from '../src/components/ManagedExecutorHandoff';
 import { HandoffChoice } from '../src/components/HandoffPicker';
-import { t } from '../src/i18n';
+import { formatDateTime, t } from '../src/i18n';
 import { setLoopxHostId } from '../src/loopx/host-url';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
@@ -391,4 +391,35 @@ test('replace pages, mark bounded results and drop a late answer after switching
   await act(async () => finish(Response.json(history)));
   assert.ok(!has(linked.request_id) && !has(t('loopx.returns.accepted')));
   act(() => ui.unmount());
+});
+
+test('task diagnostics show who changed a validation rule without treating it as acceptance', async ctx => {
+  const at = '2026-01-02T01:02:03Z';
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (path: string) => {
+    reads.push(new URL(path, 'https://example.invalid').pathname);
+    return Response.json({
+      ...task, status: 'open', completion_validation_required: true,
+      completion_validation_revision: 2, completion_validation_sha256: 'b'.repeat(64),
+      completion_validation_revision_history: [
+        { revision: 1, actor_agent_id: 'editor', revised_at: at, declaration_sha256: 'a'.repeat(64) },
+        { revision: 2, actor_agent_id: 'writer', declaration_sha256: 'b'.repeat(64) },
+        { outcome: 'accepted', status: 'passed', validation_command_argv: ['private-command'] },
+      ],
+    });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view()); });
+  ctx.after(() => { act(() => ui.unmount()); });
+  const panel = ui.root.findByProps({ 'data-testid': 'todo-protocol-diagnostics' });
+  const versions = panel.findAllByType('dt').filter(term => term.children.includes(t('loopx.tasks.inspector.ruleChange')));
+  assert.deepEqual(versions.map(term => term.findByType('code').children[0]), ['1', '2', t('common.unknown')]);
+  assert.equal(panel.findAllByType('code').filter(el => el.children[0] === 'bbbbbbbbbbbb').length, 1);
+  const first = versions[0].parent!;
+  assert.deepEqual(first.findAllByType('dd').slice(0, 2).map(cell => cell.children[0]),
+    [t('loopx.tasks.inspector.ruleEditedBy', 'editor'), formatDateTime(at)]);
+  assert.deepEqual(first.findAllByType('code').map(cell => cell.children[0]), ['1', 'aaaaaaaaaaaa']);
+  const { has } = controls(ui);
+  assert.ok(!has('private-command') && !has('passed') && !has('accepted'));
+  assert.deepEqual(reads, ['/api/loopx/api/chat/todo/detail']);
 });
