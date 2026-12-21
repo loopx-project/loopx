@@ -5054,9 +5054,11 @@
   .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add { opacity: 1; }
 }
 @media (hover: none), (pointer: coarse) {
-  .loop-goal-rename, .loop-goal-add { display: none; }
+  .loop-goal-rename { display: none; }
+  .loop-goal-add { width: 40px; height: 40px; opacity: 1; }
 }
-.compact .loop-goal-rename, .compact .loop-goal-add { display: none; }
+.compact .loop-goal-rename { display: none; }
+.compact .loop-goal-add { opacity: 1; }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
   border: 0;

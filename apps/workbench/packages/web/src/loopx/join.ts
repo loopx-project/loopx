@@ -3,6 +3,8 @@
  * `/api/loopx/launch/join`). The daemon verifies the registered Goal workspace.
  */
 
+import { useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { randomUuid } from '../random-id';
 import type { JoinCoreBindingResult } from '../../../daemon/src/adapters/loopx/core';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
@@ -45,8 +47,8 @@ export async function readJoinedThread(api: Pick<Api, 'thread'>, goalId: string,
   return thread;
 }
 
-export async function joinGoalConversation(token: string | undefined, input: JoinGoalInput, signal?: AbortSignal): Promise<JoinGoalResult> {
-  const res = await fetch(loopxApiPath('/api/loopx/launch/join'), {
+export async function joinGoalConversation(token: string | undefined, input: JoinGoalInput, signal?: AbortSignal, host?: string | null): Promise<JoinGoalResult> {
+  const res = await fetch(loopxApiPath('/api/loopx/launch/join', host), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -58,9 +60,72 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
   if (!res.ok || typeof json.threadId !== 'string' || !json.threadId.trim()) {
     throw new Error(typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`);
   }
+  // Older daemons omit goalId. An explicit mismatch must not become a saved receipt.
+  if ('goalId' in json && json.goalId !== input.goalId) throw new Error(t('loopx.goal.stateUnavailable'));
   return {
-    threadId: json.threadId, goalId: String(json.goalId ?? input.goalId), workspace: String(json.workspace ?? ''),
+    threadId: json.threadId, goalId: input.goalId, workspace: String(json.workspace ?? ''),
     permission: String(json.permission ?? ''), turnId: typeof json.turnId === 'string' ? json.turnId : null,
     ...('coreBinding' in json ? { coreBinding: readBinding(json.coreBinding, json.threadId) } : {}),
   };
+}
+
+type JoinReader = Pick<Api, 'thread'> & Partial<Pick<Api, 'host'>>;
+
+/** Share the daemon's replay key across retries of one user action, never across owners or Goals. */
+export function useGoalJoin(api: JoinReader | undefined, token: string | undefined, goalId: string | null, paused = false) {
+  const host = api?.host ?? null;
+  const scope = useMemo(() => ({}), [goalId, token, host]);
+  const [state, setState] = useState<{ scope: object; busy: boolean; request?: JoinGoalInput; receipt?: JoinGoalResult }>();
+  const current = state?.scope === scope ? state : undefined;
+  const opening = useRef<{ navigate: boolean }>();
+  useLayoutEffect(() => () => { opening.current = undefined; }, [scope]);
+  // An outage invalidates navigation even after recovery. Keep an accepted join for a read-only retry.
+  useLayoutEffect(() => () => { if (opening.current) opening.current.navigate = false; }, [api, paused]);
+
+  async function open(
+    input: { agent: string; text?: string; pickDirectory?: () => Promise<string | null> },
+    onReady: (thread: Thread, receipt: JoinGoalResult) => void,
+  ) {
+    if (!api || !goalId || paused || opening.current || (!current?.receipt && !input.agent)) return;
+    const operation = { navigate: true };
+    opening.current = operation;
+    const live = () => opening.current === operation && operation.navigate;
+    let request = current?.request;
+    let receipt = current?.receipt;
+    let signal: AbortSignal | undefined;
+    setState({ scope, busy: true, request, receipt });
+    try {
+      if (!receipt) {
+        const cwd = input.pickDirectory ? await input.pickDirectory() : undefined;
+        if (cwd === null || !live()) return;
+        const { agent } = input;
+        const text = input.text?.trim() || undefined;
+        if (!request || request.agent !== agent || request.cwd !== cwd || request.text !== text) {
+          request = { goalId, agent, cwd, text, clientRequestId: randomUuid().replaceAll('-', '') };
+        }
+        signal = AbortSignal.timeout(60_000);
+        receipt = await joinGoalConversation(token, request, signal, host);
+        if (!live()) return;
+        setState({ scope, busy: true, request, receipt });
+      }
+      signal = AbortSignal.timeout(20_000);
+      const thread = await readJoinedThread(api, goalId, receipt, signal);
+      if (live()) {
+        onReady(thread, receipt);
+        // After navigation a mounted overview must follow its current bound conversation.
+        receipt = undefined;
+        request = undefined;
+      }
+    } catch (cause) {
+      if (!live()) return;
+      if (signal?.aborted) throw new Error(t(receipt ? 'loopx.newChat.readTimeout' : 'loopx.newChat.joinTimeout'));
+      throw cause;
+    } finally {
+      if (opening.current === operation) {
+        opening.current = undefined;
+        setState({ scope, busy: false, request, receipt });
+      }
+    }
+  }
+  return { open, busy: !!current?.busy, receipt: current?.receipt };
 }
