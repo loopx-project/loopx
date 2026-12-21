@@ -196,6 +196,16 @@ function projectQuotaActionPortfolioV1(
   }
 
   const rawCandidates = inventory.items.filter((item) => item.runnable_candidate);
+  // Only already admitted inventory members can occupy a choice slot. Keep
+  // both priority levels visible even if the continuity anchor is itself P2.
+  const choice = request.advancement_choice == null ? null :
+    requireJsonObject(request.advancement_choice, "advancement_choice");
+  const sibling = choice && rawCandidates.find(item =>
+    item.todo_id === (primary.priority === "P2" ? choice.primary_todo_id : choice.todo_id));
+  const progress = sibling && sibling.todo_id !== primary.todo_id &&
+    (primary.priority === "P1" || primary.priority === "P2")
+    ? requireStringArray(choice!.progress_todo_ids, "progress_todo_ids") : null;
+  if (progress && sibling) rawCandidates.unshift(sibling);
   const seen = new Set<string>([candidateIdentity(primary)]);
   const alternativeActions: ActionCandidate[] = [];
   for (const [index, rawCandidate] of rawCandidates.entries()) {
@@ -247,13 +257,13 @@ function projectQuotaActionPortfolioV1(
   }
   return {
     schema_version: ACTION_PORTFOLIO_SCHEMA_VERSION,
-    primary: primaryProjection(primary),
+    ...(progress ? {} : {primary: primaryProjection(primary)}),
     selection_policy: {
       decision_owner: "agent",
       mode: requiresExplicitTurnBinding
         ? "explicit_turn_binding"
         : "recommended_only",
-      recommendation_role: requiresExplicitTurnBinding
+      recommendation_role: progress ? "none" : requiresExplicitTurnBinding
         ? "default_not_binding"
         : "only_runnable_action",
       requires_explicit_turn_binding: requiresExplicitTurnBinding,
@@ -262,7 +272,10 @@ function projectQuotaActionPortfolioV1(
       candidate_scope: "current_authoritative_eligible_todos",
       suggestions_exhaustive: false,
     },
-    suggested_actions: [
+    suggested_actions: progress ? [primary, ...alternativeActions]
+      .sort((a, b) => a.todo_id.localeCompare(b.todo_id))
+      .map(candidate => ({...suggestedActionProjection(candidate),
+        recent_progress_turns: progress.filter(id => id === candidate.todo_id).length})) : [
       allowedActionProjection(primary, "recommended"),
       ...alternativeActions.map((candidate) =>
         allowedActionProjection(candidate, "alternative")
@@ -314,10 +327,13 @@ function projectQuotaPlanningPacket(request: JsonObject): JsonObject {
     const portfolio = projectQuotaActionPortfolioV1({
       schema_version: ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
+      advancement_choice: request.advancement_choice,
       max_alternative_actions: DEFAULT_MAX_ALTERNATIVE_ACTIONS,
     }, requirePlanningChoice);
     if (portfolio !== null) projected.action_portfolio = portfolio;
+    const neutral = portfolio && (portfolio.selection_policy as JsonObject).recommendation_role === "none";
     const horizon = projectQuotaPlanningHorizon({
+      ...(neutral ? {choice_ids: (portfolio.suggested_actions as JsonObject[]).map(item => item.todo_id)} : {}),
       schema_version: PLANNING_HORIZON_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
       acceptance_gaps: request.acceptance_gaps,

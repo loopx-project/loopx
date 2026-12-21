@@ -57,13 +57,9 @@ from ..quota.projection_repair import (
     build_state_projection_gap_repair_hint,
 )
 from ..quota.recent_runs import (
+    agent_delivery_history,
     build_monitor_debt_arbitration as _build_monitor_debt_arbitration,
-)
-from ..quota.recent_runs import (
     goal_latest_runs as _goal_latest_runs,
-)
-from ..quota.recent_runs import (
-    latest_accountable_agent_delivery as _latest_accountable_agent_delivery,
 )
 from ..quota.stall_repair import (
     apply_stall_repair_delivery_guard,
@@ -745,11 +741,11 @@ def _delivery_continuity_todo(
 
 def _quota_work_history(
     payload: dict[str, Any], goal_id: str, agent_id: str | None, fresh_offer: bool,
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, object] | None]:
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, dict[str, object] | None, list[str]]:
     runs = _goal_latest_runs(payload, goal_id=goal_id)
     if not agent_id:
-        return runs, None, None
-    anchor = _latest_accountable_agent_delivery(payload, goal_id=goal_id, agent_id=agent_id)
+        return runs, None, None, []
+    anchor, progress = agent_delivery_history(runs, agent_id)
     # Transport only check identities and times from the same bounded window.
     checks = [
         {"agent_id": run.get("agent_id"), "todo_id": event.get("todo_id") or run.get("todo_id"),
@@ -761,7 +757,7 @@ def _quota_work_history(
         history.update(previous_delivery_todo_id=anchor["todo_id"], delivered_at=anchor["generated_at"])
     if checks:
         history["checks"] = checks
-    return runs, anchor, history or None
+    return runs, anchor, history or None, progress if fresh_offer else []
 
 
 def _backlog_hygiene_ack_sources(
@@ -829,7 +825,7 @@ def _prepare_quota_should_run_item(
         requested_action_todo_id or retained_action_selection_todo_id
         or receipt_bound_todo_id or receipt_bound_replan_obligation_id
     )
-    latest_runs, delivery_continuity_anchor, monitor_history = _quota_work_history(
+    latest_runs, delivery_continuity_anchor, monitor_history, progress_todo_ids = _quota_work_history(
         status_payload, safe_goal_id, agent_frontier_id, fresh_offer,
     )
     item, project_asset, agent_lane_recommendation = _scope_status_item_to_agent_lane(
@@ -861,6 +857,7 @@ def _prepare_quota_should_run_item(
         # evidence for preparation, settlement, replay or an explicit refusal.
         include_execution_holds=fresh_offer,
         monitor_history=monitor_history,
+        progress_todo_ids=progress_todo_ids,
         consume_vision_wait_basis=latest_vision is not None,
         consume_backlog_hygiene=True,
         hygiene_ack_sources=_backlog_hygiene_ack_sources(latest_runs, safe_goal_id, item, project_asset),
