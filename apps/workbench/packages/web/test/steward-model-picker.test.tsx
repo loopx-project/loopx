@@ -247,6 +247,7 @@ test('the composer menu exposes effort slider, agents and the model list', async
 
   await click(renderer, 'steward-model-choose');
   assert.equal(allByTestId(renderer.root, 'steward-model-back').length, 1);
+  assert.equal(textOf(byTestId(renderer.root, 'steward-model-list-executor')), 'codex');
   assert.equal(allByTestId(renderer.root, 'steward-model-option-gpt-5.4').length, 1);
   assert.equal(allByTestId(renderer.root, 'steward-model-option-gpt-5.3-codex').length, 1);
   const activeModel = byTestId(renderer.root, 'steward-model-option-gpt-5.4');
@@ -523,3 +524,53 @@ for (const phase of ['preview', 'apply']) {
     assert.equal(changed.length, 0);
   });
 }
+
+test('stewardDefaultsChanged refreshes the picker snapshot for the matching host', async ctx => {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener(type: string, fn: (event: Event) => void) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, set = new Set());
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (event: Event) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(event: Event) {
+        for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+        return true;
+      },
+    },
+  });
+  ctx.after(() => {
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  const fx = fixture();
+  const { renderer } = await renderPicker();
+  const reads = () => fx.calls.filter(c => c.path.endsWith('/machine-configuration')).length;
+  assert.equal(reads(), 1);
+  fx.stored.executor_model = 'gpt-5.3-codex';
+  fx.stored.executor_reasoning_effort = 'medium';
+
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('loopx:steward-defaults-changed', {
+      detail: { hostId: 'other-host', choice: { endpoint: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } },
+    }));
+    await flush();
+  });
+  assert.equal(reads(), 1, 'mismatched host must not refresh');
+
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('loopx:steward-defaults-changed', {
+      detail: { hostId: null, choice: { endpoint: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } },
+    }));
+    await flush();
+  });
+  assert.equal(reads(), 2);
+  assert.equal(byTestId(renderer.root, 'steward-model-trigger').props.title, 'codex · gpt-5.3-codex · medium');
+});

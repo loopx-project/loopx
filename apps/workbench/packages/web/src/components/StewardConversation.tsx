@@ -1,5 +1,9 @@
 import { StewardPermissionShield } from './StewardPermissionShield';
 import { StewardModelPicker, type StewardModelChoice, type StewardModelChange } from './StewardModelPicker';
+import {
+  parseStewardDefaultsChangedDetail, parseStewardDefaultsChangedStorage, readStewardModel, stewardDefaultsChanged,
+} from '../loopx/executor-model';
+import { getLoopxHostId } from '../loopx/host-url';
 import { delegationState } from '../loopx/goal-dispatch-activity';
 import React, { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
@@ -388,10 +392,22 @@ export function StewardConversation({
   const mentionActive = canLookupSessions && (mentionRange !== null || pickerOpen);
   const [modelSaving, setModelSaving] = useState(false);
   const [modelSettings, setModelSettings] = useState<ManagerSessionSnapshot['modelSettings']>();
+  const modelSettingsRef = useRef<ManagerSessionSnapshot['modelSettings']>();
+  modelSettingsRef.current = modelSettings;
   const pendingModel = useRef<StewardModelChoice>();
+  const pendingExecutorSyncRef = useRef<StewardModelChoice>();
+  const autoAlignedTargetRef = useRef<string>();
+  const defaultsCheckAbortRef = useRef<AbortController | null>(null);
   const [expectedProfile, setExpectedProfile] = useState<StewardRuntimeProfile>();
   const [profileSaving, setProfileSaving] = useState(false);
+  const profileSavingRef = useRef(profileSaving);
+  profileSavingRef.current = profileSaving;
+  const modelSavingRef = useRef(modelSaving);
+  modelSavingRef.current = modelSaving;
+  const errorRef = useRef<string | null>(error);
+  errorRef.current = error;
   const reopenRequested = useRef(false);
+  const effectiveHostId = hostId ?? getLoopxHostId();
   const turnBusy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
   const settling = useRef<AbortController | null>(null);
   const pendingHead = useRef<string>();
@@ -525,6 +541,7 @@ export function StewardConversation({
     updateHistoryPage(opened.historyPage);
     setLoadOlderError(null);
     setModelSettings(opened.modelSettings);
+    modelSettingsRef.current = opened.modelSettings;
     const requested = pendingModel.current;
     pendingModel.current = undefined;
     reopenRequested.current = false;
@@ -532,11 +549,14 @@ export function StewardConversation({
     setExpectedProfile(undefined);
     const actual = opened.modelSettings?.observed;
     if (requested && actual && ((actual.endpoint && requested.endpoint !== actual.endpoint)
-        || (actual.model && requested.model !== actual.model)
+        || (actual.model && requested.model && requested.model !== actual.model)
         || (actual.effort && requested.effort && requested.effort !== actual.effort))) {
       const label = (choice: StewardModelChoice) => [choice.endpoint, choice.model, choice.effort].filter(Boolean).join(' · ');
       setError(t('loopx.stewardModel.readbackMismatch', label(requested), label(actual)));
       return false;
+    }
+    if (!goalScope && !requested && !opened.modelSettings?.original && opened.modelSettings?.allocation) {
+      checkReloadDefaultsAlignment(opened);
     }
     return true;
   };
@@ -607,6 +627,8 @@ export function StewardConversation({
     streamAbort.current?.abort();
     foregroundSyncAbort.current?.abort();
     foregroundSyncAbort.current = null;
+    defaultsCheckAbortRef.current?.abort();
+    defaultsCheckAbortRef.current = null;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
     expandedOlderRef.current = false;
@@ -621,6 +643,7 @@ export function StewardConversation({
     setLoadingOlder(false);
     setLoadOlderError(null);
     setModelSettings(undefined);
+    modelSettingsRef.current = undefined;
     showTurn(null);
   };
 
@@ -632,6 +655,77 @@ export function StewardConversation({
     setOpenRetry(previous => previous + 1);
   };
 
+  const isExecutorSwitchBlocked = () => {
+    const active = turnRef.current;
+    return Boolean(
+      openingSession.current || followUpPost.current || settling.current
+      || profileSavingRef.current || modelSavingRef.current
+      || (active && active.state !== 'idle'),
+    );
+  };
+
+  const applyDefaultsChoice = (choice: StewardModelChoice, forceDefer = false) => {
+    if (goalScope || modelSettingsRef.current?.original) return;
+    if (!sessionRef.current) {
+      if (errorRef.current && !coreDown && !deferSessionOpen && !openingSession.current) {
+        pendingExecutorSyncRef.current = undefined;
+        pendingModel.current = choice;
+        selectedAgentRef.current = choice.endpoint;
+        reopenSession();
+      } else {
+        selectedAgentRef.current = choice.endpoint;
+      }
+      return;
+    }
+    const currentEndpoint = modelSettingsRef.current?.observed.endpoint || modelSettingsRef.current?.selection.endpoint;
+    if (currentEndpoint === choice.endpoint) {
+      pendingExecutorSyncRef.current = undefined;
+      return;
+    }
+    if (forceDefer || isExecutorSwitchBlocked()) {
+      pendingExecutorSyncRef.current = choice;
+      return;
+    }
+    pendingExecutorSyncRef.current = undefined;
+    pendingModel.current = choice;
+    selectedAgentRef.current = choice.endpoint;
+    reopenSession();
+  };
+
+  const flushPendingExecutorSync = () => {
+    const next = pendingExecutorSyncRef.current;
+    if (!next || isExecutorSwitchBlocked()) return;
+    applyDefaultsChoice(next);
+  };
+  const applyDefaultsChoiceRef = useRef(applyDefaultsChoice);
+  applyDefaultsChoiceRef.current = applyDefaultsChoice;
+  const flushPendingExecutorSyncRef = useRef(flushPendingExecutorSync);
+  flushPendingExecutorSyncRef.current = flushPendingExecutorSync;
+
+  const checkReloadDefaultsAlignment = (opened: ManagerSessionSnapshot & { sessionId: string }) => {
+    const allocation = opened.modelSettings?.allocation;
+    const observedEndpoint = opened.modelSettings?.observed.endpoint;
+    if (!allocation || !observedEndpoint) return;
+    defaultsCheckAbortRef.current?.abort();
+    const controller = new AbortController();
+    defaultsCheckAbortRef.current = controller;
+    void readStewardModel(token, effectiveHostId, controller.signal).then(settings => {
+      if (controller.signal.aborted || sessionRef.current !== opened.sessionId || !settings.stored) return;
+      const targetEndpoint = settings.config.executor_endpoint.trim();
+      if (!targetEndpoint || targetEndpoint === observedEndpoint) return;
+      if ((allocation.configuredEndpoint ?? null) === targetEndpoint) return;
+      if (autoAlignedTargetRef.current === targetEndpoint) return;
+      autoAlignedTargetRef.current = targetEndpoint;
+      applyDefaultsChoiceRef.current({
+        endpoint: targetEndpoint,
+        model: (settings.config.executor_model ?? '').trim(),
+        effort: (settings.config.executor_reasoning_effort ?? '').trim(),
+      }, Boolean(opened.activeTurn));
+    }).catch(() => undefined).finally(() => {
+      if (defaultsCheckAbortRef.current === controller) defaultsCheckAbortRef.current = null;
+    });
+  };
+
   const modelChanged = (change: StewardModelChange) => {
     const next = { endpoint: change.endpoint, model: change.model, effort: change.effort };
     if (change.sessionApplied) {
@@ -639,6 +733,7 @@ export function StewardConversation({
       setModelSettings(current => current && { ...current, selection: next });
     }
     if (!sessionRef.current || change.executorChanged) {
+      pendingExecutorSyncRef.current = undefined;
       pendingModel.current = next;
       selectedAgentRef.current = change.endpoint;
     }
@@ -655,6 +750,8 @@ export function StewardConversation({
       sessionOwner.current = token;
       clearSession();
       pendingModel.current = undefined;
+      pendingExecutorSyncRef.current = undefined;
+      autoAlignedTargetRef.current = undefined;
       setExpectedProfile(undefined);
       reopenRequested.current = false;
       selectedAgentRef.current = undefined;
@@ -688,6 +785,29 @@ export function StewardConversation({
     // A core outage after the session opened surfaces in the send path.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, coreDown, deferSessionOpen, openRetry]);
+
+  useEffect(() => {
+    if (goalScope || typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    const handle = (detail: ReturnType<typeof parseStewardDefaultsChangedDetail>) => {
+      if (!detail || (detail.hostId ?? null) !== effectiveHostId) return;
+      autoAlignedTargetRef.current = undefined;
+      applyDefaultsChoiceRef.current(detail.choice);
+    };
+    const onChanged = (event: Event) => handle(parseStewardDefaultsChangedDetail((event as CustomEvent).detail));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === stewardDefaultsChanged) handle(parseStewardDefaultsChangedStorage(event.newValue));
+    };
+    window.addEventListener(stewardDefaultsChanged, onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(stewardDefaultsChanged, onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [goalScope, effectiveHostId]);
+
+  useEffect(() => {
+    flushPendingExecutorSyncRef.current();
+  }, [turn?.state, sessionId, modelSaving, profileSaving, sessionOpening, followUpSending]);
 
   const composerUnavailable = coreDown || Boolean(error && !sessionId);
   const measureComposerClearance = () => {
@@ -753,6 +873,7 @@ export function StewardConversation({
     sendAbort.current?.abort();
     streamAbort.current?.abort();
     foregroundSyncAbort.current?.abort();
+    defaultsCheckAbortRef.current?.abort();
     olderAbortRef.current?.abort();
   }, []);
 
@@ -1047,7 +1168,12 @@ export function StewardConversation({
         if (!stillCurrent()) return;
         showTurn(ended?.answer ? { ...ended, state: 'idle', steps: [], workSteps: [] } : null);
       })
-      .finally(() => { if (settling.current === controller) settling.current = null; });
+      .finally(() => {
+        if (settling.current === controller) {
+          settling.current = null;
+          flushPendingExecutorSyncRef.current();
+        }
+      });
   };
 
   const runStream = async (id: string, turnId: string, eventsPath: string, attempt: number, after = '') => {

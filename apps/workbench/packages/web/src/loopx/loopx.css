@@ -4861,6 +4861,20 @@ button.goal-distance-chip:hover {
   min-height: 0;
   overflow-y: auto;
 }
+.model-list-title { flex: 0 0 auto; }
+.steward-model-list-executor {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 7px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  background: var(--surface-2);
+  color: var(--muted);
+  font-size: 10.5px;
+  line-height: 1.4;
+}
 .steward-model-row { min-height: 40px; padding: 7px 9px; }
 .steward-model-row .pop-item-label { font-size: 12.5px; }
 .steward-model-row .pop-item-hint { font-size: 10.5px; }

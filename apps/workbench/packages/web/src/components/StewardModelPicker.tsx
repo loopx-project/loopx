@@ -4,7 +4,10 @@ import { t } from '../i18n';
 import {
   bridgeExecutorOptions,
   bridgeModels,
+  parseStewardDefaultsChangedDetail,
+  parseStewardDefaultsChangedStorage,
   STEWARD_EXECUTOR_SCHEMA_V1,
+  stewardDefaultsChanged,
   type ModelChoice as StewardModelChoice,
   readStewardModel,
   saveStewardModel,
@@ -141,6 +144,30 @@ export function StewardModelPicker({
     }).catch(() => {});
     return () => { controller.abort(); discovery.current?.abort(); };
   }, [token, hostId, projectRef, standalone, editable, localManager]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
+    let refreshController: AbortController | undefined;
+    const syncDefaults = (detail: ReturnType<typeof parseStewardDefaultsChangedDetail>) => {
+      if (!detail || (detail.hostId ?? null) !== (hostId ?? null) || action.current) return;
+      refreshController?.abort();
+      const controller = refreshController = new AbortController();
+      void readStewardModel(token, hostId, controller.signal).then(latest => {
+        if (!controller.signal.aborted && knownSchema(latest)) setSource(latest);
+      }).catch(() => {});
+    };
+    const onChanged = (event: Event) => syncDefaults(parseStewardDefaultsChangedDetail((event as CustomEvent).detail));
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === stewardDefaultsChanged) syncDefaults(parseStewardDefaultsChangedStorage(event.newValue));
+    };
+    window.addEventListener(stewardDefaultsChanged, onChanged);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      refreshController?.abort();
+      window.removeEventListener(stewardDefaultsChanged, onChanged);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [token, hostId]);
 
   useLayoutEffect(() => {
     setRefresh(null);
@@ -334,7 +361,11 @@ export function StewardModelPicker({
           aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}>
           <IconChevron size={16} />
         </button>
-        <span>{t('pickers.chooseModel')}</span>
+        <span className="model-list-title">{t('pickers.chooseModel')}</span>
+        {choice.endpoint && (
+          <span className="steward-model-list-executor" data-testid="steward-model-list-executor"
+            title={choice.endpoint}>{choice.endpoint}</span>
+        )}
         <button type="button" className="icon-btn model-refresh" aria-label={t('pickers.refreshModels')}
           title={t('pickers.refreshModels')} disabled={locked}
           onClick={() => void fetchModels(choice.endpoint, true)}><IconRefresh size={15} /></button>
