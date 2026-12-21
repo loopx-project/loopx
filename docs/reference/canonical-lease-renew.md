@@ -444,6 +444,43 @@ wrong proof never becomes successful cleanup. Acquire/renew/transfer reject arch
 Todos and safe-integer generation exhaustion before writing. The generation
 check also protects the legacy path; release at that generation remains legal.
 
+### Transfer one prepared task between turns
+
+A managed Turn can release execution while leaving an open Todo assigned.
+For a canonical `hard_lease` task with a current `handoff prepare` note,
+review the proposed receiver from the original session. Use the returned
+`provider_revision` as `$revision` only after checking the task and inputs.
+
+```bash
+loopx --registry registry.json handoff inspect --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md
+loopx --registry registry.json handoff transfer --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md \
+  --expected-revision "$revision" --operation-id send-report
+```
+
+The targeted preview returns a summary. Session identity records provenance.
+Transfer rejects active execution (even the sender's), caller-supplied proof,
+ineligible peers and absent, plain or stale notes. It first prepares a fresh
+execution for the existing claimant at the reviewed revision. A second commit
+moves the claim, note and lease together at exactly that preparation revision.
+File checks cover local availability of the listed inputs, without locking them.
+
+An interruption can leave the sender with a new lease. Inspect current ownership
+and retry the same request with the original arguments, workspace and registry.
+After a competing edit, resolve the outstanding lease and review again.
+A replay reports the historical transfer. The receiver must independently
+inspect and adopt in a different session with its own current execution proof.
+
+托管 Turn 结束时可能释放租约，同时保留任务认领。仅在原会话已明确准备好交接记录、
+任务无人执行时，先用上面的命令核对单项任务、接收人和列出的产物，再明确转交。
+普通备注、失效记录和活动租约都会阻止操作。第一步为原负责人取得新租约，第二步在
+该版本上一起转交认领、记录和租约。中断可能留下原负责人的租约。先检查归属，
+环境和登记未变时用原参数重试。若有并发修改，先处理剩余租约并重新复核。
+回放只证明曾转交，接收人仍需在另一会话用自己的当前执行证明检查并明确接收。
+
 ## Commit, retry and readback
 
 One provider CAS commits the lease projection, event and original receipt.

@@ -14,7 +14,7 @@
 import {stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
-import {LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
+import {DEFAULT_TASK_LEASE_TTL_SECONDS, LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
 import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
@@ -22,7 +22,12 @@ import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./
 import {executeCoordinationTodoUpdate} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
-import {executeCoordinationTodoClaim} from "./todo_claim.ts";
+import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA, executeCoordinationTodoClaim, todoClaimRequestIdentity} from "./todo_claim.ts";
+import {claimExecutionKey, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {registryAuthoritySourceCheck, requireReviewedRegistrySha256} from "./authority_source.ts";
+import {canonicalTaskLease} from "./task_lease_state.ts";
+import {leaseVersion, leaseIsActive} from "../work_items/task_lease_acquire.ts";
+import {executeCanonicalTaskLeaseLifecycle} from "./task_lease_lifecycle.ts";
 import {planLeaseClaimTransfer} from "./lease_claim_transfer.ts";
 import {
   CONTINUATION_NOTE_MARKER,
@@ -77,6 +82,10 @@ async function availability(workspace: unknown, artifacts: unknown, retainedWork
     ready: workspaceAvailable && rows.every(row => row.available)};
 }
 
+const requestFields = ["goal_id", "todo_id", "agent_id", "registered_agents", "action",
+    "session_id", "operation_id", "expected_provider_revision", "workspace", "artifacts",
+    "target_agent_id", "runtime_root"];
+
 function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   // Two supported shapes:
   //   1. CLI path: context wrapped in input.context (dedicated field).
@@ -88,9 +97,7 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   //      compat with unit tests). Request keys are allowed but only
   //      context keys are extracted.
   const contextKeys = CONTEXT_ROOT_KEYS;
-  const requestKeys = new Set(["goal_id", "todo_id", "agent_id", "registered_agents", "action",
-    "session_id", "operation_id", "expected_provider_revision", "workspace", "artifacts",
-    "target_agent_id", "handoff_format", "runtime_root", "lease_proof"]);
+  const requestKeys = new Set([...requestFields, "handoff_format", "lease_proof"]);
   // Resolve the raw context source.
   let rawContext: JsonObject;
   if (input.context !== undefined) {
@@ -126,7 +133,99 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   return context;
 }
 
-export async function executeTodoContinuation(store: AuthorityStore, value: unknown): Promise<JsonObject> {
+/** A ready session owns no running execution. Obtain a new sender preparation
+ * at the reviewed head, then move the claim and lease at exactly that commit.
+ * An interrupted transfer can recover only its own preparation receipt. */
+async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId: string, todoId: string,
+  owner: string, target: string | null, session: string, registered: string[], observeWorkspace?: ClaimWorkspaceObserver) {
+  const fields = new Set([...requestFields, "registry_source", "expected_registry_sha256"]);
+  if (!target || target === owner || Object.keys(input).some(key => !fields.has(key))) {
+    return reject("invalid_continuation_request", "Select a different receiver for a prepared idle task without supplying execution proof");
+  }
+  const revision = requireAuthorityStoreId(input.expected_provider_revision, "reviewed revision");
+  const operation = requireAuthorityStoreId(input.operation_id, "operation id");
+  const registry = requireReviewedRegistrySha256(input.expected_registry_sha256);
+  const sourceCurrent = registryAuthoritySourceCheck(input, true, registry);
+  const workspace = requireAuthorityStoreId(input.workspace, "workspace");
+  const artifacts = input.artifacts ?? [];
+  const scope = {goal_id: goalId, todo_id: todoId};
+  const request = canonicalAuthoritySha256({...scope, owner, target, session, operation, revision, registry, workspace, artifacts});
+  const preparation = "handoff-source:" + request;
+  const execution = {...scope, actor_agent_id: owner, registered_agents: registered};
+  const currentInputs = async () => (await availability(workspace, artifacts, null)).ready && await sourceCurrent();
+  const inspectSource = (head: JsonObject) => {
+    const index = indexCoordinationProjection(head, goalId);
+    const todo = index.todos.get(todoId);
+    const plan = planLeaseClaimTransfer({requested: true, handoff_mode: String(head.handoff_mode),
+      todo, owner, new_owner: target, registered_agents: registered, updated_at: new Date().toISOString()});
+    if (plan.status === "rejected") return reject(plan.code, "Review the selected task and its proposed receiver");
+    const note = todo && validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
+    if (!note?.valid || note.note?.source_session !== session) {
+      return reject("continuation_not_ready", "Use the original session and a current, explicitly prepared handoff note");
+    }
+    return null;
+  };
+  const sender = {...execution, operation_id: preparation, expected_role: "agent", claimed_by: owner,
+    expected_provider_revision: revision, manage_execution: true, dry_run: false, now: new Date()};
+  let receipt = await store.readReceipt(preparation);
+  if (receipt.status === "missing") {
+    const head = await store.loadAuthority();
+    if (head.status !== "loaded") return {ok: false, ...head};
+    if (head.provider_revision !== revision) return reject("provider_revision_mismatch", "Review the task again before transferring");
+    const refusal = inspectSource(head.head);
+    if (refusal) return refusal;
+    const lease = indexCoordinationProjection(head.head, goalId).leases.get(todoId);
+    if (lease && leaseIsActive(canonicalTaskLease(lease, goalId, todoId), new Date())) {
+      return reject("todo_lease_conflict", "An execution still holds the task. Wait for it to finish or use its authorized transfer");
+    }
+    if (!await currentInputs()) return reject("continuation_not_ready", "Restore required inputs and check the original registration");
+    const claimed = await executeCoordinationTodoClaim(store, {...sender, required_handoff_mode: "hard_lease",
+      now: new Date()}, sourceCurrent, observeWorkspace);
+    receipt = await store.readReceipt(preparation);
+    if (!accepted.has(String(claimed.status))) return {
+      ...reject(String(claimed.reason_code ?? "continuation_not_ready"),
+        "Sender execution could not be confirmed. Inspect the task before retrying the original request"),
+      ...(receipt.status === "found" ? {sender_prepared: true} : {}),
+    };
+  }
+  // Reconstruct the original request even after ownership moved. Only the
+  // lifecycle owner's receipt check can replay it. A new write still needs
+  // live execution, current inputs and an unchanged source revision below.
+  if (receipt.status !== "found" || receipt.receipts.length !== 1) {
+    return reject("continuation_not_ready", "Sender preparation unavailable. Retry the same request");
+  }
+  const original = receipt.receipts[0];
+  const claim = canonicalAuthorityObject(original.result, "sender claim");
+  const lease = canonicalTaskLease(canonicalAuthorityObject(claim.lease, "sender execution"), goalId, todoId);
+  if (original.schema_version !== COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA || original.goal_id !== goalId ||
+      original.request_sha256 !== canonicalAuthoritySha256(todoClaimRequestIdentity(sender)) ||
+      original.operation_id !== preparation || claim.claim_operation_id !== preparation || claim.todo_id !== todoId ||
+      claim.claimed_by !== owner || claim.execution_managed !== true || claim.todo_changed !== false ||
+      claim.lease_changed !== true || lease.owner !== owner ||
+      lease.idempotency_key !== claimExecutionKey(goalId, todoId, owner, preparation)) {
+    return reject("claim_execution_unavailable", "The original sender execution could not be verified");
+  }
+  const moved = await executeCanonicalTaskLeaseLifecycle(store, {...scope, operation: "transfer", transfer_claim: true,
+    owner, idempotency_key: String(lease.idempotency_key), expected_version: leaseVersion(lease),
+    new_owner: target, new_idempotency_key: claimExecutionKey(goalId, todoId, target, "handoff-receiver:" + request),
+    expected_provider_revision: receipt.provider_revision, required_handoff_mode: "hard_lease",
+    ttl_seconds: DEFAULT_TASK_LEASE_TTL_SECONDS, registered_agents: registered, now: new Date()}, async () => {
+      const current = await store.loadAuthority();
+      if (current.status !== "loaded" || current.provider_revision !== receipt.provider_revision || inspectSource(current.head)) {
+        throw new Error("Review the changed task before transferring");
+      }
+      await claimExecutionProof(store, current.head, {...execution, now: new Date()}, preparation, observeWorkspace);
+      if (!await currentInputs()) throw new Error("Restore required inputs and check the original registration");
+    });
+  if (!accepted.has(String(moved.status))) return {...reject(String(moved.reason_code ?? moved.conflict_kind ?? "continuation_not_ready"),
+    "Sender preparation was recorded. Inspect current ownership and retry only the original request"), sender_prepared: true};
+  return {ok: true, action: "transfer", ...scope, agent_id: owner, target_agent_id: target,
+    provider_revision: moved.provider_revision, result: {operation_id: moved.operation_id, status: moved.status,
+      transferred: true, claimed_by: moved.claimed_by}};
+}
+
+export async function executeTodoContinuation(store: AuthorityStore, value: unknown,
+  observeWorkspace?: ClaimWorkspaceObserver): Promise<JsonObject> {
   const input = canonicalAuthorityObject(value, "continuation request");
   const goalId = requireAuthorityStoreId(input.goal_id, "goal id");
   // A session switch never selects work. Count the owner's open claims at
@@ -139,7 +238,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
-  if (input.action !== "prepare" && input.action !== "inspect" && input.action !== "adopt") {
+  if (input.action !== "prepare" && input.action !== "inspect" && input.action !== "adopt" && input.action !== "transfer") {
     throw new Error("invalid continuation action");
   }
   if (!Array.isArray(input.registered_agents) || !input.registered_agents.includes(agentId)) {
@@ -150,6 +249,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     ? requireAuthorityStoreId(input.target_agent_id, "target agent id") : null;
   if (targetAgentId != null && !registered.includes(targetAgentId)) {
     return reject("target_agent_not_registered", "Target agent must be registered for this goal");
+  }
+  if (input.action === "transfer" && selected !== null) {
+    return transferIdleTodo(store, input, goalId, selected, agentId, targetAgentId, sessionId, registered, observeWorkspace);
   }
   const proof = decodeTaskLeaseProof(input.lease_proof);
   const head = await store.loadAuthority();
