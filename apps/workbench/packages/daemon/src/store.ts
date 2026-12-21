@@ -2135,12 +2135,11 @@ export class Store {
     return rows.map(toEvent);
   }
 
-  /**
-   * The id of the thread's last turn when it never ended (no turn.done or turn.error), else null.
-   */
-  openTurn(threadId: string): string | null {
+  /** Check only the latest matching start. A settled turn must not expose an older orphan. */
+  openTurn(threadId: string, opts?: { skipControls?: boolean }): string | null {
+    const filter = opts?.skipControls ? "AND json_type(data, '$.control') IS NOT 'true'" : '';
     const last = this.db
-      .prepare("SELECT seq, turn_id FROM events WHERE thread_id = ? AND type = 'turn.started' ORDER BY seq DESC LIMIT 1")
+      .prepare(`SELECT seq, turn_id FROM events WHERE thread_id = ? AND type = 'turn.started' ${filter} ORDER BY seq DESC LIMIT 1`)
       .get(threadId) as { seq: number; turn_id: string | null } | undefined;
     if (!last?.turn_id) return null;
     const ended = this.db
