@@ -770,6 +770,7 @@ export function createEffectRuntimeHandlers(
     ["multi_subagent.native_result_inbox", lazyHandler(() => import("./capabilities/native_child_result_inbox.ts"), ({nativeChildResultInbox}) => nativeChildResultInbox)],
     ["collaboration.result.plan_receiver_actions", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planReceiverActions}) => planReceiverActions)],
     ["collaboration.result.plan_publication", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planCollaborationResult}) => planCollaborationResult)],
+    ["collaboration.result.task_checked_outputs", lazyHandler(() => import("./collaboration/checked_output.ts"), ({taskCheckedOutputs}) => taskCheckedOutputs)],
     ["collaboration.result.attachment_refs", lazyHandler(() => import("./collaboration/result_publication.ts"), ({resultAttachmentRefs}) => resultAttachmentRefs)],
     ["collaboration.result.delivery_ready", lazyHandler(() => import("./collaboration/result_publication.ts"), ({collaborationResultDeliveryReady}) => collaborationResultDeliveryReady)],
     ["collaboration.peer_host_route.select", lazyHandler(() => import("./collaboration/peer_route_selection.ts"), ({selectObservedPeerHostRoute}) => selectObservedPeerHostRoute)],

@@ -1480,6 +1480,15 @@ or deferred returns and when the receipts cannot establish a matching decision.
 Keep the decision unknown in those cases. Delivery, the receiver's initial
 assessment and independent task validation remain separate facts.
 
+In the local owner's `GET /api/chat/todo/returns` response, a reply can include a
+`checked_output` for the selected Task. Its relative file name, digest,
+criterion and time describe the original check. The read compares that
+observation with the current source. `current` means the same check still
+matches. `stale` means its inputs, output or source changed. `unavailable`
+means the original check cannot be confirmed, including when a later check
+replaced it. An absent citation gives no version information. The read
+does not run a validator, consume a reply or change the requester's decision.
+
 Parent lineage preserves the original owner context through peer requests.
 External-audience parent requests cannot be forwarded through this owner-local
 peer route. Lark's existing direct manager delegation and original-audience

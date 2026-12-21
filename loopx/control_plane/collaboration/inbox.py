@@ -597,7 +597,6 @@ def return_witness_directory(root: Path) -> str:
 def _output_basis(root, scope, row, selection):
     """Read only the linked task and verifier observations under the request lock."""
     from .goal_instance_scope import registered_request_root
-    from ..goals.acceptance import inspect_goal_acceptance
 
     if scope is None or row.get("source_kind") != "peer" or "recipient" in row:
         raise ValueError("checked output requires a registered local peer request")
@@ -606,8 +605,15 @@ def _output_basis(root, scope, row, selection):
     todo_id = selection["todo_id"]
     if error or todo_id not in links.get("todo_ids", []):
         raise ValueError("checked output requires an existing request link to this Todo")
-    basis = inspect_goal_acceptance(registry_path=scope.registry_path, goal_id=scope.goal_id,
-        runtime_root=str(root), agent_id=row["agent_id"], todo_id=todo_id)
+    return checked_output_basis(root, scope.registry_path, scope.goal_id, todo_id, agent_id=row["agent_id"])
+
+
+def checked_output_basis(root, registry_path, goal_id, todo_id, *, agent_id=None):
+    """Pass the same completion and oracle observations to publication and Task history."""
+    from ..goals.acceptance import inspect_goal_acceptance
+
+    basis = inspect_goal_acceptance(registry_path=registry_path, goal_id=goal_id,
+        runtime_root=str(root), agent_id=agent_id, todo_id=todo_id)
     todo = basis.get("todo") or {}
     contract = basis["goal_acceptance_contract"]
     return {
