@@ -15,7 +15,7 @@ from loopx.history import append_run_index_record
 from loopx.quota import build_quota_should_run
 from loopx.rollout_event_log import build_rollout_event
 from tests.control_plane.test_dated_vision_wait_cli import (
-    AGENT, FUTURE, GOAL, TODO, cli, fixture, isolated_effect as isolated_effect,
+    AGENT, FUTURE, GOAL, TODO, cli, fixture,
 )
 
 
@@ -81,7 +81,7 @@ def test_blocker_does_not_hide_owed_replan():
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["f", "s"])
-def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, isolated_effect, provider):
+def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, monkeypatch, provider):
     registry, runtime, state = fixture(tmp_path)
     state.write_text(
         state.read_text(encoding="utf-8")
@@ -118,8 +118,22 @@ def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, isolated_effe
     obligation = before["autonomous_replan_obligation"]
     assert obligation["triggers"][0]["kind"] == "vision_acceptance_gap"
 
-    rc, replay = cli(registry, runtime, *guard_args)
+    gap, = before["goal_frontier_projection"]["acceptance_gaps"]
+    assert gap["replan_trigger_source"] == "implicit_open_acceptance"
+    assert gap["acceptance_summary"] == patch["acceptance_summary"]
+    identity = before["heartbeat_receipt"]["settlement_identity"]
+    assert identity["replan_obligation_id"] == obligation["obligation_id"]
+    assert identity["agent_id"] == AGENT and identity["turn_instance_id"] == turn
+
+    # Replay with a fresh Effect namespace. Keep the same durable store and
+    # use the worker runtime again when applying the recovered obligation.
+    with monkeypatch.context() as child:
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            child.setenv(variable, str(tmp_path))
+        rc, replay = cli(registry, runtime, *guard_args)
     assert rc == 0, replay
+    assert replay["heartbeat_receipt"]["status"] == "replayed"
+    assert replay["heartbeat_receipt"]["settlement_identity"] == identity
     assert replay["autonomous_replan_obligation"]["obligation_id"] == obligation["obligation_id"]
 
     rc, added = cli(
@@ -134,10 +148,12 @@ def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, isolated_effe
         added.get("error_code"), added.get("reason"), added.get("error"), added.get("recovery"),
     )
     assert added["todo"]["status"] == "open"
+    assert added["settlement_identity"] == identity
 
     rc, next_turn = cli(registry, runtime, *guard_args[:-1], "independent-work")
     assert rc == 0, next_turn
     assert next_turn["selected_todo"]["todo_id"] == added["todo_id"]
+    assert next_turn["heartbeat_receipt"]["settlement_identity"]["todo_id"] == added["todo_id"]
     assert next_turn["interaction_contract"]["agent_channel"]["must_attempt"] is True
 
     rc, listed = cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
@@ -152,7 +168,7 @@ def test_cli_blocked_advancement_recovers_ongoing_vision(tmp_path, isolated_effe
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["f", "s"])
 @pytest.mark.parametrize("with_vision", [False, True], ids=["plain", "vision"])
-def test_prior_settlement_preempts_wait(tmp_path, isolated_effect, provider, with_vision):
+def test_prior_settlement_preempts_wait(tmp_path, provider, with_vision):
     registry, runtime, state = fixture(tmp_path, with_vision=with_vision)
     state.write_text(state.read_text(encoding="utf-8").replace("status=deferred", "status=blocked"),
                      encoding="utf-8")
@@ -186,7 +202,7 @@ def test_prior_settlement_preempts_wait(tmp_path, isolated_effect, provider, wit
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["f", "s"])
 @pytest.mark.parametrize("resume", ["resume_at:2099-01-01T00:00:00Z", "resume_at:2000-01-01T00:00:00Z"],
                          ids=["pending", "due"])
-def test_cli_timed_blocked_vision_preserves_resume_proof(tmp_path, isolated_effect, provider, resume):
+def test_cli_timed_blocked_vision_preserves_resume_proof(tmp_path, provider, resume):
     registry, runtime, state = fixture(tmp_path, resume=resume)
     state.write_text(state.read_text(encoding="utf-8").replace("status=deferred", "status=blocked"),
                      encoding="utf-8")
@@ -257,7 +273,7 @@ def test_cli_timed_blocked_vision_preserves_resume_proof(tmp_path, isolated_effe
     pytest.param("sqlite", "advancement_task", FUTURE, id="dated-advancement"),
 ])
 def test_cli_wait_remains_quiet_across_fresh_turns(
-    tmp_path, isolated_effect, provider, task_class, resume,
+    tmp_path, provider, task_class, resume,
 ):
     registry, runtime, state = fixture(tmp_path, with_vision=False)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]

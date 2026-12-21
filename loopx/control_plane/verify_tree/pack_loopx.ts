@@ -26,7 +26,7 @@ const RELEASE_INVARIANTS_LEAF: VerifierLeafBinding = {
   path: "tests/control_plane/test_verify_tree_release_invariants.py",
   lifecycle: "active",
   writeBoundaryIsolated: true,
-  summary: "Cross-machine File + SQLite release invariants (Invariants 1-8)",
+  summary: "File and SQLite release invariants, including Vision ACK deadlines and Turn replay",
 };
 
 const PORTABLE_CLI_TREE_LEAF: VerifierLeafBinding = {
@@ -352,7 +352,7 @@ export const LOOPX_VERIFY_TREE_PACK: DomainVerifyTreePack = {
       ownerContract: "loopx/control_plane/quota/resume_planning.ts",
       maturity: "qualified_on_main",
       predicateSummary:
-        "Deferred work remains visible to its claimant beyond display caps. Unclaimed blocked successors do not park other peers. workspace_guard allows zero-edit replanning and repeated agent_workspace_repair bounces escalate via workspace_guard_stall. Replay keeps the original one-hour deadline and ACK identity for an unbound Vision with as_needed or omitted policy. Linked waits and newer evidence take precedence. Idle lanes review stale unconditioned blockers once per qualified frontier revision.",
+        "Deferred work remains visible to its claimant beyond display caps. Unclaimed blocked successors do not park other peers. workspace_guard allows zero-edit replanning and repeated agent_workspace_repair bounces escalate via workspace_guard_stall. Replay keeps the original one-hour deadline and ACK identity for an unbound Vision with as_needed or omitted policy. An unbound gap one microsecond newer than the ACK reopens review. Linked waits keep their own deadlines. Idle lanes review stale unconditioned blockers once per qualified frontier revision.",
       counterexample:
         "Peer Todos crowd out a candidate, workspace_guard suppresses replan, replay moves a deadline or masks new evidence, or an unchanged blocker stalls or wakes the lane on every check.",
       leafBindings: [RELEASE_INVARIANTS_LEAF, QUOTA_SETTLEMENT_TREE_LEAF],
