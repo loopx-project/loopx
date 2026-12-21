@@ -46,7 +46,7 @@ from tests.control_plane.canonical_authority_fixture import (
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
-_INPROCESS_CLI_ENABLED = False
+_INPROCESS_CLI_ENABLED = True
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "settlement-cli-fixture"
@@ -83,6 +83,8 @@ def _module_sqlite_runtime(tmp_path_factory):
 
 def _can_run_cli_inprocess(argv: list[str]) -> bool:
     if not _INPROCESS_CLI_ENABLED:
+        return False
+    if "PYTEST_CURRENT_TEST" not in os.environ:
         return False
     if threading.current_thread() is not threading.main_thread():
         return False

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from test_quota_settlement_cli import (
     AGENT_ID,
@@ -25,6 +25,12 @@ from test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "turn-replan-writeback-runtime"):
+        yield
+
+
 def _todo(registry, runtime):
     rc, payload = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID,
                            "--todo-id", SELECTED_REPLAN_TODO_ID)
@@ -33,7 +39,6 @@ def _todo(registry, runtime):
 
 
 def _fixture(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
     _initialize_git_checkout(project)
@@ -202,7 +207,6 @@ def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypa
 
 
 def _periodic_replan_fixture(tmp_path, monkeypatch, provider, *, hard=False):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_git_checkout(project)
     data = json.loads(registry.read_text())
