@@ -220,7 +220,9 @@ def test_watch_uses_one_read_only_turn_and_preserves_the_owner_interval(
 ])
 def test_stale_foreign_or_dedicated_watch_does_not_start_a_managed_model_turn(monkeypatch, change):
     service = Mock()
-    service.store.load_session.return_value = {}
+    service.store.load_session.return_value = {
+        "agent_id": "codex", "executor_endpoint_id": "codex", "adapter_kind": "codex_app_server",
+    }
     service.store.turn_for_client.return_value = None
     actor = {"session_id": "original", "goal_id": "goal", "agent_id": "worker"}
     selected = {"todo_id": "todo_watch", "claimed_by": "worker", "task_class": "continuous_monitor",
@@ -509,13 +511,15 @@ def test_registered_watch_closes_host_result_contract_validation_failure_and_adv
     assert cand is None and settled == retry_cf_turn
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("executor", ["codex", "pi"])
 def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_opens_next_window(
-    steward, tmp_path, monkeypatch,  # noqa: F811
+    steward, tmp_path, monkeypatch, provider, executor,  # noqa: F811
 ):
     isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, _, binding, _, _ = steward
     initial, managed = original(steward)
-    storage(runtime, "sqlite")
+    storage(runtime, provider)
     plan = managed.prepare(binding["binding_id"], session_id=initial)["plan"]
     employee = managed.prepare(
         binding["binding_id"],
@@ -553,6 +557,12 @@ def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_op
         mode="new",
         managed_agent_id=agent,
     )[0]
+    if executor == "pi":
+        session = store.create_session(
+            goal_id=goal, managed_agent_id=agent, managed_workspace_path=str(workspace),
+            agent_id="pi", executor_endpoint_id="pi", adapter_kind="oar_runtime",
+            upstream_thread_id="oar-watch", channel_id=f"agent.{agent}",
+        )
     sid = session["session_id"]
 
     # An unclaimed P1 advancement task on the same shared Goal must not starve the monitor_only peer.
@@ -610,6 +620,20 @@ def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_op
     assert guard["should_run"] is True
     assert guard["selected_todo"]["todo_id"] == watch_item["todo_id"]
 
+    preview = service.prepare_continuation(sid, agent_id=agent)["continuation"]
+    assert preview["action"] == "monitor_due"
+    if executor == "pi":
+        assert preview["state"] == "blocked"
+        submit = Mock(wraps=service.submit)
+        monkeypatch.setattr(service, "submit", submit)
+        for _ in range(2):
+            assert continuation.advance_idle_session(service, actor) is None
+            assert service.inspect(sid, agent_id=agent)["continuation"]["state"] == "blocked"
+        submit.assert_not_called()
+        assert not store.queued_turns(sid)
+        return
+    assert preview["state"] == "eligible"
+
     # Window 1 dispatches and settles cleanly under monitor_due.
     changed = pump_steward_monitors(runtime)
     watch_turns = [t for t in changed if t.get("session_id") == sid]
@@ -625,6 +649,13 @@ def test_monitor_only_peer_runs_due_watch_alongside_unclaimed_advancement_and_op
     assert guard_after["effective_action"] == "monitor_due"
     operation, due = managed_watch.observation_window(service, actor, source, guard_after)
     assert operation is None and due is not None
+    scheduled = service.prepare_continuation(sid, agent_id=agent)["continuation"]
+    assert scheduled["state"] == "scheduled"
+    assert scheduled["next_eligible_at_ms"] == int(due.timestamp() * 1000)
+    assert continuation.advance_idle_session(service, actor) is None
+    assert not store.queued_turns(sid)
+    assert native["quota_slot_spend_count"] == 0
+    assert store.load_turn(sid, done["turn_id"]) == done
 
     # Once cadence elapses, closedWatch accepts monitor_due and opens Window 2.
     monkeypatch.setattr(managed_watch, "now_utc", lambda: due + timedelta(seconds=1))

@@ -219,7 +219,7 @@ class BoundedTurnBudget:
 
 def continuation_candidates(
     rows: Sequence[dict[str, Any]], agent: str, guard: Mapping[str, Any], *,
-    reserved_prefixes: tuple[str, ...] = (),
+    reserved_prefixes: tuple[str, ...] = (), watch_session: Mapping[str, Any] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Adapt the full snapshot without transporting Todo text or capability payloads."""
     from ..work_items.planning_inventory import actionable_advancement
@@ -240,6 +240,8 @@ def continuation_candidates(
         })
     result = _controller_result(
         "continuation_candidates", agent=agent, rows=facts,
+        **({"watch_session": {k: watch_session.get(k) for k in ("agent_id", "executor_endpoint_id", "adapter_kind")},
+            "effective_action": guard.get("effective_action")} if watch_session is not None else {}),
         selected=selected.get("todo_id") if isinstance(selected, Mapping) else None,
         summary={lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
                  for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},

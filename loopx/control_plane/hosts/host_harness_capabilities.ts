@@ -592,6 +592,28 @@ export const RUNTIME_HOST_ALIASES: ReadonlyMap<string, string> = new Map([
   ["trae_app", "trae-app"],
 ]);
 
+export const OAR_MANAGED_AGENT_ENDPOINTS: ReadonlySet<string> = new Set(["agy-cli", "claude-code", "pi", "opencode"]);
+
+export function managedEndpoint(agent: unknown) {
+  if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
+  if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
+    return {host: "oar", adapter: "oar_runtime"} as const;
+  }
+  return null;
+}
+
+export function managedSessionHostForSession(session: Record<string, unknown>) {
+  const endpoint = managedEndpoint(session.agent_id);
+  return endpoint && session.executor_endpoint_id === session.agent_id && session.adapter_kind === endpoint.adapter
+    ? endpoint.host : null;
+}
+
+/** A registered watch requires a read-only sandbox with networking disabled.
+ * Session identity or thread resume alone does not supply that isolation. */
+export function supportsManagedWatch(host: unknown): boolean {
+  return host === CODEX_APP_SERVER_HOST_CAPABILITIES.host_id;
+}
+
 export function registerHostCapabilities(
   descriptor: unknown,
   options: {
