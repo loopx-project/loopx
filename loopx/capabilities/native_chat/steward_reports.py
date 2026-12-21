@@ -1172,20 +1172,6 @@ class ManagedSessionReports(_StewardReportsBase):
                             session_store=cast("ChatSessionStore", self.controller.store), execute=True,
                             bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
                         )
-                    message_id = "managed." + turn_id + ".completed"
-                    existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
-                    # A retained earlier partial/failed outer answer stays immutable.
-                    # Only the newly recovered native commit permits the full report.
-                    if existing and existing.get("text") != body:
-                        message_id = "report." + window_id
-                    store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
-                    readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
-                    if (
-                        len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
-                        or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
-                    ):
-                        raise ValueError("the complete original report message did not verify")
-                    delivered_at = str(readback[0]["created_at"])
                     session_row = store.load_session(session_id)
                     lark_target = managed_report_delivery().resolve_managed_session_report_lark_target(
                         registry_path=reg_path,
@@ -1207,6 +1193,20 @@ class ManagedSessionReports(_StewardReportsBase):
                 with self.controller.lock:
                     if not self.delivery_current(session_id, typed_window):
                         return False
+                    message_id = "managed." + turn_id + ".completed"
+                    existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)
+                    # A retained earlier partial/failed outer answer stays immutable.
+                    # Only the newly recovered native commit permits the full report.
+                    if existing and existing.get("text") != body:
+                        message_id = "report." + window_id
+                    store.append_message(session_id, role="agent", text=body, turn_id=turn_id, message_id=message_id)
+                    readback = [row for row in store.messages(session_id) if row.get("message_id") == message_id]
+                    if (
+                        len(readback) != 1 or readback[0].get("text") != body or readback[0].get("role") != "agent"
+                        or readback[0].get("turn_id") != turn_id or not self.delivery_current(session_id, typed_window)
+                    ):
+                        raise ValueError("the complete original report message did not verify")
+                    delivered_at = str(readback[0]["created_at"])
                     candidate = json.loads((folder / "publication-candidate.json").read_text(encoding="utf-8"))
                     identity = [session_id, window_id, generation["generation_id"], message_id, generation["body_sha256"]]
                     commit_periodic_report_publication_cursor(
