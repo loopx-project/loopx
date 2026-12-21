@@ -481,6 +481,8 @@ export class ThreadManager {
   /** Whether an enabled extension holds `progress.report`. Wired by the daemon's entry point. */
   progressWanted: () => boolean = () => false;
   private readonly approvals = new Map<string, PendingApproval>();
+  private approvalChanges = 0;
+  get pendingApprovalRevision(): number { return this.approvalChanges; }
   /** Approval hooks are retired before terminal events or cancellation can reenter listeners. */
   private readonly approvalTurns = new Map<string, string>();
   private readonly listeners = new Set<Listener>();
@@ -4457,6 +4459,7 @@ export class ThreadManager {
     if (!p) return false;
     if (!('cancelled' in decision) && !this.approvalTurnIsCurrent(p.threadId, p.turnId)) {
       this.approvals.delete(approvalId);
+      this.approvalChanges++;
       p.resolve({ cancelled: true });
       return false;
     }
@@ -4464,6 +4467,7 @@ export class ThreadManager {
       throw new HttpError(400, `not one of the offered options: ${decision.optionId}`);
     }
     this.approvals.delete(approvalId);
+    this.approvalChanges++;
     p.resolve(decision);
     return true;
   }
@@ -5213,6 +5217,7 @@ export class ThreadManager {
               resolve(decision);
             },
           });
+          this.approvalChanges++;
           req.signal?.addEventListener('abort', cancel, { once: true });
           this.emitThreadEvent(threadId, turnId, 'approval.request', {
             approvalId,

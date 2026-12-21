@@ -40,7 +40,7 @@ interface ReviewedControllerLaunch {
 
 /** What the thread manager asks of this adapter. It has no other knowledge of Goals. */
 export interface LoopxHooks {
-  readonly bindings?: { entries(): Array<[string, LoopxBinding]> };
+  readonly bindings?: { readonly revision?: symbol; entries(): Array<[string, LoopxBinding]> };
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null;
   handoffLocked?(id: string): boolean;
   /** The block that rides with a Goal conversation's message; empty for an ordinary one. */
