@@ -498,3 +498,53 @@ test('expanding an interrupted automatic turn checks once and distinguishes save
   await c.refresh();
   assert.doesNotMatch(c.text, /进展已补写|首次写回未完成/);
 }));
+
+test('TurnPermission composer variant renders fixed shield pill opening upward and upgrades read_only in one click', () => withConversation(async c => {
+  Object.assign(c.permissions, {
+    permission: 'read_only',
+    availablePermissions: ['read_only', 'workspace_auto', 'full_access'],
+    threadId: 'thread-1',
+    goalInstanceId: 'inst-1',
+  });
+  await c.refresh();
+  let view!: ReactTestRenderer;
+  await act(async () => {
+    view = create(<TurnPermission control={c.control} variant="composer" />);
+  });
+  try {
+    const trigger = view.root.findByProps({ 'data-testid': 'composer-goal-permission' });
+    assert.match(String(trigger.props.className), /\bcomposer-goal-permission\b/);
+    assert.match(text(trigger), /只读/);
+    await act(async () => { trigger.props.onClick(); });
+    const writeOpt = view.root.findAllByProps({ role: 'menuitemradio' }).find(el => text(el).includes('工作区内自动'));
+    assert.ok(writeOpt, 'expected workspace_auto option in composer permission popover');
+    await act(async () => { writeOpt.props.onClick(); await tick(); });
+    assert.equal(c.posts.length, 1);
+    assert.equal(c.posts[0]!.body.permission, 'workspace_auto');
+
+    // Full-access upgrade from composer variant still requires the explicit 2-step confirmation button.
+    await act(async () => { trigger.props.onClick(); });
+    const fullOpt = view.root.findAllByProps({ role: 'menuitemradio' }).find(el => text(el).includes('完全权限'));
+    assert.ok(fullOpt);
+    await act(async () => { fullOpt.props.onClick(); });
+    assert.equal(c.posts.length, 1);
+    const confirmFull = view.root.findAllByType('button').find(b => text(b).includes(zh['turns.allowFull']));
+    assert.ok(confirmFull, 'expected explicit full_access confirmation button');
+    await act(async () => { confirmFull.props.onClick(); await tick(); });
+    assert.equal(c.posts.length, 2);
+    assert.equal(c.posts[1]!.body.permission, 'full_access');
+  } finally {
+    act(() => view.unmount());
+  }
+
+  // Mounting with a pre-existing openSignal > 0 from another thread must not auto-open the popover.
+  let mounted!: ReactTestRenderer;
+  await act(async () => {
+    mounted = create(<TurnPermission control={c.control} variant="composer" openSignal={3} />);
+  });
+  try {
+    assert.equal(mounted.root.findAllByProps({ role: 'menuitemradio' }).length, 0);
+  } finally {
+    act(() => mounted.unmount());
+  }
+}));

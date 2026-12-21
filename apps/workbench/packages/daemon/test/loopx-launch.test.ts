@@ -843,7 +843,7 @@ test('removing a project during model discovery prevents a Goal join until the d
 
     manager.addWorkdir(granted);
     const retry = await service.join(input);
-    assert.equal(retry.permission, 'read_only');
+    assert.equal(retry.permission, 'workspace_auto');
     assert.deepEqual(await service.join(input), retry);
     assert.equal(lookups, 2);
     assert.deepEqual(store.listThreads().map(t => t.id), [retry.threadId]);
@@ -884,7 +884,7 @@ test('joins recheck permissions and receiver after model discovery, before stori
     const { service, cli, adapter, manager, store } = joinHarness();
     try {
       const base = { goalId: 'g-a', agent: 'codex' };
-      const original = await service.join(base);
+      const original = await service.join({ ...base, permission: 'read_only' });
       const change = (expectedPermission: string, permission: string) => service.setGoalPermission('g-a', {
         threadId: original.threadId, expectedPermission, permission,
       });
@@ -920,7 +920,7 @@ test('joins recheck permissions and receiver after model discovery, before stori
 
 test('a permission update remains pinned to an earlier joined conversation after a newer session opens', async () => {
   const { service } = harness('none', { global: true });
-  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex' });
+  const sessionA = await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' });
   await service.setGoalPermission('g-a', { permission: 'workspace_auto', threadId: sessionA.threadId,
     expectedPermission: 'read_only', goalInstanceId: null });
   const sessionB = await service.join({ goalId: 'g-a', agent: 'codex' });
@@ -934,18 +934,18 @@ test('a permission update remains pinned to an earlier joined conversation after
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex' })).permission, 'read_only');
 });
 
-test('joining a Goal works in its registered root, read-only unless the Goal was created writable here', async () => {
+test('joining a Goal works in its registered root, defaulting to workspace_auto and respecting explicit read_only ceilings', async () => {
   const { service, threads } = harness();
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', cwd: other, permission: 'read_only' }), 409, 'workspace_mismatch');
-  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
   const joined = await service.join({ goalId: 'g-a', agent: 'codex' });
   assert.equal(joined.coreBinding.status, 'recorded');
   assert.equal(joined.workspace, granted);
-  assert.equal(joined.permission, 'read_only');
+  assert.equal(joined.permission, 'workspace_auto');
   assert.equal(threads.at(-1)!.cwd, granted);
   await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
-  service.bindings.update(joined.threadId, { permission: 'workspace_auto' });
-  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(joined.threadId, { permission: 'read_only' });
+  await rejects(service.join({ goalId: 'g-a', agent: 'codex', permission: 'workspace_auto' }), 409, 'permission_mismatch');
   service.bindings.update(joined.threadId, { permission: 'full_access' });
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'full_access' })).permission, 'full_access');
   const defaultJoin = await service.join({ goalId: 'g-a', agent: 'codex' });
@@ -953,6 +953,16 @@ test('joining a Goal works in its registered root, read-only unless the Goal was
   assert.equal(threads.at(-1)!.permissionMode, 'ask');
   assert.equal((await service.join({ goalId: 'g-a', agent: 'codex', permission: 'read_only' })).permission, 'read_only');
   await rejects(service.join({ goalId: 'g-unknown', agent: 'codex' }), 409, 'goal_root_unknown');
+
+  const outside = harness('none', { dirs: new Workdirs([other]) });
+  await assert.rejects(
+    () => outside.service.joinCapabilities('g-a'),
+    (err: any) => err?.status === 400 && err?.details?.code === 'workspace_not_allowed' && err?.details?.workspace === granted,
+  );
+  await assert.rejects(
+    () => outside.service.join({ goalId: 'g-a', agent: 'codex' }),
+    (err: any) => err?.status === 400 && err?.details?.code === 'workspace_not_allowed' && err?.details?.workspace === granted,
+  );
 });
 
 test('joining a Goal ignores unrelated per-goal registry diagnostics while failing closed on target or global errors', async () => {
@@ -1535,7 +1545,7 @@ test('existing Goal choices follow the registered workspace and the strictest si
       .map(p => [p.id, p.isDefault]);
   };
   const read = [['read_only', true]];
-  assert.deepEqual(await levels(), read);
+  assert.deepEqual(await levels(), [['read_only', false], ['workspace_auto', true]]);
   assert.equal(threads.length, 0);
   const join = () => service.join({ goalId, agent: 'codex' });
   const first = await join();
@@ -1559,4 +1569,54 @@ test('existing Goal choices follow the registered workspace and the strictest si
   assert.deepEqual(await levels(), read);
   assert.equal(threads.length, 2);
   await rejects(service.joinCapabilities('unknown'), 409, 'goal_root_unknown');
+});
+
+test('corrupt or degraded loopx-threads.json fails closed to read_only and refuses to overwrite the existing file', async () => {
+  const { cli, dataDir, service: healthy } = harness();
+  const goalId = 'g-a';
+  const bindingFile = join(dataDir, 'loopx-threads.json');
+
+  // 1. Fresh store defaults unbound CLI Goal to workspace_auto.
+  assert.equal(healthy.bindings.loadState, 'fresh');
+  const freshCaps = await healthy.joinCapabilities(goalId);
+  assert.deepEqual(
+    freshCaps.agents.find(row => row.agent === 'codex')!.permissions.filter(p => p.available).map(p => [p.id, p.isDefault]),
+    [['read_only', false], ['workspace_auto', true]],
+  );
+
+  // 2. Corrupt JSON on disk marks store degraded, fails closed to read_only (never workspace_auto), and preserves the file.
+  const corruptPayload = '{not-valid-json';
+  writeFileSync(bindingFile, corruptPayload);
+  const degradedHarness = harness('none', { dataDir, registry: cli.registry });
+  const degraded = degradedHarness.service;
+  assert.equal(degraded.bindings.loadState, 'degraded');
+  assert.equal(degraded.bindings.degraded, true);
+  const degradedCaps = await degraded.joinCapabilities(goalId);
+  assert.deepEqual(
+    degradedCaps.agents.find(row => row.agent === 'codex')!.permissions.filter(p => p.available).map(p => [p.id, p.isDefault]),
+    [['read_only', true]],
+  );
+  // Binding-mutating join rejects upfront with 503 bindings_degraded without creating orphan threads.
+  await rejects(degraded.join({ goalId, agent: 'codex' }), 503, 'bindings_degraded');
+  assert.equal(degradedHarness.threads.length, 0, 'degraded join must not create an orphan unbound thread');
+  assert.throws(
+    () => degraded.bindings.set('t-should-not-overwrite', {
+      goalId, goalAgentId: 'codex', managedAgentId: 'codex', goalInstanceId: null,
+      workspace: granted, permission: 'read_only',
+    }),
+    /degraded/,
+  );
+  assert.equal(readFileSync(bindingFile, 'utf8'), corruptPayload, 'corrupt binding file must not be overwritten');
+
+  // 3. Invalid row inside an otherwise valid JSON object also marks store degraded and fails closed to read_only.
+  writeFileSync(bindingFile, JSON.stringify({
+    't-broken': { goalId, workspace: granted }, // missing required goalAgentId / permission
+  }));
+  const partialDegraded = harness('none', { dataDir, registry: cli.registry }).service;
+  assert.equal(partialDegraded.bindings.loadState, 'degraded');
+  const partialCaps = await partialDegraded.joinCapabilities(goalId);
+  assert.deepEqual(
+    partialCaps.agents.find(row => row.agent === 'codex')!.permissions.filter(p => p.available).map(p => [p.id, p.isDefault]),
+    [['read_only', true]],
+  );
 });

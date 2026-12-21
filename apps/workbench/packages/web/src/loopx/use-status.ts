@@ -5,7 +5,7 @@ import {
   fetchLoopxStatus, loopxFailureOf,
   type LoopxStatus, type LoopxStatusFailure,
 } from './status';
-import { fetchGoalCapabilities, fetchJoinOptions, loopDefaultsChanged, type GoalAgentCapability } from './launch';
+import { fetchGoalCapabilities, fetchJoinOptions, loopDefaultsChanged, LoopxError, type GoalAgentCapability } from './launch';
 
 const noCapabilities: GoalAgentCapability[] = [];
 
@@ -24,12 +24,12 @@ export function useGoalCapabilities(token: string | undefined, hostId: string | 
     };
   }, [token, hostId, joinGoalId]);
   const scope = useMemo(() => ({ token, hostId, attempt, joinGoalId }), [token, hostId, attempt, joinGoalId]);
-  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null; workspace?: string }>();
+  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null; workspace?: string; workspaceNotAllowed?: string }>();
   useEffect(() => {
     if (!scope.token) return;
     const controller = new AbortController();
-    const publish = (agents: GoalAgentCapability[] | null, workspace?: string) => {
-      if (!controller.signal.aborted) setResult({ scope, agents, workspace });
+    const publish = (agents: GoalAgentCapability[] | null, workspace?: string, workspaceNotAllowed?: string) => {
+      if (!controller.signal.aborted) setResult({ scope, agents, workspace, workspaceNotAllowed });
     };
     const read: Promise<{ agents: GoalAgentCapability[]; workspace?: string }> = scope.joinGoalId
       ? fetchJoinOptions(scope.token, scope.joinGoalId, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]), scope.hostId)
@@ -38,13 +38,23 @@ export function useGoalCapabilities(token: string | undefined, hostId: string | 
       ({ agents, workspace }) => publish(Array.isArray(agents) && agents.every(cap =>
         typeof cap?.agent === 'string' && cap.agent.trim() && typeof cap.available === 'boolean' && Array.isArray(cap.permissions)
       ) ? agents : null, workspace),
-      () => publish(null),
+      (cause) => publish(
+        null,
+        undefined,
+        cause instanceof LoopxError && cause.code === 'workspace_not_allowed' ? cause.workspace : undefined,
+      ),
     );
     return () => controller.abort();
   }, [scope]);
   const agents = result?.scope === scope ? result.agents : undefined;
-  return { agents: agents ?? noCapabilities, workspace: agents ? result?.workspace : undefined, pending: Boolean(token) && agents === undefined,
-    failed: agents === null, retry: () => retry(value => value + 1) };
+  return {
+    agents: agents ?? noCapabilities,
+    workspace: agents ? result?.workspace : undefined,
+    workspaceNotAllowed: agents === null ? result?.workspaceNotAllowed : undefined,
+    pending: Boolean(token) && agents === undefined,
+    failed: agents === null,
+    retry: () => retry(value => value + 1),
+  };
 }
 
 export interface GoalDirectoryError {

@@ -2,7 +2,7 @@ import { useGoalJoin, type JoinGoalResult } from './loopx/join';
 import { GoalChatCanvas } from './components/GoalChatCanvas';
 import { goalDisplayTitle } from './loopx/goal-summary';
 import { GoalItemActions } from './components/GoalItemActions';
-import { useGoalTurns, TurnFeedback } from './components/GoalInlineTurns';
+import { useGoalTurns, TurnFeedback, TurnPermission } from './components/GoalInlineTurns';
 import type { GoalTurnFeed } from './loopx/goal-loop-turn';
 import { AgentLoginRecovery, needsAgentLogin } from './components/AgentLoginRecovery';
 import { AgentInstallRecovery, ExternalAppNotice, isExternalAppDrivenSession } from './components/AgentInstallRecovery';
@@ -436,11 +436,22 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   // in opens there again, rather than snapping to its first choice.
   const [draftScratch, setDraftScratch] = useState(() => !(typeof start === 'object' && 'draft' in start && start.draft.project) && keepThreads && cachedDraft(hostId)?.scratch === true);
   const [projectDialog, setProjectDialog] = useState<'new' | 'roots' | null>(null);
+  const workdirsGenRef = useRef(0);
   const applyWorkdirs = useCallback((c: WorkdirsConfig) => {
+    workdirsGenRef.current += 1;
     setWorkdirs(c.workdirs);
     setRoots(rootRows(c));
     setScratchAvailable(c.scratch === true);
   }, []);
+  const handleGoalWorkdirAdded = useCallback((next: WorkdirsConfig) => {
+    if (shownApi.current !== api) return;
+    applyWorkdirs(next);
+    const gen = workdirsGenRef.current;
+    // Re-fetch authoritative workdirs, dropping the response if a newer roots update landed meanwhile.
+    void api.workdirs().then((latest) => {
+      if (shownApi.current === api && workdirsGenRef.current === gen) applyWorkdirs(latest);
+    }).catch(() => undefined);
+  }, [api, applyWorkdirs]);
   // The list last read from this machine stands in until the live one arrives: switching machines
   // must not flash an empty sidebar.
   const [threads, setThreads] = useState<Thread[]>(() => (keepThreads ? cachedThreads(hostId)?.threads ?? [] : []));
@@ -3326,12 +3337,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && canNewChat
     ? offeredAgent(agents, draftAgent, goalAgent) : '';
   const readerJoin = useGoalJoin(api, token, readerGoalId, !canNewChat || readerGoal?.activationState !== 'active');
+  const readerGoalIdRef = useRef(readerGoalId);
+  readerGoalIdRef.current = readerGoalId;
+  const canNewChatRef = useRef(canNewChat);
+  canNewChatRef.current = canNewChat;
+  const openNewChatRef = useRef(openNewChat);
+  openNewChatRef.current = openNewChat;
   const openReaderChat = async (prefix?: string) => {
-    if (!readerGoalId || readerJoin.busy) return;
-    if (readerGoalBoundThread && !readerJoin.receipt) return openGoalBoundThread(readerGoalId, readerGoalBoundThread, prefix);
+    const targetGoalId = readerGoalId;
+    if (!targetGoalId || readerJoin.busy) return;
+    if (readerGoalBoundThread && !readerJoin.receipt) return openGoalBoundThread(targetGoalId, readerGoalBoundThread, prefix);
     try {
       await readerJoin.open({ agent: joinAgent }, (thread, joined) => showJoinedChat(thread, joined, prefix));
     } catch (cause) {
+      if (cause instanceof LoopxError && cause.code === 'workspace_not_allowed') {
+        if (shownApi.current === api && readerGoalIdRef.current === targetGoalId && canNewChatRef.current) {
+          openNewChatRef.current(targetGoalId);
+          return;
+        }
+      }
       setError(t('loopx.overview.openFailed', message(cause)));
     }
   };
@@ -4256,7 +4280,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const turnGoal = loopxStatus?.goals.find(goal => goal.goalId === turnGoalId);
   const registered = turnGoal?.registeredAgents ?? (currentGoal?.managedAgentId && currentGoal.goalId === turnGoalId ? [currentGoal.managedAgentId] : []);
   const goalTurns = useGoalTurns(api, turnGoalId, token, registered, turnStream, todosKey, turnParentThreadId);
-  const left = conversationGoalId && goalTurns.snapshot?.permissions ? undefined : composerPermission;
+  const turnPermissionLevel = goalTurns.snapshot?.permissions?.permission;
+  const hasTurnPermission = Boolean(
+    conversationGoalId
+    && (turnPermissionLevel === 'read_only' || turnPermissionLevel === 'workspace_auto' || turnPermissionLevel === 'full_access'),
+  );
+  const left = hasTurnPermission
+    ? <TurnPermission key={conversationGoalId!} control={goalTurns} variant="composer" openSignal={permissionSignal} />
+    : composerPermission;
   const loopMatterRef = useRef(loopMatter);
   loopMatterRef.current = loopMatter;
   const activeEntities = useMemo<EntityLinkItem[]>(() => {
@@ -4682,8 +4713,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       <main className={`main${!newChatGoal && (selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {newChatGoal ? <GoalChatCanvas key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
           recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
-          modelsByAgent={modelsByAgent} onNeedModels={needModels}
-          directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
+          modelsByAgent={modelsByAgent} onNeedModels={needModels} readOnlySession={readOnlySession}
+          directoryError={directoryError} onWorkdirAdded={handleGoalWorkdirAdded} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
         )}

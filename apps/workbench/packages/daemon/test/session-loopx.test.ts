@@ -242,7 +242,7 @@ test('Goals the core has are imported and bound under the Goal\'s root; a delete
   for (const id of ['s-core', 's-text']) {
     const binding = service.bindings.get(threads.get(`codex/${id}`)!.id)!;
     assert.equal(binding.workspace, goalRoot);
-    assert.equal(binding.permission, 'read_only', 'nothing earlier granted writing, so the session joins read-only');
+    assert.equal(binding.permission, 'workspace_auto', 'CLI-created Goal under verified allowed root defaults to workspace_auto');
     assert.equal(binding.basis, id === 's-core' ? 'core' : 'content');
   }
   assert.equal(threads.has('codex/s-gone'), false);
