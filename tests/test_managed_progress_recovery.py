@@ -958,6 +958,7 @@ def test_managed_spend_preserves_refusals_on_fresh_admission(steward, tmp_path, 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from scripts.external_scheduler_worker import parse_tick
     from test_native_steward_private import finish
 
     service, session, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
@@ -969,6 +970,18 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
     actor = service._request(sid, agent, "preview")["actor"]
     original = cli(runtime, "task-lease", "acquire", *target, "--owner", agent,
                    "--idempotency-key", "managed-session.earlier")["lease"]
+
+    def scheduler_wakes():
+        # The shell worker consumes must_attempt, while the Stop hook reads
+        # should_run. Neither supplies a Turn identity or a dry-run flag.
+        args = ("quota", "should-run", "--goal-id", owner["goal_id"], "--agent-id", agent,
+                "--scheduler-observation", "--runtime-profile")
+        shell = cli(runtime, *args, "generic_cli")
+        attached = cli(runtime, *args, "antigravity_app")
+        return parse_tick(shell).should_run, attached["should_run"]
+
+    index = Path(runtime.coordination_runtime_root) / "goals" / owner["goal_id"] / "runs" / "index.jsonl"
+    prior_runs = index.read_bytes() if index.exists() else b""
     before = capture.read_bytes()
     for wake in range(2):
         # No explicit selection or receipt links this heartbeat to the prior
@@ -983,17 +996,25 @@ def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, 
             assert not decision["should_run"] and not decision["normal_delivery_allowed"]
             assert not decision["interaction_contract"]["agent_channel"]["delivery_allowed"]
             assert "lease_proof" not in (decision.get("execution_preparation") or {})
+        assert scheduler_wakes() == (False, False)
         assert continuation.advance_idle_session(service, actor) is None
     assert capture.read_bytes() == before
     assert cli(runtime, "task-lease", "inspect", *target)["lease"] == original
     cli(runtime, "task-lease", "release", *target, "--owner", agent, "--expected-version", str(original["version"]),
         "--idempotency-key", original["idempotency_key"])
+    assert scheduler_wakes() == (True, True)
+    assert (index.read_bytes() if index.exists() else b"") == prior_runs
     task_turn = continuation.advance_idle_session(service, actor)
     assert task_turn and not task_turn["client_turn_id"].endswith(".precommit-retry")
     result = finish(runtime, task_turn)["response"]["native_loopx"]
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
     starts = [json.loads(row)["method"] for row in capture.read_bytes()[len(before):].splitlines()]
     assert starts.count("turn/start") == 1
+    effect = SettlementIdentity(owner["goal_id"], agent, task, task_turn["loopx_request"]["turn_instance_id"]).effect_id
+    runs = [json.loads(line) for line in index.read_bytes().splitlines()]
+    assert sum(row.get("effect_ref") == effect + "#quota_spend" for row in runs) == 1
+    assert sum(row["classification"] != "quota_slot_spent" and (row.get("settlement_identity") or {}).get("effect_id")
+               == effect for row in runs) == 1
 
 
 @pytest.mark.parametrize("lane", ["turn", "heartbeat"])
