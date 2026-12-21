@@ -483,10 +483,25 @@ def _apply_selected_todo_guards(
     # A compact legacy projection may legitimately omit every boundary field.
     goal_boundary = prepared.goal_boundary or {}
     captured_workspace: dict[str, Any] = {}
-    local_workspace = observe_goal_local_workspace(
-        prepared.item, selected_todo, goal_boundary.get("write_scope", []),
-        captured_out=captured_workspace,
-    )
+    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
+    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
+    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
+    if prepared.inbox_priority_due:
+        observe_goal_local_workspace(
+            prepared.item, selected_todo, goal_boundary.get("write_scope", []), captured_out=captured_workspace,
+        )
+    else:
+        workspace_guard = build_agent_workspace_guard(
+            prepared.item,
+            prepared.agent_identity,
+            agent_todo_summary=prepared.agent_todo_summary,
+            selected_todo=selected_todo,
+            current_path=workspace_path,
+            captured_out=captured_workspace,
+            allowed_write_scopes=goal_boundary.get("write_scope", []),
+            project_asset=prepared.project_asset,
+            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
+        )
     if captured_workspace:
         prepared.captured_local_workspace = captured_workspace
     if direct_sources is not None:
@@ -494,20 +509,6 @@ def _apply_selected_todo_guards(
             "delivery_workspace",
             last_read_at=now_utc_iso(),
             item_count=1 if selected_todo else 0,
-        )
-    item_todos = prepared.item.get("agent_todos") if isinstance(prepared.item, Mapping) else None
-    asset_todos = prepared.project_asset.get("agent_todos") if isinstance(prepared.project_asset, Mapping) else None
-    raw_todos = item_todos if isinstance(item_todos, dict) and item_todos else asset_todos
-    if not prepared.inbox_priority_due:
-        workspace_guard = build_agent_workspace_guard(
-            prepared.item,
-            prepared.agent_identity,
-            agent_todo_summary=prepared.agent_todo_summary,
-            selected_todo=selected_todo,
-            current_path=workspace_path,
-            local_workspace=local_workspace,
-            project_asset=prepared.project_asset,
-            raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
         )
     if not workspace_guard:
         return route
