@@ -14,14 +14,6 @@ from ...public_safe_text import (
     MODULE_QUALIFIED_SURFACE_PATTERN as SURFACE_RE,
     PUBLIC_SAFE_REFERENCE_PATTERN as TOKEN_RE,
 )
-from ...extensions.manifest import validate_extension_id
-from ...extensions.runtime import (
-    default_extension_state_file,
-    doctor_installed_extension,
-    resolve_capability_binding,
-    resolve_capability_extension_id,
-    resolve_extension_binding,
-)
 
 
 CONFIG_SCHEMA = "semantic_preference_hook_config_v0"
@@ -193,6 +185,8 @@ def _extension_id(provider: Mapping[str, Any]) -> str | None:
     raw = provider.get("extension_id")
     if raw is None:
         return None
+    from ...extensions.manifest import validate_extension_id
+
     extension_id = validate_extension_id(str(raw))
     if provider.get("argv") is not None:
         raise ValueError("provider argv and extension_id are mutually exclusive")
@@ -205,6 +199,8 @@ def _extension_state_file(
 ) -> Path:
     value = provider.get("extension_state_file")
     if value is None:
+        from ...extensions.runtime import default_extension_state_file
+
         expanded_root = (
             expand_semantic_preference_path(runtime_root, label="runtime_root")
             if runtime_root is not None
@@ -228,6 +224,8 @@ def _resolved_extension_id(
     extension_id = _extension_id(provider)
     if extension_id is not None:
         return extension_id
+    from ...extensions.runtime import resolve_capability_extension_id
+
     return resolve_capability_extension_id(
         state_file=_extension_state_file(provider, runtime_root),
         capability_id="semantic-preference",
@@ -251,6 +249,11 @@ def _provider_binding(
             allow_empty=True,
         )
         extension_id = _extension_id(provider)
+        from ...extensions.runtime import (
+            resolve_capability_binding,
+            resolve_extension_binding,
+        )
+
         binding = (
             resolve_extension_binding(
                 extension_id,
@@ -334,6 +337,8 @@ def provider_doctor(
     if _uses_extension_provider(provider):
         if provider.get("probe_argv") is not None:
             raise ValueError("extension providers use the extension doctor")
+        from ...extensions.runtime import doctor_installed_extension
+
         doctor = doctor_installed_extension(
             _resolved_extension_id(provider, runtime_root=runtime_root),
             state_file=_extension_state_file(provider, runtime_root),

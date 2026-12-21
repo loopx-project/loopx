@@ -1,11 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from ..extensions.runtime import extension_catalog_entries
-from ..python_install_owner import inspect_cli_compatibility_distribution, monolithic_cli_available
 from .benchmark_catalog.catalog_entry import (
     BENCHMARK_TOOLKIT_CATALOG_ENTRY,
     BENCHMARK_TOOLKIT_INSTALL_HINT,
@@ -50,6 +49,29 @@ from .goal_capability_organization.catalog_entry import GOAL_CAPABILITY_ORGANIZA
 from .anti_entropy.catalog_entry import ANTI_ENTROPY_CATALOG_ENTRY
 from .turn_memory.catalog_entry import TURN_MEMORY_CATALOG_ENTRY
 from .registry import CapabilityRegistry
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "extension_catalog_entries": ("..extensions.runtime", "extension_catalog_entries"),
+    "inspect_cli_compatibility_distribution": (
+        "..python_install_owner",
+        "inspect_cli_compatibility_distribution",
+    ),
+    "monolithic_cli_available": ("..python_install_owner", "monolithic_cli_available"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 CAPABILITY_CATALOG_SCHEMA_VERSION = "loopx_capability_catalog_v0"
 CAPABILITY_OUTCOMES_SCHEMA_VERSION = "loopx_capability_outcomes_v0"
@@ -239,7 +261,7 @@ def build_capability_registry(
             "ready": True,
         }
     )
-    builtin_cli_present = monolithic_cli_available()
+    builtin_cli_present = _lazy("monolithic_cli_available")()
     recall_state = None if builtin_cli_present else inspect_agent_turn_recall_distribution(builtin_cli_present=False)
     research_state = (
         inspect_research_workflow_distribution(builtin_cli_present=False)
@@ -263,7 +285,7 @@ def build_capability_registry(
             ))
     for record in BUILTIN_CAPABILITIES:
         _register_declared_implementation_providers(registry, record)
-    for manifest in extension_catalog_entries(
+    for manifest in _lazy("extension_catalog_entries")(
         extension_manifest_paths,
         state_file=extension_state_file,
     ):
@@ -324,9 +346,9 @@ _FULL_CLI_ENTRY_IDS = frozenset(entry["id"] for entry in (
 
 def _annotate_entry_commands(records: Iterable[dict[str, object]]) -> None:
     affected = [record for record in records if record["id"] in _FULL_CLI_ENTRY_IDS]
-    if not affected or monolithic_cli_available():
+    if not affected or _lazy("monolithic_cli_available")():
         return
-    state = inspect_cli_compatibility_distribution()
+    state = _lazy("inspect_cli_compatibility_distribution")()
     if state["ready"]:
         return
     hint = (

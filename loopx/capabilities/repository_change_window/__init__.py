@@ -1,25 +1,26 @@
 from importlib import import_module
 from typing import TYPE_CHECKING, Any
 
-from .git_hook import (
-    EnforcementLevel,
-    git_hook_provider_status,
-    hook_runtime_contract,
-    install_git_hook_provider,
-    run_git_hook_provider,
-    uninstall_git_hook_provider,
-    verify_git_hook_provider,
-)
-from .interaction_hook import repository_delivery_interaction_hook
-from .policy import (
-    BlockedWindow,
-    ChangeWindowPolicy,
-    Weekday,
-    build_policy,
-    evaluate_policy,
-)
-
 if TYPE_CHECKING:
+    from .git_hook import (
+        EnforcementLevel as EnforcementLevel,
+        git_hook_provider_status as git_hook_provider_status,
+        hook_runtime_contract as hook_runtime_contract,
+        install_git_hook_provider as install_git_hook_provider,
+        run_git_hook_provider as run_git_hook_provider,
+        uninstall_git_hook_provider as uninstall_git_hook_provider,
+        verify_git_hook_provider as verify_git_hook_provider,
+    )
+    from .interaction_hook import (
+        repository_delivery_interaction_hook as repository_delivery_interaction_hook,
+    )
+    from .policy import (
+        BlockedWindow as BlockedWindow,
+        ChangeWindowPolicy as ChangeWindowPolicy,
+        Weekday as Weekday,
+        build_policy as build_policy,
+        evaluate_policy as evaluate_policy,
+    )
     from .ledger import (
         list_pending_changes as list_pending_changes,
         reconcile_pending_changes as reconcile_pending_changes,
@@ -36,12 +37,29 @@ _LEDGER_EXPORTS = (
     "resolve_pending_change",
     "verify_pending_change",
 )
+_EXPORTS: dict[str, str] = {
+    "BlockedWindow": ".policy",
+    "ChangeWindowPolicy": ".policy",
+    "Weekday": ".policy",
+    "build_policy": ".policy",
+    "evaluate_policy": ".policy",
+    "EnforcementLevel": ".git_hook",
+    "git_hook_provider_status": ".git_hook",
+    "hook_runtime_contract": ".git_hook",
+    "install_git_hook_provider": ".git_hook",
+    "run_git_hook_provider": ".git_hook",
+    "uninstall_git_hook_provider": ".git_hook",
+    "verify_git_hook_provider": ".git_hook",
+    "repository_delivery_interaction_hook": ".interaction_hook",
+    **{name: ".ledger" for name in _LEDGER_EXPORTS},
+}
 
 
 def __getattr__(name: str) -> Any:
-    if name not in _LEDGER_EXPORTS:
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(".ledger", __name__), name)
+    value = getattr(import_module(module_name, __name__), name)
     globals()[name] = value
     return value
 

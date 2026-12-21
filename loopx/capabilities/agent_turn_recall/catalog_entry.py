@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...python_install_owner import inspect_builtin_capability_distribution
-
 
 AGENT_TURN_RECALL_SCHEMA_VERSION = "agent_turn_recall_v0"
 AGENT_TURN_RECALL_SURFACE_ID = "agent_workflow.turn_admission"
@@ -16,6 +14,8 @@ def inspect_agent_turn_recall_distribution(
     *, builtin_cli_present: bool | None = None,
 ) -> dict[str, Any]:
     """Inspect whether the optional agent-turn-recall wheel is installed and matches Core."""
+    from ...python_install_owner import inspect_builtin_capability_distribution
+
     return inspect_builtin_capability_distribution(
         RECALL_DISTRIBUTION,
         RECALL_MODULES,

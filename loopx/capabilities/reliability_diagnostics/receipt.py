@@ -25,8 +25,8 @@ from .envelope import (
     observed_at_microseconds,
 )
 from .intake import ObserverStats, normalize_observer_stats
+from .schema import INTEGRITY_RECEIPT_SCHEMA_VERSION
 
-INTEGRITY_RECEIPT_SCHEMA_VERSION = "reliability_integrity_receipt_v0"
 DEFAULT_CLOCK_UNCERTAINTY_DEGRADED_MS = 1000
 
 

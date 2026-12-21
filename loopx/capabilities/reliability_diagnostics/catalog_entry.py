@@ -4,14 +4,14 @@ from __future__ import annotations
 
 from typing import Any
 
-from .envelope import (
+from .schema import (
     CAPABILITY_ID,
+    DIAGNOSTIC_PROJECTION_SCHEMA_VERSION,
     DSH_PROVIDER_ID,
+    INTEGRITY_RECEIPT_SCHEMA_VERSION,
     OBSERVER_ENVELOPE_SCHEMA_VERSION,
     OBSERVER_STATS_SCHEMA_VERSION,
 )
-from .projection import DIAGNOSTIC_PROJECTION_SCHEMA_VERSION
-from .receipt import INTEGRITY_RECEIPT_SCHEMA_VERSION
 
 _README = "loopx/capabilities/reliability_diagnostics/README.md"
 

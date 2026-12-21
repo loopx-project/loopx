@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...python_install_owner import inspect_builtin_capability_distribution
-
 PR_REVIEW_DISTRIBUTION = "loopx-capability-pull-request-review"
 PR_REVIEW_INSTALL_HINT = f"Install the matching {PR_REVIEW_DISTRIBUTION} wheel in this Core environment."
 # RECORD alone cannot detect a missing module when its row is missing too.
@@ -33,6 +31,8 @@ def inspect_pull_request_review_distribution(
     *, builtin_cli_present: bool | None = None,
 ) -> dict[str, Any]:
     """Inspect whether the optional PR-review wheel is installed and matches Core."""
+    from ...python_install_owner import inspect_builtin_capability_distribution
+
     return inspect_builtin_capability_distribution(
         PR_REVIEW_DISTRIBUTION,
         PR_REVIEW_MODULES,

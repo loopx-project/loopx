@@ -2,11 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...python_install_owner import (
-    RESEARCH_DISTRIBUTION,
-    inspect_builtin_capability_distribution,
-)
-
 
 RESEARCH_INSTALL_HINT = (
     "Install the matching loopx-capability-research wheel into this Core environment "
@@ -52,6 +47,11 @@ RESEARCH_RESOURCES = ("loopx/control_plane/capabilities/external_evidence.ts",)
 def inspect_research_workflow_distribution(
     *, builtin_cli_present: bool | None = None,
 ) -> dict[str, Any]:
+    from ...python_install_owner import (
+        RESEARCH_DISTRIBUTION,
+        inspect_builtin_capability_distribution,
+    )
+
     return inspect_builtin_capability_distribution(
         RESEARCH_DISTRIBUTION,
         RESEARCH_MODULES,

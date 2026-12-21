@@ -1,54 +1,64 @@
 """Reliability Diagnostics: the L1 shadow-observer contract."""
 
-from .envelope import (
-    CAPABILITY_ID,
-    CONTROL_FIELD_FAMILIES,
-    DSH_PROVIDER_ID,
-    ENVELOPE_FIELDS,
-    OBSERVER_ENVELOPE_SCHEMA_VERSION,
-    OBSERVER_STATS_SCHEMA_VERSION,
-    RAW_MATERIAL_FIELD_FAMILIES,
-    SOURCE_REF_FIELDS,
-    SUMMARY_FIELDS,
-    ClockSource,
-    EnvelopeRejection,
-    ObserverEnvelope,
-    ObserverEnvelopeError,
-    ObserverEventKind,
-    normalize_observer_envelope,
-)
-from .fixture import FIXTURE_GOAL_ID, dsh_fixture_records, run_dsh_fixture
-from .intake import (
-    DEFAULT_BUFFER_BOUND,
-    RUN_IDENTITY_FIELDS,
-    ObserverRunIdentity,
-    ObserverStats,
-    ShadowObserverIntake,
-    normalize_observer_run_identity,
-    normalize_observer_stats,
-)
-from .ledger import (
-    LEDGER_DIRNAME,
-    append_ledger_records,
-    ledger_path,
-    ledger_ref,
-    parse_ndjson_lines,
-    read_ledger_records,
-)
-from .projection import (
-    DIAGNOSTIC_PROJECTION_SCHEMA_VERSION,
-    DiagnosticSignal,
-    DiagnosticStage,
-    build_diagnostic_projection,
-)
-from .receipt import (
-    INTEGRITY_RECEIPT_SCHEMA_VERSION,
-    LedgerReading,
-    ReceiptReason,
-    ReceiptStatus,
-    build_integrity_receipt,
-    read_ledger,
-)
+from importlib import import_module
+from typing import Any
+
+_EXPORTS: dict[str, str] = {
+    "CAPABILITY_ID": ".envelope",
+    "CONTROL_FIELD_FAMILIES": ".envelope",
+    "DSH_PROVIDER_ID": ".envelope",
+    "ENVELOPE_FIELDS": ".envelope",
+    "OBSERVER_ENVELOPE_SCHEMA_VERSION": ".envelope",
+    "OBSERVER_STATS_SCHEMA_VERSION": ".envelope",
+    "RAW_MATERIAL_FIELD_FAMILIES": ".envelope",
+    "SOURCE_REF_FIELDS": ".envelope",
+    "SUMMARY_FIELDS": ".envelope",
+    "ClockSource": ".envelope",
+    "EnvelopeRejection": ".envelope",
+    "ObserverEnvelope": ".envelope",
+    "ObserverEnvelopeError": ".envelope",
+    "ObserverEventKind": ".envelope",
+    "normalize_observer_envelope": ".envelope",
+    "FIXTURE_GOAL_ID": ".fixture",
+    "dsh_fixture_records": ".fixture",
+    "run_dsh_fixture": ".fixture",
+    "DEFAULT_BUFFER_BOUND": ".intake",
+    "RUN_IDENTITY_FIELDS": ".intake",
+    "ObserverRunIdentity": ".intake",
+    "ObserverStats": ".intake",
+    "ShadowObserverIntake": ".intake",
+    "normalize_observer_run_identity": ".intake",
+    "normalize_observer_stats": ".intake",
+    "LEDGER_DIRNAME": ".ledger",
+    "append_ledger_records": ".ledger",
+    "ledger_path": ".ledger",
+    "ledger_ref": ".ledger",
+    "parse_ndjson_lines": ".ledger",
+    "read_ledger_records": ".ledger",
+    "DIAGNOSTIC_PROJECTION_SCHEMA_VERSION": ".projection",
+    "DiagnosticSignal": ".projection",
+    "DiagnosticStage": ".projection",
+    "build_diagnostic_projection": ".projection",
+    "INTEGRITY_RECEIPT_SCHEMA_VERSION": ".receipt",
+    "LedgerReading": ".receipt",
+    "ReceiptReason": ".receipt",
+    "ReceiptStatus": ".receipt",
+    "build_integrity_receipt": ".receipt",
+    "read_ledger": ".receipt",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _EXPORTS.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name, __name__), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))
 
 __all__ = [
     "CAPABILITY_ID",

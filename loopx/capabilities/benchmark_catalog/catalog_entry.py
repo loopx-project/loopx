@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...python_install_owner import BENCHMARK_TOOLKIT_DISTRIBUTION, inspect_builtin_capability_distribution
 from .four_arm_contract import (
     BENCHMARK_FOUR_ARM_ATTESTATIONS,
     BENCHMARK_FOUR_ARM_RUNNER_OBLIGATIONS,
@@ -75,6 +74,11 @@ def inspect_benchmark_toolkit_distribution(
     *, builtin_cli_present: bool | None = None,
 ) -> dict[str, Any]:
     """Inspect whether the optional benchmark-toolkit wheel is installed and matches Core."""
+    from ...python_install_owner import (
+        BENCHMARK_TOOLKIT_DISTRIBUTION,
+        inspect_builtin_capability_distribution,
+    )
+
     return inspect_builtin_capability_distribution(
         BENCHMARK_TOOLKIT_DISTRIBUTION,
         tuple(name for name in BENCHMARK_TOOLKIT_STARTUP_MODULES if name.startswith("loopx.cli_commands.")),

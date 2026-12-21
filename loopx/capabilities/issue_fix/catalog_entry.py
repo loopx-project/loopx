@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from typing import Any
 
-from ...python_install_owner import inspect_builtin_capability_distribution
 from .command_templates import build_issue_fix_pr_lifecycle_command
 
 
@@ -54,6 +53,8 @@ def inspect_issue_fix_workflow_distribution(
     *, builtin_cli_present: bool | None = None,
 ) -> dict[str, Any]:
     """Inspect whether the optional issue-fix wheel is installed and matches Core."""
+    from ...python_install_owner import inspect_builtin_capability_distribution
+
     return inspect_builtin_capability_distribution(
         ISSUE_FIX_DISTRIBUTION,
         ISSUE_FIX_MODULES,

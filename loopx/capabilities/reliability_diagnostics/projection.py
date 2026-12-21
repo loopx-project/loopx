@@ -24,8 +24,8 @@ from .envelope import (
 )
 from .intake import normalize_observer_run_identity
 from .receipt import LedgerReading, build_integrity_receipt
+from .schema import DIAGNOSTIC_PROJECTION_SCHEMA_VERSION
 
-DIAGNOSTIC_PROJECTION_SCHEMA_VERSION = "reliability_diagnostic_projection_v0"
 DEFAULT_STALL_THRESHOLD_MS = 300_000
 DEFAULT_REPETITION_THRESHOLD = 3
 _TERMINAL_ERROR_REASONS = frozenset(
