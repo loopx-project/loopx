@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any
+from enum import Enum
+from pathlib import Path
+from typing import Any, cast
 
-from ..todos.contract import normalize_todo_id
-from ..todos.handoff_note import compact_todo_continuation_hint
-from ..todos.summary_item import todo_text_content_revision
-from ..work_items.primary_action import protocol_action_text
+from ..effect_runtime import effect_runtime_result
+
+QUOTA_SELECTED_TODO_PROJECTION_METHOD = "quota.selected_todo.project"
+QUOTA_SELECTED_TODO_PROJECTION_REQUEST_SCHEMA = "quota_selected_todo_projection_request_v0"
+QUOTA_SELECTED_TODO_PROJECTION_RESULT_SCHEMA = "quota_selected_todo_projection_result_v0"
 
 SELECTED_TODO_COMPACT_FIELDS = (
     "todo_id",
@@ -51,6 +54,38 @@ WORK_LANE_SELECTED_TODO_ITEM_FIELDS = (
 )
 
 
+def _wire_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _wire_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _wire_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_wire_value(item) for item in value]
+    return value
+
+
+def _call_policy(operation: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    response = effect_runtime_result(
+        QUOTA_SELECTED_TODO_PROJECTION_METHOD,
+        {
+            "schema_version": QUOTA_SELECTED_TODO_PROJECTION_REQUEST_SCHEMA,
+            "operation": operation,
+            **payload,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != QUOTA_SELECTED_TODO_PROJECTION_RESULT_SCHEMA
+    ):
+        raise RuntimeError(
+            "TypeScript quota.selected_todo.project returned an invalid response"
+        )
+    result = response.get("result")
+    return cast(dict[str, Any], result) if isinstance(result, dict) else None
+
+
 def selected_todo_projection(
     *,
     agent_lane_next_action: dict[str, Any] | None,
@@ -58,120 +93,32 @@ def selected_todo_projection(
     agent_scope_frontier: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     if (
-        isinstance(agent_scope_frontier, dict)
-        and agent_scope_frontier.get("action") == "successor_replan_required"
+        not isinstance(agent_scope_frontier, dict)
+        and not isinstance(agent_lane_next_action, dict)
+        and not isinstance(work_lane_contract, dict)
     ):
-        candidates = agent_scope_frontier.get("deferred_resume_candidates")
-        if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
-            selected = _compact_selected_todo(
-                candidates[0],
-                source="agent_scope_frontier.deferred_resume_candidates",
-            )
-            if selected:
-                return selected
-
-    if isinstance(agent_lane_next_action, dict):
-        source = str(agent_lane_next_action.get("source") or "agent_lane_next_action")
-        selected = _compact_selected_todo(agent_lane_next_action, source=source)
-        if selected:
-            return selected
-
-    if not isinstance(work_lane_contract, dict):
         return None
-    selected_todo_id = normalize_todo_id(work_lane_contract.get("selected_todo_id"))
-    if not selected_todo_id:
-        return None
-    for key in WORK_LANE_SELECTED_TODO_ITEM_FIELDS:
-        items = work_lane_contract.get(key)
-        if not isinstance(items, list):
-            continue
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            item_todo_id = normalize_todo_id(item.get("todo_id") or item.get("id"))
-            if item_todo_id != selected_todo_id:
-                continue
-            selected = _compact_selected_todo(item, source=f"work_lane_contract.{key}")
-            if selected:
-                return selected
-    return {
-        "schema_version": "quota_selected_todo_v0",
-        "source": "work_lane_contract.selected_todo_id",
-        "todo_id": selected_todo_id,
-    }
-
-
-def _compact_selected_todo(
-    item: dict[str, Any],
-    *,
-    source: str,
-) -> dict[str, Any] | None:
-    todo_id = normalize_todo_id(item.get("todo_id") or item.get("id"))
-    text = protocol_action_text(item.get("text"), limit=320)
-    if not todo_id and not text:
-        return None
-    selected: dict[str, Any] = {
-        "schema_version": "quota_selected_todo_v0",
-        "source": source,
-    }
-    for key in SELECTED_TODO_COMPACT_FIELDS:
-        value = item.get(key)
-        if value is not None:
-            selected[key] = value
-    if todo_id:
-        selected["todo_id"] = todo_id
-    if text:
-        selected["text"] = text
-        selected["_context_text_display_only"] = True
-    snapshot = item.get("_context_text_sha256")
-    if isinstance(snapshot, str):
-        selected["_context_text_sha256"] = snapshot
-    for key in SELECTED_TODO_AGENT_FIELDS:
-        if item.get(key) is not None:
-            selected[key] = item.get(key)
-    content_revision = item.get("content_revision")
-    if not content_revision:
-        # Deferred-resume candidates can reach this boundary without the
-        # summary metadata. Hash their source text before the display copy is
-        # compacted so the exact read can validate the selected content.
-        content_revision = todo_text_content_revision(item.get("text"))
-    if content_revision:
-        selected["content_revision"] = content_revision
-    if (
-        item.get("task_class") == "advancement_task"
-        and item.get("status") == "open"
-    ):
-        continuation_hint = compact_todo_continuation_hint(item)
-        if continuation_hint:
-            selected["continuation_hint"] = continuation_hint
-    return selected
+    return _call_policy(
+        "project",
+        {
+            "agent_lane_next_action": _wire_value(agent_lane_next_action),
+            "work_lane_contract": _wire_value(work_lane_contract),
+            "agent_scope_frontier": _wire_value(agent_scope_frontier),
+        },
+    )
 
 
 def lookup_raw_todo(raw_summary: object, todo_id: Any) -> dict[str, Any] | None:
     """Return the matching uncompacted Todo dict from a raw agent_todos summary."""
-    normalized_target = normalize_todo_id(todo_id)
-    if not isinstance(raw_summary, Mapping) or not normalized_target:
+    if not isinstance(raw_summary, Mapping) or not todo_id:
         return None
-    for value in raw_summary.values():
-        if not isinstance(value, list):
-            continue
-        for item in value:
-            if (
-                isinstance(item, dict)
-                and normalize_todo_id(item.get("todo_id")) == normalized_target
-            ):
-                return item
-    authority = raw_summary.get("task_orchestration_authority")
-    if isinstance(authority, Mapping):
-        candidates = authority.get("candidate_items")
-        if isinstance(candidates, list):
-            for item in candidates:
-                if (
-                    isinstance(item, dict)
-                    and normalize_todo_id(item.get("todo_id")) == normalized_target
-                ):
-                    return item
-    return None
+    return _call_policy(
+        "lookup_raw",
+        {
+            "raw_summary": _wire_value(raw_summary),
+            "todo_id": _wire_value(todo_id),
+        },
+    )
 
 
 def raw_agent_todo_summaries_from_status(
@@ -207,22 +154,12 @@ def resolve_selected_todo_write_contract(
     """Return a selected Todo copy enriched with raw write-contract fields."""
     if not isinstance(selected_todo, Mapping):
         return None
-    resolved = dict(selected_todo)
-    if "required_write_scopes" in resolved:
-        return resolved
-    todo_id = resolved.get("todo_id")
-    for raw_summary in raw_summaries:
-        raw_match = lookup_raw_todo(raw_summary, todo_id)
-        if not raw_match:
-            continue
-        for field in (
-            "required_write_scopes",
-            "task_repository",
-            "required_capabilities",
-            "continuation_policy",
-        ):
-            if field not in resolved and field in raw_match:
-                resolved[field] = raw_match[field]
-        if "required_write_scopes" in resolved:
-            break
-    return resolved
+    if "required_write_scopes" in selected_todo:
+        return dict(selected_todo)
+    return _call_policy(
+        "resolve_write_contract",
+        {
+            "selected_todo": _wire_value(selected_todo),
+            "raw_summaries": [_wire_value(summary) for summary in raw_summaries],
+        },
+    )
