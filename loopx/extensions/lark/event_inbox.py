@@ -5,7 +5,6 @@ import heapq
 import json
 import os
 import re
-import stat
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
@@ -54,7 +53,7 @@ from .identity_shapes import (  # noqa: F401
     LARK_MESSAGE_ID_PATTERN as MESSAGE_ID_PATTERN,
 )
 from .inbox_index import CaptureFiles
-from .private_json import write_private_json_atomic
+from .private_json import inspect_state_path, ledger_version, read_receipt_ledger, write_private_json_atomic
 
 EVENT_SCHEMA_VERSION = "lark_event_inbox_event_v0"
 CONFIG_SCHEMA_VERSION = "lark_event_inbox_config_v0"
@@ -254,7 +253,7 @@ def load_lark_event_inbox_config(
 def _load_processed(path: Path) -> set[str]:
     """Only a missing ledger means no ACKs. Never overwrite uncertain state."""
     try:
-        if _ledger_version(path) is None:
+        if ledger_version(path) is None:
             return set()
     except ValueError as exc:
         raise ValueError("lark inbox processed-state file is invalid") from exc
@@ -1526,72 +1525,14 @@ def inspect_loaded_inbox(
     }
 
 
-def _ledger_version(path: Path) -> tuple[int, ...] | None:
-    if _inspect_state_path(path.parent, directory=True) == "unavailable":
-        raise ValueError("lark inbox evidence directory is invalid")
-    try:
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    if stat.S_ISDIR(info.st_mode):
-        raise IsADirectoryError("lark inbox evidence path is a directory")
-    if not stat.S_ISREG(info.st_mode):
-        raise ValueError("lark inbox evidence file is invalid")
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
-
-
 _MATERIAL_LEDGER = ("material-review/receipts.json", MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION)
-
-
-def _receipt_ledger(
-    inbox: Path, ledger: tuple[str, str], *, versions: dict[Path, tuple[int, ...] | None] | None = None,
-) -> tuple[Path, dict[str, Any]]:
-    relative, schema = ledger
-    path = inbox / relative
-    version = _ledger_version(path)
-    if versions is not None:
-        versions[path] = version
-    if version is None:
-        return path, {"schema_version": schema, "receipts": {}}
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if (
-        not isinstance(payload, dict)
-        or payload.get("schema_version") != schema
-        or not isinstance(payload.get("receipts"), dict)
-    ):
-        raise ValueError("lark receipt ledger is invalid")
-    return path, payload
-
-
-def _inspect_state_path(
-    path: Path,
-    *,
-    directory: bool = False,
-) -> Literal["readable", "missing", "unavailable"]:
-    """Inspect a local inbox state file or directory without following symlinks."""
-    try:
-        st = os.lstat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError:
-        return "unavailable"
-    if directory:
-        return "readable" if stat.S_ISDIR(st.st_mode) else "unavailable"
-    if not stat.S_ISREG(st.st_mode):
-        return "unavailable"
-    try:
-        with path.open("rb"):
-            pass
-    except OSError:
-        return "unavailable"
-    return "readable"
 
 
 def inspect_material_review_capture_path(
     path: Path,
 ) -> Literal["readable", "missing", "unavailable"]:
     """Inspect a captured Lark event path without following symlinks."""
-    return _inspect_state_path(path, directory=False)
+    return inspect_state_path(path, directory=False)
 
 
 def read_captured_material_review_event(
@@ -1625,7 +1566,7 @@ class InboxReceiptRead:
         @lru_cache(maxsize=1)
         def capture(path: Path, message: str):
             try:
-                versions[path] = _ledger_version(path)
+                versions[path] = ledger_version(path)
             except (OSError, ValueError):
                 return "unavailable", None
             return read_captured_material_review_event(path, message)
@@ -1640,7 +1581,7 @@ class InboxReceiptRead:
         ack = inbox / "processed.json"
         if ack not in self._processed:
             self._processed[ack] = None
-            self._versions[ack] = _ledger_version(ack)
+            self._versions[ack] = ledger_version(ack)
             self._processed[ack] = _load_processed(ack)
         processed = self._processed[ack]
         if processed is None:
@@ -1648,7 +1589,7 @@ class InboxReceiptRead:
         path = inbox / ledger[0]
         if path not in self._receipts:
             self._receipts[path] = None
-            _, payload = _receipt_ledger(inbox, ledger, versions=self._versions)
+            _, payload = read_receipt_ledger(inbox, ledger, versions=self._versions)
             self._receipts[path] = payload["receipts"]
         receipts = self._receipts[path]
         if receipts is None:
@@ -1658,7 +1599,7 @@ class InboxReceiptRead:
     def check_unchanged(self) -> None:
         # A concurrent replacement must not make newly settled work look fresh.
         try:
-            if all(_ledger_version(path) == version for path, version in self._versions.items()):
+            if all(ledger_version(path) == version for path, version in self._versions.items()):
                 return
         except (OSError, ValueError):
             pass
@@ -1847,7 +1788,7 @@ def settle_lark_event_inbox_material_review(
         # effect is being checked. Commit only against the event we reviewed.
         if execute and _event_from_file(inbox / f"{message}.json") != event:
             raise ValueError("material review source changed; read a fresh quota decision")
-        ledger_path, ledger = _receipt_ledger(inbox, _MATERIAL_LEDGER)
+        ledger_path, ledger = read_receipt_ledger(inbox, _MATERIAL_LEDGER)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)
         if existing_receipt is not None and existing_receipt != compact_receipt:

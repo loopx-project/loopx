@@ -21,10 +21,9 @@ from .event_inbox import (
     MESSAGE_ID_PATTERN,
     _captured_events_for_ids,
     InboxReceiptRead,
-    _receipt_ledger,
     load_lark_event_inbox_config,
 )
-from .private_json import write_private_json_atomic
+from .private_json import read_receipt_ledger, write_private_json_atomic
 from .identity_shapes import LARK_APP_ID_PATTERN, LARK_OPEN_ID_PATTERN, reply_parent_observations
 from .inbox_reactions import complete_lark_event_inbox_reactions
 from .joined_chat_speak_policy import (
@@ -93,7 +92,7 @@ def record_verified_reply_receipt(
         **({"receipt_purpose": normalized_purpose} if normalized_purpose else {}),
     }
     with exclusive_file_lock(inbox / ".state" / "settlement", operation="record_verified_reply_receipt"):
-        ledger_path, ledger = _receipt_ledger(inbox, _REPLY_LEDGER)
+        ledger_path, ledger = read_receipt_ledger(inbox, _REPLY_LEDGER)
         receipts = dict(ledger["receipts"])
         existing = receipts.get(message)
         if (
