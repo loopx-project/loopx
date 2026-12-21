@@ -3,19 +3,71 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..extensions.lark.goal_channel_lifecycle import (
-    blocked_notice_sync_failure,
-    goal_channel_gate_sync_failure,
-    sync_blocked_notice_after_refresh,
-    sync_human_gate_after_refresh,
-)
-from ..extensions.runtime import (
-    default_extension_state_file,
-    resolve_extension_activation,
-)
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+if TYPE_CHECKING:
+    from ..extensions.lark.goal_channel_lifecycle import (
+        blocked_notice_sync_failure,
+        goal_channel_gate_sync_failure,
+        sync_blocked_notice_after_refresh,
+        sync_human_gate_after_refresh,
+    )
+    from ..extensions.runtime import (
+        default_extension_state_file,
+        resolve_extension_activation,
+    )
+    from ..history import load_registry
+    from ..paths import resolve_runtime_root
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "blocked_notice_sync_failure": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "blocked_notice_sync_failure",
+    ),
+    "goal_channel_gate_sync_failure": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "goal_channel_gate_sync_failure",
+    ),
+    "sync_blocked_notice_after_refresh": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "sync_blocked_notice_after_refresh",
+    ),
+    "sync_human_gate_after_refresh": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "sync_human_gate_after_refresh",
+    ),
+    "default_extension_state_file": (
+        "..extensions.runtime",
+        "default_extension_state_file",
+    ),
+    "resolve_extension_activation": (
+        "..extensions.runtime",
+        "resolve_extension_activation",
+    ),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _ensure_lazy_exports(*names: str) -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name in names:
+        if name in module_globals:
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = module_cache.get(module_name)
+        if module is None:
+            module = import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        _ensure_lazy_exports(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def lark_explore_graph_syncer(
@@ -23,6 +75,12 @@ def lark_explore_graph_syncer(
     *,
     registry_path: Path,
 ) -> Callable[..., Mapping[str, object]]:
+    _ensure_lazy_exports(
+        "load_registry",
+        "resolve_runtime_root",
+        "default_extension_state_file",
+        "resolve_extension_activation",
+    )
     extension_runtime_root = resolve_runtime_root(
         load_registry(registry_path), runtime_root_arg
     )
@@ -86,6 +144,12 @@ def sync_goal_channel_notifications_after_refresh(
     goal_id: str,
     agent_id: str | None,
 ) -> None:
+    _ensure_lazy_exports(
+        "sync_human_gate_after_refresh",
+        "goal_channel_gate_sync_failure",
+        "sync_blocked_notice_after_refresh",
+        "blocked_notice_sync_failure",
+    )
     try:
         gate_sync = sync_human_gate_after_refresh(
             registry_path=registry_path,

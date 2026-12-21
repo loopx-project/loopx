@@ -1,25 +1,84 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..control_plane.effect_runtime import effect_runtime_request_scope
-from ..control_plane.handoff.handoff_fragments import render_handoff_transport
-from ..control_plane.handoff.project_agent_context import (
-    build_project_agent_handoff,
-)
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ..diagnose import collect_diagnosis, render_diagnosis_markdown
-from ..handoff_budget import build_handoff_interface_budget
-from ..review_packet import (
-    build_review_packet,
-    render_review_packet_markdown,
-)
-from ..status import collect_status
+if TYPE_CHECKING:
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from ..control_plane.effect_runtime import effect_runtime_request_scope
+    from ..control_plane.handoff.handoff_fragments import render_handoff_transport
+    from ..control_plane.handoff.project_agent_context import (
+        build_project_agent_handoff,
+    )
+    from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from ..diagnose import collect_diagnosis, render_diagnosis_markdown
+    from ..handoff_budget import build_handoff_interface_budget
+    from ..review_packet import (
+        build_review_packet,
+        render_review_packet_markdown,
+    )
+    from ..status import collect_status
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "effect_runtime_request_scope": (
+        "..control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "render_handoff_transport": (
+        "..control_plane.handoff.handoff_fragments",
+        "render_handoff_transport",
+    ),
+    "build_project_agent_handoff": (
+        "..control_plane.handoff.project_agent_context",
+        "build_project_agent_handoff",
+    ),
+    "StaleCanonicalQuotaSourceError": (
+        "..control_plane.todos.quota_selection",
+        "StaleCanonicalQuotaSourceError",
+    ),
+    "collect_diagnosis": ("..diagnose", "collect_diagnosis"),
+    "render_diagnosis_markdown": ("..diagnose", "render_diagnosis_markdown"),
+    "build_handoff_interface_budget": (
+        "..handoff_budget",
+        "build_handoff_interface_budget",
+    ),
+    "build_review_packet": ("..review_packet", "build_review_packet"),
+    "render_review_packet_markdown": (
+        "..review_packet",
+        "render_review_packet_markdown",
+    ),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def _ensure_lazy_exports(*names: str) -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name in names:
+        if name in module_globals:
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        _ensure_lazy_exports(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -39,6 +98,7 @@ def _attach_agent_lane_for_attempt(
 ) -> bool:
     """Attach agent-lane actions, retrying stale canonical snapshots up to the ceiling."""
     from .status import attach_agent_lane_next_actions
+    _ensure_lazy_exports("StaleCanonicalQuotaSourceError")
 
     try:
         attach_agent_lane_next_actions(
@@ -57,6 +117,10 @@ def _annotate_status_collection_error(
     payload: dict[str, object], exc: BaseException
 ) -> None:
     """Attach typed error fields for known status-collection failures."""
+    _ensure_lazy_exports(
+        "LocalCoordinationAuthorityUnavailable",
+        "StaleCanonicalQuotaSourceError",
+    )
     if isinstance(exc, LocalCoordinationAuthorityUnavailable):
         payload["error_code"] = exc.code
         payload["authority_read"] = exc.payload
@@ -91,6 +155,7 @@ def review_packet_handoff_only_payload(
         }
     handoff_budget = payload.get("handoff_interface_budget")
     if not isinstance(handoff_budget, dict):
+        _ensure_lazy_exports("build_handoff_interface_budget")
         handoff_budget = build_handoff_interface_budget(handoff_text)
     result.update(
         {
@@ -129,6 +194,7 @@ def handle_diagnose_command(
     print_payload: PrintPayload,
 ) -> int:
     """Execute the `loopx diagnose` CLI command."""
+    _ensure_lazy_exports("collect_diagnosis", "render_diagnosis_markdown")
     try:
         payload = collect_diagnosis(
             registry_path=registry_path,
@@ -174,6 +240,7 @@ def handle_review_packet_command(
     print_payload: PrintPayload,
 ) -> int:
     """Execute the `loopx review-packet` CLI command."""
+    _ensure_lazy_exports("effect_runtime_request_scope", "collect_status")
     selected_format = output_format(args, "review_packet_format")
     try:
         with effect_runtime_request_scope():
@@ -196,10 +263,12 @@ def handle_review_packet_command(
                         continue
                 break
         if args.handoff_only:
+            _ensure_lazy_exports("build_project_agent_handoff")
             payload = build_project_agent_handoff(
                 status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
             )
         else:
+            _ensure_lazy_exports("build_review_packet")
             payload = build_review_packet(
                 status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
                 review_url=args.review_url,
@@ -214,6 +283,7 @@ def handle_review_packet_command(
     if args.handoff_only:
         payload = review_packet_handoff_only_payload(payload)
     if args.handoff_only and selected_format != "json" and payload.get("ok"):
+        _ensure_lazy_exports("render_handoff_transport")
         fragment_texts = payload.get("project_agent_handoff_fragments")
         if not isinstance(fragment_texts, list):
             fragment_texts = []
@@ -223,5 +293,6 @@ def handle_review_packet_command(
             )
         )
     else:
+        _ensure_lazy_exports("render_review_packet_markdown")
         print_payload(payload, selected_format, render_review_packet_markdown)
     return 0 if payload.get("ok") else 1
