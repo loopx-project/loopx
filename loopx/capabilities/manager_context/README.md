@@ -1442,6 +1442,14 @@ round uses a new operation id. Repeating an operation recovers the same request;
 changing its content or recipient is rejected. Peer replies use the conclusion
 phase for results, later updates and explicit blockers.
 
+In owner-only `manager-inbox status` and `view=handoffs` reads, check each
+peer conclusion in `return_replies` for `requester_disposition`. The values
+`accepted` and `rejected` describe the requester's decision on that result.
+A later update can have a different decision. The field is absent for pending
+or deferred returns and when the receipts cannot establish a matching decision.
+Keep the decision unknown in those cases. Delivery, the receiver's initial
+assessment and independent task validation remain separate facts.
+
 Parent lineage preserves the original owner context through peer requests.
 External-audience parent requests cannot be forwarded through this owner-local
 peer route. Lark's existing direct manager delegation and original-audience
