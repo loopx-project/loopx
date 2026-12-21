@@ -29,6 +29,11 @@ from .agent_scope_frontier import (
     _agent_scope_route_continuation_replan_candidates as _agent_scope_route_continuation_replan_candidates,
     _dict_items as _dict_items,
     _mapping_for_wire as _mapping_for_wire,
+    _project_summary_for_wire,
+    _BLOCKING_HANDOFF_GATES_SUMMARY_KEYS,
+    _DEFERRED_RESUME_SUMMARY_KEYS,
+    _MONITOR_BLOCKED_RESUME_SUMMARY_KEYS,
+    _ROUTE_CONTINUATION_REPLAN_SUMMARY_KEYS,
     _selectable_unclaimed_advancement_count as _selectable_unclaimed_advancement_count,
     agent_scope_blocking_handoff_gates as agent_scope_blocking_handoff_gates,
     agent_scope_count_advancement_items as agent_scope_count_advancement_items,
@@ -138,6 +143,54 @@ def _materialize_frontier_payload(decision: Mapping[str, object]) -> dict[str, o
     )
 
 
+_SCOPED_USER_GATE_FALLBACK_SUMMARY_KEYS = (
+    "claim_scope",
+    "executable_backlog_items",
+    "first_executable_items",
+    "monitor_due_items",
+    "deferred_resume_candidates",
+)
+_AGENT_SCOPED_USER_TODO_OVERRIDE_SUMMARY_KEYS = (
+    "first_executable_items",
+    "monitor_due_items",
+    "monitor_open_items",
+)
+_AGENT_SCOPED_USER_TODO_OVERRIDE_ITEM_KEYS = (
+    "operator_question",
+    "missing_gates",
+)
+_AGENT_LANE_FRONTIER_HINT_SUMMARY_KEYS = (
+    "current_agent_claimed_advancement_count",
+    "current_agent_claimed_monitor_count",
+    "executable_backlog_items",
+    "unclaimed_priority_open_items",
+)
+_NO_CANDIDATE_FRONTIER_SUMMARY_KEYS = (
+    *_DEFERRED_RESUME_SUMMARY_KEYS,
+    *_MONITOR_BLOCKED_RESUME_SUMMARY_KEYS,
+    *_BLOCKING_HANDOFF_GATES_SUMMARY_KEYS,
+    *_ROUTE_CONTINUATION_REPLAN_SUMMARY_KEYS,
+    "current_agent_cleared_without_successor_handoff_gates",
+    "claim_scope",
+    "claimed_advancement_open_items",
+    "current_agent_claimed_advancement_count",
+    "current_agent_claimed_advancement_items",
+    "executable_backlog_items",
+    "unclaimed_priority_open_items",
+    "work_counts",
+    "items",
+    "backlog_items",
+    "first_open_items",
+    "deferred_items",
+    "resume_blocked_items",
+    "monitor_open_items",
+    "current_agent_claimed_monitor_items",
+    "claimed_monitor_open_items",
+    "deferred_count",
+    "deferred_work_counts",
+)
+
+
 def _scoped_user_gate_fallback(
     user_todo_summary: Mapping[str, object] | None,
     agent_todo_summary: Mapping[str, object] | None,
@@ -150,11 +203,14 @@ def _scoped_user_gate_fallback(
 ) -> dict[str, object] | None:
     if not isinstance(user_todo_summary, dict) or not isinstance(agent_todo_summary, dict):
         return None
+    projected_summary = _project_summary_for_wire(
+        agent_todo_summary, _SCOPED_USER_GATE_FALLBACK_SUMMARY_KEYS
+    )
     return _evaluate_policy(
         "scoped_user_gate_fallback",
         {
             "user_todo_summary": user_todo_summary,
-            "agent_todo_summary": agent_todo_summary,
+            "agent_todo_summary": projected_summary,
             "capability_gate": _mapping_for_wire(capability_gate),
             "allow_unrelated_gate": bool(allow_unrelated_gate),
             "monitor_debt_backoff_active": bool(monitor_debt_backoff_active),
@@ -182,9 +238,14 @@ def _agent_scoped_user_todo_override(
         "agent_scoped_user_todo_override",
         {
             "state": state,
-            "item": _mapping_for_wire(item) or {},
+            "item": _project_summary_for_wire(
+                item, _AGENT_SCOPED_USER_TODO_OVERRIDE_ITEM_KEYS
+            )
+            or {},
             "user_todo_summary": user_todo_summary,
-            "agent_todo_summary": _mapping_for_wire(agent_todo_summary),
+            "agent_todo_summary": _project_summary_for_wire(
+                agent_todo_summary, _AGENT_SCOPED_USER_TODO_OVERRIDE_SUMMARY_KEYS
+            ),
             "agent_identity": agent_identity,
         },
     )
@@ -206,7 +267,9 @@ def _agent_lane_frontier_hint(
         {
             "goal_id": goal_id,
             "agent_identity": _mapping_for_wire(agent_identity),
-            "agent_todo_summary": _mapping_for_wire(agent_todo_summary),
+            "agent_todo_summary": _project_summary_for_wire(
+                agent_todo_summary, _AGENT_LANE_FRONTIER_HINT_SUMMARY_KEYS
+            ),
             "agent_lane_next_action": agent_lane_next_action
             if isinstance(agent_lane_next_action, dict)
             else None,
@@ -235,7 +298,9 @@ def _agent_scope_no_candidate_frontier(
         "agent_scope_no_candidate_frontier",
         {
             "agent_identity": _mapping_for_wire(agent_identity),
-            "agent_todo_summary": agent_todo_summary,
+            "agent_todo_summary": _project_summary_for_wire(
+                agent_todo_summary, _NO_CANDIDATE_FRONTIER_SUMMARY_KEYS
+            ),
             "agent_lane_next_action": agent_lane_next_action
             if isinstance(agent_lane_next_action, dict)
             else None,

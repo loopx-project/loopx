@@ -99,6 +99,36 @@ def _mapping_for_wire(value: object) -> dict[str, object] | None:
     return None
 
 
+_DEFERRED_RESUME_SUMMARY_KEYS = (
+    "current_agent_deferred_resume_candidates",
+    "unclaimed_deferred_resume_candidates",
+    "deferred_resume_candidates",
+)
+_MONITOR_BLOCKED_RESUME_SUMMARY_KEYS = (
+    "current_agent_monitor_blocked_resume_candidates",
+    "unclaimed_monitor_blocked_resume_candidates",
+    "monitor_blocked_resume_candidates",
+)
+_BLOCKING_HANDOFF_GATES_SUMMARY_KEYS = (
+    "current_agent_handoff_gates",
+    "handoff_gates",
+)
+_ROUTE_CONTINUATION_REPLAN_SUMMARY_KEYS = (
+    "current_agent_route_continuation_replan_candidates",
+    "unclaimed_route_continuation_replan_candidates",
+    "route_continuation_replan_candidates",
+)
+
+
+def _project_summary_for_wire(
+    value: object,
+    keys: tuple[str, ...],
+) -> dict[str, object] | None:
+    if not isinstance(value, Mapping):
+        return None
+    return {key: value[key] for key in keys if key in value}
+
+
 def _evaluate_policy_list(action: str, params: dict[str, object]) -> list[dict[str, object]]:
     response: object = effect_runtime_projection_result(
         "agents.scope.evaluate",
@@ -186,7 +216,9 @@ def _selectable_unclaimed_advancement_count(agent_todo_summary: Mapping[str, obj
 def _agent_scope_deferred_resume_candidates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
+    summary = _project_summary_for_wire(
+        agent_todo_summary, _DEFERRED_RESUME_SUMMARY_KEYS
+    )
     if summary is None:
         return []
     return _evaluate_policy_list(
@@ -198,7 +230,9 @@ def _agent_scope_deferred_resume_candidates(
 def _agent_scope_monitor_blocked_resume_candidates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
+    summary = _project_summary_for_wire(
+        agent_todo_summary, _MONITOR_BLOCKED_RESUME_SUMMARY_KEYS
+    )
     if summary is None:
         return []
     return _evaluate_policy_list(
@@ -210,7 +244,9 @@ def _agent_scope_monitor_blocked_resume_candidates(
 def agent_scope_blocking_handoff_gates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
+    summary = _project_summary_for_wire(
+        agent_todo_summary, _BLOCKING_HANDOFF_GATES_SUMMARY_KEYS
+    )
     if summary is None:
         return []
     return _evaluate_policy_list(
@@ -222,7 +258,9 @@ def agent_scope_blocking_handoff_gates(
 def _agent_scope_route_continuation_replan_candidates(
     agent_todo_summary: Mapping[str, object] | None, *, agent_id: str | None
 ) -> list[dict[str, object]]:
-    summary = _mapping_for_wire(agent_todo_summary)
+    summary = _project_summary_for_wire(
+        agent_todo_summary, _ROUTE_CONTINUATION_REPLAN_SUMMARY_KEYS
+    )
     if summary is None:
         return []
     return _evaluate_policy_list(
