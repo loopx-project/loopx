@@ -1009,7 +1009,8 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     }
     const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: delivery,
       sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(delivery, mode === "unrestricted_explicit", false);
-    return {actor, workspace_path: delivery, instruction_policy: policy};
+    // The exact owner input is dispatched directly, without manager framing.
+    return {actor, workspace_path: delivery, instruction_policy: policy, defer_manager_status: true};
   }
   const observationOnly = request.work_kind === "monitor";
   const reportWork = request.work_kind === "report";
@@ -1211,6 +1212,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   return {actor, workspace_path: delivery, goal_workspace_path: goal.workspace_path,
     host: expectedHost, observation_only: observationOnly,
+    // Managed work consumes the checked Core envelope. Other work kinds
+    // retain their existing evidence contracts, including observation.
+    defer_manager_status: request.work_kind === "native_turn",
     ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 

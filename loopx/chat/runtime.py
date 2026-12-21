@@ -1162,8 +1162,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 and (native_command is None or loopx_execution)
             ):
                 adapter, context = prepare_turn_context(self, adapter, session, turn_id, event_sink, scope=scope,
-                    **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
-                if not instruction:
+                    preserve_original_thread=native_loopx and not report_context_rebind,
+                    defer_manager_status=native_loopx and admitted.get("defer_manager_status") is True)
+                # Native dispatch below owns its input and never uses the chat frame.
+                if not native_loopx:
                     # Recheck current scope above, but keep the retry's model input stable.
                     evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
                     from ..capabilities.native_chat.manager_input import manager_turn_input

@@ -271,13 +271,29 @@ def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_pat
         assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
+@pytest.fixture
+def portfolio_reads(monkeypatch):
+    from loopx.chat import manager_context
+
+    reads = []
+    build = manager_context.build_goal_portfolio
+
+    def observe(**kwargs):
+        reads.append(kwargs.get("read_status", True))
+        return build(**kwargs)
+
+    monkeypatch.setattr(manager_context, "build_goal_portfolio", observe)
+    return reads
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch, provider):
+def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch, provider, portfolio_reads):
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
                    "summary": "Recorded one observation.", "next_action": "Continue observing."})
     offset = capture.stat().st_size
+    portfolio_reads.clear()
     for operation in ("first-sample", "second-sample"):
         submitted, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
             operation_id=operation, todo_id=todo)
@@ -286,6 +302,7 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
     prompts = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
     assert len(prompts) == 2
+    assert portfolio_reads == [False, False]
     assert "Turn request:" in prompts[0]
     assert '"continuity_basis":"captured_file"' in prompts[1]
     assert '"goal_boundary":' in prompts[1]
