@@ -1034,6 +1034,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
   let completedTranscript = false;
   let failNextAdvance = false;
+  let inspection: 'ok' | 'missing' | 'different' = 'ok';
   const encoder = new TextEncoder();
   const posts: { url: string; body: Record<string, unknown> }[] = [];
 
@@ -1088,9 +1089,10 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
       return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
     }
     if (url.includes('/native-turn?')) {
+      if (inspection === 'missing') return new Response('', { status: 503 });
       return Response.json({
         ok: true,
-        session_id: 'second',
+        session_id: inspection === 'different' ? 'other' : 'second',
         managed_agent_id: 'writer',
         available: true,
         continue_goal: continueGoal,
@@ -1156,7 +1158,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(ui.root.findByProps({ role: 'alert' })), /quota_paused/);
   assert.equal(ui.root.findAll(node => node.type === 'li').length, 1);
 
-  // 3. Advance turn succeeds -> attaches SSE stream immediately without 10s wait.
+  // 3. A live turn can be stopped even if its separate continuation read fails.
+  inspection = 'missing';
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
     await flush();
@@ -1166,6 +1169,31 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   const liveBox = ui.root.findByProps({ 'data-live-turn': 'turn-live-99' });
   assert.match(textOf(liveBox), /Running tests/);
   assert.match(textOf(liveBox), /Streaming partial output/);
+
+  const stop = () => ui.root.findByProps({ className: 'ghost original-managed-stop' });
+  const recheck = () => ui.root.findByProps({ 'data-managed-inspect': 'true' });
+  const writes = posts.length;
+  for (const next of ['different', 'ok'] as const) {
+    assert.equal(stop().props.disabled, false);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-continue': 'true' }).length, 0);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-advance': 'true' }).length, 0);
+    inspection = next;
+    await act(async () => { recheck().props.onClick(); await flush(); });
+  }
+  assert.equal(posts.length, writes, 'retry reads state without starting or reconfiguring work');
+  assert.equal(ui.root.findAllByProps({ 'data-managed-inspect': 'true' }).length, 0);
+  assert.equal(toggleBtn().props['aria-checked'], true);
+  assert.ok(textOf(toggleBtn()).includes(t('loopx.original.autoContinueOn')));
+  assert.equal(toggleBtn().props.disabled, false, 'pausing is allowed during a live turn');
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], false);
+  assert.ok(textOf(toggleBtn()).includes(t('loopx.original.autoContinueOff')));
+  assert.equal(toggleBtn().props.disabled, true, 'Core cannot enroll a busy session');
+  assert.equal(toggleBtn().props.title, t('loopx.original.enableAfterTurn'));
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(posts.length, writes + 1);
+  assert.equal(stop().props.disabled, false);
+  assert.deepEqual(posts.at(-1)?.body, { agent_id: 'writer', continue_goal: false });
 
   // 4. Composer defaults to queue mode during active turn while exposing Cmd+Enter / steer button for /turns/:tid/steer.
   assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
@@ -1194,6 +1222,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   const items = ui.root.findAll(node => node.type === 'li');
   assert.equal(items.length, 2);
   assert.match(textOf(items[0]), /Final persisted output/);
+  assert.equal(toggleBtn().props.disabled, false);
+  assert.equal(toggleBtn().props.title, undefined);
 });
 
 test('OriginalConversations resets canceled controlBusy on session switch so the next available session stays operable', async ctx => {

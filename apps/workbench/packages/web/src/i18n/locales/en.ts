@@ -4038,6 +4038,7 @@ export const en: Messages = {
   'loopx.goal.activateNotRegistered': 'This agent is not registered for the Goal in Core.',
   'loopx.original.autoContinue': 'Auto-continue',
   'loopx.original.autoContinueOn': 'Auto continue on',
+  'loopx.original.enableAfterTurn': 'You can turn on auto-continue when this turn ends.',
   'loopx.original.autoContinueOff': 'Auto continue off',
   'loopx.original.steer': 'Steer turn',
   'loopx.original.steerShort': 'Steer',
