@@ -1554,8 +1554,11 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
       evidence_ref: vision.path_delta.evidence_refs[0]};
     for (const source of [undefined, {...replay, evidence_ref: "artifact:unrelated"},
       {...replay, continuation_todo_id: "other"}, {...replay, previous_decision_ref: "old"}]) {
-      assert.throws(() => run({...repeat, stride_review_evidence: source,
-        observation_delta: {delta_kinds: ["new_surface"]}}), /periodic_review=false/);
+      const refused = run({...repeat, stride_review_evidence: source,
+        observation_delta: {delta_kinds: ["new_surface"]}});
+      assert.equal(refused.accepted, false);
+      assert.deepEqual(refused.outcomes, ["new_surface"]);
+      assert.equal(refused.reason_code, "periodic_retention_requires_review");
     }
     assert.equal(run({...repeat, stride_review_evidence: replay}).accepted, true);
     const reassess = {...strideDecision(), action: "verify", previous_review: {
