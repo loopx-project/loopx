@@ -15,6 +15,7 @@ from ..todos.todo_semantics import (
     todo_summary_monitor_schedule_gap_count,
     todo_summary_monitor_schedule_gap_items,
     todo_summary_open_task_counts,
+    todo_summary_watch_only_monitor_due_count,
     todo_summary_watch_only_monitor_due_items,
 )
 from .delivery_history import project_delivery_response
@@ -110,6 +111,10 @@ def build_work_lane_context_contract(
     watch_only_due_monitor_items = todo_summary_watch_only_monitor_due_items(
         agent_todo_summary
     )
+    watch_only_due_monitor_count = todo_summary_watch_only_monitor_due_count(
+        agent_todo_summary,
+        due_items=watch_only_due_monitor_items,
+    )
     non_watch_only_due_monitor_items = (
         todo_summary_non_watch_only_monitor_due_items(agent_todo_summary)
     )
@@ -153,6 +158,7 @@ def build_work_lane_context_contract(
         todo_counts=todo_counts,
         monitor_due_count=due_monitor_count,
         due_monitor_items=due_monitor_items,
+        watch_only_monitor_due_count=watch_only_due_monitor_count,
         watch_only_due_monitor_items=watch_only_due_monitor_items,
         non_watch_only_due_monitor_items=non_watch_only_due_monitor_items,
         monitor_schedule_gap_count=monitor_schedule_gap_count,

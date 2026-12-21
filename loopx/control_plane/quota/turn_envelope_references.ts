@@ -1097,6 +1097,54 @@ function compactReviewGapHints(core: JsonObject, retain: ReturnType<typeof conte
   return retain({...core, outcome_requirements_index: reviewIndex}, core);
 }
 
+function positiveSafeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** Surface overdue, unscheduled and peer-watch monitor counts during staged
+ * replanning without copying full Todo bodies or changing selection authority. */
+function compactReviewMonitorSummary(
+  summary: JsonObject | null,
+  retain: ReturnType<typeof contextProjectionRetainFields>,
+): JsonObject | null {
+  if (!summary) return null;
+  const dueCount = positiveSafeInt(summary.monitor_due_count) ? summary.monitor_due_count : 0;
+  const watchDueCount = positiveSafeInt(summary.watch_only_monitor_due_count)
+    ? summary.watch_only_monitor_due_count : 0;
+  const gapCount = positiveSafeInt(summary.monitor_schedule_gap_count)
+    ? summary.monitor_schedule_gap_count : 0;
+  const overdueTurn = jsonObject(summary.overdue_monitor_turn);
+  const hasOverdueTurn = Boolean(overdueTurn && typeof overdueTurn.todo_id === "string" && overdueTurn.todo_id);
+  const peerWatches = jsonObject(summary.stale_peer_watches);
+  const hasPeerWatches = Boolean(peerWatches && positiveSafeInt(peerWatches.count));
+  if (!dueCount && !watchDueCount && !gapCount && !hasOverdueTurn && !hasPeerWatches) {
+    return null;
+  }
+  const compactItems = (value: unknown): JsonObject[] | undefined => {
+    if (!Array.isArray(value) || value.length === 0) return undefined;
+    const rows = value.map(jsonObject).filter((row): row is JsonObject => row !== null);
+    if (!rows.length) return undefined;
+    return rows.slice(0, 1).map(row => retain(compactFields(row, [
+      "todo_id", "priority", "action_kind", "target_key", "cadence", "next_due_at", "watch_only", "last_checked_at",
+    ]), row));
+  };
+  const dueItems = dueCount ? compactItems(summary.monitor_due_items) : undefined;
+  const watchDueItems = watchDueCount ? compactItems(summary.watch_only_monitor_due_items) : undefined;
+  const ordinaryDueItems = dueCount > watchDueCount ? compactItems(summary.non_watch_only_monitor_due_items) : undefined;
+  const gapItems = gapCount ? compactItems(summary.monitor_schedule_gap_items) : undefined;
+  return retain({
+    ...(dueCount ? {monitor_due_count: dueCount} : {}),
+    ...(watchDueCount ? {watch_only_monitor_due_count: watchDueCount} : {}),
+    ...(gapCount ? {monitor_schedule_gap_count: gapCount} : {}),
+    ...(dueItems ? {monitor_due_items: dueItems} : {}),
+    ...(watchDueItems ? {watch_only_monitor_due_items: watchDueItems} : {}),
+    ...(ordinaryDueItems ? {non_watch_only_monitor_due_items: ordinaryDueItems} : {}),
+    ...(gapItems ? {monitor_schedule_gap_items: gapItems} : {}),
+    ...(hasOverdueTurn && overdueTurn ? {overdue_monitor_turn: overdueTurn} : {}),
+    ...(hasPeerWatches && peerWatches ? {stale_peer_watches: peerWatches} : {}),
+  }, summary);
+}
+
 function projectReplanView(
   request: JsonObject, payload: JsonObject, sourceHash: string,
   resolveWriteback: WritebackResolver, precision?: ReplanReadPrecision,
@@ -1266,6 +1314,7 @@ function projectReplanView(
   const todoBacklogHygiene = rawHygiene && (
     hygieneTotals?.requires_replan_triage === true || Number(hygieneTotals?.actionable_hygiene_count ?? 0) > 0
   ) ? rawHygiene : null;
+  const monitorSummary = compactReviewMonitorSummary(jsonObject(payload.agent_todo_summary), retain);
   const decisionValueReview = jsonObject(jsonObject(packet.stride_control)?.decision_value_review);
   const review = retain({...common,
     core_goal: payload.schema_version === COMPLETE_TURN_DECISION_VERSION ? compactReviewGapHints(core, retain) : core,
@@ -1279,6 +1328,7 @@ function projectReplanView(
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),
     ...(todoBacklogHygiene ? {todo_backlog_hygiene: todoBacklogHygiene} : {}),
+    ...(monitorSummary ? {agent_todo_summary: monitorSummary} : {}),
     planning_horizon: payload.planning_horizon == null ? null : horizon,
     action_portfolio: payload.action_portfolio ?? null,
     ...(context.explore_basis ? {capabilities: {explore: retain({

@@ -559,27 +559,39 @@ def _auxiliary_monitor_poll(
     *,
     ordinary_suppressed: bool,
     limit: int,
+    total_due_count: int = 0,
+    watch_only_due_count: int = 0,
 ) -> dict[str, Any] | None:
     """Offer the qualified quota head, falling back to the watch-only route."""
+    ordinary_eligible = bool(
+        not ordinary_suppressed
+        and ordinary
+        and ordinary.get("todo_id")
+        and due_monitor_can_preempt_advancement(ordinary)
+    )
     items = watches
     if (
-        not ordinary_suppressed
+        ordinary_eligible
+        and ordinary is not None
         and ranked
-        and ordinary
-        and ranked.get("todo_id")
-        and ranked["todo_id"] == ordinary.get("todo_id")
-        and due_monitor_can_preempt_advancement(ranked)
+        and ranked.get("todo_id") == ordinary.get("todo_id")
     ):
         items = [ranked]
     if not items:
         return None
+    effective_watch_count = max(len(watches), int(watch_only_due_count))
+    effective_due_count = (
+        max(len(items), int(total_due_count), effective_watch_count)
+        if ordinary_eligible
+        else max(len(items), effective_watch_count)
+    )
     return {
         "schema_version": "auxiliary_monitor_poll_v0",
         "required": False,
         "preempts_advancement": False,
         "spend_policy": "no_spend",
         "continuation": "advancement_remains_primary",
-        "monitor_due_count": len(items),
+        "monitor_due_count": effective_due_count,
         "monitor_due_items": _compact_work_lane_todo_items(items, limit=limit),
         "selected_todo_id": items[0].get("todo_id"),
         "selected_next_due_at": items[0].get("next_due_at"),
@@ -593,6 +605,7 @@ def build_work_lane_contract(
     todo_counts: dict[str, int],
     monitor_due_count: int,
     due_monitor_items: list[dict[str, Any]],
+    watch_only_monitor_due_count: int = 0,
     watch_only_due_monitor_items: list[dict[str, Any]] | None = None,
     non_watch_only_due_monitor_items: list[dict[str, Any]] | None = None,
     first_advancement: dict[str, Any] | None,
@@ -733,6 +746,8 @@ def build_work_lane_contract(
                 first_due_monitor, first_preemptive_due_monitor, watch_only_due_items,
                 ordinary_suppressed=monitor_attempt_already_recorded or monitor_debt_backoff_applies,
                 limit=monitor_due_item_limit,
+                total_due_count=max(0, int(monitor_due_count)),
+                watch_only_due_count=max(0, int(watch_only_monitor_due_count)),
             )
             if auxiliary:
                 contract["auxiliary_monitor_poll"] = auxiliary

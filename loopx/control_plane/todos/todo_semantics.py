@@ -64,6 +64,7 @@ from .todo_summary_semantics import (
     todo_summary_non_watch_only_monitor_due_items as todo_summary_non_watch_only_monitor_due_items,
     todo_summary_open_count as todo_summary_open_count,
     todo_summary_open_task_counts as todo_summary_open_task_counts,
+    todo_summary_watch_only_monitor_due_count as todo_summary_watch_only_monitor_due_count,
     todo_summary_watch_only_monitor_due_items as todo_summary_watch_only_monitor_due_items,
 )
 

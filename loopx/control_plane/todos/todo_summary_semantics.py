@@ -278,7 +278,7 @@ def todo_summary_monitor_due_count(
     if not todo_summary_monitor_writeback_supported(summary):
         return 0
     projected_count = summary.get("monitor_due_count")
-    if isinstance(projected_count, int):
+    if isinstance(projected_count, int) and not isinstance(projected_count, bool):
         return max(0, projected_count)
     agent_id = todo_summary_claim_scope_agent_id(summary)
     if agent_id and isinstance(raw_items := summary.get("monitor_open_items"), list):
@@ -301,6 +301,41 @@ def todo_summary_monitor_due_count(
             task_text_keys=task_text_keys,
             text_mode=text_mode,
             sort_items=False,
+        )
+    )
+
+
+def todo_summary_watch_only_monitor_due_count(
+    summary: TodoMapping | None,
+    *,
+    due_items: list[TodoObject] | None = None,
+    task_text_keys: tuple[str, ...] = ("title", "text"),
+    text_mode: str = "label",
+) -> int:
+    if not isinstance(summary, Mapping):
+        return 0
+    if not todo_summary_monitor_writeback_supported(summary):
+        return 0
+    projected_count = summary.get("watch_only_monitor_due_count")
+    if isinstance(projected_count, int) and not isinstance(projected_count, bool):
+        return max(0, projected_count)
+    agent_id = todo_summary_claim_scope_agent_id(summary)
+    if agent_id and isinstance(raw_items := summary.get("monitor_open_items"), list):
+        return _count_scoped_raw_monitor_items(
+            raw_items,
+            agent_id=agent_id,
+            predicate=lambda item: (
+                todo_item_is_watch_only_monitor(item)
+                and todo_item_is_due_monitor(item, task_text_keys=task_text_keys)
+            ),
+        )
+    if due_items is not None:
+        return len(due_items)
+    return len(
+        todo_summary_watch_only_monitor_due_items(
+            summary,
+            task_text_keys=task_text_keys,
+            text_mode=text_mode,
         )
     )
 

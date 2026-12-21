@@ -13,6 +13,7 @@ from loopx.control_plane.scheduler.execution_context import (
 )
 from loopx.control_plane.todos.summary_item import todo_text_content_revision
 from loopx.control_plane.work_items.work_lane import (
+    build_work_lane_contract,
     preserve_heartbeat_receipt_bound_work_lane,
     scoped_user_gate_due_monitor_contract,
 )
@@ -585,3 +586,75 @@ def test_narrative_status_keeps_typed_monitor_and_user_gates(
     assert after.get("work_lane_contract") == before.get("work_lane_contract")
     assert after["should_run"] == before["should_run"]
     assert after["heartbeat_recommendation"]["recommended_mode"] == before["heartbeat_recommendation"]["recommended_mode"]
+
+
+def test_auxiliary_poll_preserves_full_eligible_due_count_across_sampled_lanes() -> None:
+    base_monitor, advancement = _monitor_and_advancement()
+    advancement.update(todo_id="todo_advancement", priority="P1", text="[P1] Deliver core slice.")
+    watches = [
+        {
+            **base_monitor,
+            "index": index + 2,
+            "todo_id": f"todo_watch_{index}",
+            "priority": "P2",
+            "watch_only": "true",
+            "next_due_at": PAST_DUE_AT,
+            "text": f"[P2] Watch upstream feed {index}.",
+        }
+        for index in range(5)
+    ]
+    ordinary = [
+        {
+            **base_monitor,
+            "index": index + 7,
+            "todo_id": f"todo_ordinary_{index}",
+            "priority": "P2",
+            "next_due_at": PAST_DUE_AT,
+            "text": f"[P2] Poll legacy due-only check {index}.",
+        }
+        for index in range(4)
+    ]
+    for item in ordinary:
+        item.pop("cadence", None)
+    guard = build_quota_should_run(
+        _status(agent_todo_items=[advancement, *watches, *ordinary]),
+        goal_id=GOAL_ID,
+        turn_instance_id="turn-nine-due-monitors",
+    )
+    summary = guard["agent_todo_summary"]
+    assert summary["monitor_due_count"] == 9
+    assert summary["watch_only_monitor_due_count"] == 5
+    assert len(summary["monitor_due_items"]) == 1
+    poll = guard["work_lane_contract"]["auxiliary_monitor_poll"]
+    assert poll["monitor_due_count"] == 9
+    assert len(poll["monitor_due_items"]) == 1
+
+    # When ordinary polling is suppressed or restricted, only watch-only due monitors count.
+    suppressed = build_work_lane_contract(
+        progress_scope="primary_goal",
+        external_poll_signal=False,
+        todo_counts={"open": 10, "advancement": 1, "monitor": 9, "complete": True},
+        monitor_due_count=9,
+        due_monitor_items=summary["monitor_due_items"],
+        watch_only_monitor_due_count=5,
+        watch_only_due_monitor_items=summary["watch_only_monitor_due_items"],
+        non_watch_only_due_monitor_items=summary["non_watch_only_monitor_due_items"],
+        first_advancement=advancement,
+        due_monitor_preempts_advancement=False,
+        outcome_followthrough=None,
+        next_action_requires_advancement=False,
+        monitor_due_item_limit=1,
+        monitor_attempt_already_recorded=True,
+    )
+    assert suppressed is not None
+    assert suppressed["auxiliary_monitor_poll"]["monitor_due_count"] == 5
+    assert suppressed["auxiliary_monitor_poll"]["selected_todo_id"] == "todo_watch_0"
+
+    restricted_ordinary = [{**ordinary[0], "action_kind": "private_monitor"}]
+    restricted_guard = build_quota_should_run(
+        _status(agent_todo_items=[advancement, *watches, *restricted_ordinary]),
+        goal_id=GOAL_ID,
+        turn_instance_id="turn-restricted-plus-watches",
+    )
+    assert restricted_guard["agent_todo_summary"]["monitor_due_count"] == 6
+    assert restricted_guard["work_lane_contract"]["auxiliary_monitor_poll"]["monitor_due_count"] == 5
