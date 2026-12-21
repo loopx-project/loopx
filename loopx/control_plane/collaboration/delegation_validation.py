@@ -467,7 +467,7 @@ def execution_turn_arguments(
 
 
 def committed_todo_completion(service, row: dict, binding: dict) -> bool:
-    """Qualify an already-settled Todo through the Turn controller, without rerunning it."""
+    """Skip duplicate writeback only. The caller still checks authority and artifacts."""
     from ..turn_driver.execution_readback import empty_turn_effects, execution_payload
     from ..turn_driver.loop_controller import ValidatedTurnReceipt
 

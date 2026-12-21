@@ -1632,8 +1632,6 @@ class Delegations:
             with exclusive_file_lock(self._dispatch_lock(path)), source_guard:
                 self._raise_if_stop_requested(path)
                 self._bound(row, require_active=True, policy_locked=source_request_id is not None)
-                # A validated completion already wrote the exact Todo. Still
-                # recheck adoption, authority, dependencies and the artifacts.
                 if not completed:
                     self._complete_delegated_todo(row, binding)
                 if needs_settlement:
