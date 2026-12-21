@@ -717,8 +717,7 @@ def build_turn_settlement_callbacks(
         except LockAcquireTimeoutError as timeout:
             # The index/source lock is taken before the debit writer. A
             # timeout alone says nothing about another writer or a lost reply.
-            waiter = timeout.incident.get("waiter")
-            if (not todo or not isinstance(waiter, Mapping) or waiter.get("operation") != "quota_spend_commit"
+            if (not todo or not timeout.waited_for("quota_spend_commit")
                     or effect_ref != work.effect_id + "#quota_spend"):
                 raise
             from .turn_settlement_probes import read_original_settlement
