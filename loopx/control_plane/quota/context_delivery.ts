@@ -54,6 +54,45 @@ export function compactTodoContextSource(content: JsonObject): JsonObject {
   return result;
 }
 
+const CANDIDATE_LANES = ["runnable_candidates", "blocked_candidates"];
+const CANDIDATE_PROSE = ["text", "title", "note"];
+
+function indexedCandidateGate(value: unknown): JsonObject | null {
+  const gate = jsonObject(value), ids = new Set<string>();
+  if (gate?.schema_version !== "capability_gate_v0") return null;
+  for (const lane of CANDIDATE_LANES) {
+    const rows = gate[lane];
+    if (!Array.isArray(rows)) return null;
+    for (const row of rows) {
+      const id = jsonObject(row)?.todo_id;
+      if (typeof id !== "string" || !id || ids.has(id)) return null;
+      ids.add(id);
+    }
+  }
+  return gate;
+}
+
+function hasCandidateProseSchema(row: JsonObject): boolean {
+  return row.schema_version === COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
+    && CANDIDATE_PROSE.every(key => !Object.hasOwn(row, key) || typeof row[key] === "string");
+}
+
+// Only authoring strings may move behind the capture reader. Keep every
+// candidate in order with current ownership, capabilities and unknown controls.
+export function compactRunnableCandidates(value: unknown, selectedId: string): JsonObject[] | null {
+  const gate = indexedCandidateGate(value);
+  if (gate?.action !== "run") return null;
+  const rows = gate.runnable_candidates as JsonObject[];
+  if (rows.length < 2 || rows.length !== gate.runnable_count || !rows.some(row => row.todo_id === selectedId)
+      || !rows.every(row => hasCandidateProseSchema(row) && typeof row.todo_id === "string" && row.todo_id.trim() === row.todo_id)) return null;
+  return rows.map(row => {
+    if (row.todo_id === selectedId) return row;
+    const copy = {...row};
+    for (const key of CANDIDATE_PROSE) delete copy[key];
+    return copy;
+  });
+}
+
 function parentAt(root: JsonObject, path: Path): Record<string | number, unknown> {
   let value: unknown = root;
   for (const key of path.slice(0, -1)) value = (value as Record<string | number, unknown>)[key];
@@ -272,28 +311,21 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     }
   };
   const candidates = (value: unknown, path: Path) => {
-    const gate = jsonObject(value), ids = new Set<string>();
-    const lanes = ["runnable_candidates", "blocked_candidates"];
-    if (gate?.schema_version !== "capability_gate_v0"
-        || lanes.some(lane => !Array.isArray(gate[lane]) || (gate[lane] as unknown[]).some(value => {
-          const row = jsonObject(value), id = row?.todo_id;
-          if (typeof id !== "string" || !id || ids.has(id)) return true;
-          ids.add(id); return false;
-        }))) { paths.push(path); return; }
+    const gate = indexedCandidateGate(value);
+    if (!gate) { paths.push(path); return; }
     for (const [field, item] of Object.entries(gate)) {
-      if (!lanes.includes(field)) { paths.push([...path, field]); continue; }
+      if (!CANDIDATE_LANES.includes(field)) { paths.push([...path, field]); continue; }
       if (!(item as unknown[]).length) { paths.push([...path, field]); continue; }
       (item as JsonObject[]).forEach((row, i) => {
         const prefix = [...path, field, i];
-        if (row.schema_version !== COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
-            || ["text", "title", "note"].some(key => Object.hasOwn(row, key) && typeof row[key] !== "string")) {
+        if (!hasCandidateProseSchema(row)) {
           paths.push(prefix); return;
         }
         // Reuse only registered authoring strings through the exact codec.
         // Selection, order, revisions, ownership, capability facts, handoffs and
         // all unknown controls remain current literals, even when unchanged.
         for (const key of Object.keys(row))
-          if (!["text", "title", "note"].includes(key)) paths.push([...prefix, key]);
+          if (!CANDIDATE_PROSE.includes(key)) paths.push([...prefix, key]);
       });
     }
   };
