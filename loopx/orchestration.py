@@ -5,8 +5,15 @@ from typing import Any, cast
 from pathlib import PurePosixPath
 import re
 
-from .agent_registry import normalize_registered_agents
 from .reasoning_effort import REASONING_EFFORTS
+
+
+def normalize_registered_agents(*args: Any, **kwargs: Any) -> Any:
+    from .agent_registry import (
+        normalize_registered_agents as _normalize_registered_agents,
+    )
+
+    return _normalize_registered_agents(*args, **kwargs)
 
 DEFAULT_ORCHESTRATION_MODE = "default"
 MULTI_SUBAGENT_ORCHESTRATION_MODE = "multi_subagent"

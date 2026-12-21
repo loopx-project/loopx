@@ -4,9 +4,25 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .control_plane.runtime.time import parse_timestamp as _parse_timestamp
-from .control_plane.todos.contract import normalize_required_write_scopes
-from .public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, lazy_patterns_export
+
+def _parse_timestamp(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.runtime.time import parse_timestamp
+
+    return parse_timestamp(*args, **kwargs)
+
+
+def normalize_required_write_scopes(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.todos.contract import (
+        normalize_required_write_scopes as _normalize_required_write_scopes,
+    )
+
+    return _normalize_required_write_scopes(*args, **kwargs)
+
+
+def classify_private_text(*args: Any, **kwargs: Any) -> Any:
+    from .public_safe_text import classify_private_text as _classify_private_text
+
+    return _classify_private_text(*args, **kwargs)
 
 
 CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION = "checkpointed_boundary_authority_v0"
@@ -15,6 +31,12 @@ BOUNDARY_AUTHORITY_DECISIONS = {"approve", "reject", "defer"}
 
 
 def __getattr__(name: str) -> object:
+    if name == "TEXT_OWNER_CATEGORIES":
+        from .public_safe_text import TEXT_OWNER_CATEGORIES
+
+        return TEXT_OWNER_CATEGORIES
+    from .public_safe_text import lazy_patterns_export
+
     return lazy_patterns_export(globals(), name)
 
 
@@ -30,6 +52,8 @@ def _validate_public_safe_text(label: str, value: str | None) -> None:
     # Checkpointed lease text is LoopX's own state, so it uses the internal-state
     # policy: the words bearer/password/secret are recognized, not rejected, while
     # every shape that carries a value still fails (Refs #5136, direction 2).
+    from .public_safe_text import TEXT_OWNER_CATEGORIES
+
     if classify_private_text(value, categories=TEXT_OWNER_CATEGORIES) is not None:
         raise ValueError(f"{label} contains a private-looking value; keep raw evidence in private payloads")
 

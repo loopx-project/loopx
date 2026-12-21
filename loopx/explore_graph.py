@@ -7,11 +7,11 @@ from typing import Any, cast
 from collections.abc import Mapping
 from functools import lru_cache
 
-from .control_plane.effect_runtime import effect_runtime_result, EffectRuntimeRejected
-
 
 @lru_cache(maxsize=4)
 def _resolve(evidence: bool, planning: bool) -> dict[str, Any]:
+    from .control_plane.effect_runtime import effect_runtime_result
+
     return cast(dict[str, Any], effect_runtime_result(
         "explore.configuration.resolve",
         {
@@ -35,6 +35,11 @@ def compact_explore_graph_policy(value: Any, harness: Any = None) -> dict[str, b
 def plan_explore_configuration(
     current: Mapping[str, Any], changes: Mapping[str, Any]
 ) -> dict[str, Any]:
+    from .control_plane.effect_runtime import (
+        EffectRuntimeRejected,
+        effect_runtime_result,
+    )
+
     try:
         return cast(dict[str, Any], effect_runtime_result(
             "explore.configuration.plan",
