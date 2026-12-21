@@ -56,5 +56,6 @@
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
   "status.diagnose_projection.project",
-  "quota.blocked_transition_notice.evaluate"
+  "quota.blocked_transition_notice.evaluate",
+  "goal.outcome_continuity.evaluate"
 ]

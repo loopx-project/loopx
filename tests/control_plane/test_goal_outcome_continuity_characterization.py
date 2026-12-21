@@ -238,3 +238,70 @@ def test_repaired_path_replans_semantic_divergence_during_local_progress() -> No
         "replan_required"
     ]
     assert case["characterized_legacy_path"]["replan_required"] is False
+
+
+def test_unrelated_goals_over_inline_limit_use_bounded_projection_snapshot(monkeypatch) -> None:
+    import pytest
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+    from loopx.control_plane.goals.goal_frontier.outcome_continuity import (
+        collect_outcome_continuity_gaps,
+        latest_outcome_vision_checkpoint_from_status_payload,
+    )
+
+    padding = "汉" * 650
+    unrelated_goals = [
+        {
+            "id": f"other-goal-{goal_idx:03d}",
+            "latest_runs": [
+                {
+                    "generated_at": f"2026-08-09T00:{run_idx:02d}:00Z",
+                    "goal_id": f"other-goal-{goal_idx:03d}",
+                    "agent_id": "other-agent",
+                    "classification": "state_refreshed",
+                    "summary": padding,
+                }
+                for run_idx in range(30)
+            ],
+        }
+        for goal_idx in range(150)
+    ]
+    status_payload = {
+        "run_history": {
+            "goals": [
+                {"id": "target-goal", "latest_runs": []},
+                *unrelated_goals,
+            ]
+        }
+    }
+    assert len(json.dumps(status_payload, ensure_ascii=False).encode("utf-8")) > effect_runtime.MAX_REQUEST_BYTES
+
+    assert (
+        latest_outcome_vision_checkpoint_from_status_payload(
+            status_payload,
+            goal_id="target-goal",
+            agent_id="agent-a",
+        )
+        is None
+    )
+    assert (
+        collect_outcome_continuity_gaps(
+            status_payload=status_payload,
+            goal_id="target-goal",
+            agent_id="agent-a",
+            agent_vision=None,
+            missing_checkpoint=None,
+            agent_todo_summary=None,
+            include_todo_completion=False,
+        )
+        == ([], [], [])
+    )
+
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
+    with pytest.raises(EffectRuntimeRejected) as exc_info:
+        latest_outcome_vision_checkpoint_from_status_payload(
+            status_payload,
+            goal_id="target-goal",
+            agent_id="agent-a",
+        )
+    assert exc_info.value.diagnostic_code == "request_too_large"
