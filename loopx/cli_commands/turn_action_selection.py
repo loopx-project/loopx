@@ -6,21 +6,47 @@ import argparse
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+import importlib
 import json
 import os
 from pathlib import Path
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..command_invocation import managed_todo_read
-from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from ..control_plane.quota.effective_action import EffectiveAction
-from ..control_plane.turn_driver import codex_cli
-from ..control_plane.turn_driver.lane_fence import agent_lane_lock
-from ..control_plane.work_items.action_selection_contract import parse_todo_choice
-from ..turn_identity import mint_turn_instance_id, normalize_turn_instance_id
-from .turn_cadence import choice_start_id, managed_cadence_start
-from .turn_decision import FreshTurnDecisionOwner, TurnChoiceRequired
+if TYPE_CHECKING:
+    from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from .turn_decision import FreshTurnDecisionOwner
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "managed_todo_read": ("..command_invocation", "managed_todo_read"),
+    "FirstPartyHostGoalAdmission": ("..control_plane.goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
+    "EffectiveAction": ("..control_plane.quota.effective_action", "EffectiveAction"),
+    "codex_cli": ("..control_plane.turn_driver", "codex_cli"),
+    "agent_lane_lock": ("..control_plane.turn_driver.lane_fence", "agent_lane_lock"),
+    "parse_todo_choice": ("..control_plane.work_items.action_selection_contract", "parse_todo_choice"),
+    "mint_turn_instance_id": ("..turn_identity", "mint_turn_instance_id"),
+    "normalize_turn_instance_id": ("..turn_identity", "normalize_turn_instance_id"),
+    "choice_start_id": (".turn_cadence", "choice_start_id"),
+    "managed_cadence_start": (".turn_cadence", "managed_cadence_start"),
+    "TurnChoiceRequired": (".turn_decision", "TurnChoiceRequired"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 @dataclass(frozen=True)
@@ -76,14 +102,14 @@ def resolve_fresh_turn(
     try:
         resolved = owner.resolve()
         # A portfolio may collapse to a single executable task before observation.
-        if (native_selector and resolved.get("effective_action") == EffectiveAction.NORMAL_RUN.value
+        if (native_selector and resolved.get("effective_action") == _lazy("EffectiveAction").NORMAL_RUN.value
                 and not native_selector.allows(resolved)):
             raise ValueError("This conversation retained the current automatic task attempt")
         if (selectable and args.session_scope == "agent"
                 and owner.receipt_bound_todo_id and owner.turn_instance_id):
             args._bound_selection = (owner.turn_instance_id, owner.receipt_bound_todo_id)
         return owner, resolved
-    except TurnChoiceRequired as required:
+    except _lazy("TurnChoiceRequired") as required:
         decision = required.decision
         if (args.turn_command != "run-once" or not args.execute or not selectable
                 or not args.agent_id or args.session_scope != "agent" or args.codex_controller_worker_preview
@@ -103,13 +129,13 @@ def resolve_fresh_turn(
             native_task_validator=None, validator_builder=build_loopx_turn_command_validator,
         )
         if not validator and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=args.goal_id):
-            raise TurnChoiceRequired(decision, args.turn_instance_id)
-    args.turn_instance_id = normalize_turn_instance_id(args.turn_instance_id) or mint_turn_instance_id(prefix="turn")
-    choice = args._agent_choice = AgentChoice(choice_start_id(args.turn_instance_id))
-    with agent_lane_lock(runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id) as (_, held):
+            raise _lazy("TurnChoiceRequired")(decision, args.turn_instance_id)
+    args.turn_instance_id = _lazy("normalize_turn_instance_id")(args.turn_instance_id) or _lazy("mint_turn_instance_id")(prefix="turn")
+    choice = args._agent_choice = AgentChoice(_lazy("choice_start_id")(args.turn_instance_id))
+    with _lazy("agent_lane_lock")(runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id) as (_, held):
         if held is None:
             raise ValueError("Turn lane already in flight during selection")
-        cadence = managed_cadence_start(
+        cadence = _lazy("managed_cadence_start")(
             runtime_root=runtime_root, goal_id=args.goal_id, agent_id=args.agent_id,
             automation_id=args.automation_id, manual_reason=args.manual_interval_bypass_reason,
             request_id=choice.start_id,
@@ -154,7 +180,7 @@ def resolve_fresh_turn(
                     on_dispatch=dispatched,
                 )
             else:
-                codex_choice = codex_cli.choose_codex_cli_todo(
+                codex_choice = _lazy("codex_cli").choose_codex_cli_todo(
                     project=project, runtime_root=runtime_root, admission=admission,
                     lineage={"goal_id": args.goal_id, "agent_id": args.agent_id},
                     codex_bin=args.codex_bin, model=args.codex_model, reasoning_effort=args.codex_reasoning_effort,
@@ -175,7 +201,7 @@ def resolve_fresh_turn(
                 raise ValueError("The agent's choice no longer matches the current Turn")
             if native_selector and not native_selector.allows(selected):
                 choice.todo_id = None
-                raise TurnChoiceRequired(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
+                raise _lazy("TurnChoiceRequired")(decision, args.turn_instance_id, automatic=bool(native_selector.automatic_ids))
             # Retain a new agent thread before the claim can commit without
             # an acknowledgement. Never replace a prior or explicit fresh session.
             if codex_choice is not None and args.iteration_context == "resume" and codex_choice.previous_binding is None:
@@ -208,11 +234,11 @@ def _native_choice(
     if not choice.invoked:
         raise ValueError("The native task selector did not use its launch guard")
     try:
-        return parse_todo_choice(raw)["todo_id"]
+        return _lazy("parse_todo_choice")(raw)["todo_id"]
     except (TypeError, ValueError, RecursionError):
         # No task was bound. Preserve the same open-choice contract for a
         # bounded retry, without reflecting untrusted answers into diagnostics.
-        raise TurnChoiceRequired(decision, turn_instance_id, automatic=bool(selector.automatic_ids)) from None
+        raise _lazy("TurnChoiceRequired")(decision, turn_instance_id, automatic=bool(selector.automatic_ids)) from None
 
 
 def _selection_admission(
@@ -224,14 +250,14 @@ def _selection_admission(
             raise ValueError("Choice requires the original registry")
         try:
             read_owner().resolve()
-        except TurnChoiceRequired as now:
+        except _lazy("TurnChoiceRequired") as now:
             if (now.decision.get("ok") is True and now.decision.get("should_run") is True
                     and now.decision.get("action_portfolio") == decision.get("action_portfolio")
                     and now.decision.get("normal_delivery_allowed") is True):
                 return {"current": now.decision, "planned_effective_action": decision["effective_action"]}
         raise ValueError("Quota changed before the agent could choose")
 
-    return FirstPartyHostGoalAdmission.for_plan(
+    return _lazy("FirstPartyHostGoalAdmission").for_plan(
         registry_path=registry_path, goal_id=args.goal_id, planned_goal_ref=goal_ref, agent_id=args.agent_id,
     ).with_launch_decision(current)
 
@@ -280,7 +306,7 @@ def _choice_prompt(
     ) if decision.get(key) is not None}
     facts.update(agent_id=args.agent_id, turn_instance_id=args.turn_instance_id)
     discovery = ""
-    queue = managed_todo_read({
+    queue = _lazy("managed_todo_read")({
         "agent_identity": {"agent_id": args.agent_id}, "goal_id": args.goal_id,
         "registry": str(registry_path), "runtime_root": str(runtime_root),
     }, goal_ref)
