@@ -1330,6 +1330,7 @@ def _pending_answer_plans(
                 proof.get("status") if proof.get("ok") is True else None,
                 proof.get("acknowledged"),
                 (proof.get("receipt") or {}).get("receipt_purpose") == REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+                "delivery_attempt" in entry,
             ))
         if not facts:
             continue
@@ -1337,7 +1338,7 @@ def _pending_answer_plans(
             "packages/loopx-lark/src/inbox-page.ts", "planManagedAnswers", {"rows": facts, "hasAnswer": has_answer},
         )
         if not isinstance(actions, list) or len(actions) != len(facts) or any(
-            action not in (None, "send", "answer_empty", "already_processed", "delivered") for action in actions
+            action not in (None, "send", "recover", "answer_empty", "already_processed", "delivered") for action in actions
         ):
             raise ValueError("invalid managed answer plan")
         reads.check_unchanged()
@@ -1401,7 +1402,7 @@ def finalize_managed_inbox_mention_turn(
             fresh = InboxReceiptRead()
             if read_verified_reply_receipt(config, message_id, _page=fresh) != proof:
                 continue
-            if action != "send":
+            if action not in ("send", "recover"):
                 entry.update(status="cleanup_pending", settled_status=action)
                 if action == "already_processed":
                     entry["source_acknowledged"] = True
@@ -1417,7 +1418,9 @@ def finalize_managed_inbox_mention_turn(
             # material review or store answer text just to recover their ACK.
             needs_attempt = not material_review_event_receipt_enabled(config)
             attempt = entry.get("delivery_attempt")
-            if "delivery_attempt" in entry and not isinstance(attempt, Mapping):
+            if (action == "recover") != ("delivery_attempt" in entry):
+                continue
+            if action == "recover" and not isinstance(attempt, Mapping):
                 continue
 
             def record_attempt(value: Mapping[str, Any], row=entry) -> None:
@@ -1444,6 +1447,7 @@ def finalize_managed_inbox_mention_turn(
                 text=answer_text,
                 before_send=before_send,
                 prior_attempt=attempt,
+                resume_parts=action == "recover",
                 delivery_attempt_recorder=record_attempt if needs_attempt else None,
                 finalize_reactions=True,
                 acknowledge=True,

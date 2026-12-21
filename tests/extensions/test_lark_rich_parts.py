@@ -136,7 +136,7 @@ def test_preview_rejects_failed_or_multiple_requests_before_dispatch(tmp_path, m
                    for call in provider.calls)
 
 
-@pytest.mark.parametrize("fault", ["missing", "changed"])
+@pytest.mark.parametrize("fault", ["missing", "changed", "rewound"])
 def test_resume_cannot_replace_the_verified_plan_at_lock_acquisition(tmp_path, monkeypatch, fault):
     from loopx.extensions.lark import post_delivery
 
@@ -155,7 +155,12 @@ def test_resume_cannot_replace_the_verified_plan_at_lock_acquisition(tmp_path, m
                 journal.unlink()
             else:
                 state = json.loads(journal.read_text())
-                state["request_template"]["uuid"] = "other"
+                if fault == "rewound":
+                    # A different writer lost the locator after prefix readback.
+                    for key in ("delivery_part_started", "delivery_part_attempts", "delivery_part_attempt"):
+                        state.pop(key, None)
+                else:
+                    state["request_template"]["uuid"] = "other"
                 journal.write_text(json.dumps(state))
             yield
 
@@ -317,6 +322,29 @@ def test_each_part_rechecks_source_and_keeps_the_original_review_hook(tmp_path):
     )
     assert not result["reply_verified"] and len(provider.sent) == 1
     assert len(set(observations)) == 1 and len(reviews) == 1
+
+
+@pytest.mark.parametrize("fault", ["hole", "lost_cursor", "advanced_count", "invalid_attempts"])
+def test_resume_requires_an_intact_prefix(tmp_path, fault):
+    provider = RichProvider()
+    provider.unreadable.add("om_part_0")
+    attempts = []
+    args, _ = send(tmp_path, provider, "测" * 20000, delivery_attempt_recorder=attempts.append)
+    provider.unreadable.clear()
+    journal = next(Path(args["project"]).glob("**/manager-delivery/parts/*.json"))
+    state = json.loads(journal.read_text())
+    if fault == "hole":
+        state["delivery_part_attempts"]["2"] = state["delivery_part_attempts"]["0"]
+    elif fault == "lost_cursor":
+        state.pop("delivery_part_attempt")
+        state.pop("delivery_part_started")
+    elif fault == "invalid_attempts":
+        state["delivery_part_attempts"] = None
+    else:
+        state["delivery_parts_sent"] = 2
+    journal.write_text(json.dumps(state))
+    result = resume(args, attempts[0], resume_parts=True)
+    assert not result["reply_verified"] and len(provider.sent) == 1
 
 
 def test_changed_intent_or_part_plan_is_rejected_without_a_write(tmp_path):

@@ -40,6 +40,7 @@ class _FakeLarkRunner:
         self.deleted_reactions: list[tuple[str, str]] = []
         self.active_reactions: dict[str, list[dict[str, Any]]] = {}
         self.fail_onit_delete = False
+        self.fail_readback = False
         self.sent_replies: list[dict[str, Any]] = []
         self._messages: dict[str, dict[str, Any]] = {}
         self._seq = 0
@@ -159,6 +160,8 @@ class _FakeLarkRunner:
                 "stderr": "",
             }
         if "+messages-mget" in call:
+            if self.fail_readback:
+                return {"returncode": 1, "stdout": ""}
             message_id = call[call.index("--message-ids") + 1]
             row = self._messages.get(message_id)
             return {
@@ -1247,14 +1250,11 @@ def test_steer_running_inbox_passes_active_inbox_turn_to_admit(
     assert any("已加入当前会话队列" in r["text"] for r in runner.sent_replies)
 
 
-@pytest.mark.parametrize("failure", ["exception", "rejected", "binding_write", "both", "corrupt", "review_off"])
-def test_managed_verified_answer_survives_incomplete_ack(tmp_path, monkeypatch, failure):
-    from loopx.extensions.lark import conversation_interaction as interaction
-
+def _managed_reply(tmp_path, *, review):
     project = tmp_path / "project"
     project.mkdir()
     _, inbox, _, _ = _write_multi_route_collector(project)
-    if failure == "review_off":
+    if not review:
         config = json.loads(inbox.read_text())
         config["material_review"] = {"enabled": False}
         inbox.write_text(json.dumps(config))
@@ -1277,15 +1277,63 @@ def test_managed_verified_answer_survives_incomplete_ack(tmp_path, monkeypatch, 
     )
     runner = _FakeLarkRunner()
 
+    def recover():
+        return steering.reconcile_pending_managed_inbox_deliveries(controller, session=session, runner=runner)
+
+    return project, inbox, mid, turn, binding, runner, recover
+
+
+@pytest.mark.parametrize("review, concurrent_ack", [(False, False), (True, False), (False, True)])
+def test_managed_answer_recovers_only_the_unsent_tail(tmp_path, monkeypatch, review, concurrent_ack):
+    project, inbox, mid, turn, binding, runner, recover = _managed_reply(tmp_path, review=review)
+    answer = "完整字段与来源。" * 2400
+    turn["response"] = answer
+    runner.fail_readback = True
+    recover()
+    runner.fail_readback = False
+    assert len(runner.sent_replies) == 1
+    assert not is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+    assert json.loads(binding.read_text())["entries"][0]["status"] == "pending"
+    if not review:
+        for incomplete in ("", "Different answer"):
+            turn["response"] = incomplete
+            recover()
+            assert len(runner.sent_replies) == 1
+            assert json.loads(binding.read_text())["entries"][0]["status"] == "pending"
+        turn["response"] = answer
+    if concurrent_ack:
+        original = _FakeLarkRunner.__call__
+
+        def settle_during_preview(self, args):
+            result = original(self, args)
+            if "--dry-run" in args:
+                acknowledge_lark_event_inbox(project=project, config_path=inbox, message_ids=[mid], execute=True)
+            return result
+
+        monkeypatch.setattr(_FakeLarkRunner, "__call__", settle_during_preview)
+        recover()
+        assert len(runner.sent_replies) == 1
+        assert is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+        return
+    recover()
+    assert len(runner.sent_replies) > 1
+    assert "".join(row["text"].split("\n\n", 1)[1] for row in runner.sent_replies) == answer
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+    assert "delivery_attempt" not in json.loads(binding.read_text())["entries"][0]
+    assert recover() == []
+
+
+@pytest.mark.parametrize("failure", ["exception", "rejected", "binding_write", "both", "corrupt", "review_off"])
+def test_managed_verified_answer_survives_incomplete_ack(tmp_path, monkeypatch, failure):
+    from loopx.extensions.lark import conversation_interaction as interaction
+
+    project, inbox, mid, turn, binding, runner, recover = _managed_reply(tmp_path, review=failure != "review_off")
     if failure == "both":
         interaction.emit_processing_feedback(project=project, config_path=inbox, message_id=mid, runner=runner)
         assert any("OnIt" in r["reaction_id"] for r in runner.active_reactions[mid])
 
     def unavailable(*args, **kwargs):
         raise OSError("temporary local write failure")
-
-    def recover():
-        return steering.reconcile_pending_managed_inbox_deliveries(controller, session=session, runner=runner)
 
     with monkeypatch.context() as patch:
         patch.setattr(interaction, "acknowledge_lark_event_inbox",

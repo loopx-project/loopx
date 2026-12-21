@@ -671,14 +671,14 @@ test("material recovery distinguishes pending work, partial evidence and verifie
 
 test("managed answers recover verified posts without repeating them", () => {
   const rows: Parameters<typeof planManagedAnswers>[0]["rows"] = [
-    ["pending", false, false], ["pending", true, false], ["sent_verified", false, true],
-    ["sent_verified", true, true], ["sent_verified", false, false], [null, null, false],
-    ["readback_unavailable", false, false], ["pending", null, false],
+    ["pending", false, false, false], ["pending", true, false, true], ["sent_verified", false, true, true],
+    ["sent_verified", true, true, false], ["sent_verified", false, false, true], [null, null, false, false],
+    ["readback_unavailable", false, false, true], ["pending", null, false, false], ["pending", false, false, true],
   ];
   for (const hasAnswer of [false, true]) {
     assert.deepEqual(planManagedAnswers({rows, hasAnswer}), [
       hasAnswer ? "send" : "answer_empty", "already_processed", "delivered", "already_processed",
-      null, null, null, null,
+      null, null, null, null, hasAnswer ? "recover" : null,
     ]);
   }
 });

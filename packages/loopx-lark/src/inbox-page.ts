@@ -200,16 +200,19 @@ export function privateDeliveryHints(rows: readonly PrivateReceipt[]) {
 
 // A binding can still be pending after the provider verified an answer.
 // Recover only its ACK. Unknown or untagged evidence never permits a resend.
-type AnswerEvidence = readonly [reply: string | null, ack: boolean | null, final: boolean];
+type AnswerEvidence = readonly [reply: string | null, ack: boolean | null, final: boolean, attempted: boolean];
 
 export function planManagedAnswers({ rows, hasAnswer }: {
   rows: readonly AnswerEvidence[]; hasAnswer: boolean;
 }) {
-  return rows.map(([reply, ack, final]) => {
+  return rows.map(([reply, ack, final, attempted]) => {
     if (ack === true) return "already_processed";
     if (ack !== false) return null;
     if (reply === "sent_verified" && final === true) return "delivered";
     if (reply !== "pending") return null;
+    // Missing response data must not discard an in-flight delivery.
+    if (attempted === true) return hasAnswer === true ? "recover" : null;
+    if (attempted !== false) return null;
     return hasAnswer === true ? "send" : "answer_empty";
   });
 }

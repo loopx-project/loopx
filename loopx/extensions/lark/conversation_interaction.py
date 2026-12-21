@@ -176,6 +176,7 @@ def deliver_lark_markdown_reply(
     before_send: Callable[[str], Mapping[str, Any]] | None = None,
     delivery_attempt_recorder: Callable[[Mapping[str, str | None]], None] | None = None,
     prior_attempt: Mapping[str, Any] | None = None,
+    resume_parts: bool = False,
     fail_open: bool = False,
 ) -> dict[str, Any]:
     """Format and deliver a Markdown `post` reply, optionally ACKing after verification."""
@@ -186,6 +187,7 @@ def deliver_lark_markdown_reply(
             result = _inbox_reply.verify_lark_inbox_reply(
                 project=project, config_path=config_path, message_id=message_id,
                 text=formatted_text, attempt=prior_attempt, delivery_id=delivery_id,
+                resume_parts=resume_parts, before_send=before_send,
                 reply_placement=reply_placement, runner=effective_runner,
                 source_membership_verifier=source_membership_verifier,
                 source_authority_verifier=source_authority_verifier,
