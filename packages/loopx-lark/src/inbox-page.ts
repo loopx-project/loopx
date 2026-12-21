@@ -165,6 +165,23 @@ export function selectManagedMentions({ rows, live }: {
   });
 }
 
+// Only the host can establish an unused retry ID, matching delivery binding
+// and unchanged event/receipt snapshot. No identity or answer text crosses here.
+type IdleAttempt = readonly [
+  turn: string, blank: boolean, delivery: string, settled: string | null,
+  acknowledged: boolean, verifiedReply: boolean, delivered: boolean,
+  readable: boolean, reply: string, processed: boolean,
+];
+
+export function selectIdleMentionRetries({ rows }: { rows: readonly IdleAttempt[] }): boolean[] {
+  return rows.map(([turn, blank, delivery, settled, ack, verified, sent, readable, reply, processed]) =>
+    turn === "timed_out" && blank === true
+    && (delivery === "failed_cleaned" || delivery === "pending" || delivery === "cleanup_pending")
+    && (settled === null ? delivery !== "cleanup_pending" : settled === "failed_cleaned")
+    && ack === false && verified === false && sent === false
+    && readable === true && reply === "pending" && processed === false);
+}
+
 // Scheduling hints only. The worker still verifies the original journal,
 // source and provider state before sending or admitting recovery.
 type PrivateReceipt = readonly [

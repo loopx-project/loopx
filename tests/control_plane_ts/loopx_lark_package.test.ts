@@ -12,7 +12,7 @@ import {
   maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectIdleMentionRetries, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -667,6 +667,25 @@ test("material recovery distinguishes pending work, partial evidence and verifie
     { receipt_kind: "reply", acknowledged: true },
     null,
   ]);
+});
+
+test("an idle timeout needs an unanswered attempt, including during reaction cleanup", () => {
+  type Attempt = Parameters<typeof selectIdleMentionRetries>[0]["rows"][number];
+  const clear: Attempt = ["timed_out", true, "failed_cleaned", null, false, false, false, true, "pending", false];
+  const cleanup: Attempt = ["timed_out", true, "cleanup_pending", "failed_cleaned", false, false, false, true, "pending", false];
+  const blocked: Attempt[] = [
+    ["failed", true, "failed_cleaned", null, false, false, false, true, "pending", false],
+    ["timed_out", false, "failed_cleaned", null, false, false, false, true, "pending", false],
+    ["timed_out", true, "cleanup_pending", "delivered", false, false, false, true, "pending", false],
+    ["timed_out", true, "cleanup_pending", null, false, false, false, true, "pending", false],
+    ["timed_out", true, "pending", null, false, true, false, true, "pending", false],
+    ["timed_out", true, "pending", null, false, false, true, true, "pending", false],
+    ["timed_out", true, "pending", null, false, false, false, false, "pending", false],
+    ["timed_out", true, "pending", null, false, false, false, true, "sent_verified", false],
+    ["timed_out", true, "pending", null, false, false, false, true, "pending", true],
+  ];
+  assert.deepEqual(selectIdleMentionRetries({ rows: [clear, cleanup, ...blocked] }),
+    [true, true, ...blocked.map(() => false)]);
 });
 
 test("managed mentions distinguish live steering, delayed replies and one-shot ambient grants", () => {

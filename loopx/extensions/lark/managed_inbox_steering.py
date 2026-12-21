@@ -42,6 +42,7 @@ from .conversation_interaction import (
     steering_feedback_finalizes_reactions,
 )
 from .event_inbox import (
+    InboxReceiptRead,
     _context_only,
     acknowledge_lark_event_inbox,
     inspect_loaded_inbox,
@@ -153,63 +154,16 @@ def _mention_ingress_id(route: str, message_id: str) -> str:
     return "inbox." + hashlib.sha256(source_id.encode("utf-8")).hexdigest()
 
 
-def _mention_retry_ingress_id(route: str, message_id: str, *, attempt: int = 1) -> str:
-    source_id = f"{route}\0{message_id}\0retry:{attempt}"
+def _mention_retry_ingress_id(route: str, message_id: str) -> str:
+    source_id = f"{route}\0{message_id}\0retry:1"
     return "inbox." + hashlib.sha256(source_id.encode("utf-8")).hexdigest()
 
 
-def _can_retry_timed_out_idle_mention(
-    *,
-    delivery_root: Path | None,
-    session_id: str,
-    project: Path,
-    config_path: str | Path,
-    source_cfg: Mapping[str, Any],
-    message_id: str,
-    existing_turn: Mapping[str, Any] | None,
-    existing_receipt: Mapping[str, Any] | None,
-) -> bool:
-    """Allow one bounded retry strictly when a timed-out idle_mention has zero verified reply evidence."""
-    if existing_receipt is not None or not isinstance(existing_turn, Mapping):
-        return False
-    if str(existing_turn.get("status") or "") != "timed_out":
-        return False
-    response = existing_turn.get("response")
-    if isinstance(response, Mapping) and str(response.get("message") or "").strip():
-        return False
-    if not material_review_event_receipt_enabled(source_cfg):
-        return False
-    try:
-        if is_lark_event_inbox_processed(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-        ):
-            return False
-        observation = read_verified_reply_receipt(source_cfg, message_id)
-    except (OSError, ValueError, TypeError):
-        return False
-    if (
-        observation.get("ok") is not True
-        or observation.get("status") != "pending"
-        or observation.get("acknowledged") is not False
-    ):
-        return False
-    existing_turn_id = str(existing_turn.get("turn_id") or "").strip()
-    if delivery_root is not None and existing_turn_id:
-        binding_path = _delivery_binding_path(delivery_root, session_id, existing_turn_id)
-        if binding_path.is_file():
-            binding = _load_delivery_binding(binding_path)
-            if binding is None:
-                return False
-            for entry in binding.get("entries") or []:
-                if (
-                    isinstance(entry, Mapping)
-                    and entry.get("message_id") == message_id
-                    and entry.get("status") in {"delivered", "already_processed"}
-                ):
-                    return False
-    return True
+def _mention_selection(export: str, **payload: Any) -> list[bool]:
+    choices = invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", export, payload)
+    if not isinstance(choices, list) or len(choices) != len(payload["rows"]) or any(type(v) is not bool for v in choices):
+        raise ValueError("invalid managed mention selection")
+    return choices
 
 
 def _mention_candidates(
@@ -239,11 +193,7 @@ def _mention_candidates(
                 stamp if type(stamp) is int and 0 < stamp < 2**53 else None,
                 row["message_id"] in approved_ids,
             ))
-        choices = invoke_ts_module_export(
-            "packages/loopx-lark/src/inbox-page.ts", "selectManagedMentions", {"rows": facts, "live": live},
-        )
-        if not isinstance(choices, list) or len(choices) != len(items) or any(type(v) is not bool for v in choices):
-            raise ValueError("invalid managed mention selection")
+        choices = _mention_selection("selectManagedMentions", rows=facts, live=live)
         selected.extend(row for row, chosen in zip(items, choices, strict=True) if chosen)
     return selected
 
@@ -983,6 +933,113 @@ def deliver_idle_mention(
     return None
 
 
+def _idle_attempts(
+    service: Any, session: Mapping[str, Any], actor: Mapping[str, Any], route: str,
+    project: Path, target: ResolvedInbox, delivery_root: Path | None,
+    rows: Sequence[Mapping[str, Any]], runner: CommandRunner | None,
+) -> Iterator[tuple[Mapping[str, Any], str]]:
+    """Keep inbox order. Resolve a run of prior attempts before the next fresh message."""
+    sid = str(actor["session_id"])
+    prior: list[tuple[Mapping[str, Any], Mapping[str, Any], str, str]] = []
+
+    def retries() -> Iterator[tuple[Mapping[str, Any], str]]:
+        if not prior or delivery_root is None or not material_review_event_receipt_enabled(target.config):
+            return
+        reads = InboxReceiptRead()
+        candidates, facts = [], []
+        for item, turn, ingress, retry in prior:
+            mid = item["message_id"]
+            tid = turn.get("turn_id")
+            if not isinstance(tid, str) or not tid:
+                continue
+            path = _delivery_binding_path(delivery_root, sid, tid)
+            binding = _load_delivery_binding(path)
+            if (
+                not binding or path.is_symlink()
+                or binding.get("session_id") != sid or binding.get("turn_id") != tid
+                or binding.get("goal_id") != actor["goal_id"] or binding.get("agent_id") != actor["agent_id"]
+            ):
+                continue
+            matches = [row for row in binding["entries"] if row["message_id"] == mid]
+            if len(matches) != 1:
+                continue
+            entry = matches[0]
+            if (
+                entry["route"] != route or entry.get("kind") != "idle_mention"
+                or entry.get("client_ingress_id") != ingress
+            ):
+                continue
+            # The local arrival clock is not part of the provider capture.
+            reviewed = dict(item)
+            reviewed.pop("live_mention_received_at_ms", None)
+            observation = read_verified_reply_receipt(target.config, mid, reviewed_event=reviewed, _page=reads)
+            response = turn.get("response")
+            blank = response is None or (isinstance(response, Mapping) and not str(response.get("message") or "").strip())
+            settled = entry.get("settled_status")
+            if len(entry["status"]) > 40 or (settled is not None and (not isinstance(settled, str) or len(settled) > 40)):
+                continue
+            candidates.append((item, retry, path, binding, ingress, turn))
+            facts.append((
+                turn["status"], blank, entry["status"], settled,
+                entry.get("source_acknowledged") is not False, entry.get("acknowledged_verified_reply", False) is not False,
+                entry.get("delivered_at") is not None, observation.get("ok") is True,
+                observation.get("status"), observation.get("acknowledged") is not False,
+            ))
+        if not facts:
+            return
+        choices = _mention_selection("selectIdleMentionRetries", rows=facts)
+        for (item, retry, path, binding, ingress, turn), selected in zip(candidates, choices, strict=True):
+            if not selected:
+                continue
+            # A concurrent steer, reply or retry may have won while the batch was in flight.
+            if (
+                service.store.turn_for_client(sid, ingress) != turn
+                or service.store.steering_receipt(sid, ingress) is not None
+                or service.store.turn_for_client(sid, retry) is not None
+                or service.store.steering_receipt(sid, retry) is not None
+                or path.is_symlink() or _load_delivery_binding(path) != binding
+            ):
+                continue
+            reads.check_unchanged()
+            yield item, retry
+
+    def reconcile(mid: str, key: str, turn: Any, receipt: Any) -> None:
+        _reconcile_existing_ingress_if_settled(
+            service, delivery_root=delivery_root, session=session, actor=actor, route=route,
+            message_id=mid, ingress=key, project=project, config_path=target.ref,
+            existing_turn=turn if isinstance(turn, Mapping) else None,
+            existing_receipt=receipt if isinstance(receipt, Mapping) else None, runner=runner,
+        )
+
+    for item in rows:
+        mid = item["message_id"]
+        ingress = _mention_ingress_id(route, mid)
+        turn = service.store.turn_for_client(sid, ingress)
+        receipt = service.store.steering_receipt(sid, ingress)
+        if turn is None and receipt is None:
+            if prior:
+                yield from retries()
+                prior.clear()
+                if service.store.turn_for_client(sid, ingress) is not None or service.store.steering_receipt(sid, ingress) is not None:
+                    continue
+            yield item, ingress
+            continue
+        if is_joined_chat_route_key(route) and not is_joined_inbox_message_idle_eligible(target.config, item, route=route):
+            continue
+        reconcile(mid, ingress, turn, receipt)
+        retry = _mention_retry_ingress_id(route, mid)
+        retried = service.store.turn_for_client(sid, retry)
+        steered = service.store.steering_receipt(sid, retry)
+        if retried is not None or steered is not None:
+            reconcile(mid, retry, retried, steered)
+        elif receipt is None and isinstance(turn, Mapping) and str(turn.get("status")) in _FAILED_TURN_STATUSES:
+            prior.append((item, turn, ingress, retry))
+            if len(prior) == 32:
+                yield from retries()
+                prior.clear()
+    yield from retries()
+
+
 def _deliver_idle_route(
     service: Any, actor: Mapping[str, Any], route: str, registry: Path,
     runtime: Path, goal: Mapping[str, Any], project: Path, target: ResolvedInbox,
@@ -1004,59 +1061,12 @@ def _deliver_idle_route(
     rows = _mention_candidates(pending, route, approved=target.grant_key[1] if target.grant_key else ())
     agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
-    for item in rows:
-        message_id = str(item.get("message_id") or "")
+    for item, ingress in _idle_attempts(
+        service, current, actor, route, project, target, delivery_root, rows, runner,
+    ):
+        message_id = item["message_id"]
         if is_dynamic and not is_joined_inbox_message_idle_eligible(source_cfg, item, route=route):
             continue
-        ingress = _mention_ingress_id(route, message_id)
-        existing_turn = service.store.turn_for_client(sid, ingress)
-        existing_receipt = service.store.steering_receipt(sid, ingress)
-        if existing_turn is not None or existing_receipt is not None:
-            _reconcile_existing_ingress_if_settled(
-                service,
-                delivery_root=delivery_root,
-                session=current,
-                actor=actor,
-                route=route,
-                message_id=message_id,
-                ingress=ingress,
-                project=project,
-                config_path=ref,
-                existing_turn=existing_turn if isinstance(existing_turn, Mapping) else None,
-                existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
-                runner=runner,
-            )
-            retry_ingress = _mention_retry_ingress_id(route, message_id, attempt=1)
-            retry_turn = service.store.turn_for_client(sid, retry_ingress)
-            retry_receipt = service.store.steering_receipt(sid, retry_ingress)
-            if retry_turn is not None or retry_receipt is not None:
-                _reconcile_existing_ingress_if_settled(
-                    service,
-                    delivery_root=delivery_root,
-                    session=current,
-                    actor=actor,
-                    route=route,
-                    message_id=message_id,
-                    ingress=retry_ingress,
-                    project=project,
-                    config_path=ref,
-                    existing_turn=retry_turn if isinstance(retry_turn, Mapping) else None,
-                    existing_receipt=retry_receipt if isinstance(retry_receipt, Mapping) else None,
-                    runner=runner,
-                )
-                continue
-            if not _can_retry_timed_out_idle_mention(
-                delivery_root=delivery_root,
-                session_id=sid,
-                project=project,
-                config_path=ref,
-                source_cfg=source_cfg,
-                message_id=message_id,
-                existing_turn=existing_turn if isinstance(existing_turn, Mapping) else None,
-                existing_receipt=existing_receipt if isinstance(existing_receipt, Mapping) else None,
-            ):
-                continue
-            ingress = retry_ingress
         current = _enrolled(service, actor, route)
         if current.get("active_turn_id") or service.store.queued_turns(sid):
             return None
