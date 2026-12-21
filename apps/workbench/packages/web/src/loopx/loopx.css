@@ -1375,35 +1375,66 @@ button.goal-task-session { padding-inline: 7px; }
 .goal-todo-inspector-actions .goal-task-run-receipt { margin: 8px 0 0; }
 
 .original-selection {
-  display: grid; gap: 8px; min-width: 0;
+  display: grid; gap: 4px; min-width: 0; margin-top: 4px;
   color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums;
 }
-/* Session navigation and the unrestricted notice sit above the transcript so a long
-   conversation never buries the way back or an active permission disclosure. */
+/* Back navigation stays above the transcript; the permission disclosure belongs to the status strip. */
 .original-session-nav {
   display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px;
-  min-width: 0; margin-bottom: 8px; color: var(--muted); font-size: 13px;
+  min-width: 0; min-height: 30px; margin-bottom: 4px; color: var(--muted); font-size: 13px;
 }
-.original-back-btn { justify-self: start; min-height: 28px; padding: 2px 4px; }
+.original-back-btn { justify-self: start; min-height: 30px; padding: 2px 4px; }
 .original-back-btn::before { content: '‹'; margin-inline-end: 4px; font-size: 15px; line-height: 1; }
-.original-permission-badge { justify-self: start; padding: 3px 8px; border-radius: 999px; background: var(--surface-2); }
-.original-tech-fold { min-width: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface-2); overflow: hidden; }
+.original-permission-line { min-width: 0; padding: 0; }
+.original-permission-line .original-managed-title { display: block; min-width: 0; }
+.original-permission-badge {
+  display: block; min-width: 0; padding: 2px 0 6px;
+  border: 0; border-radius: 0; background: transparent;
+  color: var(--faint); font-size: 11.5px; font-weight: 400; line-height: 1.35;
+  white-space: normal; overflow-wrap: anywhere;
+}
+/* Technical evidence is a quiet disclosure, not a second bordered form. */
+.original-tech-fold { min-width: 0; margin-top: 0; border: 0; border-radius: 0; background: transparent; overflow: visible; }
 .original-tech-fold > summary {
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
-  min-height: 38px; padding: 0 12px; cursor: pointer; color: var(--muted); list-style: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  margin: 0;
+  list-style: none;
+  cursor: pointer;
 }
+.original-tech-fold > summary:hover { color: var(--text); }
 .original-tech-fold > summary::-webkit-details-marker { display: none; }
-.original-tech-fold > summary::after { content: '⌄'; color: var(--muted); transition: transform .14s ease; }
-.original-tech-fold[open] > summary::after { transform: rotate(180deg); }
-.original-tech-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 250px), 1fr)); gap: 1px; padding: 0 10px 10px; }
-.original-tech-grid > div {
-  display: grid; grid-template-columns: minmax(95px, .45fr) minmax(0, 1fr); gap: 4px 10px;
-  min-width: 0; padding: 8px 6px; border-top: 1px solid var(--border); overflow-wrap: anywhere;
+.original-tech-fold > summary > svg:last-child { margin-inline-start: auto; color: var(--faint); flex: none; }
+.original-tech-body {
+  margin-top: 8px; padding: 10px 14px;
+  border: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+  border-radius: 12px; background: var(--surface-2);
 }
-.original-tech-grid > div > span:first-child { color: var(--muted); }
-.original-tech-grid > div > :not(:first-child) { color: var(--text); font-weight: 500; }
-.original-tech-grid time { color: var(--text); }
-.original-tech-fold > .oar-session-status, .original-tech-fold > .original-task { margin: 0 10px 10px; }
+.original-tech-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 6px 24px; padding: 0 0 4px;
+}
+.original-tech-grid > div {
+  display: grid; grid-template-columns: minmax(82px, .42fr) minmax(0, 1fr); gap: 3px 10px;
+  min-width: 0; padding: 2px 0; overflow-wrap: anywhere;
+}
+.original-tech-label { color: var(--muted); font-size: 12px; font-weight: 400; line-height: 1.5; }
+.original-tech-value {
+  min-width: 0; color: var(--text); font-size: 12.5px; font-weight: 450; line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.original-tech-grid time { color: inherit; font-variant-numeric: tabular-nums; }
+.original-tech-code {
+  display: block; font-family: var(--mono); font-size: 11.5px; line-height: 1.6;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.original-tech-body > .oar-session-status,
+.original-tech-body > .original-task {
+  margin: 10px 0 0; padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--border) 65%, transparent);
+}
 .original-register-fields .pop, .original-launch-bar .pop { min-width: 0; max-width: 100%; }
 .original-register-fields small, .original-launch-bar small { overflow-wrap: anywhere; }
 .original-register-fields .managed-model, .original-launch-bar .managed-model {
@@ -1413,6 +1444,26 @@ button.goal-task-session { padding-inline: 7px; }
 .original-messages { list-style: none; padding: 0; margin: 16px 0; display: grid; gap: 16px; }
 .original-messages .message-time { margin: 4px 0 0; }
 .original-messages .goal-failure { margin: 0; }
+/* Automated LoopX wake-ups are metadata in the transcript, not human chat bubbles. */
+.original-messages .original-loopx-system-turn {
+  align-items: center; justify-content: flex-start; flex-direction: row; flex-wrap: wrap;
+  gap: 4px 8px; margin-top: -4px;
+}
+.original-loopx-system {
+  display: inline; flex-wrap: wrap;
+  min-width: 0; max-width: 100%; padding: 2px 0;
+  border: 0; border-radius: 0; background: transparent;
+  color: var(--faint); font-size: 12px; line-height: 1.5;
+}
+.original-loopx-system-badge {
+  display: inline-flex; align-items: center; gap: 4px; flex: none;
+  padding: 0; border: 0; background: transparent; color: var(--faint);
+  font-size: 12px; font-weight: 400; line-height: 18px;
+}
+.original-loopx-system-badge > span { font-size: 12px; }
+.original-loopx-system-text { min-width: 0; overflow-wrap: anywhere; }
+.original-loopx-system-text .handoff-details summary { cursor: pointer; color: var(--muted); }
+.original-messages .original-loopx-system-turn .message-time { margin: 0; font-size: 12px; }
 .original-fail-card {
   display: grid; gap: 6px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 28%, var(--border));
   border-radius: 12px; background: color-mix(in srgb, var(--danger) 7%, var(--surface));
@@ -1424,44 +1475,128 @@ button.goal-task-session { padding-inline: 7px; }
 .turn-result-source summary { cursor: pointer; }
 .turn-result-source pre { white-space: pre-wrap; overflow-wrap: anywhere; color: var(--text); }
 
-.original-composer { display: grid; gap: 8px; width: 100%; margin-top: .75rem; }
+.original-composer { display: grid; gap: 8px; width: 100%; margin-top: 12px; }
+/* The Goal transcript shares the page scroller. A receiver with a reply slot already owns its footer. */
+.scroller:has(> .managed-goal-page .goal-files-reader > .original-composer),
+.managed-goal-page:has(.goal-files-reader > .original-composer) { padding-bottom: 0; }
+.managed-goal-page .goal-files-reader > .original-composer {
+  position: sticky; bottom: 0; z-index: 1; background: var(--bg);
+  padding-block: 8px calc(10px + var(--safe-bottom, 0px));
+}
 .original-composer textarea, .original-task select {
   box-sizing: border-box; max-width: 100%; min-width: 0; font: inherit; color: var(--text);
   background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px;
 }
+/* Two-row flagship composer: the message owns the full first row; tools share the bottom bar. */
 .original-composer-pill {
-  display: flex; align-items: center; gap: 6px; width: 100%; min-height: 44px; box-sizing: border-box;
-  padding: 4px 6px 4px 12px; border: 1px solid var(--border-strong); border-radius: 22px;
-  background: var(--surface-2); transition: border-color .14s ease, box-shadow .14s ease;
+  display: flex; flex-direction: column; align-items: stretch; gap: 0; width: 100%; min-width: 0;
+  box-sizing: border-box; padding: 0; border: 1px solid var(--border); border-radius: 22px;
+  background: var(--surface); box-shadow: var(--shadow-card);
+  transition: border-color .14s ease, box-shadow .14s ease; overflow: visible;
 }
-.original-composer-pill:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent); }
-.original-composer-pill textarea {
-  flex: 1 1 auto; width: 0; min-height: 30px; max-height: 140px; padding: 5px 0; resize: none;
-  border: 0; border-radius: 0; outline: 0; background: transparent; line-height: 1.4;
+/* Match the single-session Codex light composer: the box shares the page canvas and keeps
+   only its hairline. Other palettes and dark mode retain their raised surface. */
+:root[data-palette='codex'][data-theme='light'] .original-composer-pill {
+  background: var(--bg); border-color: var(--border); box-shadow: none;
 }
-.original-composer-pill textarea:focus { box-shadow: none; }
-.original-composer-pill.has-permission { flex-wrap: wrap; padding: 10px 10px 8px; }
-.original-composer-pill.has-permission textarea { order: -1; flex: 0 0 100%; padding-inline: 4px; min-height: 44px; }
-.original-composer-pill.has-permission .original-composer-actions { margin-inline-start: auto; flex-wrap: wrap; min-width: 0; }
+.original-composer-pill:focus-within {
+  border-color: var(--border-strong); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+/* The Calli permission shield is icon-only and sits directly in the bottom tool row next to +. */
+.original-composer-tools .composer-permission { width: 34px; height: 34px; min-height: 34px; }
+/* The two-row (textarea-full-width + tool row) overrides apply only while expanded.
+   In the collapsed single capsule the pill is `flex-direction: row` with `display: contents`
+   bars; letting these `order:-1` rules leak into `.collapsed` ties the textarea's order with
+   the leftmost `+` `.pop` and, DOM-first, pushes `+`/`🛡` to the right.
+   The pill stays `flex-direction: column`, so it must not wrap into side-by-side columns and
+   the textarea basis must be `auto` (a `100%` basis resolves against the column's HEIGHT in
+   Chromium and would force a tall textarea + push the tool row into an overflowing column). */
+.original-composer-pill.has-permission:not(.collapsed) { flex-wrap: nowrap; padding: 10px 10px 8px; }
+.original-composer-pill.has-permission:not(.collapsed) textarea {
+  order: -1; flex: 0 0 auto; width: 100%; padding-inline: 4px; min-height: 44px;
+}
+.original-composer-pill.has-permission:not(.collapsed) .original-composer-actions {
+  margin-inline-start: auto; flex-wrap: wrap; min-width: 0;
+}
 /* Narrow phones: the usage ring plus secondary/retry buttons otherwise squeeze
    the textarea to 0px and overflow the 358px pill. Reuse the two-row permission
    layout whenever the ring or extra action controls are present. */
 @media (max-width: 640px) {
-  /* :not(.collapsed) keeps the future collapsed-pill order:-1 layout authoritative
-     and prevents a textarea/+ -button flex-order clash when the pill is collapsed. */
   .original-composer-pill.has-usage-ring:not(.collapsed),
-  .original-composer-pill.has-actions:not(.collapsed) { flex-wrap: wrap; padding: 10px 10px 8px; }
+  .original-composer-pill.has-actions:not(.collapsed) { flex-wrap: nowrap; padding: 10px 10px 8px; }
   .original-composer-pill.has-usage-ring:not(.collapsed) textarea,
-  .original-composer-pill.has-actions:not(.collapsed) textarea { order: -1; flex: 0 0 100%; padding-inline: 4px; min-height: 44px; }
+  .original-composer-pill.has-actions:not(.collapsed) textarea {
+    order: -1; flex: 0 0 auto; width: 100%; padding-inline: 4px; min-height: 44px;
+  }
   .original-composer-pill.has-usage-ring:not(.collapsed) .original-composer-actions,
-  .original-composer-pill.has-actions:not(.collapsed) .original-composer-actions { margin-inline-start: auto; flex-wrap: wrap; min-width: 0; }
+  .original-composer-pill.has-actions:not(.collapsed) .original-composer-actions {
+    margin-inline-start: auto; flex-wrap: wrap; min-width: 0;
+  }
 }
 .original-loop-permission {
   display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 8px; border: 0;
   border-radius: 9px; background: transparent; color: var(--text); font: inherit; font-weight: 500;
 }
-.original-loop-permission:not(:disabled)::after {
-  content: ''; width: 5px; height: 5px; border-inline-end: 1.5px solid; border-bottom: 1.5px solid;
+.original-composer-pill textarea.original-composer-input {
+  display: block; flex: none; width: 100%; min-width: 0; min-height: 52px; max-height: 140px;
+  box-sizing: border-box; margin: 0; padding: 13px 16px 5px; resize: none; border: 0; border-radius: 0;
+  outline: 0; background: transparent; font-size: 15.5px; line-height: 1.5; overflow-y: auto;
+}
+.original-composer-pill textarea.original-composer-input:focus { box-shadow: none; }
+.original-composer-pill textarea.original-composer-input::placeholder { color: var(--faint); }
+.original-composer-bar {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px;
+  min-width: 0; padding: 3px 9px 9px 10px;
+}
+.original-composer-tools { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex: 0 0 auto; }
+.original-composer-image {
+  flex: none; width: 34px; height: 34px; border: 0; border-radius: 9px; color: var(--muted);
+}
+.original-composer-image-count { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+.original-composer-actions {
+  display: inline-flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px;
+  min-width: 0; margin-inline-start: auto;
+}
+.original-composer-pill .original-composer-submit {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: none; width: 34px; height: 34px; min-height: 34px; padding: 0; border: 0; border-radius: 999px;
+  background: var(--text); color: var(--bg); font-size: 13px; font-weight: 550;
+  white-space: nowrap;
+}
+.original-composer-pill .original-composer-submit.has-label {
+  width: auto; padding: 0 14px;
+}
+.original-composer-pill .original-composer-submit:hover:not(:disabled) { opacity: .88; }
+.original-composer-pill .original-composer-submit:disabled {
+  border: 0; background: var(--hover); color: var(--faint); opacity: 1;
+}
+.original-composer-pill .original-composer-actions .split-send {
+  width: auto; height: 34px; margin: 0;
+}
+.original-composer-pill .original-composer-actions .split-send .split-send-primary.original-composer-submit {
+  width: auto; min-width: 58px; height: 100%; padding: 0 10px 0 13px;
+  border: 0; border-radius: 999px 0 0 999px; background: transparent; color: inherit;
+  font-size: 12.5px; font-weight: 650;
+}
+.original-composer-pill .original-composer-actions .split-send.is-strict .split-send-primary.original-composer-submit {
+  border-radius: 999px; padding-inline: 14px;
+}
+.original-composer-pill .original-composer-actions .split-send .split-send-primary.original-composer-submit:disabled {
+  background: transparent; color: inherit; opacity: 1;
+}
+.original-composer-actions .split-send-spinner {
+  width: 14px; height: 14px; border: 2px solid color-mix(in srgb, currentColor 30%, transparent);
+  border-top-color: currentColor; border-radius: 50%; animation: spin .7s linear infinite;
+}
+.original-permission-menu { display: block; min-width: 0; }
+.original-permission-menu .original-loop-permission {
+  display: flex; align-items: center; gap: 9px; width: 100%; min-height: 40px; padding: 8px 10px;
+  border: 0; border-radius: 10px; background: transparent; color: var(--text); font: inherit;
+  font-size: 13px; font-weight: 450; text-align: start; white-space: nowrap;
+}
+.original-permission-menu .original-loop-permission::after {
+  content: ''; width: 5px; height: 5px; margin-inline-start: auto;
+  border-inline-end: 1.5px solid; border-bottom: 1.5px solid;
   transform: translateY(-1px) rotate(45deg);
 }
 .original-loop-permission:not(:disabled):hover { background: var(--hover); cursor: pointer; }
@@ -1472,13 +1607,240 @@ button.goal-task-session { padding-inline: 7px; }
 .original-composer-submit { flex: none; min-height: 34px; padding: 5px 13px; border-radius: 999px; white-space: nowrap; }
 .original-composer-submit:disabled { background: var(--hover); color: var(--muted); opacity: 1; }
 .original-composer-pill.is-drag-over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface-2)); }
+.original-permission-menu .original-loop-permission:not(:disabled):hover { background: var(--hover); cursor: pointer; }
+.original-permission-menu .original-loop-permission[data-permission="unrestricted_explicit"] { color: light-dark(#ad3d08, #ffad76); }
+.original-permission-menu .original-loop-permission:disabled { opacity: .45; }
+.original-composer-spinner {
+  width: 14px; height: 14px; border-radius: 50%;
+  border: 2px solid color-mix(in srgb, var(--bg) 35%, transparent);
+  border-top-color: var(--bg); animation: spin .7s linear infinite;
+}
+.original-composer-pill .original-managed-stop {
+  display: inline-flex; align-items: center; justify-content: center;
+  flex: none; width: 34px; height: 34px; min-height: 34px; padding: 0;
+  border: 0; border-radius: 999px; background: var(--text); color: var(--bg);
+}
+.original-composer-pill .original-managed-stop:hover:not(:disabled) { background: var(--text); opacity: .88; }
+.original-stop-glyph { width: 10px; height: 10px; border-radius: 2px; background: currentColor; }
+
+/* + menu: every occasional action lives here, leaving the chat composer itself monochrome. */
+/* + menu: every occasional action lives in the canonical anchored popover. */
+.original-add-menu { width: min(330px, calc(100vw - 24px)); }
+.original-menu-count {
+  align-self: center;
+  margin-inline-start: auto;
+  color: var(--faint);
+  font-size: 12px;
+}
+.original-control-run { display: grid; gap: 1px; }
+.original-continue-row { cursor: default; }
+.original-continue-row .personal-switch { margin-inline-start: auto; }
+.original-menu-meta {
+  display: block;
+  padding: 4px 11px 6px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.original-control-run .original-continuation-note,
+.original-managed-tools > .original-continuation-note,
+.original-control-run .original-control-reason { padding: 4px 11px 6px; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.original-tool-source {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  border-top: 0;
+}
+.original-tool-source .managed-route { padding: 0; color: var(--faint); font-size: 11.5px; }
+.original-tool-source > .ghost { justify-self: start; min-height: 30px; font-size: 12px; }
+.original-tools-standalone { display: block; width: fit-content; margin: 0 0 4px auto; }
+.original-tools-standalone .original-tools-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 2px 10px;
+  border-color: transparent;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+/* Empty + unfocused: one 44px capsule, exactly like the single-session phone composer. */
+.original-composer-pill.collapsed {
+  flex-direction: row; align-items: center; gap: 2px;
+  min-height: 44px; padding: 4px 6px 4px 4px; border-radius: 999px;
+}
+.original-composer-pill.collapsed textarea.original-composer-input {
+  flex: 1 1 auto; width: auto; height: 40px; min-height: 40px; max-height: 40px;
+  /* Pin the textarea between the leading '+'/shield (order:-1) and the submit (order:2).
+     Explicit order:0 wins over any .has-permission/.has-usage-ring textarea rule that
+     could otherwise tie it at -1 and push the '+' to the right of the input. */
+  order: 0;
+  padding: 9px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.original-composer-pill.collapsed.has-permission textarea.original-composer-input,
+.original-composer-pill.collapsed.has-actions textarea.original-composer-input,
+.original-composer-pill.collapsed.has-usage-ring textarea.original-composer-input { order: 0; }
+.original-composer-pill.collapsed .original-composer-bar { display: contents; padding: 0; }
+.original-composer-pill.collapsed .original-composer-tools,
+.original-composer-pill.collapsed .original-composer-actions { display: contents; }
+.original-composer-pill.collapsed .original-composer-tools .pop { order: -1; }
+.original-composer-pill.collapsed.has-permission .original-composer-tools .pop,
+.original-composer-pill.collapsed.has-actions .original-composer-tools .pop,
+.original-composer-pill.collapsed.has-usage-ring .original-composer-tools .pop { order: -1; }
+.original-composer-pill.collapsed .original-composer-submit,
+.original-composer-pill.collapsed .original-managed-stop { order: 2; }
+.original-composer-pill.is-drag-over {
+  border-color: var(--accent); background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
 .original-composer-discard { flex: none; min-height: 30px; padding: 4px 8px; white-space: nowrap; }
-.original-composer .attachments { width: 100%; padding: 2px 0 0; }
+.original-composer .attachments { width: 100%; padding: 2px 2px 0; }
 .original-task { margin-top: .5rem; }
 .original-task summary { cursor: pointer; }
 .original-task select { display: block; width: 100%; margin: .5rem 0; }
 .original-task p { overflow-wrap: anywhere; }
 .original-composer .goal-failure, .original-composer .original-steer-notice { margin: 0; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .original-composer-pill { border-radius: 20px; }
+  .original-composer-pill.collapsed { border-radius: 999px; }
+  .original-composer-pill textarea.original-composer-input { padding: 12px 14px 4px; font-size: 16px; }
+  .original-composer-pill.collapsed textarea.original-composer-input { padding: 9px 8px; }
+  .original-composer-bar { padding: 2px 7px 7px 8px; }
+  .original-composer-image { width: 38px; height: 38px; }
+  .original-composer-submit,
+  .original-managed-stop { width: 34px; height: 34px; }
+}
+
+/* Calli green-gauge inline model/executor dial for the Managed Loop composer. */
+.original-composer-actions .managed-model-dial {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 36px;
+  height: 36px;
+  min-width: 36px;
+  min-height: 36px;
+  padding: 0;
+  border: 1px solid color-mix(in srgb, var(--positive) 26%, transparent);
+  border-radius: 999px;
+  background: var(--positive-bg);
+  color: var(--positive);
+  transition: transform .16s cubic-bezier(.22,1.12,.36,1), background .14s ease;
+}
+.original-composer-actions .managed-model-dial > svg { display: block; flex: none; }
+.original-composer-actions .managed-model-dial:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--positive) 20%, var(--surface));
+  transform: scale(1.05);
+}
+.original-composer-actions .managed-model-dial:active:not(:disabled) { transform: scale(.96); }
+.original-composer-actions .managed-model-dial:focus-visible {
+  outline: 2px solid var(--positive);
+  outline-offset: 2px;
+}
+.original-composer-pill.collapsed .original-composer-actions > .pop:has(> .managed-model-dial) { order: 1; }
+
+.pop-panel.anchored-pop.managed-model-panel {
+  width: min(332px, calc(100vw - 24px));
+  padding: 12px;
+}
+.managed-dial { display: grid; gap: 10px; min-width: 0; }
+.managed-dial-status { display: grid; gap: 2px; min-width: 0; padding: 1px 2px 0; }
+.managed-dial-status-label {
+  font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--faint);
+}
+.managed-dial-status strong {
+  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--text); font-size: 13px; font-weight: 600;
+}
+.managed-dial-group { display: grid; gap: 6px; min-width: 0; }
+.managed-dial-group-label {
+  font-size: 11px; font-weight: 650; color: var(--muted);
+}
+.managed-dial-permission {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
+  min-width: 0; padding: 7px 10px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-2, var(--hover));
+}
+.managed-dial-permission-label {
+  font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
+  text-transform: uppercase; color: var(--faint);
+}
+.managed-dial-permission strong { min-width: 0; font-size: 12.5px; font-weight: 650; color: var(--text); }
+.managed-dial-permission.is-full {
+  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+.managed-dial-permission.is-full strong { color: var(--warn); }
+.managed-dial-permission-escalation {
+  margin-left: auto; padding: 2px 8px; border-radius: 999px;
+  font-size: 10.5px; font-weight: 700;
+  color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent);
+}
+.managed-dial-permission-note {
+  display: flex; align-items: flex-start; gap: 7px;
+  margin: -2px 2px 0; color: var(--text); font-size: 12px; line-height: 1.5;
+}
+.managed-dial-permission-note svg { flex: none; margin-top: 2px; color: var(--warn); }
+.managed-dial-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.managed-dial-pill {
+  display: inline-flex; align-items: center; gap: 4px;
+  min-height: 30px; padding: 4px 11px;
+  border: 1px solid var(--border); border-radius: 999px;
+  background: var(--surface-2, var(--hover)); color: var(--text);
+  font: inherit; font-size: 12.5px; font-weight: 550; cursor: pointer;
+  transition: background .14s ease, border-color .14s ease, color .14s ease;
+}
+.managed-dial-pill:hover:not(:disabled) { background: var(--hover); }
+.managed-dial-pill.selected {
+  border-color: color-mix(in srgb, var(--positive) 48%, var(--border));
+  background: var(--positive-bg); color: var(--positive);
+}
+.managed-dial-pill:disabled { opacity: .5; cursor: default; }
+.managed-dial-pill svg { flex: none; }
+.managed-dial-models {
+  display: grid; gap: 1px; min-width: 0;
+  max-height: 168px; overflow-y: auto; overscroll-behavior: contain;
+  padding: 2px; margin: -2px;
+}
+.managed-dial-model {
+  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px;
+  padding: 6px 10px; border: 0; border-radius: 12px;
+  background: transparent; color: var(--text);
+  font: inherit; font-size: 13px; text-align: start; cursor: pointer;
+}
+.managed-dial-model:hover:not(:disabled) { background: var(--hover); }
+.managed-dial-model.selected { background: var(--positive-bg); color: var(--positive); font-weight: 600; }
+.managed-dial-model:disabled { opacity: .6; cursor: default; }
+.managed-dial-model-name { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.managed-dial-model svg { flex: none; }
+.managed-dial .effort-slider { margin: 2px 2px 0; }
+.managed-dial-apply {
+  width: 100%; min-height: 38px; padding: 0 14px;
+  border: 0; border-radius: 999px;
+  background: var(--positive); color: var(--on-color, #fff);
+  font: inherit; font-size: 13.5px; font-weight: 650; cursor: pointer;
+  transition: opacity .14s ease, transform .16s cubic-bezier(.22,1.12,.36,1);
+}
+.managed-dial-apply:hover:not(:disabled) { opacity: .9; }
+.managed-dial-apply:active:not(:disabled) { transform: scale(.98); }
+.managed-dial-apply:disabled { opacity: .45; cursor: default; }
+.managed-dial-hint { margin: 0; font-size: 12px; line-height: 1.55; color: var(--muted); }
+.managed-dial-error { margin: 0; font-size: 12px; line-height: 1.5; color: var(--danger); }
+.managed-dial-note { margin: 0; font-size: 12px; color: var(--muted); }
+.managed-dial-failed, .managed-dial-catalog-error {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12px; color: var(--muted);
+}
+.managed-dial-catalog-error .text-btn { margin-left: auto; }
+@media (max-width: 640px) {
+  .pop-panel.anchored-pop.managed-model-panel { width: calc(100vw - 24px); }
+  .managed-dial-models { max-height: 150px; }
+  .managed-dial-apply { min-height: 42px; }
+}
 
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
 .original-managed-bar {
@@ -1492,6 +1854,39 @@ button.goal-task-session { padding-inline: 7px; }
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+
+.original-managed-copy { display: grid; gap: 2px; min-width: 0; }
+.original-managed-title { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; min-width: 0; }
+.original-managed-copy > strong,
+.original-managed-title > strong { color: var(--text); font-size: 13px; font-weight: 600; line-height: 20px; }
+.original-managed-copy > :not(strong):not(.original-managed-title) { font-size: 12px; }
+.original-managed-copy .original-continuation-note { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+.original-managed-copy .original-route-tags { gap: 4px; }
+.original-managed-copy .original-route-tag { padding: 0 6px; }
+.original-managed-bar > [role="alert"] {
+  flex-basis: 100%; margin: 0; padding: 6px 0 2px; font-size: 12.5px; overflow-wrap: anywhere;
+}
+.original-managed-bar .original-control-reason { margin: 0; overflow-wrap: anywhere; }
+.original-managed-advance { min-height: 32px; padding: 4px 12px; border-radius: 999px; }
+.original-managed-stop { min-height: 32px; padding: 4px 12px; border-radius: 999px; }
+.original-managed-bar .original-continue-toggle { min-height: 32px; gap: 6px; }
+
+.original-managed-bar .personal-switch { flex: none; }
+/* Auto-continue reads as a soft setting here, not a second primary control. */
+.original-managed-bar .personal-switch[aria-checked='true'] { background: var(--positive, #16a34a); }
+
+.original-managed-bar .original-managed-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px 8px;
+}
+.managed-session-tools .original-managed-actions > button { min-inline-size: 0; margin-inline-start: 0; }
+.original-managed-copy .managed-route { align-items: center; gap: 2px 8px; color: var(--muted); font-size: 12px; }
+.original-managed-copy .managed-route + button { padding: 2px 6px; font-size: 12px; }
+
 .original-managed-actions {
   display: flex;
   flex: 1 1 100%;
@@ -1513,6 +1908,45 @@ button.goal-task-session { padding-inline: 7px; }
 .original-managed-bar .managed-route { color: var(--muted); font-size: 12px; }
 .original-managed-bar .original-route-tag { max-width: 100%; }
 .original-managed-bar > [role="alert"] { flex-basis: 100%; margin: 0; }
+/* Executor switching is occasional, not part of the primary turn controls. */
+.original-managed-bar > [data-managed-handoff] {
+  min-height: 30px; padding: 3px 10px; border-color: transparent;
+  color: var(--muted); font-size: 12.5px; font-weight: 450;
+}
+.original-managed-bar > [data-managed-handoff]:hover:not(:disabled) {
+  border-color: transparent; background: var(--hover); color: var(--text);
+}
+@media (max-width: 640px) {
+  .managed-session-tools:has(> .original-managed-bar) { padding: 5px 0 7px; }
+  .managed-session-tools .original-managed-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    column-gap: 8px;
+    row-gap: 3px;
+    flex-wrap: nowrap;
+  }
+  .original-managed-summary { grid-column: 1; grid-row: 1; flex: 1 1 auto; gap: 6px; }
+  .original-managed-actions {
+    grid-column: 2; grid-row: 1;
+    flex: 0 0 auto; flex-wrap: nowrap; gap: 2px 6px;
+  }
+  .original-managed-bar > [data-managed-handoff],
+  .original-managed-bar > .original-control-reason,
+  .original-managed-bar > [role="alert"] { grid-column: 1 / -1; }
+  .original-managed-bar > [data-managed-handoff] { justify-self: end; }
+  .original-managed-title { flex-wrap: wrap; gap: 0 6px; }
+  .original-managed-title > strong { line-height: 18px; white-space: nowrap; }
+  .original-permission-badge { flex: 0 0 100%; width: 100%; }
+  .original-managed-bar .original-continue-toggle { min-height: 30px; }
+  .original-managed-bar .personal-switch { width: 36px; height: 22px; padding: 3px; }
+  .original-managed-bar .personal-switch span { width: 16px; height: 16px; }
+  .original-managed-advance,
+  .original-managed-stop {
+    min-height: 30px; padding: 3px 11px; font-size: 12.5px; white-space: nowrap;
+  }
+  .managed-session-tools .original-managed-actions > button { min-inline-size: 0; }
+}
 
 .original-agent-choices,
 .original-continue-toggle {
@@ -1622,15 +2056,77 @@ button.goal-task-session { padding-inline: 7px; }
 }
 
 .original-live-turn {
-  margin: 16px 0;
+  margin: 10px 0 18px;
 }
+.original-live-surface {
+  min-width: 0; max-width: 100%; padding: 2px 0 4px;
+  border: 0; border-radius: 0; background: transparent;
+}
+.original-live-surface > .row.steward-work-steps { margin: 0; }
+.original-live-turn .steward-work-steps-trigger {
+  flex-wrap: wrap; white-space: normal; row-gap: 2px; min-height: 30px;
+}
+.original-live-turn .work-active {
+  min-width: 0; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;
+}
+.original-live-turn .steward-work-steps-panel { max-height: min(42dvh, 320px); }
+.original-live-turn .steward-work-step-row { align-items: flex-start; }
+.original-live-turn .steward-work-step-title {
+  overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;
+}
+.original-live-answer { min-width: 0; margin-top: 8px; overflow-wrap: anywhere; }
+.original-live-answer > .markdown:first-child { margin-top: 0; }
 
-.original-live-steered {
-  margin: 6px 0 4px;
-  padding-left: 8px;
-  border-left: 2px solid var(--border-strong);
-  font-size: 12.5px;
-  color: var(--muted);
+/* Persisted FIFO queue above the composer, visually identical to single Session. */
+.original-queue-tray { gap: 3px; padding: 0 2px; margin-top: 10px; }
+.original-queue-tray + .original-composer { margin-top: 7px; }
+.original-queue-tray .queue-item { gap: 6px; }
+.original-queue-tray .queue-actions {
+  display: inline-flex; align-items: center; justify-content: flex-end; gap: 1px;
+  flex: 0 0 auto; min-width: 0;
+}
+.original-queue-tray .queue-attachments {
+  flex: 0 0 auto; padding: 1px 6px; border-radius: 999px;
+  background: var(--surface); color: var(--muted); font-size: 10.5px; white-space: nowrap;
+}
+.original-queue-tray .queue-now { white-space: nowrap; font-size: 12px; }
+.original-queue-tray .queue-remove:disabled,
+.original-queue-tray .queue-now:disabled { opacity: .42; cursor: default; }
+.original-queue-tray .queue-now:disabled:hover { background: transparent; color: var(--muted); }
+.original-queue-tray .queue-entry.editing .queue-item { flex-wrap: wrap; padding-block: 6px; }
+.original-queue-tray .queue-edit-input {
+  flex: 1 1 180px; min-width: 0; height: 30px; padding: 5px 8px;
+  border: 1px solid var(--border-strong); border-radius: 8px;
+  background: var(--surface); color: var(--text); font: inherit; font-size: 13px;
+  resize: vertical;
+}
+.original-queue-tray .queue-edit-input:focus { outline: 2px solid var(--focus, var(--border-strong)); outline-offset: 1px; }
+.original-queue-tray .queue-save { font-weight: 600; }
+.original-queue-tray .queue-strict-note {
+  padding: 1px 6px 0; color: var(--faint); font-size: 10.5px; line-height: 1.45;
+}
+.original-queue-tray .original-queue-error { margin: 2px 4px 0; }
+
+/* Steered input is its own right-aligned user turn, never nested in thinking steps. */
+.original-steered-list { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 14px; }
+.original-steered-badge {
+  align-self: flex-end; margin: 0 2px 3px 0; color: var(--muted);
+  font-size: 10.5px; font-weight: 500; line-height: 1.35; letter-spacing: .01em;
+}
+.original-steered-message .bubble { max-width: min(85%, 600px); }
+.original-steered-live { margin-top: 4px; }
+@media (max-width: 640px) {
+  .original-queue-tray { padding-inline: 0; }
+  .original-queue-tray .queue-item { gap: 4px; padding-left: 7px; }
+  .original-queue-tray .queue-badge { padding-inline: 6px; font-size: 10.5px; }
+  .original-queue-tray .queue-text { font-size: 12px; }
+  .original-queue-tray .queue-attachments { padding-inline: 4px; font-size: 9.5px; }
+  .original-queue-tray .queue-now,
+  .original-queue-tray .queue-remove { min-height: 32px; }
+  .original-steered-badge { font-size: 10px; }
+}
+@media (max-width: 640px) {
+  .original-live-surface { padding: 2px 0 4px; border-radius: 0; }
 }
 
 /* Lark Bridge settings & Steward/Goal readback (tokens only, hairline layout) */
@@ -4551,6 +5047,9 @@ button.goal-distance-chip:hover {
   font-size: 13px;
 }
 .split-send.is-steer { background: var(--warn); }
+.split-send > .pop { display: inline-flex; flex: none; }
+.split-send-toggle svg { transition: transform .16s ease; }
+.split-send-toggle[aria-expanded='true'] svg { transform: rotate(180deg); }
 .split-send-primary, .split-send-toggle {
   display: inline-flex;
   align-items: center;

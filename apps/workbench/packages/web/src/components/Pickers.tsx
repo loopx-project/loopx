@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type ModelOption } from '../api';
+import { isFastSpeed, type AgentInfo, type Api, type DraftModelPreference, type MemberDefault, type ModelOption } from '../api';
 import { usageSummary, type Usage, type UsageSample } from '../timeline';
 import { usageSampleParts, type UsagePart } from '../loopx/context-usage';
 import { compactTokens, ContextTotals, percentLabel } from './SessionStats';
@@ -85,6 +85,34 @@ export function PermissionPicker({ modes, value, onChange, canAsk, openSignal, q
       )}
     </Popover>
   );
+}
+
+/** The model and thinking effort for one instance's members: a quiet mark until something is chosen. */
+export function MemberModel({ agent, models, value, permission, part, onNeed, onChange, onPermission }: {
+  agent: AgentInfo; models: ModelOption[]; value: MemberDefault; onNeed: (agent: string, refresh?: boolean) => void; onChange: (value: MemberDefault) => void;
+  /** The level in force, and how to change it; left out where the agent has no levels. */
+  permission?: string; onPermission?: (mode: string) => void;
+  /** One half only, drawn as the composer's own control rather than a quiet line: a member's box sits like the lead's. */
+  part?: 'permission' | 'model';
+}) {
+  useEffect(() => { if (part !== 'permission') onNeed(agent.id); }, [agent.id]); // eslint-disable-line react-hooks/exhaustive-deps
+  const efforts = agent.capabilities.effortLevels ?? [];
+  const quiet = part ? undefined : agent.label;
+  return (<>
+    {part !== 'model' && permission && onPermission && <PermissionPicker quietFor={quiet} modes={agent.capabilities.permissionModes} value={permission} canAsk={agent.capabilities.approvals ?? true} onChange={onPermission} />}
+    {part !== 'permission' && <ModelPicker
+      quietFor={quiet}
+      catalog={agent.capabilities.modelCatalog}
+      models={models}
+      model={value.model}
+      efforts={efforts}
+      effort={value.effort}
+      onOpen={() => onNeed(agent.id, true)}
+      // An effort the newly picked model does not take goes back to the default with it.
+      onModel={(model) => onChange({ ...value, model, effort: value.effort && effortsForModel(models, model, efforts).includes(value.effort) ? value.effort : null })}
+      onEffort={(effort) => onChange({ ...value, effort })}
+    />}
+  </>);
 }
 
 interface ModelProps {

@@ -345,6 +345,20 @@ export function loopDefault(data: LoopSettings) {
     revision: data.revision, codexOnly: !!stored && stored.all_supported_executors !== true };
 }
 
+export async function fetchJoinOptions(token: string, goalId: string, signal: AbortSignal, hostId: string | null) {
+  const result = await call<{ joinGoalId?: string; workspace?: string; agents: GoalAgentCapability[] }>(
+    token, `/api/loopx/capabilities?joinGoalId=${encodeURIComponent(goalId)}`, undefined, signal, hostId);
+  // Older hosts ignore the query. Keep their original join without offering unscoped overrides.
+  if (result.joinGoalId === undefined && result.workspace === undefined && Array.isArray(result.agents)) return { agents: [] };
+  if (result.joinGoalId !== goalId || typeof result.workspace !== 'string' || !result.workspace.trim()
+      || !result.agents.every(cap => cap.permissions.filter(p => p.isDefault === true).length === 1
+        && cap.permissions.every(p => typeof p.available === 'boolean' && typeof p.isDefault === 'boolean'
+          && (p.id === 'workspace_auto' || p.id === 'read_only' || (p.id === 'full_access' && !p.isDefault))))) {
+    throw new Error(t('loopx.goal.stateUnavailable'));
+  }
+  return { agents: result.agents, workspace: result.workspace };
+}
+
 export async function fetchGoalCapabilities(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
   const { agents, localOwner } = await call<{ agents: GoalAgentCapability[]; localOwner?: boolean }>(
     token, '/api/loopx/capabilities', undefined, signal, hostId);
