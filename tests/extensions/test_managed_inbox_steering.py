@@ -192,6 +192,43 @@ def test_turn_start_hook_observes_local_pending_messages_when_sync_disabled(
     assert "lark-inbox drain" in observed_dispatch["required_reads"][0]["command"]
 
 
+def test_mention_selection_sends_only_bounded_facts_and_validates_the_complete_result(monkeypatch):
+    import pytest
+
+    call = steering.invoke_ts_module_export
+    batches = []
+
+    def record(module, name, payload):
+        batches.append(len(payload["rows"]))
+        assert "sensitive" not in json.dumps(payload)
+        assert len(json.dumps(payload).encode()) < 900_000
+        return call(module, name, payload)
+
+    monkeypatch.setattr(steering, "invoke_ts_module_export", record)
+    base = dict(sender_type="user", content="sensitive text", route_key="sensitive_route",
+                message_id="om_sensitive", addressed_to_bot=True, target_mention_count=1,
+                live_mention_received_at_ms=1234)
+    skipped = [dict(base, **changes) for changes in (
+        {"sender_type": "app"}, {"historical_context_only": True}, {"bot_loop_guarded": True},
+        {"worker_co_addressed": True}, {"route_key": "elsewhere"}, {"message_id": ""},
+        {"addressed_to_bot": False, "reply_to_bot": True, "reply_context_verified": False},
+    )]
+    old = dict(base, live_mention_received_at_ms=1000)
+    image = dict(base, content="", attachment_count=1)
+    reply = dict(base, addressed_to_bot=False, target_mention_count=0, reply_context_verified=True, reply_to_bot=True)
+    rows = [*skipped, old, image, reply, base]
+    assert steering._mention_candidates(rows, "sensitive_route") == [old, image, reply, base]
+    assert steering._mention_candidates(rows, "sensitive_route", live=(1000, 1234)) == [reply, base]
+    assert len(batches) == 2
+    batches.clear()
+    assert steering._mention_candidates([old] * 17000 + [base], "sensitive_route", live=(1000, 1234)) == [base]
+    assert sum(batches) == 17001 and 1 < len(batches) < 6
+    for invalid in ([True], [True, 1], [True, False, False], None):
+        monkeypatch.setattr(steering, "invoke_ts_module_export", lambda *_: invalid)
+        with pytest.raises(ValueError, match="mention"):
+            steering._mention_candidates([old, base], "sensitive_route")
+
+
 def test_deliver_idle_mention_converts_bound_mention_and_skips_already_steered(
     tmp_path: Path, monkeypatch
 ):

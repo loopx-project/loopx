@@ -577,6 +577,11 @@ def test_running_grant_change_revisits_pending_mention_without_new_inbox_file(tm
     row["approved_message_ids"].append(mid)
     policy.write_text(json.dumps(state))
     assert directory.stat().st_mtime_ns == stamp
+    with monkeypatch.context() as context:
+        context.setattr(steering, "invoke_ts_module_export", lambda *_: [1])
+        poll()
+        svc.admit.assert_not_called()
+    # A malformed selection cannot mark this unchanged directory as complete.
     poll()
     svc.store.turn_for_client.assert_called_once_with("sid", steering._mention_ingress_id(route, mid))
     poll()
@@ -709,6 +714,13 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
     assert steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE) is None
     assert not submitted
     ack.unlink()
+
+    # None would let the idle pump clear reply preemption and take unrelated work.
+    with monkeypatch.context() as context:
+        context.setattr(steering, "invoke_ts_module_export", lambda *_: [1])
+        with pytest.raises(ValueError, match="mention"):
+            steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE)
+        assert not submitted
 
     # A grant withdrawn after route lookup must still block the actual message.
     policy = joined_chat_policy_store_path(project, ".loopx/inbox/joined-chats")
@@ -943,6 +955,24 @@ def test_idle_dispatch_approve_once_selects_only_explicitly_approved_ambient_mes
     monkeypatch.setattr(steering, "emit_received_feedback", lambda **_kw: {"ok": True})
     monkeypatch.setattr(steering, "emit_processing_feedback", lambda **_kw: {"ok": True})
 
+    # Revoke after selection. Even full participation cannot turn unapproved
+    # ambient messages into an idle trigger. A malformed string grants nothing.
+    granted = store_path.read_text()
+    select = steering._mention_candidates
+    for revoked in ([], "om_once_keep0001"):
+        def revoke_after_selection(*args, **kwargs):
+            selected = select(*args, **kwargs)
+            assert [item["message_id"] for item in selected] == ["om_once_keep0001"]
+            state = json.loads(granted)
+            state["chats"][chat_id].update(speak_policy="full_participant", approved_message_ids=revoked)
+            store_path.write_text(json.dumps(state))
+            return selected
+
+        with monkeypatch.context() as context:
+            context.setattr(steering, "_mention_candidates", revoke_after_selection)
+            assert steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE) is None
+            assert not submitted and store_path.read_text() != granted
+        store_path.write_text(granted)
     delivered = steering.deliver_idle_mention(_StubService(), actor, JOINED_CHAT_WILDCARD_ROUTE)
     assert delivered is not None and len(submitted) == 1
     assert "om_once_keep0001" in submitted[0]["prompt"]

@@ -142,6 +142,29 @@ export function projectRoutedInboxUrgency({ configured, joined, deferMaterial }:
   };
 }
 
+// Local positions only. A one-shot grant can nominate an ambient message
+// for idle delivery. The provider must still recheck authority at dispatch.
+type MentionFacts = readonly [
+  human: boolean | null, contextOnly: boolean, addressed: boolean, singleTarget: boolean,
+  verified: boolean, reply: boolean, hasText: boolean, attachments: boolean,
+  receivedMs: number | null, approved: boolean,
+];
+
+export function selectManagedMentions({ rows, live }: {
+  rows: readonly MentionFacts[];
+  live: readonly [startedMs: number, nowMs: number] | null;
+}): boolean[] {
+  return rows.map(([human, context, addressed, single, verified, reply, text, attachments, stamp, approved]) => {
+    // Legacy captures can predate sender_type. They are never live steering.
+    if (context !== false || !(human === true || (human === null && live === null))) return false;
+    const verifiedReply = verified === true && reply === true;
+    if (live === null) return addressed === true || verifiedReply || approved === true;
+    return text === true && attachments === false
+      && (verifiedReply || (addressed === true && single === true))
+      && stamp !== null && Number.isSafeInteger(stamp) && live[0] < stamp && stamp <= live[1];
+  });
+}
+
 // Scheduling hints only. The worker still verifies the original journal,
 // source and provider state before sending or admitting recovery.
 type PrivateReceipt = readonly [

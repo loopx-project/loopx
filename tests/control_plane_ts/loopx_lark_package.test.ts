@@ -12,7 +12,7 @@ import {
   maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -667,4 +667,27 @@ test("material recovery distinguishes pending work, partial evidence and verifie
     { receipt_kind: "reply", acknowledged: true },
     null,
   ]);
+});
+
+test("managed mentions distinguish live steering, delayed replies and one-shot ambient grants", () => {
+  const rows = [
+    [true, false, true, true, false, false, true, false, 101, false], // provider mention
+    [true, false, true, false, false, false, true, false, 101, false], // legacy text
+    [true, false, false, false, true, true, true, false, 102, false], // verified reply
+    [true, false, false, false, true, false, true, false, 102, false],
+    [true, false, false, false, false, false, true, false, null, true], // approved ambient
+    [true, true, true, true, false, false, true, false, 102, true], // context only
+    [false, false, true, true, false, false, true, false, 102, true], // non-human
+    [true, false, true, true, false, false, true, false, 100, false],
+    [true, false, true, true, false, false, true, false, 103, false],
+    [true, false, true, true, false, false, false, true, 102, false],
+  ] as const;
+  assert.deepEqual(selectManagedMentions({rows, live: null}),
+    [true, true, true, false, true, false, false, true, true, true]);
+  assert.deepEqual(selectManagedMentions({rows, live: [100, 102]}),
+    [true, false, true, false, false, false, false, false, false, false]);
+  assert.deepEqual(selectManagedMentions({rows, live: [102, 100]}), rows.map(() => false));
+  const legacy = [[null, false, true, true, false, false, true, false, 101, false]] as const;
+  assert.deepEqual(selectManagedMentions({rows: legacy, live: null}), [true]);
+  assert.deepEqual(selectManagedMentions({rows: legacy, live: [100, 102]}), [false]);
 });

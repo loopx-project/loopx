@@ -30,6 +30,7 @@ from ...chat.store import session_live_steering_supported
 from ...cli_commands.lark_inbox import _resolve_lark_activation
 from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
 from ...file_lock import exclusive_file_lock
+from ..ts_runtime import TsExtensionInvocationError, TsExtensionRuntimeUnavailableError, invoke_ts_module_export
 from . import goal_inbox_config
 from .conversation_interaction import (
     authorized_continuation_reply_routes,
@@ -41,6 +42,7 @@ from .conversation_interaction import (
     steering_feedback_finalizes_reactions,
 )
 from .event_inbox import (
+    _context_only,
     acknowledge_lark_event_inbox,
     inspect_loaded_inbox,
     is_lark_event_inbox_processed,
@@ -210,49 +212,40 @@ def _can_retry_timed_out_idle_mention(
     return True
 
 
-def _live_mention(
-    item: Mapping[str, Any],
-    route: str,
-    started: datetime,
-    now: datetime,
-) -> bool:
-    addressed = (
-        (item.get("addressed_to_bot") is True and item.get("target_mention_count") == 1)
-        or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
-    )
-    if (
-        item.get("route_key", "default") != route
-        or item.get("sender_type") != "user"
-        or item.get("historical_context_only")
-        or item.get("worker_co_addressed")
-        or item.get("bot_loop_guarded")
-        or item.get("attachment_count")
-        or not addressed
-        or not item.get("content")
-        or not item.get("message_id")
-    ):
-        return False
-    stamp = item.get("live_mention_received_at_ms")
-    return (
-        type(stamp) is int
-        and started.timestamp() * 1000 < stamp <= now.timestamp() * 1000
-    )
-
-
-def _idle_mention(item: Mapping[str, Any], route: str) -> bool:
-    if (
-        item.get("route_key", "default") != route
-        or item.get("historical_context_only")
-        or item.get("worker_co_addressed")
-        or item.get("bot_loop_guarded")
-        or item.get("sender_type", "user") != "user"
-        or not item.get("message_id")
-    ):
-        return False
-    return bool(
-        item.get("addressed_to_bot") is True
-        or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
-    )
+def _mention_candidates(
+    rows: Sequence[Mapping[str, Any]], route: str, *,
+    live: tuple[float, float] | None = None, approved: tuple[str, ...] = (),
+) -> list[Mapping[str, Any]]:
+    """Keep provider identities, route membership and message bodies on the host."""
+    selected = []
+    approved_ids = set(approved)
+    default = route if live is None and is_joined_chat_route_key(route) else "default"
+    # Stay below the extension host's 1 MB limit even for an unbounded inbox.
+    for start in range(0, len(rows), 8192):
+        items = [
+            row for row in rows[start:start + 8192]
+            if row.get("message_id") and row.get("route_key", default) == route
+        ]
+        if not items:
+            continue
+        facts = []
+        for row in items:
+            stamp = row.get("live_mention_received_at_ms") if live else None
+            facts.append((
+                row["sender_type"] == "user" if "sender_type" in row else None, _context_only(row),
+                row.get("addressed_to_bot") is True, row.get("target_mention_count") == 1,
+                row.get("reply_context_verified") is True, row.get("reply_to_bot") is True,
+                bool(row.get("content")), bool(row.get("attachment_count")),
+                stamp if type(stamp) is int and 0 < stamp < 2**53 else None,
+                row["message_id"] in approved_ids,
+            ))
+        choices = invoke_ts_module_export(
+            "packages/loopx-lark/src/inbox-page.ts", "selectManagedMentions", {"rows": facts, "live": live},
+        )
+        if not isinstance(choices, list) or len(choices) != len(items) or any(type(v) is not bool for v in choices):
+            raise ValueError("invalid managed mention selection")
+        selected.extend(row for row, chosen in zip(items, choices, strict=True) if chosen)
+    return selected
 
 
 def _agent_scoped_inbox(goal: Mapping[str, Any], agent_id: str) -> bool:
@@ -740,15 +733,16 @@ def steer_running_inbox(
         # collector page must not crowd a new mention out of the public drain limit.
         _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
         try:
-            rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
-        except (OSError, ValueError):
+            rows = _mention_candidates(
+                inspect_loaded_inbox(source_cfg, limit=0)["items"], route,
+                live=(started.timestamp() * 1000, now.timestamp() * 1000),
+            )
+        except (OSError, ValueError, TsExtensionInvocationError, TsExtensionRuntimeUnavailableError):
             # Repairing an ACK in place need not change the directory mtime.
             complete = False
             continue
         agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
         for item in rows:
-            if not _live_mention(item, route, started, now):
-                continue
             if is_joined_chat_route_key(route) and not is_dynamic_joined_inbox_outbound_allowed(
                 source_cfg, source_event=item, source_message_id=str(item.get("message_id") or "")
             ):
@@ -1002,19 +996,17 @@ def _deliver_idle_route(
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
     is_dynamic = is_joined_chat_route_key(route)
     try:
-        rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
+        pending = inspect_loaded_inbox(source_cfg, limit=0)["items"]
     except (OSError, ValueError):
         return None
+    # Let the idle pump record a selector failure and retry. Returning None
+    # would let it clear reply preemption as if the mention had been handled.
+    rows = _mention_candidates(pending, route, approved=target.grant_key[1] if target.grant_key else ())
     agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
     for item in rows:
         message_id = str(item.get("message_id") or "")
-        if is_dynamic:
-            if not message_id or not is_joined_inbox_message_idle_eligible(
-                source_cfg, item, route=route
-            ):
-                continue
-        elif not _idle_mention(item, route):
+        if is_dynamic and not is_joined_inbox_message_idle_eligible(source_cfg, item, route=route):
             continue
         ingress = _mention_ingress_id(route, message_id)
         existing_turn = service.store.turn_for_client(sid, ingress)

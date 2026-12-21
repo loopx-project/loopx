@@ -942,6 +942,7 @@ def is_joined_chat_reply_authorized(
     chat_id: str,
     message_id: str | None = None,
     is_mention: bool = False,
+    require_message_grant: bool = False,
 ) -> bool:
     """Fail-closed authorization check before replying or steering on a joined chat."""
     cid = _validate_chat_id(chat_id)
@@ -953,10 +954,12 @@ def is_joined_chat_reply_authorized(
     policy = str(row.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
     if policy == SPEAK_POLICY_READ_ONLY_ALERT:
         return False
-    if policy == SPEAK_POLICY_FULL_PARTICIPANT:
+    approved = row.get("approved_message_ids")
+    if mid and isinstance(approved, list) and mid in approved:
         return True
-    approved_ids = set(str(x) for x in (row.get("approved_message_ids") or []) if isinstance(x, str))
-    if mid and mid in approved_ids:
+    if require_message_grant:
+        return False
+    if policy == SPEAK_POLICY_FULL_PARTICIPANT:
         return True
     if policy == SPEAK_POLICY_REPLY_ON_MENTION:
         return bool(is_mention)
@@ -1195,21 +1198,14 @@ def is_joined_inbox_message_idle_eligible(
     policy_store = inbox_path.parent / "joined-chat-speak-policy.json"
     if not policy_store.is_file():
         return False
-    state = _load_store(policy_store)
-    row = state["chats"].get(chat_id)
-    if not isinstance(row, Mapping):
-        return False
-    approved_ids = {
-        str(m) for m in (row.get("approved_message_ids") or []) if isinstance(m, str) and m
-    }
-    is_addressed = bool(
-        item.get("addressed_to_bot") is True
-        or (item.get("reply_context_verified") is True and item.get("reply_to_bot") is True)
+    # One fresh policy read. Full participation alone cannot wake ambient
+    # chatter, even if an earlier snapshot contained a now-revoked approval.
+    addressed = item.get("addressed_to_bot") is True or (
+        item.get("reply_context_verified") is True and item.get("reply_to_bot") is True
     )
-    if not is_addressed and mid not in approved_ids:
-        return False
-    return is_dynamic_joined_inbox_outbound_allowed(
-        inbox_cfg, source_event=item, source_message_id=mid
+    return is_joined_chat_reply_authorized(
+        policy_store, chat_id=chat_id, message_id=mid,
+        is_mention=addressed, require_message_grant=not addressed,
     )
 
 
