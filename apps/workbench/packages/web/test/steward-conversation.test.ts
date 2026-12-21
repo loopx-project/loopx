@@ -3295,3 +3295,58 @@ test('explicit executor override (user_explicit with observed !== configured) su
   assert.deepEqual(opens, [{ context_kind: 'manager' }]);
   assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
 });
+
+test('explicit executor override (user_explicit with configured_endpoint null) survives subsequent default changes on reload', async ctx => {
+  const bus = eventBus();
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    bus.restore();
+  });
+  const opens: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/api/chat/machine-configuration')) {
+      return json({ revision: 'r3', machine_configuration: { namespaces: {
+        steward_executor: {
+          schema_version: 'steward_executor_machine_defaults_v1',
+          executor_endpoint: 'dsh', executor_model: 'deepseek-v4-flash', executor_reasoning_effort: 'high',
+        },
+      } } });
+    }
+    if (path.endsWith('/api/chat/sessions') && init?.method === 'POST') {
+      opens.push(body);
+      return json({ session_id: body.agent_id === 'dsh' ? 'sess-dsh' : 'sess-codex' });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-codex')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-codex', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'codex', executor_endpoint_id: 'codex',
+        agent_model_id: 'gpt-5.4', agent_reasoning_effort: 'high',
+        manager_executor_allocation: {
+          schema_version: 'manager_executor_allocation_v0',
+          executor_endpoint: 'codex',
+          configured_endpoint: null,
+          allocation_reason: 'user_explicit',
+        },
+      } });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-dsh')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-dsh', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'dsh', executor_endpoint_id: 'dsh',
+        agent_model_id: 'deepseek-v4-flash', agent_reasoning_effort: 'high',
+      } });
+    }
+    return json({ adapters: [] });
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 8; i++) await tick();
+  });
+  assert.deepEqual(opens, [{ context_kind: 'manager' }]);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
+});

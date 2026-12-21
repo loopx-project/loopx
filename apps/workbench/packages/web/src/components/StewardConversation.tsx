@@ -714,7 +714,6 @@ export function StewardConversation({
     const observedEndpoint = opened.modelSettings?.observed.endpoint;
     if (!allocation || !observedEndpoint) return;
     if (allocation.allocationReason === 'user_explicit'
-        && allocation.configuredEndpoint
         && observedEndpoint !== allocation.configuredEndpoint) {
       return;
     }
