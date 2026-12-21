@@ -29,6 +29,27 @@ from .goal_channel_projection_contracts import (
 _RUN_RENDERED_FIELDS: frozenset[str] = frozenset(
     {"generated_at", "classification", "health_check", "recommended_action"}
 )
+_STATUS_ITEM_RENDERED_FIELDS: frozenset[str] = frozenset(
+    {"display_name", "domain", "recommended_action", "status", "waiting_on"}
+)
+_PROJECT_ASSET_RENDERED_FIELDS: frozenset[str] = frozenset(
+    {
+        "active_state_updated_at",
+        "display_name",
+        "next_action",
+        "open_gates",
+        "quota",
+        "state_updated_at",
+        "status_generated_at",
+    }
+)
+_TODO_CANDIDATE_KEYS: tuple[str, ...] = (
+    "first_open_items",
+    "first_executable_items",
+    "open_items",
+    "backlog_items",
+    "items",
+)
 _MAX_SCALAR_BYTES = 4096
 _MAX_RENDERED_TEXT_CHARS = 512
 _MAX_INLINE_CONTAINER_NODES = 64
@@ -200,6 +221,69 @@ def _project_run_history_goal(
     return projected
 
 
+def _summarize_raw_only_value(value: object) -> object:
+    if isinstance(value, str):
+        return "/private/" if _private_value(value) else ""
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, Mapping):
+        summary: dict[str, object] = {}
+        _record_raw_summary(value, summary)
+        return summary
+    if isinstance(value, (list, tuple)):
+        summary = {}
+        has_private = _record_raw_summary(value, summary)
+        if summary:
+            return [summary]
+        return ["/private/"] if has_private else []
+    return "/private/" if _private_value(str(value)) else ""
+
+
+def _project_channel_todo_summary(summary: Mapping[str, object]) -> dict[str, object]:
+    winner: str | None = None
+    for candidate_key in _TODO_CANDIDATE_KEYS:
+        raw_val = summary.get(candidate_key)
+        if isinstance(raw_val, list) and len(raw_val) > 0:
+            winner = candidate_key
+            break
+    projected: dict[str, object] = {}
+    for key, value in summary.items():
+        key_str = str(key)
+        if key_str == winner:
+            projected[key_str] = _plain_json(value)
+        elif key_str in _TODO_CANDIDATE_KEYS and isinstance(value, list) and len(value) == 0:
+            projected[key_str] = []
+        else:
+            projected[key_str] = _summarize_raw_only_value(value)
+    return projected
+
+
+def _slice_project_asset_for_wire(project_asset: Mapping[str, object]) -> dict[str, object]:
+    projected: dict[str, object] = {}
+    for key, value in project_asset.items():
+        key_str = str(key)
+        if key_str in _PROJECT_ASSET_RENDERED_FIELDS:
+            projected[key_str] = _plain_json(value)
+        elif key_str in {"agent_todos", "user_todos"} and isinstance(value, Mapping):
+            projected[key_str] = _project_channel_todo_summary(value)
+        else:
+            projected[key_str] = _summarize_raw_only_value(value)
+    return projected
+
+
+def _project_status_item(status_item: Mapping[str, object]) -> dict[str, object]:
+    projected: dict[str, object] = {}
+    for key, value in status_item.items():
+        key_str = str(key)
+        if key_str in _STATUS_ITEM_RENDERED_FIELDS:
+            projected[key_str] = _compact_rendered_value(value)
+        elif key_str == "project_asset" and isinstance(value, Mapping):
+            projected[key_str] = _slice_project_asset_for_wire(value)
+        else:
+            projected[key_str] = _summarize_raw_only_value(value)
+    return projected
+
+
 def _call_policy(operation: str, **params: object) -> object:
     response = effect_runtime_result(
         "goals.goal_channel_projection.policy",
@@ -343,7 +427,7 @@ def build_goal_channel_projection(
         _call_policy(
             "build_goal_channel_projection",
             goal_id=str(goal_id),
-            status_item=_mapping_or_empty(status_item),
+            status_item=_project_status_item(_mapping_or_empty(status_item)),
             status_payload=_mapping_or_empty(status_payload),
             quota_payload=_mapping_or_empty(quota_payload),
             run_history_goal=_project_run_history_goal(_mapping_or_empty(run_history_goal)),
