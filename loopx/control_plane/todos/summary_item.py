@@ -212,6 +212,13 @@ TODO_PLANNING_SOURCE_KEYS = (
     "blocker_items",
     "monitor_open_items",
 )
+_TODO_DISPLAY_VIEW_SOURCE_KEYS = tuple(
+    dict.fromkeys((*TODO_SUMMARY_SOURCE_KEYS, *TODO_PLANNING_SOURCE_KEYS))
+)
+
+
+def _slice_source_for_keys(value: dict[str, Any], keys: tuple[str, ...]) -> dict[str, Any]:
+    return {key: value[key] for key in keys if key in value}
 
 
 def todo_text_content_revision(value: Any) -> str | None:
@@ -269,13 +276,23 @@ def todo_summary_source_items(value: dict[str, Any]) -> list[dict[str, Any]]:
 
     if not any(value.get(key) for key in TODO_SUMMARY_SOURCE_KEYS):
         return []
-    return _project({"source": todo_read_source(value), "handoff_gates": todo_summary_handoff_gates(value)})
+    return _project(
+        {
+            "source": todo_read_source(_slice_source_for_keys(value, TODO_SUMMARY_SOURCE_KEYS)),
+            "handoff_gates": todo_summary_handoff_gates(value),
+        }
+    )
 
 
 def todo_planning_source_items(value: dict[str, Any], *, include_terminal: bool = False) -> list[dict[str, Any]]:
     if not any(value.get(key) for key in TODO_PLANNING_SOURCE_KEYS):
         return []
-    return _project({"source": todo_read_source(value), "include_terminal": include_terminal})
+    return _project(
+        {
+            "source": todo_read_source(_slice_source_for_keys(value, TODO_PLANNING_SOURCE_KEYS)),
+            "include_terminal": include_terminal,
+        }
+    )
 
 
 def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -288,7 +305,8 @@ def todo_source_display_views(value: dict[str, Any]) -> dict[str, list[dict[str,
     if not has_summary and not has_planning:
         return {"summary": [], "planning": [], "terminal": []}
     request = {"summary_display_views": {
-        "source": todo_read_source(value), "handoff_gates": todo_summary_handoff_gates(value),
+        "source": todo_read_source(_slice_source_for_keys(value, _TODO_DISPLAY_VIEW_SOURCE_KEYS)),
+        "handoff_gates": todo_summary_handoff_gates(value),
     }}
     # This bounds the opt-in batch input; it does not predict response size or
     # promise inline transport. Large sources retain the existing view limits.
