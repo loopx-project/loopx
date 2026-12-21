@@ -254,7 +254,7 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
   // UTF-8 hashing must refuse unpaired surrogates rather than hash replacement bytes.
   if (/[\uD800-\uDFFF]/u.test(text)) fail("invalid reply text encoding");
   return {key, value: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
-    "decision", "result_key", "previous_result_key", "update_id", "attachments", "request_revision",
+    "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output", "request_revision",
     "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
   text_chars: [...text].length, text_sha256: createHash("sha256").update(text).digest("hex")};
 }
@@ -267,7 +267,8 @@ function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonO
   const conclusion = reads?.diskFiles !== undefined && !keys.includes("conclusion")
     ? {state: "absent"}
     : observe(join(folder, "conclusion.json"));
-  const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
+  const observation: JsonObject = {request: Object.fromEntries([
+    "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "source_kind", "source_agent_id"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
   route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
   decision, conclusion};
@@ -507,7 +508,7 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
       ? (reads?.decision ?? observe(join(root, "decisions", String(row.request_id) + ".json"))) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
       decision: reply.decision, update_id: reply.update_id, attachments: reply.attachments,
-      remaining_work: reply.remaining_work,
+      remaining_work: reply.remaining_work, checked_output: reply.checked_output,
       request_revision: reply.request_revision, legacy_assessment: legacy.value, results});
     return (reply.result_key ?? reply.phase) === key ? inspected : null;
   } catch (error) { if (!recordFailure(error)) throw error; return null; }
@@ -614,6 +615,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
           brief: inspected.request_brief ?? row.brief,
           ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
             current_request_revision: inspected.current_request_revision} : {}),
+          ...(reply.checked_output ? {checked_output: reply.checked_output} : {}),
           text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
           decision: reply.decision, created_at: reply.created_at});
         if (items.length > 20) break;
