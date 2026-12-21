@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { parseManagerHistory } from '../src/loopx/manager.js';
 import { readOriginalHistory } from '../src/loopx/original-conversations.js';
 
@@ -149,7 +150,7 @@ test('mixed paste stays in the draft when inverted to steer-first, while default
   await act(async () => ui.unmount());
 });
 
-test('image-only steering pins an uncertain retry to the original turn across reloads', async ctx => {
+for (const native of [true, false]) test(`image-only steering ${native ? 'with' : 'without'} SubtleCrypto pins the same SHA-256 retry across reloads`, async ctx => {
   const { React, act, create, OriginalConversationComposer, store } = await renderImages(ctx);
   const sent: Array<{ url: string; body: Record<string, unknown> }> = [];
   ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
@@ -185,6 +186,8 @@ test('image-only steering pins an uncertain retry to the original turn across re
       else await ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
     });
   };
+  // Plain HTTP has getRandomValues, but no SubtleCrypto.
+  if (!native) ctx.mock.getter(crypto, 'subtle', () => undefined);
   await open('first', false);
   assert.equal(ui.root.findAllByType('input').length, 0);
   await close();
@@ -196,7 +199,9 @@ test('image-only steering pins an uncertain retry to the original turn across re
   assert.deepEqual(sent[0]!.body.attachments, [image]);
   assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 1);
   assert.equal(store.size, 1);
-  assert.ok(!Array.from(store.values())[0]!.includes('data:image'));
+  const saved = Array.from(store.values())[0]!;
+  assert.ok(!saved.includes('data:image'));
+  assert.equal(JSON.parse(saved).imageKey, createHash('sha256').update(JSON.stringify([image])).digest('hex'));
   await close();
   await open('next');
   await steerNow();
