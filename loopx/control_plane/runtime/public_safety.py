@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from typing import Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Optional
 
 # Refs #5136: the text-shape definitions live in one owner now
 # (loopx/public_safe_text.py). This module consumes them for recursive payload
@@ -12,13 +12,48 @@ from typing import Any, Callable, Optional
 # module are unchanged.
 from ...public_safe_text import (
     IDENTITY_TOKEN_PATTERN as LOOPX_COMMAND_RECORD_GOAL_ID_PATTERN,
-    LOCAL_PATH_SURFACE_PATTERN as LOCAL_PATH_SURFACE_PATTERN,
-    PUBLIC_SAFE_LOCAL_PATH_PATTERNS as PUBLIC_SAFE_LOCAL_PATH_PATTERNS,
-    REMOTE_LOCATION_SURFACE_PATTERN as REMOTE_LOCATION_SURFACE_PATTERN,
-    SECRET_LIKE_SURFACE_PATTERN as SECRET_LIKE_SURFACE_PATTERN,
     find_public_safe_local_path as find_public_safe_local_path,
     mask_http_url_paths as mask_http_url_paths,
 )
+
+if TYPE_CHECKING:
+    from ...public_safe_text import (
+        LOCAL_PATH_SURFACE_PATTERN as LOCAL_PATH_SURFACE_PATTERN,
+        PUBLIC_SAFE_LOCAL_PATH_PATTERNS as PUBLIC_SAFE_LOCAL_PATH_PATTERNS,
+        REMOTE_LOCATION_SURFACE_PATTERN as REMOTE_LOCATION_SURFACE_PATTERN,
+        SECRET_LIKE_SURFACE_PATTERN as SECRET_LIKE_SURFACE_PATTERN,
+    )
+
+_LAZY_PUBLIC_SAFE_TEXT_EXPORTS = frozenset(
+    {
+        "LOCAL_PATH_SURFACE_PATTERN",
+        "PUBLIC_SAFE_LOCAL_PATH_PATTERNS",
+        "REMOTE_LOCATION_SURFACE_PATTERN",
+        "SECRET_LIKE_SURFACE_PATTERN",
+    }
+)
+_DEFAULT_PATTERN = object()
+
+
+def _lazy_pattern(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    from ... import public_safe_text
+
+    value = getattr(public_safe_text, name)
+    module_globals[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_PUBLIC_SAFE_TEXT_EXPORTS:
+        return _lazy_pattern(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_PUBLIC_SAFE_TEXT_EXPORTS))
 
 NormalizeText = Callable[..., str]
 CompactText = Callable[..., Optional[str]]
@@ -103,7 +138,7 @@ def validate_public_safe_value(
             key_text = key
             if find_public_safe_local_path(
                 key_text
-            ) or SECRET_LIKE_SURFACE_PATTERN.search(key_text):
+            ) or _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN").search(key_text):
                 raise ValueError(f"{path} contains an unsafe field name")
             normalized_key = normalize_public_safe_field_name(key_text)
             flattened_key = normalized_key.replace("_", "")
@@ -126,11 +161,11 @@ def validate_public_safe_value(
         # Preserve the existing diagnostic for the historical absolute shapes.
         kind = (
             "an absolute local path"
-            if LOCAL_PATH_SURFACE_PATTERN.search(value)
+            if _lazy_pattern("LOCAL_PATH_SURFACE_PATTERN").search(value)
             else "a local path"
         )
         raise ValueError(f"{path} contains {kind}")
-    if SECRET_LIKE_SURFACE_PATTERN.search(value):
+    if _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN").search(value):
         raise ValueError(f"{path} contains a credential-like value")
 
 
@@ -139,16 +174,21 @@ def public_safe_compact_text(
     *,
     limit: int = 220,
     normalize_text: NormalizeText | None = None,
-    local_path_surface_pattern: Any = LOCAL_PATH_SURFACE_PATTERN,
-    secret_like_surface_pattern: Any = SECRET_LIKE_SURFACE_PATTERN,
+    local_path_surface_pattern: Any = _DEFAULT_PATTERN,
+    secret_like_surface_pattern: Any = _DEFAULT_PATTERN,
 ) -> str | None:
     normalize = normalize_text or compact_text
     text = normalize(str(value or ""), limit=limit)
     if not text:
         return None
+    default_local_pattern = _lazy_pattern("LOCAL_PATH_SURFACE_PATTERN")
+    if local_path_surface_pattern is _DEFAULT_PATTERN:
+        local_path_surface_pattern = default_local_pattern
+    if secret_like_surface_pattern is _DEFAULT_PATTERN:
+        secret_like_surface_pattern = _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN")
     local_path_text = (
         mask_http_url_paths(text)
-        if local_path_surface_pattern is LOCAL_PATH_SURFACE_PATTERN
+        if local_path_surface_pattern is default_local_pattern
         else text
     )
     if local_path_surface_pattern.search(
