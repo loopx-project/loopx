@@ -41,6 +41,18 @@ function activeSelection(target: OriginalConversation): { model: string; effort:
   return { model, effort, pending: modelPending || effortPending };
 }
 
+function targetSelectionKey(target: OriginalConversation): string {
+  return `${target.sessionId}\0${target.updatedAt ?? ''}\0${target.modelId ?? ''}\0${target.requestedModelId ?? ''}\0${target.effort ?? ''}\0${target.requestedEffort ?? ''}`;
+}
+
+interface PendingModelSelection {
+  model: string;
+  effort: string | null;
+  pending?: boolean;
+  confirmed: boolean;
+  forTargetKey: string;
+}
+
 export interface ManagedModelPickerProps {
   target: OriginalConversation;
   token?: string;
@@ -68,13 +80,92 @@ export function ManagedModelPicker({
 }: ManagedModelPickerProps) {
   const narrow = useIsNarrow();
   const executor = target.executorId || '';
-  const selection = activeSelection(target);
+  const supported = target.modelSettingsSupported === true && Boolean(executor);
+  const targetKey = targetSelectionKey(target);
+  const baseSelection = activeSelection(target);
+
   const [loadedCatalog, setLoadedCatalog] = useState<ManagedModelOption[] | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [overrideSelection, setOverrideSelection] = useState<PendingModelSelection | null>(null);
 
+  const saveRequestRef = useRef<AbortController | null>(null);
+  const leaseActiveRef = useRef(false);
+  const onPendingRef = useRef(onPending);
+  const onReadRef = useRef(onRead);
+  onPendingRef.current = onPending;
+  onReadRef.current = onRead;
+
+  const releaseLease = useCallback(() => {
+    if (!leaseActiveRef.current) return;
+    leaseActiveRef.current = false;
+    onPendingRef.current?.(false);
+  }, []);
+
+  // Only abort an in-flight save on real unmount or session/executor/auth change,
+  // never when the Popover closes.
   useEffect(() => {
     setLoadedCatalog(undefined);
-  }, [target.goalId, target.sessionId, executor, token]);
+    setSaving(false);
+    setSaveError(null);
+    setOverrideSelection(null);
+    return () => {
+      saveRequestRef.current?.abort();
+      saveRequestRef.current = null;
+      releaseLease();
+    };
+  }, [target.goalId, target.sessionId, executor, token, releaseLease]);
+
+  const selection = overrideSelection && (!overrideSelection.confirmed || overrideSelection.forTargetKey === targetKey)
+    ? {
+        model: overrideSelection.model,
+        effort: overrideSelection.effort,
+        pending: overrideSelection.pending ?? baseSelection.pending,
+      }
+    : baseSelection;
+
+  const saveSelection = useCallback((nextModel: string, nextEffort: string | null) => {
+    if (!supported || running || blocked || saveRequestRef.current) return;
+    const capturedTargetKey = targetKey;
+    const controller = new AbortController();
+    saveRequestRef.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    setOverrideSelection({ model: nextModel, effort: nextEffort, confirmed: false, forTargetKey: capturedTargetKey });
+    setSaveError(null);
+    setSaving(true);
+    leaseActiveRef.current = true;
+    onPendingRef.current?.(true);
+    void saveManagedModelSettings(
+      target,
+      { model: nextModel, effort: nextEffort },
+      token ?? '',
+      signal,
+    )
+      .then(updated => {
+        if (controller.signal.aborted) return;
+        const confirmed = activeSelection(updated);
+        setOverrideSelection({
+          model: confirmed.model,
+          effort: confirmed.effort,
+          pending: confirmed.pending,
+          confirmed: true,
+          forTargetKey: capturedTargetKey,
+        });
+        onReadRef.current?.(updated);
+      })
+      .catch(() => {
+        if (controller.signal.aborted) return;
+        setOverrideSelection(null);
+        setSaveError(t('loopx.original.dialSaveFailed'));
+      })
+      .finally(() => {
+        if (saveRequestRef.current === controller) {
+          saveRequestRef.current = null;
+          if (!controller.signal.aborted) setSaving(false);
+          releaseLease();
+        }
+      });
+  }, [supported, running, blocked, target, targetKey, token, releaseLease]);
 
   // Read cached catalog synchronously when available without triggering discovery on mount.
   const cachedCatalog = executor
@@ -82,10 +173,15 @@ export function ManagedModelPicker({
     : undefined;
   const knownCatalog = loadedCatalog !== undefined ? loadedCatalog : cachedCatalog;
   const knownModel = knownCatalog?.find(item => item.id === selection.model);
+  const knownNoEffort = Boolean(knownModel && knownModel.efforts.length === 0);
   const displayModelName = knownModel?.label || selection.model || executor || t('statusPanel.model');
-  const gaugeLevel = managedEffortGaugeLevel(selection.effort, knownModel?.efforts);
+  const gaugeLevel = knownNoEffort ? null : managedEffortGaugeLevel(selection.effort, knownModel?.efforts);
 
-  const routeSummary = [executor, displayModelName, selection.effort ? effortLabel(selection.effort) : null]
+  const routeSummary = [
+    executor,
+    displayModelName,
+    !knownNoEffort && selection.effort ? effortLabel(selection.effort) : null,
+  ]
     .filter(Boolean)
     .join(' · ');
   const ariaLabel = routeSummary
@@ -117,10 +213,11 @@ export function ManagedModelPicker({
       token={token ?? ''}
       running={running}
       blocked={blocked}
-      onPending={onPending}
-      onRead={onRead}
+      selection={selection}
+      saving={saving}
+      saveError={saveError}
+      onSave={saveSelection}
       onCatalogLoaded={setLoadedCatalog}
-      onSavingChange={setSaving}
     />}
   </Popover>;
 }
@@ -130,18 +227,24 @@ function ManagedModelPanel({
   token,
   running,
   blocked,
-  onPending,
-  onRead,
+  selection,
+  saving,
+  saveError,
+  onSave,
   onCatalogLoaded,
-  onSavingChange,
-}: Omit<ManagedModelPickerProps, 'token'> & {
+}: {
+  target: OriginalConversation;
   token: string;
+  running: boolean;
+  blocked: boolean;
+  selection: { model: string; effort: string | null; pending: boolean };
+  saving: boolean;
+  saveError: string | null;
+  onSave: (nextModel: string, nextEffort: string | null) => void;
   onCatalogLoaded: (models: ManagedModelOption[] | null) => void;
-  onSavingChange: (saving: boolean) => void;
 }) {
   const executor = target.executorId || '';
   const supported = target.modelSettingsSupported === true && Boolean(executor);
-  const current = activeSelection(target);
 
   const [catalog, setCatalog] = useState<ManagedModelOption[] | null | undefined>(() => {
     if (!supported) return null;
@@ -150,40 +253,17 @@ function ManagedModelPanel({
   const [loadingCatalog, setLoadingCatalog] = useState(false);
   const [catalogFailed, setCatalogFailed] = useState(false);
   const [showModels, setShowModels] = useState(false);
-  const [modelId, setModelId] = useState(current.model);
-  const [effort, setEffort] = useState<string | null>(current.effort);
   const [preview, setPreview] = useState<string | null | undefined>(undefined);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   const catalogRequest = useRef<AbortController | null>(null);
-  const request = useRef<AbortController | null>(null);
-  const leaseActive = useRef(false);
   const mounted = useRef(true);
-  const onPendingRef = useRef(onPending);
-  const onReadRef = useRef(onRead);
   const onCatalogLoadedRef = useRef(onCatalogLoaded);
-  const onSavingChangeRef = useRef(onSavingChange);
-  onPendingRef.current = onPending;
-  onReadRef.current = onRead;
   onCatalogLoadedRef.current = onCatalogLoaded;
-  onSavingChangeRef.current = onSavingChange;
-
-  const releaseLease = useCallback(() => {
-    if (!leaseActive.current) return;
-    leaseActive.current = false;
-    onPendingRef.current?.(false);
-  }, []);
-
-  // Keep local selection aligned with parent updates when no write is in flight.
-  useEffect(() => {
-    if (request.current) return;
-    setModelId(current.model);
-    setEffort(current.effort);
-  }, [target.sessionId, current.model, current.effort]);
 
   const loadCatalog = useCallback((forceRefresh: boolean) => {
     if (!supported) {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
       setCatalog(null);
       setLoadingCatalog(false);
       setCatalogFailed(false);
@@ -225,16 +305,26 @@ function ManagedModelPanel({
 
   useEffect(() => {
     if (!supported) {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
       setCatalog(null);
       setLoadingCatalog(false);
       setCatalogFailed(false);
       return;
     }
-    if (running) return;
+    if (running) {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
+      setLoadingCatalog(false);
+      return;
+    }
     const cached = peekExecutorModelCatalog(target.goalId, executor, token, target.sessionId);
     if (cached !== undefined) {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
       const models = cached ?? [];
       setCatalog(models);
+      setLoadingCatalog(false);
       setCatalogFailed(false);
       onCatalogLoadedRef.current(models);
       return;
@@ -252,79 +342,37 @@ function ManagedModelPanel({
       mounted.current = false;
       catalogRequest.current?.abort();
       catalogRequest.current = null;
-      request.current?.abort();
-      request.current = null;
-      onSavingChangeRef.current(false);
-      releaseLease();
     };
-  }, [releaseLease]);
+  }, []);
 
   const models = catalog ?? [];
-  const selectedModel = models.find(item => item.id === modelId);
+  const selectedModel = models.find(item => item.id === selection.model);
   const levels = selectedModel?.efforts ?? [];
-  const displayModelName = selectedModel?.label || modelId || executor || t('statusPanel.model');
-  const selectedEffort = effort && levels.includes(effort) ? effort : null;
+  const noEffort = Boolean(selectedModel && levels.length === 0);
+  const displayModelName = selectedModel?.label || selection.model || executor || t('statusPanel.model');
+  // Core does not clear effort to null when a model declares discrete levels;
+  // normalize null/unknown values to levels[0] so heading, slider, and no-op agree.
+  const selectedEffort = levels.length > 0
+    ? (selection.effort && levels.includes(selection.effort) ? selection.effort : levels[0]!)
+    : null;
   const shownEffort = preview === undefined ? selectedEffort : preview;
   const locked = !supported || running || blocked || saving;
-
-  async function persist(nextModel: string, nextEffort: string | null) {
-    if (locked || !supported || request.current) return;
-    const prevModel = current.model;
-    const prevEffort = current.effort;
-    const controller = new AbortController();
-    request.current = controller;
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
-    setModelId(nextModel);
-    setEffort(nextEffort);
-    setError(null);
-    setSaving(true);
-    onSavingChangeRef.current(true);
-    leaseActive.current = true;
-    onPendingRef.current?.(true);
-    try {
-      const updated = await saveManagedModelSettings(
-        target,
-        { model: nextModel, effort: nextEffort },
-        token,
-        signal,
-      );
-      if (controller.signal.aborted) return;
-      const confirmed = activeSelection(updated);
-      setModelId(confirmed.model);
-      setEffort(confirmed.effort);
-      onReadRef.current?.(updated);
-    } catch {
-      if (controller.signal.aborted) return;
-      setModelId(prevModel);
-      setEffort(prevEffort);
-      setError(t('loopx.original.dialSaveFailed'));
-    } finally {
-      if (request.current === controller) {
-        request.current = null;
-        if (mounted.current && !controller.signal.aborted) {
-          setSaving(false);
-          onSavingChangeRef.current(false);
-        }
-        releaseLease();
-      }
-    }
-  }
 
   function handleEffortChange(next: string | null) {
     setPreview(undefined);
     if (locked || !selectedModel || levels.length === 0) return;
-    if ((next ?? null) === (current.effort ?? null)) return;
-    void persist(selectedModel.id, next);
+    if ((next ?? null) === selectedEffort) return;
+    onSave(selectedModel.id, next);
   }
 
   function handleModelSelect(row: ManagedModelOption) {
     setPreview(undefined);
     setShowModels(false);
-    if (row.id === current.model) return;
+    if (row.id === selection.model) return;
     const nextEffort = row.efforts.length > 0
-      ? (effort && row.efforts.includes(effort) ? effort : row.efforts[0]!)
+      ? (selection.effort && row.efforts.includes(selection.effort) ? selection.effort : row.efforts[0]!)
       : null;
-    void persist(row.id, nextEffort);
+    onSave(row.id, nextEffort);
   }
 
   const refreshDisabled = !supported || running || saving || loadingCatalog;
@@ -370,7 +418,7 @@ function ManagedModelPanel({
       {loadingCatalog && <p className="steward-model-hint" role="status">{t('common.loading')}</p>}
       <div className="pop-scroll managed-model-list" aria-busy={loadingCatalog}>
         {models.map(row => {
-          const active = row.id === modelId;
+          const active = row.id === selection.model;
           return <button
             key={row.id}
             type="button"
@@ -392,7 +440,7 @@ function ManagedModelPanel({
         )}
       </div>
       {saving && <p className="steward-model-saving" role="status">{t('general.saving')}</p>}
-      {error && <p className="steward-model-error" role="alert">{error}</p>}
+      {saveError && <p className="steward-model-error" role="alert">{saveError}</p>}
     </div>;
   }
 
@@ -403,7 +451,9 @@ function ManagedModelPanel({
         <div className="effort-value" aria-live="polite">
           {levels.length > 0
             ? (shownEffort ? (EFFORT_LABELS[shownEffort] ?? shownEffort) : t('pickers.default'))
-            : (current.effort ? effortLabel(current.effort) : executor)}
+            : noEffort
+              ? t('pickers.noEffort')
+              : (selection.effort ? effortLabel(selection.effort) : executor)}
         </div>
         <button
           type="button"
@@ -439,7 +489,7 @@ function ManagedModelPanel({
 
     {supported && levels.length > 0 && (
       <EffortSlider
-        key={`${modelId}:${levels.join(',')}`}
+        key={`${selection.model}:${levels.join(',')}`}
         levels={levels}
         value={selectedEffort}
         includeDefault={false}
@@ -473,11 +523,11 @@ function ManagedModelPanel({
     )}
 
     {saving && <p className="steward-model-saving" role="status">{t('general.saving')}</p>}
-    {current.pending && !saving && !error && (
+    {selection.pending && !saving && !saveError && (
       <p className="steward-model-status" role="status" data-managed-dial-pending="true">
         {t('loopx.original.dialPendingNextTurn')}
       </p>
     )}
-    {error && <p className="steward-model-error" role="alert">{error}</p>}
+    {saveError && <p className="steward-model-error" role="alert">{saveError}</p>}
   </div>;
 }

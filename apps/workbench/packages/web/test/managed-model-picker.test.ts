@@ -4,6 +4,8 @@ import test from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance } from 'react-test-renderer';
 import { ManagedModelPicker } from '../src/components/ManagedModelPicker';
+import { IconEffortGauge } from '../src/components/icons';
+import { EFFORT_LABELS } from '../src/permissions';
 import { t } from '../src/i18n';
 import {
   clearExecutorModelCatalogCache,
@@ -478,4 +480,248 @@ test('managed model pill & dial-only CSS rules stay 32px (<= 34px submit) and be
   assert.ok(submitMatch, 'expected .original-composer-submit rule in loopx.css');
   const submitMinHeight = Number(submitMatch[1]!.match(/\bmin-height:\s*(\d+)px/)?.[1]);
   assert.ok(32 <= submitMinHeight, `expected 32px dial/pill <= ${submitMinHeight}px submit`);
+});
+
+test('running toggle during catalog refresh clears loadingCatalog instead of getting stuck', async ctx => {
+  const pendingRefresh = deferred<Response>();
+  let catalogCalls = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (!url.endsWith('/api/chat/agent-model-options')) throw new Error(`Unexpected fetch: ${url}`);
+    catalogCalls += 1;
+    if (catalogCalls === 1) return Response.json(agyCatalog);
+    return pendingRefresh.promise;
+  });
+
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+    running: false,
+  }));
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  const refreshBtn = () => ui.root.findByProps({ className: 'icon-btn effort-reset' });
+  assert.equal(refreshBtn().props.disabled, false);
+
+  // Start forced refresh, then toggle running=true -> running=false while refresh is pending.
+  await act(async () => {
+    refreshBtn().props.onClick();
+  });
+  assert.equal(refreshBtn().props.disabled, true);
+  await act(async () => {
+    ui.update(React.createElement(ManagedModelPicker, { target: agySession, token: 'tok', running: true }));
+  });
+  await act(async () => {
+    ui.update(React.createElement(ManagedModelPicker, { target: agySession, token: 'tok', running: false }));
+  });
+  await act(async () => {
+    pendingRefresh.resolve(Response.json(agyCatalog));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+
+  assert.equal(refreshBtn().props.disabled, false);
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  const list = ui.root.findByProps({ className: 'pop-scroll managed-model-list' });
+  assert.equal(list.props['aria-busy'], false);
+  assert.equal(ui.root.findByProps({ 'data-managed-model-panel': 'true' }).findAllByProps({ role: 'status' }).length, 0);
+  act(() => ui.unmount());
+});
+
+test('closing popover while save is in flight keeps request alive, calls onRead, and updates reopened heading', async ctx => {
+  const pendingSave = deferred<Response>();
+  let saveSignal: AbortSignal | undefined;
+  let saveCalls = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      saveCalls += 1;
+      saveSignal = init?.signal as AbortSignal | undefined;
+      return pendingSave.promise;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const reads: OriginalConversation[] = [];
+  const pendingEvents: boolean[] = [];
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+    onPending: active => pendingEvents.push(active),
+    onRead: row => reads.push(row),
+  }));
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const heliumBtn = ui.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini 4 Helium'))!;
+    heliumBtn.props.onClick();
+  });
+  assert.equal(saveCalls, 1);
+  assert.deepEqual(pendingEvents, [true]);
+  assert.equal(saveSignal?.aborted, false);
+
+  // Close popover while save is still pending -> must NOT abort or release lease prematurely.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(saveSignal?.aborted, false);
+  assert.deepEqual(pendingEvents, [true]);
+  assert.equal(reads.length, 0);
+
+  // Resolve save while popover is closed -> onRead fires, lease releases, desktop pill updates.
+  await act(async () => {
+    pendingSave.resolve(Response.json({
+      ok: true,
+      session: {
+        session_id: 'sess-agy-1',
+        goal_id: 'goal-1',
+        goal_instance_id: 'inst-1',
+        managed_agent_id: 'builder',
+        channel_id: 'agent.builder',
+        session_mode: 'managed_runtime',
+        status: 'ready',
+        agent_id: 'agy-cli',
+        executor_endpoint_id: 'agy-cli',
+        agent_model_id: 'gemini-4-neon',
+        agent_reasoning_effort: 'medium',
+        requested_agent_model_id: 'gemini-4-helium',
+        requested_agent_reasoning_effort: 'medium',
+        model_settings_supported: true,
+        updated_at: '2026-12-21T02:02:00Z',
+      },
+    }));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  assert.equal(reads.length, 1);
+  assert.deepEqual(pendingEvents, [true, false]);
+  assert.equal(allText(ui.root.findByProps({ className: 'model-trigger-name' })), 'Gemini 4 Helium');
+
+  // Reopen popover (even before parent replaces target prop) -> heading reflects confirmed model.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(allText(ui.root.findByProps({ className: 'effort-model-name' })), 'Gemini 4 Helium');
+
+  // Changing session while a save is pending aborts it and releases lease once.
+  const secondSave = deferred<Response>();
+  let secondSignal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      secondSignal = init?.signal as AbortSignal | undefined;
+      return secondSave.promise;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const fastBtn = ui.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini Fast'))!;
+    fastBtn.props.onClick();
+  });
+  assert.deepEqual(pendingEvents, [true, false, true]);
+  await act(async () => {
+    ui.update(React.createElement(ManagedModelPicker, {
+      target: { ...agySession, sessionId: 'sess-agy-2' },
+      token: 'tok',
+      onPending: active => pendingEvents.push(active),
+      onRead: row => reads.push(row),
+    }));
+  });
+  assert.equal(secondSignal?.aborted, true);
+  assert.deepEqual(pendingEvents, [true, false, true, false]);
+  secondSave.reject(new DOMException('aborted', 'AbortError'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.deepEqual(pendingEvents, [true, false, true, false]);
+  act(() => ui.unmount());
+});
+
+test('effort=null normalizes to levels[0] consistently across heading, slider aria, and no-op ArrowLeft', async ctx => {
+  let saveCalls = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      saveCalls += 1;
+      return Response.json({ ok: false }, { status: 500 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: { ...agySession, effort: undefined },
+    token: 'tok',
+  }));
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+
+  const heading = ui.root.findByProps({ className: 'effort-value' });
+  const slider = ui.root.findByProps({ role: 'slider' });
+  const expectedLow = EFFORT_LABELS['low'] ?? 'low';
+  assert.equal(allText(heading), expectedLow);
+  assert.equal(slider.props['aria-valuenow'], 0);
+  assert.equal(slider.props['aria-valuetext'], expectedLow);
+
+  // ArrowLeft at index 0 is a no-op (no redundant POST).
+  await act(async () => {
+    slider.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  assert.equal(saveCalls, 0);
+
+  // ArrowRight moves to medium and triggers a real save.
+  await act(async () => {
+    slider.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+  });
+  assert.equal(saveCalls, 1);
+  act(() => ui.unmount());
+});
+
+test('model with known efforts=[] clears stale effort from heading, aria-label, and outer gauge', async ctx => {
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const staleNoEffortSession: OriginalConversation = {
+    ...agySession,
+    modelId: 'gemini-no-effort',
+    effort: 'high',
+  };
+
+  // Before opening (cold cache), stale effort still shows as fallback.
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: staleNoEffortSession,
+    token: 'tok',
+  }));
+  assert.notEqual(ui.root.findByType(IconEffortGauge).props.level, null);
+
+  // Opening loads catalog confirming gemini-no-effort has efforts=[] -> clears heading, slider, gauge, and aria-label.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(allText(ui.root.findByProps({ className: 'effort-value' })), t('pickers.noEffort'));
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 0);
+  assert.equal(ui.root.findByType(IconEffortGauge).props.level, null);
+  const ariaLabel = ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props['aria-label'] as string;
+  assert.ok(!ariaLabel.includes(EFFORT_LABELS['high'] ?? 'high'), `unexpected stale effort in aria-label: ${ariaLabel}`);
+  assert.doesNotMatch(ariaLabel, /\bhigh\b/i);
+  act(() => ui.unmount());
+
+  // Fresh mount hitting the warm catalog cache clears outer gauge synchronously before opening.
+  const warmUi = create(React.createElement(ManagedModelPicker, {
+    target: staleNoEffortSession,
+    token: 'tok',
+  }));
+  assert.equal(warmUi.root.findByType(IconEffortGauge).props.level, null);
+  act(() => warmUi.unmount());
 });
