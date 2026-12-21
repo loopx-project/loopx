@@ -765,6 +765,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.request.assess", lazyHandler(() => import("./collaboration/request_control.ts"), ({recordControlledRequestAssessment}) => recordControlledRequestAssessment)],
     ["collaboration.request.amendment_readback", lazyHandler(() => import("./collaboration/request_control.ts"), ({requestAmendmentReadback}) => requestAmendmentReadback)],
     ["goal.amendment.request_receipt", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({projectRequestAmendmentReceipt}) => projectRequestAmendmentReceipt)],
+    ["goal.vision_packet.compact", lazyHandler(() => import("./goals/goal_vision_packet_policy.ts"), ({evaluateGoalVisionPacketCompact}) => evaluateGoalVisionPacketCompact)],
     ["collaboration.inbox.attention", lazyHandler(() => import("./collaboration/inbox_attention.ts"), ({planInboxAttention}) => planInboxAttention)],
     ["collaboration.inbox.read", lazyHandler(() => import("./collaboration/inbox_read.ts"), ({readCollaborationInbox}) => readCollaborationInbox)],
     ["multi_subagent.native_result_inbox", lazyHandler(() => import("./capabilities/native_child_result_inbox.ts"), ({nativeChildResultInbox}) => nativeChildResultInbox)],
