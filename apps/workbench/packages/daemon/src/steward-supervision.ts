@@ -1982,7 +1982,11 @@ export class StewardSupervisionService {
       // Pre-scan newly failed turns on this tick BEFORE dispatching any due sibling retry so a
       // sibling thread on the same agent never fires a retry ahead of persisting an auth/quota fence.
       for (const thread of threads) {
-        if (thread.doneAt || thread.archivedAt || thread.status !== 'error') continue;
+        if (thread.doneAt || thread.archivedAt) continue;
+        // turn.error settles the task before asynchronous session cleanup changes thread status.
+        // Include that interval in the account fence, even for a sibling whose retry is due now.
+        if (thread.status === 'running' && this.opts.dispatch.latestTaskForThread(thread.id)?.status !== 'failed') continue;
+        if (thread.status !== 'running' && thread.status !== 'error') continue;
         if (fencedAgents.has(thread.agent)) continue;
         if (this.opts.dispatch.isThreadFenced(thread.id)) continue;
         if (!this.checkAutomaticEffectAdmission(thread, 'retry')) continue;
@@ -2024,10 +2028,11 @@ export class StewardSupervisionService {
         const authorizedTask = admitted.task;
         const latestTurnId = this.opts.store.latestStartedTurn(thread.id)?.turnId ?? null;
         if (
-          thread.status === 'running' ||
           thread.waiting ||
           this.hasNativePendingInteraction(thread.id) ||
-          latestTurnId !== row.last_turn_id
+          latestTurnId !== row.last_turn_id ||
+          authorizedTask.lastTurnId !== row.last_turn_id ||
+          authorizedTask.status !== 'failed'
         ) {
           // User intervened or a newer turn started: cancel stale retry without interfering.
           row.next_retry_at = null;
@@ -2035,39 +2040,40 @@ export class StewardSupervisionService {
           this.upsertState(row);
           continue;
         }
-        // Final commit-time admission check right before dispatching the retry Turn.
-        if (!this.checkAutomaticEffectAdmission(thread, 'retry')) {
-          row.next_retry_at = null;
-          row.updated_at = checkedAt;
-          this.upsertState(row);
-          continue;
-        }
+        // Keep the timer while the same failed turn is still dropping its session.
+        if (thread.status === 'running') continue;
         try {
           didAsyncWork = true;
-          row.next_retry_at = null;
-          row.retry_count += 1;
-          row.updated_at = checkedAt;
-          this.upsertState(row);
-          const sent = await this.opts.dispatch.agentSend({
+          await this.opts.dispatch.sendSupervisedTurn(authorizedTask.id, {
             threadId: thread.id,
             message: '继续',
             expectedLastTurnId: row.last_turn_id,
-          }, () => {
+          }, turnId => {
             const live = this.checkAutomaticEffectAdmission(this.opts.manager.threadView(thread.id), 'retry');
             if (live?.task.id !== authorizedTask.id || live.task.lastTurnId !== row.last_turn_id ||
+              live.task.status !== 'failed' ||
               this.grantFingerprint(live.grant) !== this.grantFingerprint(admitted.grant)) {
               throw new HttpError(403, 'supervision_not_authorized');
             }
+            const claimed = this.opts.store.db.prepare(
+              `UPDATE steward_supervision_state SET next_retry_at = NULL, retry_count = retry_count + 1, updated_at = ?
+               WHERE thread_id = ? AND last_turn_id = ? AND next_retry_at = ? AND retry_count = ?`,
+            ).run(checkedAt, thread.id, row.last_turn_id, row.next_retry_at, row.retry_count);
+            if (!claimed.changes) throw new HttpError(409, 'user_intervened');
+            this.logEvent(
+              'transient_retry_sent',
+              `自动续跑第 ${row.retry_count + 1}/${MAX_TRANSIENT_RETRIES} 次（原错误：${row.last_error ?? 'transient'}）`,
+              { taskId: authorizedTask.id, threadId: thread.id, turnId },
+            );
           }, authorizedTask);
-          this.opts.dispatch.markTaskReworkRunning(authorizedTask.id, sent.turnId ?? row.last_turn_id);
           retriedThreadIds.add(thread.id);
           result.retriesTriggered += 1;
-          this.logEvent(
-            'transient_retry_sent',
-            `自动续跑第 ${row.retry_count}/${MAX_TRANSIENT_RETRIES} 次（原错误：${row.last_error ?? 'transient'}）`,
-            { taskId: authorizedTask.id, threadId: thread.id, turnId: row.last_turn_id },
-          );
         } catch (err) {
+          // Cancel only the original timer. A rejected start consumes no retry budget.
+          this.opts.store.db.prepare(
+            `UPDATE steward_supervision_state SET next_retry_at = NULL, updated_at = ?
+             WHERE thread_id = ? AND last_turn_id = ? AND next_retry_at = ? AND retry_count = ?`,
+          ).run(checkedAt, thread.id, row.last_turn_id, row.next_retry_at, row.retry_count);
           const msg = err instanceof Error ? err.message : String(err);
           this.logEvent('transient_retry_skipped', `续跑中止：${msg}`, {
             taskId: authorizedTask.id,
@@ -2121,7 +2127,14 @@ export class StewardSupervisionService {
         }
 
         // 2b. Check running turns for `no_progress` tool loops.
-        if (thread.status === 'running') {
+        // A persisted error can schedule recovery or trip an account fence while cleanup is still running;
+        // dispatch above still requires the thread to have stopped, and cancelled/interrupted turns stay out of 2d.
+        const hasCleanupError =
+          turnInfo.ended &&
+          Boolean(turnInfo.errorMessage) &&
+          turnInfo.doneStopReason !== 'cancelled' &&
+          turnInfo.errorCode !== 'interrupted';
+        if (thread.status === 'running' && !hasCleanupError) {
           if (loop && state.alert_dismissed_turn_id !== latestTurnId && state.alert_kind !== 'no_progress') {
             state.last_turn_id = latestTurnId;
             state.alert_kind = 'no_progress';
@@ -2582,7 +2595,32 @@ export class StewardSupervisionService {
       }
     }
 
-    let dispatched: { summary: string; commit: () => void; checkResponse: () => void } | null = null;
+    const persistReviewRecord = (record: StewardTaskReviewRecord) => {
+      this.opts.store.db
+        .prepare(
+          `INSERT INTO steward_task_reviews (
+            id, task_id, thread_id, turn_id, round, verdict, blocking_count,
+            findings_json, summary, git_evidence, closeout_json, reviewer_thread_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          record.id,
+          record.taskId,
+          record.threadId,
+          record.turnId,
+          record.round,
+          record.verdict,
+          record.blockingCount,
+          JSON.stringify(record.findings),
+          record.summary,
+          record.gitEvidence,
+          record.closeout ? JSON.stringify(record.closeout) : null,
+          record.reviewerThreadId,
+          record.createdAt,
+        );
+    };
+
+    let dispatched: { record: StewardTaskReviewRecord; checkResponse: () => void } | null = null;
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
@@ -2639,40 +2677,59 @@ export class StewardSupervisionService {
               this.sendingRework.has(taskId) || (this.getTaskSup(taskId)?.rework_count ?? 0) !== sup.rework_count) {
             throw new HttpError(409, 'task_review_inactive');
           }
+          const reworkSummary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+          const requested: TaskSupervisionRow = {
+            ...sup,
+            rework_count: round,
+            escalated_at: null,
+            review_status: 'rework_requested',
+            last_summary: reworkSummary,
+            last_reviewed_turn_id: latestTurnId,
+            last_findings_json: JSON.stringify(findings),
+            updated_at: nowIso,
+          };
+          const reworkReviewRecord: StewardTaskReviewRecord = {
+            id: `review_${randomUUID().slice(0, 12)}`,
+            taskId: task.id,
+            threadId,
+            turnId: latestTurnId,
+            round,
+            verdict: 'rework',
+            blockingCount: findings.filter((f) => f.severity === 'blocking').length,
+            findings,
+            summary: reworkSummary,
+            gitEvidence,
+            closeout,
+            reviewerThreadId,
+            createdAt: nowIso,
+          };
           this.sendingRework.add(taskId);
           try {
-            const sent = await this.opts.dispatch.agentSend({
+            await this.opts.dispatch.sendSupervisedTurn(task.id, {
               threadId,
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
-            }, assertReworkActive, task);
-            // Admission ran immediately before turn.started. A later parent rebind must
-            // block the response without erasing the already dispatched round.
-            if (!sent.turnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== sent.turnId) {
+            }, turnId => {
               assertReworkActive();
-            }
-            const reworkSummary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
-            const commit = () => {
-              if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
-              this.assertTaskReviewLifecycle(task.id);
-              this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-              sup.rework_count = round;
-              sup.escalated_at = null;
-              sup.review_status = 'rework_requested';
-              sup.last_summary = reworkSummary;
-              sup.last_reviewed_turn_id = latestTurnId;
-              sup.last_findings_json = JSON.stringify(findings);
-              sup.updated_at = nowIso;
-              this.upsertTaskSup(sup);
+              const current = this.opts.dispatch.getTask(task.id);
+              if (current?.status !== 'idle' || current.lastTurnId !== latestTurnId ||
+                  (this.getTaskSup(task.id)?.rework_count ?? 0) !== sup.rework_count) {
+                throw new HttpError(409, 'task_review_inactive');
+              }
+              this.upsertTaskSup(requested);
               this.logEvent('review_rework_sent', reworkSummary, {
                 taskId: task.id,
                 threadId,
-                turnId: sent.turnId ?? latestTurnId,
+                turnId,
               });
-            };
-            dispatched = { summary: reworkSummary, commit, checkResponse: assertReworkActive };
+              persistReviewRecord(reworkReviewRecord);
+            }, task);
+            Object.assign(sup, requested);
+            dispatched = { record: reworkReviewRecord, checkResponse: assertReworkActive };
           } catch (err) {
             assertReworkActive();
+            // A concurrent send owns its committed round even if this start failed.
+            if ((this.getTaskSup(task.id)?.rework_count ?? 0) !== sup.rework_count) throw err;
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
             const errMsg = err instanceof Error ? err.message : String(err);
             verdict = 'pending_verification';
@@ -2728,6 +2785,11 @@ export class StewardSupervisionService {
       }
     }
 
+    if (dispatched) {
+      dispatched.checkResponse();
+      return dispatched.record;
+    }
+
     const reviewRecord: StewardTaskReviewRecord = {
       id: `review_${randomUUID().slice(0, 12)}`,
       taskId: task.id,
@@ -2737,40 +2799,16 @@ export class StewardSupervisionService {
       verdict,
       blockingCount: findings.filter((f) => f.severity === 'blocking').length,
       findings,
-      summary: dispatched?.summary ?? sup.last_summary ?? summary,
+      summary: sup.last_summary ?? summary,
       gitEvidence,
       closeout,
       reviewerThreadId,
       createdAt: nowIso,
     };
 
-    const persistReviewRecord = () => {
-      this.opts.store.db
-        .prepare(
-          `INSERT INTO steward_task_reviews (
-            id, task_id, thread_id, turn_id, round, verdict, blocking_count,
-            findings_json, summary, git_evidence, closeout_json, reviewer_thread_id, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          reviewRecord.id,
-          reviewRecord.taskId,
-          reviewRecord.threadId,
-          reviewRecord.turnId,
-          reviewRecord.round,
-          reviewRecord.verdict,
-          reviewRecord.blockingCount,
-          JSON.stringify(reviewRecord.findings),
-          reviewRecord.summary,
-          reviewRecord.gitEvidence,
-          reviewRecord.closeout ? JSON.stringify(reviewRecord.closeout) : null,
-          reviewRecord.reviewerThreadId,
-          reviewRecord.createdAt,
-        );
-    };
     if (commitOwnerAcceptance) {
       this.opts.store.transaction(() => {
-        persistReviewRecord();
+        persistReviewRecord(reviewRecord);
         commitOwnerAcceptance!();
       });
       if (opts.recordMemory !== false) {
@@ -2782,14 +2820,7 @@ export class StewardSupervisionService {
           catch { console.warn('Steward accepted task memory projection failed', task.id); }
         }
       }
-    } else if (dispatched) {
-      const { commit, checkResponse } = dispatched;
-      this.opts.store.transaction(() => {
-        commit();
-        persistReviewRecord();
-      });
-      checkResponse();
-    } else persistReviewRecord();
+    } else persistReviewRecord(reviewRecord);
 
     return reviewRecord;
   }
