@@ -758,6 +758,10 @@ def execute_steward_turn(
             steward_actions_state=steward_actions_state,
             deliver_model_input=deliver_model_input,
         )
+        if managed_todo_execution and request.get("todo_id") and not dispatch_governance:
+            prompt += ("\nFor interrupted or repair work, check this Todo's earlier receipts, workspace and delivery "
+                       "before acting. Decide what remains, verify uncertain effects before repeating them, "
+                       "and report existing results when already complete.")
         receiver = None
         if local_inbox:
             receiver = ManagedInbox(session_id if local_session and progressive else None)

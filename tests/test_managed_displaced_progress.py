@@ -460,6 +460,9 @@ def test_unresolved_selected_launch_keeps_independent_work_available(steward, tm
     assert capture.read_bytes() == before
     assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == run
 
+    # Even without proof of a lost launch, a new admitted Turn can inspect the work.
+    _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch)
+
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_committed_repair_does_not_exhaust_unselected_sibling(steward, tmp_path, monkeypatch, provider):
@@ -489,3 +492,39 @@ def test_committed_repair_does_not_exhaust_unselected_sibling(steward, tmp_path,
     assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == repair
     assert calls == ["readOnly", "workspaceWrite", "workspaceWrite"]
     assert capture.read_bytes() == before
+
+    _expect_fresh_task(actor, first, sibling, runtime, capture, monkeypatch)
+
+
+def _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+    from test_native_steward_private import finish
+
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+
+    # Reconstruct the service. No manual submit, new task revision or retry of the old operation.
+    service = ManagedSessionTurn(runtime)
+    prompts = []
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def observe(adapter, prompt, *args, **kwargs):
+        prompts.append(prompt)
+        return launch(adapter, prompt, *args, **kwargs)
+
+    monkeypatch.setattr(CodexAppServerAdapter, "start_native_task_turn", observe)
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+        fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["loopx_request"]["todo_id"] == task
+    assert fresh["client_turn_id"] != first["client_turn_id"]
+    done = finish(runtime, fresh)
+    assert done["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == task
+    assert len(prompts) == 1 and "verify uncertain effects before repeating them" in prompts[0]
+    original = service.store.load_turn(actor["session_id"], first["turn_id"])
+    assert original["response"] == first["response"]
+    saved = capture.read_bytes()
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.read_bytes() == saved

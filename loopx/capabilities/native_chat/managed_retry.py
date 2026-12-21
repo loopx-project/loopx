@@ -943,7 +943,8 @@ def task_stop_observation(
     turn: Mapping[str, Any], execution: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    if controller is None or execution.get("result_kind") != "wait" or not request.get("host"):
+    needs_window = execution.get("result_kind") in ("wait", "repair_required") or "status" not in execution
+    if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
     if proof:
@@ -976,7 +977,8 @@ def _journal_observation(
     from ...paths import validate_goal_id_path_segment
 
     key = execution.get("resume_turn_key")
-    if not isinstance(key, str) or (not review and execution.get("settlement_result") is not None):
+    allow_settlement = review or execution.get("result_kind") == "repair_required"
+    if not isinstance(key, str) or (not allow_settlement and execution.get("settlement_result") is not None):
         return None
     try:
         goal = validate_goal_id_path_segment(actor["goal_id"])
@@ -997,8 +999,8 @@ def _journal_observation(
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
         if "status" not in execution:
-            facts["recovery"] = proof["recovery_decision"]
-        if execution.get("result_kind") == "wait" and isinstance(journal.get("host"), Mapping):
+            facts["inspection"].update(recovery_decision=proof["recovery_decision"], completed_phases=journal["completed_phases"])
+        if isinstance(journal.get("host"), Mapping):
             facts["journal_host"] = journal["host"].get("kind")
         if watch or review:
             facts.update(
@@ -1249,7 +1251,7 @@ def _selection_observation(
             or not request.get("host")):
         return None
     if execution.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}:
-        return _journal_observation(controller, request["actor"], turn, execution)
+        return task_stop_observation(controller, session, request["actor"], turn, execution)
     if turn.get("upstream_turn_id") or turn.get("delta_count") != 0:
         return None
     _, root = native_goal_source(controller, request["actor"]["goal_id"])
@@ -1292,10 +1294,10 @@ def held_choice_ids(
                 and execution.get("status") in ("stopped", "failed")
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
-        if execution.get("status") == "stopped":
+        if execution.get("status") == "stopped" or execution.get("result_kind") == "repair_required":
             proof = task_stop_observation(controller, session, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
-        elif execution.get("status") == "failed" or execution.get("result_kind") == "repair_required":
+        elif execution.get("status") == "failed":
             stopped.append(ScheduledTurnCheck(execution))
         elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
