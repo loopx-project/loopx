@@ -1416,3 +1416,82 @@ test('matter source pages resume after the last sort position even if the bounda
     assert.equal(last.nextCursor, null);
   } finally { await h.close(); }
 });
+
+test('personal text and image routes enforce strict read-only root containment', async () => {
+  const h = await setup();
+  try {
+    const repo = join(h.dir, 'allowed-repo');
+    mkdirSync(repo);
+    await exec('git', ['init'], { cwd: repo });
+    await h.service.proactive.save({ repos: [repo] });
+
+    const personalMd = join(h.cwd, 'notes.md');
+    writeFileSync(personalMd, '# Hello steward\n');
+    const subDir = join(h.cwd, 'sub');
+    mkdirSync(subDir);
+    const repoTs = join(repo, 'index.ts');
+    writeFileSync(repoTs, 'export const ok = true;\n');
+    const outsideSecret = join(h.outside, 'secret.txt');
+    writeFileSync(outsideSecret, 'nope\n');
+    const escapeLink = join(h.cwd, 'escape.txt');
+    symlinkSync(outsideSecret, escapeLink);
+    const pngPath = join(h.cwd, 'shot.png');
+    const tinyPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000a49444154789c63000100000500010d0a2db40000000049454e44ae426082', 'hex');
+    writeFileSync(pngPath, tinyPng);
+
+    // 400 when path is missing or blank
+    assert.equal((await h.api('/api/personal/text')).status, 400);
+    assert.equal((await h.api('/api/personal/text?path=%20%20')).status, 400);
+
+    // Relative, absolute, and file:// paths inside personal.dir succeed read-only
+    const relRes = await h.api('/api/personal/text?path=notes.md');
+    assert.equal(relRes.status, 200);
+    const relBody = await relRes.json();
+    assert.equal(relBody.text, '# Hello steward\n');
+    assert.equal(relBody.path, personalMd);
+    assert.equal(relBody.editable, false);
+
+    const absRes = await h.api(`/api/personal/text?path=${encodeURIComponent(personalMd)}`);
+    assert.equal(absRes.status, 200);
+    assert.equal((await absRes.json()).text, '# Hello steward\n');
+
+    const urlRes = await h.api(`/api/personal/text?path=${encodeURIComponent('file://' + personalMd)}`);
+    assert.equal(urlRes.status, 200);
+    assert.equal((await urlRes.json()).text, '# Hello steward\n');
+
+    // Configured proactive.repos root succeeds (relative and file://)
+    const repoRelRes = await h.api('/api/personal/text?path=index.ts');
+    assert.equal(repoRelRes.status, 200);
+    assert.equal((await repoRelRes.json()).text, 'export const ok = true;\n');
+    const repoUrlRes = await h.api(`/api/personal/text?path=${encodeURIComponent('file://' + repoTs)}`);
+    assert.equal(repoUrlRes.status, 200);
+    assert.equal((await repoUrlRes.json()).text, 'export const ok = true;\n');
+
+    // Out-of-bounds, symlink escape, .. traversal, directory, and missing all return identical 404
+    const missingBody = await (await h.api('/api/personal/text?path=does-not-exist.txt')).json();
+    for (const bad of [
+      escapeLink,
+      'escape.txt',
+      '../elsewhere/secret.txt',
+      '../allowed-repo/index.ts',
+      outsideSecret,
+      'file://' + outsideSecret,
+      subDir,
+      'sub',
+    ]) {
+      const res = await h.api(`/api/personal/text?path=${encodeURIComponent(bad)}`);
+      assert.equal(res.status, 404, `expected 404 for ${bad}`);
+      assert.deepEqual(await res.json(), missingBody, `expected identical 404 body for ${bad}`);
+    }
+
+    // Image route serves valid PNG with nosniff + sandbox CSP, rejects text (415) and escapes (404)
+    const imgRes = await h.api('/api/personal/files?path=shot.png');
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get('content-type'), 'image/png');
+    assert.equal(imgRes.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(imgRes.headers.get('content-security-policy') ?? '', /sandbox/);
+    assert.equal((await imgRes.arrayBuffer()).byteLength, tinyPng.byteLength);
+    assert.equal((await h.api('/api/personal/files?path=notes.md')).status, 415);
+    assert.equal((await h.api(`/api/personal/files?path=${encodeURIComponent(escapeLink)}`)).status, 404);
+  } finally { await h.close(); }
+});

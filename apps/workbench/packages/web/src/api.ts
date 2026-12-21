@@ -2349,6 +2349,15 @@ export class Api {
     return this.request('GET', '/api/personal/router');
   }
   personalProfile(): Promise<{ text: string; updatedAt: string | null; path: string; isTemplate: boolean; rev: number }> { return this.request('GET', '/api/personal/profile'); }
+  personalText(path: string): Promise<TextFile> {
+    return this.request('GET', `/api/personal/text?path=${encodeURIComponent(path)}`);
+  }
+  async personalFile(path: string): Promise<Blob> {
+    const res = await fetch(this.url(`/api/personal/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
+    if (res.status === 401) throw await authError(res);
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, {}, res.status);
+    return res.blob();
+  }
   savePersonalProfile(text: string, rev?: number): Promise<{ text: string; updatedAt: string; path: string; isTemplate: boolean; rev: number }> {
     return this.request('PUT', '/api/personal/profile', rev === undefined ? { text } : { text, rev });
   }

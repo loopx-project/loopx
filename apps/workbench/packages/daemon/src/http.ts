@@ -899,6 +899,21 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.personal.profile());
       if (method === 'PUT') return sendJson(res, 200, await manager.personal.saveProfile(await readJson(req)));
     }
+    if (path === '/api/personal/text' && method === 'GET') {
+      return sendJson(res, 200, manager.personal.readPersonalText(url.searchParams.get('path')));
+    }
+    if (path === '/api/personal/files' && method === 'GET') {
+      const file = manager.personal.getPersonalImage(url.searchParams.get('path'));
+      res.writeHead(200, {
+        'Content-Type': file.mimeType,
+        'Content-Length': file.size,
+        'Cache-Control': 'private, max-age=30',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+      });
+      createReadStream(file.path).pipe(res);
+      return;
+    }
     // The onboarding explore: readonly sources, one model judgement, a validated recommendation.
     if (path === '/api/personal/explore/sources' && method === 'GET') return sendJson(res, 200, await manager.personal.explore.sources());
     if (path === '/api/personal/explore') {

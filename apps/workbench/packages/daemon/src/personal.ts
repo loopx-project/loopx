@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { closeSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -19,7 +19,10 @@ import { ProactiveService } from './proactive.js';
 import type { SignalRecord, Store, TodoImportance, TodoLane, TodoNote, TodoPatch, TodoRecord, TodoSource, TodoSubscription, TodoThread, TodoProposal } from './store.js';
 import { TODO_IMPORTANCES, TODO_LANES, TODO_SOURCE_TYPES, todoThread, urgencyOf } from './store.js';
 import type { InjectionGate } from './injections.js';
-import type { ThreadManager } from './threads.js';
+import { readText, type TextFile } from './browse.js';
+import { sniffImageType, sniffSvg } from './attachments.js';
+import { expandHome, stripFileUrl, type ThreadManager } from './threads.js';
+import { noteFile } from './writing.js';
 import { SummaryService } from './summary.js';
 
 // Keep the default location in one place so its final component can change independently.
@@ -287,6 +290,93 @@ export class PersonalService {
   private within(path: string, root: string) {
     try { const rel = relative(realpathSync(root), realpathSync(path)); return rel === '' || (!rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel)); }
     catch { return false; }
+  }
+
+  /**
+   * Resolves a read-only file visible to Steward: strictly inside `personal.dir`, one of the
+   * configured `proactive.repos`, or a personal Markdown note via `noteFile`. Every failure
+   * (missing, traversal, symlink escape, directory, out-of-bounds) returns the same 404 so no
+   * filesystem existence leaks outside authorized roots.
+   */
+  private resolvePersonalFile(rawPath: unknown): { real: string; root: string } {
+    if (typeof rawPath !== 'string' || !rawPath.trim() || rawPath.length > 4096 || rawPath.includes('\0')) {
+      throw new HttpError(400, 'path is required');
+    }
+    const notFound = new HttpError(404, 'no such file in steward workspace');
+    const given = expandHome(stripFileUrl(rawPath.trim()));
+    if (!given || given.includes('\0') || given.split(/[\\/]+/).includes('..')) throw notFound;
+
+    const strictlyWithin = (candidate: string, root: string): boolean => {
+      const rel = relative(root, candidate);
+      return rel !== '' && !rel.startsWith(`..${sep}`) && rel !== '..' && !isAbsolute(rel);
+    };
+
+    const roots: string[] = [];
+    const seen = new Set<string>();
+    const addRoot = (dir: string | null | undefined) => {
+      if (!dir) return;
+      try {
+        const real = realpathSync(dir);
+        if (!seen.has(real) && statSync(real).isDirectory()) {
+          seen.add(real);
+          roots.push(real);
+        }
+      } catch {
+        // Ignore unconfigured or missing roots; fail closed below.
+      }
+    };
+    let personalDir: string | null = null;
+    try { personalDir = realpathSync(this.directory()); } catch { personalDir = null; }
+    addRoot(personalDir);
+    for (const repo of this.proactive.settings().repos) addRoot(repo);
+
+    if (isAbsolute(given)) {
+      const note = noteFile(given);
+      if (note) return { real: note, root: personalDir ?? dirname(note) };
+      let real: string;
+      try { real = realpathSync(given); } catch { throw notFound; }
+      const root = roots.find(r => strictlyWithin(real, r));
+      if (!root) throw notFound;
+      try { if (!statSync(real).isFile()) throw notFound; } catch { throw notFound; }
+      return { real, root };
+    }
+
+    for (const root of roots) {
+      const candidate = resolve(root, given);
+      if (!strictlyWithin(candidate, root)) continue;
+      let real: string;
+      try { real = realpathSync(candidate); } catch { continue; }
+      if (!strictlyWithin(real, root)) continue;
+      try { if (!statSync(real).isFile()) continue; } catch { continue; }
+      return { real, root };
+    }
+    throw notFound;
+  }
+
+  /** Read-only text payload matching `TextFile` shape for Steward file links. */
+  readPersonalText(rawPath: unknown): { root: string; path: string; hash: string | null; editable: false } & TextFile {
+    const { real, root } = this.resolvePersonalFile(rawPath);
+    const file = readText(real);
+    return { root, path: real, ...file, editable: false };
+  }
+
+  /** Read-only image check matching thread image serving semantics for Steward file links. */
+  getPersonalImage(rawPath: unknown): { path: string; mimeType: string; size: number } {
+    const MAX_SERVED_IMAGE_BYTES = 20 * 1024 * 1024;
+    const MAX_SERVED_SVG_BYTES = 5 * 1024 * 1024;
+    const SNIFF_BYTES = 4096;
+    const { real } = this.resolvePersonalFile(rawPath);
+    const stat = statSync(real);
+    if (!stat.isFile()) throw new HttpError(404, 'no such file in steward workspace');
+    const notImage = new HttpError(415, 'not an image this hub shows');
+    if (stat.size === 0 || stat.size > MAX_SERVED_IMAGE_BYTES) throw notImage;
+    let head = Buffer.alloc(SNIFF_BYTES);
+    const fd = openSync(real, 'r');
+    try { head = head.subarray(0, readSync(fd, head, 0, head.length, 0)); }
+    finally { closeSync(fd); }
+    const mimeType = sniffImageType(head) ?? (sniffSvg(head) && stat.size <= MAX_SERVED_SVG_BYTES ? 'image/svg+xml' : null);
+    if (!mimeType) throw notImage;
+    return { path: real, mimeType, size: stat.size };
   }
   /** Called in startTurn's transaction, so an unsent turn never becomes a matter's worker. */
   linkWorkThread(id: string, threadId: string, rev: number): void {

@@ -1546,7 +1546,7 @@ button.goal-task-session { padding-inline: 7px; }
 .original-composer-pill textarea.original-composer-input {
   display: block; flex: none; width: 100%; min-width: 0; min-height: 52px; max-height: 140px;
   box-sizing: border-box; margin: 0; padding: 13px 16px 5px; resize: none; border: 0; border-radius: 0;
-  outline: 0; background: transparent; font-size: 15.5px; line-height: 1.5; overflow-y: auto;
+  outline: 0; background: transparent; font-size: 15px; line-height: 1.5; overflow-y: auto;
 }
 .original-composer-pill textarea.original-composer-input:focus { box-shadow: none; }
 .original-composer-pill textarea.original-composer-input::placeholder { color: var(--faint); }
@@ -1716,6 +1716,9 @@ button.goal-task-session { padding-inline: 7px; }
   .original-composer-image { width: 38px; height: 38px; }
   .original-composer-submit,
   .original-managed-stop { width: 34px; height: 34px; }
+}
+@media (hover: none) and (pointer: coarse) {
+  .original-composer-pill textarea.original-composer-input { font-size: 16px; }
 }
 
 /* Calli green-gauge inline model/executor dial for the Managed Loop composer. */

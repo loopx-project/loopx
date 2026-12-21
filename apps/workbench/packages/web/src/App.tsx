@@ -93,6 +93,8 @@ import { StatusPanel } from './components/StatusPanel';
 import { TerminalPanel } from './components/TerminalPanel';
 import { DesktopPanel } from './components/DesktopPanel';
 import { FilesPanel, type FilesTarget } from './components/FilesPanel';
+import { Lightbox } from './components/Lightbox';
+import { pictureUrl } from './images';
 import { PreviewPanel } from './components/PreviewPanel';
 import { isReadOnlySession } from './link-auth';
 import { DockPanel } from './components/DockPanel';
@@ -169,7 +171,7 @@ import { useGoalSubagents } from './loopx/use-goal-subagents';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
-import type { EntityTarget } from './components/EntityMarkdown';
+import { FileLinkJump, type EntityTarget, type FileLinkHandlers } from './components/EntityMarkdown';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import { isSubagentRefreshTool } from '../../daemon/src/subagent-tool';
@@ -2418,6 +2420,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [preview, setPreview] = useState<{ threadId: string; path: string } | null>(null);
   const [diffFile, setDiffFile] = useState<{ threadId: string; file: ChangedFile } | null>(null);
   const [picture, setPicture] = useState<{ threadId: string; path: string; name: string } | null>(null);
+  const [fileLightbox, setFileLightbox] = useState<{ url: string; name: string } | null>(null);
+  const fetchedFileUrl = useRef<string | null>(null);
+  const fileLightboxSeq = useRef(0);
+  const releaseFileLightbox = useCallback(() => {
+    if (fetchedFileUrl.current?.startsWith('blob:')) URL.revokeObjectURL(fetchedFileUrl.current);
+    fetchedFileUrl.current = null;
+  }, []);
+  const closeFileLightbox = useCallback(() => {
+    fileLightboxSeq.current++;
+    setFileLightbox(null);
+    releaseFileLightbox();
+  }, [releaseFileLightbox]);
+  useEffect(() => () => {
+    fileLightboxSeq.current++;
+    releaseFileLightbox();
+  }, [releaseFileLightbox]);
+  useLayoutEffect(() => {
+    closeFileLightbox();
+  }, [selectedId, readerGoalId, view, api, closeFileLightbox]);
   useLayoutEffect(() => {
     setPreview(value => !onPage && value?.threadId === selectedId ? value : null);
     setDiffFile(value => !onPage && value?.threadId === selectedId ? value : null);
@@ -2531,6 +2552,95 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     },
     [api, selectedId, openHtmlPreview],
   );
+  const openPersonalFileLink = useCallback(
+    async (raw: string) => {
+      if (!api) throw new Error('no api');
+      const ref = fileRef(raw);
+      const file = await api.personalText(ref.path);
+      setPreview(null);
+      setFilesThreadId(null);
+      setAgentsOpen(false);
+      setTraceOpen(false);
+      setFiles({ path: file.path, line: ref.line, file, personal: true, seq: ++filesSeq.current });
+    },
+    [api],
+  );
+  const openPictureBlob = useCallback(
+    async (name: string, load: () => Promise<Blob>) => {
+      const seq = ++fileLightboxSeq.current;
+      const url = await pictureUrl(await load());
+      if (seq !== fileLightboxSeq.current) {
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+        return;
+      }
+      releaseFileLightbox();
+      fetchedFileUrl.current = url;
+      setFileLightbox({ url, name });
+    },
+    [releaseFileLightbox],
+  );
+  const openThreadPicture = useCallback(
+    (threadId: string, raw: string) => {
+      if (!api) return Promise.reject(new Error('no api'));
+      const ref = fileRef(raw);
+      return openPictureBlob(ref.path, () => api.threadFile(threadId, ref.path));
+    },
+    [api, openPictureBlob],
+  );
+  const openPersonalPicture = useCallback(
+    (raw: string) => {
+      if (!api) return Promise.reject(new Error('no api'));
+      const ref = fileRef(raw);
+      return openPictureBlob(ref.path, () => api.personalFile(ref.path));
+    },
+    [api, openPictureBlob],
+  );
+  const loopFileLinks = useMemo<FileLinkHandlers | null>(
+    () => (api && selectedId ? {
+      openText: (path) => openFileLink(path),
+      openFile: (path) => openThreadPicture(selectedId, path),
+      openPreview: (path) => openHtmlPreview(selectedId, path),
+    } : null),
+    [api, selectedId, openFileLink, openThreadPicture, openHtmlPreview],
+  );
+  const stewardFileLinks = useMemo<FileLinkHandlers | null>(
+    () => (api ? {
+      openText: openPersonalFileLink,
+      openFile: openPersonalPicture,
+    } : null),
+    [api, openPersonalFileLink, openPersonalPicture],
+  );
+  const goalStewardFileLinks = useMemo<FileLinkHandlers | null>(() => {
+    if (!api) return null;
+    const threadId = readerGoalBoundThread?.id;
+    if (!threadId) return stewardFileLinks;
+    return {
+      openText: async (raw) => {
+        const ref = fileRef(raw);
+        try {
+          const file = await api.threadText(threadId, ref.path);
+          if (!ref.line && /\.html?$/i.test(ref.path)) {
+            openHtmlPreview(threadId, ref.path);
+            return;
+          }
+          setPreview(null);
+          setFilesThreadId(threadId);
+          setAgentsOpen(false);
+          setTraceOpen(false);
+          setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
+        } catch {
+          await openPersonalFileLink(raw);
+        }
+      },
+      openFile: async (raw) => {
+        try {
+          await openThreadPicture(threadId, raw);
+        } catch {
+          await openPersonalPicture(raw);
+        }
+      },
+    };
+  }, [api, readerGoalBoundThread?.id, stewardFileLinks, openHtmlPreview, openPersonalFileLink, openThreadPicture, openPersonalPicture]);
 
   useEffect(() => {
     const onVisibility = () => {
@@ -4949,6 +5059,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         ) : inGoalSteward && readerGoalId ? (
           <div key={JSON.stringify([hostId, readerGoalId])} className="scroller">
+            <FileLinkJump.Provider value={goalStewardFileLinks}>
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
@@ -4961,6 +5072,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               initialDraft={goalDraft?.text}
               onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
             />
+            </FileLinkJump.Provider>
           </div>
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
@@ -4999,6 +5111,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         ) : onSteward ? (
           <div key={JSON.stringify([hostId, 'steward'])} className="scroller">
+            <FileLinkJump.Provider value={stewardFileLinks}>
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
@@ -5021,6 +5134,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               onNoteConsumed={consumeNote}
               onNotesChange={onStewardNotesChange}
             />
+            </FileLinkJump.Provider>
           </div>
         ) : onActivity ? (
           // The same document shape: days from the top, each conversation's asks under its name.
@@ -5033,6 +5147,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
+          <FileLinkJump.Provider value={loopFileLinks}>
           {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
             headerSlot={threadManagedTools}
             note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
@@ -5045,10 +5160,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
               onNoteConsumed={consumeNote} onNotesChange={onNotesChange} />
           </div>}
+          </FileLinkJump.Provider>
           {checkingReceiver ? <ConversationSkeleton /> : showReceiver ? null : ownerView && showNative && selected && token ?
+            <FileLinkJump.Provider value={loopFileLinks}>
             <AttachedHistory key={selected.id} threadId={selected.id} token={token}
               handoff={managed ? undefined : threadActions.agentHandoff(selected)}
-              onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} /> : <>
+              onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} />
+            </FileLinkJump.Provider> : <>
           {selected && !controller.turn && !controller.discovering && <TurnRuler key={`ruler:${selected.id}`} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
           {selected && (controller.discovering || (!controller.turn && eventsLoading)) && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
@@ -5717,7 +5835,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onJumpTurn={(turnId) => { setDiffFile(null); setJump({ threadId: diffFile.threadId, turnId }); }}
         />
       )}
-      {files && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onOpenPreview={(path) => openHtmlPreview(filesThread.id, path)} onClose={() => setFiles(null)} />}
+      {files && api && files.personal && (
+        <FilesPanel api={api} threadId="" target={files} personal phone={compact} onClose={() => setFiles(null)} />
+      )}
+      {files && !files.personal && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onOpenPreview={(path) => openHtmlPreview(filesThread.id, path)} onClose={() => setFiles(null)} />}
       {gitOpen && selected && api && <GitPanel key={`${hostId ?? ''}:${selected.id}`} api={api} threadId={selected.id} phone={compact} running={selected.status === 'running'} onClose={() => setGitOpen(false)} />}
       {traceOpen && selected && (
         <ThreadTracePanel
@@ -5910,6 +6031,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           else setSideAsk({ text, nonce: Date.now() });
         }}
       />
+      {fileLightbox && <Lightbox url={fileLightbox.url} name={fileLightbox.name} onClose={closeFileLightbox} />}
       <IconTooltipLayer />
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>

@@ -1,18 +1,28 @@
-import { createContext, useContext, useMemo, type KeyboardEvent, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { ApiError } from '../api';
+import { copyText } from '../clipboard';
+import { fileRef } from '../files';
 import { t } from '../i18n';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
 import { entityLinks, trimAutolinkJunk, type EntityLinkIndex } from '../markdown-links';
-import { linkTarget } from '../paths';
+import { HTML_FILE, IMAGE_FILE, linkTarget } from '../paths';
 
 export type EntityTarget =
   | { kind: 'task'; id: string }
   | { kind: 'todo'; id: string; goalId?: string }
   | { kind: 'goal'; id: string };
 
+export interface FileLinkHandlers {
+  openText?: (path: string) => Promise<void>;
+  openFile?: (path: string) => Promise<void>;
+  openPreview?: (path: string) => void;
+}
+
 export const EntityJump = createContext<{ open: (target: EntityTarget) => void } | null>(null);
 export const StewardThreadJump = createContext<{ open: (threadId: string) => void } | null>(null);
+export const FileLinkJump = createContext<FileLinkHandlers | null>(null);
 const LinkTabIndex = createContext<number | undefined>(undefined);
 
 export const keepMarkdownUrl = (url: string) => url;
@@ -21,6 +31,79 @@ export function entityLinkLabel(kind: EntityTarget['kind']): string {
   if (kind === 'task') return t('entity.openTask');
   if (kind === 'todo') return t('entity.openTodo');
   return t('entity.openGoal');
+}
+
+function FileLinkAnchor({
+  path,
+  title,
+  children,
+}: {
+  path: string;
+  title?: string;
+  children?: ReactNode;
+}) {
+  const fileJump = useContext(FileLinkJump);
+  const linkTabIndex = useContext(LinkTabIndex);
+  const [note, setNote] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    if (!note) return;
+    const timer = setTimeout(() => {
+      if (mountedRef.current) setNote(null);
+    }, 3200);
+    return () => clearTimeout(timer);
+  }, [note]);
+
+  const ref = fileRef(path);
+  const picture = fileJump?.openFile !== undefined && IMAGE_FILE.test(ref.path);
+  const htmlPreview = fileJump?.openPreview !== undefined && !ref.line && HTML_FILE.test(ref.path);
+  const copy = async () => {
+    const copied = await copyText(path);
+    if (mountedRef.current) setNote(copied ? t('view.pathCopied') : t('view.copyFailedSelect'));
+  };
+  const failed = async (error: unknown) => {
+    const copied = await copyText(path);
+    if (!mountedRef.current) return;
+    if (error instanceof ApiError && error.status === 404) setNote(copied ? t('view.missingCopied') : t('view.missing'));
+    else setNote(copied ? t('view.noPreviewCopied') : t('view.noPreview'));
+  };
+  const act = () => {
+    if (picture) fileJump.openFile!(ref.path).catch(failed);
+    else if (htmlPreview) fileJump.openPreview!(ref.path);
+    else if (fileJump?.openText) fileJump.openText(path).catch(failed);
+    else void copy();
+  };
+  return (
+    <a
+      className="file-link"
+      role="button"
+      tabIndex={linkTabIndex ?? 0}
+      title={title ?? (picture ? t('view.viewImage', path) : htmlPreview ? t('view.previewPage') : fileJump?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
+      onClick={(e) => {
+        e.preventDefault();
+        e.currentTarget.focus({ preventScroll: true });
+        act();
+      }}
+      onKeyDown={(e: KeyboardEvent) => {
+        if (e.key !== 'Enter' && e.key !== ' ') return;
+        e.preventDefault();
+        act();
+      }}
+    >
+      {children}
+      {note && (
+        <span className="file-link-note" role="status">
+          {note}
+        </span>
+      )}
+    </a>
+  );
 }
 
 function SharedEntityLink({
@@ -99,6 +182,13 @@ function SharedEntityLink({
       </a>
     );
   }
+  if (target.kind === 'file') {
+    return (
+      <FileLinkAnchor path={target.path} title={title}>
+        {children}
+      </FileLinkAnchor>
+    );
+  }
   return <>{children}</>;
 }
 
@@ -106,14 +196,15 @@ const SHARED_COMPONENTS = { a: SharedEntityLink };
 
 /**
  * Shared Markdown renderer with the same URL allowlist/sanitization (`MARKDOWN_REHYPE_PLUGINS`,
- * `keepMarkdownUrl`, `trimAutolinkJunk`) and entity blue-link support (`task://`, `todo://`,
- * `goal://`, `thread://` + unique-match auto-linking) as `ThreadView`.
+ * `keepMarkdownUrl`, `trimAutolinkJunk`), entity blue-link support (`task://`, `todo://`,
+ * `goal://`, `thread://` + unique-match auto-linking), and clickable file links as `ThreadView`.
  */
 export function EntityMarkdown({
   text,
   entityIndex,
   onOpenEntity,
   onOpenThread,
+  onOpenFile,
   className,
   linkTabIndex,
 }: {
@@ -121,11 +212,13 @@ export function EntityMarkdown({
   entityIndex?: EntityLinkIndex | null;
   onOpenEntity?: (target: EntityTarget) => void;
   onOpenThread?: (threadId: string) => void;
+  onOpenFile?: (path: string) => Promise<void>;
   className?: string;
   linkTabIndex?: number;
 }) {
   const inheritedEntity = useContext(EntityJump);
   const inheritedThread = useContext(StewardThreadJump);
+  const inheritedFile = useContext(FileLinkJump);
   const entityValue = useMemo(
     () => (onOpenEntity ? { open: onOpenEntity } : inheritedEntity),
     [onOpenEntity, inheritedEntity],
@@ -133,6 +226,10 @@ export function EntityMarkdown({
   const threadValue = useMemo(
     () => (onOpenThread ? { open: onOpenThread } : inheritedThread),
     [onOpenThread, inheritedThread],
+  );
+  const fileValue = useMemo(
+    () => (onOpenFile ? { openText: onOpenFile } : inheritedFile),
+    [onOpenFile, inheritedFile],
   );
   const plugins = useMemo(
     () => [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags, entityLinks(entityIndex ?? null)],
@@ -152,9 +249,11 @@ export function EntityMarkdown({
 
   const body = (
     <LinkTabIndex.Provider value={linkTabIndex}>
-      <StewardThreadJump.Provider value={threadValue}>
-        <EntityJump.Provider value={entityValue}>{rendered}</EntityJump.Provider>
-      </StewardThreadJump.Provider>
+      <FileLinkJump.Provider value={fileValue}>
+        <StewardThreadJump.Provider value={threadValue}>
+          <EntityJump.Provider value={entityValue}>{rendered}</EntityJump.Provider>
+        </StewardThreadJump.Provider>
+      </FileLinkJump.Provider>
     </LinkTabIndex.Provider>
   );
 
