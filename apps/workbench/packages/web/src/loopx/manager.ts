@@ -137,6 +137,11 @@ export interface ManagerSessionSnapshot {
   modelSettings?: {
     selection: ModelChoice;
     observed: ModelChoice;
+    allocation?: {
+      executorEndpoint: string;
+      configuredEndpoint: string | null;
+      allocationReason?: string;
+    };
     supported: boolean;
     original: boolean;
     runtimeProfile?: StewardRuntimeProfile;
@@ -337,7 +342,8 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
 
 function modelFields(choice?: ModelChoice) {
   return choice ? {
-    agent_id: choice.endpoint, agent_model_id: choice.model,
+    agent_id: choice.endpoint,
+    ...(choice.model && { agent_model_id: choice.model }),
     ...(choice.effort && { agent_reasoning_effort: choice.effort }),
   } : {};
 }
@@ -1030,8 +1036,18 @@ function managerModelSettings(session: Record<string, unknown>) {
     ? managerRuntimeProfile({ runtime }) : null;
   const model = text(session.requested_agent_model_id) || observed.model;
   const effort = text(session.requested_agent_reasoning_effort) || (model === observed.model ? observed.effort : '');
+  const rawAllocation = objectRow(session.manager_executor_allocation);
+  const allocationEndpoint = text(rawAllocation.executor_endpoint);
+  const allocationConfigured = text(rawAllocation.configured_endpoint);
+  const allocationReason = text(rawAllocation.allocation_reason);
+  const allocation = allocationEndpoint ? {
+    executorEndpoint: allocationEndpoint,
+    configuredEndpoint: allocationConfigured || null,
+    ...(allocationReason && { allocationReason }),
+  } : undefined;
   return {
     selection: { endpoint, model, effort }, observed,
+    ...(allocation && { allocation }),
     ...(runtimeProfile && { runtimeProfile }),
     ...(steering && { steering }),
     supported: session.model_settings_supported === true,
