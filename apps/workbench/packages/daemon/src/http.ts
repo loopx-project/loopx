@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { attachedHandoff, corePath, coreUrl, isManagedHandoff, isStewardUploads, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, requiresLocalOwner, isStewardUploads, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -984,7 +984,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
         const target = `/api/${rest}`;
         const targetCorePath = corePath(target);
-        if (isManagedHandoff(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        if (requiresLocalOwner(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
         return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }
