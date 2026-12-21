@@ -744,25 +744,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
 
     def responder(req: Mapping[str, Any], _p: str, _s: dict[str, Any]) -> dict[str, Any]:
         calls["host"] += 1
-        return {
-            "schema_version": "loopx_turn_result_v0",
-            "turn_key": req["turn_key"],
-            "result_kind": "replan_required",
-            "completed_phases": ["host_execute", "typed_result"],
-            "classification": "replan_successor",
-            "recommended_action": "Next.",
-            "next_action": "Next.",
-            "delivery_batch_scale": "single_surface",
-            "delivery_outcome": "outcome_progress",
-            "path_delta_mode": "unchanged",
-            "vision_unchanged_reason": "Same path.",
-            "agent_vision_json": "",
-            "progress_observation_json": "",
-            "replan_successor_json": json.dumps(_successor_proposal()),
-            "summary": "Attempt writeback.",
-            "work_evidence": ["artifact:plan"],
-            "validation_evidence": ["check:plan"],
-        }
+        return _staged_successor_responder(req, _p, _s)
 
     _patch_codex_cli_host(monkeypatch, responder)
     ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
@@ -816,21 +798,7 @@ def _assert_writeback_abort_defers_and_same_turn_resume_publishes_once(
     assert out_ok["status"] == "committed"
     assert calls["host"] == 1
 
-    _, listed_ok = _list_fixture_todos(registry, runtime)
-    successors = [t for t in listed_ok["todos"] if t.get("title") == "Follow-up step"]
-    assert len(successors) == 1, listed_ok
-    assert successors[0]["todo_id"] == staged_id
-    assert successors[0]["status"] == "open"
-    assert not successors[0].get("resume_when")
-
-    rc_plan_ok, plan_ok = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "turn", "plan", "--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
-        "--include-transaction-detail",
-    ])
-    assert rc_plan_ok == 0, plan_ok
-    assert (plan_ok["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan_ok
-    assert plan_ok["work_contract"]["selected_todo"]["todo_id"] == staged_id, plan_ok
+    _assert_successor_published(registry, runtime, staged_id)
 
 
 @pytest.mark.parametrize(
@@ -1531,12 +1499,9 @@ def test_staged_successor_crash_recovery_across_settlement_and_publication_bound
             raise SystemExit(73)
 
         monkeypatch.setattr(turn_run_once_command, "spend_quota_slot", crash_before_spend)
-    elif crash_point == "before_publish":
-        def crash_before_publish(**_kwargs: Any) -> dict[str, Any] | None:
-            raise SystemExit(73)
-
-        monkeypatch.setattr(turn_run_once_command, "publish_settled_replan_successor", crash_before_publish)
     else:
+        assert crash_point == "after_publish"
+
         def crash_after_publish(**kwargs: Any) -> dict[str, Any] | None:
             j = load_turn_journal(
                 turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=str(kwargs["turn_key"]))
@@ -1586,21 +1551,6 @@ def test_staged_successor_crash_recovery_across_settlement_and_publication_bound
         assert journal_on_disk["status"] == "committed"
         assert rb is not None and rb.writeback_event is not None and rb.spend_event is not None
         _assert_successor_published(registry, runtime, staged_id)
-    elif crash_point == "before_publish":
-        assert journal_on_disk["status"] == "committed"
-        assert rb is not None and rb.writeback_run is not None and rb.writeback_event is not None and rb.spend_event is not None
-        listed = _probe_cli_inproc(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
-        assert [t for t in listed["todos"] if t.get("status") == "open"] == [], listed
-        deferred = [t for t in listed["todos"] if t.get("status") == "deferred" and t.get("title") == "Follow-up step"]
-        assert len(deferred) == 1, listed
-        staged_id = str(deferred[0]["todo_id"])
-        plan = _probe_cli_inproc(
-            registry, runtime, "turn", "plan", "--goal-id", "loopx-turn-fixture",
-            "--agent-id", "codex-fixture", "--include-transaction-detail",
-        )
-        assert plan["route"].get("effective_action") == "normal_run", plan
-        assert (plan["route"].get("selected_todo") or {}).get("todo_id") == staged_id, plan
-        assert plan["route"].get("would_invoke_host") is True, plan
     else:
         expected_action = {
             "before_refresh": "autonomous_replan_required",
@@ -1624,7 +1574,7 @@ def test_staged_successor_crash_recovery_across_settlement_and_publication_bound
         "--no-global-sync", "--execute",
     ])
     assert rc_resume == 0 and out_resume["status"] == "committed", out_resume
-    if crash_point in {"before_publish", "after_publish"}:
+    if crash_point == "after_publish":
         assert out_resume.get("replayed") is True, out_resume
     assert calls["host"] == 1
     _assert_successor_published(registry, runtime, staged_id)
@@ -1908,10 +1858,24 @@ def test_before_publish_exit_reconciles_directly_on_fresh_turn_run_once_and_repl
         turn_instance_id=f"replan-exec-drain-{provider}", calls=calls,
     )
 
+    assert calls["host"] == 1
+    _execute_successor_and_replay(monkeypatch, registry, runtime, host_project, staged_id, replan_turn_key, provider)
+
+
+def _execute_successor_and_replay(
+    monkeypatch: pytest.MonkeyPatch, registry: Path, runtime: Path, host_project: Path,
+    staged_id: str, replan_turn_key: str, provider: str,
+) -> None:
+    from tests.control_plane.turn_interruption_oracle import assert_run_rows, jsonl_rows
+
+    goal = "loopx-turn-fixture"
+    index = runtime / "goals" / goal / "runs" / "index.jsonl"
+    prior = jsonl_rows(index)
+    fresh_id = f"fresh-exec-{provider}"
     seen_selected: list[str] = []
 
     def followup_responder(req: Mapping[str, Any], prompt: str, _s: dict[str, Any]) -> dict[str, Any]:
-        calls["host"] += 1
+        assert req["work_contract"]["selected_todo"]["todo_id"] == staged_id
         seen_selected.append(staged_id if staged_id in prompt else "")
         return {
             "schema_version": "loopx_turn_result_v0",
@@ -1935,32 +1899,34 @@ def test_before_publish_exit_reconciles_directly_on_fresh_turn_run_once_and_repl
 
     _patch_codex_cli_host(monkeypatch, followup_responder)
     ok_val = "import json, sys; json.load(sys.stdin); raise SystemExit(0)"
-    rc_exec, out_exec = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
+    run = [
+        "turn", "run-once", "--host", "codex-cli", "--goal-id", goal,
         "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--turn-instance-id", f"fresh-exec-{provider}",
-        "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
         "--no-global-sync", "--execute",
-    ])
-    assert rc_exec == 0 and out_exec["status"] == "committed", out_exec
-    assert seen_selected == [staged_id], seen_selected
-    assert calls["host"] == 2
+    ]
+    out_exec = _probe_cli_inproc(
+        registry, runtime, *run, "--turn-instance-id", fresh_id,
+        "--validation-command-json", json.dumps([sys.executable, "-c", ok_val]),
+    )
+    assert out_exec["status"] == "committed", out_exec
+    assert seen_selected == [staged_id]
     _assert_successor_published(registry, runtime, staged_id)
 
-    # Explicit --resume-turn-key on the original replan turn still replays idempotently.
-    rc_replay, out_replay = _cli_json([
-        "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
-        "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
-        "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--resume-turn-key", replan_turn_key,
-        "--no-global-sync", "--execute",
-    ])
-    assert rc_replay == 0 and out_replay["status"] == "committed", out_replay
-    assert out_replay.get("replayed") is True, out_replay
-    assert calls["host"] == 2
-    listed_final = _probe_cli_inproc(registry, runtime, "todo", "list", "--goal-id", "loopx-turn-fixture")
-    assert len([t for t in listed_final["todos"] if t.get("title") == "Follow-up step"]) == 1
+    # Neither receipt can dispatch a host or append a second debit.
+    for key in (replan_turn_key, out_exec["resume_turn_key"]):
+        replay = _probe_cli_inproc(registry, runtime, *run, "--resume-turn-key", key)
+        assert replay["status"] == "committed" and replay.get("replayed") is True, replay
+        assert replay["resume_turn_key"] == key
+        assert seen_selected == [staged_id]
+    rows = jsonl_rows(index)
+    assert rows[:len(prior)] == prior
+    journal = turn_journal_path(runtime, goal_id=goal, turn_key=out_exec["resume_turn_key"])
+    plan = json.loads(journal.read_text(encoding="utf-8"))["plan"]
+    identity = plan["transaction"]["settlement_plan"]["identity"]
+    assert (identity["turn_instance_id"], identity["todo_id"]) == (fresh_id, staged_id)
+    assert_run_rows(rows[len(prior):], identity, plan.get("goal_ref"), writebacks=1, debits=1)
+    listed = _probe_cli_inproc(registry, runtime, "todo", "list", "--goal-id", goal)
+    assert [t["todo_id"] for t in listed["todos"] if t["title"] == "Follow-up step"] == [staged_id]
 
 
 def test_manual_redefer_preserved_across_plan_should_run_and_reconcile(
