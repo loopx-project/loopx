@@ -3348,6 +3348,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
     assert bound_interaction["agent_channel"]["delivery_allowed"] is True
     assert "turn_binding_required" not in bound_interaction["cli_channel"]
     plan = bound_interaction["cli_channel"]["settlement_plan"]
+    assert "If no check is declared" in plan["ordered_steps"][0]["precondition"]
     assert plan["identity"]["todo_id"] == TODO_ID
     assert plan["identity"]["agent_id"] == AGENT_ID
     if profile != "codex_app_ssh_goal":
