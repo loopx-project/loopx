@@ -375,6 +375,32 @@ def project_quota_wires_with_head_checks(
     return cast(list[object], wires)
 
 
+def attach_monitor_history(
+    request: dict[str, object], source: Mapping[str, object], history: Mapping[str, object],
+) -> None:
+    """Carry work-lane vetoes into catch-up ranking before the one-item display cap."""
+    selection = cast(dict[str, object], request["selection"])
+    selection["monitor_history"] = history
+    if not history.get("previous_delivery_todo_id"):
+        return
+
+    from ..work_items.work_lane import due_monitor_can_preempt_advancement
+
+    excluded: set[str] = set()
+    for key in TODO_SUMMARY_SOURCE_KEYS:
+        rows = source.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict) or not row.get("next_due_at"):
+                continue
+            todo_id = row.get("todo_id")
+            if isinstance(todo_id, str) and not due_monitor_can_preempt_advancement(row):
+                excluded.add(todo_id)
+    if excluded:
+        selection["monitor_catch_up_exclusions"] = sorted(excluded)
+
+
 def attach_backlog_hygiene_request(
     request: dict[str, object], *, consume_backlog_hygiene: bool,
     hygiene_ack_sources: Sequence[Mapping[str, object]] = (),

@@ -210,8 +210,10 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
       deliveredAt !== null && history.previous_delivery_todo_id && first.payload.todo_id === history.previous_delivery_todo_id &&
       head && head.priority >= first.priority) {
+    const excluded = new Set(requireStringArray(request.monitor_catch_up_exclusions ?? [], "monitor_catch_up_exclusions"));
     for (const row of ordinaryDue) {
       if (bucket(row, agent) !== bucket(head, agent) || row.profileRank !== head.profileRank) break;
+      if (excluded.has(String(row.payload.todo_id))) continue;
       if (row.payload.todo_id && needsCheck(row) && Number(deliveredAt) / 1e6 >= row.schedule!.dueAt! &&
           (!catchUp || row.schedule!.dueAt! < catchUp.schedule!.dueAt!)) catchUp = row;
     }

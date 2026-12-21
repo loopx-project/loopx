@@ -10,7 +10,7 @@ from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
     _decode_quota_summary_wire, attach_backlog_hygiene_request,
     collect_quota_authority_checks, decode_wire_backlog_hygiene,
-    project_quota_planning, project_quota_wires_with_head_checks,
+    attach_monitor_history, project_quota_planning, project_quota_wires_with_head_checks,
 )
 from .summary_item import todo_planning_source_items, todo_summary_source_items
 
@@ -573,7 +573,7 @@ def select_quota_todo_contexts(
             summary_kind=kind, consume_display_views=role == "agent", include_source_reference=not authority_checks,
         )
         if role == "agent" and monitor_history:
-            cast(Payload, request["selection"])["monitor_history"] = monitor_history
+            attach_monitor_history(request, source, monitor_history)
         summary_req = attach_backlog_hygiene_request(
             request, consume_backlog_hygiene=role == "agent" and consume_backlog_hygiene,
             hygiene_ack_sources=hygiene_ack_sources,
