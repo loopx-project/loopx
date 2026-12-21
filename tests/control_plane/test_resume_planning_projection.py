@@ -52,12 +52,12 @@ def _quota_goal(tmp_path, todos, provider, *, retain_display=False):
     return runtime, registry, state
 
 
-def _quota_detail(registry: Path, runtime: Path) -> tuple[int, dict]:
+def _quota_probe(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
     # Inspect the raw policy here. Separate processes below exercise source
     # restoration and capability changes across successive CLI invocations.
     return run_json_cli_inprocess(
         "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-        "--include-detail", "agent-todos", registry_path=registry, runtime_root=runtime,
+        *args, registry_path=registry, runtime_root=runtime,
         env_overrides={"LOOPX_CONTEXT_DELIVERY": "off"},
     )
 
@@ -217,7 +217,7 @@ def test_public_quota_distinguishes_monitor_repair_from_generation_wait(
     )
     before = state.read_bytes()
     assert (b"## Agent Todo" in before) == (provider is None)
-    code, packet = _quota_detail(registry, runtime)
+    code, packet = _quota_probe(registry, runtime, "--include-detail", "agent-todos")
     if provider is None:
         assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
         assert packet["should_run"] is False
@@ -279,7 +279,7 @@ def test_public_quota_replans_completion_cycles_without_reassigning_work(
         retain_display=True,
     )
     before = state.read_bytes()
-    code, packet = _quota_detail(registry, runtime)
+    code, packet = _quota_probe(registry, runtime, "--include-detail", "agent-todos")
     if provider == "legacy":
         assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
         assert packet["should_run"] is False
@@ -365,21 +365,25 @@ def test_public_quota_capacity_wait_uses_provider_after_cutover_without_display_
     )
     before = state.read_bytes()
     assert (b"## Agent Todo" in before) == (provider is None)
-    for capabilities, count in [((), 0), (("--available-capability", "compiler"), 1)]:
-        code, packet = run_json_cli_result(
-            "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
-             *capabilities, registry_path=registry, runtime_root=runtime,
-        )
+
+    def check(code: int, packet: dict, count: int) -> None:
+        assert state.read_bytes() == before
         if provider is None:
             assert code == 1 and packet["error_code"] == "canonical_authority_required", packet
             assert packet["should_run"] is False
-            assert state.read_bytes() == before
-            continue
+            return
         assert code == 0, packet
         assert packet["agent_todo_summary"]["current_agent_deferred_resume_count"] == count
-        if count:
-            assert packet["effective_action"] == "successor_replan_required"
-        assert state.read_bytes() == before
+        assert (packet["effective_action"] == "successor_replan_required") == bool(count)
+
+    # Start cold, then grant and withdraw capacity in one worker to catch stale readiness.
+    cold = run_json_cli_result(
+        "quota", "should-run", "--goal-id", "goal-a", "--agent-id", "agent-a",
+        registry_path=registry, runtime_root=runtime,
+    )
+    check(*cold, count=0)
+    check(*_quota_probe(registry, runtime, "--available-capability", "compiler"), count=1)
+    check(*_quota_probe(registry, runtime), count=0)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

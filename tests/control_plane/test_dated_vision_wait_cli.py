@@ -107,6 +107,16 @@ def _local_cli(registry: Path, runtime: Path, *args: str) -> tuple[int, dict]:
     return rc, read_cli_policy_payload(stdout, returncode=rc)
 
 
+def _replay_cli(registry: Path, runtime: Path, root: Path, monkeypatch, *args: str) -> tuple[int, dict]:
+    """Read durable state from a fresh CLI and Effect namespace."""
+    replay_root = root / "replay"
+    replay_root.mkdir()
+    with monkeypatch.context() as child:
+        for variable in ("TMPDIR", "TEMP", "TMP"):
+            child.setenv(variable, str(replay_root))
+        return cli(registry, runtime, *args)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_mixed_replan_settles_after_return_removes_delegation(tmp_path, isolated_effect, provider):
     from loopx.control_plane.collaboration.peers import request
@@ -442,11 +452,7 @@ def test_future_vision_wait_is_quiet_without_binding_or_poll(tmp_path, monkeypat
     assert first["vision_wait_state"]["resume_when"] == FUTURE
     assert first["goal_frontier_projection"]["replan_required"] is False
     assert first["heartbeat_receipt"].get("closeout_required") is not True
-    # Use a fresh Effect namespace as well as a fresh CLI for durable replay.
-    with monkeypatch.context() as child:
-        for variable in ("TMPDIR", "TEMP", "TMP"):
-            child.setenv(variable, str(tmp_path))
-        rc, replay = cli(registry, runtime, *args)
+    rc, replay = _replay_cli(registry, runtime, tmp_path, monkeypatch, *args)
     assert rc == 0, replay
     assert replay["heartbeat_receipt"]["status"] == "replayed"
     assert replay["interaction_contract"]["agent_channel"]["must_attempt"] is False
@@ -963,14 +969,13 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         build_todo_runtime_shadow_projection(goal_id=GOAL, handoff_mode="soft_claim", todos=todos),
         state_path=state, provider=provider,
     )
-    rc, before = cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
+    rc, before = _local_cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
     assert rc == 0, before
     if historical_gap:
         assert before["agent_todos"]["completed_without_successor_count"] == 1
+    heartbeat = ("quota", "should-run", "--codex-app", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id")
     turn = "blocked-source-review"
-    rc, guard = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", turn,
-                    "--app-automation-current-rrule", "FREQ=MINUTELY;INTERVAL=59")
+    rc, guard = cli(registry, runtime, *heartbeat, turn, "--app-automation-current-rrule", "FREQ=MINUTELY;INTERVAL=59")
     assert rc == 0, guard
     assert guard["effective_action"] == "autonomous_replan_required"
     assert [row["kind"] for row in guard["autonomous_replan_obligation"]["triggers"]] == [
@@ -987,7 +992,7 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         "quota", "should-run", "--codex-app", "--dry-run", "--scheduler-observation",
         "--goal-id", GOAL, "--agent-id", AGENT, "--settled-replan-turn-id", turn,
     )
-    rc, still_open = cli(registry, runtime, *observation_args)
+    rc, still_open = _local_cli(registry, runtime, *observation_args)
     assert rc == 1 and still_open["ok"] is False, still_open
     assert "scheduler_handoff" not in still_open
     failure = followups["failure_hint"]
@@ -1034,10 +1039,15 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         "--agent-vision-json", str(packet),
     )
     unchanged_state = state.read_bytes()
-    for flag, value in (("--turn-instance-id", "unadmitted-turn"), ("--agent-id", "foreign-agent")):
+    other_obligation = obligation[:-1] + ("0" if obligation[-1] != "0" else "1")
+    for flag, value in (
+        ("--turn-instance-id", "unadmitted-turn"),
+        ("--agent-id", "foreign-agent"),
+        ("--replan-obligation-id", other_obligation),
+    ):
         wrong = list(refresh_args)
         wrong[wrong.index(flag) + 1] = value
-        rc, refused = cli(registry, runtime, *wrong)
+        rc, refused = _local_cli(registry, runtime, *wrong)
         assert rc == 1, refused
         assert refused["ok"] is False and not refused.get("appended"), refused
         assert state.read_bytes() == unchanged_state
@@ -1058,12 +1068,12 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
     assert handoff["read_only"] and handoff["inside_agent_settlement"] is False
     observe = shlex.split(handoff["command"])
     assert "--turn-instance-id" not in observe
-    rc, quiet = cli(registry, runtime, *observe[observe.index("quota"):])
+    rc, quiet = _local_cli(registry, runtime, *observe[observe.index("quota"):])
     assert rc == 0, quiet
     assert quiet["scheduler_handoff"] == {
         "original_settlement_identity": identity, "read_only": True,
     }
-    rc, unknown_origin = cli(registry, runtime, *observation_args[:-1], "unadmitted-turn")
+    rc, unknown_origin = _local_cli(registry, runtime, *observation_args[:-1], "unadmitted-turn")
     assert rc == 1 and unknown_origin["ok"] is False, unknown_origin
     assert "scheduler_handoff" not in unknown_origin
     assert quiet["interaction_contract"]["agent_channel"]["must_attempt"] is False
@@ -1086,22 +1096,23 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
         assert state.read_bytes() == settled_state
     assert {path.relative_to(scheduler_directory): path.read_bytes()
             for path in scheduler_directory.rglob("*.json")} == retained_scheduler
-    rc, replay = cli(registry, runtime, *refresh_args, "--settle-turn", "--settlement-receipt")
+    rc, replay = _replay_cli(
+        registry, runtime, tmp_path, monkeypatch, *refresh_args, "--settle-turn", "--settlement-receipt",
+    )
     assert rc == 0 and replay["appended"] is False, replay
     assert replay["settlement_progress"]["state"] == "settled"
+    assert replay["settlement_identity"] == identity
     assert replay["scheduler_handoff"] == handoff
     rc, spent = cli(registry, runtime, "quota", "spend-slot", "--execute", "--goal-id", GOAL,
                     "--agent-id", AGENT, "--replan-obligation-id", obligation, "--turn-instance-id", turn)
     assert rc == 0 and spent["appended"] is False, spent
-    rc, settled = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                      "--agent-id", AGENT, "--turn-instance-id", turn)
+    rc, settled = cli(registry, runtime, *heartbeat, turn)
     assert rc == 0 and settled["effective_action"] == "heartbeat_settled_skip", settled
-    rc, later = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                    "--agent-id", AGENT, "--turn-instance-id", "after-blocked-review")
+    rc, later = _local_cli(registry, runtime, *heartbeat, "after-blocked-review")
     assert rc == 0, later
     assert (later.get("autonomous_replan_obligation") or {}).get("obligation_id") != obligation
     assert later["interaction_contract"]["agent_channel"]["must_attempt"] is False
-    rc, after = cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
+    rc, after = _local_cli(registry, runtime, "todo", "list", "--goal-id", GOAL)
     assert rc == 0, after
     if historical_gap:
         assert after["agent_todos"]["completed_without_successor_count"] == 1
@@ -1164,21 +1175,28 @@ def test_blocked_replan_closes_without_debit_and_retains_scheduled_work(
                     "--task-class", "advancement_task", "--action-kind", "validate", "--execute")
     assert rc == 0 and added["added"] is True, added
     new_work_rollout = rollout_path.read_bytes()
-    rc, ready = cli(registry, runtime, *observe[observe.index("quota"):])
+    rc, ready = _local_cli(registry, runtime, *observe[observe.index("quota"):])
     assert rc == 0, ready
     assert ready["interaction_contract"]["agent_channel"]["must_attempt"] is True
     assert ready["selected_todo"]["todo_id"] == added["todo_id"]
+    assert ready["scheduler_handoff"] == quiet["scheduler_handoff"]
     assert ready["scheduler_hint"]["app_automation"]["recommended_interval_minutes"] == 3
     rc, superseded_plan = cli(registry, runtime, *ack_args)
     assert rc == 1 and superseded_plan.get("scheduler_state_mutated") is not True, superseded_plan
     assert state_path.read_bytes() == after_ack
     assert rollout_path.read_bytes() == new_work_rollout
-    rc, independent = cli(registry, runtime, "quota", "should-run", "--codex-app", "--goal-id", GOAL,
-                          "--agent-id", AGENT, "--turn-instance-id", "independent-after-review")
+    rc, independent = cli(registry, runtime, *heartbeat, "independent-after-review")
     assert rc == 0, independent
     assert independent["selected_todo"]["todo_id"] == added["todo_id"]
     assert independent["interaction_contract"]["agent_channel"]["must_attempt"] is True
 
+    # New work must not replace the settled Turn's identity or authorize a debit.
+    admitted_rollout = rollout_path.read_bytes()
+    rc, original = cli(registry, runtime, *heartbeat, turn)
+    assert rc == 0 and original["effective_action"] == "heartbeat_settled_skip", original
+    assert original["heartbeat_receipt"]["settlement_identity"] == identity
+    assert original["interaction_contract"]["agent_channel"]["must_attempt"] is False
+    assert rollout_path.read_bytes() == admitted_rollout
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
