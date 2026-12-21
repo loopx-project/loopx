@@ -4042,8 +4042,6 @@ export const zh = {
   'loopx.original.queuePlaceholder': '排队下一轮（⌘↩ 插入本轮）…',
   'loopx.original.steerPrimaryPlaceholder': '插入当前回合（⌘↩ 排队下一轮）…',
   'loopx.original.queuedSent': '已加入下一轮排队',
-  'loopx.original.swapToSteerFirst': '当前 Enter 排队、⌘↩ 插入（点击切换反向）',
-  'loopx.original.swapToDefault': '当前 Enter 插入、⌘↩ 排队（点击恢复默认）',
   'loopx.original.queueShortcutHint': (primary: boolean): string => primary ? '排队下一轮 (Enter)' : '排队下一轮 (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean): string => primary ? '插入当前回合 (Enter)' : '插入当前回合 (⌘↩ / Ctrl+Enter)',
   'loopx.original.waitForImages': '本轮结束后即可发送图片。',

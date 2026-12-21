@@ -5,6 +5,7 @@ import {
   parseManagerActiveTurn,
   parseManagerHistory,
   parseManagerHistoryPage,
+  sessionSteering,
   managerHistoryQuery,
   type ChatImage,
   type ManagerActiveTurn,
@@ -391,12 +392,11 @@ export async function readOriginalHistory(
   }
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
-  // Older Cores advertise only live steering, which also supports ordinary image turns.
-  const steeringImages = snapshot.session.steering_images === true;
-  const imagesEnabled = snapshot.session.input_images === true || steeringImages;
+  // Legacy image support allows an ordinary image turn, never a live steer by itself.
+  const imagesEnabled = snapshot.session.input_images === true || snapshot.session.steering_images === true;
   return {
     historyPage: parseManagerHistoryPage(snapshot.message_page),
-    imagesEnabled, steeringImages,
+    imagesEnabled, steering: sessionSteering(snapshot.session),
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,

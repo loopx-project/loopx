@@ -1037,7 +1037,7 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   const encoder = new TextEncoder();
   const posts: { url: string; body: Record<string, unknown> }[] = [];
 
-  const liveSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const liveSession = { ...session, steering: true, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
   const doneSession = { ...session, updated_at: '2026-12-08T10:01:00Z', transcript_revision: 'rev2' };
 
   ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
@@ -1169,10 +1169,13 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
 
   // 4. Composer defaults to queue mode during active turn while exposing Cmd+Enter / steer button for /turns/:tid/steer.
   assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
-  const steerBtn = ui.root.findByProps({ 'data-original-composer-steer': 'true' });
+  assert.ok(ui.root.findByProps({ className: 'split-send-toggle' }));
   const textarea = ui.root.findByType('textarea');
   await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
-  await act(async () => { steerBtn.props.onClick(); await flush(); });
+  await act(async () => {
+    await textarea.props.onKeyDown({ key: 'Enter', metaKey: true, preventDefault() {} });
+    await flush();
+  });
   const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
   assert.ok(steerPost, 'active turn message must call /steer endpoint');
   assert.equal(steerPost.body.message, 'Prioritize regression tests');

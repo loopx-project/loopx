@@ -4044,8 +4044,6 @@ export const en: Messages = {
   'loopx.original.queuePlaceholder': 'Queue for next turn (⌘↩ to steer)…',
   'loopx.original.steerPrimaryPlaceholder': 'Steer running turn (⌘↩ to queue)…',
   'loopx.original.queuedSent': 'Queued for next turn',
-  'loopx.original.swapToSteerFirst': 'Enter queues, ⌘↩ steers (click to swap)',
-  'loopx.original.swapToDefault': 'Enter steers, ⌘↩ queues (click to reset)',
   'loopx.original.queueShortcutHint': (primary: boolean) => primary ? 'Queue for next turn (Enter)' : 'Queue for next turn (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean) => primary ? 'Steer running turn (Enter)' : 'Steer running turn (⌘↩ / Ctrl+Enter)',
   'loopx.original.waitForImages': 'Send your images when this turn finishes.',
