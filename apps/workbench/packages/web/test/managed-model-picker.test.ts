@@ -989,3 +989,274 @@ test('commit-phase cleanup aborts pending save before post-commit microtask on u
   assert.deepEqual(switchPending, [true, false]);
   act(() => switchUi.unmount());
 });
+
+test('same-session executor handoff clears stale catalog on pending/failed load, aborts stale save, and binds pi options', async ctx => {
+  const opencodeSession: OriginalConversation = {
+    ...agySession,
+    sessionId: 'session-1',
+    executorId: 'opencode',
+    modelId: 'opencode-alpha',
+    effort: 'medium',
+    updatedAt: '2026-12-21T03:00:00Z',
+  };
+  const piSession: OriginalConversation = {
+    ...opencodeSession,
+    executorId: 'pi',
+    modelId: 'pi-beta',
+    effort: 'low',
+    updatedAt: '2026-12-21T03:01:00Z',
+  };
+  const opencodeCatalog = {
+    ok: true,
+    schema_version: 'loopx_chat_agent_model_options_v1',
+    agent_id: 'opencode',
+    supported: true,
+    model: {
+      id: 'model',
+      label: 'Model',
+      selected: 'opencode-alpha',
+      options: [
+        { value: 'opencode-alpha', label: 'OpenCode Alpha', reasoning_efforts: ['low', 'medium', 'high'] },
+        { value: 'opencode-gamma', label: 'OpenCode Gamma', reasoning_efforts: ['low', 'high'] },
+      ],
+    },
+  };
+  const piCatalog = {
+    ok: true,
+    schema_version: 'loopx_chat_agent_model_options_v1',
+    agent_id: 'pi',
+    supported: true,
+    model: {
+      id: 'model',
+      label: 'Model',
+      selected: 'pi-beta',
+      options: [
+        { value: 'pi-beta', label: 'Pi Beta', reasoning_efforts: ['low', 'high'] },
+        { value: 'pi-delta', label: 'Pi Delta', reasoning_efforts: ['medium', 'high'] },
+      ],
+    },
+  };
+
+  let piCatalogDeferred = deferred<Response>();
+  let failPiNext = false;
+  let opencodeSaveDeferred = deferred<Response>();
+  let opencodeSaveSignal: AbortSignal | undefined;
+  const saveCalls: Array<Record<string, unknown>> = [];
+
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    if (url.endsWith('/api/chat/agent-model-options')) {
+      if (body?.agent_id === 'opencode') return Response.json(opencodeCatalog);
+      if (body?.agent_id === 'pi') {
+        if (failPiNext) return Response.json({ ok: false }, { status: 503 });
+        return piCatalogDeferred.promise;
+      }
+    }
+    if (url.endsWith('/model-settings')) {
+      saveCalls.push(body ?? {});
+      if (body?.expected_agent_id === 'opencode') {
+        opencodeSaveSignal = init?.signal as AbortSignal | undefined;
+        return opencodeSaveDeferred.promise;
+      }
+      return Response.json({
+        ok: true,
+        session: {
+          session_id: 'session-1',
+          goal_id: 'goal-1',
+          goal_instance_id: 'inst-1',
+          managed_agent_id: 'builder',
+          channel_id: 'agent.builder',
+          session_mode: 'managed_runtime',
+          status: 'ready',
+          agent_id: 'pi',
+          executor_endpoint_id: 'pi',
+          agent_model_id: 'pi-beta',
+          agent_reasoning_effort: 'low',
+          requested_agent_model_id: body?.agent_model_id,
+          requested_agent_reasoning_effort: body?.agent_reasoning_effort,
+          model_settings_supported: true,
+          updated_at: '2026-12-21T03:02:00Z',
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const pendingEvents: boolean[] = [];
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: opencodeSession,
+    token: 'tok',
+    onPending: active => pendingEvents.push(active),
+  }));
+
+  // Open opencode picker and model list, preview slider before handoff.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  // Start an in-flight save on opencode to confirm handoff aborts it cleanly.
+  await act(async () => {
+    ui.root.findByProps({ role: 'slider' }).props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+  });
+  assert.equal(saveCalls.length, 1);
+  assert.equal(opencodeSaveSignal?.aborted, false);
+  assert.deepEqual(pendingEvents, [true]);
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  assert.match(allText(ui.root.findByProps({ 'data-managed-model-panel': 'true' })), /OpenCode Alpha/);
+
+  // 1) Hand off in place to pi on the SAME sessionId while pi catalog is pending.
+  await act(async () => {
+    ui.update(React.createElement(ManagedModelPicker, {
+      target: piSession,
+      token: 'tok',
+      onPending: active => pendingEvents.push(active),
+    }));
+  });
+  assert.equal(opencodeSaveSignal?.aborted, true);
+  assert.deepEqual(pendingEvents, [true, false]);
+  const pendingPanel = ui.root.findByProps({ 'data-managed-model-panel': 'true' });
+  assert.equal(pendingPanel.props['data-executor-id'], 'pi');
+  assert.equal(pendingPanel.findAllByProps({ role: 'menuitemradio' }).length, 0);
+  assert.equal(pendingPanel.findAllByProps({ role: 'slider' }).length, 0);
+  assert.doesNotMatch(allText(pendingPanel), /OpenCode Alpha|OpenCode Gamma/);
+  assert.equal(saveCalls.length, 1);
+
+  opencodeSaveDeferred.reject(new DOMException('aborted', 'AbortError'));
+  await new Promise(resolve => setTimeout(resolve, 0));
+
+  // 2) Reject pi catalog -> still ZERO opencode options and ZERO extra save requests.
+  await act(async () => {
+    piCatalogDeferred.reject(new Error('network down'));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  const failedPanel = ui.root.findByProps({ 'data-managed-model-panel': 'true' });
+  assert.equal(failedPanel.findAllByProps({ role: 'menuitemradio' }).length, 0);
+  assert.equal(failedPanel.findAllByProps({ role: 'slider' }).length, 0);
+  assert.doesNotMatch(allText(failedPanel), /OpenCode Alpha|OpenCode Gamma/);
+  assert.match(allText(failedPanel.findByProps({ role: 'alert' })), new RegExp(t('loopx.original.dialLoadFailed')));
+  assert.equal(saveCalls.length, 1);
+
+  // Trigger another failed refresh while on pi.
+  failPiNext = true;
+  await act(async () => {
+    failedPanel.findByProps({ className: 'icon-btn effort-reset' }).props.onClick();
+  });
+  assert.equal(ui.root.findAllByProps({ role: 'menuitemradio' }).length, 0);
+  assert.equal(saveCalls.length, 1);
+
+  // 3) Resolve pi catalog -> ONLY pi options render, and selecting one sends pi identity + new updatedAt.
+  failPiNext = false;
+  piCatalogDeferred = deferred<Response>();
+  await act(async () => {
+    ui.root.findByProps({ className: 'icon-btn effort-reset' }).props.onClick();
+  });
+  await act(async () => {
+    piCatalogDeferred.resolve(Response.json(piCatalog));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  const listPanel = ui.root.findByProps({ 'data-managed-model-panel': 'true' });
+  const listText = allText(listPanel);
+  assert.match(listText, /Pi Beta/);
+  assert.match(listText, /Pi Delta/);
+  assert.doesNotMatch(listText, /OpenCode Alpha|OpenCode Gamma/);
+
+  await act(async () => {
+    const deltaBtn = listPanel.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Pi Delta'))!;
+    deltaBtn.props.onClick();
+  });
+  assert.equal(saveCalls.length, 2);
+  assert.deepEqual(saveCalls[1], {
+    agent_model_id: 'pi-delta',
+    agent_reasoning_effort: null,
+    expected_agent_id: 'pi',
+    if_session_updated_at: piSession.updatedAt,
+  });
+
+  // 4) Same-executor manual refresh keeps existing pi options visible while pending.
+  piCatalogDeferred = deferred<Response>();
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    ui.root.findByProps({ className: 'icon-btn model-refresh' }).props.onClick();
+  });
+  const refreshingRows = ui.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(refreshingRows.length, 2);
+  assert.ok(refreshingRows.every(row => row.props.disabled === true));
+  await act(async () => {
+    piCatalogDeferred.resolve(Response.json(piCatalog));
+    await new Promise(resolve => setTimeout(resolve, 0));
+  });
+  assert.ok(ui.root.findAllByProps({ role: 'menuitemradio' }).every(row => row.props.disabled === false));
+  act(() => ui.unmount());
+});
+
+test('409 conflict stays cleared on stale updatedAt and auto-recovers when fresh updatedAt arrives', async ctx => {
+  let catalogFetches = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/api/chat/agent-model-options')) {
+      catalogFetches += 1;
+      return Response.json(agyCatalog);
+    }
+    if (url.endsWith('/model-settings')) {
+      return Response.json({ ok: false, error_code: 'session_conflict', error: 'session changed' }, { status: 409 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+  }));
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(catalogFetches, 1);
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 1);
+
+  await act(async () => {
+    ui.root.findByProps({ role: 'slider' }).props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+  });
+  assert.equal(allText(ui.root.findByProps({ role: 'alert' })), t('loopx.original.dialConflict'));
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 0);
+
+  // Close & reopen while updatedAt is STILL stale -> does NOT auto-refetch or show slider.
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(catalogFetches, 1);
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 0);
+  assert.equal(allText(ui.root.findByProps({ role: 'alert' })), t('loopx.original.dialConflict'));
+
+  // Parent refreshes target with a newer updatedAt on the same executor; close & reopen auto-recovers.
+  const refreshedSession: OriginalConversation = {
+    ...agySession,
+    updatedAt: '2026-12-21T02:09:00Z',
+  };
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  await act(async () => {
+    ui.update(React.createElement(ManagedModelPicker, {
+      target: refreshedSession,
+      token: 'tok',
+    }));
+  });
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(catalogFetches, 2);
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 1);
+  act(() => ui.unmount());
+});

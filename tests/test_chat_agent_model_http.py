@@ -820,3 +820,53 @@ def test_managed_model_settings_rejects_handoff_racing_between_load_and_atomic_w
         assert persisted["requested_agent_reasoning_effort"] == "low"
     finally:
         cleanup()
+
+
+def test_ordinary_codex_model_switch_preserves_424_on_unsupported_inherited_effort(current_session_settings, monkeypatch):
+    store, session, post = current_session_settings
+    sid = session["session_id"]
+    monkeypatch.setattr("loopx.chat.providers.codex_model_options", lambda *_args, **_kwargs: {
+        "options": [
+            {"value": "first", "reasoning_efforts": ["low", "high"]},
+            {"value": "new-model-high-only", "reasoning_efforts": ["high"]},
+        ]
+    })
+    before = store.load_session(sid)
+    assert before.get("managed_agent_id") is None
+    assert before["requested_agent_reasoning_effort"] == "low"
+
+    status, body = post({"agent_model_id": "new-model-high-only"})
+    assert status == 424, body
+    assert body["error_code"] == "unsupported_configuration"
+    after = ChatSessionStore(store.root.parent).load_session(sid)
+    assert after == before
+    assert after["requested_agent_model_id"] == "first"
+    assert after["requested_agent_reasoning_effort"] == "low"
+
+
+def test_managed_model_switch_omitting_effort_clears_unsupported_inherited_effort(tmp_path, monkeypatch):
+    store, _controller, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
+        upstream_mode="chat", model="first", effort="low",
+    )
+    sid = session["session_id"]
+    monkeypatch.setattr("loopx.chat.providers.codex_model_options", lambda *_args, **_kwargs: {
+        "options": [
+            {"value": "first", "reasoning_efforts": ["low", "high"]},
+            {"value": "new-model-high-only", "reasoning_efforts": ["high"]},
+        ]
+    })
+    try:
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "new-model-high-only",
+            "expected_agent_id": "codex",
+            "if_session_updated_at": session["updated_at"],
+        })
+        assert status == 200, body
+        assert body["session"]["requested_agent_model_id"] == "new-model-high-only"
+        assert body["session"]["requested_agent_reasoning_effort"] is None
+        after = store.load_session(sid)
+        assert after["requested_agent_model_id"] == "new-model-high-only"
+        assert after["requested_agent_reasoning_effort"] is None
+    finally:
+        cleanup()

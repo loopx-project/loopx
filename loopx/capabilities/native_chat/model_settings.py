@@ -432,7 +432,13 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
                                           error_code="unsupported_configuration", gate=None)
         else:
             previous_effort = session.get("requested_agent_reasoning_effort") or session.get("agent_reasoning_effort")
-            selected_effort = previous_effort if previous_effort and previous_effort in supported_efforts else None
+            if is_managed:
+                selected_effort = previous_effort if previous_effort and previous_effort in supported_efforts else None
+            else:
+                selected_effort = previous_effort
+                if selected_effort and selected_effort not in supported_efforts:
+                    raise CodexChatAgentError("Choose a supported reasoning effort for this model; the saved configuration is unchanged.",
+                                              error_code="unsupported_configuration", gate=None)
         if session.get("project_context") is not None:
             controller.project_contexts.session_context(session)
         expected_statuses = {"ready", "resume_failed"} if is_managed else {"ready", "busy", "resuming", "resume_failed"}
