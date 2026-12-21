@@ -1,63 +1,84 @@
 from __future__ import annotations
 
+import importlib
 import json
 from pathlib import Path
 from typing import Any
 
-from .agent_registry import registered_agent_ids_for_goal
-from .command_invocation import validate_cli_bin
-from .control_plane.projects.identity import default_goal_id
-from .control_plane.todos.contract import normalize_todo_claimed_by
-from .paths import registered_goal_state_file, validate_goal_id_path_segment
-from .capabilities.issue_fix.command_templates import (
-    ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE,
-    build_issue_fix_goal_command_templates,
-)
-from .control_plane.goals.orphaned_goal_state import (
-    absent_goal_connection,
-    fence_command_pack,
-    guided_fence,
-)
-from .control_plane.goals.start_contract import (
-    build_goal_start_contract,
-    build_goal_start_prompt,
-)
-from .control_plane.goals.start_goal_todo_delta import (
-    existing_runnable_agent_frontier,
-    start_goal_initial_batch_applicable,
-    todo_authoring_steps,
-)
-from .control_plane.scheduler.execution_context import (
-    GUIDED_START_TURN_RUNTIME_PROFILES,
-)
-from .host_loop_activation import (
-    agent_type_for_host_surface,
-    build_host_loop_activation_packet,
-    scheduler_command_binding_for_agent_type,
-)
-from .history import load_registry
-from .presentation.renderers.start_goal_markdown import (
-    CANONICAL_SLASH_COMMAND as CANONICAL_SLASH_COMMAND,
-    render_loopx_bootstrap_command_pack_markdown as render_loopx_bootstrap_command_pack_markdown,
-    render_loopx_bootstrap_command_pack_message as render_loopx_bootstrap_command_pack_message,
-    render_start_goal_guided_markdown as render_start_goal_guided_markdown,
-)
-from .project_alias import resolve_canonical_project_alias
-from .project_prompt import (
-    DEFAULT_HANDOFF_ADAPTER_KIND,
-    DEFAULT_HANDOFF_ADAPTER_STATUS,
-    render_available_capability_args,
-    render_cli_command_prefix,
-    render_goal_start_bootstrap_command,
-    render_optional_cli_arg,
-    render_quota_guard_command,
-    render_refresh_state_command,
-    shell_arg_for_host,
-)
-from .paths import global_registry_path, resolve_runtime_root
-from .registry import registry_goals, resolve_state_file
-from .slash_commands import build_slash_command_catalog
-from .thread_agent_binding import normalize_thread_id, resolve_thread_agent_binding
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": (".agent_registry", "registered_agent_ids_for_goal"),
+    "validate_cli_bin": (".command_invocation", "validate_cli_bin"),
+    "default_goal_id": (".control_plane.projects.identity", "default_goal_id"),
+    "normalize_todo_claimed_by": (".control_plane.todos.contract", "normalize_todo_claimed_by"),
+    "registered_goal_state_file": (".paths", "registered_goal_state_file"),
+    "validate_goal_id_path_segment": (".paths", "validate_goal_id_path_segment"),
+    "ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE": (".capabilities.issue_fix.command_templates", "ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE"),
+    "build_issue_fix_goal_command_templates": (".capabilities.issue_fix.command_templates", "build_issue_fix_goal_command_templates"),
+    "absent_goal_connection": (".control_plane.goals.orphaned_goal_state", "absent_goal_connection"),
+    "fence_command_pack": (".control_plane.goals.orphaned_goal_state", "fence_command_pack"),
+    "guided_fence": (".control_plane.goals.orphaned_goal_state", "guided_fence"),
+    "build_goal_start_contract": (".control_plane.goals.start_contract", "build_goal_start_contract"),
+    "build_goal_start_prompt": (".control_plane.goals.start_contract", "build_goal_start_prompt"),
+    "existing_runnable_agent_frontier": (".control_plane.goals.start_goal_todo_delta", "existing_runnable_agent_frontier"),
+    "start_goal_initial_batch_applicable": (".control_plane.goals.start_goal_todo_delta", "start_goal_initial_batch_applicable"),
+    "todo_authoring_steps": (".control_plane.goals.start_goal_todo_delta", "todo_authoring_steps"),
+    "GUIDED_START_TURN_RUNTIME_PROFILES": (".control_plane.scheduler.execution_context", "GUIDED_START_TURN_RUNTIME_PROFILES"),
+    "agent_type_for_host_surface": (".host_loop_activation", "agent_type_for_host_surface"),
+    "build_host_loop_activation_packet": (".host_loop_activation", "build_host_loop_activation_packet"),
+    "scheduler_command_binding_for_agent_type": (".host_loop_activation", "scheduler_command_binding_for_agent_type"),
+    "load_registry": (".history", "load_registry"),
+    "CANONICAL_SLASH_COMMAND": (".presentation.renderers.start_goal_markdown", "CANONICAL_SLASH_COMMAND"),
+    "render_loopx_bootstrap_command_pack_markdown": (".presentation.renderers.start_goal_markdown", "render_loopx_bootstrap_command_pack_markdown"),
+    "render_loopx_bootstrap_command_pack_message": (".presentation.renderers.start_goal_markdown", "render_loopx_bootstrap_command_pack_message"),
+    "render_start_goal_guided_markdown": (".presentation.renderers.start_goal_markdown", "render_start_goal_guided_markdown"),
+    "resolve_canonical_project_alias": (".project_alias", "resolve_canonical_project_alias"),
+    "DEFAULT_HANDOFF_ADAPTER_KIND": (".project_prompt", "DEFAULT_HANDOFF_ADAPTER_KIND"),
+    "DEFAULT_HANDOFF_ADAPTER_STATUS": (".project_prompt", "DEFAULT_HANDOFF_ADAPTER_STATUS"),
+    "render_available_capability_args": (".project_prompt", "render_available_capability_args"),
+    "render_cli_command_prefix": (".project_prompt", "render_cli_command_prefix"),
+    "render_goal_start_bootstrap_command": (".project_prompt", "render_goal_start_bootstrap_command"),
+    "render_optional_cli_arg": (".project_prompt", "render_optional_cli_arg"),
+    "render_quota_guard_command": (".project_prompt", "render_quota_guard_command"),
+    "render_refresh_state_command": (".project_prompt", "render_refresh_state_command"),
+    "shell_arg_for_host": (".project_prompt", "shell_arg_for_host"),
+    "global_registry_path": (".paths", "global_registry_path"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "registry_goals": (".registry", "registry_goals"),
+    "resolve_state_file": (".registry", "resolve_state_file"),
+    "build_slash_command_catalog": (".slash_commands", "build_slash_command_catalog"),
+    "normalize_thread_id": (".thread_agent_binding", "normalize_thread_id"),
+    "resolve_thread_agent_binding": (".thread_agent_binding", "resolve_thread_agent_binding"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def shell_arg_for_host(*args: Any, **kwargs: Any) -> Any:
+    from .project_prompt import shell_arg_for_host as _shell_arg_for_host
+
+    return _shell_arg_for_host(*args, **kwargs)
+
+
+def render_cli_command_prefix(*args: Any, **kwargs: Any) -> Any:
+    from .project_prompt import render_cli_command_prefix as _render_cli_command_prefix
+
+    return _render_cli_command_prefix(*args, **kwargs)
 
 SCHEMA_VERSION = "loopx_bootstrap_command_pack_v0"
 GUIDED_START_SCHEMA_VERSION = "loopx_start_goal_guided_v0"
@@ -276,11 +297,11 @@ def _start_goal_common_tail(
         + (f" --thread-id {shell_arg_for_host(thread_id)}" if thread_id else "")
         + (" --new-peer" if new_peer else "")
         + (f" --host-surface {shell_arg_for_host(host_surface)}" if host_surface else "")
-        + render_available_capability_args(available_capabilities)
+        + _lazy("render_available_capability_args")(available_capabilities)
         + (" --fine-grained" if fine_grained else "")
         + (f" --capability-route {shell_arg_for_host(capability_route)}" if capability_route else "")
         + (f" --goal-text {shell_arg_for_host(goal_text)}" if goal_text else "")
-        + render_optional_cli_arg("--display-name", display_name)
+        + _lazy("render_optional_cli_arg")("--display-name", display_name)
         + (" --include-command-pack-detail" if include_command_pack_detail else "")
     )
 
@@ -526,7 +547,7 @@ def build_start_goal_host_surface_selection_packet(
         "project": resolved_project,
         "goal_id": goal_id,
         "agent_id": agent_id,
-        "thread_id": normalize_thread_id(thread_id),
+        "thread_id": _lazy("normalize_thread_id")(thread_id),
         "new_peer": new_peer,
         "host_surface": None,
         "goal_text": normalized_goal_text,
@@ -542,7 +563,7 @@ def build_start_goal_host_surface_selection_packet(
         "command_pack_detail_included": include_command_pack_detail,
         "safety_contract": _guided_safety_contract(mutation_commands_are_previewed=False),
     }
-    payload["message"] = render_start_goal_guided_markdown(payload)
+    payload["message"] = _lazy("render_start_goal_guided_markdown")(payload)
     payload["packet_summary"] = _build_packet_summary(
         payload,
         packet_kind="guided_start_host_surface_selection",
@@ -569,7 +590,7 @@ def _read_registry(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     if not path.is_file():
         return None, None
     try:
-        payload = load_registry(path)
+        payload = _lazy("load_registry")(path)
     except (OSError, ValueError) as exc:
         return None, str(exc)
     return payload, None
@@ -594,7 +615,7 @@ def _runtime_roots(
 ) -> tuple[str | None, str | None]:
     if runtime_root_arg:
         resolved = str(
-            resolve_runtime_root(
+            _lazy("resolve_runtime_root")(
                 registry or {},
                 override=runtime_root_arg,
                 registry_path=registry_path,
@@ -603,7 +624,7 @@ def _runtime_roots(
         return resolved, resolved
     if not isinstance(registry, dict) or not registry.get("common_runtime_root"):
         return None, None
-    return None, str(resolve_runtime_root(registry, registry_path=registry_path))
+    return None, str(_lazy("resolve_runtime_root")(registry, registry_path=registry_path))
 
 
 def _select_goal(goals: list[dict[str, Any]], goal_id: str | None) -> tuple[str, dict[str, Any] | None]:
@@ -626,7 +647,7 @@ def _declared_project_runtime(registry_path: Path) -> str | None:
         return None
     registry, _ = _read_registry(registry_path)
     if registry and registry.get("common_runtime_root"):
-        return str(resolve_runtime_root(registry, registry_path=registry_path))
+        return str(_lazy("resolve_runtime_root")(registry, registry_path=registry_path))
     return None
 
 
@@ -643,7 +664,7 @@ def resolve_bootstrap_project_route(
     runtime_root = None
     if runtime_root_arg:
         registry_path = _resolve_project(project) / ".loopx" / "registry.json"
-        runtime_root = str(resolve_runtime_root({}, runtime_root_arg, registry_path=registry_path))
+        runtime_root = str(_lazy("resolve_runtime_root")({}, runtime_root_arg, registry_path=registry_path))
     if connection_snapshot is not None:
         return runtime_root, connection_snapshot
 
@@ -693,10 +714,10 @@ def _inspect_bootstrap_connection(
     input_project = _resolve_project(project)
     input_registry = input_project / ".loopx" / "registry.json"
     alias = (
-        resolve_canonical_project_alias(
+        _lazy("resolve_canonical_project_alias")(
             input_project,
             goal_id=goal_id,
-            global_registry=global_registry_path(Path(runtime_root)) if runtime_root else None,
+            global_registry=_lazy("global_registry_path")(Path(runtime_root)) if runtime_root else None,
             # A nested project with its own registry keeps its route. A
             # directory without one can still discover its enclosing checkout.
             require_worktree_root=input_registry.is_file(),
@@ -717,8 +738,8 @@ def _inspect_bootstrap_connection(
     registry_path = resolved_project / ".loopx" / "registry.json"
     registry_exists = registry_path.exists()
     registry, registry_error = _read_registry(registry_path) if registry_exists else (None, None)
-    inferred_goal_id = goal_id or default_goal_id(resolved_project)
-    state_file = registered_goal_state_file(resolved_project, inferred_goal_id, registry)
+    inferred_goal_id = goal_id or _lazy("default_goal_id")(resolved_project)
+    state_file = _lazy("registered_goal_state_file")(resolved_project, inferred_goal_id, registry)
     base_connection = {
         "input_project": str(input_project),
         "project": str(resolved_project),
@@ -727,12 +748,12 @@ def _inspect_bootstrap_connection(
     }
 
     def shared_registry_path() -> Path:
-        return global_registry_path(resolve_runtime_root(
+        return _lazy("global_registry_path")(_lazy("resolve_runtime_root")(
             registry or {}, override=runtime_root, registry_path=registry_path,
         ))
 
     if registry_error:
-        return absent_goal_connection(
+        return _lazy("absent_goal_connection")(
             base_connection=base_connection,
             shared_registry=shared_registry_path(),
             goal_id=inferred_goal_id,
@@ -743,7 +764,7 @@ def _inspect_bootstrap_connection(
         ), registry
 
     if not registry:
-        return absent_goal_connection(
+        return _lazy("absent_goal_connection")(
             base_connection=base_connection,
             shared_registry=shared_registry_path(),
             goal_id=inferred_goal_id,
@@ -753,19 +774,19 @@ def _inspect_bootstrap_connection(
             absence_reason="project-local .loopx/registry.json is missing",
         ), registry
 
-    goals = registry_goals(registry)
+    goals = _lazy("registry_goals")(registry)
     selected_goal_id, selected_goal = _select_goal(goals, goal_id)
     resolved_goal_id = selected_goal_id or inferred_goal_id
-    fallback_state_file = registered_goal_state_file(resolved_project, resolved_goal_id, registry)
+    fallback_state_file = _lazy("registered_goal_state_file")(resolved_project, resolved_goal_id, registry)
     goal_state_file = (
-        resolve_state_file(resolved_project, str(selected_goal.get("state_file")))
+        _lazy("resolve_state_file")(resolved_project, str(selected_goal.get("state_file")))
         if selected_goal and selected_goal.get("state_file")
         else None
     )
     state_file = goal_state_file or fallback_state_file
 
     if selected_goal is None:
-        return absent_goal_connection(
+        return _lazy("absent_goal_connection")(
             base_connection=base_connection,
             shared_registry=shared_registry_path(),
             goal_id=resolved_goal_id,
@@ -824,13 +845,15 @@ def _bootstrap_command(
     dry_run: bool,
     fine_grained: bool = False,
 ) -> str:
+    adapter_kind = _lazy("DEFAULT_HANDOFF_ADAPTER_KIND")
+    adapter_status = _lazy("DEFAULT_HANDOFF_ADAPTER_STATUS")
     command = (
         f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)}"
         " bootstrap"
         " --project ."
         f" --goal-id {shell_arg_for_host(goal_id)}"
-        f" --adapter-kind {shell_arg_for_host(DEFAULT_HANDOFF_ADAPTER_KIND)}"
-        f" --adapter-status {shell_arg_for_host(DEFAULT_HANDOFF_ADAPTER_STATUS)}"
+        f" --adapter-kind {shell_arg_for_host(adapter_kind)}"
+        f" --adapter-status {shell_arg_for_host(adapter_status)}"
     )
     if fine_grained:
         command += " --fine-grained"
@@ -915,7 +938,7 @@ def _goal_issue_fix_commands(
 
     if capability_route is None and not monolithic_cli_available():
         return {}
-    return build_issue_fix_goal_command_templates(cli_bin=cli_bin, goal_id=goal_id, agent_id=agent_id)
+    return _lazy("build_issue_fix_goal_command_templates")(cli_bin=cli_bin, goal_id=goal_id, agent_id=agent_id)
 
 
 class BootstrapInputValidationError(ValueError):
@@ -936,16 +959,16 @@ def validate_optional_bootstrap_inputs(
                 "goal id must not include control characters"
             )
         try:
-            normalized_goal_id = validate_goal_id_path_segment(goal_id)
+            normalized_goal_id = _lazy("validate_goal_id_path_segment")(goal_id)
         except ValueError as exc:
             raise BootstrapInputValidationError(str(exc)) from exc
     normalized_agent_id: str | None = None
     if agent_id is not None:
-        normalized_agent_id = normalize_todo_claimed_by(agent_id)
+        normalized_agent_id = _lazy("normalize_todo_claimed_by")(agent_id)
         if normalized_agent_id is None:
             raise BootstrapInputValidationError("agent_id must be a valid LoopX agent id")
     try:
-        validated_cli_bin = validate_cli_bin(cli_bin)
+        validated_cli_bin = _lazy("validate_cli_bin")(cli_bin)
     except ValueError as exc:
         raise BootstrapInputValidationError(str(exc)) from exc
     return normalized_goal_id, normalized_agent_id, validated_cli_bin
@@ -975,7 +998,7 @@ def build_loopx_bootstrap_command_pack(
         agent_id=agent_id,
         cli_bin=cli_bin,
     )
-    agent_type = agent_type_for_host_surface(host_surface)
+    agent_type = _lazy("agent_type_for_host_surface")(host_surface)
     runtime_root_override, (inspection, registry_payload) = resolve_bootstrap_project_route(
         project, goal_id=goal_id, runtime_root_arg=runtime_root_arg,
         explicit_project_registry=explicit_project_registry if agent_type == "codex-app" else None,
@@ -987,7 +1010,7 @@ def build_loopx_bootstrap_command_pack(
     connected = inspection.get("connection_state") == "connected"
     mutation_confirmation_required = bool(inspection.get("mutation_confirmation_required"))
     normalized_goal_text = " ".join(goal_text.split()) if goal_text else None
-    normalized_thread_id = normalize_thread_id(thread_id)
+    normalized_thread_id = _lazy("normalize_thread_id")(thread_id)
     explicit_goal_start = bool(normalized_goal_text)
     selected_capability_route = _selected_goal_capability_route(capability_route)
     issue_fix_hint_commands = _goal_issue_fix_commands(
@@ -997,12 +1020,12 @@ def build_loopx_bootstrap_command_pack(
     registry_goal = next(
         (
             goal
-            for goal in registry_goals(registry_payload or {})
+            for goal in _lazy("registry_goals")(registry_payload or {})
             if str(goal.get("id")) == resolved_goal_id
         ),
         None,
     )
-    registered_agents = registered_agent_ids_for_goal(registry_goal)
+    registered_agents = _lazy("registered_agent_ids_for_goal")(registry_goal)
     command_runtime_root, identity_runtime_root = _runtime_roots(
         registry_payload,
         registry_path=registry_path,
@@ -1011,7 +1034,7 @@ def build_loopx_bootstrap_command_pack(
     activation_registry = resolve_bootstrap_activation_registry(
         agent_type, registry_path, connected=connected, runtime_root_override=runtime_root_override,
     )
-    thread_binding = resolve_thread_agent_binding(
+    thread_binding = _lazy("resolve_thread_agent_binding")(
         registry_goal,
         host_surface=host_surface,
         thread_id=normalized_thread_id,
@@ -1050,7 +1073,7 @@ def build_loopx_bootstrap_command_pack(
         dry_run=False,
         fine_grained=fine_grained,
     )
-    host_loop_activation = build_host_loop_activation_packet(
+    host_loop_activation = _lazy("build_host_loop_activation_packet")(
         agent_type=agent_type,
         goal_id=resolved_goal_id,
         cli_bin=cli_bin,
@@ -1079,15 +1102,15 @@ def build_loopx_bootstrap_command_pack(
     activation_commands = activation_commands if isinstance(activation_commands, dict) else {}
     heartbeat_prompt_command = activation_commands.get("heartbeat_prompt")
     heartbeat_prompt_json_command = activation_commands.get("heartbeat_prompt_json")
-    scheduler_command_binding = scheduler_command_binding_for_agent_type(agent_type)
+    scheduler_command_binding = _lazy("scheduler_command_binding_for_agent_type")(agent_type)
     guided_start_begins_turn = bool(
         explicit_goal_start
         and selected_agent_id
         and scheduler_command_binding.get("runtime_profile")
-        in {profile.value for profile in GUIDED_START_TURN_RUNTIME_PROFILES}
+        in {profile.value for profile in _lazy("GUIDED_START_TURN_RUNTIME_PROFILES")}
     )
     quota_guard_command = (
-        render_quota_guard_command(
+        _lazy("render_quota_guard_command")(
             resolved_goal_id,
             cli_bin=cli_bin,
             runtime_root=command_runtime_root,
@@ -1102,12 +1125,12 @@ def build_loopx_bootstrap_command_pack(
         else None
     )
     goal_start_quota_should_run = quota_guard_command
-    command_prefix = render_cli_command_prefix(
+    command_prefix = _lazy("render_cli_command_prefix")(
         cli_bin=cli_bin,
         runtime_root=command_runtime_root,
     )
     status_command = _project_command(resolved_project, f"{command_prefix} status")
-    goal_start_bootstrap_command = render_goal_start_bootstrap_command(
+    goal_start_bootstrap_command = _lazy("render_goal_start_bootstrap_command")(
         project=resolved_project,
         goal_id=resolved_goal_id,
         goal_text=normalized_goal_text,
@@ -1116,13 +1139,13 @@ def build_loopx_bootstrap_command_pack(
         fine_grained=fine_grained,
         display_name=display_name,
     )
-    goal_start_plan_prompt = build_goal_start_prompt(
+    goal_start_plan_prompt = _lazy("build_goal_start_prompt")(
         goal_text=normalized_goal_text,
         goal_id=resolved_goal_id,
         agent_id=str(selected_agent_id) if selected_agent_id else None,
         fine_grained=fine_grained,
     )
-    slash_command_catalog = build_slash_command_catalog(cli_bin=cli_bin)
+    slash_command_catalog = _lazy("build_slash_command_catalog")(cli_bin=cli_bin)
     from .hosts.agy.thread_activity import render_goal_start_bind_thread_command
 
     identity_selection_gate = host_loop_activation.get("identity_selection_gate")
@@ -1164,7 +1187,7 @@ def build_loopx_bootstrap_command_pack(
     payload: dict[str, Any] = {
         "ok": True,
         "schema_version": SCHEMA_VERSION,
-        "slash_command": CANONICAL_SLASH_COMMAND,
+        "slash_command": _lazy("CANONICAL_SLASH_COMMAND"),
         "slash_forms": _slash_forms(),
         "canonical_cli_command": (
             f"{command_prefix} bootstrap-command-pack --project {shell_arg_for_host(resolved_project)} "
@@ -1196,7 +1219,7 @@ def build_loopx_bootstrap_command_pack(
         "available_slash_commands": slash_command_catalog,
         "onboarding_hint": slash_command_catalog["onboarding"],
         "recommended_next_step": recommended_next_step,
-        "goal_start_contract": build_goal_start_contract(
+        "goal_start_contract": _lazy("build_goal_start_contract")(
             goal_text=normalized_goal_text,
             selected_capability_route=selected_capability_route,
             connected=connected,
@@ -1235,7 +1258,7 @@ def build_loopx_bootstrap_command_pack(
                 agent_id=selected_agent_id,
                 binding_status=thread_binding.get("status"),
             ),
-            "goal_start_refresh_state": render_refresh_state_command(
+            "goal_start_refresh_state": _lazy("render_refresh_state_command")(
                 resolved_goal_id,
                 cli_bin=cli_bin,
                 runtime_root=command_runtime_root,
@@ -1254,7 +1277,7 @@ def build_loopx_bootstrap_command_pack(
                     if selected_agent_id
                     else ""
                 )
-                + render_available_capability_args(available_capabilities)
+                + _lazy("render_available_capability_args")(available_capabilities)
             ),
             "goal_start_quota_should_run": goal_start_quota_should_run,
             "identity_selection_choices": (
@@ -1282,13 +1305,13 @@ def build_loopx_bootstrap_command_pack(
             "host_loop_activation_allowed": activation_allowed,
         },
     }
-    fence_command_pack(payload, command_prefix=command_prefix)
+    _lazy("fence_command_pack")(payload, command_prefix=command_prefix)
     if normalized_thread_id:
         payload["thread_id"] = normalized_thread_id
         payload["thread_agent_binding"] = thread_binding_projection
     if new_peer:
         payload["new_peer"] = True
-    payload["message"] = render_loopx_bootstrap_command_pack_message(payload)
+    payload["message"] = _lazy("render_loopx_bootstrap_command_pack_message")(payload)
     payload["packet_summary"] = _build_packet_summary(
         payload,
         packet_kind="bootstrap_command_pack",
@@ -1325,12 +1348,12 @@ def _build_multi_goal_start_selection_packet(
     if not registry:
         return None
     registry_path = Path(str(inspection["registry"]))
-    goals = registry_goals(registry)
+    goals = _lazy("registry_goals")(registry)
     if len(goals) <= 1:
         return None
 
     normalized_goal_text = " ".join(goal_text.split())
-    normalized_thread_id = normalize_thread_id(thread_id)
+    normalized_thread_id = _lazy("normalize_thread_id")(thread_id)
     resolved_project = str(inspection["project"])
     command_runtime_root, _ = _runtime_roots(
         registry,
@@ -1366,7 +1389,7 @@ def _build_multi_goal_start_selection_packet(
                 "goal_id": candidate_goal_id,
                 "status": goal.get("status"),
                 "state_file": goal.get("state_file"),
-                "registered_agents": registered_agent_ids_for_goal(goal),
+                "registered_agents": _lazy("registered_agent_ids_for_goal")(goal),
                 "rerun_command": rerun_command,
             }
         )
@@ -1401,11 +1424,11 @@ def _build_multi_goal_start_selection_packet(
         "summary": reason,
         "goal_selection_gate": goal_selection_gate,
     }
-    slash_command_catalog = build_slash_command_catalog(cli_bin=cli_bin)
+    slash_command_catalog = _lazy("build_slash_command_catalog")(cli_bin=cli_bin)
     command_pack: dict[str, Any] = {
         "ok": True,
         "schema_version": SCHEMA_VERSION,
-        "slash_command": CANONICAL_SLASH_COMMAND,
+        "slash_command": _lazy("CANONICAL_SLASH_COMMAND"),
         "slash_forms": _slash_forms(),
         "canonical_cli_command": None,
         "read_only": True,
@@ -1414,7 +1437,7 @@ def _build_multi_goal_start_selection_packet(
         "goal_id": None,
         "agent_id": None,
         "requested_agent_id": agent_id,
-        "agent_type": agent_type_for_host_surface(host_surface),
+        "agent_type": _lazy("agent_type_for_host_surface")(host_surface),
         "host_surface": host_surface,
         "project_connection": connection,
         "goal_selection_gate": goal_selection_gate,
@@ -1428,11 +1451,11 @@ def _build_multi_goal_start_selection_packet(
         "available_slash_commands": slash_command_catalog,
         "onboarding_hint": slash_command_catalog["onboarding"],
         "recommended_next_step": recommended_next_step,
-        "goal_start_contract": build_goal_start_contract(
+        "goal_start_contract": _lazy("build_goal_start_contract")(
             goal_text=normalized_goal_text,
             selected_capability_route=selected_capability_route,
             connected=True,
-            agent_type=agent_type_for_host_surface(host_surface),
+            agent_type=_lazy("agent_type_for_host_surface")(host_surface),
             issue_fix_commands=issue_fix_commands,
             fine_grained=fine_grained,
         ),
@@ -1537,7 +1560,7 @@ def _build_multi_goal_start_selection_packet(
         "command_pack_detail_included": include_command_pack_detail,
         "safety_contract": _guided_safety_contract(mutation_commands_are_previewed=False),
     }
-    payload["message"] = render_start_goal_guided_markdown(payload)
+    payload["message"] = _lazy("render_start_goal_guided_markdown")(payload)
     payload["packet_summary"] = _build_packet_summary(
         payload,
         packet_kind="guided_start_goal",
@@ -1702,7 +1725,7 @@ def build_start_goal_guided_packet(
     )
     project_connection = command_pack.get("project_connection")
     guided_frontier = (
-        existing_runnable_agent_frontier(
+        _lazy("existing_runnable_agent_frontier")(
             project_connection,
             resolved_goal_id=str(command_pack.get("goal_id") or ""),
             effective_agent_id=str(command_pack.get("agent_id") or "") or None,
@@ -1714,7 +1737,7 @@ def build_start_goal_guided_packet(
         else None
     )
     guided_batch_applicable = (
-        start_goal_initial_batch_applicable(
+        _lazy("start_goal_initial_batch_applicable")(
             project_connection,
             resolved_goal_id=str(command_pack.get("goal_id") or ""),
             runtime_root_arg=runtime_root_arg,
@@ -1740,7 +1763,7 @@ def build_start_goal_guided_packet(
         },
         *bind_thread_steps,
         *fine_mode_steps,
-        *todo_authoring_steps(
+        *_lazy("todo_authoring_steps")(
             existing_runnable_frontier=guided_frontier,
             plan_prompt=plan_prompt,
             fine_grained=fine_grained,
@@ -1833,7 +1856,7 @@ def build_start_goal_guided_packet(
                 "id": "qualify_selected_capability",
                 "kind": "capability_guard",
                 "candidate_discovery_command_template": (
-                    ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE
+                    _lazy("ISSUE_FIX_GOAL_CANDIDATE_DISCOVERY_COMMAND_TEMPLATE")
                 ),
                 "candidate_authority": selected_capability_route[
                     "candidate_authority"
@@ -1899,7 +1922,7 @@ def build_start_goal_guided_packet(
     )
     orphaned_gate = command_pack.get("orphaned_goal_state")
     if isinstance(orphaned_gate, dict):
-        guided_transaction.update(guided_fence(orphaned_gate))
+        guided_transaction.update(_lazy("guided_fence")(orphaned_gate))
         guided_transaction.pop("identity_selection_gate", None)
     recommendation = command_pack.get("recommended_next_step")
     if (not include_command_pack_detail and isinstance(recommendation, dict)
@@ -1934,7 +1957,7 @@ def build_start_goal_guided_packet(
         payload["thread_agent_binding"] = command_pack.get("thread_agent_binding")
     if command_pack.get("new_peer"):
         payload["new_peer"] = True
-    payload["message"] = render_start_goal_guided_markdown(payload)
+    payload["message"] = _lazy("render_start_goal_guided_markdown")(payload)
     payload["packet_summary"] = _build_packet_summary(
         payload,
         packet_kind="guided_start_goal",
