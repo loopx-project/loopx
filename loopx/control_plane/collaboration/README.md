@@ -91,6 +91,13 @@ or a second task lifecycle. `links.py` adapts existing receipts and Core reads;
 The sender's inspection uses that same link reader. Missing work, changed
 ownership and damaged links remain unknown; they never become inferred progress.
 
+A committed Goal amendment records the task it created. The request becomes
+searchable by task through a separate work link. For an adopted request,
+`receiver_followthrough.work_link_guidance` may identify an unlinked task
+from the current revision. Verify current ownership and permission before
+linking. Managed `inbox_actions` can return the result for that revision.
+Omit link fields there because a versioned request rejects the combined action.
+
 A scoped MCP worker can use `link_work(request_id, todo_ids, evidence_ids)` to
 associate its existing work, just as the trusted CLI uses `manager-inbox link`.
 The host-bound identity, live registration and exact Goal instance remain in
