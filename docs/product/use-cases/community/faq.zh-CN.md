@@ -94,10 +94,15 @@ Todo 完成、Goal 验收满足和停止自动推进是三次独立的状态变�
 - 完成一条 Todo 只记录该任务项的交付，不会单独关闭整个 Goal。
 - `loopx goal-acceptance inspect --goal-id <goal-id>` 用于核对跨轮次的累计成果
   要求与已配置的验收检查。
-- `loopx goal-lifecycle --goal-id <goal-id> --operation stop` 默认先预览停止
-  自动推进，同时保留历史、Todo 与证据；加上 `--execute` 落盘时要求显式指定
-  `owner` 或 `controller` 身份及最新状态指纹，因此对话里的 Agent 回复不能单方面
-  关停 Goal。需要同时暂停宿主续跑驱动时，按[暂停与恢复说明](../../../guides/first-bugfix-loop.zh-CN.md#5-改成持续查-bug-的工作方式)分别操作并读回状态。
+- `loopx --format json goal-lifecycle --goal-id <goal-id> --operation stop`
+  默认只做预览。
+  停止自动推进会保留历史、Todo 和证据。单靠对话回复无法停止 Goal。
+  实际执行时，有权限的所有者或控制方必须加上 `--execute`，并明确指定
+  `--actor-kind owner` 或 `--actor-kind controller`。状态指纹可选。
+  若要防止误用过期预览，可将 JSON 预览中的 `observed_state_fingerprint`
+  作为 `--expected-state-fingerprint <value>` 的值传入。指纹不匹配时，
+  LoopX 会拒绝停止操作，请重新预览后再试。
+  如需同时暂停宿主续跑驱动，请按[暂停与恢复说明](../../../guides/first-bugfix-loop.zh-CN.md#5-改成持续查-bug-的工作方式)分别操作并读回状态。
 
 从命令行启动 Workbench 时，裸运行 `loopx workbench start` 默认采用“只连接、不接管”，
 避免抢占或中断本机已在长跑的 Core 服务（其上可能挂着进行中的轮次、定时监控或渠道

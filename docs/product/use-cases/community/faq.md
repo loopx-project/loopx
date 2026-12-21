@@ -119,11 +119,16 @@ continuation are three separate transitions:
   Goal on its own.
 - `loopx goal-acceptance inspect --goal-id <goal-id>` checks cumulative outcome
   requirements and configured checks across turns.
-- `loopx goal-lifecycle --goal-id <goal-id> --operation stop` previews stopping
-  automatic advancement without deleting history, Todos, or evidence; applying
-  `--execute` requires an explicit `owner` or `controller` actor and the
-  inspected state fingerprint, so an agent reply in chat cannot unilaterally
-  retire a Goal. Pause the host driver separately when needed (see
+- `loopx --format json goal-lifecycle --goal-id <goal-id> --operation stop`
+  previews a stop.
+  Stopping automatic advancement preserves history, Todos, and evidence.
+  A chat reply alone cannot stop a Goal. To apply the stop, an authorized
+  owner or controller must add `--execute` and specify `--actor-kind owner`
+  or `--actor-kind controller`. To guard against a stale preview, optionally
+  pass the JSON preview’s `observed_state_fingerprint` as
+  `--expected-state-fingerprint <value>`. If the fingerprint no longer
+  matches, LoopX rejects the stop. Preview again before retrying.
+  Pause the host driver separately when needed (see
   [pausing and resuming](../../../guides/first-bugfix-loop.md#5-turn-the-workflow-into-a-recurring-bug-hunt)).
 
 When opening Workbench from the CLI, `loopx workbench start` connects without
