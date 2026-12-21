@@ -414,3 +414,118 @@ def test_urgency_handles_old_and_invalid_index_entries_without_writing(tmp_path)
     }))
     with pytest.raises(ValueError, match="processed-state"):
         event_inbox.project_lark_event_inbox_urgency(**args)
+
+
+@pytest.mark.parametrize("corruption", ["truncated", "null_entry"])
+def test_unreadable_reply_receipt_cannot_be_treated_as_a_new_material(tmp_path: Path, corruption: str) -> None:
+    from loopx.extensions.lark.inbox_reply import read_verified_reply_receipt, record_verified_reply_receipt
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page,
+        material_review_page_existing_receipts,
+        verify_material_review_page,
+    )
+
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    scope = {"project": tmp_path, "config_path": config}
+    event_inbox.ingest_lark_event_inbox(**scope, events=[_event_payload(1)], execute=True)
+    page = material_review_page(**scope, limit=1)
+    source = event_inbox.load_lark_event_inbox_config(**scope)
+    event = page["items"][0]
+    assert record_verified_reply_receipt(
+        source, event["message_id"], event_id=event["event_id"],
+        provider_receipt="sha256:" + "1" * 64, reply_message_id="om_reply_000001",
+    )
+    ledger = source["inbox_path"] / "replies/receipts.json"
+    valid = ledger.read_bytes()
+    damaged = json.loads(valid)
+    damaged["receipts"][event["message_id"]] = None
+    ledger.write_bytes(b"{" if corruption == "truncated" else json.dumps(damaged).encode())
+    assert read_verified_reply_receipt(source, event["message_id"])["status"] == "readback_unavailable"
+    with pytest.raises(ValueError, match="receipt"):
+        material_review_page_existing_receipts(**scope, page=page)
+    assert not verify_material_review_page(**scope, page=page, expected=page["material_review_page_ref"])["ok"]
+    ledger.write_bytes(valid)
+    assert material_review_page_existing_receipts(**scope, page=page) == [
+        {"message_id": event["message_id"], "receipt_kind": "reply", "acknowledged": False}
+    ]
+
+
+def test_material_receipts_share_private_reads_only_within_a_page(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+    from loopx.extensions.lark.routed_inbox import material_review_page, material_review_page_existing_receipts
+
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    scope = {"project": tmp_path, "config_path": config}
+    event_inbox.ingest_lark_event_inbox(**scope, events=[_event_payload(i) for i in range(4)], execute=True)
+    page = material_review_page(**scope, limit=4)
+    first, second, third, fourth = page["items"]
+    source = event_inbox.load_lark_event_inbox_config(**scope)
+    event_inbox.settle_lark_event_inbox_material_review(
+        **scope, message_id=first["message_id"], no_follow_up_reason="already covered", execute=True,
+    )
+    assert record_verified_reply_receipt(
+        source, second["message_id"], event_id=second["event_id"],
+        provider_receipt="sha256:" + "2" * 64, reply_message_id="om_reply_000002",
+    )
+    inbox = source["inbox_path"]
+    paths = [inbox / name for name in ("processed.json", "material-review/receipts.json", "replies/receipts.json")]
+    paths.extend(inbox / (item["message_id"] + ".json") for item in page["items"])
+    counts = Counter()
+    read = Path.read_text
+
+    def observe(path, *args, **kwargs):
+        counts[path] += 1
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", observe)
+    receipts = material_review_page_existing_receipts(**scope, page=page)
+    assert receipts == [
+        {"message_id": first["message_id"], "receipt_kind": "material_review", "acknowledged": True},
+        {"message_id": second["message_id"], "receipt_kind": "reply", "acknowledged": False},
+    ]
+    assert [counts[path] for path in paths] == [1] * len(paths)
+    event_inbox.acknowledge_lark_event_inbox(**scope, message_ids=[second["message_id"]], execute=True)
+    receipts[1]["acknowledged"] = True
+    assert material_review_page_existing_receipts(**scope, page=page) == receipts
+    (inbox / (fourth["message_id"] + ".json")).write_text(json.dumps(dict(third)))
+    with pytest.raises(ValueError, match="receipt"):
+        material_review_page_existing_receipts(**scope, page=page)
+
+
+@pytest.mark.parametrize("change", ["receipt", "capture"])
+def test_changed_evidence_during_page_read_cannot_be_returned_as_pending(tmp_path, monkeypatch, change):
+    from loopx.extensions.lark import routed_inbox
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    scope = {"project": tmp_path, "config_path": config}
+    event_inbox.ingest_lark_event_inbox(**scope, events=[_event_payload(1)], execute=True)
+    source = event_inbox.load_lark_event_inbox_config(**scope)
+    page = routed_inbox.material_review_page(**scope, limit=1)
+    event = page["items"][0]
+    call = routed_inbox.invoke_ts_module_export
+
+    def settle_during_read(*args):
+        if change == "capture":
+            entry = source["inbox_path"] / (event["message_id"] + ".json")
+            entry.write_text(json.dumps({**event, "content": "changed during projection"}))
+            return call(*args)
+        assert record_verified_reply_receipt(
+            source, event["message_id"], event_id=event["event_id"],
+            provider_receipt="sha256:" + "3" * 64, reply_message_id="om_reply_000003",
+        )
+        return call(*args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routed_inbox, "invoke_ts_module_export", settle_during_read)
+        with pytest.raises(ValueError, match="receipt state changed"):
+            routed_inbox.material_review_page_existing_receipts(**scope, page=page)
+    if change == "capture":
+        with pytest.raises(ValueError, match="receipt"):
+            routed_inbox.material_review_page_existing_receipts(**scope, page=page)
+        return
+    assert routed_inbox.material_review_page_existing_receipts(**scope, page=page) == [
+        {"message_id": event["message_id"], "receipt_kind": "reply", "acknowledged": False}
+    ]

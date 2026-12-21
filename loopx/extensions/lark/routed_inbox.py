@@ -16,6 +16,7 @@ from .event_inbox import (
 )
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
+    InboxReceiptRead,
     acknowledge_lark_event_inbox,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
@@ -25,7 +26,7 @@ from .event_inbox import (
     read_material_review,
     settle_lark_event_inbox_material_review,
 )
-from .inbox_reply import read_verified_reply_receipt
+from .inbox_reply import REPLY_RECEIPT_PURPOSE_FINAL_ANSWER, read_verified_reply_receipt
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
     SPEAK_POLICY_READ_ONLY_ALERT,
@@ -403,6 +404,8 @@ def material_review_page_existing_receipts(
     if not isinstance(items, list) or not items:
         return []
     proof = _material_receipts(project, config_path, items)
+    if proof.get("recovery_available") is not True:
+        raise ValueError("original material receipt evidence unavailable")
     return [
         {"message_id": item["message_id"], **receipt}
         for item, receipt in zip(items, proof["receipts"], strict=True) if receipt is not None
@@ -410,7 +413,7 @@ def material_review_page_existing_receipts(
 
 
 def _material_receipts(project: str | Path, config_path: str | Path, items: list[Any]) -> dict[str, Any]:
-    """Read private evidence afresh. Only statuses and ACK flags cross the bridge."""
+    """Read private evidence afresh. Only statuses, finality and ACK flags cross the bridge."""
     if len(items) > 100:
         raise ValueError("expected a bounded original material page")
     routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
@@ -420,6 +423,7 @@ def _material_receipts(project: str | Path, config_path: str | Path, items: list
     else:
         configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
 
+    reads = InboxReceiptRead()
     rows = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
@@ -429,21 +433,22 @@ def _material_receipts(project: str | Path, config_path: str | Path, items: list
             raise ValueError("invalid route in the original material page")
         config = configs.get(route)
         if config is None or not config["enabled"]:
-            rows.append((None, False, None, False))
+            rows.append((None, False, None, False, False))
             continue
         event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
-        review = read_material_review(config, item["message_id"], reviewed_event=event)
-        reply = {}
-        if not review.get("receipt") or review.get("acknowledged") is not True:
-            reply = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
+        review = read_material_review(config, item["message_id"], reviewed_event=event, _page=reads)
+        reply = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event, _page=reads)
         rows.append((
             review.get("status"), review.get("acknowledged") is True,
             reply.get("status"), reply.get("acknowledged") is True,
+            reply.get("receipt", {}).get("receipt_purpose") == REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
         ))
     try:
-        return invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "materialReviewReceipts", rows)
+        proof = invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "materialReviewReceipts", rows)
     except (TsExtensionInvocationError, TsExtensionRuntimeUnavailableError) as exc:
         raise ValueError("material receipt verification unavailable") from exc
+    reads.check_unchanged()
+    return proof
 
 
 def project_routed_lark_event_inbox_urgency(

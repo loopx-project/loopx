@@ -9,7 +9,7 @@ import {
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
+  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
@@ -591,4 +591,33 @@ test("joined activity never schedules material review or changes the configured 
   const onlyQuiet = routedInboxCounts({ ...args, configured: [quiet] });
   assert.equal(onlyQuiet.material_review_due, false);
   assert.equal(onlyQuiet.material_review_drain_limit, 20);
+});
+
+test("material recovery distinguishes pending work, partial evidence and verified final answers", () => {
+  const read = materialReviewReceipts;
+  assert.equal(read([["pending", false, "pending", false, false]]).recovery_available, true);
+  for (const status of ["readback_unavailable", "source_changed", "not_captured", null]) {
+    assert.equal(read([["pending", false, status, false, false]]).recovery_available, false);
+    assert.equal(read([[status, false, "pending", false, false]]).recovery_available, false);
+  }
+  for (const flag of [false, null, undefined, 1, "true"] as unknown as boolean[]) {
+    const result = read([["pending", false, "sent_verified", true, flag]]);
+    assert.equal(result.verification.ok, false);
+    assert.equal(result.recovery_available, false);
+    assert.deepEqual(result.receipts, [null]);
+  }
+  const mixed = read([
+    ["committed", false, "sent_verified", true, false],
+    ["pending", false, "sent_verified", false, true],
+    ["pending", false, "sent_verified", true, true],
+    ["pending", false, "pending", true, false],
+  ]);
+  assert.equal(mixed.recovery_available, false);
+  assert.equal(mixed.verification.settled_count, 1);
+  assert.deepEqual(mixed.receipts, [
+    { receipt_kind: "material_review", acknowledged: false },
+    { receipt_kind: "reply", acknowledged: false },
+    { receipt_kind: "reply", acknowledged: true },
+    null,
+  ]);
 });

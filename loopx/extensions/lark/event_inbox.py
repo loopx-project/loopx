@@ -9,6 +9,7 @@ import stat
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from time import time_ns
 from typing import Any, Literal, NotRequired, TypedDict
@@ -1479,21 +1480,40 @@ def inspect_lark_event_inbox(
     }
 
 
-def _material_review_ledger(inbox: Path) -> tuple[Path, dict[str, Any]]:
-    path = inbox / "material-review" / "receipts.json"
+def _ledger_version(path: Path) -> tuple[int, ...] | None:
+    if _inspect_state_path(path.parent, directory=True) == "unavailable":
+        raise ValueError("lark inbox evidence directory is invalid")
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        info = path.lstat()
     except FileNotFoundError:
-        return path, {
-            "schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION,
-            "receipts": {},
-        }
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        raise IsADirectoryError("lark inbox evidence path is a directory")
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("lark inbox evidence file is invalid")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+_MATERIAL_LEDGER = ("material-review/receipts.json", MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION)
+
+
+def _receipt_ledger(
+    inbox: Path, ledger: tuple[str, str], *, versions: dict[Path, tuple[int, ...] | None] | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    relative, schema = ledger
+    path = inbox / relative
+    version = _ledger_version(path)
+    if versions is not None:
+        versions[path] = version
+    if version is None:
+        return path, {"schema_version": schema, "receipts": {}}
+    payload = json.loads(path.read_text(encoding="utf-8"))
     if (
         not isinstance(payload, dict)
-        or payload.get("schema_version") != MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION
+        or payload.get("schema_version") != schema
         or not isinstance(payload.get("receipts"), dict)
     ):
-        raise ValueError("lark material-review receipt ledger is invalid")
+        raise ValueError("lark receipt ledger is invalid")
     return path, payload
 
 
@@ -1545,8 +1565,63 @@ def read_captured_material_review_event(
         return "unavailable", None
 
 
+class InboxReceiptRead:
+    """Private reads for one bounded page or one standalone observation."""
+
+    def __init__(self) -> None:
+        self._versions: dict[Path, tuple[int, ...] | None] = {}
+        self._processed: dict[Path, set[str] | None] = {}
+        self._receipts: dict[Path, dict[str, Any] | None] = {}
+
+        # Keep only the current capture for the decision/reply pair.
+        versions = self._versions
+
+        @lru_cache(maxsize=1)
+        def capture(path: Path, message: str):
+            try:
+                versions[path] = _ledger_version(path)
+            except (OSError, ValueError):
+                return "unavailable", None
+            return read_captured_material_review_event(path, message)
+
+        self.capture = capture
+
+    def evidence(
+        self, inbox: Path, message: str, ledger: tuple[str, str],
+    ) -> tuple[bool, dict[str, Any]]:
+        # Writers commit before ACK. Read ACK first and keep failed reads
+        # unavailable for the whole page, including subsequent message IDs.
+        ack = inbox / "processed.json"
+        if ack not in self._processed:
+            self._processed[ack] = None
+            self._versions[ack] = _ledger_version(ack)
+            self._processed[ack] = _load_processed(ack, strict=True)
+        processed = self._processed[ack]
+        if processed is None:
+            raise ValueError("inbox acknowledgements unavailable")
+        path = inbox / ledger[0]
+        if path not in self._receipts:
+            self._receipts[path] = None
+            _, payload = _receipt_ledger(inbox, ledger, versions=self._versions)
+            self._receipts[path] = payload["receipts"]
+        receipts = self._receipts[path]
+        if receipts is None:
+            raise ValueError("inbox receipts unavailable")
+        return message in processed, receipts
+
+    def check_unchanged(self) -> None:
+        # A concurrent replacement must not make newly settled work look fresh.
+        try:
+            if all(_ledger_version(path) == version for path, version in self._versions.items()):
+                return
+        except (OSError, ValueError):
+            pass
+        raise ValueError("material receipt state changed; reload the original inbox page")
+
+
 def read_material_review(
     config: Mapping[str, Any], message: str, *, reviewed_event: Mapping[str, Any] | None = None,
+    _page: InboxReceiptRead | None = None,
 ) -> dict[str, Any]:
     """Observe the event-bound decision; ledger commit and inbox ACK are separate facts."""
     if not MESSAGE_ID_PATTERN.fullmatch(message):
@@ -1559,8 +1634,8 @@ def read_material_review(
     if not config["enabled"]:
         return {**result, "ok": False, "status": "inbox_unavailable"}
     inbox = config["inbox_path"]
-    capture_file = inbox / f"{message}.json"
-    capture_state, event = read_captured_material_review_event(capture_file, message)
+    reads = _page or InboxReceiptRead()
+    capture_state, event = reads.capture(inbox / f"{message}.json", message)
     if capture_state == "missing":
         return {**result, "status": "not_captured"}
     if capture_state == "unavailable" or event is None:
@@ -1568,35 +1643,9 @@ def read_material_review(
     if reviewed_event is not None and event != reviewed_event:
         return {**result, "ok": False, "status": "source_changed"}
     try:
-        # The writer saves the decision before the ACK. Read the ACK first to avoid
-        # treating a concurrent successful settlement as an ACK without a receipt.
-        processed_path = inbox / "processed.json"
-        processed_state = _inspect_state_path(processed_path)
-        if processed_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        processed = (
-            False
-            if processed_state == "missing"
-            else message in _load_processed(processed_path, strict=True)
-        )
-        ledger_path = inbox / "material-review" / "receipts.json"
-        ledger_dir_state = _inspect_state_path(ledger_path.parent, directory=True)
-        if ledger_dir_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        ledger_state = (
-            "missing"
-            if ledger_dir_state == "missing"
-            else _inspect_state_path(ledger_path)
-        )
-        if ledger_state == "unavailable":
-            return {**result, "ok": False, "status": "readback_unavailable"}
-        ledger: dict[str, Any] = (
-            {"schema_version": MATERIAL_REVIEW_LEDGER_SCHEMA_VERSION, "receipts": {}}
-            if ledger_state == "missing"
-            else _material_review_ledger(inbox)[1]
-        )
-        if message in ledger["receipts"]:
-            receipt = ledger["receipts"][message]
+        processed, receipts = reads.evidence(inbox, message, _MATERIAL_LEDGER)
+        if message in receipts:
+            receipt = receipts[message]
             if not isinstance(receipt, dict):
                 raise ValueError("invalid disposition")
             event_ref = external_event_ref(event["event_id"])
@@ -1752,7 +1801,7 @@ def settle_lark_event_inbox_material_review(
         # effect is being checked. Commit only against the event we reviewed.
         if execute and _event_from_file(inbox / f"{message}.json") != event:
             raise ValueError("material review source changed; read a fresh quota decision")
-        ledger_path, ledger = _material_review_ledger(inbox)
+        ledger_path, ledger = _receipt_ledger(inbox, _MATERIAL_LEDGER)
         receipts = dict(ledger["receipts"])
         existing_receipt = receipts.get(message)
         if existing_receipt is not None and existing_receipt != compact_receipt:

@@ -88,22 +88,28 @@ export function privateDeliveryHints(rows: readonly PrivateReceipt[]) {
 }
 
 type MaterialObservation = readonly [
-  review: string | null, reviewAck: boolean, reply: string | null, replyAck: boolean,
+  review: string | null, reviewAck: boolean, reply: string | null, replyAck: boolean, finalAnswer: boolean,
 ];
 
 // Positions belong to this captured page only. Even a missing route keeps
 // its slot. A receipt and its acknowledgement must come from the same read.
 export function materialReviewReceipts(rows: readonly MaterialObservation[]) {
   if (!Array.isArray(rows) || rows.length > 100) throw new RangeError("Invalid material review page");
-  const receipts = rows.map(([review, reviewAck, reply, replyAck]: MaterialObservation) => {
-    if (review === "committed" && (reviewAck === true || reply !== "sent_verified" || replyAck !== true)) {
+  const receipts = rows.map(([review, reviewAck, reply, replyAck, finalAnswer]: MaterialObservation) => {
+    const answered = reply === "sent_verified" && finalAnswer === true;
+    if (review === "committed" && (reviewAck === true || !answered || replyAck !== true)) {
       return { receipt_kind: "material_review", acknowledged: reviewAck === true };
     }
-    return reply === "sent_verified" ? { receipt_kind: "reply", acknowledged: replyAck === true } : null;
+    return answered ? { receipt_kind: "reply", acknowledged: replyAck === true } : null;
   });
   const settled = receipts.filter(row => row?.acknowledged === true).length;
   return {
     receipts,
+    // An empty recovery list permits a new reply. Unknown evidence must never authorize it.
+    recovery_available: rows.length > 0 && rows.every(([review, reviewAck, reply, replyAck], index) =>
+      receipts[index] !== null
+      || (review === "pending" && reviewAck === false && reply === "pending" && replyAck === false),
+    ),
     verification: {
       schema_version: "lark_material_review_page_verification_v0",
       ok: rows.length > 0 && settled === rows.length,
