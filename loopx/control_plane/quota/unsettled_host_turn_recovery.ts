@@ -278,7 +278,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     const readback = readAdmittedQuotaSettlementFromSnapshot(
       settlementReadbackRequest(request, selected),
       settlementSnapshot,
-      {includeOriginalPreparedReceipt: true},
+      {includeOriginalPreparedReceipt: true, priorCloseout: true},
     );
     const closeout = assessCloseoutReceipts(readback, check, closeoutScope, { confirmResumeJournal: true });
     if (closeout === undefined) continue;
