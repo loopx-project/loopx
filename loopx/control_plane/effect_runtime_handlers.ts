@@ -360,6 +360,7 @@ export function createEffectRuntimeHandlers(
           : projectTodoQuotaPlanning(params),
     )],
     ["todo.frontier_revision.project", lazyHandler(() => import("./todos/frontier_revision.ts"), ({projectAdvancementFrontier}) => projectAdvancementFrontier)],
+    ["todo.projection_document.evaluate", lazyHandler(() => import("./todos/projection_document_policy.ts"), ({evaluateTodoProjectionDocumentPolicy}) => evaluateTodoProjectionDocumentPolicy)],
     ["goal.long_todo_chain.evaluate", lazyHandler(() => import("./todos/frontier_revision.ts"), ({evaluateLongTodoChain}) => evaluateLongTodoChain)],
     ["scheduler.state_transition.evaluate", lazyHandler(() => import("./scheduler/state_transition_rules.ts"), ({evaluateSchedulerStateTransition}) => evaluateSchedulerStateTransition)],
     ["scheduler.automation_liveness.evaluate", lazyHandler(() => import("./scheduler/automation_liveness_policy.ts"), ({evaluateAutomationLivenessPolicy}) => evaluateAutomationLivenessPolicy)],
