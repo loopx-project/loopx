@@ -1,5 +1,6 @@
 /** Receipt qualification and ordered next-work decisions. Journal recovery is
  * composed, not replaced: neither decision dispatches a host or settles a Turn. */
+import { turnStartHookMutation } from "../capability_hooks.ts";
 import { isDeepStrictEqual } from "node:util";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { settlementIdentityFromPlan } from "../effect_program.ts";
@@ -541,25 +542,6 @@ function unspentBinding(result: JsonObject, evidence: unknown) {
     && binding != null && binding.goal_id === source.goal_id && binding.agent_id === source.agent_id
     && binding.effect_id === receipt.settlement_effect_id && binding.turn_instance_id === observed.request_instance
     ? binding : null;
-}
-
-function turnStartHookMutation(result: JsonObject, localOnly = false): boolean | null {
-  // Selection can explain a write by itself, but cannot resolve an unknown hook effect.
-  if (!has(result, "turn_start_capability_hook_dispatch")) return false;
-  const dispatch = object(result.turn_start_capability_hook_dispatch);
-  if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
-      || dispatch.phase !== "turn_start"
-      || dispatch.uncertain_local_effects === true) return null;
-  if (!Array.isArray(dispatch.results)) return null;
-  let mutated = false;
-  for (const row of dispatch.results) {
-    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
-    if (localOnly && (row as JsonObject).external_writes_performed !== false) return null;
-    const flag = (row as JsonObject).local_private_state_mutated;
-    if (typeof flag !== "boolean") return null;
-    if (flag) mutated = true;
-  }
-  return mutated;
 }
 
 function unspentStateWritten(result: JsonObject): boolean {

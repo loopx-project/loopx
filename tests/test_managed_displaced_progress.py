@@ -390,6 +390,8 @@ def test_selected_wait_with_unknown_hook_effect_holds_only_that_choice(steward, 
         check(uncertain_local_effects=False, results=[{**known, "local_private_state_mutated": False}]),
         check(uncertain_local_effects=False),  # unknown row only
         check(results=[known]),  # explicit uncertainty only
+        check(uncertain_local_effects=False, results=None),
+        ScheduledTurnCheck({**run, "turn_start_capability_hook_dispatch": None}, stop_observation=proof),
         check(),
     ]
     # A hosted heartbeat is not the owner of an outer controller's retry.
@@ -397,7 +399,7 @@ def test_selected_wait_with_unknown_hook_effect_holds_only_that_choice(steward, 
     for decision in (guard, native):
         assert decision["selected_todo"]["todo_id"] == chosen
         assert scheduled_turn_followups(decision, checks, actor=actor) == (
-            [{"resume_todo_id": chosen}] * 2 + [{"exclude_todo_id": chosen}] * 3
+            [{"resume_todo_id": chosen}] * 2 + [{"exclude_todo_id": chosen}] * 5
         )
 
     second = continuation.advance_idle_session(service, actor)

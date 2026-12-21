@@ -741,14 +741,19 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     assert prev_turn["turn_id"] == t1["turn_id"]
 
 
-def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch, provider):
     """After handoff, a retry of a selection must honor the same reset as the first attempt."""
+    from dataclasses import replace
     from datetime import datetime, timezone
 
     from loopx.capabilities.native_chat import managed_retry as retry
+    from loopx.capabilities.turn_start import attach_turn_start_effects
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+    from tests.control_plane.test_turn_start_capability_hooks import _hook, _result
 
     store, runtime, *_ = steward
-    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
@@ -790,6 +795,23 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
     assert probe(slot + ".progress.2", op, prior) is None
+
+    # A provider reaction does not set the local write flag. Keep the real
+    # dispatch attached to the same stored failure across repeated probes.
+    for wrote in (False, True):
+        registration = _hook(lambda: _result(external_writes_performed=wrote, local_private_state_mutated=False))
+        dispatch = dispatch_turn_start_hooks([replace(
+            registration, requested_write_scope=(*registration.requested_write_scope, "provider_message_reaction"),
+        )])
+        assert dispatch["failures"] == [] and dispatch["results"][0]["external_writes_performed"] is wrote
+        failed = {**native, "effects": dict(native["effects"])}
+        attach_turn_start_effects(failed, dispatch)
+        assert failed["effects"]["state_written"] is False
+        store.update_turn(sid, turn["turn_id"], response={"native_loopx": failed})
+        for _ in range(2):
+            recorded = store.turn_for_client(sid, "managed." + op)
+            assert probe(slot, op, recorded) == (None if wrote else slot + ".quota-retry.1")
+    assert store.turn_for_client(sid, "managed." + slot + ".quota-retry.1") is None
     assert not client.prompts
 
 

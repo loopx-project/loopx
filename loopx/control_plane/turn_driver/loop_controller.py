@@ -266,9 +266,7 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
     facts.update(selection_facts(execution))
-    hook = _turn_start_hook_facts(execution)
-    if hook is not None:
-        facts["turn_start_capability_hook_dispatch"] = hook
+    facts.update(turn_start_hook_facts(execution))
     return facts
 
 
@@ -302,26 +300,34 @@ def reviewed_work(
     return set(result["todo_ids"])
 
 
-def _turn_start_hook_facts(execution: Mapping[str, Any]) -> dict[str, Any] | None:
-    hook_dispatch = execution.get("turn_start_capability_hook_dispatch")
-    if not isinstance(hook_dispatch, Mapping):
-        return None
-    raw_results = hook_dispatch.get("results")
-    results = (
-        [
-            {k: row.get(k) for k in ("local_private_state_mutated", "external_writes_performed")}
-            if isinstance(row, Mapping) else {}
-            for row in raw_results
-        ]
-        if isinstance(raw_results, list)
-        else []
-    )
-    return {
-        "schema_version": hook_dispatch.get("schema_version"),
-        "phase": hook_dispatch.get("phase"),
-        "uncertain_local_effects": bool(hook_dispatch.get("uncertain_local_effects")),
-        "results": results,
-    }
+def turn_start_hook_facts(execution: Mapping[str, Any], *, retry: bool = False) -> dict[str, Any]:
+    """Omit provider context. A damaged dispatch must remain distinct from an absent one."""
+    field = "turn_start_capability_hook_dispatch"
+    if field not in execution:
+        return {}
+    dispatch = execution[field]
+    if not isinstance(dispatch, Mapping):
+        return {field: None}
+
+    def row_facts(row: Any) -> dict[str, Any]:
+        if not isinstance(row, Mapping):
+            return {}
+        facts = {k: row.get(k) for k in ("local_private_state_mutated", "external_writes_performed")}
+        if retry:
+            facts.update({k: row.get(k) for k in ("schema_version", "phase", "status")})
+            facts["has_error"] = row.get("error_code") is not None
+            readback = row.get("readback")
+            if isinstance(readback, Mapping):
+                facts["readback"] = {k: readback.get(k) for k in ("ok", "state_written", "todo_write_performed")}
+        return facts
+
+    results = dispatch.get("results")
+    hook = {k: dispatch[k] for k in ("schema_version", "phase", "uncertain_local_effects") if k in dispatch}
+    hook["results"] = [row_facts(row) for row in results] if isinstance(results, list) else None
+    if retry:
+        hook.update({k: dispatch.get(k) for k in ("registered_count", "invoked_count")})
+        hook["failures"] = [] if dispatch.get("failures") == [] else None
+    return {field: hook}
 
 
 class ScheduledTurnCheck(NamedTuple):

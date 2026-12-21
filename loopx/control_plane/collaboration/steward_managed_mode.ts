@@ -22,6 +22,7 @@ import {
 } from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
+import {repeatableTurnStart} from "../capability_hooks.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {quotaCooldownSeconds} from "../quota/run_decision.ts";
@@ -650,7 +651,10 @@ function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObj
       || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
       || effects.host_invoked !== choice.host_invoked || (event.replayed != null && event.replayed !== false)
       || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed"].includes(k)))
+        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed",
+        "turn_start_capability_hook_dispatch"].includes(k))
+      || !repeatableTurnStart(event,
+        completed && choice.host_invoked === false && effects.state_written === true))
     return false;
   const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
   if (choice.host_invoked === false) {
@@ -753,7 +757,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
       || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects) return false;
+      || !effects || !repeatableTurnStart(result)) return false;
   if (result.error_code === "stale_goal_authority") {
     // The journal still blocks replay. Only a refused launch corroborated by
     // the original idle thread and Quota can offer a fresh admission once.
@@ -927,7 +931,7 @@ function quotaRecoveryAttempt(
     const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
     const eligibility = jsonObject(receipt?.commit_eligibility);
     const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
-    qualified = isQuotaExhaustedHostFailure(result)
+    qualified = repeatableTurnStart(result) && isQuotaExhaustedHostFailure(result)
       && (sameRequest || (effects.host_invoked === true && result.replayed === false
         && boundQuotaHandoff(session, request, prior, nowMs)))
       && result.quota_slot_spend_count === 0 && result.agent_selection == null
