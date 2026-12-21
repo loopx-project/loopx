@@ -1,21 +1,19 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { useIsNarrow } from '../hooks';
 import { t } from '../i18n';
 import { EFFORT_LABELS } from '../permissions';
 import { EffortSlider } from './EffortSlider';
 import { Popover } from './Popover';
-import { IconAlertTriangle, IconCheck, IconEffortGauge, IconRefresh } from './icons';
-import { useManagedExecutorHandoff } from './ManagedExecutorHandoff';
-import { permissionLabel } from './HandoffPicker';
+import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh } from './icons';
 import {
-  handoffManagedSession,
-  handoffModels,
-  OriginalConversationReadError,
-  type HandoffDestination,
-  type ManagedLaunchOption,
+  fetchExecutorModelCatalog,
+  peekExecutorModelCatalog,
+  saveManagedModelSettings,
+  type ManagedModelOption,
   type OriginalConversation,
 } from '../loopx/original-conversations';
 
-/** Canonical effort ladder used to size the green dial when no model catalog is open. */
+/** Canonical effort ladder used to size the dial before the catalog opens. */
 const EFFORT_LADDER = ['off', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 
 /** Fraction (0..1) of the Calli gauge arc to fill for the pinned effort; null = agent default. */
@@ -30,367 +28,456 @@ export function managedEffortGaugeLevel(effort: string | null | undefined, level
   return (index + 1) / EFFORT_LADDER.length;
 }
 
-/**
- * A stale legacy `antigravity` row can linger beside the canonical `agy-cli`
- * runtime in the local adapter directory. The two are the same OAR runtime;
- * never offer the duplicate as a separate destination.
- */
-export function filterManagedDestinations(destinations: readonly HandoffDestination[], currentExecutorId?: string | null): HandoffDestination[] {
-  const hasAgyCli = destinations.some(item => item.id === 'agy-cli') || currentExecutorId === 'agy-cli';
-  if (!hasAgyCli) return [...destinations];
-  return destinations.filter(item => item.id !== 'antigravity');
-}
-
 function effortLabel(effort: string | null | undefined): string {
   if (!effort) return t('pickers.defaultEffort');
   return EFFORT_LABELS[effort] ?? effort;
 }
 
+function activeSelection(target: OriginalConversation): { model: string; effort: string | null; pending: boolean } {
+  const model = target.requestedModelId || target.modelId || '';
+  const effort = target.requestedEffort || (model === target.modelId ? target.effort : undefined) || null;
+  const modelPending = Boolean(target.requestedModelId && target.requestedModelId !== target.modelId);
+  const effortPending = Boolean(target.requestedEffort && target.requestedEffort !== target.effort);
+  return { model, effort, pending: modelPending || effortPending };
+}
+
 export interface ManagedModelPickerProps {
   target: OriginalConversation;
   token?: string;
-  /** A turn is running: discovery may be unavailable and apply stays locked. */
+  /** A turn is running: model and effort changes stay locked until it finishes. */
   running?: boolean;
-  /** Parent control busy / refresh failure blocks handoff. */
+  /** Parent control busy / refresh failure blocks saving. */
   blocked?: boolean;
   onPending?: (active: boolean) => void;
   onRead?: (row: OriginalConversation) => void;
 }
 
 /**
- * Calli-style circular green effort dial for a Managed Loop composer. The
- * single Liquid Glass panel pins the current executor/model/effort and performs
- * a direct managed handoff via the same Core endpoint as the + menu Dialog.
+ * Calli/Chat-aligned model & effort selector for a single Managed Loop conversation.
+ * Desktop renders the monochrome pill (`model · gauge · chevron`); narrow screens
+ * collapse to a 32×32 circular dial. Scoped strictly to the active executor:
+ * no cross-executor switcher, no permission summary, and no handoff flow.
  */
-export function ManagedModelPicker({ target, token, running = false, blocked = false, onPending, onRead }: ManagedModelPickerProps) {
-  const handoff = useManagedExecutorHandoff({
-    source: running ? null : target,
-    token: token ?? '',
-    blocked,
-    onPending: onPending ?? (() => {}),
-    onRead: onRead ?? (() => {}),
-  });
-  const destinations = useMemo(
-    () => filterManagedDestinations(handoff.destinations, target.executorId),
-    [handoff.destinations, target.executorId],
-  );
+export function ManagedModelPicker({
+  target,
+  token,
+  running = false,
+  blocked = false,
+  onPending,
+  onRead,
+}: ManagedModelPickerProps) {
+  const narrow = useIsNarrow();
   const executor = target.executorId || '';
-  const model = target.modelId || '';
-  const effort = target.effort || null;
-  const gaugeLevel = managedEffortGaugeLevel(effort);
-  const routeSummary = [executor, model, effort ? effortLabel(effort) : null].filter(Boolean).join(' · ');
-  const ariaLabel = routeSummary ? `${t('loopx.original.modelDial')} · ${routeSummary}` : t('loopx.original.modelDial');
+  const selection = activeSelection(target);
+  const [loadedCatalog, setLoadedCatalog] = useState<ManagedModelOption[] | null | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    setLoadedCatalog(undefined);
+  }, [target.goalId, target.sessionId, executor, token]);
+
+  // Read cached catalog synchronously when available without triggering discovery on mount.
+  const cachedCatalog = executor
+    ? peekExecutorModelCatalog(target.goalId, executor, token, target.sessionId)
+    : undefined;
+  const knownCatalog = loadedCatalog !== undefined ? loadedCatalog : cachedCatalog;
+  const knownModel = knownCatalog?.find(item => item.id === selection.model);
+  const displayModelName = knownModel?.label || selection.model || executor || t('statusPanel.model');
+  const gaugeLevel = managedEffortGaugeLevel(selection.effort, knownModel?.efforts);
+
+  const routeSummary = [executor, displayModelName, selection.effort ? effortLabel(selection.effort) : null]
+    .filter(Boolean)
+    .join(' · ');
+  const ariaLabel = routeSummary
+    ? `${t('loopx.original.modelDial')} · ${routeSummary}`
+    : t('loopx.original.modelDial');
 
   return <Popover
     label={t('loopx.original.modelDial')}
     panelClassName="model-control-panel managed-model-panel"
     placement="above"
     align="end"
-    triggerClassName="model-control-trigger dial-only managed-model-dial"
+    triggerClassName={narrow
+      ? 'tool-btn model-control-trigger dial-only managed-model-dial'
+      : 'tool-btn model-control-trigger managed-model-dial'}
     triggerTestId="managed-model-dial"
     triggerTitle={ariaLabel}
     triggerLabel={ariaLabel}
-    trigger={<IconEffortGauge size={20} level={gaugeLevel} />}
+    triggerBusy={saving}
+    trigger={narrow
+      ? <span className="model-trigger-gauge"><IconEffortGauge size={18} level={gaugeLevel} /></span>
+      : <>
+          <span className="model-trigger-name">{displayModelName}</span>
+          <span className="model-trigger-gauge"><IconEffortGauge size={17} level={gaugeLevel} /></span>
+          <IconChevron size={13} open />
+        </>}
   >
-    {close => <ManagedModelPanel
+    {() => <ManagedModelPanel
       target={target}
       token={token ?? ''}
       running={running}
       blocked={blocked}
-      destinations={destinations}
-      failed={handoff.failed}
-      unavailableReason={handoff.unavailableReason}
-      onRetry={handoff.retry}
       onPending={onPending}
       onRead={onRead}
-      close={close}
+      onCatalogLoaded={setLoadedCatalog}
+      onSavingChange={setSaving}
     />}
   </Popover>;
 }
 
-type CatalogModel = { id: string; label: string; efforts: string[] };
-
 function ManagedModelPanel({
-  target, token, running, blocked, destinations, failed, unavailableReason, onRetry, onPending, onRead, close,
+  target,
+  token,
+  running,
+  blocked,
+  onPending,
+  onRead,
+  onCatalogLoaded,
+  onSavingChange,
 }: Omit<ManagedModelPickerProps, 'token'> & {
   token: string;
-  destinations: HandoffDestination[];
-  failed: boolean;
-  unavailableReason: string;
-  onRetry: () => void;
-  close: () => void;
+  onCatalogLoaded: (models: ManagedModelOption[] | null) => void;
+  onSavingChange: (saving: boolean) => void;
 }) {
-  const [destinationId, setDestinationId] = useState(destinations[0]?.id ?? '');
-  // The open panel mounts fresh; keep the selection valid as destinations resolve.
-  const destination = destinations.find(item => item.id === destinationId) ?? destinations[0] ?? null;
-  const [catalog, setCatalog] = useState<CatalogModel[] | null | undefined>(undefined);
-  const [catalogAttempt, setCatalogAttempt] = useState(0);
-  const [modelId, setModelId] = useState('');
-  const [effort, setEffort] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const executor = target.executorId || '';
+  const supported = target.modelSettingsSupported === true && Boolean(executor);
+  const current = activeSelection(target);
+
+  const [catalog, setCatalog] = useState<ManagedModelOption[] | null | undefined>(() => {
+    if (!supported) return null;
+    return peekExecutorModelCatalog(target.goalId, executor, token, target.sessionId);
+  });
+  const [loadingCatalog, setLoadingCatalog] = useState(false);
+  const [catalogFailed, setCatalogFailed] = useState(false);
+  const [showModels, setShowModels] = useState(false);
+  const [modelId, setModelId] = useState(current.model);
+  const [effort, setEffort] = useState<string | null>(current.effort);
+  const [preview, setPreview] = useState<string | null | undefined>(undefined);
+  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // 409/404 mean the pinned revision/route changed and the user must re-pick; other failures
-  // stay retryable in place without reopening the popover.
-  const [errorStatus, setErrorStatus] = useState<number | null>(null);
-  // Escalation to an unrestricted_explicit OAR executor is armed by one inline confirmation row
-  // inside this same popover; never send confirm_unrestricted on the first green click.
-  const [armedUnrestricted, setArmedUnrestricted] = useState(false);
-  // Pin the route snapshot captured when the panel opened. The handoff must carry this exact
-  // revision (if_session_updated_at) and never silently rebase onto a newer live target.
-  const [opened] = useState(target);
+
+  const catalogRequest = useRef<AbortController | null>(null);
   const request = useRef<AbortController | null>(null);
-  // One pending lease per apply; released exactly once so the parent's
-  // handoffPending never sticks true after an abort/unmount.
   const leaseActive = useRef(false);
   const mounted = useRef(true);
   const onPendingRef = useRef(onPending);
+  const onReadRef = useRef(onRead);
+  const onCatalogLoadedRef = useRef(onCatalogLoaded);
+  const onSavingChangeRef = useRef(onSavingChange);
   onPendingRef.current = onPending;
-  const releaseLease = () => {
+  onReadRef.current = onRead;
+  onCatalogLoadedRef.current = onCatalogLoaded;
+  onSavingChangeRef.current = onSavingChange;
+
+  const releaseLease = useCallback(() => {
     if (!leaseActive.current) return;
     leaseActive.current = false;
     onPendingRef.current?.(false);
-  };
+  }, []);
 
+  // Keep local selection aligned with parent updates when no write is in flight.
   useEffect(() => {
-    setDestinationId(destinations[0]?.id ?? '');
-  }, [destinations.length, destinations[0]?.id]);
+    if (request.current) return;
+    setModelId(current.model);
+    setEffort(current.effort);
+  }, [target.sessionId, current.model, current.effort]);
 
-  // Any destination switch invalidates the armed escalation and the previously selected
-  // model/effort: a stale modelId must never be submitted against the new catalog. The new
-  // catalog effect repopulates a valid selection once it resolves.
-  useEffect(() => {
-    setArmedUnrestricted(false);
-    setModelId('');
-    setEffort(null);
-  }, [destination?.id]);
-
-  useEffect(() => {
-    if (!destination) {
+  const loadCatalog = useCallback((forceRefresh: boolean) => {
+    if (!supported) {
       setCatalog(null);
-      setModelId('');
-      setEffort(null);
+      setLoadingCatalog(false);
+      setCatalogFailed(false);
       return;
     }
+    catalogRequest.current?.abort();
     const controller = new AbortController();
-    setCatalog(undefined);
-    setError(null);
+    catalogRequest.current = controller;
+    setLoadingCatalog(true);
+    setCatalogFailed(false);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
-    void handoffModels(target.goalId, destination, token, signal)
+    void fetchExecutorModelCatalog(
+      target.goalId,
+      executor,
+      token,
+      signal,
+      target.sessionId,
+      forceRefresh ? { forceRefresh: true } : undefined,
+    )
       .then(rows => {
         if (controller.signal.aborted) return;
-        const models: CatalogModel[] = rows ?? [];
+        const models = rows ?? [];
         setCatalog(models);
-        setModelId(previous => {
-          if (previous && models.some(item => item.id === previous)) return previous;
-          const current = models.find(item => item.id === target.modelId);
-          return current?.id ?? models[0]?.id ?? '';
-        });
+        setCatalogFailed(false);
+        onCatalogLoadedRef.current(models);
       })
       .catch(() => {
         if (controller.signal.aborted) return;
-        // A failed catalog must not leave a prior/stale modelId armed for submit.
-        setCatalog([]);
-        setModelId('');
-        setEffort(null);
+        setCatalog(prev => prev ?? []);
+        setCatalogFailed(true);
+      })
+      .finally(() => {
+        if (catalogRequest.current === controller) {
+          catalogRequest.current = null;
+          if (mounted.current && !controller.signal.aborted) setLoadingCatalog(false);
+        }
       });
-    return () => controller.abort();
-  }, [destination?.id, target.goalId, target.modelId, token, catalogAttempt]);
+  }, [supported, target.goalId, target.sessionId, executor, token]);
 
   useEffect(() => {
-    if (!modelId || !catalog) return;
-    const row = catalog.find(item => item.id === modelId);
-    const levels = row?.efforts ?? [];
-    setEffort(previous => {
-      if (previous && levels.includes(previous)) return previous;
-      if (target.effort && levels.includes(target.effort)) return target.effort;
-      return levels[0] ?? null;
-    });
-  }, [modelId, catalog, target.effort]);
+    if (!supported) {
+      setCatalog(null);
+      setLoadingCatalog(false);
+      setCatalogFailed(false);
+      return;
+    }
+    if (running) return;
+    const cached = peekExecutorModelCatalog(target.goalId, executor, token, target.sessionId);
+    if (cached !== undefined) {
+      const models = cached ?? [];
+      setCatalog(models);
+      setCatalogFailed(false);
+      onCatalogLoadedRef.current(models);
+      return;
+    }
+    loadCatalog(false);
+    return () => {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
+    };
+  }, [supported, running, target.goalId, target.sessionId, executor, token, loadCatalog]);
 
   useEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
-      // Abort the in-flight handoff; the finally releases the lease, and this
-      // backstop releases it synchronously when the panel is closed mid-request.
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
       request.current?.abort();
+      request.current = null;
+      onSavingChangeRef.current(false);
       releaseLease();
     };
-    // releaseLease only reads refs, so the mount-only cleanup is safe.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [releaseLease]);
 
-  const levels = catalog?.find(item => item.id === modelId)?.efforts ?? [];
-  const selectedModel = catalog?.find(item => item.id === modelId);
-  const routeSummary = [target.executorId, target.modelId, target.effort ? effortLabel(target.effort) : null]
-    .filter(Boolean).join(' · ');
-  // The live route diverged from the pinned opening snapshot. Block submit instead of
-  // rebasing if_session_updated_at onto the newer revision (same guard as the handoff review
-  // and permission card).
-  const targetChanged = target.updatedAt !== opened.updatedAt
-    || target.sessionId !== opened.sessionId
-    || target.executorId !== opened.executorId
-    || target.requiredMode !== opened.requiredMode;
-  // The dial has no permission chooser. A resolved read_only tier has no executable mode to
-  // hand off to (same rule as ManagedHandoffReview), so block instead of posting invalid params.
-  const readOnlyBlocked = destination?.permissionMode === 'read_only';
-  const conflictLocked = errorStatus === 409 || errorStatus === 404;
-  // !catalog covers the undefined loading state and the null/[] failed-or-empty states;
-  // !selectedModel ensures modelId exists in the resolved catalog (never a stale id).
-  const applyDisabled = running || blocked || busy || !destination?.available || !modelId
-    || !catalog || !selectedModel || readOnlyBlocked || conflictLocked || targetChanged;
-  // Escalation from a restricted tier to an unrestricted OAR executor needs the inline arm row.
-  const escalationPending = Boolean(destination?.unrestricted) && !armedUnrestricted;
-  // While the inline full-access confirmation is the actionable surface, the bottom CTA is a
-  // dead duplicate (its click only re-arms); hide it and show fullNote exactly once.
-  const escalationConfirmVisible = Boolean(destination?.unrestricted && armedUnrestricted && !busy);
+  const models = catalog ?? [];
+  const selectedModel = models.find(item => item.id === modelId);
+  const levels = selectedModel?.efforts ?? [];
+  const displayModelName = selectedModel?.label || modelId || executor || t('statusPanel.model');
+  const selectedEffort = effort && levels.includes(effort) ? effort : null;
+  const shownEffort = preview === undefined ? selectedEffort : preview;
+  const locked = !supported || running || blocked || saving;
 
-  async function apply(confirmedUnrestricted = false) {
-    if (applyDisabled || !destination || !modelId || request.current) return;
-    if (destination.unrestricted && !confirmedUnrestricted) {
-      setArmedUnrestricted(true);
-      return;
-    }
+  async function persist(nextModel: string, nextEffort: string | null) {
+    if (locked || !supported || request.current) return;
+    const prevModel = current.model;
+    const prevEffort = current.effort;
     const controller = new AbortController();
     request.current = controller;
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(90_000)]);
-    leaseActive.current = true;
-    setBusy(true);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    setModelId(nextModel);
+    setEffort(nextEffort);
     setError(null);
-    setErrorStatus(null);
-    onPending?.(true);
+    setSaving(true);
+    onSavingChangeRef.current(true);
+    leaseActive.current = true;
+    onPendingRef.current?.(true);
     try {
-      const choice: ManagedLaunchOption = {
-        value: modelId,
-        label: selectedModel?.label ?? modelId,
-        ...(effort ? { effort } : {}),
-      };
-      const result = await handoffManagedSession(opened, destination, choice, token, signal);
+      const updated = await saveManagedModelSettings(
+        target,
+        { model: nextModel, effort: nextEffort },
+        token,
+        signal,
+      );
       if (controller.signal.aborted) return;
-      onRead?.(result);
-      close();
-    } catch (cause) {
+      const confirmed = activeSelection(updated);
+      setModelId(confirmed.model);
+      setEffort(confirmed.effort);
+      onReadRef.current?.(updated);
+    } catch {
       if (controller.signal.aborted) return;
-      const status = cause instanceof OriginalConversationReadError ? cause.status : null;
-      setErrorStatus(status);
-      setError(t(status === 424 ? 'loopx.switch.modelChanged'
-        : status === 409 || status === 404 ? 'loopx.switch.changed' : 'loopx.switch.unknown'));
+      setModelId(prevModel);
+      setEffort(prevEffort);
+      setError(t('loopx.original.dialSaveFailed'));
     } finally {
-      // Always clear the guard so a failed request can be retried after a
-      // selection change; release the parent pending lease even when aborted.
-      if (request.current === controller) request.current = null;
-      if (mounted.current && !controller.signal.aborted) setBusy(false);
-      releaseLease();
+      if (request.current === controller) {
+        request.current = null;
+        if (mounted.current && !controller.signal.aborted) {
+          setSaving(false);
+          onSavingChangeRef.current(false);
+        }
+        releaseLease();
+      }
     }
   }
 
-  return <div className="managed-dial" data-managed-model-panel="true">
-    <div className="managed-dial-status" data-managed-dial-status="true">
-      <span className="managed-dial-status-label">{t('loopx.original.dialCurrent')}</span>
-      <strong title={routeSummary}>{routeSummary || t('common.unknown')}</strong>
-    </div>
+  function handleEffortChange(next: string | null) {
+    setPreview(undefined);
+    if (locked || !selectedModel || levels.length === 0) return;
+    if ((next ?? null) === (current.effort ?? null)) return;
+    void persist(selectedModel.id, next);
+  }
 
-    {running && <p className="managed-dial-hint" role="status">{t('loopx.original.handoffWhileRunning')}</p>}
+  function handleModelSelect(row: ManagedModelOption) {
+    setPreview(undefined);
+    setShowModels(false);
+    if (row.id === current.model) return;
+    const nextEffort = row.efforts.length > 0
+      ? (effort && row.efforts.includes(effort) ? effort : row.efforts[0]!)
+      : null;
+    void persist(row.id, nextEffort);
+  }
 
-    {failed && <div className="managed-dial-failed">
-      <span>{t('loopx.original.dialLoadFailed')}</span>
-      <button type="button" className="text-btn" onClick={onRetry}>{t('common.retry')}</button>
-    </div>}
+  const refreshDisabled = !supported || running || saving || loadingCatalog;
+  const chooseDisabled = !supported || running || (!models.length && !loadingCatalog);
 
-    {!running && destinations.length > 0 && destination && <>
-      <div className={`managed-dial-permission${destination.unrestricted ? ' is-full' : ''}`}
-        data-managed-dial-permission="true" data-permission-mode={destination.permissionMode}>
-        <span className="managed-dial-permission-label">{t('statusPanel.permission')}</span>
-        <strong>{permissionLabel(destination.permissionMode)}</strong>
-        {destination.unrestricted && <span className="managed-dial-permission-escalation" data-managed-dial-escalation-tag="true">
-          {t('loopx.original.dialEscalation')}
-        </span>}
+  if (showModels) {
+    return <div data-managed-model-panel="true" data-executor-id={executor} className="managed-model-view">
+      <div className="model-list-head">
+        <button
+          type="button"
+          className="icon-btn model-back"
+          data-testid="managed-model-back"
+          aria-label={t('pickers.backToEffort')}
+          onClick={() => setShowModels(false)}
+        >
+          <IconChevron size={16} />
+        </button>
+        <span>{t('pickers.chooseModel')}</span>
+        {executor && <span className="managed-model-executor-badge">{executor}</span>}
+        <button
+          type="button"
+          className="icon-btn model-refresh"
+          aria-label={t('pickers.refreshModels')}
+          title={t('pickers.refreshModels')}
+          disabled={refreshDisabled}
+          onClick={() => loadCatalog(true)}
+        >
+          <IconRefresh size={15} />
+        </button>
       </div>
-      {destination.unrestricted && !escalationConfirmVisible && <p className="managed-dial-permission-note" role="note">
-        <IconAlertTriangle size={14} />{t('loopx.switch.fullNote')}
-      </p>}
-
-      <div className="managed-dial-group">
-        <span className="managed-dial-group-label">{t('loopx.original.executor')}</span>
-        <div className="managed-dial-pills" role="group" aria-label={t('loopx.switch.target')}>
-          {destinations.map(item => <button
-            key={item.id}
-            type="button"
-            className={`managed-dial-pill${item.id === destination.id ? ' selected' : ''}`}
-            aria-pressed={item.id === destination.id}
-            disabled={!item.available || busy}
-            title={item.available ? item.label : t(item.supported ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}
-            onClick={() => { setDestinationId(item.id); setModelId(''); setEffort(null); setError(null); setErrorStatus(null); setArmedUnrestricted(false); }}
-          >
-            <span>{item.label}</span>
-            {item.id === destination.id && <IconCheck size={12} />}
-          </button>)}
-        </div>
-      </div>
-
-      <div className="managed-dial-group">
-        <span className="managed-dial-group-label">{t('loopx.goal.model')}</span>
-        {catalog === undefined && <p className="managed-dial-note" role="status">{t('common.loading')}</p>}
-        {catalog && catalog.length === 0 && <div className="managed-dial-catalog-error">
-          <span>{error ?? t('loopx.switch.modelChanged')}</span>
-          <button type="button" className="icon-btn" aria-label={t('pickers.refreshModels')}
-            onClick={() => setCatalogAttempt(n => n + 1)}><IconRefresh size={15} /></button>
-        </div>}
-        {catalog && catalog.length > 0 && <div className="managed-dial-models" role="radiogroup" aria-label={t('loopx.goal.model')}>
-          {catalog.map(row => <button
+      {catalogFailed && <div className="managed-dial-catalog-error" role="alert">
+        <span>{t('loopx.original.dialLoadFailed')}</span>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={t('pickers.refreshModels')}
+          disabled={refreshDisabled}
+          onClick={() => loadCatalog(true)}
+        >
+          <IconRefresh size={15} />
+        </button>
+      </div>}
+      {loadingCatalog && <p className="steward-model-hint" role="status">{t('common.loading')}</p>}
+      <div className="pop-scroll managed-model-list" aria-busy={loadingCatalog}>
+        {models.map(row => {
+          const active = row.id === modelId;
+          return <button
             key={row.id}
             type="button"
-            role="radio"
-            aria-checked={row.id === modelId}
-            className={`managed-dial-model${row.id === modelId ? ' selected' : ''}`}
-            disabled={busy}
-            onClick={() => { setModelId(row.id); setError(null); setErrorStatus(null); setArmedUnrestricted(false); }}
+            role="menuitemradio"
+            aria-checked={active}
+            className="pop-item compact"
+            disabled={locked}
+            onClick={() => handleModelSelect(row)}
           >
-            <span className="managed-dial-model-name">{row.label}</span>
-            {row.id === modelId && <IconCheck size={14} />}
-          </button>)}
-        </div>}
+            <span className="pop-item-text">
+              <span className="pop-item-label">{row.label}</span>
+              {row.label !== row.id && <span className="pop-item-hint">{row.id}</span>}
+            </span>
+            {active && <span className="pop-item-check"><IconCheck size={16} /></span>}
+          </button>;
+        })}
+        {!loadingCatalog && !catalogFailed && models.length === 0 && (
+          <p className="pop-note">{t('pickers.noModels')}</p>
+        )}
       </div>
+      {saving && <p className="steward-model-saving" role="status">{t('general.saving')}</p>}
+      {error && <p className="steward-model-error" role="alert">{error}</p>}
+    </div>;
+  }
 
-      {levels.length > 0 && <div className="managed-dial-group">
-        <span className="managed-dial-group-label">{t('loopx.goal.effort')}</span>
-        <EffortSlider levels={levels} value={effort} disabled={busy}
-          onChange={v => { setEffort(v); setError(null); setErrorStatus(null); setArmedUnrestricted(false); }}
-          onPreview={() => {}} />
-      </div>}
-
-      {error && <p className="managed-dial-error" role="alert">{error}</p>}
-      {targetChanged && <p className="managed-dial-error" role="alert" data-managed-dial-changed="true">
-        {t('loopx.switch.changed')}
-      </p>}
-      {readOnlyBlocked && <p className="managed-dial-hint" role="status" data-managed-dial-readonly-blocked="true">
-        {t('loopx.switch.readOnlyNoExecution')}
-      </p>}
-      {!destination.available && <p className="managed-dial-hint">{t(destination.supported ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}</p>}
-      {escalationConfirmVisible && <div className="permission-full-confirm"
-        role="group" aria-label={t('loopx.switch.allowFull')} data-managed-dial-escalation-confirm="true">
-        <p className="permission-full-note"><IconAlertTriangle size={15} />{t('loopx.switch.fullNote')}</p>
-        <div className="permission-full-actions">
-          <button type="button" className="ghost" disabled={busy}
-            onClick={() => setArmedUnrestricted(false)}>{t('common.cancel')}</button>
-          <button type="button" className="primary permission-full-allow" data-managed-dial-confirm-escalation="true"
-            disabled={applyDisabled} onClick={() => void apply(true)}>
-            {t('loopx.switch.allowFull')}
-          </button>
+  return <div className="effort-card steward-effort-card" data-managed-model-panel="true" data-executor-id={executor}>
+    <div className="effort-card-head">
+      <span aria-hidden="true" />
+      <div className="effort-card-heading">
+        <div className="effort-value" aria-live="polite">
+          {levels.length > 0
+            ? (shownEffort ? (EFFORT_LABELS[shownEffort] ?? shownEffort) : t('pickers.default'))
+            : (current.effort ? effortLabel(current.effort) : executor)}
         </div>
-      </div>}
-      {!escalationConfirmVisible && <button type="button" className="managed-dial-apply" data-managed-dial-apply="true"
-        disabled={applyDisabled} aria-busy={busy}
-        data-escalation-armed={armedUnrestricted ? 'true' : undefined}
-        onClick={() => void apply()}>
-        {busy ? t('loopx.switch.sending')
-          : escalationPending ? t('loopx.original.dialApplyEscalate') : t('loopx.original.dialApply')}
-      </button>}
-    </>}
+        <button
+          type="button"
+          className="effort-model"
+          data-testid="managed-model-choose"
+          disabled={chooseDisabled}
+          aria-label={t('pickers.switchModel', displayModelName)}
+          onClick={() => setShowModels(true)}
+        >
+          <span className="effort-model-name">{displayModelName}</span>
+          <IconChevronRight size={13} />
+        </button>
+      </div>
+      <button
+        type="button"
+        className="icon-btn effort-reset"
+        aria-label={t('pickers.refreshModels')}
+        title={t('pickers.refreshModels')}
+        disabled={refreshDisabled}
+        onClick={() => loadCatalog(true)}
+      >
+        <IconRefresh size={17} />
+      </button>
+    </div>
 
-    {!running && (destinations.length === 0 || !destination) && !failed &&
-      <p className="managed-dial-hint" data-managed-dial-readonly="true">
-        {unavailableReason || t('loopx.original.dialNoDestinations')}
-      </p>}
+    {!supported && <p className="pop-note" data-managed-dial-readonly="true">
+      {t('loopx.original.dialReadOnlyHint')}
+    </p>}
+
+    {supported && running && <p className="managed-dial-hint" role="status" data-managed-dial-running="true">
+      {t('loopx.original.dialRunning')}
+    </p>}
+
+    {supported && levels.length > 0 && (
+      <EffortSlider
+        key={`${modelId}:${levels.join(',')}`}
+        levels={levels}
+        value={selectedEffort}
+        includeDefault={false}
+        disabled={locked}
+        onPreview={setPreview}
+        onChange={handleEffortChange}
+      />
+    )}
+
+    {supported && !running && loadingCatalog && levels.length === 0 && (
+      <div className="pop-note" role="status">{t('common.loading')}</div>
+    )}
+
+    {supported && !running && !loadingCatalog && catalogFailed && (
+      <div className="managed-dial-catalog-error" role="alert">
+        <span>{t('loopx.original.dialLoadFailed')}</span>
+        <button
+          type="button"
+          className="icon-btn"
+          aria-label={t('pickers.refreshModels')}
+          disabled={refreshDisabled}
+          onClick={() => loadCatalog(true)}
+        >
+          <IconRefresh size={15} />
+        </button>
+      </div>
+    )}
+
+    {supported && !running && !loadingCatalog && !catalogFailed && catalog && catalog.length === 0 && (
+      <div className="pop-note">{t('pickers.noModels')}</div>
+    )}
+
+    {saving && <p className="steward-model-saving" role="status">{t('general.saving')}</p>}
+    {current.pending && !saving && !error && (
+      <p className="steward-model-status" role="status" data-managed-dial-pending="true">
+        {t('loopx.original.dialPendingNextTurn')}
+      </p>
+    )}
+    {error && <p className="steward-model-error" role="alert">{error}</p>}
   </div>;
 }

@@ -1389,19 +1389,18 @@ function AgentConversations({
         onNotesChange={access?.onNotesChange}
         imagesEnabled={view.imagesEnabled}
         steering={view.steering}
-        modelHandoff={{
+        modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
           blocked: controlBusy || refreshError,
           onPending: setHandoffPending,
           onRead: row => {
+            // Same-executor model/effort updates retain the live composer and capabilities
+            // without flashing the loading state or raising a cross-executor handoff receipt.
             handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steering: undefined } : prev);
-            select(row);
             setObserved(row);
-            setControl(undefined);
+            select(row);
           },
-        }}
+        } : undefined}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}

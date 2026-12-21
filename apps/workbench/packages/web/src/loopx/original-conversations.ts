@@ -30,6 +30,9 @@ export interface OriginalConversation {
   executorId?: string | null;
   modelId?: string;
   effort?: string;
+  requestedModelId?: string;
+  requestedEffort?: string;
+  modelSettingsSupported?: boolean;
   subscriptionSlot?: string;
   unrestricted?: { confirmed: boolean };
   requiredMode?: PermissionMode | null;
@@ -193,6 +196,13 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
     status: typeof row.status === 'string' ? row.status : null,
     ...(modelValue(row.agent_model_id) ? { modelId: row.agent_model_id } : {}),
     ...(modelValue(row.agent_reasoning_effort) ? { effort: row.agent_reasoning_effort } : {}),
+    ...(modelValue(row.requested_agent_model_id) ? { requestedModelId: row.requested_agent_model_id } : {}),
+    ...(modelValue(row.requested_agent_reasoning_effort) ? { requestedEffort: row.requested_agent_reasoning_effort } : {}),
+    ...(row.model_settings_supported === true
+      ? { modelSettingsSupported: true }
+      : row.model_settings_supported === false
+        ? { modelSettingsSupported: false }
+        : {}),
     ...(validSubscriptionSlot(row.subscription_slot)
       ? { subscriptionSlot: row.subscription_slot } : {}),
     executorId: typeof row.executor_endpoint_id === 'string' && row.executor_endpoint_id.trim()
@@ -641,14 +651,188 @@ export async function handoffModels(goalId: string, destination: HandoffDestinat
   return models;
 }
 
+export interface ManagedModelOption {
+  id: string;
+  label: string;
+  efforts: string[];
+}
+
+const EXECUTOR_CATALOG_CACHE_MAX = 32;
+const EXECUTOR_CATALOG_CACHE_TTL_MS = 5 * 60 * 1000;
+
+interface CachedExecutorCatalog {
+  models: ManagedModelOption[] | null;
+  expiresAt: number;
+}
+
+const executorCatalogCache = new Map<string, CachedExecutorCatalog>();
+
+function tokenCacheScope(token: string | undefined): string {
+  const raw = token ?? '';
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b9;
+  for (let i = 0; i < raw.length; i += 1) {
+    const c = raw.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193);
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b);
+  }
+  return `${raw.length}:${(h1 >>> 0).toString(36)}:${(h2 >>> 0).toString(36)}`;
+}
+
+function executorCatalogCacheKey(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): string {
+  return `${getLoopxHostId() ?? ''}\0${tokenCacheScope(token)}\0${goalId}\0${executorId}\0${sessionId ?? ''}`;
+}
+
+function cloneCatalog(models: ManagedModelOption[] | null): ManagedModelOption[] | null {
+  return models ? models.map(item => ({ ...item, efforts: [...item.efforts] })) : null;
+}
+
+function writeExecutorCatalogCache(key: string, models: ManagedModelOption[] | null): void {
+  if (executorCatalogCache.has(key)) executorCatalogCache.delete(key);
+  else if (executorCatalogCache.size >= EXECUTOR_CATALOG_CACHE_MAX) {
+    const oldest = executorCatalogCache.keys().next().value;
+    if (oldest !== undefined) executorCatalogCache.delete(oldest);
+  }
+  executorCatalogCache.set(key, { models: cloneCatalog(models), expiresAt: Date.now() + EXECUTOR_CATALOG_CACHE_TTL_MS });
+}
+
+/** Synchronously read a fresh cached executor catalog without triggering network discovery. */
+export function peekExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): ManagedModelOption[] | null | undefined {
+  if (!modelValue(executorId)) return undefined;
+  const key = executorCatalogCacheKey(goalId, executorId, token, sessionId);
+  const entry = executorCatalogCache.get(key);
+  if (!entry) return undefined;
+  if (Date.now() >= entry.expiresAt) {
+    executorCatalogCache.delete(key);
+    return undefined;
+  }
+  return cloneCatalog(entry.models);
+}
+
+export function clearExecutorModelCatalogCache(): void {
+  executorCatalogCache.clear();
+}
+
+/**
+ * Fetch model choices strictly for the session's current executor.
+ * Never probes capabilities or lists other executors.
+ */
+export async function fetchExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string,
+  signal: AbortSignal,
+  sessionId?: string,
+  options?: { forceRefresh?: boolean },
+): Promise<ManagedModelOption[] | null> {
+  if (!modelValue(executorId)) throw new ManagedDirectoryChanged();
+  const key = executorCatalogCacheKey(goalId, executorId, token, sessionId);
+  if (!options?.forceRefresh) {
+    const entry = executorCatalogCache.get(key);
+    if (entry) {
+      if (Date.now() < entry.expiresAt) {
+        executorCatalogCache.delete(key);
+        executorCatalogCache.set(key, entry);
+        return cloneCatalog(entry.models);
+      }
+      executorCatalogCache.delete(key);
+    }
+  }
+  const rows = await managedModelRows(goalId, executorId, token, signal, sessionId);
+  signal.throwIfAborted();
+  if (!rows) {
+    writeExecutorCatalogCache(key, null);
+    return null;
+  }
+  const models: ManagedModelOption[] = [];
+  const seen = new Set<string>();
+  for (const row of rows) {
+    if (!object(row)) throw new ManagedDirectoryChanged();
+    const id = row.value;
+    const levels = row.reasoning_efforts;
+    if (!modelValue(id) || seen.has(id) || (levels !== undefined && (!Array.isArray(levels) || !levels.every(modelValue)))) {
+      throw new ManagedDirectoryChanged();
+    }
+    seen.add(id);
+    models.push({
+      id,
+      label: modelValue(row.label) ? row.label : id,
+      efforts: [...new Set<string>(levels ?? [])],
+    });
+  }
+  writeExecutorCatalogCache(key, models);
+  return cloneCatalog(models);
+}
+
+/**
+ * Persist a same-executor model/effort choice for the session's next turn.
+ * Validates readback so the UI never claims success for an unconfirmed write.
+ */
+export async function saveManagedModelSettings(
+  row: OriginalConversation,
+  choice: { model: string; effort?: string | null },
+  token: string,
+  signal: AbortSignal,
+): Promise<OriginalConversation> {
+  signal.throwIfAborted();
+  if (!row.modelSettingsSupported || !modelValue(row.executorId) || !modelValue(choice.model)
+    || (choice.effort != null && !modelValue(choice.effort))) {
+    throw new ManagedDirectoryChanged();
+  }
+  const response = await fetch(loopxApiPath(`${base}/${encodeURIComponent(row.sessionId)}/model-settings`), {
+    method: 'POST',
+    signal,
+    redirect: 'error',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      agent_model_id: choice.model,
+      agent_reasoning_effort: choice.effort ?? null,
+    }),
+  });
+  if (!response.ok) throw new OriginalConversationReadError(response.status);
+  const result: unknown = await response.json();
+  signal.throwIfAborted();
+  if (!object(result) || result.ok !== true
+    || !matches(result.session, row.goalId, row.agentId, row.instance)
+    || result.session.session_id !== row.sessionId
+    || result.session.agent_id !== row.executorId
+    || result.session.executor_endpoint_id !== row.executorId
+    || result.session.requested_agent_model_id !== choice.model
+    || (choice.effort != null && result.session.requested_agent_reasoning_effort !== choice.effort)) {
+    throw new ManagedDirectoryChanged();
+  }
+  const parsed = parseOriginalRow(result.session, row.goalId, row.agentId, row.instance);
+  if (row.unrestricted && result.session.managed_permission == null) {
+    parsed.unrestricted = row.unrestricted;
+  }
+  if (row.requiredMode !== undefined && parsed.requiredMode === undefined) {
+    parsed.requiredMode = row.requiredMode;
+  }
+  return parsed;
+}
+
 /** Discovery may open a temporary adapter. Only request it for an explicit picker action. */
 async function managedModelRows(
-  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal,
+  goalId: string, executorId: string, token: string | undefined, signal: AbortSignal, sessionId?: string,
 ): Promise<unknown[] | null> {
   const res = await fetch(loopxApiPath('/api/loopx/api/chat/agent-model-options'), {
     method: 'POST', signal,
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ goal_id: goalId, agent_id: executorId }),
+    body: JSON.stringify({
+      goal_id: goalId,
+      agent_id: executorId,
+      ...(sessionId ? { session_id: sessionId } : {}),
+    }),
   });
   const data: unknown = await res.json();
   if (!res.ok || !object(data) || data.ok !== true || data.schema_version !== 'loopx_chat_agent_model_options_v1'
