@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable, Optional
 from ...public_safe_text import (
     IDENTITY_TOKEN_PATTERN as LOOPX_COMMAND_RECORD_GOAL_ID_PATTERN,
     find_public_safe_local_path as find_public_safe_local_path,
+    has_secret_like_surface as has_secret_like_surface,
     mask_http_url_paths as mask_http_url_paths,
 )
 
@@ -44,6 +45,16 @@ def _lazy_pattern(name: str) -> Any:
     value = getattr(public_safe_text, name)
     module_globals[name] = value
     return value
+
+
+def _is_default_owner_pattern(value: Any, name: str) -> bool:
+    if value is _DEFAULT_PATTERN:
+        return True
+    from ... import public_safe_text
+
+    # __dict__ avoids invoking the owner's lazy __getattr__ just to compare
+    # identity; a caller can only hold the default object after it was built.
+    return value is public_safe_text.__dict__.get(name)
 
 
 def __getattr__(name: str) -> Any:
@@ -138,7 +149,7 @@ def validate_public_safe_value(
             key_text = key
             if find_public_safe_local_path(
                 key_text
-            ) or _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN").search(key_text):
+            ) or has_secret_like_surface(key_text):
                 raise ValueError(f"{path} contains an unsafe field name")
             normalized_key = normalize_public_safe_field_name(key_text)
             flattened_key = normalized_key.replace("_", "")
@@ -165,7 +176,7 @@ def validate_public_safe_value(
             else "a local path"
         )
         raise ValueError(f"{path} contains {kind}")
-    if _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN").search(value):
+    if has_secret_like_surface(value):
         raise ValueError(f"{path} contains a credential-like value")
 
 
@@ -181,19 +192,21 @@ def public_safe_compact_text(
     text = normalize(str(value or ""), limit=limit)
     if not text:
         return None
-    default_local_pattern = _lazy_pattern("LOCAL_PATH_SURFACE_PATTERN")
-    if local_path_surface_pattern is _DEFAULT_PATTERN:
-        local_path_surface_pattern = default_local_pattern
-    if secret_like_surface_pattern is _DEFAULT_PATTERN:
-        secret_like_surface_pattern = _lazy_pattern("SECRET_LIKE_SURFACE_PATTERN")
-    local_path_text = (
-        mask_http_url_paths(text)
-        if local_path_surface_pattern is default_local_pattern
-        else text
-    )
-    if local_path_surface_pattern.search(
-        local_path_text
-    ) or secret_like_surface_pattern.search(text):
+    if _is_default_owner_pattern(
+        local_path_surface_pattern, "LOCAL_PATH_SURFACE_PATTERN"
+    ):
+        if "/" in text or "\\" in text:
+            local_path_text = mask_http_url_paths(text)
+            if _lazy_pattern("LOCAL_PATH_SURFACE_PATTERN").search(local_path_text):
+                return None
+    elif local_path_surface_pattern.search(text):
+        return None
+    if _is_default_owner_pattern(
+        secret_like_surface_pattern, "SECRET_LIKE_SURFACE_PATTERN"
+    ):
+        if has_secret_like_surface(text):
+            return None
+    elif secret_like_surface_pattern.search(text):
         return None
     return text
 
