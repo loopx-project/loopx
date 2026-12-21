@@ -17,7 +17,7 @@ from loopx.cli_commands.turn_rendering import render_loopx_turn_execution_markdo
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from loopx.cli import main as cli_main
 from loopx.control_plane.coordination.runtime_shadow import (
@@ -44,6 +44,12 @@ from loopx.control_plane.turn_driver.subagent_execution_topology import (
 )
 from loopx.control_plane.turn_driver.executor import BuiltInHostError
 from loopx.control_plane.quota.live_decision import bind_scheduler_followup_cli_routes
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "loopx-turn-driver-runtime"):
+        yield
 
 
 def _envelope(
@@ -703,8 +709,6 @@ def test_run_once_reserves_turn_before_claim_under_competing_guard(
     from loopx.control_plane.turn_driver import codex_execution_preparation
     from tests.test_loopx_turn_codex_cli import _fake_codex
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
         provider=provider,
@@ -1190,8 +1194,6 @@ def test_default_agent_session_reuses_planning_across_completed_todos(tmp_path, 
     from benchmark.runtime.sessions import BenchmarkSessionWake
     from tests.test_loopx_turn_codex_cli import _fake_codex
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, extra_agent_todo_lines=(
         "- [ ] [P1] Complete the successor fixture.",
         "  <!-- loopx:todo todo_id=todo_fixture0002 status=open task_class=advancement_task "
@@ -1477,7 +1479,6 @@ def _link_fixture_goal_source(tmp_path: Path, source_registry: Path) -> tuple[Pa
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_linked_turn_plan_observes_stop_from_source(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, _, source_registry = _write_live_fixture(tmp_path, provider=provider)
     shared_runtime, shared_registry = _link_fixture_goal_source(tmp_path, source_registry)
     goal_id = "loopx-turn-fixture"
@@ -2921,7 +2922,6 @@ def test_promoted_turn_completion_replays_after_commit_before_journal_crash(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     argv = _isolated_completion_argv(project, runtime, registry)
     real_completion = turn_run_once_command.write_turn_validated_completion
@@ -3174,7 +3174,6 @@ def test_turn_run_once_cli_terminal_recovery_ignores_stale_display_identity(
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
         todo_metadata_extra="no_followup=true",
@@ -3644,8 +3643,6 @@ def test_turn_run_once_host_wires_validated_reflection_post_settlement(
     provider: str,
     memory_path: str,
 ) -> None:
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     from tests.control_plane.reward_memory_host_fixture import enable_live_memory
     enable_live_memory(registry, validated_ingest=memory_path != "callback")
@@ -4144,8 +4141,6 @@ def test_builtin_claim_preflight_refusal_preserves_lease_receipts_and_journal(
     from tests.test_loopx_turn_codex_cli import _fake_codex
     from loopx.rollout_event_log import rollout_event_log_path
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra_agent_todo_lines=(
@@ -4215,8 +4210,6 @@ def test_claim_ack_loss_before_journal_resumes_the_original_cadence_reservation(
     from loopx.control_plane.turn_driver import codex_execution_preparation
     from loopx.rollout_event_log import rollout_event_log_path
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path, provider=provider, handoff_mode="hard_lease",
         extra_agent_todo_lines=(
