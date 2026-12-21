@@ -63,6 +63,7 @@ def handle_turn_command(
     native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_writeback_confirmation_only: bool = False,
     native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
@@ -82,6 +83,7 @@ def handle_turn_command(
             native_task_selector=native_task_selector,
             native_execution_preparer=native_execution_preparer,
             native_completion_lease_resolver=native_completion_lease_resolver,
+            native_writeback_confirmation_only=native_writeback_confirmation_only,
             native_spend_confirmation_only=native_spend_confirmation_only,
             native_task_validator=native_task_validator,
             native_operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
@@ -101,6 +103,7 @@ def _handle_turn_command_scoped(
     native_task_selector: NativeTaskSelector | None = None,
     native_execution_preparer: Callable[[Mapping[str, Any]], str | None] | None = None,
     native_completion_lease_resolver: Callable[[], Mapping[str, Any]] | None = None,
+    native_writeback_confirmation_only: bool = False,
     native_spend_confirmation_only: bool = False,
     native_task_validator: Callable[[Mapping[str, Any], Mapping[str, Any]], Mapping[str, Any]] | None = None,
     native_operator_inbox_urgency_projector: Callable[..., dict[str, Any]] | None = None,
@@ -161,6 +164,11 @@ def _handle_turn_command_scoped(
         ):
             raise ValueError("an app-server Turn requires its original host connection and session resolver")
         cli_oar_runtime = args.oar_runtime if args.host == "oar" and native_host_runner is None else None
+        if native_writeback_confirmation_only and (
+            native_host_runner is None or not args.execute or not getattr(args, "resume_turn_key", None)
+            or native_spend_confirmation_only or native_completion_lease_resolver is not None
+        ):
+            raise ValueError("writeback confirmation requires the original native Turn without a new lease")
         if native_spend_confirmation_only and (native_host_runner is None or not args.execute
                                                or not getattr(args, "resume_turn_key", None)):
             raise ValueError("quota confirmation requires the original native Turn")
@@ -927,6 +935,7 @@ def _handle_turn_command_scoped(
                 native_session_binding_resolver=native_session_binding_resolver,
                 native_host_usage_readback=native_host_usage_readback,
                 native_completion_lease_resolver=native_completion_lease_resolver,
+                native_writeback_confirmation_only=native_writeback_confirmation_only,
                 native_spend_confirmation_only=native_spend_confirmation_only,
                 recorded_execution_context=recorded_execution_context,
                 native_task_validator=native_task_validator,

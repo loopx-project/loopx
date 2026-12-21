@@ -96,7 +96,7 @@ function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject
 
 export function recoverableProgress(
   session: JsonObject, request: JsonObject, actor: JsonObject, facts: JsonObject,
-): {lease_key?: string; retry_spend?: true} | null {
+): {lease_key?: string; retry_spend?: true; confirm_writeback?: true} | null {
   const prior = jsonObject(facts.prior), failure = jsonObject(facts.failure);
   const journal = jsonObject(facts.journal), host = jsonObject(journal?.host);
   const identity = jsonObject(facts.identity), selected = jsonObject(facts.selected);
@@ -149,6 +149,8 @@ export function recoverableProgress(
   const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
   const interruptedWrite = interrupted && preparedWriteback(original);
   const contended = lockTimeout && interruptedWrite;
+  const lostWriteback = interruptedWrite && failure.error_code === undefined
+    && prior._automatic_continuation === true;
   const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
   // The host succeeded. Match the failed phase in both observations before
@@ -175,7 +177,7 @@ export function recoverableProgress(
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
   if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
   if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
-      || !(leaseFailure || contended || schedulerRead || spendInterrupted
+      || !(leaseFailure || contended || lostWriteback || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
@@ -186,7 +188,14 @@ export function recoverableProgress(
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
   }
-
+  // An ambiguous reply never permits another writeback. Only a complete
+  // original receipt can advance the prepared step to its first debit.
+  if (!replan && lostWriteback && preparedWriteback(inspection)) {
+    return !displaced && journal.host_result_kind === "validated_progress" && facts.pending_spend === true
+      && isDeepStrictEqual(journal.effect_attempts, {
+        durable_writeback: {status: "prepared", effect_ref: bound.effect_id + "#durable_writeback"},
+      }) ? {confirm_writeback: true} : null;
+  }
   const run = jsonObject(facts.spend_run);
   const paid = run?.classification === "quota_slot_spent" && run.effect_ref === spendRef
     && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id;

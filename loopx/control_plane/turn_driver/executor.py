@@ -140,6 +140,7 @@ from .settlement import (
     TurnEffectResolver,
     TurnSettlementEffectAdmission,
     TurnSettlementJournalAdapter,
+    confirmed_writeback_resolver,
     execute_turn_driver_settlement,
     invoke_result_effect,
     invoke_turn_effect,
@@ -1607,6 +1608,7 @@ def run_loopx_turn_once(
     spend: Spend | None = None,
     writeback_resolver: TurnEffectResolver | None = None,
     spend_resolver: TurnEffectResolver | None = None,
+    writeback_confirmation_only: bool = False,
     spend_confirmation_only: bool = False,
     terminal_closeout_resolver: TurnEffectResolver | None = None,
     scheduler: Scheduler | None = None,
@@ -1701,6 +1703,9 @@ def run_loopx_turn_once(
 
     with exclusive_file_lock(journal_path):
         journal = _load_journal(journal_path)
+        if writeback_confirmation_only and (not journal or journal.get("status") != "in_progress"
+                                            or journal.get("result_kind") != "validated_progress"):
+            raise ValueError("writeback confirmation requires the original in-progress Turn")
         if cli_start_replay is not None:
             cli_start_replay.require_plan(journal.get("plan") if journal is not None else None)
         # Settlement recovery uses its cached host result and must not reserve
@@ -1753,6 +1758,10 @@ def run_loopx_turn_once(
                     recovery_decision=recovery_decision, post_settlement=post_settlement,
                 )
             request = require_turn_recovery_continuation(assessment)
+            if writeback_confirmation_only:
+                if needs_host or recovery_decision.get("resume_from") != "durable_writeback":
+                    raise ValueError("the original Turn is no longer awaiting writeback")
+                writeback_resolver = confirmed_writeback_resolver(journal, writeback_resolver)
         else:
             quiet_early, request = resolve_quiet_wait_or_replay_before_admission(
                 plan=plan, request=request, journal_path=journal_path,
