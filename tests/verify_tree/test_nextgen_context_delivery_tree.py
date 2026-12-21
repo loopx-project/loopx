@@ -550,6 +550,7 @@ def _settle_context_turn(
     todo_id: str,
     project_dir: Path,
     home_dir: Path,
+    agent_id: str = "vt-agent",
 ) -> None:
     """Read the current lease just before settlement, including after a Todo update."""
     rc_lease, lease_info, _ = _run_json(
@@ -561,7 +562,7 @@ def _settle_context_turn(
     rc_settle, settled, p_settle = _run_json(
         *base_args,
         "refresh-state",
-        "--goal-id", goal_id, "--agent-id", "vt-agent", "--todo-id", todo_id,
+        "--goal-id", goal_id, "--agent-id", agent_id, "--todo-id", todo_id,
         "--turn-instance-id",
         turn_id,
         "--classification",
@@ -1570,11 +1571,44 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
         fold_2 = t2b_out["semantic_unit_fold"]
         assert fold_2["operator"] == "KeepRaw", fold_2
 
-        # 3) Post-fold differential context delivery projects todo_3 cleanly, and tampered sha256 fails closed.
+        # 3) Post-fold native context: cold switch is full, same-task next Turn
+        # reuses observed fields as delta, and PostCompact restores full fallback.
+        journal_dir = root / "fold-native-journal"
+        journal_dir.mkdir(mode=0o700)
+        thread_id = f"vt-ctx-fold-06-{provider}-session"
+        native_env = {"CODEX_THREAD_ID": thread_id}
+        session_event = {
+            "session_id": thread_id,
+            "cwd": str(project_dir),
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+        }
+        proc_start = _run_cli(
+            *base_args,
+            "quota",
+            "context-hook",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--codex-context-dir",
+            str(journal_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+            stdin_text=json.dumps(session_event),
+        )
+        assert proc_start.returncode == 0, proc_start.stderr
+
+        turn3_id = f"vt-ctx-fold-nav-{provider}-3"
         rc_nav2, nav2, proc_nav2 = _run_json(
             *base_args,
             "quota",
             "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--delta-delivery",
+            "auto",
             "--goal-id",
             goal_id,
             "--agent-id",
@@ -1584,15 +1618,132 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
             "--available-capability",
             "filesystem_read",
             "--turn-instance-id",
-            f"vt-ctx-fold-nav-{provider}-3",
-            "--context-delivery",
-            "auto",
+            turn3_id,
+            "--codex-context-dir",
+            str(journal_dir),
             "--decision-output-root",
             str(captures_dir),
             cwd=project_dir,
             home_dir=home_dir,
+            extra_env=native_env,
         )
         assert rc_nav2 == 0 and nav2["ok"] is True, (nav2, proc_nav2.stderr)
+        assert nav2["mode"] == "full", nav2
+        cold_pages, _ = _follow_pages(
+            base_args,
+            nav2["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        nav_meta = json.loads(Path(str(nav2["reference_file"])).read_text(encoding="utf-8"))["navigation"]
+        full_delivery_cmd = (
+            f"loopx quota context-read --capture-file {shlex.quote(str(nav_meta['path']))} "
+            f"--capture-sha256 {nav_meta['sha256']}"
+        )
+        full_pages, _ = _follow_pages(
+            base_args,
+            full_delivery_cmd,
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        for idx, page in enumerate([*full_pages, *cold_pages]):
+            proc_hook = _run_cli(
+                *base_args,
+                "quota",
+                "context-hook",
+                "--codex-app",
+                "--context-delivery",
+                "auto",
+                "--codex-context-dir",
+                str(journal_dir),
+                cwd=project_dir,
+                home_dir=home_dir,
+                extra_env=native_env,
+                stdin_text=json.dumps(
+                    {
+                        **session_event,
+                        "hook_event_name": "PostToolUse",
+                        "tool_use_id": f"vt-fold-page-{provider}-{idx}",
+                        "tool_response": json.dumps(page),
+                    }
+                ),
+            )
+            assert proc_hook.returncode == 0, proc_hook.stderr
+
+        _settle_context_turn(
+            base_args,
+            turn3_id,
+            goal_id=goal_id,
+            todo_id=todo_3,
+            project_dir=project_dir,
+            home_dir=home_dir,
+            agent_id=agent_id,
+        )
+        rc_warm, warm_view, proc_warm = _run_json(
+            *base_args,
+            "quota",
+            "should-run",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--delta-delivery",
+            "auto",
+            "--goal-id",
+            goal_id,
+            "--agent-id",
+            agent_id,
+            "--todo-id",
+            todo_3,
+            "--available-capability",
+            "filesystem_read",
+            "--turn-instance-id",
+            f"vt-ctx-fold-nav-{provider}-4",
+            "--codex-context-dir",
+            str(journal_dir),
+            "--decision-output-root",
+            str(captures_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert rc_warm == 0 and warm_view["ok"] is True, (warm_view, proc_warm.stderr)
+        assert warm_view["mode"] == "delta", warm_view
+        warm_pages, warm_bytes = _follow_pages(
+            base_args,
+            warm_view["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert warm_pages[0].get("previously_delivered_fields"), warm_pages[0]
+
+        proc_compact = _run_cli(
+            *base_args,
+            "quota",
+            "context-hook",
+            "--codex-app",
+            "--context-delivery",
+            "auto",
+            "--codex-context-dir",
+            str(journal_dir),
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+            stdin_text=json.dumps({**session_event, "hook_event_name": "PostCompact"}),
+        )
+        assert proc_compact.returncode == 0, proc_compact.stderr
+        recovered_pages, recovered_bytes = _follow_pages(
+            base_args,
+            warm_view["first_read_command"],
+            cwd=project_dir,
+            home_dir=home_dir,
+            extra_env=native_env,
+        )
+        assert "previously_delivered_fields" not in recovered_pages[0]
+        assert len(recovered_bytes) > len(warm_bytes)
+
         ref_file_2 = str((nav2.get("recovery") or {})["reference_file"])
         rc_sel2, sel2, proc_sel2 = _run_json(
             "quota",
@@ -1644,6 +1795,12 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
             "fold_1_operator": fold_1["operator"],
             "progress_folded": "semantic_unit_fold" in t2a_out,
             "fold_2_operator": fold_2["operator"],
+            "post_fold_cold_full": nav2["mode"] == "full",
+            "post_fold_warm_delta": warm_view["mode"] == "delta"
+            and bool(warm_pages[0].get("previously_delivered_fields")),
+            "invalidated_baseline_full": "previously_delivered_fields"
+            not in recovered_pages[0]
+            and len(recovered_bytes) > len(warm_bytes),
             "todo_1_done": statuses[todo_1] == "done",
             "todo_2_done": statuses[todo_2] == "done",
             "todo_3_open": statuses[todo_3] == "open",
@@ -1653,6 +1810,9 @@ sys.stdout.write(json.dumps({{"ok": True, "verified": True}}) + "\\n")
         "fold_1_operator": "FoldToReceipt",
         "progress_folded": False,
         "fold_2_operator": "KeepRaw",
+        "post_fold_cold_full": True,
+        "post_fold_warm_delta": True,
+        "invalidated_baseline_full": True,
         "todo_1_done": True,
         "todo_2_done": True,
         "todo_3_open": True,
