@@ -28,7 +28,7 @@ import {
   withQuotaAccountingOwner,
   type QuotaAccountingOwner,
 } from "./source_admission.ts";
-import { parseIsoTimestamp } from "../runtime_timestamp.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export const QUOTA_VOID_COMMIT_REQUEST_SCHEMA =
   "loopx_quota_void_commit_request_v0";
@@ -366,10 +366,9 @@ function compactDecision(value: unknown): JsonObject {
   };
 }
 
-function spendInstant(value: unknown): number | null {
-  if (typeof value !== "string" || !value.trim()) return null;
-  const parsed = parseIsoTimestamp(value);
-  return parsed === null ? null : parsed.valueOf();
+function spendInstant(value: unknown): bigint | null {
+  // Match the ledger's microsecond precision even for adjacent spend events.
+  return typeof value === "string" ? parseTodoTimestampMicros(value.trim()) : null;
 }
 
 async function readSpendTarget(

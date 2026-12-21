@@ -116,6 +116,26 @@ def test_void_preview_still_rejects_a_different_instant(tmp_path: Path) -> None:
     assert "not found" in str(preview["reason"])
 
 
+def test_void_preview_distinguishes_spends_within_one_millisecond(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    stored = "2026-08-31T09:00:00.123456+08:00"
+    _write_spend(runtime_root, stored)
+    status = {"runtime_root": str(runtime_root)}
+    target = "2026-08-31T01:00:00.123457Z"
+    missing = build_quota_slot_void_preview_for_decision(
+        status, goal_id=GOAL_ID, voided_run_generated_at=target, before=_decision(2),
+    )
+    assert missing["ok"] is False
+    assert "not found" in missing["reason"]
+
+    _write_spend(runtime_root, target, name="later")
+    match = build_quota_slot_void_preview_for_decision(
+        status, goal_id=GOAL_ID, voided_run_generated_at="2026-08-31T01:00:00.123456Z", before=_decision(4),
+    )
+    assert match["ok"] is True
+    assert match["voided_run_generated_at"] == stored
+
+
 def test_void_preview_refuses_ambiguous_equivalent_spends(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     _write_spend(runtime_root, STORED_AT, name="offset")
