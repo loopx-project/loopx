@@ -7,18 +7,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.effect_runtime import EffectRuntimeRemoteError
-from ..control_plane.quota.effective_action import EffectiveAction
-from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
-from ..control_plane.turn_driver import (
-    LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
-    TurnRecoveryBlockedError,
-)
-from ..control_plane.turn_driver.host_failure import extract_quota_reset_seconds
-from ..presentation.renderers.turn_envelope_markdown import (
-    turn_envelope_budget_warning_lines,
-)
-
 
 def project_turn_plan_inspection(plan: dict[str, Any], runtime_root: Path) -> None:
     """Copy display fields from the original Python values, then pin the rest."""
@@ -145,13 +133,14 @@ def build_turn_error_payload(
     if run_once and prior_decision is None:
         route = planned.get("route")
         source = planned.get("work_contract")
-        if (isinstance(route, Mapping) and route.get("would_invoke_host") is False
-                and route.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value
-                and isinstance(source, Mapping)):
-            recovery = source.get("unsettled_host_turn_recovery")
-            if isinstance(recovery, Mapping):
-                prior_decision = source
-                execution_started = False
+        if isinstance(route, Mapping) and route.get("would_invoke_host") is False and isinstance(source, Mapping):
+            from ..control_plane.quota.effective_action import EffectiveAction
+
+            if route.get("effective_action") == EffectiveAction.UNSETTLED_HOST_TURN_RECOVERY.value:
+                recovery = source.get("unsettled_host_turn_recovery")
+                if isinstance(recovery, Mapping):
+                    prior_decision = source
+                    execution_started = False
     resume: dict[str, object] = {}
     prior_recovery = prior_decision.get("unsettled_host_turn_recovery") if prior_decision is not None else None
     if run_once and isinstance(prior_recovery, Mapping):
@@ -175,8 +164,11 @@ def build_turn_error_payload(
         raw_error_code = getattr(exc, "error_code", None)
         if isinstance(raw_error_code, str) and raw_error_code:
             error_code = raw_error_code
-    if not isinstance(error_code, str) and isinstance(exc, EffectRuntimeRemoteError):
-        error_code = exc.diagnostic_code
+    if not isinstance(error_code, str):
+        from ..control_plane.effect_runtime import EffectRuntimeRemoteError
+
+        if isinstance(exc, EffectRuntimeRemoteError):
+            error_code = exc.diagnostic_code
     error_payload = getattr(exc, "payload", None)
     planned_effects = planned.get("effects")
     planned_effects = planned_effects if isinstance(planned_effects, Mapping) else {}
@@ -192,9 +184,17 @@ def build_turn_error_payload(
         effects.update({key: preparation_effects[key] for key in effects if key in preparation_effects})
     quota_reset_seconds: int | None = None
     if error_code == "quota_exhausted":
+        from ..control_plane.turn_driver.host_failure import extract_quota_reset_seconds
+
         quota_reset_seconds = extract_quota_reset_seconds(str(exc))
         if quota_reset_seconds is None and exc.__cause__ is not None:
             quota_reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
+    from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
+    from ..control_plane.turn_driver import (
+        LOOPX_TURN_EXECUTION_SCHEMA_VERSION,
+        TurnRecoveryBlockedError,
+    )
+
     return {
         **({"error_code": error_code, **(error_payload if isinstance(error_payload, Mapping) else {})}
            if isinstance(error_code, str) else {}),
@@ -291,6 +291,10 @@ def render_loopx_turn_plan_markdown(
     intent = capability.get("intent") if isinstance(capability.get("intent"), dict) else {}
     envelope = payload.get("turn_envelope")
     observation = payload.get("turn_start_capability_hook_dispatch")
+    from ..presentation.renderers.turn_envelope_markdown import (
+        turn_envelope_budget_warning_lines,
+    )
+
     return "\n".join(
         [
             "# LoopX Turn Plan",

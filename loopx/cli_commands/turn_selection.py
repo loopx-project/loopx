@@ -4,9 +4,6 @@ import argparse
 from collections.abc import Mapping
 from typing import Any
 
-from ..control_plane.turn_driver import LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION
-from ..control_plane.turn_driver.host_binding import managed_executor_binding_from_options
-
 
 def resolve_turn_resume_session_binding(
     args: Any,
@@ -36,6 +33,8 @@ def resolve_turn_resume_session_binding(
             "resume planning requires --resume-goal-id, --resume-agent-id, "
             "and --resume-todo-id together"
         )
+    from ..control_plane.turn_driver import LOOPX_TURN_SESSION_BINDING_SCHEMA_VERSION
+
     return (
         True,
         {
@@ -55,6 +54,10 @@ def managed_executor_cli_binding(
     Machine authentication is resolved by the caller independently of any
     Goal runtime override and shared with the eventual host launch.
     """
+    from ..control_plane.turn_driver.host_binding import (
+        managed_executor_binding_from_options,
+    )
+
     return managed_executor_binding_from_options(
         args.host, vars(args).get, environ=environ,
     )
