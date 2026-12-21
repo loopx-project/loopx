@@ -76,6 +76,7 @@ WORK_LANE_TODO_ITEM_FIELDS = (
     "claimed_by",
     "target_key",
     "next_due_at",
+    "cadence",
     "expires_at",
     "watch_only",
     "resume_when",
@@ -694,23 +695,35 @@ def build_work_lane_contract(
                 "monitor_policy": "material_transition_only",
                 "action": action,
             }
-            if watch_only_due_items:
-                selected_watch_only_monitor = watch_only_due_items[0]
+            # Use the quota owner's ranked, capability-qualified head. A lower
+            # priority Monitor can share a Turn without taking its settlement.
+            # Keep the watch-only route when ordinary catch-up is suppressed.
+            auxiliary_items = watch_only_due_items
+            if (
+                first_due_monitor
+                and first_preemptive_due_monitor
+                and first_due_monitor.get("todo_id")
+                and first_due_monitor["todo_id"] == first_preemptive_due_monitor.get("todo_id")
+                and not monitor_attempt_already_recorded
+                and not monitor_debt_backoff_applies
+                and due_monitor_can_preempt_advancement(first_due_monitor)
+            ):
+                auxiliary_items = [first_due_monitor]
+            if auxiliary_items:
+                selected_monitor = auxiliary_items[0]
                 contract["auxiliary_monitor_poll"] = {
                     "schema_version": "auxiliary_monitor_poll_v0",
                     "required": False,
                     "preempts_advancement": False,
                     "spend_policy": "no_spend",
                     "continuation": "advancement_remains_primary",
-                    "monitor_due_count": len(watch_only_due_items),
+                    "monitor_due_count": len(auxiliary_items),
                     "monitor_due_items": _compact_work_lane_todo_items(
-                        watch_only_due_items,
+                        auxiliary_items,
                         limit=monitor_due_item_limit,
                     ),
-                    "selected_todo_id": selected_watch_only_monitor.get("todo_id"),
-                    "selected_next_due_at": selected_watch_only_monitor.get(
-                        "next_due_at"
-                    ),
+                    "selected_todo_id": selected_monitor.get("todo_id"),
+                    "selected_next_due_at": selected_monitor.get("next_due_at"),
                 }
             if outcome_followthrough:
                 contract["outcome_followthrough"] = outcome_followthrough
