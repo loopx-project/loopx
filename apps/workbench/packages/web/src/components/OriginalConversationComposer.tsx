@@ -4,6 +4,8 @@ import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { IconClose, IconImage } from './icons';
+import { ContextUsageMeter } from './ContextUsageMeter';
+import { usageMeterData } from '../loopx/context-usage';
 import {
   originalHistory,
   readOriginalHistory,
@@ -325,6 +327,15 @@ export function OriginalConversationComposer({
     : primaryMode === 'queue' ? t(split.canSteer && !retry ? 'loopx.original.queuePlaceholder' : 'sideChat.queuePlaceholder')
       : t('loopx.original.message');
 
+  // The ring only mounts when the mapper yields a ring or a sample; mirror that
+  // visibility for the narrow-screen wrap class. The active-turn SplitSendButton
+  // or a retry/discard row adds enough width that the pill needs the same two-row
+  // layout as has-permission. Under the split-send refactor the old secondary
+  // controls existed exactly when an active turn was present without a retry.
+  const ringData = usageMeterData(target.contextUsage);
+  const hasUsageRing = Boolean(ringData.usage || ringData.sample);
+  const hasCrowdedActions = Boolean(activeTurn || retry);
+
   return <form className="original-composer" data-original-composer-mode={primaryMode}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
@@ -340,7 +351,7 @@ export function OriginalConversationComposer({
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
     <div
-      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${dragOver ? ' is-drag-over' : ''}`}
+      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${hasUsageRing ? ' has-usage-ring' : ''}${hasCrowdedActions ? ' has-actions' : ''}${dragOver ? ' is-drag-over' : ''}`}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -414,6 +425,11 @@ export function OriginalConversationComposer({
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
       />
       <div className="original-composer-actions">
+        <ContextUsageMeter
+          contextUsage={target.contextUsage}
+          threadId={target.sessionId}
+          running={Boolean(activeTurn)}
+        />
         {activeTurn && !retry
           ? <SplitSendButton key={activeTurn.turnId} {...split} disabled={disabled} />
           : <button type="submit" className="primary original-composer-submit" disabled={disabled}>

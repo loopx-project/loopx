@@ -32,6 +32,7 @@ from ..hosts.oar_client import (
 )
 
 from .oar_turn import OarChatTurn, OarChatTurns, oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 EventSink = Callable[[str, dict[str, Any]], None]
 
@@ -657,6 +658,13 @@ class OarChatAdapter:
                 error_code="protocol_error",
             )
         emit_activity(activity_steps.finish_turn(completed=True))
+
+        # OAR's prompt result carries the latest context fullness and token
+        # composition. Persist the truthful projection for the context ring;
+        # older hosts that omit both reports keep the previous reading.
+        context_usage = context_usage_from_oar_result(prompt_result)
+        if context_usage is not None:
+            emit("context_usage.updated", {"context_usage": context_usage})
 
         result_text = str(prompt_result.get("text") or "")
         streamed_response = "".join(parts)

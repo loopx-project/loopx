@@ -1443,6 +1443,19 @@ button.goal-task-session { padding-inline: 7px; }
 .original-composer-pill.has-permission { flex-wrap: wrap; padding: 10px 10px 8px; }
 .original-composer-pill.has-permission textarea { order: -1; flex: 0 0 100%; padding-inline: 4px; min-height: 44px; }
 .original-composer-pill.has-permission .original-composer-actions { margin-inline-start: auto; flex-wrap: wrap; min-width: 0; }
+/* Narrow phones: the usage ring plus secondary/retry buttons otherwise squeeze
+   the textarea to 0px and overflow the 358px pill. Reuse the two-row permission
+   layout whenever the ring or extra action controls are present. */
+@media (max-width: 640px) {
+  /* :not(.collapsed) keeps the future collapsed-pill order:-1 layout authoritative
+     and prevents a textarea/+ -button flex-order clash when the pill is collapsed. */
+  .original-composer-pill.has-usage-ring:not(.collapsed),
+  .original-composer-pill.has-actions:not(.collapsed) { flex-wrap: wrap; padding: 10px 10px 8px; }
+  .original-composer-pill.has-usage-ring:not(.collapsed) textarea,
+  .original-composer-pill.has-actions:not(.collapsed) textarea { order: -1; flex: 0 0 100%; padding-inline: 4px; min-height: 44px; }
+  .original-composer-pill.has-usage-ring:not(.collapsed) .original-composer-actions,
+  .original-composer-pill.has-actions:not(.collapsed) .original-composer-actions { margin-inline-start: auto; flex-wrap: wrap; min-width: 0; }
+}
 .original-loop-permission {
   display: inline-flex; align-items: center; gap: 6px; min-height: 32px; padding: 4px 8px; border: 0;
   border-radius: 9px; background: transparent; color: var(--text); font: inherit; font-weight: 500;

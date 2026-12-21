@@ -2126,6 +2126,7 @@ export const zh = {
   'stats.viewTrace': '查看这一轮的轨迹',
   'stats.hit': '缓存命中',
   'stats.hitShort': '缓存',
+  'stats.input': '输入',
   'stats.uncached': '未缓存输入',
   'stats.cacheRead': '缓存读取',
   'stats.cacheWrite': '缓存写入',
