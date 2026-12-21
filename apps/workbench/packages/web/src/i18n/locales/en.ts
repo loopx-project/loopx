@@ -4113,6 +4113,7 @@ export const en: Messages = {
   'loopx.original.queueStrictFifo': 'This executor keeps strict FIFO order and will not interrupt the active turn.',
   'loopx.original.queueSteerUnavailable': 'Live insertion is unavailable for the current turn.',
   'loopx.original.queueSteerImagesBlocked': 'This executor cannot steer queued images into the active turn. Wait for the next turn.',
+  'loopx.original.queueInputUnavailable': 'The complete queued input could not be read. Cancel editing and reopen it; no changes have been saved.',
   'loopx.original.queueActionFailed': 'The queued message was not updated. Refresh and check its state.',
   'loopx.original.queueShortcutHint': (primary: boolean) => primary ? 'Queue for next turn (Enter)' : 'Queue for next turn (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean) => primary ? 'Steer running turn (Enter)' : 'Steer running turn (⌘↩ / Ctrl+Enter)',

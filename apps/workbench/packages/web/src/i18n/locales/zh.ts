@@ -4111,6 +4111,7 @@ export const zh = {
   'loopx.original.queueStrictFifo': '当前执行器严格按 FIFO 排队，不会打断本轮。',
   'loopx.original.queueSteerUnavailable': '当前回合暂不支持立即插入。',
   'loopx.original.queueSteerImagesBlocked': '当前执行器不支持把排队图片插入本轮，请等待下一轮。',
+  'loopx.original.queueInputUnavailable': '无法读取完整排队指令。请取消编辑后重新打开；尚未保存任何更改。',
   'loopx.original.queueActionFailed': '排队消息未更新，请刷新后核对。',
   'loopx.original.queueShortcutHint': (primary: boolean): string => primary ? '排队下一轮 (Enter)' : '排队下一轮 (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean): string => primary ? '插入当前回合 (Enter)' : '插入当前回合 (⌘↩ / Ctrl+Enter)',

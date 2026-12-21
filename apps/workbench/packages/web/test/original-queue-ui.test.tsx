@@ -41,6 +41,8 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
   steering?: boolean;
   queueInputGate?: Promise<Response>;
   directMessageId?: string;
+  queuedText?: string;
+  readInputGate?: Promise<Response>;
 } = {}) {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
@@ -149,6 +151,15 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     if (url.includes('/api/chat/sessions?')) {
       return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1',
         goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+    }
+    if (url.includes('/api/chat/sessions/second?') && url.includes('turn_id=')) {
+      if (options.readInputGate) return options.readInputGate;
+      const id = new URL(url, 'http://fixture').searchParams.get('turn_id');
+      const row = queue.find(row => row.turn_id === id)!;
+      const stored = messages.find(message => message.role === 'user' && message.turn_id === id);
+      return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session,
+        message_page: { turn_id: id }, messages: [{ ...stored, role: 'user', turn_id: id,
+          text: options.queuedText ?? stored?.text, queue_input_revision: row.input_revision }] });
     }
     if (url.endsWith('/api/chat/sessions/second')) {
       return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages,
@@ -537,4 +548,39 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
   });
   assert.ok(ui.root.findAllByProps({ 'data-queue-cancel': 'true' })
     .every(button => button.props.disabled === false));
+});
+
+
+test('editing an input outside loaded history reads full text without writing and keeps the opened revision', async ctx => {
+  const text = 'Keep complete requirements. '.repeat(30) + 'Last acceptance condition';
+  const env = await mountConversation(ctx, { messages: [], queuedText: text,
+    queue: [queueRow('q-1', text, 4)] });
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-edit': 'true' }).props.onClick(); });
+  const editor = env.ui.root.findByProps({ 'data-queue-edit-input': 'true' });
+  assert.equal(editor.props.value, text);
+  assert.equal(env.posts.length, 0);
+  await env.act(async () => {
+    editor.props.onChange({ target: { value: text + ' Edited.' } });
+  });
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.onClick(); });
+  assert.equal(env.posts.length, 1);
+  assert.equal(env.posts[0]!.body.expected_revision, 4);
+  assert.equal(env.posts[0]!.body.message, text + ' Edited.');
+});
+
+test('cancelled input reads cannot reopen an editor or write', async ctx => {
+  let release!: (response: Response) => void;
+  const gate = new Promise<Response>(resolve => { release = resolve; });
+  const env = await mountConversation(ctx, { readInputGate: gate });
+  await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
+  assert.equal(env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.disabled, true);
+  await env.act(async () => { env.ui.root.findByProps({ 'data-queue-edit-cancel': 'true' }).props.onClick(); });
+  await env.act(async () => {
+    release(Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session: makeSession(),
+      message_page: { turn_id: 'q-1' }, messages: [{ role: 'user', turn_id: 'q-1',
+        text: 'Full first queued text from history', queue_input_revision: 3 }] }));
+    await env.flush();
+  });
+  assert.equal(env.ui.root.findAllByProps({ 'data-queue-edit-input': 'true' }).length, 0);
+  assert.equal(env.posts.length, 0);
 });
