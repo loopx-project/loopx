@@ -4,6 +4,46 @@ import { callBridge } from './lark-bridge';
 import { applyMachineNamespace, managerRuntimeProfile, parseChatAdapters } from './manager';
 
 export interface ModelChoice { endpoint: string; model: string; effort: string }
+export const stewardDefaultsChanged = 'loopx:steward-defaults-changed';
+
+export interface StewardDefaultsChangedDetail {
+  hostId: string | null;
+  choice: ModelChoice;
+}
+
+export function notifyStewardDefaultsChanged(hostId: string | null, choice: ModelChoice): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  const detail: StewardDefaultsChangedDetail = { hostId, choice };
+  const event = typeof CustomEvent === 'function'
+    ? new CustomEvent<StewardDefaultsChangedDetail>(stewardDefaultsChanged, { detail })
+    : Object.assign(new Event(stewardDefaultsChanged), { detail });
+  window.dispatchEvent(event);
+  // Cross-tab invalidation only; never store credentials or sensitive config.
+  try {
+    window.localStorage?.setItem(stewardDefaultsChanged, JSON.stringify({ ...detail, at: Date.now() }));
+  } catch { /* recheck on open */ }
+}
+
+export function parseStewardDefaultsChangedDetail(raw: unknown): StewardDefaultsChangedDetail | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const hostId = row.hostId === null || row.hostId === undefined
+    ? null
+    : typeof row.hostId === 'string' && row.hostId.trim() ? row.hostId : undefined;
+  if (hostId === undefined || !row.choice || typeof row.choice !== 'object') return null;
+  const choice = row.choice as Record<string, unknown>;
+  const endpoint = typeof choice.endpoint === 'string' ? choice.endpoint.trim() : '';
+  const model = typeof choice.model === 'string' ? choice.model.trim() : '';
+  const effort = typeof choice.effort === 'string' ? choice.effort.trim() : '';
+  if (!endpoint) return null;
+  return { hostId, choice: { endpoint, model, effort } };
+}
+
+export function parseStewardDefaultsChangedStorage(raw: string | null): StewardDefaultsChangedDetail | null {
+  if (!raw) return null;
+  try { return parseStewardDefaultsChangedDetail(JSON.parse(raw)); }
+  catch { return null; }
+}
 interface StewardDefaults {
   schema_version: string;
   executor_endpoint: string;
