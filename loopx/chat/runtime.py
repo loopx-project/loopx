@@ -60,7 +60,7 @@ from .ingress_common import (
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     QUEUED_TURN_ATTACHMENTS_INVALID_ERROR,
 )
-from ..control_plane.chat_turn_acceptance import managed_turn_recovery_allowed
+from ..control_plane.chat_turn_acceptance import ManagedTurnReplayConflictError, managed_turn_recovery_allowed
 from ..file_lock import (
     LOCK_HOLDER_DEAD, LOCK_HOLDER_LIVE, LOCK_HOLDER_RELEASED, LockAcquireTimeoutError,
     _lock_id, lock_holder_liveness, lock_holder_matches_local_machine, process_is_alive, try_exclusive_file_lock,
@@ -454,6 +454,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         _goal_commit: ManagedSessionGoalCommit | None = None,
         display_message: str | None = None,
         if_session_updated_at: str | None = None,
+        resume_queued_turn_id: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
         commit = _goal_commit or nullcontext
         session = self.store.load_session(session_id)
@@ -472,6 +473,8 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 raise ValueError("ordinary project conversations do not authorize LoopX execution")
         if parse_native_goal_command(message) is not None:
             validate_goal_chat(session, attachments)
+        if resume_queued_turn_id is not None and not if_session_updated_at:
+            raise ChatTurnPreconditionFailed("queued recovery requires the reviewed session version")
         if if_session_updated_at is not None and (
             not session.get("managed_agent_id") or session.get("session_mode") != CHAT_SESSION_MODE_MANAGED
             or session.get("project_context") is not None or loopx_execution
@@ -483,6 +486,10 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 client_turn_id=client_turn_id, message=message, origin="web", attachments=attachments)
         with self._session_adapter_lock(session_id):
             session = self._load_open_session(session_id)
+            if resume_queued_turn_id is not None and (
+                session.get("updated_at") != if_session_updated_at or session_model_settings_pending(session)
+            ):
+                raise ChatTurnPreconditionFailed("chat session changed before recovery")
             if (if_session_updated_at is not None and session.get("updated_at") != if_session_updated_at
                     and self.store.turn_for_client(session_id, _opaque_id(client_turn_id, field="client_turn_id")) is None):
                 raise ChatTurnPreconditionFailed("chat session changed before launch")
@@ -515,13 +522,30 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                                               str((loopx_request or {}).get("operation")), "恢复 LoopX 模式。")
                                          if loopx_execution else display_message),
                         loopx_execution=loopx_execution, loopx_request=loopx_request,
-                        expected_updated_at=if_session_updated_at)
+                        expected_updated_at=if_session_updated_at,
+                        resume_queued_turn_id=resume_queued_turn_id)
+            except ManagedTurnReplayConflictError as exc:
+                if resume_queued_turn_id is None:
+                    raise
+                raise ChatTurnPreconditionFailed("the original queued Turn could not be verified") from exc
             except OSError as exc:
                 raise ChatTurnAcceptanceUnavailableError("Chat turn acceptance is temporarily unavailable.") from exc
             if accepted.dispatch_required:
                 adapter = self._ensure_adapter_locked(
                     session, work_dir=work_dir, objective=objective,
                     accepted_turn_id=str(accepted.turn["turn_id"]), goal_commit=commit)
+                if resume_queued_turn_id is not None:
+                    # An ordinary workspace relocation may rotate an empty thread.
+                    # Explicit recovery must still address the reviewed native thread.
+                    from .oar_chat_adapter import OarChatAdapter
+
+                    current = self._load_open_session(session_id)
+                    if (not isinstance(adapter, OarChatAdapter) or not adapter.confirmed_native_id
+                            or adapter.confirmed_native_id != session["upstream_thread_id"]
+                            or any(current.get(k) != session.get(k) for k in (
+                                "upstream_thread_id", "active_turn_id", "continue_goal", "managed_agent_id", "agent_id",
+                                "requested_agent_model_id", "requested_agent_reasoning_effort"))):
+                        raise ChatTurnPreconditionFailed("the receiver changed during recovery")
         if accepted.dispatch_reason == "already_started":
             self.resume_session(session_id=session_id, work_dir=work_dir, objective=objective)
             return self.store.load_turn(session_id, str(accepted.turn["turn_id"])) or accepted.turn, accepted.created

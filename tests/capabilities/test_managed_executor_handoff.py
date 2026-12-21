@@ -968,3 +968,65 @@ def test_only_an_unchanged_failed_read_can_reconnect_without_an_answer(steward, 
     assert post(**retry)[0] == 409
     assert sid not in runtime.adapters and not client.live_sessions and not client.prompts
     assert len(client.opens) == 3 and store.load_session(sid) == moved
+
+
+@pytest.mark.parametrize("provider,change", [
+    ("file", None), ("sqlite", None), ("sqlite", "pause"), ("sqlite", "output"), ("sqlite", "competing"),
+])
+def test_only_the_reviewed_queued_member_input_can_reconnect(steward, tmp_path, monkeypatch, provider, change):
+    from loopx.chat.ingress_common import ChatTurnPreconditionFailed, local_turn_input
+
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, provider)
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Check the revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": "other"})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    failed = store.load_session(sid)
+    queued = store.turn_for_client(sid, request["client_turn_id"])
+    assert queued["status"] == "queued" and failed["last_error_code"] == "resume_failed"
+    transcript = store.messages(sid)
+    retry = dict(request, if_session_updated_at=failed["updated_at"])
+    recover = dict(retry, resume_queued_turn_id=queued["turn_id"])
+    body = {k: recover[k] for k in ("message", "client_turn_id", "resume_queued_turn_id", "if_session_updated_at")}
+    assert local_turn_input(failed, body, local_controller=None) == (request["message"], failed["updated_at"], [])
+    for invalid in ({"resume_queued_turn_id": None}, {"resume_queued_turn_id": "bad"}, {"delivery": "queue"},
+                   {"attachments": []}, {"uploads": []}, {"client_turn_id": ""}, {"if_session_updated_at": None}):
+        with pytest.raises(ValueError):
+            local_turn_input(failed, {**body, **invalid}, local_controller=None)
+    for refused in (retry, dict(recover, client_turn_id="other"), dict(recover, message="Other"),
+                    dict(recover, resume_queued_turn_id="a" * 32), dict(recover, if_session_updated_at="old")):
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**refused)
+    assert not client.prompts and sid not in runtime.adapters
+    assert store.load_session(sid) == failed and store.messages(sid) == transcript
+    if change:
+        if change == "pause":
+            def pause_during_open(params):
+                store.update_session(sid, continue_goal=False)
+                return original(params)
+
+            monkeypatch.setattr(client, "open_session", pause_during_open)
+        elif change == "output":
+            store.append_message(sid, role="agent", text="Partial answer", turn_id=queued["turn_id"])
+        else:
+            store.create_queued_turn(sid, client_turn_id="another", message="Another question")
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+        assert not client.prompts and store.load_turn(sid, queued["turn_id"])["status"] == "queued"
+        if change == "pause":
+            assert store.load_session(sid)["continue_goal"] is False
+        return
+    accepted, created = runtime.submit_turn(**recover)
+    assert not created and accepted["turn_id"] == queued["turn_id"]
+    assert finish(runtime, accepted)["status"] == "completed"
+    with pytest.raises(ChatTurnPreconditionFailed):
+        runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+    replay, created = runtime.submit_turn(**request)
+    assert not created and replay["turn_id"] == queued["turn_id"] and replay["status"] == "completed"
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"] and len(client.prompts) == 1
+    assert [m for m in store.messages(sid) if m["role"] == "user"] == [m for m in transcript if m["role"] == "user"]
