@@ -342,7 +342,8 @@ def register_manager_inbox(subparsers, add_format):
     native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
     parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
-    parser.add_argument("--related-todo-id", action="append", default=[])
+    parser.add_argument("--related-todo-id", action="append", default=[],
+                        help="For link: associate existing work. For status: filter by one explicitly linked Todo.")
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument(
@@ -732,6 +733,10 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import followthrough_page, query
 
+            related = getattr(args, "related_todo_id", [])
+            if len(related) > 1:
+                raise ValueError("status accepts one --related-todo-id")
+
             result = {
                 "ok": True,
                 **query(
@@ -741,6 +746,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     owner_scope=True,
                     request_id=args.request_id,
                     agent_id=args.agent_id,
+                    related_todo_id=related[0] if related else None,
                     offset=args.offset,
                     limit=args.limit,
                 ),
