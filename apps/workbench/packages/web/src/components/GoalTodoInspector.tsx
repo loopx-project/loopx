@@ -251,7 +251,7 @@ export function GoalTodoInspector({
   const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail; refreshKey: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
-  const [transfer, setTransfer] = useState<{ epoch: number; busy: boolean; owner?: string }>();
+  const [transfer, setTransfer] = useState<{ epoch: number; busy: boolean; owner?: string; preparedBy?: string }>();
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pendingState, setPendingState] = useState<{ scopeKey: string; selectionEpoch: number; action: PendingActionState } | null>(null);
   const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; seq: number; message: string } | null>(null);
@@ -603,16 +603,18 @@ export function GoalTodoInspector({
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
 
+          {transfer?.epoch === selectionEpoch && transfer.preparedBy && detail.owner === transfer.preparedBy &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.noteSaved', transfer.preparedBy)}</p>}
           {transfer?.epoch === selectionEpoch && transfer.owner && detail.owner === transfer.owner &&
             <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.sentTask', transfer.owner)}</p>}
           {!readOnly && !pending && token && hasExplicitRegisteredAgents && detail.goalId === goalId &&
             <TaskHandoffReview detail={detail} agents={availableAgents} token={token}
-              onRefresh={() => setReloadNonce(n => n + 1)} onTransfer={(busy, target) => {
+              onRefresh={() => setReloadNonce(n => n + 1)} onTransfer={(busy, target, preparedBy) => {
                 if (mountedRef.current && selectionEpochRef.current === selectionEpoch && scopeKeyRef.current === scopeKey) {
-                  setTransfer({ epoch: selectionEpoch, busy, owner: target });
-                  if (target) setReloadNonce(n => n + 1);
+                  setTransfer({ epoch: selectionEpoch, busy, owner: target, preparedBy });
+                  if (target || preparedBy) setReloadNonce(n => n + 1);
                 }
-                if (target) onMutated();
+                if (target || preparedBy) onMutated();
               }} />}
 
           {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (

@@ -6,6 +6,7 @@ import { OriginalConversations } from '../src/components/OriginalConversations';
 import { t } from '../src/i18n';
 import { getLoopxHostId, setLoopxHostId } from '../src/loopx/host-url';
 import { canLaunchManagedExecutor, registerGoalAgent, selectPreferredManagedExecutor } from '../src/loopx/original-conversations';
+import { openOriginalTools } from './popover-test-utils';
 
 const text = (node: ReactTestInstance | string): string =>
   typeof node === 'string' ? node : node.children.map(text).join('');
@@ -132,10 +133,14 @@ async function launch(ctx: TestContext, { latePause = false, lateChange = false,
     return Response.json({ ok: true, tasks: [], observation: null });
   });
   let ui!: ReturnType<typeof create>;
-  const change = (fn: () => void) => act(async () => {
-    fn();
-    await new Promise<void>(resolve => setImmediate(resolve));
-  });
+  const change = async (fn: () => void) => {
+    await act(async () => {
+      fn();
+      await new Promise<void>(resolve => setImmediate(resolve));
+    });
+    // These controller tests inspect the + menu as their persistent control surface.
+    await openOriginalTools(ui, true);
+  };
   await change(() => {
     ui = create(React.createElement(OriginalConversations, {
       goalId: 'site', agents: ['writer'], token: 'fixture', directReader: true, active: true,
@@ -237,6 +242,8 @@ test('a manual turn does not repair a rejected continuation request', async ctx 
   assert.ok(h.ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
   assert.equal(h.ui.root.findAllByProps({ className: 'split-send-toggle' }).length, 0,
     'an executor list cannot enable steering without a session capability');
+  assert.ok(h.ui.root.findByProps({ className: 'ghost original-managed-stop' }));
+  assert.equal(h.ui.root.findAllByProps({ 'data-original-composer-steer': 'true' }).length, 0);
   h.refused();
   await h.complete();
   assert.equal(h.ui.root.findAllByProps({ 'data-live-turn': 'run-1' }).length, 0);
@@ -521,8 +528,14 @@ for (const detached of [false, true]) test(
     const h = await launch(ctx, { detached, second: true });
     const notice = h.ui.root.findByProps({ 'data-managed-permission': 'true' });
     assert.equal(text(notice), t(detached ? 'loopx.original.resumeNoSandbox' : 'loopx.original.noSandbox'));
-    // The notice sits in the navigation strip above the transcript, never inside the collapsed technical drawer.
-    assert.equal(notice.parent?.props.className, 'original-session-nav');
+    // The permission stays a status/disclosure contract, but sits inline in the managed header
+    // instead of dangling beneath it or moving into the collapsed technical drawer.
+    assert.equal(notice.parent?.props.className, 'original-managed-title');
+    assert.equal(notice.props.role, 'status');
+    assert.equal(h.ui.root.findAllByProps({ 'data-managed-permission': 'true' }).length, 1);
+    assert.equal(notice.parent?.props.className, 'original-managed-title');
+    assert.equal(h.ui.root.findByProps({ className: 'original-permission-line' })
+      .findAllByProps({ 'data-managed-permission': 'true' }).length, 1);
     assert.equal(h.ui.root.findByProps({ className: 'original-selection' }).findAllByProps({ 'data-managed-permission': 'true' }).length, 0);
     await h.change(() => h.ui.root.findByProps({ className: 'original-session-nav' }).findByType('button').props.onClick());
     const rows = h.ui.root.findAllByProps({ className: 'goal-files-row' });

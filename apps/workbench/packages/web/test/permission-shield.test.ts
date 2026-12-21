@@ -1,0 +1,177 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import * as React from 'react';
+import { act, create } from 'react-test-renderer';
+import { ManagedHandoffOwner, ManagedPermissionShield } from '../src/components/ManagedExecutorHandoff';
+import { Dialog } from '../src/components/Dialog';
+import { t } from '../src/i18n';
+import type { OriginalConversation } from '../src/loopx/original-conversations';
+
+Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+
+const source: OriginalConversation = {
+  sessionId: 'run', goalId: 'site', agentId: 'writer', instance: 'first', executorId: 'codex',
+  status: 'ready', updatedAt: '2025-03-04T13:21:00Z', subscriptionSlot: 'primary',
+  requiredMode: 'workspace_write',
+};
+
+const receipt = (mode: string) => ({
+  session_id: 'run', goal_id: 'site', goal_instance_id: 'first', managed_agent_id: 'writer',
+  channel_id: 'agent.writer', session_mode: 'managed_runtime', status: 'ready', agent_id: 'codex',
+  executor_endpoint_id: 'codex', agent_model_id: 'codex', agent_reasoning_effort: 'high',
+  updated_at: '2025-03-04T13:22:00Z',
+  managed_permission: { required_mode: mode, adapter_mode: null },
+});
+
+function shield(row: OriginalConversation, onRead: (row: OriginalConversation) => void = () => {}) {
+  return React.createElement(ManagedHandoffOwner.Provider, { value: true },
+    React.createElement(ManagedPermissionShield, {
+      source: row, token: 'test', blocked: false, onPending() {}, onRead,
+    }));
+}
+
+async function openShield(ui: ReturnType<typeof create>) {
+  const trigger = ui.root.findByProps({ 'data-testid': 'managed-permission-trigger' });
+  await act(async () => { trigger.props.onClick(); });
+  return trigger;
+}
+
+test('managed shield stays hidden without owner context or a known mode', () => {
+  const off = create(React.createElement(ManagedPermissionShield, {
+    source, token: 't', blocked: false, onPending() {}, onRead() {},
+  }));
+  assert.equal(off.toJSON(), null);
+  const noMode = create(React.createElement(ManagedHandoffOwner.Provider, { value: true },
+    React.createElement(ManagedPermissionShield, {
+      source: { ...source, requiredMode: undefined }, token: 't', blocked: false, onPending() {}, onRead() {},
+    })));
+  assert.equal(noMode.toJSON(), null);
+});
+
+test('managed shield renders the independent trigger with the mode-matched glyph', () => {
+  for (const [mode, warn] of [['read_only', false], ['workspace_write', false], ['unrestricted_explicit', true]] as const) {
+    const ui = create(shield({ ...source, requiredMode: mode }));
+    const trigger = ui.root.findByProps({ 'data-testid': 'managed-permission-trigger' });
+    assert.ok(trigger.props.className.includes('tool-btn'));
+    assert.ok(trigger.props.className.includes('composer-permission'));
+    assert.equal(trigger.props.className.includes('warn'), warn);
+    assert.ok((trigger.props['aria-label'] as string).includes(t('statusPanel.permission')));
+    act(() => ui.unmount());
+  }
+});
+
+test('Codex popover shows three Calli radio rows with the current mode checked', async () => {
+  const ui = create(shield(source));
+  await openShield(ui);
+  const rows = ui.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(rows.length, 3);
+  assert.deepEqual(rows.map(r => r.props['aria-checked']), [false, true, false]);
+  const text = JSON.stringify(ui.toJSON());
+  assert.ok(text.includes(t('loopx.permissionShield.readOnly')));
+  assert.ok(text.includes(t('loopx.permissionShield.workspaceWrite')));
+  assert.ok(text.includes(t('loopx.permissionShield.fullAccess')));
+  assert.ok(text.includes(t('loopx.permissionShield.workspaceWriteHint')));
+  assert.ok(text.includes(t('statusPanel.permission')));
+  assert.equal(ui.root.findAllByType(Dialog).length, 0, 'no nested Dialog in the single-layer popover');
+  act(() => ui.unmount());
+});
+
+test('selecting a lower mode calls changeManagedPermission with the pinned revision and closes on success', async ctx => {
+  const onRead = ctx.mock.fn();
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    posts.push({ url: String(url), body: JSON.parse(String(init?.body)) });
+    return Response.json({ ok: true, session: receipt('read_only') });
+  });
+  const ui = create(shield(source, onRead));
+  await openShield(ui);
+  const readRow = ui.root.findAllByProps({ role: 'menuitemradio' })[0]!;
+  await act(async () => { readRow.props.onClick(); await tick(); await tick(); });
+  assert.equal(posts.length, 1);
+  assert.match(posts[0]!.url, /\/api\/loopx\/api\/chat\/sessions\/run\/managed-handoff$/);
+  assert.equal(posts[0]!.body.if_permission_mode, 'read_only');
+  assert.equal(posts[0]!.body.if_session_updated_at, source.updatedAt);
+  assert.equal(posts[0]!.body.confirm_unrestricted, false);
+  assert.equal(onRead.mock.callCount(), 1);
+  assert.equal(onRead.mock.calls[0]!.arguments[0].requiredMode, 'read_only');
+  // Success closes the single-layer popover.
+  assert.equal(ui.root.findAllByProps({ role: 'menuitemradio' }).length, 0);
+  act(() => ui.unmount());
+});
+
+test('full access uses an inline confirmation row in the same popover, then sends confirm_unrestricted', async ctx => {
+  const onRead = ctx.mock.fn();
+  let body: Record<string, unknown> = {};
+  ctx.mock.method(globalThis, 'fetch', async (_url: string, init?: RequestInit) => {
+    body = JSON.parse(String(init?.body));
+    return Response.json({ ok: true, session: receipt('unrestricted_explicit') });
+  });
+  const ui = create(shield(source, onRead));
+  await openShield(ui);
+  const fullRow = ui.root.findAllByProps({ role: 'menuitemradio' })[2]!;
+  await act(async () => { fullRow.props.onClick(); });
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.allowFull')));
+  assert.equal(ui.root.findAllByType(Dialog).length, 0, 'escalation never opens a second dialog');
+  const confirm = ui.root.findByProps({ className: 'primary permission-full-allow' });
+  await act(async () => { confirm.props.onClick(); await tick(); await tick(); });
+  assert.equal(body.if_permission_mode, 'unrestricted_explicit');
+  assert.equal(body.confirm_unrestricted, true);
+  assert.equal(onRead.mock.callCount(), 1);
+  act(() => ui.unmount());
+});
+
+test('a running turn shows the wait hint and disables every switching row', async () => {
+  const busy = { ...source, status: 'busy', activeTurnId: 'turn-1' };
+  const ui = create(shield(busy));
+  await openShield(ui);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
+  for (const row of ui.root.findAllByProps({ role: 'menuitemradio' })) assert.equal(row.props.disabled, true);
+  act(() => ui.unmount());
+});
+
+test('an external revision change while open shows the changed alert and blocks switching', async () => {
+  const ui = create(shield(source));
+  await openShield(ui);
+  act(() => ui.update(shield({ ...source, updatedAt: '2025-03-04T13:21:30Z' })));
+  await tick();
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.changed')));
+  for (const row of ui.root.findAllByProps({ role: 'menuitemradio' })) assert.equal(row.props.disabled, true);
+  act(() => ui.unmount());
+});
+
+test('a failed switch shows the inline alert without calling onRead', async ctx => {
+  const onRead = ctx.mock.fn();
+  ctx.mock.method(globalThis, 'fetch', async () => new Response('{}', { status: 500 }));
+  const ui = create(shield(source, onRead));
+  await openShield(ui);
+  const readRow = ui.root.findAllByProps({ role: 'menuitemradio' })[0]!;
+  await act(async () => { readRow.props.onClick(); await tick(); await tick(); });
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.changed')));
+  assert.equal(onRead.mock.callCount(), 0);
+  act(() => ui.unmount());
+});
+
+test('non-Codex executors show the fixed current tier with no switch options or Dialog', async () => {
+  const fixed = { ...source, executorId: 'agy-cli', requiredMode: 'unrestricted_explicit' as const };
+  const ui = create(shield(fixed));
+  await openShield(ui);
+  const rows = ui.root.findAllByProps({ role: 'menuitemradio' });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.props['aria-checked'], true);
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.fixedAccess')));
+  assert.equal(ui.root.findAllByType(Dialog).length, 0);
+  act(() => ui.unmount());
+});
+
+test('source wiring moves the managed trigger out of the old button path and into the inline shield', () => {
+  const original = readFileSync(new URL('../src/components/OriginalConversations.tsx', import.meta.url), 'utf8');
+  assert.doesNotMatch(original, /ManagedPermissionButton/, 'OriginalConversations no longer mounts ManagedPermissionButton');
+  assert.match(original, /<ManagedPermissionShield /);
+  const composer = readFileSync(new URL('../src/components/OriginalConversationComposer.tsx', import.meta.url), 'utf8');
+  assert.match(composer, /\{permissionControl\}/, 'composer renders the permission control slot');
+  assert.doesNotMatch(composer, /original-permission-menu/, 'the shield is no longer nested inside the + popover menu');
+});

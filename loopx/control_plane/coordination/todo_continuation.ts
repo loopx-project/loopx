@@ -15,11 +15,11 @@ import {realpath, stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {DEFAULT_TASK_LEASE_TTL_SECONDS, LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
-import {matchesObservedLeaseWorkspace, observeLeaseWorktree} from "../work_items/task_lease_workspace.ts";
+import {matchesObservedLeaseWorkspace, observeLeaseWorktree, sameLeaseWorkspace} from "../work_items/task_lease_workspace.ts";
 import type {AuthorityStore} from "./authority_store.ts";
 import {canonicalAuthorityObject, canonicalAuthoritySha256, requireAuthorityStoreId} from "./authority_store_codec.ts";
 import {indexCoordinationProjection, validateCoordinationTodoReadModel} from "./coordination_projection.ts";
-import {executeCoordinationTodoUpdate} from "./todo_update.ts";
+import {executeCoordinationTodoUpdate, idleDraftOperation} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA, executeCoordinationTodoClaim, todoClaimRequestIdentity} from "./todo_claim.ts";
@@ -130,6 +130,33 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   // All fields are already validated — pass them through directly without
   // any second sanitization. The producer's output shape is guaranteed to
   // match what validateContinuationNote() will see later.
+  return context;
+}
+
+function failedAttempts(context?: ContinuationNoteContext) {
+  return context?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null;
+}
+
+/** Build a local owner draft only. Never infer structured history from prose.
+ * After a lost response the original summary can only reconstruct the request
+ * at its OLD revision. The update receipt must match or its CAS will fail. */
+function draftContext(todo: JsonObject, supplement: unknown, replay: boolean, session: string) {
+  const context = supplement === undefined ? {} : canonicalAuthorityObject(supplement, "draft context");
+  let original = todo.note;
+  if (replay) {
+    const current = validateContinuationNote(original, computeContinuationTodoFacts(todo));
+    if (!current.valid || current.note?.source_session !== session) return null;
+    original = current.note.work_summary;
+  } else if (typeof original === "string" && original.trimStart().startsWith("{")) {
+    // Preserve opaque, malformed and stale structured records for manual review.
+    return null;
+  }
+  if (original != null && original !== "") {
+    if (context.work_summary !== undefined && context.work_summary !== original) return null;
+    context.work_summary = original;
+  }
+  if (typeof context.work_summary !== "string") return null;
+  validateRawContext(context);
   return context;
 }
 
@@ -268,6 +295,19 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       || input.todo_id !== undefined || input.lease_proof !== undefined || input.target_agent_id !== undefined)) {
     return reject("invalid_continuation_request", "Claim summaries are read-only and take no Task or execution proof");
   }
+  const drafting = input.draft !== undefined || input.draft_id !== undefined;
+  const idle = input.idle === true;
+  if (input.idle !== undefined && (!idle || !drafting || input.lease_proof !== undefined)) {
+    return reject("invalid_continuation_request", "Use idle only with a reviewed draft and no execution proof");
+  }
+  if (drafting && (claims || input.target_agent_id != null ||
+      !(input.action === "inspect" && input.draft === true && input.draft_id === undefined ||
+        input.action === "prepare" && input.draft === undefined && typeof input.draft_id === "string") ||
+      Object.keys(input).some(k => !requestFields.includes(k) &&
+        !["draft", "draft_id", "lease_proof", "context"].includes(k) &&
+        !(idle && ["idle", "registry_source", "expected_registry_sha256"].includes(k))))) {
+    return reject("invalid_continuation_request", "Review or confirm one current owner draft without a receiver");
+  }
   const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
@@ -328,20 +368,100 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     : {allowed: true, reason_code: "lease_not_required"};
   const common = {goal_id: goalId, todo_id: todoId, expected_role: "agent",
     actor_agent_id: agentId, registered_agents: registered, dry_run: false, now: new Date()};
-  if (input.action === "prepare") {
+  if (input.action === "prepare" || drafting) {
     if (todo.claimed_by !== agentId) return reject("continuation_owner_required", "Only the current Todo owner can prepare a continuation note");
     // A leased handoff requires execution authority. Ordinary note-edit admission
     // cannot replace this check; the update below pins the same source CAS.
-    if (leased && !execution.allowed) return reject(execution.reason_code,
+    if (idle && (head.head.handoff_mode !== "hard_lease" || todo.role !== "agent" || !observeWorkspace)) {
+      return reject("continuation_not_ready", "Idle preparation requires a local hard-lease Agent task");
+    }
+    const retained = projection.leases.get(todoId);
+    if (idle && retained && leaseIsActive(canonicalTaskLease(retained, goalId, todoId), common.now)) {
+      return reject("todo_lease_conflict", "An execution holds the task. Wait for it to finish");
+    }
+    if (!idle && leased && !execution.allowed) return reject(execution.reason_code,
       "Preparation requires the current execution lease and admission; inspect the reported authority gap");
-    const context = buildContextFromInput(input);
-    // Check required local inputs before replacing the owner's note. These
-    // paths never enter the receipt. The receiver checks its own workspace.
-    const artifacts = input.artifacts ?? [];
-    if (input.workspace !== undefined || !Array.isArray(artifacts) || artifacts.length) {
-      const inputs = await availability(input.workspace, artifacts, null);
-      if (!inputs.ready) return reject("continuation_not_ready",
-        "Restore the workspace or required artifacts and inspect the Todo before retrying the same operation.");
+    let context: ContinuationNoteContext;
+    if (drafting) {
+      const revision = input.action === "inspect" ? head.provider_revision :
+        requireAuthorityStoreId(input.expected_provider_revision, "reviewed revision");
+      const replay = revision !== head.provider_revision;
+      let draft: ReturnType<typeof draftContext>;
+      try {
+        draft = draftContext(todo, input.context, replay, sessionId);
+      } catch {
+        return reject("invalid_continuation_request", "Review the context fields and limits. The original note must fit in 2000 UTF-16 units.");
+      }
+      if (!draft) return reject("continuation_not_ready",
+        "Review the current plain note. Supply work_summary if absent. Keep existing or stale handoff records separate.");
+      const workspace = requireAuthorityStoreId(input.workspace, "workspace");
+      const artifacts = input.artifacts ?? [];
+      const inputs = await availability(workspace, artifacts, retained?.write_workspace);
+      const outputs = await recordedOutputs(workspace, draft);
+      if (!inputs.ready || inputs.workspace_matches === false || !outputs.ready) return reject("continuation_not_ready",
+        "Restore the original workspace and required inputs and outputs before reviewing or preparing.");
+      const registry = idle ? requireReviewedRegistrySha256(input.expected_registry_sha256) : null;
+      const checkout = idle && observeWorkspace && todo.task_domain === "code" && todo.task_repository
+        ? await observeWorkspace() : null;
+      const id = canonicalAuthoritySha256({goalId, todoId, agentId, sessionId, revision, workspace,
+        ...(idle ? {registry, source: input.registry_source, registered, checkout} : {}),
+        artifacts, proof, context: draft});
+      const inspect = input.action === "inspect";
+      if (!inspect && input.draft_id !== id) return reject("continuation_not_ready", "Review the changed draft before preparing");
+      const scope = {goal_id: goalId, todo_id: todoId, agent_id: agentId};
+      const preview = {ok: true, action: "inspect", ...scope, provider_revision: revision,
+        draft: {id, context: draft, failed_attempt_count: failedAttempts(draft), recorded_outputs: outputs}};
+      if (registry !== null && observeWorkspace) {
+        const sourceCurrent = registryAuthoritySourceCheck(input, true, registry);
+        const ready = async () => await sourceCurrent() &&
+          (await availability(workspace, artifacts, null)).ready && (await recordedOutputs(workspace, draft)).ready;
+        const checkWorkspace: ClaimWorkspaceObserver = async scopes => {
+          const current = await observeWorkspace(scopes);
+          if (!sameLeaseWorkspace(current, checkout)) throw new Error("Reviewed worktree changed");
+          return current;
+        };
+        const operation = inspect ? "handoff-preview:" + id : requireAuthorityStoreId(input.operation_id, "operation id");
+        const note = JSON.stringify(buildContinuationNote(draft, sessionId, computeContinuationTodoFacts(todo)));
+        const result = await executeCoordinationTodoUpdate(store, {...common, now: new Date(), dry_run: inspect,
+          operation_id: operation, expected_provider_revision: revision, expected_registry_sha256: registry,
+          continuation_draft_id: id, idle_continuation: true, patch: {note}, clear_fields: []}, ready, checkWorkspace);
+        // The underlying update diagnostics can include lease keys. Expose
+        // only the selected note on preview and a bounded receipt on save.
+        if (!inspect && result.status === "ambiguous") {
+          return {ok: false, status: result.status, reason_code: result.reason_code,
+            reason: "Save may have committed. Retry the identical request with the original operation id.",
+            recovery: {operation_id: operation, retry_with_same_operation_id: true}};
+        }
+        if (inspect ? result.status !== "planned" : !accepted.has(String(result.status))) {
+          return reject(String(result.reason_code ?? result.conflict_kind ?? "continuation_not_ready"),
+            "Check current ownership, registration, execution and files before reviewing the task again");
+        }
+        if (inspect) return preview;
+        const current = await store.loadAuthority();
+        const index = current.status === "loaded" ? indexCoordinationProjection(current.head, goalId) : null;
+        const saved = index?.todos.get(todoId);
+        const lease = index?.leases.get(todoId);
+        const verified = current.status === "loaded" && current.head.handoff_mode === "hard_lease" &&
+          current.provider_revision === result.provider_revision && saved?.claimed_by === agentId && saved.note === note &&
+          validateContinuationNote(note, computeContinuationTodoFacts(saved)).valid &&
+          lease?.status === "released" && lease.owner === agentId &&
+          lease.idempotency_key === claimExecutionKey(goalId, todoId, agentId, idleDraftOperation(id)) &&
+          await matchesObservedLeaseWorkspace(checkout, observeWorkspace) && await ready();
+        return {ok: verified, action: "prepare", ...scope, result: {operation_id: operation, status: result.status},
+          note_readback_verified: verified, provider_revision: current.status === "loaded" ? current.provider_revision : null,
+          ...(!verified ? {reason_code: "continuation_not_ready",
+            reason: "Save recorded. Inspect the current note and execution before transferring."} : {})};
+      }
+      if (inspect) return preview;
+      context = draft;
+    } else {
+      context = buildContextFromInput(input);
+      const artifacts = input.artifacts ?? [];
+      if (input.workspace !== undefined || !Array.isArray(artifacts) || artifacts.length) {
+        const inputs = await availability(input.workspace, artifacts, null);
+        if (!inputs.ready) return reject("continuation_not_ready",
+          "Restore the workspace or required artifacts and inspect the Todo before retrying the same operation.");
+      }
     }
     const todoFacts = computeContinuationTodoFacts(todo);
     const noteObj = buildContinuationNote(context, sessionId, todoFacts);
@@ -350,6 +470,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
       expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected revision"),
       patch: {note}, clear_fields: [],
+      ...(drafting ? {continuation_draft_id: String(input.draft_id)} : {}),
       lease_idempotency_key: proof?.idempotency_key, lease_expected_version: proof?.expected_version});
     const current = await store.loadAuthority();
     // Adoption can advance the revision before a lost prepare reply is
@@ -374,7 +495,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const note = noteValidation.note;
   // Build a digest-friendly summary. The CLI can render this as a readable
   // handoff context for the target agent.
-  const digest = validNote ? {
+  const digest: ContinuationNoteContext | undefined = validNote ? {
     work_summary: typeof note!.work_summary === "string" ? note!.work_summary : undefined,
     rationale: typeof note!.rationale === "string" ? note!.rationale : undefined,
     approaches_tried: Array.isArray(note!.approaches_tried) ? note!.approaches_tried : undefined,
@@ -411,7 +532,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     if (sameSession) return ["inspect_from_receiver",
       "The source session cannot adopt its own note. Have the receiving session run handoff inspect."];
     return owner
-      ? ["prepare_if_agreed", "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."]
+      ? ["prepare_if_agreed", note?.kind === CONTINUATION_NOTE_MARKER
+        ? "Review the existing record before using handoff prepare to replace it."
+        : "Review the original note with handoff inspect --draft. Confirm an agreed handoff with handoff prepare --draft-id."]
       : ["request_note", "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect."];
   };
   const [nextAction, nextStep] = inspectionStep();
@@ -443,7 +566,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,
       ...(environment.workspace_matches === undefined ? {} : {workspace_matches: environment.workspace_matches}),
       missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
-      failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
+      failed_attempt_count: failedAttempts(digest),
       next_action: nextAction};
     if (claims || targetAgentId !== null) return {ok: true, goal_id: goalId, agent_id: agentId,
       provider_revision: head.provider_revision, ...(claims ? {claimed_count: 1} : {target_agent_id: targetAgentId}), preview};

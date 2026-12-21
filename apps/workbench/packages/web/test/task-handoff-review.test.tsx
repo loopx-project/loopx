@@ -213,3 +213,61 @@ test('a reviewed idle transfer binds one receiver and retries the exact request 
   assert.ok(has(t('loopx.handoff.sentTask', 'editor')));
   assert.ok(!has(t('loopx.handoff.retryTransfer', 'editor')));
 });
+
+test('prepare one idle note without a receiver, then reload before a separate transfer', async ctx => {
+  const review_id = 'b'.repeat(64), draft_id = 'a'.repeat(64);
+  const posts: unknown[] = [];
+  let revision = 'r1', changes = 0, note: string | null = task.note;
+  let wrongSummary = true;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('/detail?')) return Response.json({ ...task, note,
+      review_basis: { ...basis, provider_revision: revision } });
+    if (path.includes('/sessions?')) return Response.json(directory);
+    if (init.method !== 'POST') return Response.json({ ...reply, provider_revision: revision, preview: {
+      ...preview, provider_revision: revision, failed_attempt_count: null, note_state: 'missing', source_session_matches: null,
+    } });
+    const body = JSON.parse(String(init.body));
+    posts.push({ query: Object.fromEntries(new URL(path, 'https://example.invalid').searchParams), body });
+    if (body.preview_draft) return Response.json({
+      ok: true, ...source, goal_instance_id: 'first', todo_id: 'chapter', draft_id, review_id, failed_attempt_count: null,
+      work_summary: wrongSummary ? 'Replacement' : task.note, recorded_outputs: { ready: true, count: 0 },
+    });
+    revision = 'r2';
+    note = null;
+    if (posts.length === 4) throw new Error('Lost response');
+    return Response.json({ ok: true, goal_id: 'book', todo_id: 'chapter', prepared: true, claimed_by: 'writer', review_id });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view({ onMutated: () => { changes++; } })); });
+  ctx.after(() => act(() => ui.unmount()));
+  const { has, choose, click, open } = controls(ui);
+  const review = () => click(t('loopx.handoff.previewNote'));
+  await open();
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.keepOriginal')) && !has(t('loopx.handoff.saveNote')));
+  assert.equal(posts.length, 0);
+  await review();
+  assert.ok(has(t('loopx.handoff.checkDraft')) && !has(t('loopx.handoff.saveNote')));
+  wrongSummary = false;
+  await review();
+  assert.ok(has(t('loopx.handoff.unrecorded')));
+  await click(t('common.cancel'));
+  assert.equal(changes, 0);
+  await open();
+  await choose('editor');
+  await review();
+  const query = { ...basis, goal_id: 'book', agent_id: 'writer', session_id: original.session_id,
+    if_session_updated_at: original.updated_at, goal_instance_id: 'first', todo_id: 'chapter' };
+  assert.deepEqual(posts, Array(3).fill({ query, body: { preview_draft: true, context: {} } }));
+  await click(t('loopx.handoff.saveNote'));
+  assert.ok(has(t('loopx.handoff.saveUnknown')) && changes === 0);
+  await click(t('common.retry'));
+  assert.deepEqual(posts.slice(3), Array(2).fill({ query, body: { confirm_prepare: true, context: {}, draft_id, review_id } }));
+  assert.equal(changes, 1);
+  assert.ok(has(t('loopx.handoff.noteSaved', 'writer')) && !has(t('loopx.handoff.sentTask', 'editor')));
+  await open();
+  assert.equal(ui.root.findByType(HandoffChoice).props.value, '');
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.workSummary')));
+  assert.ok(ui.root.findAllByType('button').find(item => item.children.includes(t('loopx.handoff.previewNote')))?.props.disabled);
+});

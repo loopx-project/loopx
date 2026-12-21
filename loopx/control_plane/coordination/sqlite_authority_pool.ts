@@ -91,6 +91,16 @@ function ensureExitHook(): void {
 
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
+// Only long-lived Effect runtimes opt in. One-shot store callers stay unpooled.
+export function configureRuntimeSqliteAuthorityPool(idleMs = DEFAULT_CONFIG.idleTtlMs): void {
+  const override = process.env.LOOPX_SQLITE_POOL;
+  configureSqliteAuthorityPool({
+    ...DEFAULT_CONFIG,
+    enabled: override === "1" || (override !== "0" && process.platform !== "win32"),
+    idleTtlMs: Math.min(DEFAULT_CONFIG.idleTtlMs, idleMs),
+  });
+}
+
 export function configureSqliteAuthorityPool(
   update: Partial<SqliteAuthorityPoolConfig>,
 ): SqliteAuthorityPoolConfig {

@@ -721,18 +721,12 @@ def build_turn_settlement_callbacks(
             if (not todo or not isinstance(waiter, Mapping) or waiter.get("operation") != "quota_spend_commit"
                     or effect_ref != work.effect_id + "#quota_spend"):
                 raise
-            from ..control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind
             from .turn_settlement_probes import read_original_settlement
 
             original = read_original_settlement(
                 runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
             )
-            if (original.identity.value != work or original.delivery.failure or original.writeback.failure
-                    or (original.writeback_run or {}).get("settlement_identity") != work.as_dict()
-                    or original.replay_phase is not ReceiptBoundReplayPhase.SETTLEMENT_PENDING
-                    or original.spend.failure is None
-                    or original.spend.failure.kind is not SettlementFailureKind.RECEIPT_MISSING
-                    or original.spend_run is not None or original.spend_event is not None):
+            if not original.pending_spend_for(work):
                 raise
             retry = True
         except QuotaRunIndexConflict as conflict:
