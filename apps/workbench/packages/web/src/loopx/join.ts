@@ -8,7 +8,7 @@ import { randomUuid } from '../random-id';
 import type { JoinCoreBindingResult } from '../../../daemon/src/adapters/loopx/core';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
-import { formatLoopxErrorMessage, type GoalPermission, type LaunchImage, type StagedLaunchUploads } from './launch';
+import { formatLoopxErrorMessage, LoopxError, type GoalPermission, type LaunchImage, type StagedLaunchUploads } from './launch';
 import { goalConversation } from './goal-navigation';
 import { loopxApiPath } from './host-url';
 
@@ -128,8 +128,9 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
   const json = (await res.json().catch(() => null) ?? {}) as Record<string, unknown>;
   if (!res.ok || typeof json.threadId !== 'string' || !json.threadId.trim()) {
     const raw = typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`;
-    const code = typeof json.code === 'string' ? json.code : undefined;
-    throw new Error(input.managed ? formatLoopxErrorMessage(raw, code) : raw);
+    const code = typeof json.code === 'string' && json.code.trim() ? json.code.trim() : undefined;
+    const workspace = typeof json.workspace === 'string' && json.workspace.trim() ? json.workspace.trim() : undefined;
+    throw new LoopxError(input.managed ? formatLoopxErrorMessage(raw, code) : raw, res.status, code, undefined, workspace);
   }
   // Older daemons omit goalId. An explicit mismatch must not become a saved receipt.
   if ('goalId' in json && json.goalId !== input.goalId) throw new Error(t('loopx.goal.stateUnavailable'));
