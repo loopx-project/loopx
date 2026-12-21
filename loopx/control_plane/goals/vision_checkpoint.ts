@@ -492,6 +492,12 @@ export function goalVisionStateIsOpen(value: unknown): boolean {
   catch { return false; }
 }
 
+/** Return whether the state closes one stage but not the active goal lane. */
+export function goalVisionStateRequiresSuccessor(value: unknown): boolean {
+  try { return normalizeGoalVisionState(value) === "vision_closed"; }
+  catch { return false; }
+}
+
 /** Qualify an open Todo's evidence checkpoint without accepting its deliverable.
  * Write-time callers supply the admitted identity and prepared Vision; spend
  * callers first verify the exact durable receipt. Terminal validation remains
