@@ -271,10 +271,11 @@ async function main(): Promise<void> {
   const previewAllowedOrigins = normalizePreviewOrigins(
     process.env.LOOPX_WORKBENCH_PREVIEW_ORIGINS ?? process.env.LOOCHAT_PREVIEW_ORIGINS,
   );
+  const frameAncestors = normalizePreviewOrigins(process.env.LOOPX_WORKBENCH_FRAME_ANCESTORS);
   // Login links (wl_… tokens) live with the rest of this daemon's state, so they survive a restart.
   const linkTokens = new LinkTokens(config.dataDir);
   await linkTokens.load();
-  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort, previewAllowedOrigins });
+  const server = createHttpServer({ manager, loopx, loops: stitchLoops, generator, goalDetailLoader, push, feishu, registry, terminals, desktop, hosts, scheduler, extensions, voice, autotitle, localSessions, stewardLedger, machineUsage: machineUsage ?? undefined, linkTokens, token: config.token, webDir: config.webDir, version: VERSION, previewPort, previewAllowedOrigins, frameAncestors });
   // Same requests, other origin: preview frames load from here so their pages cannot reach the
   // app, while their own CSS and scripts load same-origin. Without the port, previews say so.
   const preview = createHttpServer({ manager, registry, terminals, hosts, scheduler, extensions, token: config.token, webDir: null, version: VERSION, previewPort, coreUrl: loopx.coreEndpoint });

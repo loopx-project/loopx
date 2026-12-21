@@ -7,6 +7,7 @@ import { saveToken } from './api';
 import { takeUpdateLocation, type UpdateLocation } from './appHistory';
 import { loadHost, saveHost } from './hosts';
 import { captureLinkToken, takeInitialLogin } from './link-auth';
+import { installEmbeddedLinkBridge } from './embedded-links';
 import { localeTag } from './i18n';
 import 'katex/dist/katex.min.css';
 import './styles.css';
@@ -21,6 +22,7 @@ import './components/image-quote.css';
 
 // The language was settled when the i18n module loaded; the page says so for fonts, screen readers and spell check.
 document.documentElement.lang = localeTag();
+installEmbeddedLinkBridge();
 const update = takeUpdateLocation();
 const initialToken = takeInitialLogin();
 

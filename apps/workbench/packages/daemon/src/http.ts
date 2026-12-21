@@ -114,6 +114,12 @@ export interface HttpDeps {
    * permitted in Workbench preview iframes alongside local loopback dev servers and previewPort.
    */
   previewAllowedOrigins?: readonly string[];
+  /**
+   * Optional explicitly approved parent origins (e.g. from LOOPX_WORKBENCH_FRAME_ANCESTORS)
+   * allowed to embed the Workbench SPA in an iframe. Default empty -> fail-closed
+   * (`frame-ancestors 'none'` + `X-Frame-Options: DENY`).
+   */
+  frameAncestors?: readonly string[];
 }
 
 const MAX_BODY = 1024 * 1024;
@@ -291,6 +297,7 @@ export function workbenchSpaCsp(
   hostHeader?: string,
   previewPort?: number | null,
   allowedOrigins?: readonly string[],
+  frameAncestors?: readonly string[],
 ): string {
   const frameSources = new Set<string>(["'self'", 'blob:', ...LOOPBACK_PREVIEW_FRAME_SOURCES]);
   if (typeof previewPort === 'number' && Number.isInteger(previewPort) && previewPort > 0 && previewPort <= 65535) {
@@ -303,6 +310,10 @@ export function workbenchSpaCsp(
   for (const origin of normalizePreviewOrigins(allowedOrigins)) {
     frameSources.add(origin);
   }
+  const allowedAncestors = normalizePreviewOrigins(frameAncestors);
+  const frameAncestorsDirective = allowedAncestors.length > 0
+    ? `frame-ancestors 'self' ${allowedAncestors.join(' ')}`
+    : "frame-ancestors 'none'";
   return [
     "default-src 'self'",
     "script-src 'self'",
@@ -316,7 +327,7 @@ export function workbenchSpaCsp(
     "object-src 'none'",
     "base-uri 'self'",
     "form-action 'self'",
-    "frame-ancestors 'none'",
+    frameAncestorsDirective,
   ].join('; ');
 }
 
@@ -327,6 +338,7 @@ function serveStatic(
   urlPath: string,
   previewPort?: number | null,
   previewAllowedOrigins?: readonly string[],
+  frameAncestors?: readonly string[],
 ): void {
   let rel: string;
   try {
@@ -356,8 +368,11 @@ function serveStatic(
     'X-Content-Type-Options': 'nosniff',
   };
   if (ext === '.html') {
-    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins);
-    headers['X-Frame-Options'] = 'DENY';
+    const allowedAncestors = normalizePreviewOrigins(frameAncestors);
+    headers['Content-Security-Policy'] = workbenchSpaCsp(req.headers.host, previewPort, previewAllowedOrigins, allowedAncestors);
+    // Keep legacy X-Frame-Options: DENY by default; when explicit trusted frame-ancestors are opted in,
+    // rely on CSP frame-ancestors (never emit deprecated ALLOW-FROM or contradictory DENY).
+    if (allowedAncestors.length === 0) headers['X-Frame-Options'] = 'DENY';
     headers['Referrer-Policy'] = 'no-referrer';
   }
   res.writeHead(200, headers);
@@ -448,6 +463,7 @@ const streamClients = new WeakMap<ProductLoopsService, Map<string, number>>();
 export function createHttpServer(deps: HttpDeps): Server {
   const { manager, registry, terminals, desktop, hosts, scheduler, extensions, voice, trusted, token, webDir, version, autotitle, localSessions, machineUsage } = deps;
   const previewAllowedOrigins = normalizePreviewOrigins(deps.previewAllowedOrigins);
+  const frameAncestors = normalizePreviewOrigins(deps.frameAncestors);
   const pets = deps.pets ?? new PetService();
   // Per daemon, permanent owner only. No completed responses or action reads.
   type DirectoryRead = { endpoint: string; deliver?: (value?: unknown) => void };
@@ -494,7 +510,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     if (path.startsWith('/pets/') && (method === 'GET' || method === 'HEAD') && pets.serve(path, res)) return;
     if (!path.startsWith('/api/')) {
       if (webDir && (method === 'GET' || method === 'HEAD')) {
-        return serveStatic(req, res, webDir, path, deps.previewPort, previewAllowedOrigins);
+        return serveStatic(req, res, webDir, path, deps.previewPort, previewAllowedOrigins, frameAncestors);
       }
       res.writeHead(404).end();
       return;

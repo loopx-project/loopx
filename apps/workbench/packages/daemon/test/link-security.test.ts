@@ -278,4 +278,30 @@ test('SPA HTML static responses enforce strict CSP and security headers without 
   const hostileCsp = workbenchSpaCsp("evil.example; script-src 'unsafe-inline'", 8799);
   assert.ok(!hostileCsp.includes('evil.example'), hostileCsp);
   assert.ok(!/script-src[^;]*unsafe-inline/.test(hostileCsp), hostileCsp);
+
+  // Explicit opt-in frameAncestors: default stays 'none' + X-Frame-Options: DENY; wildcards/invalid fail closed.
+  assert.match(workbenchSpaCsp('127.0.0.1:4800', 8799, [], ['*', 'javascript:alert(1)', 'https://bad.example/path']), /frame-ancestors 'none'/);
+  const optedInCsp = workbenchSpaCsp('127.0.0.1:4800', 8799, [], ['https://embed-host.example', 'http://127.0.0.1:4173']);
+  assert.match(optedInCsp, /frame-ancestors 'self' http:\/\/127\.0\.0\.1:4173 https:\/\/embed-host\.example(?:;|$)/);
+
+  // Real HTTP server response with explicit frameAncestors emits CSP frame-ancestors and omits X-Frame-Options: DENY.
+  const embedServer = createHttpServer({
+    manager,
+    token: TOKEN,
+    webDir,
+    version: 'test',
+    frameAncestors: ['http://127.0.0.1:4173', '*'],
+  });
+  await new Promise<void>((r) => embedServer.listen(0, '127.0.0.1', r));
+  try {
+    const embedBase = `http://127.0.0.1:${(embedServer.address() as AddressInfo).port}`;
+    const embedRes = await fetch(embedBase + '/');
+    assert.equal(embedRes.status, 200);
+    assert.equal(embedRes.headers.get('x-frame-options'), null, 'opted-in frameAncestors must not send contradictory X-Frame-Options: DENY');
+    const embedCsp = embedRes.headers.get('content-security-policy') ?? '';
+    const frameAncestorsDirective = embedCsp.split(';').map((part) => part.trim()).find((part) => part.startsWith('frame-ancestors '));
+    assert.equal(frameAncestorsDirective, "frame-ancestors 'self' http://127.0.0.1:4173", 'wildcards are rejected fail-closed');
+  } finally {
+    await new Promise<void>((r) => embedServer.close(() => r()));
+  }
 });
