@@ -1,3 +1,4 @@
+import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
@@ -594,6 +595,9 @@ export function GoalTodoInspector({
               {detail.text !== detail.title && <p className="goal-todo-inspector-text">{detail.text}</p>}
             </>}
           </div>
+
+          {token && !refreshing && !pending && detail.goalId === goalId && detail.todoId === todoId &&
+            <TaskReturns task={detail} token={token} onRefresh={() => setReloadNonce(n => n + 1)} />}
 
           <dl className="goal-todo-inspector-meta">
             <div><dt>{t('loopx.tasks.owner')}</dt><dd>{detail.role === 'user' ? t('loopx.tasks.you') : detail.owner ?? t('loopx.tasks.unassigned')}</dd></div>

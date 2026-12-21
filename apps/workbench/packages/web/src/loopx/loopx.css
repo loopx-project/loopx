@@ -1342,6 +1342,13 @@ button.goal-task-session { padding-inline: 7px; }
 .goal-todo-inspector-section p { margin: 0; }
 .goal-todo-inspector-links { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .goal-task-link-chip { padding: 2px 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--surface-2); color: var(--loopx-blue); font-size: 11.5px; cursor: pointer; }
+.task-returns > .goal-discuss { justify-self: start; margin-inline-start: -8px; }
+.task-returns > p, .task-request > p, .task-request code, .task-return > span:first-child { color: var(--muted); }
+.task-request { display: grid; gap: 4px; padding-block: 6px; }
+.task-request + .task-request { border-top: 1px solid var(--border); padding-top: 12px; }
+.task-request header, .task-return { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; justify-content: space-between; }
+.task-return { padding-block: 4px; }
+.task-returns .goal-failure { color: var(--danger); }
 .goal-todo-inspector-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 12px; }
 
 /* Minimal grayscale + single accent DeliveryWorkMap. */
