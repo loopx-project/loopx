@@ -466,6 +466,7 @@ def resolve_validated_progress_continuation_step(
     allow_host_execution_preparation: bool = False,
     on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
+    closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
@@ -504,6 +505,8 @@ def resolve_validated_progress_continuation_step(
         runs = [_progress_facts(execution) for execution in prior_executions]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
+        if quota_bound and closed_windows:
+            args["closed_windows"] = closed_windows
         if stop_observation is not None:
             args["stop_observation"] = stop_observation
         if isinstance(decision_builder, Mapping):

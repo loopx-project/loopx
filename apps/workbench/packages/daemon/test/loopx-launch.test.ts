@@ -1524,3 +1524,39 @@ test('reviewed OAR executors (agy, claude, pi, opencode) allow full_access auto-
     assert.equal('delivery' in replay && replay.delivery === 'uncertain', false);
   }
 });
+
+test('existing Goal choices follow the registered workspace and the strictest sibling in either order', async () => {
+  const { service, threads, cli } = harness();
+  const goalId = 'g-a';
+  const levels = async () => {
+    const view = await service.joinCapabilities(goalId);
+    assert.equal(view.joinGoalId, goalId);
+    return view.agents.find(row => row.agent === 'codex')!.permissions.filter(p => p.available)
+      .map(p => [p.id, p.isDefault]);
+  };
+  const read = [['read_only', true]];
+  assert.deepEqual(await levels(), read);
+  assert.equal(threads.length, 0);
+  const join = () => service.join({ goalId, agent: 'codex' });
+  const first = await join();
+  service.bindings.update(first.threadId, { permission: 'full_access' });
+  assert.deepEqual(await levels(), [['read_only', false], ['workspace_auto', true], ['full_access', false]]);
+  const second = await join();
+  assert.equal(second.permission, 'workspace_auto');
+  for (const [strict, other] of [[first, second], [second, first]] as const) {
+    service.bindings.update(strict.threadId, { permission: 'read_only' });
+    service.bindings.update(other.threadId, { permission: 'full_access' });
+    assert.deepEqual(await levels(), read);
+  }
+  await rejects(service.join({ goalId, agent: 'codex', permission: 'full_access' }), 409, 'permission_mismatch');
+  service.bindings.update(second.threadId, { permission: 'full_access', goalInstanceId: 'other' });
+  assert.deepEqual(await levels(), read);
+  service.bindings.update(second.threadId, { goalInstanceId: null });
+  const registry = JSON.parse(readFileSync(cli.registry, 'utf8'));
+  registry.goals[0].repo = other;
+  writeFileSync(cli.registry, JSON.stringify(registry));
+  assert.equal((await service.joinCapabilities(goalId)).workspace, other);
+  assert.deepEqual(await levels(), read);
+  assert.equal(threads.length, 2);
+  await rejects(service.joinCapabilities('unknown'), 409, 'goal_root_unknown');
+});

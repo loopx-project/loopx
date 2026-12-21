@@ -171,15 +171,21 @@ function progressHistory(params: JsonObject): JsonObject {
     requireThat(!turns.has(key), "progress history cannot reuse a Turn");
     turns.add(key);
     if (receipt.result_kind === "wait" || receipt.result_kind === "user_action_required") {
-      requireThat(index === runs.length - 1 && originalScheduledExecution(run, bounds.lineage)
-        && unspentStop(run, params.stop_observation),
-        "only a verified final stop may describe a retained wait");
+      // A closed, unspent window is not progress. It may precede another
+      // admitted window for the same task, never replace a missing receipt.
+      const final = index === runs.length - 1;
+      const proof = final ? params.stop_observation : object(params.closed_windows)[key];
+      requireThat(originalScheduledExecution(run, bounds.lineage) && unspentStop(run, proof)
+        && (final || (ids.length === 1 && closedTaskWindow(run, object(proof)))),
+        "only a verified stop may close a task window");
     } else {
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"
         && (!has(run, "ok") || run.ok === true) && (!has(run, "dry_run") || run.dry_run === false)
         && (!has(run, "quota_slot_spend_count") || run.quota_slot_spend_count === 1),
         "progress history requires committed progress or replan evidence");
+    }
+    if (effect) {
       requireThat(!effects.has(effect), "progress history cannot reuse a settlement");
       effects.add(effect);
     }
@@ -572,6 +578,36 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && object(result.agent_selection).todo_id === binding.todo_id;
 }
 
+function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject): number | null {
+  if (typeof proof.stop !== "string" || !proof.stop.includes("T")) return null;
+  const ended = Date.parse(proof.stop);
+  if (!Number.isFinite(ended)) return null;
+  try {
+    const cadence = requireAgentCadenceReadback(decision.automation_cadence_readback, actor);
+    const state = object(cadence.eligibility).state;
+    if (state === "eligible" && Number(cadence.min_interval_minutes) > 0) {
+      return ended + Number(cadence.min_interval_minutes) * 60_000;
+    }
+    // Without an owner floor, let the regular host poll close the wait.
+    const interval = proof.poll_interval_ms;
+    if (state === "unconfigured" && cadence.min_interval_minutes === 0
+        && typeof interval === "number" && Number.isSafeInteger(interval) && interval > 0) return ended + interval;
+  } catch (error) {
+    if (!(error instanceof EffectRuntimeRequestError)) throw error;
+  }
+  return null;
+}
+
+function closedTaskWindow(run: JsonObject, proof: JsonObject): boolean {
+  const receipt = object(run.receipt), selected = object(run.agent_selection);
+  if (run.result_kind !== "wait" || object(receipt.commit_eligibility).scheduler_ack !== false
+      || !proof.source || proof.source !== proof.journal_host || proof.automatic !== true) return false;
+  const binding = unspentBinding(run, proof);
+  return binding?.binding_kind === "todo" && binding.todo_id === object(receipt.lineage).todo_id
+    && (has(run, "agent_selection") ? selected.todo_id === binding.todo_id && selected.host_invoked === true
+      : proof.bound_todo === binding.todo_id);
+}
+
 function unspentStop(result: JsonObject, evidence: unknown): boolean {
   const receipt = object(result.receipt), effects = object(result.effects);
   return result.status === "stopped" && result.quota_slot_spend_count === 0
@@ -769,6 +805,11 @@ function witnessedTransition(params: JsonObject, stop: string, start: string): b
   return false;
 }
 
+function changedExecutor(proof: JsonObject): boolean {
+  return proof.source !== proof.target && typeof proof.stop === "string" && typeof proof.start === "string"
+    && witnessedTransition(proof, proof.stop, proof.start);
+}
+
 /** The later receipt consumes its own slot. It cannot settle the earlier
  * attempt. Only an observed zero-debit stop permits a new bound evaluation. */
 function directProgress(params: JsonObject): boolean {
@@ -825,9 +866,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   if (fresh.route !== "replan_required" && decision.effective_action === EffectiveAction.NORMAL_RUN
       && requestedObligation == null && result.ok === false && !has(result, "receipt")
       && observation.scope === "original_turn" && observation.status === "unavailable"
-      && proof.selection_only === true && proof.journal === "absent" && proof.source !== proof.target
-      && typeof proof.stop === "string" && typeof proof.start === "string"
-      && witnessedTransition(proof, proof.stop, proof.start)
+      && proof.selection_only === true && proof.journal === "absent" && changedExecutor(proof)
       && selected.host_invoked === true && typeof selected.todo_id === "string" && selected.todo_id
       && object(result.effects).quota_spent === null && object(result.effects).scheduler_acknowledged === null) {
     return {exclude_todo_id: selected.todo_id};
@@ -870,14 +909,27 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       context: observed.context, deliveredContext: observed.delivered,
     });
   }
-  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null
-      || !origin.todo_id || object(result.agent_selection).todo_id !== origin.todo_id) return {};
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null || !origin.todo_id) return {};
+  const nominated = object(decision.selected_todo);
+  const chosen = selected.todo_id === origin.todo_id;
+  if (stopped && result.result_kind === "wait" && nominated.todo_id === origin.todo_id
+      && nominated.claimed_by === actor.agent_id && nominated.status === "open"
+      && nominated.task_class === "advancement_task" && object(receipt.commit_eligibility).scheduler_ack === false) {
+    if (chosen && changedExecutor(proof) && proof.journal_host === proof.source
+        && stoppedBeforeWriteback(result, proof)) return {};
+    // The next wake needs both a fresh nomination and a closed original
+    // transaction. An unchanged message or a new sibling set grants neither.
+    const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
+    if (due !== null && typeof now === "number" && Number.isSafeInteger(now)
+        && (proof.source === proof.target || changedExecutor(proof)) && closedTaskWindow(result, proof)) {
+      return now >= due ? {resume_todo_id: origin.todo_id} : {exclude_todo_id: origin.todo_id, next_eligible_at_ms: due};
+    }
+  }
+  if (!chosen) return {};
   // A request for input on one selected task stays visible and cannot be
   // retried here. Only fresh, independently eligible siblings may proceed.
-  const heldChoice = stopped && (result.result_kind === "wait"
-    || (result.result_kind === "user_action_required"
-      && object(result.agent_selection).host_invoked === true
-      && object(receipt.commit_eligibility).scheduler_ack === false));
+  const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
+    || result.result_kind === "user_action_required");
   if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};

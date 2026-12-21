@@ -3,6 +3,9 @@ from __future__ import annotations
 from typing import Any
 
 
+_TURN_CONTEXT = "loopx explore turn-context --goal-id <goal-id> --agent-id <agent-id>"
+_READ_CONTEXT = "read-only; no evidence, claim, lease, worker or quota writes"
+
 EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
     "id": "explore",
     "origin": "builtin",
@@ -19,8 +22,7 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
         "goal-scoped questions, hypotheses, experiments, findings, and result projections"
     ),
     "user_value": (
-        "Keep exploration outcomes queryable and attributable instead of leaving them "
-        "only in chat or a presentation sink."
+        "Find prior results and their sources. Compare scores and costs for two runs from the same checkpoint."
     ),
     "entry_command": "loopx explore summary --goal-id <goal-id> --format json",
     "commands": [
@@ -35,9 +37,25 @@ EXPLORE_CATALOG_ENTRY: dict[str, Any] = {
             "write_boundary": "preview only; --execute applies configuration without granting spawn authority",
         },
         {
-            "command": "loopx explore turn-context --goal-id <goal-id> --agent-id <agent-id> --format json",
+            "command": f"{_TURN_CONTEXT} --format json",
             "purpose": "Read the bounded context requested by the enabled turn-start hook.",
-            "write_boundary": "read-only; no evidence, claim, lease, worker or quota writes",
+            "write_boundary": _READ_CONTEXT,
+        },
+        {
+            "command": f"{_TURN_CONTEXT} --todo-id <todo-id> --result-limit 1 --format json",
+            "purpose": (
+                "With Explore evidence enabled, read one result, prioritizing questions linked to an open task "
+                "available to you. Check applicability and follow graph.result_page.next_command for more."
+            ),
+            "write_boundary": _READ_CONTEXT,
+        },
+        {
+            "command": "loopx explore counterfactual-eval --document <pairs.json> --strict-identification --format json",
+            "purpose": (
+                "Compare recorded runs from the same checkpoint. Check complete_marginal_costs.missing_pair_counts "
+                "before interpreting cost deltas. See examples/explore-checkpoint-pair.example.json in the source tree."
+            ),
+            "write_boundary": "read-only local evaluation with a ready provider, no runs started or findings written",
         },
         {
             "command": "loopx explore finding --goal-id <goal-id> --title <finding> --evidence-ref <ref> --format json",

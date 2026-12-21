@@ -146,6 +146,16 @@ Historical receipts never override a released/expired lease, a different owner,
 changed requirements or a Goal acceptance hold. Session IDs remain provenance,
 not host authentication or grants to execute external tools.
 
+For a worktree-bound lease, the current owner supplying valid execution
+proof gets `availability.workspace_matches` on inspect and adopt. Inspect also
+includes the same boolean in `preview`. A false value means the selected
+checkout differs or could not be verified. A missing field means no comparison
+was made. File availability, `can_adopt` and a successful context receipt can
+all hold in another checkout. When the context is ready there, inspect directs
+the receiver to `resolve_execution`. Continue in the original worktree or end
+the original execution before claiming in another one. Transferring the claim
+preserves the worktree binding. Execution still checks the live lease.
+
 Prepare/adopt deliver current canonical Todo state to the existing Markdown
 projection. Display failure returns `projection_delivery=pending` with
 `retry_business_mutation=false`; repair the local display inputs and retry the

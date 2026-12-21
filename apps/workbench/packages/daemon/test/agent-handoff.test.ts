@@ -67,8 +67,9 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const registryGoal = () => JSON.parse(readFileSync(registry, 'utf8')).goals[0];
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = {
+    duringRead: undefined as (() => void) | undefined,
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
-    transfer: false, dropTransfer: false, transfers: 0, denyTransfer: false, codexQuotaError: '',
+    transfer: false, dropTransfer: false, transfers: 0, reconnects: 0, rejectReconnect: false, denyTransfer: false, codexQuotaError: '',
     dropPreparation: '' as string | Record<string, unknown>,
     lookup: '', preparationIds: [] as string[], selectorWait: undefined as Promise<void> | undefined, selectorStatus: 0, state: pi ? 'unknown' : 'idle', reason: pi ? 'unsupported_host' : '', repause: false, clash: false, peerState: '', peerAfter: '', peerDrift: false, incomplete: false, read: true, late: false, changedModel: false,
     paused: undefined as boolean | undefined, laterTurn: false, unknownWake: false, guarded: false, conditions: [] as string[], onPrepare: undefined as (() => void) | undefined, onEnable: undefined as (() => void) | undefined,
@@ -90,6 +91,12 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     for await (const chunk of req) raw += chunk;
     const body = raw ? JSON.parse(raw) : null;
     switch (path) {
+      case '/api/chat/todo/handoff':
+        assert.equal(req.method, 'GET');
+        assert.deepEqual(Object.fromEntries(searchParams), { ...row, goal_instance_id: 'edition' });
+        facts.duringRead?.();
+        return ok({ goal_id: 'book', agent_id: facts.actor, goal_instance_id: 'edition',
+          provider_revision: 'snapshot', claimed_count: 1, preview: { todo_id: 'todo_a', failed_attempt_count: 1 } });
       case '/api/attached-sessions':
         return ok({ managed_upstream_complete: !facts.incomplete, managed_upstream_sessions: [],
           bindings: released && !facts.failReadback ? peers : facts.clash ? [row, { ...row, session_id: 'sibling' }] : [row, ...peers] });
@@ -146,6 +153,17 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
       case '/api/chat/sessions/' + receiver + '/managed-handoff':
         assert.equal(released, facts.codexQuotaError ? undefined : true);
         assert.equal(target.continue_goal, false);
+        if (body.reconnect_after_turn_id !== undefined) {
+          assert.equal(target.agent_id, 'agy-cli');
+          assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
+            from_executor: 'agy-cli', executor: 'agy-cli', agent_model_id: 'carbon', agent_reasoning_effort: 'medium',
+            if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true, if_session_updated_at: 'new-stamp',
+            reconnect_after_turn_id: facts.preparationIds[0] });
+          if (facts.rejectReconnect) return res.writeHead(400).end();
+          facts.reconnects++;
+          Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: 'unrestricted_explicit' } });
+          return ok({ session: target });
+        }
         assert.equal(target.agent_id, 'codex');
         assert.equal(facts.turns, facts.reread ? 2 : 1);
         assert.equal(facts.prepares, facts.reread ? 2 : 1);
@@ -280,14 +298,35 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
     });
     return { status: res.status, ...await res.json() as any };
   };
+  const claims = (revision: string, auth = token) => fetch(new URL(
+    '/api/loopx/agent-handoff/' + thread.id + '/managed-handoff?' + new URLSearchParams({ revision }), url),
+    { headers: { Authorization: 'Bearer ' + auth } });
   const selection = async () => {
     const preview = await call();
     assert.equal(preview.status, 200, preview.error);
     assert.equal(preview.agentId, 'writer');
     return { revision: preview.revision, model, effort };
   };
-  return { stream, activityReads, call, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, rpc };
+  return { stream, activityReads, call, claims, selection, append, source, pause, facts, registryGoal, patchGoal, link, manager, service, thread, store, deps, target, messages, rpc };
 }
+
+for (const host of ['agy', 'pi'] as const) test(host + ': only the reviewed source can read task continuity', async t => {
+  const { selection, claims, facts, link, append, pause, registryGoal } = await setup(t, host);
+  const { revision } = await selection();
+  assert.equal((await claims(revision, link)).status, 403);
+  const response = await claims(revision);
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).preview, { todo_id: 'todo_a', failed_attempt_count: 1 });
+  facts.actor = 'other';
+  assert.equal((await claims(revision)).status, 409);
+  facts.actor = 'writer';
+  facts.duringRead = () => host === 'pi' ? pause({ generation: 8 }) : append('A newer outcome');
+  assert.equal((await claims(revision)).status, 409);
+  facts.duringRead = undefined;
+  assert.equal((await claims(revision)).status, 409);
+  assert.equal(facts.opens + facts.prepares + facts.turns + facts.transfers + facts.enables, 0);
+  assert.ok(!registryGoal().released);
+});
 
 test('a Core attachment is a pointer, including after viewing, searching, syncing and reading a newer host message', async t => {
   const { call, append, manager, thread, store, link } = await setup(t);
@@ -544,6 +583,27 @@ for (const [loss, response] of Object.entries({
     assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
   });
 }
+
+test('a fresh read after missing proof cannot supersede a later receiver turn', async t => {
+  const { facts, call, selection, registryGoal, thread, service, target, messages } = await setup(t);
+  Object.assign(facts, { read: false, guardReading: true });
+  const input = await selection();
+  assert.equal((await call(input)).code, 'handoff_unread');
+  const before = service.binding(thread.id)!.handoff!;
+  assert.deepEqual(before.priorPreparationTurnIds, [facts.preparationIds[0]]);
+
+  facts.read = true;
+  const turn_id = randomUUID().replaceAll('-', '');
+  messages.push({ turn_id, role: 'user', text: 'Check the new draft' }, { turn_id, role: 'agent', text: 'Checked' });
+  target.updated_at = 'newer-turn';
+  const retry = await call(input);
+  assert.equal(retry.status, 409);
+  assert.equal(retry.code, 'handoff_receiver');
+  assert.deepEqual(service.binding(thread.id)!.handoff, before);
+  assert.deepEqual([facts.opens, facts.turns, facts.prepares, facts.enables], [1, 1, 0, 0]);
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(target.continue_goal, false);
+});
 
 test('read proof, native eligibility and fresh source are required before retiring the exact writer', async t => {
   const { call, selection, facts, registryGoal, manager, thread, deps } = await setup(t);
@@ -1228,6 +1288,28 @@ test('a dropped transfer reply only resumes from the same paused target and orig
   assert.deepEqual(facts.conditions, ['new-stamp']);
 });
 
+for (const autoContinue of [false, true]) test('retry a committed transfer after Core restart, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, target } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, dropTransfer: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue };
+  assert.equal((await call(request)).status, 502);
+  Object.assign(target, { managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null } });
+  assert.equal((await call()).status, 200);
+  assert.equal((await call({ ...request, autoContinue: !autoContinue })).status, 409);
+  facts.laterTurn = true;
+  assert.equal((await call(request)).status, 409);
+  facts.laterTurn = false;
+  facts.rejectReconnect = true;
+  assert.equal((await call(request)).status, 409);
+  assert.deepEqual([facts.transfers, facts.reconnects, facts.enables], [1, 0, 0]);
+  facts.rejectReconnect = false;
+  assert.equal((await call(request)).status, 200);
+  assert.equal((await call(request)).status, 200);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.reconnects, facts.enables], [1, 1, 1, 1, Number(autoContinue)]);
+  assert.equal(target.continue_goal, autoContinue);
+});
+
 for (const failure of ['preflight', 'lost reply', 'enable']) {
   test(`new Pi content during an interrupted executor transfer recovers after restart: ${failure}`, async t => {
     const { facts, call, selection, target, deps, manager, thread, append, registryGoal } = await setup(t, 'pi');
@@ -1330,15 +1412,25 @@ test('Codex-only handoff surfaces handoff_quota on usage_limit_exceeded and reti
   facts.codexQuotaError = 'usage_limit_exceeded';
   const request = await selection();
   const blocked = await call(request);
+  assert.equal(blocked.status, 409);
   assert.equal(blocked.code, 'handoff_quota');
   assert.equal(registryGoal().released, undefined);
   assert.equal(service.binding(thread.id)?.handoff?.turnId, undefined);
   assert.equal(service.binding(thread.id)?.handoff?.priorPreparationTurnIds?.length, 1);
+  const reopened = await call();
+  assert.equal(reopened.status, 200, JSON.stringify(reopened));
+  assert.equal(reopened.handoff?.phase, 'reading');
+  assert.equal(reopened.handoff?.destination, undefined);
+  assert.deepEqual(reopened.destinations, []);
+  assert.equal(reopened.handoff?.model, model);
+  assert.equal(reopened.handoff?.effort, effort);
   facts.codexQuotaError = '';
   target.last_error_code = null;
   const recovered = await call(request);
   assert.equal(recovered.status, 200, JSON.stringify(recovered));
   assert.equal(recovered.handoff.phase, 'completed');
+  assert.equal(recovered.handoff.sessionId, receiver);
+  assert.equal(target.session_id, receiver);
   assert.equal(target.continue_goal, true);
   assert.deepEqual([facts.opens, facts.turns, facts.enables], [1, 2, 1]);
 });

@@ -8,9 +8,7 @@ import pytest
 from loopx.control_plane.agents.workspace_guard import (
     build_agent_workspace_guard, observe_goal_local_workspace,
 )
-from loopx.control_plane.quota.projection_repair import (
-    build_boundary_projection_repair_hint,
-)
+from loopx.control_plane.coordination.configuration import _prove_write_scope_coverage
 from loopx.control_plane.quota.settlement_workspace_causality import (
     project_goal_write_scopes,
 )
@@ -24,13 +22,12 @@ def declaration():
     }
 
 
-def scope_admitted(root, todo, grants):
+def scope_covered(root, todo, grants):
     projected = project_goal_write_scopes(root, grants)["allowed_write_scopes"]
-    return build_boundary_projection_repair_hint(
-        {"write_scope": [*grants, *projected]},
-        {"first_executable_items": [todo]}, candidate_should_run=True,
-        selected_todo=todo,
-    ) is None
+    return all(_prove_write_scope_coverage([
+        {"required": required, "allowed": [*grants, *projected]}
+        for required in todo["required_write_scopes"]
+    ]))
 
 
 def test_scope_projection_keeps_baseline_relative_and_glob_matching(tmp_path):
@@ -42,10 +39,10 @@ def test_scope_projection_keeps_baseline_relative_and_glob_matching(tmp_path):
         ["material*/**", "reports/*.md"],
         [f"{root}/material*/**", f"{root}/reports/*.md"],
     ]:
-        assert scope_admitted(root, todo, grants) is True
+        assert scope_covered(root, todo, grants) is True
     for grants in [[], [f"{root}-other/**"], [f"{root}/../elsewhere/**"], ["other/**"]]:
-        assert scope_admitted(root, todo, grants) is False
-    assert scope_admitted(root, {**todo, "required_write_scopes": ["reports/other.txt"]}, ["reports/*.md"]) is False
+        assert scope_covered(root, todo, grants) is False
+    assert scope_covered(root, {**todo, "required_write_scopes": ["reports/other.txt"]}, ["reports/*.md"]) is False
 
 
 @pytest.mark.parametrize("metadata", [{}, {"task_domain": "code"}, {"continuation_policy": "independent_handoff"}])

@@ -20,7 +20,8 @@ from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor
 from ...registry import registry_goals
 from .managed_session_poll import (
     idle_for_poll,
-    launching_goals,
+    launch_resource,
+    launching_resources,
     poll_continuation_only,
     prioritize_deferred,
     reconcile_draining_peer_inbox,
@@ -544,9 +545,10 @@ def _process_managed_session(
     session_goal_id = str(session["goal_id"])
     goal_fail_key = _failure_key("continuation.session", session_id)
     enrolled = session.get("continue_goal") is True
+    resource = launch_resource(controller.store, session) if enrolled and launching else None
     continuation_only = poll_continuation_only(
         cache, key, deferred, now_mono, _DEFAULT_POLL_INTERVAL_SECONDS, enrolled=enrolled,
-        held=session_goal_id in launching, retry_at=cache.get(goal_fail_key, 0))
+        held=resource in launching, retry_at=cache.get(goal_fail_key, 0))
     if continuation_only is None:
         return
     service = ManagedSessionTurn(controller)
@@ -583,7 +585,7 @@ def _process_managed_session(
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             wctx.fail(digest_key, "A managed blocker digest is unavailable; its original window and other work are retained", exc, stage="managed_blocker_digest")
     backed_off = enrolled and wctx.active(goal_fail_key)
-    if enrolled and (backed_off or session_goal_id in launching):
+    if enrolled and (backed_off or resource in launching):
         from .managed_goal_continuation import record_deferred_check
         cache[deferred] = now_mono + _DEFAULT_POLL_INTERVAL_SECONDS
         if not backed_off:
@@ -596,7 +598,7 @@ def _process_managed_session(
             accepted = advance_idle_session(service, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
-                launching.add(session_goal_id)
+                launching.add(launch_resource(controller.store, session))
                 record_check(controller, session_id, "submitted")
                 changed.append(_coerce_dict(accepted))
                 return
@@ -704,7 +706,7 @@ def pump_managed_session_monitors(
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     sessions = list(controller.store.list_sessions())
     prioritize_deferred(sessions, cache)
-    launching = launching_goals(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
+    launching = launching_resources(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
     for session in sessions:
         if cancelled():
             break

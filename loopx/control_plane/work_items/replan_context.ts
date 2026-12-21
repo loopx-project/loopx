@@ -5,7 +5,7 @@ import {settlementIdentityFromPlan, settlementIdentityPayload, SETTLEMENT_IDENTI
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
-import {FRESH_PATH_DISPOSITIONS, requiredSemanticOutcomes} from "./replan_semantics.ts";
+import {FRESH_PATH_DISPOSITIONS, requiredSemanticOutcomes, retainedVision} from "./replan_semantics.ts";
 import {readReplanSnapshot} from "./replan_history_snapshot.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
@@ -997,6 +997,7 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
   for (const ref of refs) identifier(ref, "review evidence reference");
   const source = objectOrNull(previous!._source_facts)!;
   const targets = new Set(plannedTodoIds(source));
+  const retention = periodicRetention(source);
   const citations = refs.map(ref => {
     const matches = scoped.filter(row => workEvidenceRef(row) === ref || historicalEvidenceRef(row) === ref
       || (!isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref)
@@ -1006,10 +1007,18 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
       return Number(facts.history_position) > Number(source.history_position) && !isAccountingRow(row)
         && !hasConflictingTodoSettlement(row, plannedObservationTodo(row, targets));
     });
+    const linked = new Set(subsequent.map(row => plannedObservationTodo(row, targets)));
+    linked.delete(null);
     return {evidence_ref: ref, available: matches.length > 0, subsequent: subsequent.length > 0,
-      declared_work: subsequent.some(row => plannedObservationTodo(row, targets) !== null)};
+      declared_work: linked.size > 0, ...(retention ? {linked_todo_ids: [...linked]} : {})};
   });
   return {previous_decision_ref: decision.evidence_ref, has_declared_work: targets.size > 0, citations};
+}
+
+function periodicRetention(source: JsonObject): JsonObject | null {
+  const delta = objectOrNull(objectOrNull(source.autonomous_replan_ack)?.semantic_delta);
+  return Array.isArray(delta?.trigger_kinds) && delta.trigger_kinds.includes("periodic_review_due")
+    ? retainedVision(objectOrNull(source.agent_vision)!) : null;
 }
 
 function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullIndex: boolean,
@@ -1062,8 +1071,12 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
       ...(ordinaryEvidence.length ? {ordinary_evidence_refs: visibleOrdinary
         .filter(row => row.todo_id === todoId).map(row => row.evidence_ref)} : {})};
   });
+  const retention = periodicRetention(source);
+  const observed = retention ? new Set([...observations, ...ordinaryEvidence].map(observationTodo)) : null;
   return {
     previous_decision: decision,
+    ...(retention && observed ? {periodic_retention: {...retention,
+      observed_todo_ids: todoIds.filter(id => observed.has(id))}} : {}),
     source_history_complete: fromFullIndex,
     unsequenced_progress_count: rows.filter(row => row.progress_observation &&
       !Number.isSafeInteger(objectOrNull(row._source_facts)?.history_position)).length,

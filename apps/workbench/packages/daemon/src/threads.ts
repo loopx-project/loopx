@@ -4364,6 +4364,11 @@ export class ThreadManager {
     });
   }
 
+  /** Observation only. A pending stop can still be refused by the session. */
+  isTurnRunning(threadId: string, turnId: string): boolean {
+    return this.running.get(threadId)?.turnId === turnId;
+  }
+
   /** A cancelled round cannot authorize new work while its process is still stopping. */
   activeTurnId(threadId: string): string | null {
     const run = this.running.get(threadId);

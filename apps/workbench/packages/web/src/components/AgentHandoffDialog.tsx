@@ -3,6 +3,7 @@ import type { Thread } from '../api';
 import { localeTag, t } from '../i18n';
 import { applyAgentHandoff, LoopxError, previewAgentHandoff, type AgentHandoff, type AgentHandoffPreview, type HandoffCadence } from '../loopx/launch';
 import { Dialog } from './Dialog';
+import { HandoffTasks } from './ManagedExecutorHandoff';
 import { HandoffChoice, HandoffModel, HandoffPermission, HandoffPicker, type HandoffSelection } from './HandoffPicker';
 
 function failure(err: unknown) {
@@ -46,7 +47,8 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
   thread: Thread; token: string; onClose: () => void; onOpen: (result: AgentHandoff) => void;
   onOpenConflict?: (goalId: string) => void;
 }) {
-  const [preview, setPreview] = useState<AgentHandoffPreview>();
+  const [review, setPreview] = useState<AgentHandoffPreview & { threadId: string }>();
+  const preview = review?.threadId === thread.id ? review : undefined;
   const [model, setModel] = useState('');
   const [effort, setEffort] = useState('');
   const [subscription, setSubscription] = useState('');
@@ -75,7 +77,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
       setSubscription(value.handoff?.subscriptionSlot ?? '');
       setEffort(value.handoff?.effort ?? (first.efforts.includes('high') ? 'high' : first.efforts[0]));
       if (value.handoff?.autoContinue !== undefined) setAutoContinue(value.handoff.autoContinue);
-      setPreview(value);
+      setPreview({ ...value, threadId: thread.id });
     }).catch(err => {
       if (!controller.signal.aborted) {
         setErrorCode(err instanceof LoopxError && err.code ? err.code : '');
@@ -113,7 +115,9 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
       setRunning(false);
     }
   };
-  const locked = running || Boolean(preview?.handoff) || Boolean(error);
+  const reviewing = !running && !error;
+  const locked = !reviewing || Boolean(preview?.handoff);
+  const showTasks = reviewing && (!preview?.handoff || preview.handoff.phase === 'reading');
   const readerSettings = preview && <>
     {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
       items={[{ id: '', label: t('loopx.handoff.accountDefault') },
@@ -133,6 +137,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
           <span>{t('loopx.handoff.identity')} · {preview.agentId}</span>
           {preview.updatedAt && <time dateTime={preview.updatedAt}>{t('loopx.handoff.updated')}{' '}
             {new Date(preview.updatedAt).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' })}</time>}
+          {showTasks && <HandoffTasks token={token} source={preview} />}
         </div>
         {preview.handoff?.destination ? <>
           <div className="agent-handoff-row"><span>{t('loopx.switch.target')}</span>

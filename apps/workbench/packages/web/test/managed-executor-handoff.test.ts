@@ -14,6 +14,7 @@ import {
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
 import { t } from '../src/i18n';
+import { openOriginalTools } from './popover-test-utils';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
 const source: OriginalConversation = {
@@ -297,7 +298,7 @@ test('success reopens the verified session without its old subscription', async 
 });
 
 for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Linked session')
-  + ' keeps the editor, history, unsent text and removable images through handoff', async ctx => {
+  + ' closes the + Popover while keeping ManagedHandoffReview mounted and preserves the editor, history, unsent text and images', async ctx => {
   Object.assign(globalThis, {
     document: Object.assign(new EventTarget(), { body: { nodeType: 1, children: [], createNodeMock: () => null } }),
     sessionStorage: { getItem: () => null },
@@ -372,7 +373,12 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     assert.match(JSON.stringify(ui.toJSON()), /Stored message/);
   };
   const open = async () => {
+    await openOriginalTools(ui);
     await act(async () => ui.root.findByProps({ 'data-managed-handoff': 'true' }).props.onClick());
+    assert.equal(ui.root.findAllByProps({ role: 'menu' })
+      .some(node => node.props['aria-label'] === t('loopx.original.composerTools')), false,
+    'choosing handoff closes the owning + Popover immediately');
+    assert.ok(ui.root.findByType(ManagedHandoffReview), 'the review Dialog survives Popover children unmounting');
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
     return ui.root.findByType(Dialog).props;
@@ -404,7 +410,10 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  await openOriginalTools(ui);
+  const handoffButton = ui.root.findByProps({ 'data-managed-handoff': 'true' });
+  assert.equal(handoffButton.props.title, t('loopx.switch.open', 'codex'));
+  assert.equal(handoffButton.findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.choose'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
   act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());

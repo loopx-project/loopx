@@ -363,10 +363,21 @@ def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remedia
     assert "/tmp/loopx-benchmark-research/private.log" not in seen_remediation[1]
     assert "/tmp/loopx-benchmark-research/private.log" not in seen_prompts[1]
 
-    # Also verify validation and writeback remediation redaction directly.
+
+@pytest.mark.parametrize(
+    "path",
+    ["", "/".join(("", "tmp", "result.txt")),
+     "/".join(("", "Users", "Example Name", "private-marker", "result.txt")),
+     "[local-path]/private-marker/result.txt"],
+    ids=["public", "plain", "spaces", "masked"],
+)
+def test_replan_repair_survives_whole_item_redaction(path: str) -> None:
     from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
 
     plan = _replan_plan()
+    # A path may contain spaces. Never reconstruct its suffix, even after a colon.
+    validation = "missing path_delta outcome=replan"
+    writeback = "durable fields vision_summary changed"
     val_msg = host_result_contract_retry_remediation({
         "plan": plan,
         "status": "failed",
@@ -374,11 +385,9 @@ def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remedia
         "receipt": {"failed_phase": "validation"},
         "task_validation": {
             "ok": False,
-            "summary": "preview rejected for /Users/tester/private/file.txt: missing path_delta outcome=replan",
+            "summary": f"preview rejected for {path}: {validation}" if path else validation,
         },
     })
-    assert val_msg is not None and "missing path_delta outcome=replan" in val_msg
-    assert "/Users/tester/private/file.txt" not in val_msg
     wb_msg = host_result_contract_retry_remediation({
         "plan": plan,
         "status": "failed",
@@ -387,12 +396,22 @@ def test_todo_bound_turn_failed_host_result_contract_reinvokes_host_with_remedia
         "settlement_result": {
             "failure": {
                 "step_kind": "durable_writeback",
-                "reason": "rejected /tmp/secret.json: durable fields vision_summary changed",
+                "reason": f"rejected {path}: {writeback}" if path else writeback,
             },
         },
     })
-    assert wb_msg is not None and "durable fields vision_summary changed" in wb_msg
-    assert "/tmp/secret.json" not in wb_msg
+    for message, stage, detail in (
+        (val_msg, "validation failed", validation),
+        (wb_msg, "writeback was rejected", writeback),
+    ):
+        assert message is not None and stage in message
+        assert "path_delta" in message and "goal_path_delta_v0" in message and "outcome='replan'" in message
+        if path:
+            assert path not in message
+            assert "<local-path-redacted>" in message and detail not in message
+            assert "Example" not in message and "private-marker" not in message and "result.txt" not in message
+        else:
+            assert detail in message
 
 
 def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:

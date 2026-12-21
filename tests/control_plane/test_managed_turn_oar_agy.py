@@ -969,12 +969,14 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
+@pytest.mark.parametrize("declared", [True, False])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
+    declared: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
@@ -1004,6 +1006,8 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         "work_evidence": ["managed-source.txt contains ready"],
         "validation_evidence": ["Independent validator checked managed-source.txt"],
     }
+    if not declared:
+        candidate.pop("validation_evidence")
     observation_result = {
         "result_kind": "wait", "classification": "observation",
         "summary": "Observed the source.", "next_action": "Validate it.",
@@ -1106,10 +1110,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
         "--text", "Validate readiness source on OAR agy-cli.", "--claimed-by", actor["agent_id"],
         "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery",
-        "--validation-command-json", json.dumps(declaration), "--execute",
+        *(["--validation-command-json", json.dumps(declaration)] if declared else []), "--execute",
     )
     todo_id = added["todo_id"]
-    configure_native_goal_check(runtime, actor, todo_id, observation)
+    if declared:
+        configure_native_goal_check(runtime, actor, todo_id, observation)
 
     service = ManagedSessionTurn(runtime)
     req = service._request(session["session_id"], actor["agent_id"], "oar-op-1", todo_id)
@@ -1138,6 +1143,8 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
     assert result["validation"]["status"] == "passed"
+    if not declared:
+        assert result["validation"]["validator_kind"] == "todo_lifecycle"
     assert len(fake_client.prompts) == prompt_count_before + 2
 
     cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]
@@ -1641,13 +1648,15 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("redact_validation", [False, True], ids=["public", "mixed"])
 def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_masking_private_paths(
     steward,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    redact_validation: bool,
 ) -> None:
-    """Managed OAR turns split >240-char evidence, capture >1,200-char overflow by SHA-256, and reject private tails."""
+    """Reject unsafe work evidence and retain sanitized optional checks beyond the inline budget."""
     import hashlib
 
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1716,7 +1725,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     ]
     private_tail = "sk" + "-" + ("a" * 24)
 
-    def _reply_json(validation_items: list[str]) -> str:
+    def _reply_json(work: list[str], validation: list[str]) -> str:
         return json.dumps(
             {
                 "result_kind": "validated_completion",
@@ -1725,16 +1734,30 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
                 "next_action": "Proceed to next Goal item.",
                 "delivery_batch_scale": "implementation",
                 "delivery_outcome": "primary_goal_outcome",
-                "work_evidence": work_items,
-                "validation_evidence": validation_items,
+                "work_evidence": work,
+                "validation_evidence": validation,
                 "vision_unchanged_reason": "Validation scope matched the active Goal baseline.",
             }
         )
 
+    checks = overlong_validation.copy()
+    expected = [" ".join(s.split()) for s in checks]
+    if redact_validation:
+        # Detectors may match only a prefix. Neither output may retain a suffix.
+        sample = "/".join(("", "Users", "fixture-owner", "private-marker", "result.txt"))
+        checks[:0] = [
+            "Public check passed. " * 15 + f"file:{sample}",
+            "file:" + sample.replace("Users", "home"),
+            f'Logged "{sample.replace("fixture-owner", "Example Name")}"',
+        ]
+        expected[:0] = ["<local-path-redacted>"] * 3
+        checks.extend([f"Diagnostic {private_tail}", "Final check passed"])
+        expected.extend(["private diagnostic omitted", "Final check passed"])
+
     fake_client = _FakeOarClient(
         responses=[
-            _reply_json([*overlong_validation[:-1], f"Leaked local path {private_tail} in tail."]),
-            _reply_json(overlong_validation),
+            _reply_json([*overlong_validation, f"Diagnostic {private_tail}"], []),
+            _reply_json(work_items, checks),
         ]
     )
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
@@ -1750,7 +1773,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     )
     service = ManagedSessionTurn(runtime)
 
-    # 1. Negative test first: a private path hidden in the >1,200-char tail MUST NOT be clipped away.
+    # Required work evidence remains strict even beyond the inline limit.
     leaked_turn, created = service.submit(
         session["session_id"], agent_id=actor["agent_id"], operation_id="oar-leak-check", todo_id=todo_id,
     )
@@ -1762,7 +1785,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert leaked_result["validation_stage"] == "host_result_contract"
     assert leaked_result["effects"]["quota_spent"] is False
 
-    # 2. Positive test: public-safe >240-char items and >1,200-char total split cleanly and pin full overflow by SHA-256.
+    # Optional validation evidence can be redacted without blocking completion.
     accepted, created = service.submit(
         session["session_id"], agent_id=actor["agent_id"], operation_id="oar-bounded-ok", todo_id=todo_id,
     )
@@ -1789,7 +1812,10 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert len(captures) == 1
     recovered = json.loads(captures[0].read_text())
     assert recovered["turn_key"] == result["receipt"]["turn_key"]
-    assert recovered["evidence"]["validation_evidence"] == [" ".join(s.split()) for s in overlong_validation]
+    assert recovered["evidence"]["validation_evidence"] == expected
+    assert private_tail not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(recovered)
 
 
 def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steering(tmp_path: Path) -> None:

@@ -9,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
+from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION, TURN_START_HOOK_RESULT_SCHEMA_VERSION
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.host_failure import extract_quota_reset_seconds
@@ -129,7 +129,7 @@ def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
         return False
     native = completed_native_execution(turn) or {}
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
+        native.get("ok") is False
         and isinstance(native.get("agent_selection"), Mapping)
         and native["agent_selection"].get("todo_id") is None))
 
@@ -234,8 +234,21 @@ def retry_candidate(
     return None, prior
 
 
-def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
-    """Hook effects are recorded separately from the native Turn flags."""
+def _repeatable_turn_start(result: Mapping[str, Any], *, before_selection: bool = False) -> bool:
+    """A local observation is not task execution. Unknown or external writes still block."""
+    def repeatable(row: Any) -> bool:
+        if not isinstance(row, Mapping) or row.get("external_writes_performed") is not False:
+            return False
+        if row.get("local_private_state_mutated") is False:
+            return True
+        readback = row.get("readback")
+        return (before_selection and row.get("local_private_state_mutated") is True
+                and row.get("schema_version") == TURN_START_HOOK_RESULT_SCHEMA_VERSION
+                and row.get("phase") == "turn_start" and row.get("status") == "observed"
+                and row.get("error_code") is None and isinstance(readback, Mapping)
+                and readback.get("ok") is True and readback.get("state_written") is True
+                and readback.get("todo_write_performed") is False)
+
     if "turn_start_capability_hook_dispatch" not in result:
         return True
     dispatch = result["turn_start_capability_hook_dispatch"]
@@ -246,8 +259,7 @@ def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
         dispatch.get("schema_version") == TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
         and dispatch.get("phase") == "turn_start" and dispatch.get("failures") == []
         and isinstance(rows, list) and dispatch.get("invoked_count") == len(rows) == dispatch.get("registered_count")
-        and all(isinstance(row, Mapping) and row.get("external_writes_performed") is False
-                and row.get("local_private_state_mutated") is False for row in rows)
+        and all(map(repeatable, rows))
     )
 
 
@@ -434,16 +446,22 @@ def recovery_probe(
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
-        # The selector may have recorded a model start and its cadence.
-        # Never classify that as zero writes or fabricate a completed reply.
-        selection_only = bool(choices and native.get("agent_selection") and set(native) <= {
-            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
-            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
-            "action_portfolio",
-        } and (
-            native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
-            or (interrupted and native.get("error_code") == "interrupted")
-        ))
+        # Pass selection evidence intact to Core. Only Core classifies the refusal.
+        selection = native.get("agent_selection")
+        effects = native.get("effects")
+        # Zero-write preflight failures retain the regular admission path,
+        # including a planned Turn key on lock contention.
+        before_selection = (isinstance(selection, Mapping) and selection.get("host_invoked") is False
+                            and isinstance(effects, Mapping) and effects.get("state_written") is True)
+        selection_only = bool(
+            choices and isinstance(selection, Mapping) and selection.get("todo_id") is None
+            and (selection.get("host_invoked") is True or before_selection)
+            and set(native) <= {
+                "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+                "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+                "action_portfolio",
+            }
+        )
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (
@@ -459,7 +477,7 @@ def recovery_probe(
         elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
               or (not selection_only and (interrupted
                   or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
-              or not _unmodified_turn_start(native)
+              or not _repeatable_turn_start(native, before_selection=selection_only and before_selection and not interrupted)
               or (not interrupted and events[-1].get("payload") != {"response": prior.get("response")})):
             return False
         registry, root = native_goal_source(service.controller, actor["goal_id"])
@@ -663,6 +681,10 @@ def retained_choice_owner(
 
     request = turn.get("loopx_request")
     prior = request.get("actor") if isinstance(request, Mapping) else None
+    if (row.get("managed_worktree") and actor.get("workspace_path") == row.get("managed_workspace_path")
+            and row.get("session_id") == actor.get("session_id")
+            and prior == {**actor, "workspace_path": row["managed_worktree"]}):
+        return prior
     if (isinstance(prior, Mapping) and row.get("managed_worktree")
             and row.get("session_id") == actor.get("session_id")
             and prior == {**actor, "workspace_path": row.get("managed_workspace_path")}
@@ -916,6 +938,23 @@ def _selection_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str
     )
 
 
+def task_stop_observation(
+    controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
+    turn: Mapping[str, Any], execution: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    request = turn["loopx_request"]
+    if controller is None or execution.get("result_kind") != "wait" or not request.get("host"):
+        return stopped_turn_observation(controller, actor, turn, execution)
+    proof = _journal_observation(controller, actor, turn, execution)
+    if proof:
+        from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
+
+        proof.update(_executor_window(session, turn), observed_at_ms=time.time_ns() // 1_000_000,
+                     poll_interval_ms=int(_DEFAULT_POLL_INTERVAL_SECONDS * 1000),
+                     automatic=turn.get("_automatic_continuation"), bound_todo=request.get("todo_id"))
+    return proof
+
+
 def stopped_turn_observation(
     controller: Any, actor: Mapping[str, Any], turn: Mapping[str, Any], execution: Mapping[str, Any],
 ) -> dict[str, Any] | None:
@@ -956,6 +995,8 @@ def _journal_observation(
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
+        if execution.get("result_kind") == "wait" and isinstance(journal.get("host"), Mapping):
+            facts["journal_host"] = journal["host"].get("kind")
         if watch or review:
             facts.update(
                 host=journal["host"],
@@ -1112,7 +1153,7 @@ def recent_automatic_turns(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], revisions: Mapping[str, str],
     *, before_turn_id: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Observe one bounded reply window for both retained choices and interrupted direct work."""
+    """Limit interrupted writeback recovery to adjacent automatic work."""
     if not revisions or not session.get("last_activity_at") or not session.get("continue_goal"):
         return []
     history = []
@@ -1188,12 +1229,18 @@ def advancement_operation(client: object, base: str) -> str | None:
     return base if step == "0" else base + ADVANCEMENT_PROGRESS_STEP_PREFIX + step
 
 
+def _executor_window(session: Mapping[str, Any], turn: Mapping[str, Any]) -> dict[str, Any]:
+    from .steward_managed_mode import managed_session_host_for_session
+
+    return executor_window(turn["loopx_request"].get("host"), managed_session_host_for_session(session),
+                           tuple(_executor_handoffs(session)), turn.get("completed_at"),
+                           session.get("last_activity_at"))
+
+
 def _selection_observation(
     controller: Any, session: Mapping[str, Any], turn: Mapping[str, Any], execution: Mapping[str, Any],
 ) -> Mapping[str, Any] | None:
     """Transport evidence for the old selector only. Never turn a gap into a successful Turn."""
-    from .steward_managed_mode import managed_session_host_for_session
-
     key, request = execution.get("resume_turn_key"), turn["loopx_request"]
     if (execution.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}
             or turn.get("_automatic_continuation") is not True or not isinstance(key, str) or not key
@@ -1206,32 +1253,28 @@ def _selection_observation(
     ):
         return None
     return dict(selection_only=True, journal=_selection_journal(root, request, turn, key),
-                **executor_window(request["host"], managed_session_host_for_session(session),
-                                  tuple(_executor_handoffs(session)), turn.get("completed_at"),
-                                  session.get("last_activity_at")))
+                **_executor_window(session, turn))
 
 
 def held_choice_ids(
     store: Any, session: Mapping[str, Any], actor: Mapping[str, Any], guard: Mapping[str, Any],
-    revisions: Mapping[str, str], *, controller: Any = None, history: list[dict[str, Any]] | None = None,
-    earlier: list[dict[str, Any]] | None = None, index: ManagedHistory | None = None,
+    revisions: Mapping[str, str], *, controller: Any = None, index: ManagedHistory | None = None,
+    renewed: set[str] | None = None,
 ) -> set[str]:
-    """A different sibling set must not reopen the same stopped Todo revision."""
-    if history is None:
-        history = recent_automatic_turns(store, session, actor, revisions)
-    pending = dict(revisions)
+    """Only a selected task revision can retain a stop. Chat ordering is irrelevant."""
+    from .managed_history import managed_history
+
+    index = index or managed_history(store, actor["session_id"], revisions)
     stopped: list[ScheduledTurnCheck] = []
-    for position, turn in enumerate([*history, *(earlier or [])]):
-        if not pending:
-            break
+    for turn in index.earlier_choices(store, actor["session_id"], revisions, []):
         request, execution = turn.get("loopx_request"), completed_native_execution(turn)
         if not isinstance(request, Mapping) or not execution:
-            break
+            continue
         choices, selection = request.get("advancement_choices"), execution.get("agent_selection")
         if not isinstance(choices, dict) or not isinstance(selection, Mapping):
             continue
         tid = selection.get("todo_id")
-        if (not isinstance(tid, str) or tid not in pending or choices.get(tid) != pending[tid]
+        if (not isinstance(tid, str) or tid not in revisions or choices.get(tid) != revisions[tid]
                 or not all(isinstance(item, str) for item in choices.values())):
             continue
         base = choice_operation(choices)
@@ -1239,21 +1282,20 @@ def held_choice_ids(
         operation = advancement_operation(turn.get("client_turn_id"), base)
         if not operation or not _owned_execution(owner, turn, operation, choices):
             continue
-        pending.pop(tid)
-        if (position >= len(history) and index is not None and controller is not None
+        if (controller is not None
                 and execution.get("status") in ("stopped", "failed")
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
         if execution.get("status") == "stopped":
-            proof = stopped_turn_observation(controller, owner, turn, execution)
+            proof = task_stop_observation(controller, session, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
         elif execution.get("status") == "failed":
             stopped.append(ScheduledTurnCheck(execution))
-        elif controller is not None and position >= len(history) and "status" not in execution:
+        elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
             if proof:
                 stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
-    return {
-        item["exclude_todo_id"] for item in scheduled_turn_followups(guard, stopped, actor=actor)
-        if "exclude_todo_id" in item
-    }
+    outcomes = scheduled_turn_followups(guard, stopped, actor=actor)
+    if renewed is not None:
+        renewed.update(item["resume_todo_id"] for item in outcomes if "resume_todo_id" in item)
+    return {item["exclude_todo_id"] for item in outcomes if "exclude_todo_id" in item}

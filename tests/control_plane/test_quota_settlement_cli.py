@@ -3348,6 +3348,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
     assert bound_interaction["agent_channel"]["delivery_allowed"] is True
     assert "turn_binding_required" not in bound_interaction["cli_channel"]
     plan = bound_interaction["cli_channel"]["settlement_plan"]
+    assert "If no check is declared" in plan["ordered_steps"][0]["precondition"]
     assert plan["identity"]["todo_id"] == TODO_ID
     assert plan["identity"]["agent_id"] == AGENT_ID
     if profile != "codex_app_ssh_goal":
@@ -6115,8 +6116,9 @@ def test_scoped_peer_worktree_recovers_claim_and_settlement(
     )
     assert code == 0, outside_scope
     assert outside_scope["selected_todo"]["todo_id"] == outside_scope_todo
-    assert outside_scope["effective_action"] == "boundary_projection_repair", outside_scope
-    assert outside_scope["normal_delivery_allowed"] is False
+    assert outside_scope["effective_action"] == "normal_run", outside_scope
+    assert outside_scope["normal_delivery_allowed"] is True
+    assert "boundary_projection_gap" not in outside_scope
     code, pending = run(*guard)
     assert code == 0 and pending["execution_preparation"]["state"] == "claim_required", pending
     assert pending.get("workspace_guard") is None

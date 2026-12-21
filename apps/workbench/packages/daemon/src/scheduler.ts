@@ -19,6 +19,10 @@ export interface ScheduleView extends ScheduleRecord {
   nextRunAt: string | null;
   /** The newest run, whatever it was. Null until the first one. */
   lastRun: ScheduleRunRecord | null;
+  /** A later attempt can be skipped while this turn is still running. */
+  activeRun: ScheduleRunRecord | null;
+  /** The effective limit at read time, independent of a manual pause. */
+  reachedLimit: 'maxRuns' | 'endAt' | null;
   /** Why this schedule cannot run as-is: a broken expression, a gone agent, a gone thread. */
   problem: string | null;
 }
@@ -62,9 +66,13 @@ const minuteKey = (at: Date, tz?: string | null) => {
 
 type ChangeListener = () => void;
 
+function maxRunsReached(schedule: ScheduleRecord): boolean {
+  return schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+}
+
 function scheduleExpired(schedule: ScheduleRecord, now: Date): boolean {
   return schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
-    || schedule.maxRuns != null && (schedule.runCount ?? 0) >= schedule.maxRuns;
+    || maxRunsReached(schedule);
 }
 
 function scheduleConfig(s: ScheduleRecord, adapters: ReadonlyMap<string, AgentAdapter>) {
@@ -503,6 +511,13 @@ export class Scheduler {
 
   list(): ScheduleView[] {
     const latest = this.store.latestScheduleRuns();
+    const active = new Map<string, ScheduleRunRecord>();
+    for (const run of this.store.runningScheduleRuns()) {
+      // An unsettled row can outlive its turn. The manager's lookup is in memory.
+      if (run.scheduleId && run.threadId && run.turnId && this.manager.isTurnRunning(run.threadId, run.turnId)) {
+        active.set(run.scheduleId, run);
+      }
+    }
     return this.store.listSchedules().filter(s => !this.targetsLoop(s)).map((s) => {
       let { fields, problem } = scheduleConfig(s, this.adapters);
       if (s.mode === 'same' && s.threadId) {
@@ -518,6 +533,8 @@ export class Scheduler {
         description: fields ? describeCron(fields) : '',
         nextRunAt: next && (s.endAt == null || next.getTime() < Date.parse(s.endAt)) ? next.toISOString() : null,
         lastRun: latest.get(s.id) ?? null,
+        activeRun: active.get(s.id) ?? null,
+        reachedLimit: expired ? (maxRunsReached(s) ? 'maxRuns' : 'endAt') : null,
         problem,
       };
     });

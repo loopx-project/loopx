@@ -34,7 +34,7 @@ from loopx.extensions.lark.presentation.explore_results import (  # noqa: E402
 from loopx.extensions.lark.presentation.explore_singleflight import (  # noqa: E402
     explore_feishu_sync_singleflight,
 )
-from loopx.extensions.lark.presentation.explore_source_guard import (  # noqa: E402
+from loopx.extensions.lark.ts_bridge import (  # noqa: E402
     source_projection_coverage_guard,
 )
 from examples.lark_extension_test_support import (  # noqa: E402

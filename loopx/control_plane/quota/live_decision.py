@@ -36,6 +36,7 @@ from .live_decision_contracts import (
     mapping_or_empty,
     optional_json_map,
     require_mapping,
+    require_str_list,
 )
 from .live_decision_recovery import (
     apply_live_decision_post_hooks_recovery,
@@ -111,11 +112,10 @@ def _apply_retained_action_selection_reentry(
     )
     payload["retained_action_selection"] = verdict
     disposition = verdict.get("disposition")
-    consumed_fields = verdict.get("clear_fields", [])
-    if not isinstance(consumed_fields, list) or not all(
-        isinstance(field, str) for field in consumed_fields
-    ):
-        raise RuntimeError("TypeScript retained action-selection fields are malformed")
+    consumed_fields = require_str_list(
+        verdict.get("clear_fields", []),
+        "TypeScript retained action-selection fields are malformed",
+    )
     for field in consumed_fields:
         payload.pop(field, None)
     if disposition == "preserve_retained_todo":
@@ -135,14 +135,12 @@ def _apply_retained_action_selection_reentry(
             raise RuntimeError("TypeScript retained action-selection projection is missing")
         decision_patch = projection.get("decision_patch")
         obligation_patch = projection.get("execution_obligation_patch")
-        clear_fields = projection.get("clear_fields")
-        if (
-            not isinstance(decision_patch, Mapping)
-            or not isinstance(obligation_patch, Mapping)
-            or not isinstance(clear_fields, list)
-            or not all(isinstance(field, str) for field in clear_fields)
-        ):
+        if not isinstance(decision_patch, Mapping) or not isinstance(obligation_patch, Mapping):
             raise RuntimeError("TypeScript retained action-selection projection is malformed")
+        clear_fields = require_str_list(
+            projection.get("clear_fields"),
+            "TypeScript retained action-selection projection is malformed",
+        )
         payload.update(cast(Mapping[str, object], decision_patch))
         obligation = dict(mapping_or_empty(payload.get("execution_obligation")))
         obligation.update(cast(Mapping[str, object], obligation_patch))
@@ -152,10 +150,8 @@ def _apply_retained_action_selection_reentry(
     else:
         raise RuntimeError("TypeScript retained action-selection disposition is unsupported")
     payload["interaction_contract"] = build_interaction_contract(
-        payload, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-        turn_instance_id=turn_instance_id,
-        registry_path=str(registry_path), runtime_root=str(runtime_root),
+        payload, available_capabilities=available_capabilities, scheduler_execution_context=scheduler_execution_context,
+        turn_instance_id=turn_instance_id, registry_path=str(registry_path), runtime_root=str(runtime_root),
     )
 
 
@@ -193,10 +189,8 @@ def _project_turn_start_required_reads(
         recommendation.update({"notify": "NOTIFY"})
         payload["heartbeat_recommendation"] = recommendation
     payload["interaction_contract"] = build_interaction_contract(
-        payload, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
-        turn_instance_id=turn_instance_id,
-        registry_path=str(registry_path), runtime_root=str(runtime_root),
+        payload, available_capabilities=available_capabilities, scheduler_execution_context=scheduler_execution_context,
+        turn_instance_id=turn_instance_id, registry_path=str(registry_path), runtime_root=str(runtime_root),
     )
     return dispatch
 
@@ -269,8 +263,7 @@ def _apply_pending_capability_intent_precedence(
         "spend_policy": "no external delivery; exact intent receipt is authoritative",
     }
     payload["interaction_contract"] = build_interaction_contract(
-        payload, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_execution_context,
+        payload, available_capabilities=available_capabilities, scheduler_execution_context=scheduler_execution_context,
         turn_instance_id=turn_instance_id,
         registry_path=str(registry_path) if registry_path is not None else None,
         runtime_root=str(runtime_root) if runtime_root is not None else None,
@@ -651,8 +644,7 @@ def _build_remote_authority_wait_decision(
             },
         )
     payload["interaction_contract"] = build_interaction_contract(
-        payload, available_capabilities=available_capabilities,
-        scheduler_execution_context=scheduler_context, turn_instance_id=turn_instance_id,
-        registry_path=str(registry_path), runtime_root=str(runtime_root),
+        payload, available_capabilities=available_capabilities, scheduler_execution_context=scheduler_context,
+        turn_instance_id=turn_instance_id, registry_path=str(registry_path), runtime_root=str(runtime_root),
     )
     return payload

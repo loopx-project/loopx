@@ -1,3 +1,4 @@
+import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
 import { knownPermission, permissionRequest, permissions, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
@@ -57,10 +58,6 @@ interface ChatView {
 function codexPermission(session: ManagedSession) {
   // Earlier Core releases had a fixed workspace permission and no projection.
   return session.managed_permission === undefined ? 'workspace_write' : session.managed_permission?.required_mode;
-}
-
-export function localCore(core: URL) {
-  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
 }
 
 /** Core owns the receiver, admission and wake for both new Goals and transfers. */
@@ -306,10 +303,10 @@ export class ManagedSessions {
       }
     }
     const receiver = { ...target, sessionId, permissionMode: mode };
-    const session = await this.launchReceiver(receiver);
+    // Core has acknowledged this exact idle receiver. Keep its ID even if the
+    // first read is lost. Only fresh, matching state below can authorize a wake.
     opened(sessionId);
-    // A pause can land after creation but before the first GET. Keep the verified
-    // pointer for recovery, but never use the newer read as permission to wake.
+    const session = await this.launchReceiver(receiver);
     this.require(created.updated_at === session.updated_at && created.agent_model_id === session.agent_model_id
       && created.agent_reasoning_effort === session.agent_reasoning_effort && created.agent_service_tier === session.agent_service_tier, 'receiver');
     if (target.continueGoal === false) {

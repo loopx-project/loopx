@@ -72,7 +72,7 @@ function StoredTurnWork({ sessionId, turnId, token, onResize }: {
       <button type="button" className={`work-toggle steward-work-steps-trigger${open ? ' is-open' : ''}`} data-stored-turn-work={turnId}
         aria-expanded={open} aria-controls={panelId} onClick={() => setExpanded(open ? undefined : scope)}>
         <span className="work-label">{time ? t('view.workedFor', time) : t('loopx.workSteps.inspect')}</span>
-        {result && result.count > 0 && <span className="muted">
+        {open && result && result.count > 0 && <span className="muted">
           · {t(result.outcomes || result.partial ? 'loopx.workSteps.recent' : 'view.steps', result.count)}
         </span>}
         {result && result.failed > 0 && <span className="steward-work-steps-failures">· {t('loopx.workSteps.failures', result.failed)}</span>}

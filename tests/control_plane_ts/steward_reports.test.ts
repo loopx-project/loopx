@@ -26,9 +26,22 @@ test("an executor handoff keeps the same registered conversation and requires th
       continue;
     }
     assert.deepEqual(admitManagedSessionIdentity(request), {...identity, executor: to});
+    if (to === "codex") {
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "read_only", confirm_unrestricted: false}}),
+        {...identity, executor: "codex"},
+      );
+      assert.deepEqual(
+        admitManagedSessionIdentity({...request, handoff: {...handoff, if_permission_mode: "unrestricted_explicit", confirm_unrestricted: true}}),
+        {...identity, executor: "codex"},
+      );
+    }
     for (const change of [{goal_instance_id: "later"}, {if_session_updated_at: "old"}, {from_executor: to},
       {session_id: "d".repeat(32)}, {managed_agent_id: "peer"}, {executor: "custom"},
-      {if_permission_mode: "read_only"}, {if_permission_mode: undefined},
+      {if_permission_mode: "unknown"}, {if_permission_mode: undefined},
+      ...(to === "codex"
+        ? [{if_permission_mode: "read_only", confirm_unrestricted: true}, {if_permission_mode: "unrestricted_explicit", confirm_unrestricted: false}]
+        : [{if_permission_mode: "read_only"}, {if_permission_mode: "workspace_write"}]),
       {confirm_unrestricted: !handoff.confirm_unrestricted}, ...(to === "codex" ? [] : [{subscription_slot: "a"}])]) {
       assert.throws(() => admitManagedSessionIdentity({...request, handoff: {...handoff, ...change}}));
     }
@@ -107,6 +120,25 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const automatic = {...params, session: {...session, continue_goal: true}, request: selection};
   assert.deepEqual(admitManagedSessionTurn(automatic).actor, request.actor);
   assert.throws(() => admitManagedSessionTurn({...automatic, session}));
+  const page = {...request, material_review_page_ref: "sha256:" + "b".repeat(64)};
+  for (const agent of ["codex", "pi", "agy-cli", "opencode"]) {
+    const bound = agent === "codex" ? automatic.session : {...automatic.session, agent_id: agent,
+      executor_endpoint_id: agent, adapter_kind: "oar_runtime"};
+    const inbox = {...page, host: agent === "codex" ? request.host : "oar"};
+    assert.deepEqual(admitManagedSessionTurn({...params, session: bound, request: inbox}).actor, request.actor);
+  }
+  assert.throws(() => admitManagedSessionTurn({...params, request: page}));
+  const active = {...automatic, request: page, session: {...automatic.session, active_turn_id: "original"},
+    turn: {session_id: session.session_id, turn_id: "original", status: "running", origin: "native_loopx",
+      loopx_execution: true, loopx_request: page, _automatic_continuation: true}};
+  assert.deepEqual(admitManagedSessionTurn(active).actor, request.actor);
+  assert.throws(() => admitManagedSessionTurn({...active, turn: {...active.turn, _automatic_continuation: false}}));
+  assert.throws(() => admitManagedSessionTurn({...active, request: {...page, material_review_page_ref: "sha256:" + "e".repeat(64)}}));
+  for (const change of [{todo_id: "todo_a"}, {advancement_choices: revisions}, {idle_delegation: {}},
+    {material_review_page_ref: null}, {material_review_page_ref: [page.material_review_page_ref]},
+    {material_review_page_ref: "bad"}]) {
+    assert.throws(() => admitManagedSessionTurn({...automatic, request: {...page, ...change}}));
+  }
   const proof = {frontier_revision: "1".repeat(64) + ":3", held_advancement_digest: "a".repeat(64)};
   const review = {...request, idle_delegation: proof, turn_instance_id: "managed-session.replan." + digest};
   assert.deepEqual(admitManagedSessionTurn({...automatic, request: review}).actor, request.actor);

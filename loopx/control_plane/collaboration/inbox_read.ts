@@ -51,6 +51,7 @@ type ResultReads = {
   replies: Map<string, JsonObject>;
   observations?: Map<string, JsonObject>;
   decision?: JsonObject;
+  peerDeliveryTurns?: Map<string, string>;
 };
 const STRICT_UTF8 = new TextDecoder("utf-8", {fatal: true, ignoreBOM: true});
 const EMPTY_DISK_FILES: ReadonlySet<string> = new Set();
@@ -515,12 +516,13 @@ function readFileRecordIfPresent(path: string): JsonObject | null {
   try { return readFileRecord(path); }
   catch (error) { if (missing(error)) return null; throw error; }
 }
-function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonObject, agent: unknown, reads?: ResultReads): boolean {
+function returnConsumption(root: string, key: string, row: JsonObject, reply: JsonObject,
+    agent: unknown, reads?: ResultReads): JsonObject | null {
   const fileName = key + ".consumed.json";
   const path = join(root, "replies", requestId(row.request_id), fileName);
   const saved = peerMessage(path) ?? (reads?.diskFiles !== undefined && !reads.diskFiles.has(fileName)
     ? null : readFileRecordIfPresent(path));
-  if (!saved) return false;
+  if (!saved) return null;
   const expected: JsonObject = {request_id: row.request_id,
     ...(row.recipient ? {recipient: row.recipient, requester: row.requester} : {goal_id: row.goal_id,
       agent_id: agent, ...(Object.hasOwn(row, "goal_ref") ? {goal_ref: row.goal_ref} : {})}),
@@ -531,7 +533,7 @@ function returnConsumed(root: string, key: string, row: JsonObject, reply: JsonO
       || saved.disposition !== "accepted" && saved.disposition !== "rejected")) {
     fail("peer consumption receipt acknowledgement is invalid");
   }
-  return true;
+  return saved;
 }
 function outgoingEntry(source: InboxSource, operation: JsonObject): JsonObject {
   const conversation = operation.schema_version === CONVERSATION_ENTRY_SCHEMA;
@@ -606,7 +608,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
         }
         if (conversation) verifyOriginalConversationReturnRoute({entry: row, route});
         if (!(conversation || lifecycle(source, "peer_return_observe", row, route))
-            || returnConsumed(source.root, key, row, reply, source.agent)) continue;
+            || returnConsumption(source.root, key, row, reply, source.agent)) continue;
         items.push({request_id: row.request_id, ...(key !== "conclusion" ? {result_key: key} : {}),
           ...(conversation ? {recipient: row.recipient} : {agent_id: row.agent_id}), parent_request_id: row.parent_request_id ?? null,
           brief: inspected.request_brief ?? row.brief,
@@ -681,10 +683,14 @@ function omitUnavailablePeerReads(view: JsonObject, recorded: JsonObject): void 
   view.instruction = unavailable.instruction;
 }
 
+function peerDeliveryMatches(row: JsonObject, key: string, state: JsonObject): boolean {
+  return Object.entries({...peerDeliveryScope(row), request_id: row.request_id, result_key: key})
+    .every(([field, value]) => equal(state[field], value));
+}
+
 function partialDeliveryMatches(row: JsonObject, key: string, state: JsonObject): boolean {
   if (row.source_kind === "peer" && state.kind === "requester_cli_read") {
-    return Object.entries({...peerDeliveryScope(row), request_id: row.request_id, result_key: key})
-      .every(([field, value]) => equal(state[field], value));
+    return peerDeliveryMatches(row, key, state);
   }
   return state.message_id === returnMessageId(requestId(row.request_id), key);
 }
@@ -754,6 +760,11 @@ function replyStatuses(root: string, row: JsonObject, reconciliation = false, re
         && !partialDeliveryMatches(row, key, state)) {
       if (reconciliation) return unreadable;
       fail("partial delegation result delivery scope mismatch");
+    }
+    if (reads?.peerDeliveryTurns && phase === "conclusion" && status === "delivered" && error === null
+        && state.kind === "requester_cli_read" && peerDeliveryMatches(row, key, state)) {
+      const turn = jsonObject(state.model_turn)?.turn_instance_id;
+      if (typeof turn === "string") reads.peerDeliveryTurns.set(key, turn);
     }
     return {...identity, status, created_at: reply.created_at ?? null,
       delivered_at: typeof state.delivered_at === "string" && [...state.delivered_at].length <= 80 ? state.delivered_at : null,
@@ -851,9 +862,16 @@ function agendaResults(root: string, row: JsonObject, returns?: JsonObject[], re
     if (reply.phase !== "conclusion") return [];
     if (!inspectResult(root, row, key, reply, observations, reads)) fail("delegation result identity unavailable");
     const delivery = statuses.get(key);
+    const consumption = row.source_kind === "peer"
+      ? returnConsumption(root, key, row, reply, row.source_agent_id, reads) : null;
+    // A legacy receipt can settle attention without recording the requester's decision.
+    const supplied = reads?.peerDeliveryTurns?.get(key);
+    const showDecision = supplied !== undefined && consumption !== null && consumption.turn_instance_id === supplied
+      && (!Object.hasOwn(consumption, "result_key") || consumption.result_key === key);
     return [{result_key: key, request_revision: reply.request_revision ?? 1, status: delivery?.status,
       ...(delivery?.error === "manager_return_payload_conflict" ? {error: delivery.error} : {}),
-      consumed: row.source_kind === "peer" && returnConsumed(root, key, row, reply, row.source_agent_id, reads)}];
+      consumed: consumption !== null,
+      ...(showDecision ? {requester_disposition: consumption.disposition} : {})}];
   });
 }
 function linksReceipt(root: string, row: JsonObject): {value: JsonObject; unavailable: boolean} {
@@ -1138,6 +1156,21 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   if (operation === "receipt_states") {
     if (!Array.isArray(params.rows) || params.rows.length > 128) fail("bounded inbox requests are required");
     const rows = params.rows.map(row => requireJsonObject(row, "inbox request"));
+    if (params.related_todo_id !== undefined) {
+      const todo = requireNonEmptyString(params.related_todo_id, "related Todo");
+      if (!isCanonicalTodoId(todo)) fail("invalid related Todo");
+      // History may include an older Goal with the same id. Task links are
+      // interpreted only in the lifetime being inspected, before pagination.
+      let unreadable = 0;
+      const matches = rows.map(row => {
+        const source = inboxSource(root, {...params, agent_id: row.agent_id});
+        if (row.goal_id !== source.goal || !lifecycle(source, "inbox_observe", row)) return false;
+        const links = linksReceipt(root, row);
+        if (links.unavailable) unreadable++;
+        return Array.isArray(links.value.todo_ids) && links.value.todo_ids.includes(todo);
+      });
+      return {matches, unreadable};
+    }
     if (params.return_statuses_only === true) {
       return {return_items: rows.map(row => replyStatuses(root, row))};
     }
@@ -1160,8 +1193,17 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
       const links = linksReceipt(root, request);
       let returns: JsonObject[] = [], results: JsonObject[] = [], unavailable = links.unavailable;
       try {
+        if (params.include_requester_disposition === true && request.source_kind === "peer"
+            && receipt.kind !== "receipt_unavailable") reads.peerDeliveryTurns = new Map();
         returns = replyStatuses(root, request, false, reads);
         results = agendaResults(root, request, returns, reads);
+        if (reads.peerDeliveryTurns) {
+          const byKey = new Map(results.map(result => [result.result_key, result.requester_disposition]));
+          for (const item of returns) {
+            const disposition = byKey.get(item.result_key ?? item.phase);
+            if (disposition !== undefined) item.requester_disposition = disposition;
+          }
+        }
       } catch (error) {
         if (!recordFailure(error)) throw error;
         unavailable = true;

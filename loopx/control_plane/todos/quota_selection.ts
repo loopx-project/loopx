@@ -26,6 +26,9 @@ import {extractTriagedBacklogHygieneDigests, isCleanTodoBacklogHygieneProjection
   projectTodoBacklogHygieneTriage} from "./backlog_hygiene.ts";
 import {reportReviewDigest} from "../presentation/report_review_binding.ts";
 
+// Age changes the next offer only. It cannot make a monitor due or executable.
+const OVERDUE_GRACE_SECONDS = 24 * 60 * 60;
+
 interface Row {
   payload: JsonObject; display: JsonObject; claim: string | null;
   bound: string | null; blocks: string | null; excluded: readonly string[];
@@ -185,6 +188,38 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
   if (observedAt !== null) admittedDue.sort((a, b) => executionRank(a, b) ||
     a.schedule!.dueAt! - b.schedule!.dueAt! || a.index - b.index);
   const watchOnlyMonitors = monitors.filter(row => row.watchOnly);
+  const ordinaryDue = admittedDue.filter(row => !row.watchOnly);
+  const first = executable[0];
+  const history = summaryObject(request.monitor_history) ? request.monitor_history : {};
+  const checks = summaryRows(history.checks);
+  const needsCheck = (row: Row) => {
+    const due = row.schedule?.dueAt;
+    if (observedAt === null || due == null || due > observedAt - OVERDUE_GRACE_SECONDS) return false;
+    const checked = (value: unknown) => {
+      const instant = timestamp(value);
+      return instant !== null && Number(instant) / 1e6 >= due;
+    };
+    return !checked(row.payload.last_checked_at) && !checks.some(check =>
+      check.agent_id === (row.claim ?? agent) && check.todo_id === row.payload.todo_id && checked(check.generated_at));
+  };
+  // Never interrupt P0, displace an urgent poll, or borrow a peer's work.
+  // A poll breaks the delivery anchor, even when it changed the target.
+  const head = ordinaryDue[0];
+  const deliveredAt = timestamp(history.delivered_at);
+  let catchUp: Row | undefined;
+  if (agent && !userMode && first && first.priority > 0 && !first.missing.length &&
+      deliveredAt !== null && history.previous_delivery_todo_id && first.payload.todo_id === history.previous_delivery_todo_id &&
+      head && head.priority >= first.priority) {
+    for (const row of ordinaryDue) {
+      if (bucket(row, agent) !== bucket(head, agent) || row.profileRank !== head.profileRank) break;
+      if (row.payload.todo_id && needsCheck(row) && Number(deliveredAt) / 1e6 >= row.schedule!.dueAt! &&
+          (!catchUp || row.schedule!.dueAt! < catchUp.schedule!.dueAt!)) catchUp = row;
+    }
+    if (catchUp && catchUp !== head) {
+      ordinaryDue.splice(ordinaryDue.indexOf(catchUp), 1);
+      ordinaryDue.unshift(catchUp);
+    }
+  }
   // Gap presentation keeps source priority/index order, independent of the
   // claim/profile buckets used to select executable work.
   const monitorSet = new Set(monitors);
@@ -212,6 +247,25 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ? Math.max(Number(request.source_open_count), displayed.length) : displayed.length;
   const claimVisibility = visibility(blocking, agent, backlog, visibilityLimit);
   if (agent && !userMode) {
+    if (catchUp) claimVisibility.overdue_monitor_turn = {
+      todo_id: catchUp.payload.todo_id, after_todo_id: first!.payload.todo_id,
+    };
+    // Missing check evidence is a reason to inspect readiness, never to
+    // infer that a dependency cleared or that the peer has not worked.
+    if (sourceComplete && observedAt !== null && source.some(row =>
+        row.claim && row.claim !== agent && row.watchOnly && row.due)) {
+      const counts = new Map<string, number>();
+      for (const row of source) if (row.claim) counts.set(row.claim, (counts.get(row.claim) ?? 0) + 1);
+      const stale = source.filter(row => row.claim && row.claim !== agent && counts.get(row.claim) === 1 &&
+        row.taskClass === "continuous_monitor" && row.actionable && row.watchOnly && row.due && needsCheck(row) &&
+        row.payload.todo_id && !row.payload.last_checked_at);
+      if (stale.length) claimVisibility.stale_peer_watches = {
+        count: stale.length, items: stale.slice(0, diagnostic).map(row => ({
+          claimed_by: row.claim, todo_id: row.payload.todo_id, next_due_at: row.payload.next_due_at,
+        })),
+        action: "Verify peer readiness. Its only claimed watch is overdue with no recorded check.",
+      };
+    }
     const completeCount = claimedAdvancementCountFromIndex(request.frontier_revision_index, agent);
     if (completeCount !== null) claimVisibility.current_agent_claimed_advancement_count = completeCount;
   }
@@ -227,7 +281,7 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ...(observedAt === null ? {} : {monitor_schedule_gap_items: payloads(scheduleGaps)}),
     watch_only_monitor_items: payloads(watchOnlyMonitors),
     watch_only_monitor_due_items: payloads(admittedDue.filter(row => row.watchOnly)),
-    non_watch_only_monitor_due_items: payloads(admittedDue.filter(row => !row.watchOnly)),
+    non_watch_only_monitor_due_items: payloads(ordinaryDue),
     monitor_capability_blocked_due_items: due.filter(row => row.missing.length).map(row => ({...row.display, missing_capabilities: [...row.missing]})),
     claimed_open_items: payloads(blocking.filter(row => row.rawClaimed)),
     display_open_items: payloads(userMode ? [...open, ...actions] : open),
