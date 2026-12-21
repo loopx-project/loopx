@@ -4049,6 +4049,8 @@ export const en: Messages = {
   'turns.limit.workspace_auto': 'Edit workspace files',
   'turns.limit.full_access': 'Edit and run commands outside the workspace',
   'turns.allowFull': 'Confirm full access',
+  'turns.readonlyRefused': (title: string, level: string) => level ? `Refused by the Goal permission (“${level}”): ${title}` : `Refused by the Goal permission: ${title}`,
+  'turns.readonlyRefused.hint': 'To allow this, raise the permission in the Goal permission selector',
   'turns.trigger': (reason: string) => `Reason: ${reason}`,
   'turns.reason.owner_step_money': 'May incur charges',
   'turns.reason.owner_step_outward': 'External communication',

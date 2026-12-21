@@ -4045,6 +4045,8 @@ export const ja: Messages = {
   'turns.limit.workspace_auto': '作業領域内で読み書き',
   'turns.limit.full_access': '作業領域外でも読み書きとコマンド実行が可能',
   'turns.allowFull': 'フルアクセスを許可',
+  'turns.readonlyRefused': (title: string, level: string) => level ? `Goal権限「${level}」により自動拒否：${title}` : `Goal権限により自動拒否：${title}`,
+  'turns.readonlyRefused.hint': '許可するには Goal の権限セレクターで権限を上げてください',
   'turns.trigger': (reason: string) => `確認の理由：${reason}`,
   'turns.reason.owner_step_money': '費用が発生する操作',
   'turns.reason.owner_step_outward': '外部への送信',
