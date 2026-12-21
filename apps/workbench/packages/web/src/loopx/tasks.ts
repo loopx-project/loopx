@@ -657,7 +657,7 @@ export function classifyTodoDispatchError(cause: unknown): TodoDispatchFailureKi
 export interface TodoValidationRevision {
   revision: string | null;
   sha256: string | null;
-  status: string | null;
+  actorAgentId: string | null;
   at: string | null;
 }
 
@@ -727,15 +727,20 @@ export function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
   });
 }
 
+// Core numbers the initial rule 0. Older detail payloads used text labels.
+function validationRevision(value: unknown): string | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : str(value);
+}
+
 function parseValidationHistory(raw: unknown): TodoValidationRevision[] {
   if (!Array.isArray(raw)) return [];
   return raw.map(entry => {
     const obj = rec(entry);
     return {
-      revision: str(obj.revision) ?? str(obj.completion_validation_revision),
-      sha256: str(obj.sha256) ?? str(obj.completion_validation_sha256),
-      status: str(obj.status) ?? str(obj.outcome),
-      at: str(obj.at) ?? str(obj.updated_at) ?? str(obj.recorded_at),
+      revision: validationRevision(obj.revision) ?? validationRevision(obj.completion_validation_revision),
+      sha256: str(obj.declaration_sha256) ?? str(obj.sha256) ?? str(obj.completion_validation_sha256),
+      actorAgentId: str(obj.actor_agent_id),
+      at: str(obj.revised_at) ?? str(obj.at) ?? str(obj.updated_at) ?? str(obj.recorded_at),
     };
   });
 }
@@ -787,7 +792,7 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
     supersededBy: str(p.superseded_by),
     completionValidationRequired: bool(p.completion_validation_required),
     completionValidationSha256: str(p.completion_validation_sha256),
-    completionValidationRevision: str(p.completion_validation_revision),
+    completionValidationRevision: validationRevision(p.completion_validation_revision),
     completionValidationHistory: parseValidationHistory(p.completion_validation_revision_history),
     reviewMaterials: parseReviewMaterials(p.review_materials),
     reviewBasis: typeof rawBasis === 'object' && rawBasis !== null && !Array.isArray(rawBasis) ? rawBasis as Raw : null,

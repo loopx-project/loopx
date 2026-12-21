@@ -1349,7 +1349,6 @@ button.goal-task-session { padding-inline: 7px; }
 .task-request header, .task-return { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; justify-content: space-between; }
 .task-return { padding-block: 4px; }
 .task-returns .goal-failure { color: var(--danger); }
-.goal-todo-inspector-list { margin: 0; padding-left: 18px; display: grid; gap: 3px; font-size: 12px; }
 
 /* Minimal grayscale + single accent DeliveryWorkMap. */
 .goal-work-map { display: grid; gap: 10px; }
