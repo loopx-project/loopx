@@ -1119,7 +1119,7 @@ export function Sidebar({
     const goal = group.available ? goalsById.get(group.goalId) : undefined;
     const reason = directory?.readOnly ? t('sidebar.goalReadOnly')
       : directory?.failure || (directory?.pending ? t('sidebar.goalPending') : !goal ? t('loopx.goal.stateUnavailable') : undefined);
-    const chatReason = reason ?? (goal?.activationState !== 'active' ? t('sidebar.goalInactive')
+    const chatReason = reason ?? (goal?.activationState !== 'active' || isGoalPaused(goal) ? t('sidebar.goalInactive')
       : directory?.capabilitiesPending ? t('sidebar.agentsPending') : directory?.retryCapabilities ? t('sidebar.agentsFailed')
       : !directory?.newChat ? t('loopx.newChat.noAgent') : undefined);
     const auto = !need && !running && goal?.activationState === 'active' && !isGoalPaused(goal) && sessions.some(row => row?.continueGoal);
@@ -1149,7 +1149,7 @@ export function Sidebar({
               <IconEdit size={13} />
             </button>
           )}
-          {!compact && directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
+          {directory && <GroupAdd goalId={group.goalId} label={t('sidebar.newInGoal', title)}
             reason={chatReason} onClick={() => directory.newChat?.(group.goalId)} />}
         </div>
         {directory && !directory.readOnly && chatReason && <div className="loop-goal-reason">

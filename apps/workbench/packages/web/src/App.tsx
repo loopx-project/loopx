@@ -1,4 +1,4 @@
-import { joinGoalConversation, readJoinedThread, type JoinGoalResult } from './loopx/join';
+import { useGoalJoin, type JoinGoalResult } from './loopx/join';
 import { NewGoalChatDialog } from './components/NewGoalChatDialog';
 import { goalDisplayTitle } from './loopx/goal-summary';
 import { GoalItemActions } from './components/GoalItemActions';
@@ -3147,9 +3147,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         setGoalPanel(null);
       },
     } : null;
-  const readerScope = useRef(readerGoalId);
-  readerScope.current = readerGoalId;
-  const joiningGoal = useRef<string | null>(null);
   const canNewChat = !demo && !readOnlySession && hostUp && offeredAgents(agents, goalAgent).length > 0;
   const { newChatGoal, renameTarget, directoryError, openNewChat, openRenameGoal, closeGoalDialog } = useGoalDialogs(
     loopxRead, token, hostId, canNewChat, goalReaderAvailable && !readOnlySession && hostUp && !hostId,
@@ -3168,21 +3165,14 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
   const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && canNewChat
     ? offeredAgent(agents, draftAgent, goalAgent) : '';
+  const readerJoin = useGoalJoin(api, token, readerGoalId, !canNewChat || readerGoal?.activationState !== 'active');
   const openReaderChat = async (prefix?: string) => {
-    if (!readerGoalId) return;
-    if (readerGoalBoundThread) return openGoalBoundThread(readerGoalId, readerGoalBoundThread, prefix);
-    if (!joinAgent || joiningGoal.current) return;
-    joiningGoal.current = readerGoalId;
-    const current = () => shownApi.current === api && readerScope.current === readerGoalId;
+    if (!readerGoalId || readerJoin.busy) return;
+    if (readerGoalBoundThread && !readerJoin.receipt) return openGoalBoundThread(readerGoalId, readerGoalBoundThread, prefix);
     try {
-      const joined = await joinGoalConversation(token, { goalId: readerGoalId, agent: joinAgent });
-      if (!current()) return;
-      const thread = await readJoinedThread(api, readerGoalId, joined);
-      if (current()) showJoinedChat(thread, joined, prefix);
+      await readerJoin.open({ agent: joinAgent }, (thread, joined) => showJoinedChat(thread, joined, prefix));
     } catch (cause) {
-      if (current()) setError(t('loopx.overview.openFailed', message(cause)));
-    } finally {
-      joiningGoal.current = null;
+      setError(t('loopx.overview.openFailed', message(cause)));
     }
   };
   const leaveGoals = () => navigate(() => {
@@ -4605,6 +4595,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                   // On the compact managed-session view the single primary CTA is "advance a turn" inside the reader.
                   className={`${compact && goalRequest?.section === 'conversations' ? 'ghost' : 'primary'} goals-action-btn goal-reader-chat`}
                   data-testid="managed-goal-open-main"
+                  disabled={readerJoin.busy} aria-busy={readerJoin.busy}
                   onClick={() => void openReaderChat()}
                 >
                   {t('loopx.home.chat')}
