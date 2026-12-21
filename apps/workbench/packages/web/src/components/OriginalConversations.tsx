@@ -116,7 +116,7 @@ type View =
   | { kind: 'loading' }
   | { kind: 'error'; status?: number }
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
-  | ({ kind: 'history'; imagesEnabled: boolean; steeringImages: boolean } & ManagerHistoryReconcileResult);
+  | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
 type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'> & {
   steered: SteeringUpdate[];
@@ -630,7 +630,7 @@ function AgentConversations({
             setView(prev => {
               const current = prev.kind === 'history' && result.historyPage ? prev : null;
               return {
-                kind: 'history', imagesEnabled: result.imagesEnabled, steeringImages: result.steeringImages,
+                kind: 'history', imagesEnabled: result.imagesEnabled, steering: result.steering,
                 ...reconcileManagerSnapshot({
                   existing: current?.messages ?? null, currentHistoryPage: current?.historyPage ?? null,
                   gap: current?.gap ?? null, expandedOlder: current?.expandedOlder ?? false,
@@ -1133,7 +1133,7 @@ function AgentConversations({
           blocked={controlBusy || !!activeTurn || refreshError} onRead={row => {
             handedOff.current = row;
             setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steeringImages: false } : prev);
+            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steering: undefined } : prev);
             select(row);
             setObserved(row);
             setControl(null);
@@ -1161,7 +1161,7 @@ function AgentConversations({
         target={currentRoute ?? selected}
         activeTurn={activeTurn}
         imagesEnabled={view.imagesEnabled}
-        steeringImages={view.steeringImages}
+        steering={view.steering}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionButton key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn} blocked={controlBusy || refreshError}

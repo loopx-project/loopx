@@ -1,17 +1,36 @@
+import { useEffect, useState, type ButtonHTMLAttributes } from 'react';
 import { t } from '../i18n';
-import type { ComposerSubmitMode } from './OriginalConversationComposer';
 import { IconChevron } from './icons';
 import { Popover } from './Popover';
 
-type Mode = Extract<ComposerSubmitMode, 'queue' | 'steer'>;
+type Mode = 'queue' | 'steer';
+export type ComposerSubmitMode = 'send' | Mode;
 const modes: Mode[] = ['queue', 'steer'];
 
 function hint(mode: Mode, primary: boolean) {
   return mode === 'queue' ? t('loopx.original.queueShortcutHint', primary) : t('loopx.original.steerShortcutHint', primary);
 }
 
-/** Selection changes Enter's action. Only the form submits. */
-export function SplitSendButton({ mode, canSteer, disabled, onModeChange }: {
+// A choice belongs to one eligible turn. Never carry it into a new session or turn.
+export function useTurnSendMode(turn: string | undefined) {
+  const [selected, setSelected] = useState<string>();
+  useEffect(() => { if (selected && selected !== turn) setSelected(undefined); }, [selected, turn]);
+  const mode: Mode = turn && selected === turn ? 'steer' : 'queue';
+  const alternate: Mode = turn && mode === 'queue' ? 'steer' : 'queue';
+  return {
+    mode, alternate,
+    canSteer: Boolean(turn),
+    onModeChange: (mode: Mode) => setSelected(mode === 'steer' ? turn : undefined),
+  };
+}
+
+type PrimaryEvents = Pick<ButtonHTMLAttributes<HTMLButtonElement>,
+  'onClick' | 'onPointerDown' | 'onPointerMove' | 'onPointerUp' | 'onPointerCancel'>;
+
+/** Selection changes Enter's action. Native chat keeps its touch handlers, forms submit normally. */
+export function SplitSendButton({ mode, canSteer, disabled, onModeChange, primaryEvents, disabledTitle }: {
+  primaryEvents?: PrimaryEvents;
+  disabledTitle?: string;
   mode: Mode;
   canSteer: boolean;
   disabled: boolean;
@@ -20,9 +39,9 @@ export function SplitSendButton({ mode, canSteer, disabled, onModeChange }: {
   const label = t('loopx.original.queue') + ' / ' + t('loopx.original.steer');
   const steer = canSteer && mode === 'steer';
   return <div className={`split-send${steer ? ' is-steer' : ''}`}>
-    <button type="submit" className="split-send-primary" disabled={disabled}
+    <button type={primaryEvents ? 'button' : 'submit'} className="split-send-primary" disabled={disabled} {...primaryEvents}
       aria-label={steer ? t('loopx.original.steer') : t('composer.queueSend')}
-      title={canSteer ? hint(mode, true) : undefined}>
+      title={disabledTitle ?? (canSteer ? hint(mode, true) : undefined)}>
       {steer ? t('loopx.original.steerShort') : t('loopx.original.queue')}
     </button>
     {canSteer && <Popover label={label} triggerLabel={label} triggerTitle={label}

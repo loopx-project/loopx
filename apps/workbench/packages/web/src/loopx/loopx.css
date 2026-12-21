@@ -1456,16 +1456,6 @@ button.goal-task-session { padding-inline: 7px; }
 .original-loop-permission:disabled { opacity: .85; }
 .original-composer-image { flex: none; width: 32px; height: 32px; border: 0; }
 .original-composer-actions { display: inline-flex; align-items: center; gap: 4px; flex: none; }
-.original-composer-swap {
-  flex: none; width: 28px; height: 28px; border: 1px solid transparent; border-radius: 999px;
-  font-size: 13px; color: var(--muted);
-}
-.original-composer-swap[aria-pressed="true"] {
-  color: var(--text); background: var(--hover); border-color: var(--border-strong);
-}
-.original-composer-secondary {
-  flex: none; min-height: 30px; padding: 4px 10px; border-radius: 999px; font-size: 13px; white-space: nowrap;
-}
 .original-composer-submit { flex: none; min-height: 34px; padding: 5px 13px; border-radius: 999px; white-space: nowrap; }
 .original-composer-submit:disabled { background: var(--hover); color: var(--muted); opacity: 1; }
 .original-composer-pill.is-drag-over { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 6%, var(--surface-2)); }

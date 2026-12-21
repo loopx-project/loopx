@@ -235,7 +235,8 @@ test('a manual turn does not repair a rejected continuation request', async ctx 
   assert.match(text(h.turn(1)), /Reading pages/);
   assert.match(text(h.turn(1)), /Reviewing links/);
   assert.ok(h.ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
-  assert.ok(h.ui.root.findByProps({ 'data-original-composer-steer': 'true' }));
+  assert.equal(h.ui.root.findAllByProps({ className: 'split-send-toggle' }).length, 0,
+    'an executor list cannot enable steering without a session capability');
   h.refused();
   await h.complete();
   assert.equal(h.ui.root.findAllByProps({ 'data-live-turn': 'run-1' }).length, 0);

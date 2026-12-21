@@ -5281,6 +5281,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           referenceOnMention={!loopComposer}
           voiceControls={voice.state.active ? <VoiceControls session={voice.state} onMute={voice.toggleMute} onStop={() => void voice.stop()} /> : undefined}
           running={voice.state.active || controller.turn ? false : running}
+          steeringTurn={selected && activeCaps?.steering === true && !isSelectedGoalMain && !selected.writing
+            && (!selected.coordination || selected.coordination.rootId === selected.id)
+            ? selected.runningSince ?? undefined : undefined}
           disabled={modeBusy || Boolean(controller.turn && !controller.canSend)}
           sendDisabled={activeCliMissing || (activeInstallDraft !== null && !activeAgentInfo?.available) || controller.discovering || controller.unavailable || (controller.turn ? !controller.canSend : !selected && ((!draftCwd && (!draftScratch || draftMain)) || modelPreferences.status !== 'ready'))}
           sendLabel={controller.turn ? () => t('loopx.controller.send') : undefined}

@@ -4040,8 +4040,6 @@ export const ja: Messages = {
   'loopx.original.queuePlaceholder': '次のターンに待機追加（⌘↩ で実行中に指示）…',
   'loopx.original.steerPrimaryPlaceholder': '実行中のターンに指示（⌘↩ で待機追加）…',
   'loopx.original.queuedSent': '次のターンに待機追加しました',
-  'loopx.original.swapToSteerFirst': '現在 Enter で待機・⌘↩ で指示（クリックで反転）',
-  'loopx.original.swapToDefault': '現在 Enter で指示・⌘↩ で待機（クリックで既定に戻す）',
   'loopx.original.queueShortcutHint': (primary: boolean) => primary ? '次のターンに待機追加 (Enter)' : '次のターンに待機追加 (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean) => primary ? '実行中のターンに指示 (Enter)' : '実行中のターンに指示 (⌘↩ / Ctrl+Enter)',
   'loopx.original.waitForImages': 'このターンが終了すると画像を送信できます。',

@@ -1008,10 +1008,15 @@ function tailMarker(snapshot: Record<string, unknown>): string | undefined {
   return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
 }
 
+export function sessionSteering(session: Record<string, unknown>) {
+  return session.steering === true ? { images: session.steering_images === true } : undefined;
+}
+
 /** A persisted request for the next turn can differ from the previous adapter observation. */
 function managerModelSettings(session: Record<string, unknown>) {
   const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
   const endpoint = text(session.executor_endpoint_id) || text(session.agent_id);
+  const steering = sessionSteering(session);
   const observed = { endpoint, model: text(session.agent_model_id), effort: text(session.agent_reasoning_effort) };
   const runtime = objectRow(session.manager_runtime);
   const runtimeProfile = session.goal_id === 'loopx-manager' && session.channel_id === 'manager' && runtime.status === 'ready'
@@ -1021,7 +1026,7 @@ function managerModelSettings(session: Record<string, unknown>) {
   return {
     selection: { endpoint, model, effort }, observed,
     ...(runtimeProfile && { runtimeProfile }),
-    ...(session.steering === true && { steering: { images: session.steering_images === true } }),
+    ...(steering && { steering }),
     supported: session.model_settings_supported === true,
     original: session.goal_id === 'loopx-manager' && session.channel_id !== 'manager',
   };
