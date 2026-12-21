@@ -330,3 +330,162 @@ def test_automatic_choice_keeps_leased_sibling_out_until_release(steward, tmp_pa
     result = done["response"]["native_loopx"]
     assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
     assert cli(runtime, "task-lease", "inspect", *target)["lease"]["idempotency_key"] == "managed-session.later"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_selected_wait_with_unknown_hook_effect_holds_only_that_choice(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities import turn_start
+    from loopx.capabilities.native_chat import managed_retry
+    from loopx.control_plane.turn_driver.loop_controller import ScheduledTurnCheck, scheduled_turn_followups
+    from test_native_steward_private import finish
+    from test_native_steward_turn_host import managed_fixture
+
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
+    })
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], owner["agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    chosen = guard["selected_todo"]["todo_id"]
+    (other,) = {task, sibling} - {chosen}
+    calls = _select_task(monkeypatch, chosen)
+    attach = turn_start.attach_turn_start_effects
+    known = {"local_private_state_mutated": True, "external_writes_performed": False}
+
+    def mixed(payload, dispatch):
+        attach(payload, {**dispatch, "registered_count": 2, "invoked_count": 2, "uncertain_local_effects": True,
+                         "results": [known, {**known, "local_private_state_mutated": None}]})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn_start, "attach_turn_start_effects", mixed)
+        first = continuation.advance_idle_session(service, actor)
+        done = finish(runtime, first)
+    run = done["response"]["native_loopx"]
+    assert run["agent_selection"]["todo_id"] == chosen
+    assert run["result_kind"] == "wait"
+    assert run["effects"]["state_written"] is True
+    dispatch = run["turn_start_capability_hook_dispatch"]
+    assert dispatch["uncertain_local_effects"] is True
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 61_000_000_000))
+    session = store.load_session(sid)
+    guard = continuation.check_continuation(service, actor, (), session=session)[1]
+    quota = ("quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", agent, "--context-delivery", "off")
+    native = cli(runtime, *quota, "--runtime-profile", "outer_controller", "--dry-run")
+    heartbeat = cli(runtime, *quota, "--runtime-profile", "codex_app_heartbeat", "--turn-instance-id", "next-wake")
+    proof = managed_retry.task_stop_observation(runtime, session, actor, done, run)
+
+    def check(**changes):
+        updated = {**run, "turn_start_capability_hook_dispatch": {**dispatch, **changes}}
+        return ScheduledTurnCheck(updated, stop_observation=proof)
+
+    # Keep the same closed journal and nomination. Selection alone can also explain a write.
+    checks = [
+        check(uncertain_local_effects=False, results=[known]),
+        check(uncertain_local_effects=False, results=[{**known, "local_private_state_mutated": False}]),
+        check(uncertain_local_effects=False),  # unknown row only
+        check(results=[known]),  # explicit uncertainty only
+        check(),
+    ]
+    # A hosted heartbeat is not the owner of an outer controller's retry.
+    assert scheduled_turn_followups(heartbeat, checks, actor=actor) == []
+    for decision in (guard, native):
+        assert decision["selected_todo"]["todo_id"] == chosen
+        assert scheduled_turn_followups(decision, checks, actor=actor) == (
+            [{"resume_todo_id": chosen}] * 2 + [{"exclude_todo_id": chosen}] * 3
+        )
+
+    second = continuation.advance_idle_session(service, actor)
+    assert second["loopx_request"]["todo_id"] == other
+    other_run = finish(runtime, second)["response"]["native_loopx"]
+    for result in (run, other_run):
+        assert result["status"] == "stopped" and result["quota_slot_spend_count"] == 0
+        assert result["receipt"]["commit_eligibility"]["writeback"] is False
+
+    # The first stop must survive displacement in the persisted chat history.
+    _, root = continuation.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    before = index.read_bytes() if index.exists() else b""
+    saved = capture.read_bytes()
+    for _ in range(2):
+        assert continuation.advance_idle_session(service, actor) is None
+    assert (index.read_bytes() if index.exists() else b"") == before
+    assert calls == ["readOnly", "workspaceWrite", "workspaceWrite"]
+    assert capture.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_unresolved_selected_launch_keeps_independent_work_available(steward, tmp_path, monkeypatch, provider):
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from test_native_steward_private import finish
+    from test_native_steward_turn_host import managed_fixture
+
+    service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider, candidate={
+        "result_kind": "wait", "classification": "observation",
+        "summary": "Waiting for a receipt.", "next_action": "Check for the receipt.",
+    })
+    store, runtime, *_ = steward
+    sid, agent = row["session_id"], owner["agent_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    calls = _select_task(monkeypatch, task)
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def refuse(adapter, prompt, sink, policy, **kwargs):
+        if policy["type"] == "readOnly":
+            return launch(adapter, prompt, sink, policy, **kwargs)
+        with adapter.session._launch_guard():
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", refuse)
+        first = finish(runtime, continuation.advance_idle_session(service, actor))
+    run = first["response"]["native_loopx"]
+    assert run["agent_selection"]["todo_id"] == task
+    assert run["journal_observation"]["recovery_decision"]["reason"] == "host_outcome_unknown"
+    assert run["error_code"] == "goal_authority_unavailable"
+    second = continuation.advance_idle_session(service, actor)
+    assert second and second["loopx_request"]["todo_id"] == sibling
+    assert finish(runtime, second)["response"]["native_loopx"]["status"] == "stopped"
+    before = capture.read_bytes()
+    assert continuation.advance_idle_session(service, actor) is None
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert capture.read_bytes() == before
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == run
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_committed_repair_does_not_exhaust_unselected_sibling(steward, tmp_path, monkeypatch, provider):
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(
+        steward, tmp_path, monkeypatch, provider, kind="repair_required",
+    )
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    sibling = _add_sibling(runtime, actor)
+    calls = _select_task(monkeypatch, sibling)
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    repair = first["response"]["native_loopx"]
+    assert repair["agent_selection"]["todo_id"] == sibling
+    assert repair["result_kind"] == "repair_required" and repair["status"] == "committed"
+    assert repair["quota_slot_spend_count"] == 1
+
+    second = continuation.advance_idle_session(service, actor)
+    assert second and second["loopx_request"]["todo_id"] == task
+    other = finish(runtime, second)["response"]["native_loopx"]
+    assert other["receipt"]["lineage"]["todo_id"] == task
+    assert other["receipt"]["turn_key"] != repair["receipt"]["turn_key"]
+    before = capture.read_bytes()
+    assert continuation.advance_idle_session(service, actor) is None
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == repair
+    assert calls == ["readOnly", "workspaceWrite", "workspaceWrite"]
+    assert capture.read_bytes() == before

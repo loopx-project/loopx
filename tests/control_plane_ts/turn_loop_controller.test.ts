@@ -477,6 +477,30 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     (controllerRequest({operation: "scheduled_followup", decision: choiceDecision, actor: identity,
       checks: [{execution, stop_observation: facts}]}).value as JsonObject).followups;
   assert.deepEqual(checkWait(proof), [{}]);
+  const recovery = {reason: "host_outcome_unknown", action: "blocked", reinvoke_host: false};
+  const interrupted = {...gap, effects: {...gap.effects, host_invoked: true}, journal_observation: {
+    scope: "original_turn", status: "observed", journal_consistent: true,
+    journal_status: "in_progress", recovery_decision: recovery,
+  }};
+  const live = {...proof, receipt: null, recovery, inspection: {...inspection, journal_status: "in_progress"}};
+  assert.deepEqual(checkWait(live, interrupted), [held]);
+  for (const mismatch of [{request_instance: "another"}, {receipt}, {identity: {}},
+    {inspection: {...live.inspection, owner_matches: false}}, {recovery: {...recovery, action: "continue"}}]) {
+    assert.deepEqual(checkWait({...live, ...mismatch}, interrupted), [{}]);
+  }
+  const repair = {...waiting, status: "committed", result_kind: "repair_required", receipt: {
+    ...receipt, status: "committed", result_kind: "repair_required", commit_eligibility: {writeback: true},
+  }};
+  assert.deepEqual(checkWait({}, repair), [held]);
+  assert.deepEqual(checkWait({}, {...repair, replayed: true}), [{}]);
+  assert.deepEqual(checkWait({}, {...repair, agent_selection: {...gap.agent_selection, todo_id: "other"}}), [{}]);
+  // Changing executors cannot clear an unresolved effect from the original selection.
+  const dispatch = {schema_version: "loopx_turn_start_capability_hook_dispatch_v1", phase: "turn_start",
+    results: [{local_private_state_mutated: true}]};
+  assert.deepEqual(checkWait(proof, {...waiting, turn_start_capability_hook_dispatch: dispatch}), [{}]);
+  assert.deepEqual(checkWait(proof, {...waiting, turn_start_capability_hook_dispatch: {
+    ...dispatch, uncertain_local_effects: true,
+  }}), [held]);
   const direct: JsonObject = {...waiting, effects: zero};
   delete direct.agent_selection;
   const stop = "2026-01-02T03:04:05Z", due = Date.parse(stop) + 180000;

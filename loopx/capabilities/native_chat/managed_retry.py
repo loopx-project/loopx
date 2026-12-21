@@ -988,13 +988,16 @@ def _journal_observation(
             journal, goal_id=goal, agent_id=actor["agent_id"], turn_key=key, retry_failed=review,
         )
         plan = journal["plan"]
-        facts = {"turn_key": key, "receipt": journal["receipt"],
+        receipt = journal.get("receipt") if "status" not in execution else journal["receipt"]
+        facts = {"turn_key": key, "receipt": receipt,
                  "identity": plan["transaction"]["settlement_plan"]["identity"],
                  "request_instance": turn["loopx_request"]["turn_instance_id"],
                  "inspection": {k: proof[k] for k in (
                      "schema_version", "journal_consistent", "replay_legal", "journal_status",
                      "turn_key_matches", "goal_matches", "owner_matches", "recorded_effects",
                  )}}
+        if "status" not in execution:
+            facts["recovery"] = proof["recovery_decision"]
         if execution.get("result_kind") == "wait" and isinstance(journal.get("host"), Mapping):
             facts["journal_host"] = journal["host"].get("kind")
         if watch or review:
@@ -1242,9 +1245,12 @@ def _selection_observation(
 ) -> Mapping[str, Any] | None:
     """Transport evidence for the old selector only. Never turn a gap into a successful Turn."""
     key, request = execution.get("resume_turn_key"), turn["loopx_request"]
-    if (execution.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}
-            or turn.get("_automatic_continuation") is not True or not isinstance(key, str) or not key
-            or turn.get("upstream_turn_id") or turn.get("delta_count") != 0 or not request.get("host")):
+    if (turn.get("_automatic_continuation") is not True or not isinstance(key, str) or not key
+            or not request.get("host")):
+        return None
+    if execution.get("journal_observation") != {"scope": "original_turn", "status": "unavailable"}:
+        return _journal_observation(controller, request["actor"], turn, execution)
+    if turn.get("upstream_turn_id") or turn.get("delta_count") != 0:
         return None
     _, root = native_goal_source(controller, request["actor"]["goal_id"])
     if root is None or not _settled_selection_events(
@@ -1289,7 +1295,7 @@ def held_choice_ids(
         if execution.get("status") == "stopped":
             proof = task_stop_observation(controller, session, owner, turn, execution)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
-        elif execution.get("status") == "failed":
+        elif execution.get("status") == "failed" or execution.get("result_kind") == "repair_required":
             stopped.append(ScheduledTurnCheck(execution))
         elif controller is not None and "status" not in execution:
             proof = _selection_observation(controller, session, turn, execution)
