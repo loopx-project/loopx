@@ -658,15 +658,15 @@ def collect_history(
     run_count = 0
     recent_limit = max(0, limit)
 
-    for current_goal_id in discover_goal_ids(
-        runtime_root, resolved_registry, normalized_goal_id,
-        include_runtime_goals=include_runtime_goals and activation_filter is None,
-    ):
+    # Keep full indexes and partially consumed merge iterators local to one
+    # Goal. Only selected evidence should survive into the next index read.
+    def collect_goal(current_goal_id: str) -> None:
+        nonlocal recent_runs, run_count, undated_run_count
         registry_member = current_goal_id in goal_meta
         meta = goal_meta.get(current_goal_id) or {}
         activation_state = goal_activation_state(meta) if registry_member else GoalActivationState.ACTIVE
         if activation_filter is not None and activation_state is not activation_filter:
-            continue
+            return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
         index_snapshot = load_index_snapshot(
             index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
@@ -675,13 +675,10 @@ def collect_history(
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
-        runs = [
-            run for _, run in sorted(
-                enumerate(index_snapshot.records),
-                key=lambda item: (*_chronology_key(item[1].get("generated_at")), item[0]),
-                reverse=True,
-            )
-        ]
+        # Reverse a stable sort so ties prefer later source positions.
+        # Keep the observer's snapshot in its original overlay order.
+        runs = sorted(index_snapshot.records, key=lambda run: _chronology_key(run.get("generated_at")))
+        runs.reverse()
         for run in runs:
             run["goal_id"] = str(run.get("goal_id") or current_goal_id)
         # Explicit history drill-down scopes the complete source before its
@@ -797,6 +794,12 @@ def collect_history(
                 if meta.get(field):
                     goal_record[field] = meta.get(field)
         goals.append(goal_record)
+
+    for current_goal_id in discover_goal_ids(
+        runtime_root, resolved_registry, normalized_goal_id,
+        include_runtime_goals=include_runtime_goals and activation_filter is None,
+    ):
+        collect_goal(current_goal_id)
 
     return {
         "ok": True,
