@@ -23,6 +23,17 @@ from .steward_monitor_turns import (
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
+    ref = _attempt_reference(path, turn)
+    if turn.get("_managed_wake_id"):
+        # A button press is an alias of the scheduled attempt, never another attempt.
+        if not ref:
+            ref = {"id": path.stem, "client": turn["client_turn_id"], "unselected": True,
+                   "start": parse_timestamp(turn["created_at"])}
+        ref["wake"] = turn["_managed_wake_id"]
+    return ref
+
+
+def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     # Keep identifiers and timestamps only. Latest receipts and live
     # decisions always come from their original owners.
     client = turn.get("client_turn_id")
@@ -35,16 +46,11 @@ def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     ref = {"id": path.stem, "client": client, "start": started}
     result = completed_native_execution(turn) or {}
     if turn.get("_automatic_continuation") is False:
-        # Advance can let the agent choose. Index the witnessed task for
-        # both stops and progress. The retry owner rechecks the full receipt.
+        # This is only a locator. A selected ID cannot prove progress.
         explicit = request.get("todo_id")
-        if explicit is None and (result.get("status") == "stopped" or (
-                result.get("status") == "committed" and result.get("result_kind") == "validated_progress")):
-            selection, receipt = result.get("agent_selection"), result.get("receipt")
-            lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
-            if (isinstance(selection, Mapping) and selection.get("host_invoked") is True
-                    and isinstance(lineage, Mapping) and selection.get("todo_id") == lineage.get("todo_id")):
-                explicit = selection.get("todo_id")
+        selection = result.get("agent_selection")
+        if explicit is None and isinstance(selection, Mapping):
+            explicit = selection.get("todo_id")
         return {**ref, "explicit": explicit} if isinstance(explicit, str) else {}
     choices = request.get("advancement_choices")
     if turn.get("_automatic_continuation") is not True:
@@ -99,6 +105,16 @@ def _references(store: Any, session: str) -> Iterable[dict[str, Any]]:
         ) if item)
 
 
+def wake_turn(store: Any, session: str, operation: str) -> dict[str, Any] | None:
+    for ref in _references(store, session):
+        if ref.get("wake") == operation:
+            turn = store.load_turn(session, ref["id"])
+            if not turn or turn.get("_managed_wake_id") != operation:
+                raise ValueError("accepted managed Turn is unavailable")
+            return turn
+    return None
+
+
 @dataclass
 class ManagedHistory:
     """Index automatic requests by the revision that was actually selected."""
@@ -106,6 +122,7 @@ class ManagedHistory:
     attempt_count: int = 0
     progress: dict[str, tuple[str, str, str, str, str] | None] = field(default_factory=dict)
     last_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
+    last_quota_ordinal: dict[str, tuple[int, str]] = field(default_factory=dict)
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
@@ -115,7 +132,11 @@ class ManagedHistory:
     def observe_attempt(self, client: str, progress: tuple[str, str, str, str, str] | None) -> None:
         self.attempt_count += 1
         self.progress[client] = None if client in self.progress else progress
-        base, marker, _ = client.removeprefix("managed.").partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
+        attempt = client.removeprefix("managed.")
+        slot, retry, ordinal = attempt.rpartition(ADVANCEMENT_QUOTA_RETRY_PREFIX)
+        if retry and is_advancement_attempt_suffix(retry + ordinal):
+            self.last_quota_ordinal[slot] = max(self.last_quota_ordinal.get(slot, (0, "")), (len(ordinal), ordinal))
+        base, marker, _ = attempt.partition(ADVANCEMENT_PROGRESS_STEP_PREFIX)
         operation = advancement_operation(client, base) if marker else None
         if operation:
             # Canonical decimal strings sort by length then digits. Never use
@@ -127,27 +148,25 @@ class ManagedHistory:
         digits = str(step)
         return self.last_ordinal.get(base, (0, "")) > (len(digits), digits)
 
+    def has_later_quota_retry(self, slot: str, attempt: str) -> bool:
+        """Numbered retries follow every admission and precommit attempt of this slot."""
+        prefix = slot + ADVANCEMENT_QUOTA_RETRY_PREFIX
+        digits = attempt[len(prefix):] if attempt.startswith(prefix) else ""
+        return self.last_quota_ordinal.get(slot, (0, "")) > (len(digits), digits)
+
+    def unretried_progress(self, operation: str) -> tuple[str, str, str, str, str] | None:
+        if operation in self.last_quota_ordinal:
+            return None
+        return self.progress.get("managed." + operation)
+
     def missing_attempt_is_gap(self, base: str, step: int, candidate: str) -> bool:
         """A later slot or an existing retry rules out a fresh dispatch."""
         if self.has_later_attempt(base, step):
             return True
         if any("managed." + candidate + suffix in self.progress for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES):
             return True
-        slot_prefix = "managed." + candidate + ADVANCEMENT_QUOTA_RETRY_PREFIX
-        if any(client.startswith(slot_prefix) and is_advancement_attempt_suffix(client[len("managed." + candidate):])
-               for client in self.progress):
-            return True
-        if ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
-            slot, _, ordinal_text = candidate.rpartition(ADVANCEMENT_QUOTA_RETRY_PREFIX)
-            if ordinal_text.isascii() and ordinal_text.isdecimal() and not ordinal_text.startswith("0"):
-                target_ord = int(ordinal_text)
-                quota_prefix = "managed." + slot + ADVANCEMENT_QUOTA_RETRY_PREFIX
-                for client in self.progress:
-                    if client.startswith(quota_prefix):
-                        other = client[len(quota_prefix):]
-                        if other.isascii() and other.isdecimal() and not other.startswith("0") and int(other) >= target_ord:
-                            return True
-        return False
+        slot = base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "")
+        return self.has_later_quota_retry(slot, candidate)
 
     def prior_progress(
         self, actor: Mapping[str, Any], base: str, todo_ids: set[str],
@@ -161,7 +180,7 @@ class ManagedHistory:
         prefix: dict[int, tuple[str, str]] = {}
         for step in range(len(self.progress)):
             operation = base + (f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{step}" if step else "")
-            item = self.progress.get("managed." + operation)
+            item = self.unretried_progress(operation)
             if not item:
                 break
             goal, agent, todo, turn, effect = item

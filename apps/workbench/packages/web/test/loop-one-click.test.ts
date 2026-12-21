@@ -56,8 +56,10 @@ function core(draft: (input: unknown) => Promise<GoalDraftResult> | GoalDraftRes
     if (url.endsWith('/api/loopx/goal-draft')) return Response.json(await draft(body));
     if (url.endsWith('/launch/preview')) {
       return Response.json({
+        ...body,
         executionOwner: body?.executionOwner ?? 'core_turn',
-        ...(body?.continueGoal === false ? { continueGoal: false } : {}),
+        goalId: 'goal-test',
+        goalAgent: body?.unrestrictedExecutor ?? body?.agent,
         proposalId: `proposal-${String(body?.objective).length}`,
         title: `Title: ${String(body?.title)}`,
       });
@@ -322,6 +324,75 @@ test('a Goal from the composer is reviewed and confirmed at once, with the agent
   assert.deepEqual((media.calls[2]!.body?.stagedUploads as { videos?: string[] })?.videos, ['staged-media-1']);
 });
 
+test('OAR composer launches preview and apply with the selected executor/model/effort and reuses only an unchanged review', async context => {
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', h.fetch_);
+  const launch = { ...composer, permission: 'full_access' as const, unrestrictedExecutor: 'agy-cli' };
+  const request = { token: 'test-token', launch, model: 'model-oar', effort: 'high' } as const;
+  const first = await createGoalFromComposer(request);
+  const previews = () => h.calls.filter(call => call.url.endsWith('/launch/preview'));
+  const applies = () => h.calls.filter(call => call.url.endsWith('/launch/apply'));
+  assert.equal(first.attempt.goalId, 'goal-test');
+  assert.equal(previews().length, 1);
+  assert.equal(previews()[0]!.body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(previews()[0]!.body?.model, 'model-oar');
+  assert.equal(previews()[0]!.body?.effort, 'high');
+  assert.equal(applies()[0]!.body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(applies()[0]!.body?.model, 'model-oar');
+  assert.equal(applies()[0]!.body?.effort, 'high');
+
+  await createGoalFromComposer({ ...request, retry: first.attempt });
+  assert.equal(previews().length, 1, 'same executor/model/effort confirms the kept proposal');
+  assert.equal(applies().length, 2);
+
+  const changed: Array<{ launch?: typeof launch; model?: string | null; effort?: string | null; expectedExecutor: string; expectedModel: string | null; expectedEffort: string | null }> = [
+    { launch: { ...launch, unrestrictedExecutor: 'other-cli' }, expectedExecutor: 'other-cli', expectedModel: 'model-oar', expectedEffort: 'high' },
+    { model: 'model-other', expectedExecutor: 'agy-cli', expectedModel: 'model-other', expectedEffort: 'high' },
+    { effort: 'low', expectedExecutor: 'agy-cli', expectedModel: 'model-oar', expectedEffort: 'low' },
+    { model: null, effort: null, expectedExecutor: 'agy-cli', expectedModel: null, expectedEffort: null },
+  ];
+  for (const change of changed) {
+    await createGoalFromComposer({
+      token: request.token,
+      launch: change.launch ?? launch,
+      model: change.model !== undefined ? change.model : request.model,
+      effort: change.effort !== undefined ? change.effort : request.effort,
+      retry: first.attempt,
+    });
+    const preview = previews().at(-1)!;
+    assert.equal(preview.body?.unrestrictedExecutor, change.expectedExecutor);
+    assert.equal(preview.body?.model, change.expectedModel);
+    assert.equal(preview.body?.effort, change.expectedEffort);
+  }
+  assert.equal(previews().length, 1 + changed.length, 'every OAR identity/model/effort edit starts a fresh review');
+});
+
+test('OAR composer rejects a different applied Goal and keeps the reviewed proposal for a safe retry', async context => {
+  const h = core(() => modelReply());
+  let applies = 0;
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    if (String(input).endsWith('/launch/apply') && ++applies === 1) {
+      return Response.json({ threadId: 'thread-test', goalId: 'goal-other' });
+    }
+    return h.fetch_(input as never, init);
+  });
+  const request = {
+    token: 'test-token',
+    launch: { ...composer, permission: 'full_access' as const, unrestrictedExecutor: 'agy-cli', model: 'model-oar', effort: 'high' },
+  };
+  const failure = await createGoalFromComposer(request).catch((error: unknown) => error);
+  assert.ok(failure instanceof OneClickError);
+  assert.equal(failure.code, 'managed_launch_unconfirmed');
+  assert.equal(failure.message, t('loopx.goal.checkManagedLaunch'));
+  assert.equal(failure.attempt?.goalId, 'goal-test');
+  assert.equal(h.calls.filter(call => call.url.endsWith('/launch/preview')).length, 1);
+
+  const retried = await createGoalFromComposer({ ...request, retry: failure.attempt });
+  assert.equal(retried.done.goalId, 'goal-test');
+  assert.equal(h.calls.filter(call => call.url.endsWith('/launch/preview')).length, 1, 'the retry confirms the same review');
+  assert.equal(applies, 2);
+});
+
 test('a LAN upload works with getRandomValues alone and waits for an accepted preview', async ctx => {
   const saved = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
   const getRandomValues = crypto.getRandomValues.bind(crypto);
@@ -464,7 +535,7 @@ test('all composer and capability launches stay on Core managed_runtime across l
   assert.equal(await uploadLaunchFiles('tok', []), undefined);
 });
 
-test('LoopStarters routes all starters and discovery candidates to GoalConfirm when reviewedLaunch is active, and runs 100% managed_runtime one-click otherwise', async context => {
+test('LoopStarters one-clicks reviewedLaunch OAR for writable choices and keeps read-only or pencil customization', async context => {
   const React = await import('react');
   const { act, create } = await import('react-test-renderer');
   const { LoopStarters } = await import('../src/components/LoopStarters');
@@ -475,7 +546,7 @@ test('LoopStarters routes all starters and discovery candidates to GoalConfirm w
   const h = core(() => modelReply());
   context.mock.method(globalThis, 'fetch', h.fetch_);
   const status = {
-    id: 'scan-1', state: 'ready' as const, cwd: '/home/me/work', steps: [],
+    id: 'scan-1', state: 'ready' as const, cwd: '/workspace/example', steps: [],
     candidates: [readOnlyRow, writableRow, longCandidate],
   };
   const api = {
@@ -489,10 +560,11 @@ test('LoopStarters routes all starters and discovery candidates to GoalConfirm w
   const created: Array<Record<string, unknown>> = [];
   const reviewedLaunch = { executorId: 'agy-cli' };
   const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  const settle = async () => { await new Promise<void>(resolve => setTimeout(resolve, 10)); await flush(); };
   const renderStarters = (props: Partial<React.ComponentProps<typeof LoopStarters>> = {}) => React.createElement(LoopStarters, {
-    api, cwd: '/home/me/work', token: 'test-token', agent: 'agy', model: null, effort: null,
-    reviewedLaunch,
-    permissionFor: prefill => prefill.initialPermission ?? 'full_access',
+    api, cwd: '/workspace/example', token: 'test-token', agent: 'agy', model: null, effort: null,
+    reviewedLaunch, selectedPermission: 'full_access',
+    permissionFor: () => 'full_access' as const,
     onCreated: item => { created.push(item as unknown as Record<string, unknown>); },
     onCustomize: prefill => { customized.push(prefill as unknown as Record<string, unknown>); },
     ...props,
@@ -502,37 +574,112 @@ test('LoopStarters routes all starters and discovery candidates to GoalConfirm w
   context.after(() => act(() => ui.unmount()));
   await act(async () => { ui.root.findByProps({ className: 'loop-starter-card loop-starter-discover' }).props.onClick(); await flush(); });
   const createBtns = () => ui.root.findAllByProps({ className: 'loop-discovery-create' });
+  const templateCard = () => ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
+  const tuneButton = () => ui.root.findAllByProps({ className: 'loop-starter-tune' })[0]!;
+  const click = async (node: { props: any }) => {
+    await act(async () => { node.props.onClick(); await settle(); });
+  };
   assert.equal(createBtns().length, 3);
 
-  // 1. Under reviewedLaunch (unsandboxed OAR), both discovery candidates and starter templates route to GoalConfirm for explicit disclosure.
-  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
+  // Available reviewedLaunch OAR uses preview -> apply directly for both discovery candidates and templates.
+  await click(createBtns()[1]!);
+  assert.equal(customized.length, 0, 'a writable OAR candidate does not open GoalConfirm');
+  assert.equal(created.length, 1);
+  const oarPreview = h.calls.find(call => call.url.endsWith('/launch/preview'));
+  assert.equal(oarPreview?.body?.unrestrictedExecutor, 'agy-cli');
+  assert.equal(oarPreview?.body?.permission, 'full_access');
+  assert.equal(oarPreview?.body?.model, null);
+  assert.equal(oarPreview?.body?.effort, null);
+  const oarApply = h.calls.find(call => call.url.endsWith('/launch/apply'));
+  assert.equal(oarApply?.body?.unrestrictedExecutor, 'agy-cli');
+
+  await click(templateCard());
+  assert.equal(customized.length, 0, 'a writable OAR template does not open GoalConfirm');
+  assert.equal(created.length, 2);
+
+  // The explicit pencil remains the customize entry even for a writable OAR choice.
+  const callsBeforePencil = h.calls.length;
+  await click(tuneButton());
   assert.equal(customized.length, 1);
-  assert.equal(customized[0]!.text, readOnlyRow.objective);
-  assert.equal(customized[0]!.initialPermission, 'full_access');
+  assert.equal(h.calls.length, callsBeforePencil, 'customizing does not launch');
 
-  await act(async () => { createBtns()[1]!.props.onClick(); await flush(); });
-  assert.equal(customized.length, 2);
-
-  const templateCard = ui.root.findAllByProps({ className: 'loop-starter-card' })[0]!;
-  await act(async () => { templateCard.props.onClick(); await flush(); });
+  // Read-only intent still opens the full dialog for both creation surfaces.
+  const callsBeforeReadOnly = h.calls.length;
+  await act(async () => { ui.update(renderStarters({ permissionFor: () => 'read_only' as const })); await flush(); });
+  await click(createBtns()[0]!);
+  await click(templateCard());
   assert.equal(customized.length, 3);
-  assert.equal(h.calls.length, 0, 'unsandboxed OAR never launches without GoalConfirm disclosure');
+  assert.equal(customized[1]!.initialPermission, 'read_only');
+  assert.equal(customized[2]!.initialPermission, 'read_only');
+  assert.equal(h.calls.length, callsBeforeReadOnly);
 
-  assert.equal(customized[2]!.initialPermission, 'full_access');
-  // A restored grant must go to explicit selection even when the host supports one-click launch.
-  await act(async () => { ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined,
-    permissionFor: () => 'read_only' })); await flush(); });
-  await act(async () => { createBtns()[0]!.props.onClick(); await flush(); });
-  await act(async () => { templateCard.props.onClick(); await flush(); });
+  // A card or saved permission cannot silently opt into an unrestricted executor.
+  await act(async () => { ui.update(renderStarters({ selectedPermission: undefined })); await flush(); });
+  await click(templateCard());
+  assert.equal(customized.length, 4);
+  assert.equal(h.calls.length, callsBeforeReadOnly);
+  await act(async () => { ui.update(renderStarters({ permissionFor: () => 'workspace_auto' })); await flush(); });
+  await click(templateCard());
   assert.equal(customized.length, 5);
-  assert.equal(h.calls.length, 0);
+  assert.equal(h.calls.length, callsBeforeReadOnly);
 
   // A writable Codex choice still supports long one-click launches.
-  await act(async () => { ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined })); await flush(); });
-  await act(async () => { createBtns()[2]!.props.onClick(); await flush(); });
-  assert.equal(created.length, 1);
-  assert.equal(h.calls[0]?.body?.executionOwner, 'core_turn');
-  assert.equal((h.calls[0]?.body?.objective as string).length, 1800);
+  await act(async () => {
+    ui.update(renderStarters({ agent: 'codex', reviewedLaunch: undefined, permissionFor: () => 'full_access' as const }));
+    await flush();
+  });
+  await click(createBtns()[2]!);
+  assert.equal(created.length, 3);
+  const codexPreview = h.calls.filter(call => call.url.endsWith('/launch/preview')).at(-1);
+  assert.equal(codexPreview?.body?.unrestrictedExecutor, undefined);
+  assert.equal((codexPreview?.body?.objective as string).length, 1800);
+});
+
+test('LoopStarters falls back to customization when the OAR workspace is not granted', async context => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { LoopStarters } = await import('../src/components/LoopStarters');
+  Object.assign(globalThis, { React });
+  const h = core(() => modelReply());
+  context.mock.method(globalThis, 'fetch', async (input: unknown, init?: RequestInit) => {
+    if (String(input).endsWith('/launch/preview')) {
+      return Response.json({ error: 'Grant this workspace before launching', code: 'workspace_not_granted' }, { status: 403 });
+    }
+    return h.fetch_(input as never, init);
+  });
+  const status = { id: 'scan-ws', state: 'ready' as const, cwd: '/workspace/example', steps: [], candidates: [candidate] };
+  const api = {
+    ...h.api, demo: false,
+    loopDiscovery: async () => status,
+    discoverLoops: async () => status,
+    dismissLoopCandidate: async (id: string) => ({ ok: true as const, dismissed: id }),
+  } as unknown as Api;
+  const customized: Array<Record<string, unknown>> = [];
+  let created = 0;
+  const flush = () => new Promise<void>(resolve => setImmediate(resolve));
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(LoopStarters, {
+      api, cwd: '/workspace/example', token: 'test-token', agent: 'agy', model: 'chosen', effort: 'high',
+      reviewedLaunch: { executorId: 'agy-cli' }, selectedPermission: 'full_access',
+      permissionFor: () => 'full_access' as const,
+      onCreated: () => { created++; },
+      onCustomize: prefill => { customized.push(prefill as unknown as Record<string, unknown>); },
+    }));
+    await flush();
+  });
+  context.after(() => act(() => ui.unmount()));
+  await act(async () => { ui.root.findByProps({ className: 'loop-starter-card loop-starter-discover' }).props.onClick(); await flush(); });
+  await act(async () => {
+    ui.root.findAllByProps({ className: 'loop-discovery-create' })[0]!.props.onClick();
+    await new Promise<void>(resolve => setTimeout(resolve, 10));
+    await flush();
+  });
+  assert.equal(created, 0);
+  assert.equal(customized.length, 1);
+  assert.equal(customized[0]!.text, candidate.objective);
+  assert.equal(customized[0]!.initialPermission, 'full_access');
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0, 'the grant fallback opens the dialog instead of showing a creation error');
 });
 
 test('an old daemon that ignores the managed destination cannot confirm a local Turn', async context => {

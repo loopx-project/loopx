@@ -3004,6 +3004,19 @@ html.list-open body {
   flex: none;
 }
 
+/* The context ring stays immediately left of send in the collapsed phone pill
+   instead of joining the leading mention control's order:-1 group. Tapping it
+   opens the portaled card without flipping the box out of its one-line shape. */
+.composer-box.collapsed .composer-bar > .pop:has(> .usage-trigger) {
+  order: 0;
+  flex: none;
+}
+
+.composer-box.collapsed .usage-trigger {
+  width: 32px;
+  height: 40px;
+}
+
 .spacer {
   flex: 1;
 }
@@ -4042,37 +4055,13 @@ a.pop-item {
 .attached-tools .ghost { padding-inline: 7px; font-size: 12px; }
 .managed-route { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 14px; min-width: 0; overflow-wrap: anywhere; }
 .managed-route + button { flex-shrink: 0; white-space: nowrap; }
-.managed-session-tools {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 2px 12px;
-  box-shadow: 0 -16px var(--bg);
+.attached-tools.managed-session-tools {
   max-block-size: 42dvh;
   overflow-y: auto;
-  container-type: inline-size;
-}
-.managed-session-tools .original-managed-bar {
-  grid-column: 1 / -1;
-  gap: 4px;
-  padding: 0;
-  margin: 0;
-  border: 0;
-  color: var(--text);
-  overflow-wrap: anywhere;
-}
-.managed-session-tools > .ghost,
-.managed-session-tools .original-managed-actions > button { min-inline-size: 5.5em; }
-.managed-session-tools .original-managed-actions { gap: 4px 16px; }
-.managed-session-tools .original-managed-actions > button { margin-inline-start: auto; }
-.managed-session-tools .original-route-tag { max-width: 100%; }
-.managed-session-tools .original-route-tags { flex-basis: 100%; }
-.managed-session-tools .original-continuation-note { flex: 1 1 15rem; min-width: 0; }
-.managed-session-tools .goal-failure { margin: 0; }
-@container (max-width: 35rem) {
-  .managed-session-tools .original-continuation-note { order: 1; flex-basis: 100%; }
+  padding-block: 4px;
 }
 @media (max-height: 390px) {
-  .managed-session-tools { position: static; max-block-size: none; }
+  .attached-tools.managed-session-tools { position: static; max-block-size: none; }
 }
 .attached-history .row .ghost { align-self: flex-start; margin-top: 8px; }
 .attached-history .row.user .ghost { align-self: flex-end; }
@@ -4107,6 +4096,8 @@ a.pop-item {
   font-size: 13px; line-height: 1.5; overflow-wrap: anywhere;
 }
 .handoff-origin strong { font-size: 14px; font-weight: 550; color: var(--text); }
+.handoff-tasks { flex-basis: 100%; color: var(--text); }
+.handoff-tasks button { color: inherit; text-decoration: underline; text-underline-offset: 3px; }
 .handoff-options { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 14px; padding: 5px 0; font-size: 14px; }
 .handoff-options > span { flex-basis: 5.6em; color: var(--muted); }
 .handoff-options > div {
@@ -6489,37 +6480,6 @@ div.file-card:hover { background: var(--surface); }
   padding: 0;
 }
 
-.tool-btn.icon-only.composer-swap {
-  flex: none;
-  width: 28px;
-  min-height: 28px;
-  height: 28px;
-  border: 1px solid transparent;
-  font-size: 13px;
-}
-
-.tool-btn.icon-only.composer-swap[aria-pressed='true'] {
-  background: var(--hover);
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
-.tool-btn.composer-secondary-send {
-  flex: none;
-  min-height: 30px;
-  height: 30px;
-  padding: 0 9px;
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
-  font-size: 12.5px;
-}
-
-.tool-btn.composer-secondary-send:disabled {
-  opacity: 0.45;
-  cursor: default;
-}
-
 .tool-btn.blocked {
   opacity: 0.4;
 }
@@ -6586,7 +6546,7 @@ div.file-card:hover { background: var(--surface); }
 .composer-add-menu .pop-item-hint { overflow-wrap: anywhere; }
 .composer-add-menu .pop-item-label { overflow-wrap: anywhere; }
 .composer-add-menu .pop-search { flex: none; }
-.composer-menu-list { min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
+.composer-menu-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .composer-menu-heading { display: flex; align-items: center; flex: none; gap: 8px; min-height: 38px; color: var(--text); font-size: 14px; }
 .composer-menu-footer { display: flex; align-items: center; justify-content: space-between; flex: none; min-height: 42px; padding: 8px 12px; border: 0; border-top: 1px solid var(--border); background: transparent; color: var(--muted); text-align: left; font: inherit; font-size: 13px; }
 .composer-menu-footer:hover { background: var(--hover); color: var(--text); }
@@ -11066,6 +11026,12 @@ div.file-card:hover { background: var(--surface); }
   outline-offset: 5px;
 }
 
+.effort-slider.is-disabled {
+  opacity: .55;
+  cursor: default;
+  pointer-events: none;
+}
+
 .effort-fill {
   position: absolute;
   inset: 0 auto 0 0;
@@ -11136,8 +11102,6 @@ div.file-card:hover { background: var(--surface); }
 @media (max-width: 640px) {
   .composer-bar { gap: 2px; }
   .composer-bar .send-btn { margin-left: 0; }
-  .composer-bar .composer-swap { width: 26px; min-height: 26px; height: 26px; font-size: 12px; }
-  .composer-bar .composer-secondary-send { min-height: 26px; height: 26px; padding: 0 6px; font-size: 12px; }
   .composer-bar > .pop:has(> .usage) { flex: none; }
   .composer-bar .usage { width: 32px; }
   .composer-bar .plan-pill { justify-content: center; width: 32px; padding: 0; }
@@ -11151,13 +11115,6 @@ div.file-card:hover { background: var(--surface); }
   .effort-thumb { width: 30px; height: 30px; }
   .effort-rail { inset-inline: 19px; }
   .effort-fill { width: calc(38px + (100% - 38px) * var(--effort-fraction, 0)); }
-}
-
-@media (max-width: 380px) {
-  .composer-bar .composer-swap,
-  .composer-bar .composer-secondary-send {
-    display: none;
-  }
 }
 
 /* A handover keeps its conversations independent, with one expandable sidebar entry. */
@@ -11758,7 +11715,6 @@ div.file-card:hover { background: var(--surface); }
 
 .sched-list { display: flex; flex-direction: column; gap: 10px; margin: 0; padding: 0; list-style: none; }
 .sched-card { display: flex; align-items: center; gap: 6px; padding: 10px 8px 10px 2px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow-card); }
-.sched-card.off .sched-open { opacity: 0.55; }
 .sched-main { flex: 1; min-width: 0; }
 .sched-open { display: flex; flex-direction: column; gap: 3px; width: 100%; padding: 8px 10px; border: 0; background: none; font: inherit; text-align: left; border-radius: var(--radius-sm); cursor: pointer; }
 .sched-open:hover { background: var(--hover); }
@@ -11766,7 +11722,8 @@ div.file-card:hover { background: var(--surface); }
 .sched-freq { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; color: var(--muted); }
 .sched-freq .agent-mark { flex: none; color: var(--muted); }
 .sched-agent-name { flex: none; }
-.sched-meta { font-size: 12px; color: var(--faint); }
+.sched-meta { font-size: 12px; color: var(--text); text-wrap: balance; word-break: keep-all; overflow-wrap: anywhere; }
+.sched-main > .link { min-height: 44px; padding: 8px 10px; }
 .sched-problem { font-size: 12px; color: var(--warn); }
 .sched-side { display: flex; align-items: center; gap: 6px; padding-right: 6px; flex: none; }
 
@@ -11830,7 +11787,6 @@ div.file-card:hover { background: var(--surface); }
   .sched-page { padding: 20px 14px 48px; }
   .sched-head { flex-direction: column; }
   .sched-card { padding: 8px 6px 8px 0; }
-  .sched-meta { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 }
 
 /* Usage and runtime diagnostics are a document-style page, not a floating panel. */
@@ -15461,7 +15417,8 @@ button.pet-summon:hover { background: var(--surface-2); color: var(--text); }
 .app:has(.settings-page) .shell > :is(.sidebar, .sidebar-resize-handle) { display: none; }
 .app:has(.settings-page) .shell > .main { transform: none; visibility: visible; }
 body:has(.settings-page, .action-sheet) .pet { display: none; }
-.settings-page { display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; overflow: hidden; background: var(--bg); }
+/* Settings replaces the workspace title bar, so start below the window controls. */
+.settings-page { display: flex; flex: 1; flex-direction: column; min-height: 0; height: 100%; padding-top: var(--titlebar-row, 0px); overflow: hidden; background: var(--bg); }
 .settings-topbar { display: flex; align-items: center; gap: 16px; flex: none; min-height: 72px; padding: 12px 28px; }
 .settings-topbar h1 { margin: 0; font-size: 20px; font-weight: 600; outline: none; }
 .settings-topbar > .icon-btn { width: 40px; height: 40px; flex: none; }
@@ -15663,7 +15620,7 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 .sched-index .sched-sub { display: none; }
 .sched-index .sched-head > button { margin-top: 16px; }
 .sched-filters { display: flex; gap: 4px; margin: 8px 0 22px; }
-.sched-filters button { flex: 1; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
+.sched-filters button { flex: 1 1 auto; padding: 9px 10px; border: 0; border-radius: var(--radius-pill); background: transparent; color: var(--muted); font-size: 13px; }
 .sched-filters button[aria-pressed='true'] { background: var(--active); color: var(--text); }
 .sched-layout .sched-card { flex-wrap: wrap; padding: 12px; margin-bottom: 10px; border-radius: var(--radius-lg); background: var(--surface); }
 .sched-layout .sched-card.selected { border-color: var(--border-strong); background: var(--active); }
@@ -16296,17 +16253,30 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
   gap: 10px;
   padding: 64px 20px 32px;
+  overflow-y: auto;
+  justify-content: safe center;
 }
-.steward-chat-failure p { margin: 0; font-size: 13px; color: var(--muted); text-align: center; }
+.steward-chat-failure p { max-width: 48em; overflow-wrap: anywhere; margin: 0; font-size: 14px; text-align: center; }
 .steward-chat-failure-actions {
   display: flex;
   flex-wrap: wrap;
   justify-content: center;
   gap: 8px;
 }
+
+.steward-chat-failure-actions button { overflow-wrap: anywhere; }
+.steward-unavailable {
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.steward-unavailable summary { cursor: pointer; text-align: center; }
+.steward-unavailable[open] summary { margin-bottom: 8px; }
+.steward-unavailable .steward-agent-state { display: block; }
 
 /* The greeting an empty conversation opens on: calm title and quiet prompt pills. */
 .steward-greeting {
@@ -16477,3 +16447,151 @@ body:has(.menu-float) .pop-panel.overview-dock { opacity: 0; pointer-events: non
 
 .loopx-group:has(.goal-details) .loopx-group-name,
 .overview-goal:has(.goal-details) .overview-goal-title { white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
+
+/* Floating hover/focus tooltip for icon-only controls across bars, rails and drawers. */
+.icon-tooltip {
+  position: fixed;
+  z-index: 90;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 5px 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  box-shadow: var(--shadow-card);
+  color: var(--text);
+  font-size: 12px;
+  font-weight: 450;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  user-select: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .icon-tooltip {
+    animation: icon-tooltip-in 110ms ease-out;
+  }
+}
+
+@keyframes icon-tooltip-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+/* ---------- Managed conversation permission shield ---------- */
+.composer-bar .composer-permission,
+.original-composer-pill .composer-permission {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  border-radius: 999px;
+}
+
+.original-composer-pill > .pop:has(> .composer-permission) { flex: none; }
+.composer-bar > .pop:has(> .composer-permission) { flex: none; }
+
+.permission-shield-panel {
+  width: min(308px, calc(100vw - 24px));
+  min-width: 260px;
+  padding: 8px;
+}
+
+.permission-shield-card {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.permission-shield-card > .pop-title {
+  padding: 6px 10px 4px;
+}
+
+.permission-mode-item {
+  align-items: center;
+}
+
+.permission-mode-item .pop-item-icon {
+  margin-top: 0;
+}
+
+.permission-mode-item.is-pending {
+  background: color-mix(in srgb, var(--warn) 10%, transparent);
+}
+
+.permission-shield-note {
+  margin: 4px 10px 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.permission-shield-hint {
+  margin: 2px 10px 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.permission-shield-alert {
+  margin: 4px 10px 6px;
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.permission-full-confirm {
+  margin: 6px 4px 4px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border: 1px solid color-mix(in srgb, var(--warn) 32%, var(--border));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
+}
+
+.permission-full-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  margin: 0;
+  color: var(--text);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.permission-full-note svg {
+  flex: none;
+  margin-top: 1px;
+  color: var(--warn);
+}
+
+.permission-full-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.permission-full-actions .ghost {
+  min-height: 32px;
+  padding: 4px 12px;
+}
+
+.permission-full-allow {
+  min-height: 32px;
+  padding: 4px 14px;
+  border-radius: 999px;
+  background: var(--danger);
+  border-color: var(--danger);
+  color: var(--on-color, #fff);
+}
+
+.permission-full-allow:hover:not(:disabled) { opacity: .9; }
+
+@media (max-width: 640px) {
+  .permission-shield-panel { width: min(320px, calc(100vw - 24px)); }
+  .composer-bar .composer-permission,
+  .original-composer-pill .composer-permission { width: 32px; height: 32px; min-height: 32px; }
+}

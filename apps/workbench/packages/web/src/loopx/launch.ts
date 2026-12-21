@@ -169,6 +169,153 @@ export function attachedSlice(token: string, threadId: string, event: number, of
 const handoffPath = (threadId: string) => `/api/loopx/agent-handoff/${encodeURIComponent(threadId)}`;
 export const previewAgentHandoff = (token: string, threadId: string, signal: AbortSignal) =>
   call<AgentHandoffPreview>(token, handoffPath(threadId), undefined, signal);
+
+export type HandoffTaskSource = Pick<AgentHandoffPreview, 'goalId' | 'agentId'> & (
+  { threadId: string; revision: string } | { sessionId: string; instance: string | null; updatedAt: string | null }
+);
+
+interface ClaimRead {
+  ok: boolean; goal_id: string; agent_id: string; goal_instance_id: string | null;
+  provider_revision: string;
+  preview: null | {
+    goal_id: string; agent_id: string; provider_revision: string; claimed_by: string; todo_id: string;
+    note_state: 'current' | 'stale' | 'missing'; failed_attempt_count: number | null;
+    can_adopt: boolean; execution_authority: { allowed: boolean } | null; next_action: string;
+    source_session_matches: boolean | null;
+    recorded_outputs?: { ready: boolean; count: number };
+  };
+}
+
+type ManagedSource = Extract<HandoffTaskSource, { sessionId: string }>;
+
+function managedTaskPath(source: ManagedSource, selection?: Record<string, string>) {
+  return '/api/loopx/api/chat/todo/handoff?' + new URLSearchParams({ goal_id: source.goalId,
+    agent_id: source.agentId, goal_instance_id: source.instance ?? '', session_id: source.sessionId,
+    if_session_updated_at: source.updatedAt ?? '', ...selection });
+}
+
+function checkSource(data: Omit<ClaimRead, 'preview'>, source: HandoffTaskSource) {
+  if (data.ok !== true || data.goal_id !== source.goalId || data.agent_id !== source.agentId
+    || ('instance' in source && data.goal_instance_id !== source.instance)
+    || typeof data.provider_revision !== 'string' || !data.provider_revision.trim()) throw new Error('Invalid claim summary');
+}
+
+function taskHistory(data: ClaimRead, source: HandoffTaskSource) {
+  const { preview } = data;
+  if (!preview || typeof preview.todo_id !== 'string' || !preview.todo_id.trim()
+    || preview.claimed_by !== source.agentId || preview.agent_id !== data.agent_id
+    || preview.goal_id !== data.goal_id || preview.provider_revision !== data.provider_revision) {
+    throw new Error('Task source changed');
+  }
+  const { note_state: note, failed_attempt_count: failures } = preview;
+  if (!['current', 'stale', 'missing'].includes(note)
+    || (failures !== null && (note !== 'current' || !Number.isSafeInteger(failures) || failures < 0))) {
+    throw new Error('Invalid task history');
+  }
+  return { note, failures };
+}
+
+/** Only the owner read. Never use a claim snapshot as input to a session change. */
+export async function handoffTasks(token: string, source: HandoffTaskSource, signal: AbortSignal) {
+  if (getLoopxHostId()) throw new Error('Local handoff required');
+  const path = 'threadId' in source
+    ? handoffPath(source.threadId) + '/managed-handoff?' + new URLSearchParams({ revision: source.revision })
+    : managedTaskPath(source);
+  const data = await call<ClaimRead & { claimed_count: number }>(token, path, undefined, signal, null);
+  checkSource(data, source);
+  const count = data.claimed_count;
+  if (!Number.isSafeInteger(count) || count < 0) throw new Error('Invalid claim summary');
+  if (count !== 1) {
+    if (data.preview !== null) throw new Error('Unexpected task selection');
+    return { count };
+  }
+  const { note, failures } = taskHistory(data, source);
+  return { count, note, failures };
+}
+
+/** Only forward the five source fields returned by Todo detail. Never send notes or lease credentials. */
+export function taskHandoffBasis(raw: Record<string, unknown> | null) {
+  if (raw?.schema_version !== 'loopx_chat_canonical_update_basis_v0') return null;
+  const { schema_version, provider_revision, source_authority, source_identity, registry_sha256 } = raw;
+  if (typeof provider_revision !== 'string' || !provider_revision.trim()
+    || typeof source_authority !== 'string' || !source_authority.trim()
+    || typeof source_identity !== 'string' || !source_identity.trim()
+    || typeof registry_sha256 !== 'string' || !registry_sha256.trim()) return null;
+  return { schema_version, provider_revision, source_authority, source_identity, registry_sha256 };
+}
+
+export async function previewTaskHandoff(token: string, source: ManagedSource, todoId: string, target: string,
+  basis: NonNullable<ReturnType<typeof taskHandoffBasis>>, signal: AbortSignal) {
+  const fields = taskHandoffBasis(basis);
+  if (getLoopxHostId() || !target || target === source.agentId || !todoId || !fields || !source.updatedAt) {
+    throw new Error('Invalid task selection');
+  }
+  const path = managedTaskPath(source, { ...fields, todo_id: todoId, target_agent_id: target });
+  const data = await call<ClaimRead & { target_agent_id: string; review_id?: string }>(token, path, undefined, signal, null);
+  checkSource(data, source);
+  const { preview } = data;
+  if (data.target_agent_id !== target || data.provider_revision !== fields.provider_revision
+    || preview?.todo_id !== todoId || preview.can_adopt !== false || preview.execution_authority?.allowed !== false
+    || (preview.next_action !== 'inspect_with_proof' && preview.next_action !== 'resolve_execution')
+    || (preview.note_state === 'current' ? typeof preview.source_session_matches !== 'boolean'
+      : preview.source_session_matches !== null)) throw new Error('Unverified task preview');
+  const outputs = preview.recorded_outputs;
+  const id = data.review_id;
+  if (outputs && (preview.note_state !== 'current' || !preview.source_session_matches ||
+      typeof outputs.ready !== 'boolean' || !Number.isSafeInteger(outputs.count) || outputs.count < 0)) {
+    throw new Error('Invalid output review');
+  }
+  if (id !== undefined && (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) || !outputs?.ready)) {
+    throw new Error('Unverified transfer selection');
+  }
+  // Keep the original query and confirmation together, even on a retry after a lost response.
+  const transfer = id && outputs?.ready ? async () => {
+    if (getLoopxHostId()) throw new Error('Local owner required');
+    const result = await call<{ ok: boolean; review_id: string; goal_id: string; todo_id: string; claimed_by: string }>(
+      token, path, { confirm_transfer: true, review_id: id }, AbortSignal.timeout(60_000), null);
+    if (result.ok !== true || result.review_id !== id || result.goal_id !== source.goalId ||
+        result.todo_id !== todoId || result.claimed_by !== target) throw new Error('Check current ownership');
+  } : null;
+  return { ...taskHistory(data, source), needsProof: preview.next_action === 'inspect_with_proof',
+    otherSession: preview.source_session_matches === false, outputs, transfer };
+}
+
+/** Review context with its original owner. The receiver is a separate, later decision. */
+export async function previewHandoffNote(token: string, source: ManagedSource, todoId: string,
+  basis: NonNullable<ReturnType<typeof taskHandoffBasis>>,
+  input: { original: string | null; summary: string; next: string; file: string; attempt: string; reason: string },
+  signal: AbortSignal) {
+  const fields = taskHandoffBasis(basis);
+  if (getLoopxHostId() || !todoId || !fields || !source.updatedAt) throw new Error('Missing task source');
+  const path = managedTaskPath(source, { ...fields, todo_id: todoId });
+  const context = {
+    ...(!input.original && { work_summary: input.summary }),
+    ...(input.next && { next_steps: [input.next] }),
+    ...(input.file && { files_touched: [{ path: input.file, action: 'edited' }] }),
+    ...(input.attempt && { approaches_tried: [{ approach: input.attempt, outcome: 'failed', reason: input.reason }] }),
+  };
+  const data = await call<Omit<ClaimRead, 'preview'> & {
+    todo_id: string; work_summary: string; draft_id: string; review_id: string;
+    failed_attempt_count: number | null; recorded_outputs: { count: number; ready: boolean };
+  }>(token, path, { preview_draft: true, context }, signal, null);
+  checkSource(data, source);
+  const { draft_id, review_id, failed_attempt_count: failures, recorded_outputs: outputs } = data;
+  if (data.todo_id !== todoId || data.provider_revision !== fields.provider_revision
+    || ![draft_id, review_id].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+    || data.work_summary !== (input.original || input.summary) || failures !== (input.attempt ? 1 : null)
+    || outputs?.ready !== true || outputs.count !== (input.file ? 1 : 0)) throw new Error('Draft changed');
+  const save = async () => {
+    if (getLoopxHostId()) throw new Error('Local owner required');
+    const result = await call<{ ok: boolean; prepared: boolean; review_id: string; goal_id: string; todo_id: string; claimed_by: string }>(
+      token, path, { confirm_prepare: true, context, draft_id, review_id }, AbortSignal.timeout(60_000), null);
+    if (result.ok !== true || result.prepared !== true || result.review_id !== review_id
+      || result.goal_id !== source.goalId || result.todo_id !== todoId || result.claimed_by !== source.agentId) {
+      throw new Error('Check the saved note');
+    }
+  };
+  return { summary: data.work_summary, failures, outputs, save };
+}
+
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
@@ -196,6 +343,20 @@ export function loopDefault(data: LoopSettings) {
     || stored.confirm_unrestricted !== (stored.permission_mode === 'unrestricted_explicit'))) return;
   return { configured: !!stored, mode: stored && knownPermission(stored.permission_mode) ? stored.permission_mode : 'workspace_write' as const,
     revision: data.revision, codexOnly: !!stored && stored.all_supported_executors !== true };
+}
+
+export async function fetchJoinOptions(token: string, goalId: string, signal: AbortSignal, hostId: string | null) {
+  const result = await call<{ joinGoalId?: string; workspace?: string; agents: GoalAgentCapability[] }>(
+    token, `/api/loopx/capabilities?joinGoalId=${encodeURIComponent(goalId)}`, undefined, signal, hostId);
+  // Older hosts ignore the query. Keep their original join without offering unscoped overrides.
+  if (result.joinGoalId === undefined && result.workspace === undefined && Array.isArray(result.agents)) return { agents: [] };
+  if (result.joinGoalId !== goalId || typeof result.workspace !== 'string' || !result.workspace.trim()
+      || !result.agents.every(cap => cap.permissions.filter(p => p.isDefault === true).length === 1
+        && cap.permissions.every(p => typeof p.available === 'boolean' && typeof p.isDefault === 'boolean'
+          && (p.id === 'workspace_auto' || p.id === 'read_only' || (p.id === 'full_access' && !p.isDefault))))) {
+    throw new Error(t('loopx.goal.stateUnavailable'));
+  }
+  return { agents: result.agents, workspace: result.workspace };
 }
 
 export async function fetchGoalCapabilities(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {

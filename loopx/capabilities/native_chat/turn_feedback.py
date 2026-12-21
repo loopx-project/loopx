@@ -26,6 +26,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
     refused = result.get("error_code") == "input_too_large"
+    if result.get("error_code") == "agent_workspace_repair":
+        return "任务需要匹配的独立工作树，本轮未启动任务执行。请检查任务仓库和工作目录。"
     if result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait":
         return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":

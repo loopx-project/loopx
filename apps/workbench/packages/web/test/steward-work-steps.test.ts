@@ -11,7 +11,6 @@ import {
   groupStewardWorkSteps,
   isNoiseStatusLabel,
   pickLatestStatusLabel,
-  resolveActiveWorkSummary,
   resolveStewardProgressLabel,
 } from '../src/loopx/steward-work-steps.js';
 import { StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
@@ -241,36 +240,20 @@ test('StewardWorkSteps renders a ThreadView-aligned borderless progress line, ha
     'Agent 返回了处理状态',
   ];
 
-  // resolveActiveWorkSummary picks the running step when live and yields empty when idle.
-  const liveGroups = groupStewardWorkSteps(steps, true);
-  assert.deepEqual(resolveActiveWorkSummary(liveGroups, statusSteps, true), {
-    activeCount: 1,
-    activeTitle: '读取 2026-12-03T16-34-33-918Z-steward-long-report-archive.md',
-  });
-  assert.deepEqual(resolveActiveWorkSummary(liveGroups, statusSteps, false), {
-    activeCount: 0,
-    activeTitle: '',
-  });
-
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => {
       renderer = create(createElement(StewardWorkSteps, { statusSteps, steps, live: true }));
     });
 
-    // Collapsed while live with active running step: ThreadView-style "处理中 · 运行中：<step> · 1 步失败".
     const trigger = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
-    assert.equal(trigger.props['aria-expanded'], false);
+    assert.equal(trigger.props['aria-expanded'], true);
     assert.match(trigger.props.className, /\bwork-toggle\b/);
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 1);
-    assert.equal(
-      textOf(trigger.children),
-      '处理中· 运行中：读取 2026-12-03T16-34-33-918Z-steward-long-report-archive.md· 1 步失败',
-    );
-    assert.equal(renderer!.root.findAllByProps({ 'data-steward-steps-panel': 'true' }).length, 0);
-
-    // Expand timeline: header switches to step count and renders hairline .work-body without card chrome.
-    await act(async () => { trigger.props.onClick(); });
+    const run = () => renderer!.root.findByProps({ className: 'step-head run-head' });
+    assert.match(textOf(run().children), /6 步 · 运行中/);
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /steward-long-report|SKILL\.md/);
+    await act(async () => run().props.onClick());
     assert.equal(textOf(trigger.children), '处理中· 6 步· 1 步失败');
     const panel = renderer!.root.findByProps({ 'data-steward-steps-panel': 'true' });
     assert.match(panel.props.className, /\bwork-body\b/);
@@ -316,6 +299,13 @@ test('StewardWorkSteps renders a ThreadView-aligned borderless progress line, ha
       renderer!.update(createElement(StewardWorkSteps, { statusSteps, steps, live: false }));
     });
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-work-breath-dot' }).length, 0);
+    assert.equal(trigger.props['aria-expanded'], false);
+    assert.doesNotMatch(JSON.stringify(renderer!.toJSON()), /steward-long-report|SKILL\.md/);
+    assert.equal(textOf(trigger.children), '结果未确认· 1 步失败');
+    await act(async () => trigger.props.onClick());
+    assert.equal(run().props['aria-expanded'], false);
+    assert.match(textOf(run().children), /6 步 · 结果未确认/);
+    await act(async () => run().props.onClick());
     const unconfirmedItem = renderer!.root.findByProps({ 'data-work-step': 'c4' });
     assert.match(textOf(unconfirmedItem.children), /结果未确认/);
     assert.equal(
@@ -471,7 +461,8 @@ test('0-step sending/streaming/stopping progress labels work across zh/en/ja and
     });
     const trigger = renderer!.root.findByProps({ 'data-steward-progress-bar': 'steps' });
     assert.equal(trigger.props['data-turn-state'], 'streaming');
-    assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 运行中：检查工作区状态$/);
+    assert.doesNotMatch(textOf(trigger.children), /检查工作区状态/);
+    assert.equal(trigger.props['aria-expanded'], true);
     await act(async () => { trigger.props.onClick(); });
     assert.match(textOf(trigger.children), /^处理中 · 1[89] 秒· 4 步$/);
   } finally {

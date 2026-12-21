@@ -66,7 +66,10 @@ class ChatQueueRequestMixin:
                             raise ValueError("invalid initial managed Turn request")
                     elif set(body) - {"agent_id", "operation_id", "todo_id"}:
                         raise ValueError("unsupported managed Turn arguments")
-                    turn, created = service.submit(session_id, **body)
+                    if "todo_id" in body and body["todo_id"] is None:
+                        del body["todo_id"]
+                    submit = service.advance if set(body) == {"agent_id", "operation_id"} else service.submit
+                    turn, created = submit(session_id, **body)
                     self._send_json({"ok": True, "session_id": session_id,
                         "turn": public_chat_turn(turn), "created": created}, status=202)
                     return

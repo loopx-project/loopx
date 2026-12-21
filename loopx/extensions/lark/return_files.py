@@ -17,10 +17,10 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from .cli_resolution import run_lark_command_with_dispatch_guard
+from .identity_shapes import reply_parent_observations
 from .inbox_reply import _default_runner, _json_object, _message
-from .outbound import normalize_lark_outbound_text
 from .post_delivery import attachment_reply
-from .ts_bridge import lark_markdown_readback_attachment_keys, lark_markdown_readback_matches
+from ..ts_runtime import invoke_ts_module_export
 from ...capabilities.native_chat.file_discovery import read_reply_image, reply_image_attachment
 from ...chat.attachments import normalize_chat_image_attachments
 from ...control_plane.collaboration.inbox import _hash, _read, _root, _write
@@ -236,44 +236,54 @@ def _uploaded_resources(*, root, profile, provider_ref, attachments, cache_dir, 
     return tuple(keys)
 
 
-def verify_result_files(*, project, config_path, profile, attempt, text, attachments, keys, runner=None, private_transport=None):
-    """Read back the recorded post and verify the downloaded file bytes."""
+def verify_result_files(*, project, config_path, profile, chat_id, source_message_id, attempt, text,
+                        attachments, keys, runner=None, private_transport=None):
+    """Verify resources on the recorded attachment post, including split replies."""
     text, file_attempt = attachment_reply(project=project, config_path=config_path, attempt=attempt, text=text)
-    message_id = file_attempt["message_ref"]
-    with TemporaryDirectory(prefix="loopx-lark-result-readback-") as temporary:
-        cwd = Path(temporary).resolve()
-        result = _call(["lark-cli", "--profile", profile, "im", "+messages-mget",
-                        "--message-ids", message_id, "--as", "bot", "--no-reactions", "--format", "json"],
-                       cwd, runner=runner, private_transport=private_transport)
-        if result.get("returncode") != 0:
-            return {"reply_verified": False, "verification_performed": False, "blocker": "provider_verification_unavailable"}
-        message = _message(_json_object(result.get("stdout")), message_id)
-        resources = lark_markdown_readback_attachment_keys(
-            text=normalize_lark_outbound_text(text, limit=None, preserve_format=True), message=message or {},
-            attachment_keys=keys, attachment_names=tuple(attachment["name"] for attachment in attachments))
-        if resources is None:
-            return {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_mismatch"}
-        return _verify_resource_bytes(cwd=cwd, profile=profile, message_id=message_id, attachments=attachments,
-            keys=resources, resource_type="file", runner=runner, private_transport=private_transport)
+    return _verify_post_resources(profile=profile, chat_id=chat_id, message_id=file_attempt["message_ref"],
+        text=text, attachments=attachments, keys=keys, resource_type="file", source_message_id=source_message_id,
+        runner=runner, private_transport=private_transport)
 
 
-def verify_chat_images(*, profile, message_id, text, attachments, keys, private_transport, before_read):
-    """Require the exact ordered post and independently downloaded image bytes."""
-    with TemporaryDirectory(prefix="loopx-lark-image-readback-") as temporary:
+def image_post_matches(
+    message: Mapping | None, chat_id: str, text: str, keys: tuple[str, ...], *, bot_ids: tuple[str, str] | None = None,
+) -> bool:
+    return message is not None and invoke_ts_module_export(
+        "packages/loopx-lark/src/markdown-post.ts", "imagePostMatches",
+        {"message": message, "chatId": chat_id, "text": text, "imageKeys": keys, "botIds": bot_ids},
+    ) is True
+
+
+def verify_chat_images(*, profile, chat_id, message_id, text, attachments, keys, private_transport, before_read):
+    return _verify_post_resources(profile=profile, chat_id=chat_id, message_id=message_id, text=text,
+        attachments=attachments, keys=keys, resource_type="image", private_transport=private_transport,
+        before_read=before_read)
+
+
+def _verify_post_resources(*, profile, chat_id, message_id, text, attachments, keys, resource_type,
+                           private_transport, source_message_id=None, runner=None, before_read=lambda: True):
+    """Resolve keys against one live observation before downloading any bytes."""
+    with TemporaryDirectory(prefix="loopx-lark-resource-readback-") as temporary:
         cwd = Path(temporary).resolve()
         if not before_read():
             return {"reply_verified": False, "verification_performed": False, "blocker": "provider_verification_unavailable"}
         result = _call(["lark-cli", "--profile", profile, "im", "+messages-mget",
                         "--message-ids", message_id, "--as", "bot", "--no-reactions", "--format", "json"],
-                       cwd, runner=None, private_transport=private_transport)
-        if result.get("returncode") != 0:
+                       cwd, runner=runner, private_transport=private_transport)
+        payload = _json_object(result.get("stdout"))
+        if result.get("returncode") != 0 or not payload or payload.get("ok", True) is not True:
             return {"reply_verified": False, "verification_performed": False, "blocker": "provider_verification_unavailable"}
-        message = _message(_json_object(result.get("stdout")), message_id)
-        if not lark_markdown_readback_matches(text=normalize_lark_outbound_text(text, limit=None, preserve_format=True),
-                                             message=message or {}, image_keys=keys):
+        message = _message(payload, message_id) or {}
+        params = {"kind": resource_type, "message": message, "chatId": chat_id, "text": text, "keys": keys}
+        if resource_type == "file":
+            params.update(sourceId=source_message_id, parents=reply_parent_observations(message),
+                          names=[attachment["name"] for attachment in attachments])
+        resources = invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "postResourceKeys", params)
+        if not isinstance(resources, list) or len(resources) != len(attachments):
             return {"reply_verified": False, "verification_performed": True, "blocker": "provider_delivery_mismatch"}
         return _verify_resource_bytes(cwd=cwd, profile=profile, message_id=message_id,
-            attachments=_chat_images(attachments), keys=keys, resource_type="image", runner=None,
+            attachments=_chat_images(attachments) if resource_type == "image" else attachments,
+            keys=resources, resource_type=resource_type, runner=runner,
             private_transport=private_transport, before_read=before_read)
 
 

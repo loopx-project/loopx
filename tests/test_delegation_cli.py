@@ -178,12 +178,13 @@ def test_example_prepare_exposes_grants_without_starting_a_lead(tmp_path):
     root = tmp_path / "attached-team"
     prepared = subprocess.run(
         [sys.executable, str(demo.HERE / "research_team.py"), "prepare", str(root),
-         "--model", "fixture-model", "--environment-id", "fixture-environment"],
+         "--dsh-model", "fixture-model"],
         capture_output=True, text=True, timeout=60,
     )
     assert prepared.returncode == 0, prepared.stderr
     result = json.loads(prepared.stdout)
     assert result["execution_started"] is False
+    assert json.loads((root / "settings.json").read_text())["dsh_model"] == "fixture-model"
     assert all(not row["done"] for row in demo.canonical_tasks(root).values())
     assert not list((root / "runtime").glob("goals/*/turns/*.json"))
     listed = subprocess.run(

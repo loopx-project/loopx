@@ -945,6 +945,26 @@ def test_report_review_delivery_checks_edition_and_current_steward(steward, tmp_
         messages = store.messages(sid)
         feedback_rows = [row for row in messages if row["role"] == "user" and "Report feedback" in row["text"]]
         assert len(feedback_rows) == 1 and first["bundle_sha256"] in feedback_rows[0]["text"]
+
+        # Reproduce a writer claiming the Session exactly as a replay checks its route.
+        with monkeypatch.context() as patch:
+            select = bindings.app_steward_session
+
+            def busy_once():
+                patch.setattr(bindings, "app_steward_session", select)
+                with store._session_lock(sid):
+                    return select()
+
+            patch.setattr(bindings, "app_steward_session", busy_once)
+            assert feedback() == accepted
+
+        from loopx.file_lock import exclusive_file_lock
+        with exclusive_file_lock(store._session_path(sid), operation="hold_session_update"):
+            assert "feedback_route" not in read_feedback_route()
+            with pytest.raises(HTTPError) as busy:
+                feedback(text="Do not enqueue while the destination is busy")
+            assert busy.value.code == 503
+        assert store.messages(sid) == messages
         bindings.configure(transport_ref="steward-app", project_ref=binding["project_ref"],
                            executor_endpoint_id="codex", context_kind="steward", goal_scope="selected")
         with pytest.raises(ValueError, match="authorized report conversation is unavailable"):
@@ -1305,7 +1325,7 @@ def test_startup_reconciles_only_an_adopted_steward_executor(steward, monkeypatc
     assert sum(call.get("method") == "turn/start" for call in calls) == 2
 
 
-def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa: F811
+def test_startup_reconciles_flexible_steward_executor_primary(steward, monkeypatch):  # noqa: F811
     from test_chat_manager_model_adoption import configure
 
     store, runtime, provider, transport, binding, _, _ = steward
@@ -1359,11 +1379,49 @@ def test_startup_reconciles_flexible_steward_executor_primary(steward):  # noqa:
     assert bindings.read() == stale
     store.update_turn(sid, queued_hold["turn_id"], status="interrupted")
 
+    # A private topic is a different thread under the same binding. It must
+    # remain usable without voting for the root's executor or losing its work.
+    topic_ref = "a" * 24
+    topic = store.create_session(
+        goal_id="loopx-manager", agent_id="codex", adapter_kind=session["adapter_kind"],
+        upstream_thread_id="historical-topic", executor_endpoint_id="codex",
+        channel_id=f"{session['channel_id']}.topic.{topic_ref}",
+        steward_context={**session["steward_context"], "topic_ref": topic_ref},
+    )
+    topic_id = topic["session_id"]
+    store.append_message(topic_id, role="user", text="Keep this topic separate")
+    queued, _ = store.create_queued_turn(
+        topic_id, client_turn_id="topic-before-adoption", message="Topic work", origin="web"
+    )
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    store.update_turn(topic_id, queued["turn_id"], status="interrupted")
+    # Even work admitted while Core validates the snapshot must hold publication.
+    core = bindings._core
+
+    def enqueue_during_validation(*args, **kwargs):
+        result = core(*args, **kwargs)
+        store.create_queued_turn(
+            topic_id, client_turn_id="late-topic", message="New topic work", origin="web"
+        )
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bindings, "_core", enqueue_during_validation)
+        bindings.reconcile_steward_executors()
+    assert bindings.read() == stale
+    late, = store.queued_turns(topic_id)
+    store.update_turn(topic_id, late["turn_id"], status="interrupted")
+    topic_before = store.load_session(topic_id), store.messages(topic_id)
     bindings.reconcile_steward_executors()
     reconciled = bindings.read()
     reconciled_binding = next(row for row in reconciled["bindings"] if row["binding_id"] == binding["binding_id"])
     assert reconciled_binding["executor_endpoint_id"] == "codex"
     assert reconciled["revision"] == before["revision"] + 1
+    assert (store.load_session(topic_id), store.messages(topic_id)) == topic_before
+    assert {item["session_id"] for item in bindings.local_sessions(binding["binding_id"])} == {sid, topic_id}
+    bindings.reconcile_steward_executors()
+    assert bindings.read() == reconciled
 
 
 def test_fresh_steward_topic_opens_on_flexible_primary_without_throwaway_codex(

@@ -35,7 +35,9 @@ def waiting_member(steward, tmp_path, monkeypatch, request):
     original = finish(runtime, first)
     assert original["response"]["native_loopx"]["result_kind"] == "wait"
     assert tick() is None
-    assert continuation.continuation_status(runtime, store.load_session(sid))["state"] == "retained_wait"
+    waiting = continuation.continuation_status(runtime, store.load_session(sid))
+    assert waiting["state"] == "scheduled" and waiting["next_eligible_at_ms"] > waiting["checked_at_ms"]
+    assert "task_read_only" not in waiting
     incoming = _deliver(runtime, actor)
     before = capture.stat().st_size
     def launches():

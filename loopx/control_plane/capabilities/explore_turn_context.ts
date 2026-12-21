@@ -224,6 +224,15 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
     throw new EffectRuntimeRequestError("Continuation requires result_revision from the previous page");
   }
   const visibleResults = resultRows.slice(resultOffset, resultOffset + resultLimit);
+  // Both host openings keep the page and global recency but can defer the
+  // actual rows. Point only to an omitted counterexample already prioritized
+  // by the selected task. Planner fallback and other pages keep their scope.
+  const recentFindings = findings.slice(0, 3);
+  const first = visibleResults[0];
+  const linkedRefutation = resultOffset === 0 && resultNode === null && first?.status === "refuted"
+    && typeof first.node_id === "string" && focusedRefs.has(first.node_id)
+    && typeof first.finding_id === "string" && !recentFindings.some(row => row.finding_id === first.finding_id)
+    ? {finding_id: first.finding_id, node_id: first.node_id} : undefined;
   // Write-time replay uses this same source snapshot and ordering. The caller
   // supplies only page coordinates, never the findings admitted by that page.
   const reviewPages = params.review_pages === undefined ? null : normalizeExploreResultPages(params.review_pages).flatMap(page => {
@@ -343,7 +352,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
       } : {}),
       recent_nodes: nodes.slice(0, 3).map(row => compact(row, ["node_id", "title", "status", "blocked_reason"])),
       // The canonical evidence projection calls the finding's title `finding`.
-      recent_findings: findings.slice(0, 3).map(row => ({...compact({...row, title: row.finding}, ["finding_id", "node_id", "title", "status", "measurement_error"]),
+      recent_findings: recentFindings.map(row => ({...compact({...row, title: row.finding}, ["finding_id", "node_id", "title", "status", "measurement_error"]),
         ...findingDigest(row, findingSources)})),
       // Full scoped summaries; progressive reads can raise the page size.
       // These retain the observation AND applicability; clipping away conditions
@@ -357,6 +366,7 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
           ...findingDigest(row, findingSources)})),
       result_page: {
         total: resultRows.length, offset: resultOffset, limit: resultLimit,
+        ...(linkedRefutation ? {linked_refutation: linkedRefutation} : {}),
         ...(todoId === null ? {} : {todo_id: todoId}),
         remaining: remainingResults, revision: resultRevision,
         next_command: nextRead(remainingResults, visibleResults.length),
@@ -380,7 +390,8 @@ export function projectExploreTurnContext(params: JsonObject, yardstick?: Yardst
         record_node_template: command("node", "--title", "<hypothesis or experiment>", "--status", "exploring"),
         record_finding_template: command("finding", "--node", "<node-id>", "--title", "<evidence-backed result>", "--status", "<tentative|confirmed|refuted>"),
       } : {}),
-      guidance: (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
+      guidance: (linkedRefutation ? "Check the scope of the linked refutation in graph.writeback_results[0] before applying it to this task. " : "") +
+        (todoId === null ? "" : "To cite this task-scoped page, retain todo_id with revision/offset/limit in explore_review.result_pages; keep the original Explore basis revision. Other tasks' evidence remains available. ") +
         "Use result_page.next_command for omitted results or node_command_template for a question; --result-limit can expand each page up to 20. Use existing evidence before repeating a route." +
         (researchReady
           ? " Record meaningful hypotheses and supported or refuted results with stable node ids. Fill templates from actual evidence; do not create ceremonial nodes or infer findings from a score alone."

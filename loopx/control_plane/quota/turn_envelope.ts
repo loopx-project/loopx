@@ -222,12 +222,11 @@ export function projectTurnBoundary(payload: JsonObject): JsonObject {
   if (Object.keys(adapter).length > 0) result.adapter = pickNonNull(adapter, ["kind", "status"]);
   // These are resolved restrictions, not display summaries. Preserve literal
   // paths, every clause and explicit empty lists; budget warnings cannot trim
-  // an approval requirement or turn a path into a different glob.
-  for (const field of ["write_scope", "available_capabilities", "requires_parent_approval", "guards"]) {
+  // a restriction or turn a path into a different glob.
+  for (const field of ["write_scope", "available_capabilities", "guards"]) {
     if (Array.isArray(source[field])) result[field] = structuredClone(source[field]);
   }
-  // Carry the already resolved approval from quota; dropping it leaves only
-  // the bootstrap approval requirement and strands authorized execution.
+  // Only active, scoped write approvals are carried forward.
   const approved = checkpointedBoundaryAuthority(source);
   if (approved) result.checkpointed_boundary_authority = approved;
   // Effective automation is already resolved for this Goal/Agent. Keep the
@@ -853,8 +852,16 @@ export function completeHostSource(request: JsonObject): {decision: JsonObject; 
   // admitted decision. Reuse the producer's projection, including writeback
   // and execution conditions, rather than maintaining a second field list.
   const projection = turnActionProjection(decision);
-  if (signature.source_hash !== canonicalHash(turnEnvelopeActionSignatureDocument(projection))) {
-    throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+  const expected = turnEnvelopeActionSignatureDocument(projection);
+  if (signature.source_hash !== canonicalHash(expected)) {
+    // Verify an already signed pre-upgrade envelope against the original
+    // decision. The retired field never enters the returned projection.
+    const legacy = object(decision.goal_boundary).requires_parent_approval;
+    if (!Array.isArray(legacy) || signature.source_hash !== canonicalHash({
+      ...expected, boundary: {...object(expected.boundary), requires_parent_approval: legacy},
+    })) {
+      throw new EffectRuntimeRequestError("complete Turn executor projection differs from admitted source");
+    }
   }
   return {decision, projection};
 }
@@ -2107,7 +2114,15 @@ function turnExecutionContext(decision: JsonObject, projection: JsonObject): Jso
     task_orchestration_contract: projection.task_orchestration_contract};
   const sha256 = completeTaskTextSha256(decision, selectedWorkTodoId(work) ?? "");
   const preparation = object(decision.execution_preparation);
-  return {selected_todo: selectedWorkTodo(work), sha256,
+  // The compact action signature omits the write contract. Recover it
+  // from the same verified decision used by the launch comparison.
+  const selected = selectedWorkTodo(work), source = object(decision.selected_todo);
+  const scopes = typeof selected.todo_id === "string" && selected.todo_id === source.todo_id
+    ? selectedTodoRequiredWriteScopes(decision, selected.todo_id) : null;
+  const contract = scopes === null ? selected : {...selected,
+    ...(source.required_capabilities == null ? {} : {required_capabilities: source.required_capabilities}),
+    ...(Array.isArray(scopes) && scopes.length === 0 ? {} : {required_write_scopes: scopes})};
+  return {selected_todo: contract, sha256,
     selected_work_basis: selectedWorkLaunchBasis(decision, sha256),
     effective_action: decision.effective_action ?? null,
     writeback: object(projection.writeback),
@@ -2256,7 +2271,6 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
           request.source_number_tokens)
       : null;
     return {primary_action: primaryAction, replan_admitted: replanPacket !== null,
-      checkpointed_write_approval: checkpointedBoundaryAuthority(object(decision.goal_boundary)) !== null,
       execution_profile_present: Object.keys(object(decision.execution_profile)).length > 0,
       ordinary_work_segment_guidance: usesStandardOneStepWorkSegment(decision),
       owner_blocker_guidance: usesStandardOwnerBlockerGuidance(decision),

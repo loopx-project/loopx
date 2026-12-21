@@ -529,14 +529,15 @@ def test_prepare_continuation_preserves_inbox_warning_during_autonomous_replan(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_warning(
+def test_scheduled_wait_preserves_and_clears_inbox_drift_warning(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
     request: pytest.FixtureRequest,
 ) -> None:
-    """Idle retained_wait readback keeps inbox drift flags without launching extra turns and clears on restore."""
+    """A closed task window keeps its deadline while inbox warnings follow current configuration."""
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.control_plane.runtime.time import parse_timestamp
     from tests import test_native_steward_turn_host as host_mod
 
     steward = request.getfixturevalue("steward")
@@ -552,6 +553,7 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
         monkeypatch,
         provider,
         validator=False,
+        read_only=True,
         candidate=wait_candidate,
     )
     store, runtime, *_ = steward
@@ -585,52 +587,28 @@ def test_advance_idle_session_retained_wait_preserves_and_clears_inbox_drift_war
     completed = host_mod.finish(runtime, first_turn)
     receipt = completed["response"]["native_loopx"]
     assert receipt["status"] == "stopped" and receipt["result_kind"] == "wait", completed
+    assert receipt["task_read_only"] is True
     capture_after_wait = capture.stat().st_size
 
-    # 1. Clean config: preview + idle check -> retained_wait, task_read_only=True, no drift flags.
-    clean_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
-    assert "inbox_binding_drifted" not in clean_preview
-    assert continuation.advance_idle_session(service, idle_actor) is None
-    assert capture.stat().st_size == capture_after_wait
-    clean_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
-    clean_status = continuation.continuation_status(runtime, store.load_session(sid))
-    for observed in (clean_inspect, clean_status):
-        assert observed["state"] == "retained_wait", observed
-        assert observed.get("task_read_only") is True, observed
-        assert "inbox_binding_drifted" not in observed
-        assert "inbox_binding_status" not in observed
-        assert "inbox_binding_blocker" not in observed
-
-    # 2. Mutated config (trailing space): preview + idle check -> retained_wait keeps drift flags, no new turn.
-    inbox_cfg.write_text(original_cfg_text + " ", encoding="utf-8")
-    drifted_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
-    assert drifted_preview["inbox_binding_drifted"] is True, drifted_preview
-    assert drifted_preview["inbox_binding_status"] == "drifted", drifted_preview
-    assert continuation.advance_idle_session(service, idle_actor) is None
-    assert capture.stat().st_size == capture_after_wait
-    drifted_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
-    drifted_status = continuation.continuation_status(runtime, store.load_session(sid))
-    for observed in (drifted_inspect, drifted_status):
-        assert observed["state"] == "retained_wait", observed
-        assert observed.get("task_read_only") is True, observed
-        assert observed["inbox_binding_drifted"] is True, observed
-        assert observed["inbox_binding_status"] == "drifted", observed
-        assert observed["inbox_binding_blocker"] == "agent_lark_inbox_config_binding_drift", observed
-
-    # 3. Restored config: preview + idle check -> retained_wait clears drift flags, no new turn.
-    inbox_cfg.write_text(original_cfg_text, encoding="utf-8")
-    restored_preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
-    assert "inbox_binding_drifted" not in restored_preview
-    assert continuation.advance_idle_session(service, idle_actor) is None
-    assert capture.stat().st_size == capture_after_wait
-    restored_inspect = service.inspect(sid, agent_id=agent_id)["continuation"]
-    restored_status = continuation.continuation_status(runtime, store.load_session(sid))
-    for observed in (restored_inspect, restored_status):
-        assert observed["state"] == "retained_wait", observed
-        assert observed.get("task_read_only") is True, observed
-        assert "inbox_binding_drifted" not in observed
-        assert "inbox_binding_status" not in observed
-        assert "inbox_binding_blocker" not in observed
+    deadline = int(parse_timestamp(completed["completed_at"]).timestamp() * 1000) + 60_000
+    warning = {
+        "inbox_binding_drifted": True,
+        "inbox_binding_status": "drifted",
+        "inbox_binding_blocker": "agent_lark_inbox_config_binding_drift",
+    }
+    for suffix in ("", " ", ""):
+        inbox_cfg.write_text(original_cfg_text + suffix, encoding="utf-8")
+        preview = service.prepare_continuation(sid, agent_id=agent_id)["continuation"]
+        assert continuation.advance_idle_session(service, idle_actor) is None
+        assert capture.stat().st_size == capture_after_wait
+        inspected = service.inspect(sid, agent_id=agent_id)["continuation"]
+        status = continuation.continuation_status(runtime, store.load_session(sid))
+        for observed in (inspected, status):
+            assert observed["state"] == "scheduled", observed
+            assert observed["next_eligible_at_ms"] == deadline
+            assert observed["task_read_only"] is True
+        for observed in (preview, inspected, status):
+            assert {k: observed[k] for k in warning if k in observed} == (warning if suffix else {})
 
 
 def test_lark_inbox_binding_doctor_ignores_permission_error_on_unreadable_registry(

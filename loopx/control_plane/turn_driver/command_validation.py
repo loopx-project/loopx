@@ -434,7 +434,7 @@ class CanonicalTurnTaskValidation:
                 if result_kind in {"validated_progress", "replan_required", "repair_required"}:
                     return {
                         "status": "passed", "validator_kind": "undeclared_progress_boundary",
-                        "summary": "write-authorized undeclared task settled non-completion progress within approved Goal write scope",
+                        "summary": "Recorded progress without certifying task completion.",
                     }
                 return {
                     "status": "failed", "validator_kind": "undeclared_progress_boundary",

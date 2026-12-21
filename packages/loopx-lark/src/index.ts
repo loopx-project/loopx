@@ -16,3 +16,4 @@ export * from "./interactive-card-tracker.ts";
 export * from "./outbound-readback.ts";
 export * from "./periodic-report-source.ts";
 export * from "./provider.ts";
+export * from "./inbox-page.ts";

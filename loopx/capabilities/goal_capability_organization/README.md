@@ -55,8 +55,31 @@ Goal-wide read. Changing or dropping the ID makes task-specific feedback stale.
 The caller supplies this scope for `before_plan` only. The read neither verifies
 ownership nor claims work. It does not retrieve prior feedback automatically.
 
-The policy recommends inspecting an applicable already-enabled capability first.
-If none exists, a trial proposal requires explicit applicability, disabled state,
+Use the setting ID from `capability show <id>` when available. For example,
+`explore` uses `explore_harness`. If needed, list IDs with
+`loopx capability inspect --goal-id example --setting` and append the exact ID.
+When one Goal setting fully describes the relevant configuration, use that
+row's `effective_configuration.effective_revision` as `configuration_ref`.
+An unrelated edit can change `goal_configuration_revision`, while a catalog
+entry can stay unchanged across mode changes. For other candidates, get the
+reference from the configuration owner. Leave unknowns unset and verify the
+specific operation separately. Explore evidence mode allows graph reads
+and leaves branch planning disabled.
+
+Mark a candidate `applicable` only when its inputs are verified for the current
+step. For example, obtain and check the source revision before recommending a
+comparison that needs it. If verification fails, leave that comparison out or
+mark it inapplicable. Independent work can continue.
+
+One enabled, applicable capability and configuration pair takes priority over
+trials. Repeated copies of that pair give the same advice. With several distinct
+pairs, the advisor returns `continue_current_work` with
+`multiple_direct_capabilities` and leaves the choice to the caller. It neither
+ranks by list position nor proposes a trial. The caller can use independent
+operations directly under their owners' rules.
+
+When there is no applicable enabled pair, the advisor considers trials.
+A trial proposal requires explicit applicability, disabled state,
 configuration-owner reference, effect-baseline reference and rollback reference.
 Missing/unknown observations or zero trial budget recommend continuing current
 work. No candidate list permits bounded discovery within the configured budget.
@@ -70,6 +93,19 @@ Save the proposal's scope, gap and `trial_basis_digest`. If two versions share
 the same capability and references, use the selected `candidate_revision` in
 the proposal. Leave it absent when the original candidate had no revision.
 Only supply public-safe revision identifiers.
+
+When preparing an [agreed Todo handoff](../../../docs/architecture/rfcs/cross-session-memory-substrate-v0.md#rich-handoff-context),
+record the attempt in `approaches_tried`. Include the original `trial_basis_digest`
+and a public-safe reference to the owner's result in the same context's
+`source_refs`. Two proposals can produce identical error output. Keep the
+mapping for each trial in the owner's record if several attempts share a note.
+
+Run `handoff inspect` with this Turn's CLI, keeping `--registry` and
+`--runtime-root` when present. If `note_state=current`, check
+`digest.approaches_tried` and `digest.source_refs` against the original
+records. If the match is ambiguous, continue independent work and verify
+the trial before reporting feedback or retrying it. A change of Agent makes
+the old feedback stale even when the Todo and its history travel together.
 
 For a later read, recheck applicability and enabled state with the original
 owner. Keep the selected version, configuration, effect and rollback references

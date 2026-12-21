@@ -107,6 +107,10 @@ export function maintainClaimExecution(head: JsonObject, input: ExecutionInput, 
   return materializeTaskLeaseLifecycle(lease, command, decision, input.now);
 }
 
+export function claimExecutionKey(goal_id: string, todo_id: string, owner: string, operation_id: string): string {
+  return "claim-" + canonicalAuthoritySha256({goal_id, todo_id, owner, operation_id});
+}
+
 /** Prepare execution only after the Todo claim owner accepts the actor (and any
  * transfer grant). Expired execution is reclaimable without the old process;
  * acquisition still validates scope, eligibility and generation under one CAS. */
@@ -134,8 +138,7 @@ export async function prepareClaimExecution(head: JsonObject,
     typeof todo.task_repository === "string" && todo.task_repository.length > 0
     ? await observeWorkspace(declaredScopes) : null;
   const command = {owner: input.claimed_by,
-    idempotency_key: `claim-${canonicalAuthoritySha256({goal_id: input.goal_id, todo_id: input.todo_id,
-      owner: input.claimed_by, operation_id: input.operation_id})}`,
+    idempotency_key: claimExecutionKey(input.goal_id, input.todo_id, input.claimed_by, input.operation_id),
     expected_version: current ? leaseVersion(current) : 0, ttl_seconds: normalizeTtl(input.ttl_seconds),
     write_scopes: [] as string[], ...(workspace ? {write_workspace: workspace} : {})};
   const decision = evaluateTaskLeaseAcquireDecision({handoff_mode: String(head.handoff_mode),

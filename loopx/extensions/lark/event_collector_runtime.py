@@ -86,7 +86,7 @@ _CALLBACK_FAILURE_STAGES = {
     "_callback_action": "parse_action",
     "_callback_timestamp": "validate_timestamp",
     "callback_timestamp": "validate_timestamp",
-    "_callback_card_content_matches": "verify_card_content",
+    "verify_callback_card": "verify_card_content",
     "callback_card_content_matches": "verify_card_content",
     "_operator_membership_verified": "verify_operator_membership",
     "operator_membership_verified": "verify_operator_membership",

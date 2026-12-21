@@ -34,7 +34,7 @@ steward = steward_fixture
 
 
 def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
-                    validation_argv=None, legacy_command=None, candidate=None):
+                    validation_argv=None, legacy_command=None, candidate=None, read_only=False):
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -70,6 +70,12 @@ def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validato
     source = fake.read_text().replace('"message": "Runtime response."', '"message": ' + repr(json.dumps(candidate)))
     fake.write_text(source)
     runtime.adapters.pop(session["session_id"]).close_session()
+    if read_only:
+        sid = session["session_id"]
+        store.handoff_managed_session(
+            store.load_session(sid), {"managed_permission_mode": "read_only"}, before_publish=lambda: None,
+        )
+        assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
     return ManagedSessionTurn(runtime), session, actor, added["todo_id"], observation, capture
 
 
@@ -172,7 +178,7 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     candidate = {"result_kind": "wait", "summary": summary, "classification": "observation",
                  "next_action": "Check the remaining source."}
     service, session, actor, todo_id, _, capture = managed_fixture(
-        steward, tmp_path, monkeypatch, validator=False, candidate=candidate if observation else None)
+        steward, tmp_path, monkeypatch, validator=False, read_only=True, candidate=candidate if observation else None)
     store, runtime, *_ = steward
     sid = session["session_id"]
     start = capture.stat().st_size
@@ -265,9 +271,10 @@ def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_pat
         assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
-def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch, provider):
     service, session, actor, todo, _, capture = managed_fixture(
-        steward, tmp_path, monkeypatch, provider="sqlite", validator=False,
+        steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
                    "summary": "Recorded one observation.", "next_action": "Continue observing."})
     offset = capture.stat().st_size
@@ -282,7 +289,13 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     assert "Turn request:" in prompts[0]
     assert '"continuity_basis":"captured_file"' in prompts[1]
     assert '"goal_boundary":' in prompts[1]
-    assert '"requires_parent_approval":' in prompts[1]
+    for prompt in prompts:
+        assert '"requires_parent_approval"' not in prompt
+        assert "Proceed within the admitted task by default." in prompt
+        assert "branch push or PR creation/update" not in prompt
+        assert "Publication still requires authorization" not in prompt
+        assert "denials and revocations" in prompt
+        assert "separate gates for merge, release, deployment and production" not in prompt
     assert len(prompts[1].encode()) < len(prompts[0].encode())
 
 
@@ -425,9 +438,10 @@ def test_native_postcheck_source_fence_rejects_a_successful_old_check(steward, t
     assert not native["effects"]["state_written"] and not native["effects"]["quota_spent"]
 
 
-@pytest.mark.parametrize("fault", ["unregistered", "stopped"])
-def test_managed_identity_rejections_do_not_create_or_resume_a_host(steward, tmp_path, monkeypatch, fault):
-    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("fault", ["unregistered", "revoked", "stopped"])
+def test_managed_identity_rejections_do_not_create_or_resume_a_host(steward, tmp_path, monkeypatch, provider, fault):
+    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
     from loopx.agent_registry import load_goal_from_registry
     workspace = Path(load_goal_from_registry(runtime.registry_path, actor["goal_id"])["repo"])

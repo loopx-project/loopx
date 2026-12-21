@@ -295,6 +295,14 @@ def test_visible_steward_card_can_be_clicked_during_sender_readback(steward, mon
         provider.messages[other_id] = {**provider.messages[message_id], "message_id": other_id}
         with pytest.raises(ValueError):
             service._handle_private_steward_callback(profile, {**click, "message_id": other_id}, action)
+        # A recalled card can still carry the original body. Neither the delayed
+        # click nor the sender may treat it as visible or issue a second send.
+        provider.messages[message_id]["deleted"] = True
+        with pytest.raises(ValueError, match="could not be verified"):
+            service._handle_private_steward_callback(profile, click, action)
+        assert transport.reconcile_request(path) == 0
+        assert writes == [message_id] and json.loads(path.read_text()) == original
+        provider.messages[message_id]["deleted"] = False
         full_content = provider.messages[message_id]["body"]
         provider.messages[message_id]["body"] = {"content": "unverified card projection"}
         with pytest.raises(ValueError):

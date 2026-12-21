@@ -413,6 +413,16 @@ def required_release_verify_tree_packs() -> list[str]:
     return packs
 
 
+def reusable_verify_tree_pack(
+    report: object, *, pack: str, commit: str, pin: str, digest: object,
+) -> bool:
+    """Check one full pack with the release decoder, without granting release eligibility."""
+    return _verify_tree_facts({
+        "operation": "verify_checkpoint", "pack_id": pack, "candidate_core_sha": commit,
+        "summary": {"pinned_tree_sha": pin, "packs": [report]}, "result_digest": digest,
+    }).get("reusable") is True
+
+
 def validate_release_verify_tree(summary: object, *, commit: str, digest: object) -> list[str]:
     """Use the same release evidence check before writing or accepting a receipt."""
     verified = _verify_tree_facts({

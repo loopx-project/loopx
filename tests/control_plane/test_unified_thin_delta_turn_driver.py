@@ -541,6 +541,7 @@ def test_write_authorized_managed_employee_executes_undeclared_todo_and_blocks_u
         assert native["effects"]["quota_spent"] is True
         assert native["validation"]["status"] == "passed"
         assert native["validation"]["validator_kind"] == "undeclared_progress_boundary"
+        assert "approved Goal write scope" not in native["validation"]["summary"]
     else:
         # Unvalidated closeout MUST still fail closed without an independent completion validator.
         assert native["status"] != "committed", native
@@ -707,7 +708,6 @@ def test_advance_idle_session_wakes_for_pending_delegation_when_multi_choice_exh
     monkeypatch.setattr(mgc, "check_continuation", lambda _svc, act, *_a, **_kw: (act, guard))
     monkeypatch.setattr(mgc, "cold_writer_busy", lambda *_a, **_kw: False)
     monkeypatch.setattr(mgc, "native_agent_todos", lambda *_a, **_kw: list(todos))
-    monkeypatch.setattr(mgc, "_excluded_summary_todo_ids", lambda *_a, **_kw: set())
     monkeypatch.setattr(mgc, "recent_automatic_turns", lambda *_a, **_kw: [])
     monkeypatch.setattr(
         mh,
