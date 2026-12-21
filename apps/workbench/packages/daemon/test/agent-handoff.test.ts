@@ -68,6 +68,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
   const patchGoal = (patch: object) => writeFileSync(registry, JSON.stringify({ goals: [{ ...registryGoal(), ...patch }] }));
   const facts = {
     duringRead: undefined as (() => void) | undefined,
+    interruptReader: false, queued: undefined as Record<string, unknown> | undefined, wrongReceipt: false,
     guardReading: false, readingConditions: [] as unknown[], changeReader: false,
     transfer: false, dropTransfer: false, transfers: 0, reconnects: 0, rejectReconnect: false, denyTransfer: false, codexQuotaError: '',
     dropPreparation: '' as string | Record<string, unknown>,
@@ -144,7 +145,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         const selected = match && facts.lookup !== 'missing' ? {
           turn_id: facts.lookup === 'mismatch' ? '0'.repeat(32) : match, terminal: facts.lookup !== 'running',
         } : undefined;
-        return ok({ schema_version: 'loopx_chat_store_v1', active_turn: null, selected_turn: selected,
+        return ok({ schema_version: 'loopx_chat_store_v1', active_turn: key ? null : facts.queued ?? null, selected_turn: selected,
           messages: key ? messages.filter(m => m.turn_id === match)
             .map(m => facts.lookup === 'edited' ? { ...m, text: 'Another message' } : m)
             : facts.laterTurn ? [...messages, { role: 'agent', turn_id: 'other', text: 'Next answer' }] : messages,
@@ -217,8 +218,28 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
             ok: false, error: 'Goal temporarily unavailable', turn_replay_safe: true, delivery_state: 'not_delivered',
           }));
         }
-        const turn_id = randomUUID().replaceAll('-', '');
-        facts.turns++;
+        const turn_id = body.resume_queued_turn_id ?? randomUUID().replaceAll('-', '');
+        if (facts.queued) {
+          assert.equal(body.resume_queued_turn_id, facts.queued.turn_id);
+          assert.equal(body.client_turn_id, facts.queued.client_turn_id);
+          assert.equal(body.message, facts.queued.message);
+          assert.equal(body.if_session_updated_at, target.updated_at);
+          if (facts.wrongReceipt) return ok({ session_id: receiver, turn_id, created: true });
+          facts.queued = undefined;
+          Object.assign(target, { active_turn_id: null, last_error_code: null, status: 'ready' });
+        } else {
+          assert.equal(body.resume_queued_turn_id, undefined);
+          facts.turns++;
+          if (facts.interruptReader && target.agent_id === 'agy-cli') {
+            facts.queued = { turn_id, session_id: receiver, client_turn_id: body.client_turn_id, message: body.message,
+              status: 'queued', origin: 'web', delta_count: 0, started_at: null, completed_at: null, first_event_at: null,
+              upstream_turn_id: null, error: null, error_code: null, response: null };
+            Object.assign(target, { status: 'busy', active_turn_id: turn_id, updated_at: 'queued',
+              adapter_kind: 'oar_runtime', resumable: true, last_error_code: 'resume_failed' });
+            messages.push({ turn_id, role: 'user', text: body.message });
+            return res.writeHead(424).end(JSON.stringify({ error_code: 'resume_failed' }));
+          }
+        }
         if (facts.codexQuotaError && target.agent_id === 'codex') {
           target.last_error_code = facts.codexQuotaError;
           target.updated_at = 'quota-blocked';
@@ -245,12 +266,13 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         }
         const text = facts.read ? 'Read it\nHANDOFF_READ ' + page.read_ref : 'I promise I read it';
         submitted.set(body.client_turn_id, turn_id);
-        messages.push({ turn_id, role: 'user', text: body.message }, { turn_id, role: 'agent', text });
+        if (!body.resume_queued_turn_id) messages.push({ turn_id, role: 'user', text: body.message });
+        messages.push({ turn_id, role: 'agent', text });
         if (facts.dropPreparation === 'disconnect') return res.destroy();
         if (facts.dropPreparation === 'unavailable') return res.writeHead(503).end();
         if (typeof facts.dropPreparation === 'object') return res.writeHead(503).end(JSON.stringify(facts.dropPreparation));
         if (facts.late) append('Final copy');
-        return ok({ session_id: receiver, turn_id });
+        return ok({ session_id: receiver, turn_id, created: !body.resume_queued_turn_id });
       }
       default: return res.writeHead(404).end();
     }
@@ -1385,6 +1407,59 @@ test('an edited receiver rejects the read before delivery when Core advertises t
   assert.equal(target.continue_goal, false);
   assert.equal(registryGoal().released, undefined);
   assert.equal(service.binding(thread.id)?.handoff?.promptDigest, undefined);
+});
+
+for (const autoContinue of [false, true]) test('only the reviewed queued read may resume, continue=' + autoContinue, async t => {
+  const { facts, manager, call, selection, target, registryGoal, messages, link } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, guardReading: true, paused: false,
+    codexQuotaError: 'usage_limit_exceeded', interruptReader: true });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue };
+  assert.equal((await call({ ...request, resumeRead: 'a'.repeat(64) })).code, 'handoff_changed');
+  assert.equal(facts.opens, 0);
+  assert.equal((await call(request)).code, 'handoff_recheck');
+  const queued = facts.queued!;
+  const { resumeRead } = await call();
+  assert.match(resumeRead, /^[a-f0-9]{64}$/);
+  const confirm = { ...request, resumeRead };
+  assert.equal((await call(confirm, 'agent-handoff', link)).status, 403);
+  assert.equal((await call(request)).code, 'handoff_recheck');
+  for (const change of [{ client_turn_id: 'another' }, { message: 'different' }, { first_event_at: 'started' },
+    { delta_count: 1 }, { session_id: 'other' }, { status: 'running' }, { origin: 'other' }]) {
+    facts.queued = { ...queued, ...change };
+    assert.equal((await call()).resumeRead, undefined);
+    assert.equal((await call(confirm)).status, 409);
+  }
+  facts.queued = queued;
+  for (const change of [{ resumable: false }, { active_turn_id: 'other' }, { last_error_code: null },
+    { adapter_kind: 'other' }, { continue_goal: true }]) {
+    const original = { ...target };
+    Object.assign(target, change);
+    assert.equal((await call()).resumeRead, undefined);
+    assert.equal((await call(confirm)).status, 409);
+    Object.assign(target, original);
+  }
+  facts.laterTurn = true;
+  assert.equal((await call()).resumeRead, undefined);
+  assert.equal((await call(confirm)).status, 409);
+  facts.laterTurn = false;
+  target.updated_at = 'new-version';
+  assert.equal((await call(confirm)).code, 'handoff_changed');
+  assert.deepEqual(facts.readingConditions, ['verified', 'new-stamp']);
+  const renewed = { ...request, resumeRead: (await call()).resumeRead };
+  assert.notEqual(renewed.resumeRead, resumeRead);
+  facts.wrongReceipt = true;
+  assert.equal((await call(renewed)).code, 'handoff_receiver');
+  assert.equal(registryGoal().released, undefined);
+  assert.equal(facts.enables, 0);
+  facts.wrongReceipt = false;
+  const done = await call(renewed);
+  assert.equal(done.status, 200, done.code);
+  assert.equal(done.handoff.turnId, queued.turn_id);
+  assert.equal((await call(renewed)).status, 409);
+  assert.deepEqual(messages.map(m => m.role), ['user', 'error', 'user', 'agent']);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 2, 1, Number(autoContinue)]);
+  assert.equal(registryGoal().released, true);
 });
 
 test('a second quota failure during preparation cannot authorize switching the reader', async t => {

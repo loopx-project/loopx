@@ -28,6 +28,7 @@ export interface HandoffCadence {
 }
 
 export interface AgentHandoffPreview {
+  resumeRead?: string;
   destinations?: HandoffDestination[];
   subscriptionSlots?: string[];
   cadence: HandoffCadence;
@@ -316,7 +317,7 @@ export async function previewHandoffNote(token: string, source: ManagedSource, t
   return { summary: data.work_summary, failures, outputs, save };
 }
 
-export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+export const applyAgentHandoff = (token: string, threadId: string, input: { resumeRead?: string; destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
 export const loopDefaultsChanged = 'loopx:loop-defaults-changed';
