@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import pytest
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -40,6 +41,7 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("LOOPX_HOME", str(home / ".loopx"))
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     project = tmp_path / "project"
@@ -60,12 +62,22 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
         port = listener.getsockname()[1]
     command = [sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--runtime-root", str(runtime)]
     # Only Workbench's prebuilt UI is visited; Core serves its real API from the CLI.
+    # Core opens a session before Workbench joins. Keep its RPCs separate from the joined thread.
+    fixture = ROOT / "apps/workbench/packages/daemon/test/fixtures/fake-codex.mjs"
+    core_rpc = tmp_path / "core-rpc.jsonl"
+    codex = tmp_path / "fixture-codex"
+    codex.write_text(
+        "#!/bin/sh\n"
+        f"export FAKE_CODEX_RPC_LOG={shlex.quote(str(core_rpc))}\n"
+        f'exec node {shlex.quote(str(fixture))} "$@"\n'
+    )
+    codex.chmod(0o700)
     core_log = tmp_path / "core.log"
     with core_log.open("w+") as log:
         core = subprocess.Popen(command + [
             "chat", "--host", "localhost", "--port", str(port), "--no-open",
             "--scan-path", str(project), "--scan-root", str(project),
-            "--project-workspace-grant", "workspace_read",
+            "--project-workspace-grant", "workspace_read", "--codex-bin", str(codex),
             "--assets-dir", str(_legacy_dashboard_dir(ROOT)),
         ], cwd=ROOT, stdout=subprocess.PIPE, stderr=log, text=True)
         try:
@@ -90,6 +102,9 @@ def test_packaged_goal_creation_interruption_and_readback(tmp_path, monkeypatch,
                 capture_output=True, text=True, timeout=60,
             )
             assert result.returncode == 0, result.stdout + result.stderr + "\n" + core_log.read_text()
+            methods = [json.loads(line)["method"] for line in core_rpc.read_text().splitlines()]
+            assert "thread/start" in methods
+            assert "turn/start" not in methods
             report = json.loads(result.stdout)
             store = ChatSessionStore(runtime, startup_maintenance=False, compact_on_init=False)
             session = store.load_session(report["managedSessionId"])
