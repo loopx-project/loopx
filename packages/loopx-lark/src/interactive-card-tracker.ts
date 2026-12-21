@@ -1,7 +1,7 @@
 import type { RenderedFeishuCard } from "./card-kit.ts";
 import {
   type CardActionEvent, type LarkApprovalDecision, type LarkInputSubmission, type LarkPermissionOption, type LarkUserQuestion,
-  approvalOptionLabel, buildInputCard, buildResolvedApprovalCard, buildResolvedInputCard, decodeInteractiveCardIntent, extractInputFormPicks,
+  approvalCardOptions, approvalOptionLabel, buildInputCard, buildResolvedApprovalCard, buildResolvedInputCard, decodeInteractiveCardIntent, extractInputFormPicks,
 } from "./interactive-card-protocol.ts";
 
 const MAX_BOUNDED_CACHE = 500;
@@ -301,83 +301,86 @@ export class LarkInteractiveCardTracker {
     const dedupKey = `${action.messageId}:${action.actionId}`;
     if (this.hasHandledAction(dedupKey)) return true;
 
-    const intent = decodeInteractiveCardIntent(action, (msgId) => this.cardIndex.get(msgId));
-    if (intent.kind === "other") return false;
+    // Consume stale or conflicting clicks without handing them to a host command.
+    if (this.getRecentlyClosed(action.messageId)) return true;
+    const binding = this.cardIndex.get(action.messageId);
+    const intent = decodeInteractiveCardIntent(action, () => binding);
+    if (intent.kind === "other") return binding !== undefined;
 
     if (intent.kind === "approval") {
+      if (binding && (binding.kind !== "approval" || binding.id !== intent.approvalId)) return true;
       const tracked = this.approvals.get(intent.approvalId);
+      if (tracked && (tracked.closed || tracked.cardMessageId !== action.messageId)) return true;
+      // After a restart the host can still have a live request without a tracked card.
+      const live = tracked ?? this.host.findLiveApproval?.(intent.approvalId);
+      if (!live) {
+        this.markActionHandled(dedupKey);
+        await this.host.updateCard(action.messageId, buildResolvedApprovalCard({ threadTitle: "会话", title: "审批操作", outcome: "web" }), action.token);
+        return true;
+      }
+      const opt = approvalCardOptions(live.options).find((o) => o.optionId === intent.optionId);
+      const cancel = intent.optionId === "__cancel__";
+      if (live.approvalId !== intent.approvalId || (cancel ? live.options.length > 0 : !opt)) return true;
+
       this.markActionHandled(dedupKey);
-      if (!tracked || tracked.closed) {
-        const live = this.host.findLiveApproval?.(intent.approvalId) ?? null;
-        if (!live) {
-          if (!this.getRecentlyClosed(action.messageId)) {
-            await this.host.updateCard(action.messageId, buildResolvedApprovalCard({ threadTitle: "会话", title: "审批操作", outcome: "web" }), action.token);
-          }
-          return true;
-        }
-        const decision: LarkApprovalDecision = intent.optionId === "__cancel__" ? { cancelled: true } : { optionId: intent.optionId };
+      const decision: LarkApprovalDecision = cancel ? { cancelled: true } : { optionId: intent.optionId };
+      const outcome = cancel ? "cancelled" : (opt?.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved";
+      const label = opt ? approvalOptionLabel(opt) : undefined;
+      if (tracked) {
+        await this.completeApproval(tracked, decision, outcome, label ?? intent.optionId, undefined, action.token);
+      } else {
         const ok = this.host.resolveApproval(intent.approvalId, decision);
-        const opt = live.options.find((o) => o.optionId === intent.optionId);
-        const outcome = !ok ? "web" : intent.optionId === "__cancel__" ? "cancelled" : (opt?.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved";
         await this.host.updateCard(
           action.messageId,
           buildResolvedApprovalCard({
             threadTitle: live.threadTitle,
             title: live.title,
-            outcome,
-            chosenLabel: opt ? approvalOptionLabel(opt) : undefined,
+            outcome: ok ? outcome : "web",
+            chosenLabel: label,
             threadUrl: this.host.threadUrl?.(live.threadId) ?? undefined,
           }),
           action.token,
         );
-        return true;
       }
-      const opt = tracked.options.find((o) => o.optionId === intent.optionId);
-      const decision: LarkApprovalDecision = intent.optionId === "__cancel__" ? { cancelled: true } : { optionId: intent.optionId };
-      const outcome = intent.optionId === "__cancel__" ? "cancelled" : (opt?.kind || "").toLowerCase().startsWith("reject") ? "denied" : "approved";
-      await this.completeApproval(tracked, decision, outcome, opt ? approvalOptionLabel(opt) : intent.optionId, undefined, action.token);
       return true;
     }
 
-    const settleInput = async (tracked: TrackedInputCard, submission: LarkInputSubmission, outcome: "answered" | "cancelled", summary?: string) => {
+    if (binding && (binding.kind !== "input" || binding.id !== intent.inputId)) return true;
+    const tracked = this.inputs.get(intent.inputId);
+    if (!tracked) {
+      this.markActionHandled(dedupKey);
+      await this.host.updateCard(action.messageId, buildResolvedInputCard({ threadTitle: "会话", title: "提问", outcome: "web" }), action.token);
+      return true;
+    }
+    if (tracked.closed || tracked.cardMessageId !== action.messageId) return true;
+
+    const settleInput = async (submission: LarkInputSubmission, outcome: "answered" | "cancelled", summary?: string) => {
       if (await this.completeInput(tracked, submission, outcome, summary, undefined, action.token)) this.markActionHandled(dedupKey);
     };
 
-    const goneInput = async () => {
-      this.markActionHandled(dedupKey);
-      if (!this.getRecentlyClosed(action.messageId)) {
-        await this.host.updateCard(action.messageId, buildResolvedInputCard({ threadTitle: "会话", title: "提问", outcome: "web" }), action.token);
+    if (intent.kind === "input_opt" || intent.kind === "input_custom") {
+      // Only the single-question card emits these buttons. A form-only submit may omit q.
+      const [q] = tracked.questions;
+      if (!q || tracked.questions.length !== 1 || q.multiple || (intent.questionId && intent.questionId !== q.id)) return true;
+      if (intent.kind === "input_opt") {
+        const option = q.options.find((o) => o.value === intent.value);
+        if (!option) return true;
+        await settleInput({ answers: { [q.id]: [option.value] } }, "answered", option.label);
+      } else {
+        if ((!q.freeText && !q.customFieldId) || (intent.customFieldId && intent.customFieldId !== q.customFieldId)) return true;
+        const field = q.customFieldId || q.id;
+        await settleInput({ answers: intent.customText ? { [field]: [intent.customText] } : {} }, "answered", intent.customText || undefined);
       }
-    };
-
-    const tracked = this.inputs.get(intent.inputId);
-    if (!tracked || tracked.closed) {
-      await goneInput();
-      return true;
-    }
-
-    if (intent.kind === "input_opt") {
-      const q = tracked.questions.find((item) => item.id === intent.questionId) ?? tracked.questions[0];
-      if (!q) return true;
-      const label = q.options.find((o) => o.value === intent.value)?.label ?? intent.value;
-      await settleInput(tracked, { answers: { [q.id]: [intent.value] } }, "answered", label);
-      return true;
-    }
-    if (intent.kind === "input_custom") {
-      const q = tracked.questions.find((item) => item.id === intent.questionId) ?? tracked.questions[0];
-      if (!q) return true;
-      const cf = intent.customFieldId || q.customFieldId || "";
-      await settleInput(tracked, { answers: intent.customText ? { [cf || q.id]: [intent.customText] } : {} }, "answered", intent.customText || undefined);
       return true;
     }
     if (intent.kind === "input_form") {
       const picks = extractInputFormPicks(tracked.questions, intent.formValue);
       const answers = Object.assign({}, ...picks.map((pick) => pick.values)) as Record<string, string[]>;
-      await settleInput(tracked, { answers }, "answered", picks.map((p) => p.summary).filter(Boolean).join("；"));
+      await settleInput({ answers }, "answered", picks.map((p) => p.summary).filter(Boolean).join("；"));
       return true;
     }
     if (intent.kind === "input_cancel") {
-      await settleInput(tracked, { cancelled: true }, "cancelled");
+      await settleInput({ cancelled: true }, "cancelled");
       return true;
     }
     return false;

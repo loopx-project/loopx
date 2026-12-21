@@ -1380,14 +1380,19 @@ export class FeishuChat {
     return null;
   }
 
-  private handleCardAction(action: CardActionEvent): void {
-    if (this.stopped) return;
+  private canHandleCardAction(action: CardActionEvent): boolean {
+    if (this.stopped) return false;
     const settings = this.getSettings();
-    if (!settings.enabled) return;
+    if (!settings.enabled) return false;
     if (!settings.owner || action.operatorId !== settings.owner) {
       this.record(action.eventId || `${action.messageId}:${action.actionId}`, 'in', null, '', 'dropped', 'not_owner');
-      return;
+      return false;
     }
+    return true;
+  }
+
+  private handleCardAction(action: CardActionEvent): void {
+    if (!this.canHandleCardAction(action)) return;
     void this.cards
       .enqueueCardMessageAction(action.messageId, () => this.settleCardAction(action))
       .catch(() => {
@@ -1396,11 +1401,12 @@ export class FeishuChat {
   }
 
   private async settleCardAction(action: CardActionEvent): Promise<void> {
-    if (this.stopped) return;
-    const dedupKey = `${action.messageId}:${action.actionId}`;
-    if (this.cards.hasHandledAction(dedupKey)) return;
+    // Settings can change while a previous update for this message is in flight.
+    if (!this.canHandleCardAction(action)) return;
     if (await this.cards.settleInteractiveCardAction(action)) return;
+    if (!this.canHandleCardAction(action)) return;
 
+    const dedupKey = `${action.messageId}:${action.actionId}`;
     const value = action.actionValue;
     const kind = typeof value.a === 'string' ? value.a : '';
 
