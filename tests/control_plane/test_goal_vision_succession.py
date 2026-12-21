@@ -787,3 +787,133 @@ def test_recent_completed_advancement_projection_is_agent_scoped() -> None:
     )
     assert gaps[0]["completed_todo_count"] == 5
     assert gaps[0]["completed_todo_threshold"] == 5
+
+
+def test_latest_agent_vision_from_runs_handles_large_index_and_snapshot_cap(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+    from loopx.control_plane.goals.goal_vision_read_model import latest_agent_vision_from_runs
+    from loopx.history import load_index_snapshot
+
+    goal_id = "large-vision-goal"
+    padding = "汉" * 650
+    filler_count = 4496
+
+    def _row(idx: int, *, agent_id: str = AGENT_ID, agent_vision: dict[str, object] | None = None) -> dict[str, object]:
+        payload: dict[str, object] = {
+            "generated_at": f"2026-07-12T{idx // 3600:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}Z",
+            "goal_id": goal_id,
+            "agent_id": agent_id,
+            "classification": "state_refreshed",
+            "summary": padding,
+            "json_path": f"runs/{goal_id}/run_{idx:04d}.json",
+            "markdown_path": f"runs/{goal_id}/run_{idx:04d}.md",
+        }
+        if agent_vision is not None:
+            payload["agent_vision"] = agent_vision
+        return payload
+
+    def _active_vision(agent_id: str, label: str, generated_at: str) -> dict[str, object]:
+        return {
+            "schema_version": "goal_vision_replan_contract_v0",
+            "agent_id": agent_id,
+            "state": "vision_replanned",
+            "vision_patch": {
+                "vision_summary": label,
+                "acceptance_summary": f"Verify {label}.",
+            },
+            "generated_at": generated_at,
+        }
+
+    # Case 1: valid vision at newest (head) with other-agent noise.
+    head_index = tmp_path / "head_index.jsonl"
+    head_rows = [
+        *(_row(idx) for idx in range(filler_count)),
+        _row(filler_count, agent_id="other-agent", agent_vision=_active_vision("other-agent", "other-lane", "2026-07-12T01:20:00Z")),
+        _row(filler_count + 1, agent_id=AGENT_ID, agent_vision=_active_vision(AGENT_ID, "head-vision", "2026-07-12T01:21:00Z")),
+    ]
+    head_index.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in head_rows) + "\n", encoding="utf-8")
+    head_runs = list(reversed(load_index_snapshot(head_index, include_artifact_status=False).records))
+    assert len(head_index.read_bytes()) > effect_runtime.MAX_REQUEST_BYTES
+    found_head = latest_agent_vision_from_runs(head_runs, goal_id=goal_id, agent_id=AGENT_ID)
+    assert found_head is not None
+    assert found_head["vision_patch"]["vision_summary"] == "head-vision"
+
+    # Case 2: valid vision at oldest (tail) with other-agent noise at head.
+    tail_index = tmp_path / "tail_index.jsonl"
+    tail_rows = [
+        _row(0, agent_id=AGENT_ID, agent_vision=_active_vision(AGENT_ID, "tail-vision", "2026-07-12T00:00:00Z")),
+        *(_row(idx) for idx in range(1, filler_count + 1)),
+        _row(filler_count + 1, agent_id="other-agent", agent_vision=_active_vision("other-agent", "other-head", "2026-07-12T01:21:00Z")),
+    ]
+    tail_index.write_text("\n".join(json.dumps(row, ensure_ascii=False) for row in tail_rows) + "\n", encoding="utf-8")
+    tail_runs = list(reversed(load_index_snapshot(tail_index, include_artifact_status=False).records))
+    found_tail = latest_agent_vision_from_runs(tail_runs, goal_id=goal_id, agent_id=AGENT_ID)
+    assert found_tail is not None
+    assert found_tail["vision_patch"]["vision_summary"] == "tail-vision"
+
+    # Case 3: exceeding the bounded local snapshot cap still fails closed.
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
+    with pytest.raises(EffectRuntimeRejected) as exc_info:
+        latest_agent_vision_from_runs(head_runs, goal_id=goal_id, agent_id=AGENT_ID)
+    assert exc_info.value.diagnostic_code == "request_too_large"
+
+
+@pytest.mark.parametrize("nested_agent_id", [[], {}, None, "other"])
+def test_latest_agent_vision_empty_nested_agent_id_falls_back_to_outer_run_agent(
+    tmp_path,
+    nested_agent_id: object,
+) -> None:
+    import json
+    from loopx.control_plane.goals.goal_vision_read_model import latest_agent_vision_from_runs
+    from loopx.history import load_index_snapshot
+
+    goal_id = "dual-agent-goal"
+    index_path = tmp_path / "dual_agent_index.jsonl"
+    rows = [
+        {
+            "generated_at": "2026-12-23T11:00:00Z",
+            "goal_id": goal_id,
+            "agent_id": "worker",
+            "classification": "state_refreshed",
+            "agent_vision": {
+                "schema_version": "goal_vision_replan_contract_v0",
+                "agent_id": "worker",
+                "state": "vision_replanned",
+                "vision_patch": {
+                    "vision_summary": "worker-goal",
+                    "acceptance_summary": "worker-acceptance",
+                },
+            },
+        },
+        {
+            "generated_at": "2026-12-23T12:00:00Z",
+            "goal_id": goal_id,
+            "agent_id": "other",
+            "classification": "state_refreshed",
+            "agent_vision": {
+                "schema_version": "goal_vision_replan_contract_v0",
+                "agent_id": nested_agent_id,
+                "state": "vision_replanned",
+                "vision_patch": {
+                    "vision_summary": "other-goal",
+                    "acceptance_summary": "other-acceptance",
+                },
+            },
+        },
+    ]
+    index_path.write_text(
+        "\n".join(json.dumps(row, ensure_ascii=False) for row in rows) + "\n",
+        encoding="utf-8",
+    )
+    runs = list(reversed(load_index_snapshot(index_path, include_artifact_status=False).records))
+
+    selected = latest_agent_vision_from_runs(runs, goal_id=goal_id, agent_id="worker")
+    assert selected is not None
+    assert selected["agent_id"] == "worker"
+    assert selected["vision_patch"]["vision_summary"] == "worker-goal"
+    assert selected["vision_patch"]["acceptance_summary"] == "worker-acceptance"
