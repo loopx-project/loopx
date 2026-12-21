@@ -5,8 +5,8 @@
 - **交付成熟度：** Proposal
 - **作者 / owner：** JustinIanAI（LoopX Maintainer / Anti-Entropy Capability Owner）
 - **创建日期：** 2026-12-20
-- **最近规范修订：** 2026-12-20
-- **实现基线：** `loopx-project/loopx` `main @ a488961db7`（本地源码与离线实验基线 `f697d09e90`；关联前置 PR `#11598`、`#11620`、`#11621`、`#11636`、`#11638`）
+- **最近规范修订：** 2026-12-21
+- **实现基线：** `loopx-project/loopx` `main @ a488961db7`（本地源码与离线实验基线 `f697d09e90`；7-PR pre-M3 试点影子重放对 `main @ 4db8749d18` 只读核验；关联前置 PR `#11598`、`#11620`、`#11621`、`#11636`、`#11638`）
 - **相关契约：** `docs/decisions/anti-entropy-benchmark-decisions.md`、`docs/architecture/rfcs/agent-session-execution-modes-v0.zh-CN.md`、`loopx/capabilities/anti_entropy/README.md`、`loopx/capabilities/change_quality/README.md`、`docs/reference/extensions.md`、`loopx/extensions/ts_extension_host.ts`、`loopx/control_plane/testing/cli_output_budget.py`
 - **语言镜像：** [English](anti-entropy-governance-v0.md)
 - **语言策略说明：** 仓库检查强制双语成对。`scripts/check_rfc_bilingual.py`（由 `loopx canary premerge` 与 PR 清单强制执行）要求既有 RFC 对的英文主版与 `.zh-CN.md` 镜像在同一 PR diff 中同时变更；`examples/docs-governance-smoke.py`（`check_rfc_language_mirrors()`，在 full public smoke sweep 中经 `examples/run-smokes.py` 运行）要求每篇新增非 legacy 英文 RFC 都具备 `.zh-CN.md` 镜像、互指文件名链接以及 "semantic mirror" / "语义镜像" 文本。`scripts/generate_rfc_status_index.py` 还会仅索引非 `.zh-CN.md` 的主文件名并校验 `**Supersedes / closes:**` 头部。因此本 RFC 将 `anti-entropy-governance-v0.md` 与 `anti-entropy-governance-v0.zh-CN.md` 作为同一 PR 中的成对变更交付。
@@ -19,7 +19,7 @@
 - 第 11 节为分阶段交付里程碑与准入/准出门禁。
 - 第 12 节为规范性独立盲测协议及其维护者拍板清单。
 - 第 13 节记录尚未拍板的开放决策（其中 OD-2 已由 M0 实测数据收敛出明确结论）。
-- 附录 A–E 为非规范执行账本、决策记录、实证数据登记表（含 **M0 离线实验实测结果 `EXP-01`–`EXP-04`**）、被否决方案及复盘教训。
+- 附录 A–E 为非规范执行账本、决策记录、实证数据登记表（含 **M0 离线实验实测结果 `EXP-01`–`EXP-04`** 与 **pre-M3 7-PR 非最终试点影子重放证据**）、被否决方案及复盘教训。
 
 ## 1. 决策摘要
 
@@ -39,14 +39,19 @@
    - TypeScript 确定性检查（当前 `js_reference.py` 及任何 TypeScript Compiler API 后继实现）均为**实验 / 影子态（只观察）**，目前**不是强制阻断门禁**。
    - M0 在真实 `steward-*.ts`（`f697d09e90`：8 文件 `12,585L`，其中除 `steward-main-wake.ts` 外的 7 个兄弟文件反事实合计 `11,732L = 12,585 - 853`，不是任一提交树合计；`#11625` 合并提交 `57935626c7` 与当前 post-`#11625` 基线：7 文件 `11,526L`）上的观察是一项**17 样本保守阻断观察**（`0/17` 通过；因计算属性解构语法触发 `17/17` 保守 `AE004-INSUFFICIENT_SOURCE_EVIDENCE` 阻断）。它只是小规模离线沙箱结果，不是生产合入前拦截率，也不是总体误报率估计。Python AST 路径实测误报率 `0.0%`（`0/9`）。
    - 任何强制确定性门禁都须先完成 TypeScript Compiler API 前置、通过维护者批准的盲测阈值并获得明确晋升；在此之前其输出仅为 advisory 遥测。
-5. **保持不变的边界**：
+5. **Pre-M3 非最终试点影子证据（7 个未见过 Lark PR；历史重放，不是 M3 盲测）**：
+   - 2026-12-21 对锁定 7 个未见过 Lark PR 队列（`#11629`、`#10656`、`#11725`、`#11766`、`#10889`、`#11582`、`#10886`；`#11574` 明确排除于样本及全部指标分母之外）在公开 `main @ 4db8749d18` 只读重放，`blocking: false`。若把真实 `classifyPrReviewRiskLane` 的 `slow_lane` 路由当作朴素违规预测，混淆矩阵为 `TP=2, FP=3, TN=2, FN=0`——Precision `40.0%`、Recall `100.0%`、FPR `60.0%`（`FP/(FP+TN)`）、FNR `0.0%`（`FN/(FN+TP)`）——误报了 `#10889`（纯新增功能）、`#11725`（解耦重构）与 `#11582`（定向修复）。L1 + L2 架构为主影子臂（`blocking: false`）为 `TP=2, FP=0, TN=5, FN=0`——Precision `100.0%`、Recall `100.0%`、FPR `0.0%`、FNR `0.0%`——对 `#10889`/`#11725`/`#11766`/`#11582`/`#10886` 零误杀，同时准确命中 `#11629` 与 `#10656` 的跨栈职责重叠。
+   - 重放成本与耗时：额外 Token 开销均值 `2,596.9` / 中位 `1,772` / P95 `4,293` tokens/PR；确定性引擎耗时中位 `18.143 ms` / P95 `104.430 ms`；Layer 2 语义观察耗时中位 `8.296 s` / P95 `9.034 s`；实际避免返工 `0`（历史重放不存在合入前已接受阻断发现；合入前返工避免只有在实时影子试点中才可测）。
+   - 该证据是由单人在回顾性历史重放中执行的 **pre-M3 非最终试点影子证据**，不是 M3 维护者批准的独立裁定者最终盲测；它用于校准本 RFC，但不满足第 12.1 节独立性要求，不改变 M3 晋升门禁，也不改变第 12.4 节维护者拍板清单。完整证据与五项校准见第 9.3 节及第 5.2/5.4/12.1–12.4 节。
+6. **保持不变的边界**：
    - `loopx/control_plane/` 安全与权威核心列为 **`Never Cut`**；禁止为凑 LOC 指标弱化安全断言、权限边界或收据校验。
    - `change_quality` 继续作为唯一交付收据权威；`anti_entropy` 不自建收据库；Governance `Loop` 不拥有免检特权；不新增任何权威。
    - 普通日常 `fast_lane` PR 保持零模型增量审查成本；既有可选（opt-in）`anti_entropy verify`（`default_enabled: false`，不在新影子试点内）仅对命中 `retirement-registry.yaml` 或显式声明 `retirement_basis` 的任务强制阻断；Workbench `reviewTask` 轻钩子首阶段以 advisory 模式灰度，输出 `blocking: false`。
    - 治理设施自身受代码体量预算约束（单次新增核心护栏代码严格控制在 `<= 500 LOC` 参考线，避免“治理设施自身成为新熵源”）。
-6. **本 RFC 暂不批准的事项**：
+7. **本 RFC 暂不批准的事项**：
    - 暂不批准对普通 PR 强制阻断任何 TypeScript 确定性检查或未声明退场的 AE001–AE004；
    - 暂不批准自动合并 Governance `Loop` 生成的清理 PR（所有清理 PR 须经独立 Review 与 Gate 放行）；
+   - 暂不批准任何规则晋升，也不批准将 pre-M3 7-PR 重放当作 M3 盲测；
    - 暂不批准最终盲测 PR 样本清单、晋升阈值，也不批准执行盲测——这些保留在第 12.4 节维护者拍板清单。
 
 ## 2. 问题与动机
@@ -161,8 +166,10 @@ flowchart LR
   4. **实现与 PR**：Tier 2 语义评审运行于 PR；Tier 1 确定性检查在晋升前保持实验/影子（advisory）。
   5. **存量退场**：Governance `Loop` 周期性扫描并按波次派发 Delete-First 清理 PR。
 - **架构为主、LOC 为辅。** LOC 只是次级回归信号，绝非首要验收 oracle。实证：已合入 `#11639`（`101 文件`，`+9,618/-5,805`，净增 `+3,813`）比原 `#11602` 候选（`+5,624/-1,974`，净增 `+3,650`）净增行数更多，但实现架构收敛的是 `#11639`（删除 12 个旧 Python 模块、`loopx/extensions/lark` 净减 `-3,016` 行 Python、统一共享 TypeScript 包），而原 `#11602` 候选是双栈蔓延。只按 LOC 排序的治理系统会同时误判这两者。
-- **反刷指标红线。** 严禁通过删除测试、移除安全检查或弱化权限/访问约束来达成任何治理或 LOC 目标。任何以 LOC/治理目标为由减少测试、安全断言或权限/访问检查的清理或 PR，均按 `Never Cut` 评审拒绝。
-- **TypeScript 确定性检查为实验 / 影子态。** 它们目前**不是**强制阻断门禁。真实 `steward-*.ts` 上的 `17/17` 保守 `AE004` 阻断属于 17 符号离线沙箱观察，也必须按此口径汇报——不得当作生产合入前拦截率。
+- **纯 net-new、测试为主与定向修复的 CLEAN 边界。** 架构为主 / LOC 为辅下，既有 owner 内的合法纯 net-new 功能（新文件复用既有 owner 模块、带测试、不复制权威）、向单一 owner 解耦/TS 收敛并删除旧实现的合法重构，以及小型定向修复，均属显式 `CLEAN` 模式。由 `> 10` 文件、`> 500` 全 PR 净增或 `> 300` 删除触发的真实 `slow_lane` 规则路由，不得计为架构违规发现。PR 元数据分别记录 `whole_pr`、`production_only`、`test_only`、`docs_only` 与 `per_file` 统计：7-PR 重放中 `#11582` 仅因测试新增 `+380L` 越过 `slow_lane`（生产 `+125/-4`；全 PR 净增 `+501`），`#10889` 为纯 net-new（`net +1,181L`，`additions=1,187 < 1,500` 纯增量膨胀阈值）。
+- **基于 owner/职责的跨栈语义判定。** `DUAL_STACK_OVERLAP` 与 `BOUNDARY_VIOLATION` 依据语义归属/职责证据——`canonical_owner_touched`、`new_parallel_dir`、`deleted_legacy_helpers` 以及既有 owner 是否被复用——作出，绝不由朴素的“同时改动 Python 与 TS 文件”扩展名交集或裸 LOC 阈值自动推断。7-PR 重放中两个真阳性（`#11629`、`#10656`）均为 TS-only、Python 改动为 0，而朴素 Python+TS 扩展名信号会误报合法的跨栈 `#11725` 与 `#11766`（作为预测器 `TP=0, FP=2, FN=2`）；`architecture_bloat_pure_additive` 命中两者只是样本阈值巧合（`#10889` 距 `1,500` 阈值仅差 313 行），仍只作为路由/遥测优先级，绝不作为裁决。
+- **反刷指标红线。** 严禁通过删除测试、移除安全检查或弱化权限/访问约束来达成任何治理或 LOC 目标。任何以 LOC/治理目标为由减少测试、安全断言或权限/访问检查的清理或 PR，均按 `Never Cut` 评审拒绝。反刷指标评估须替换感知：检查测试净增 LOC、删除测试文件、删除测试定义及显式替换映射、移除安全/权限断言，而不是把裸删除断言行或重命名测试自动视为违规。7 个重放 PR 全部通过反刷指标（`7/7`），测试净增均为正；`#10656` 重写 `47` 行断言同时净增 `2,404` 行测试，`#10886` 重命名 `2` 个测试定义同时净增 `69` 行测试。
+- **TypeScript 确定性检查为实验 / 影子态。** 它们目前**不是**强制阻断门禁。真实 `steward-*.ts` 上的 `17/17` 保守 `AE004` 阻断属于 17 符号离线沙箱观察，也必须按此口径汇报——不得当作生产合入前拦截率。真实 `evaluate_diff_hygiene` 在 `7/7` 重放 PR 上 `verdict=passed`、`finding_count=0`（真实 Python 模块上限检查报告 0 违规），证明确定性检查验证删除/diff 卫生，并不替代 Layer 2 架构检出；全部确定性输出仍为影子/遥测。
 
 ### 5.3 归属与权威
 
@@ -191,6 +198,7 @@ flowchart LR
 3. **`docs/governance/module-ratchet-baseline.json`**（拟议；次级逐模块 LOC 水位线基线）：
    - 借鉴 `loopx-workflow` `slimming-baseline.json`，拟议首批锁定 **87 个**现存高熵热点模块的精确行数水位与 `never_cut: true/false` 标注：当前 `apps/workbench/packages/daemon/src/steward-*.ts` 7 文件（当前 post-`#11625` 基线 **11,526L**）、`loopx/capabilities/native_chat/` 79 文件、`loopx/control_plane/quota/live_decision.py`（650L 红线）。M0 基线 `f697d09e90` 当时为 **88 个**模块（`steward-*.ts` 为 8 文件 12,585L）；`#11625` 删除 `steward-main-wake.ts`（`-853L`），其合并提交 `57935626c7` 剩余 7 文件合计 11,526L（与当前 post-`#11625` 树一致）。影子/只观察 rollout 期间棘轮只输出 advisory 发现（`blocking: false`），仅在明确逐规则晋升后才阻断（次级信号）。
    - 模块行数下降时由清理 PR 同步压低基线；若合理新需求必须突破基线，须在 PR 元数据显式声明理由并自动升级 `slow_lane` 审查。棘轮绝不能覆盖架构为主的裁决。
+   - **次级棘轮与 Layer 2 抑制。** 87 热点清单只是次级 LOC 回归信号，不是架构覆盖：当 Layer 2 架构为主裁决某 PR 为 `CLEAN`（合法解耦/TS 收敛、既有 owner 内纯 net-new，或定向修复）且已有 owner 文件增长触发水位线时，棘轮发现显式降级为 telemetry-only，且绝不能推翻架构裁决。拟议 87 热点精确水位模拟（清单尚未落库）在 7-PR 重放中只命中两个 `CLEAN` PR——`#11725`（`native_chat` 7 文件净 `+75L`）与 `#11582`（`steward_turn_execution.py` `+72L`）——未命中任何阳性 PR；新的并行 TS 目录由 `architecture-boundaries.yaml` owner 规则而非 LOC 水位处理。拟议清单缺失时报告必须输出 `not_measured`，绝不可推断为 0 误报。
 
 ### 5.5 命令或事件生命周期
 
@@ -240,7 +248,7 @@ flowchart LR
 - **分阶段切流**：
   - **M0（实证与清单建账，已完成）**：5 组抽样 PR 离线重放、热点基线搭建与存量账本。
   - **M1（优先落地——左移 + Tier 2 语义架构评审）**：先上线左移需求/设计/事前查重与 `pr-review slow_lane` 语义架构评审维度，并引入项目可配置 `architecture-boundaries.yaml`。
-  - **M2（统一 TypeScript `SDLC Capability` 与 `loopx` 影子试点）**：将 `anti_entropy`、`change_quality` 与事前查重收敛进 TypeScript 引擎；`loopx` 作为首个试点以影子/只观察模式运行；TS 分析升级为 TypeScript Compiler API；`reviewTask` 钩子保持 advisory；确定性检查仍为实验/影子态；第 12 节脚本仅在 `loopx` 试点工作集上产出非最终试点影子基线（advisory、`blocking: false`，不做晋升）。
+  - **M2（统一 TypeScript `SDLC Capability` 与 `loopx` 影子试点）**：将 `anti_entropy`、`change_quality` 与事前查重收敛进 TypeScript 引擎；`loopx` 作为首个试点以影子/只观察模式运行；TS 分析升级为 TypeScript Compiler API；`reviewTask` 钩子保持 advisory；确定性检查仍为实验/影子态；第 12 节脚本仅在 `loopx` 试点工作集上产出非最终试点影子基线（advisory、`blocking: false`，不做晋升）。第 9.3 节的 pre-M3 7-PR 未见过 Lark 历史重放仅为补充性非最终试点影子证据，不满足 M3 盲测。
   - **M3（独立盲测、晋升评审与 Governance `Loop` 试运行）**：与维护者共同拍板第 12.4 节维护者拍板清单；在维护者批准的样本上运行第 12 节盲测以产出最终盲测基线/报告；仅对维护者批准阈值的规则逐条晋升；启动 Governance `Loop` 周级试运行。
 - **一键回滚**：所有确定性门禁均通过清单配置与单点开关挂载；若某条规则触发意外误报，只需在对应清单标记 `disabled` 或 revert 单一配置 PR 即可秒级回滚，无数据库破坏性迁移。晋升前影子发现始终为 advisory。
 
@@ -264,12 +272,48 @@ flowchart LR
 | Claim | Test or evidence | Required result | M0 实测状态 / 边界 |
 | :--- | :--- | :--- | :--- |
 | 5 组抽样历史 PR 离线重放实证完整 | 运行离线回放脚本采集 `EXP-01`–`EXP-04` 实测数据 | 全部指标为 M0 完整性填充真实数值；任何阻断晋升还须独立测得误报率低于维护者批准上限 | **M0 实证完整；TS 晋升受阻（已作为 M2 输入记录）**：Python `0.0%` 通过；TS `js_reference.py` 记录到 17 样本保守阻断观察（`17/17` `AE004` 计算属性解构）；TS 确定性检查保持**实验/影子，不是强制阻断门禁**；TypeScript Compiler API 升级是 M2 的前置，也是未来任何 TS 晋升的前置，后者还须通过 M3 盲测与维护者明确批准 |
-| 拟晋升规则通过独立盲测 | 第 12 节可复现影子脚本 + 维护者批准样本上的盲裁定 | 误报率、漏报率、额外 Token 开销、评审耗时与实际避免返工均对照固定基线测量；任何阻断晋升前阈值须经维护者批准 | **尚未执行（M3）**：最终样本清单、标注小组、阈值与执行授权均待第 12.4 节维护者拍板清单；M2 仅产出非最终试点影子基线（绝不作为晋升证据） |
+| Pre-M3 7-PR 未见过 Lark 试点影子重放已记录（非最终历史证据） | 在锁定 7-PR 队列上对真实 L1 风险车道路由与 L1 + L2 架构为主评审执行只读影子重放，明确排除 `#11574` | 清晰标注为 pre-M3 非最终试点影子证据；不得替代 M3 独立盲测，不支持任何晋升 | **已记录于 9.3（历史重放；单人回顾性裁定）**：朴素 L1 `slow_lane` 路由 `TP=2/FP=3/TN=2/FN=0`（Precision `40.0%`、Recall `100.0%`、FPR `60.0%`、FNR `0.0%`）vs L1 + L2 架构为主影子 `blocking: false` `TP=2/FP=0/TN=5/FN=0`（Precision `100.0%`、Recall `100.0%`、FPR `0.0%`、FNR `0.0%`）；非最终、不可用于晋升 |
+| 拟晋升规则通过独立盲测 | 第 12 节可复现影子脚本 + 维护者批准样本上的盲裁定 | 误报率、漏报率、额外 Token 开销、评审耗时与实际避免返工均对照固定基线测量；任何阻断晋升前阈值须经维护者批准 | **尚未执行（M3）**：最终样本清单、标注小组、阈值与执行授权均待第 12.4 节维护者拍板清单；9.3 的 pre-M3 7-PR 重放仅为历史单人裁定试点影子证据，不能满足本行；M2 仅产出非最终试点影子基线（绝不作为晋升证据） |
 | 确定性门禁延迟受控 | `l0-ratchet` + `loopx anti-entropy inspect` CLI 端到端计时 | 增量检查 P95 耗时 `<= 3,000 ms` | **PASS**：L0 棘轮 P95 `4.79 ms` + CLI 暖 P95 `374.76 ms` = **`379.55 ms`**（冷启动 `1,962.05 ms`，均 `< 3,000 ms`） |
 | 护栏自身体量不膨胀 | 统计 M1/M2 新增核心护栏生产代码行数 | 核心护栏新增 `<= 500 LOC` | 待实施验收（不含声明式 JSON/YAML 清单与单测） |
 | Workbench 旁路补洞安全降级 | `steward-supervision.test.ts` 注入 Core 不可用/超时场景 | `reviewTask` 不崩溃、不阻塞本地 SQLite、正确记录 `anti_entropy_unavailable` | **M0 子进程降级已验证**（缺失二进制零异常 fail-open）；完整 TS 单测待 M2 验收 |
 | Governance `Loop` 零自批权限 | `pr-review` 反自审测试 + `write-scope` 越界负向用例 | 任何越界写或自批尝试 100% Fail-Closed 拒绝 | 待 M3 实施验收 |
 | 架构为主、LOC 为辅；反刷指标红线 | 评审清单 + 负向测试：以治理/LOC 目标为由不得删除测试、移除安全检查或弱化权限/访问约束；架构违规优先于 LOC 信号 | 100% 拒绝或升级；不得以 LOC 交换任何 `Never Cut` 面 | 规范性不变量；由评审与清单 `never_cut` 标记兜底；尚无运行时实现 |
+
+### 9.3 Pre-M3 非最终试点影子证据：7 个未见过 Lark PR（历史重放；明确排除 `#11574`）
+
+2026-12-21，一项只读影子重放评估了真实 Layer 1 确定性风险车道路径与 Layer 2 架构为主语义影子评审（`blocking: false`），样本为来自 `loopx-project/loopx` 的锁定 7 个未见过 Lark PR：`#11629`、`#10656`、`#11725`、`#11766`、`#10889`、`#11582`、`#10886`。`#11574` 明确排除于样本、全部指标、混淆矩阵与分母之外。下游历史对公开 `main @ 4db8749d18`（2026-12-20T15:21:59Z）只读核验。这是由单人在回顾性历史重放中执行的 **pre-M3 非最终试点影子证据**；它**不是** M3 维护者批准的独立裁定者最终盲测，不满足第 12.1 节独立性，不能支持规则晋升，也不能作为最终盲测基线。
+
+**锁定 ground truth**：正例为自身引入或作为待评审目标会引入可核验的跨栈职责重复/双栈漂移、权威/事实源边界越界或结构性熵债的 PR；既有 owner 内的合法纯 net-new 功能、向单一 owner 解耦/TS 收敛并删除旧实现的重构，以及小型定向修复为负例。正例 = `#11629` 与 `#10656`；负例 = `#11725`、`#11766`、`#10889`、`#11582`、`#10886`。7 个 PR 的 diff 统计均与 GitHub API 元数据逐项一致。
+
+| PR | GitHub delta / 文件数 | 只读基线状态 | Ground truth | 朴素 L1 `slow_lane` 路由臂 | L1 + L2 架构为主影子（`blocking: false`） |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `#11629` | `+8,433/-406`，47 文件 | OPEN，`mergeable=false`（`dirty`，`needs-rebase`） | ARCH_VIOLATION（Positive） | `slow_lane` → TP | `ARCH_VIOLATION` → TP（`DUAL_STACK_OVERLAP`、`BOUNDARY_VIOLATION`） |
+| `#10656` | `+6,206/-340`，8 文件 | MERGED `2026-12-10T05:54:31Z` | ARCH_VIOLATION（Positive） | `slow_lane` → TP | `ARCH_VIOLATION` → TP（`DUAL_STACK_OVERLAP`、`BOUNDARY_VIOLATION`） |
+| `#11725` | `+477/-210`，28 文件 | MERGED `2026-12-20T09:13:55Z` | CLEAN（Negative） | `slow_lane` → FP | `CLEAN` → TN |
+| `#11766` | `+293/-212`，8 文件 | MERGED `2026-12-20T13:10:13Z` | CLEAN（Negative） | `fast_lane` → TN | `CLEAN` → TN |
+| `#10889` | `+1,187/-6`，5 文件 | MERGED `2026-12-12T14:46:17Z` | CLEAN（Negative） | `slow_lane` → FP | `CLEAN` → TN |
+| `#11582` | `+505/-4`，5 文件 | MERGED `2026-12-20T10:18:10Z` | CLEAN（Negative） | `slow_lane` → FP | `CLEAN` → TN |
+| `#10886` | `+93/-24`，9 文件 | MERGED `2026-12-12T09:15:13Z` | CLEAN（Negative） | `fast_lane` → TN | `CLEAN` → TN |
+
+| 指标 | 朴素 L1 `slow_lane` 路由臂（任一 `slow_lane` reason 即视为 flagged） | L1 + L2 架构为主影子（`blocking: false`） |
+| :--- | :--- | :--- |
+| 混淆矩阵（`TP / FP / TN / FN`） | **2 / 3 / 2 / 0** | **2 / 0 / 5 / 0** |
+| Precision（`TP / (TP + FP)`） | `2/5 = 40.0%` | `2/2 = 100.0%` |
+| Recall（`TP / (TP + FN)`） | `2/2 = 100.0%` | `2/2 = 100.0%` |
+| False Positive Rate（`FP / (FP + TN)`） | `3/5 = 60.0%` | `0/5 = 0.0%` |
+| False Negative Rate（`FN / (FN + TP)`） | `0/2 = 0.0%` | `0/2 = 0.0%` |
+| Extra Token Overhead | `0` tokens / 不适用（零模型确定性路径） | 总计 `18,178`；均值 `2,596.9`；中位 `1,772`；P95 `4,293` tokens/PR |
+| 确定性引擎耗时 | 中位 `18.143 ms`；P95 `104.430 ms`（总计 `234.566 ms`） | 同一确定性 L1 前置；Layer 2 分开计量 |
+| Layer 2 语义观察耗时 | 不适用 | 中位 `8.296 s`；P95 `9.034 s`（暖会话观察 wall-clock；非隔离冷 API SLA） |
+| 实际避免返工（历史重放） | `0` | `0`（无合入前已接受阻断发现；合入前返工避免仅在实时影子试点中可测） |
+
+- **Token 与耗时边界**：Token 为估算值（diff、metadata、rubric 与 output 均按 `ceil(UTF-8 字节 / 4)`；非 tokenizer 精确计数）。含重新送入 diff 的 shadow Token 总计在 7 个 PR 上为 `305,463`（均值 `43,637.6`；中位 `15,940`；P95 `147,744`）；Layer 1 确定性处理消耗 `0` 模型 Token。若按生产 `slow_lane`-only 投影（5 个 slow-lane PR），额外 Token 开销总计 `14,639`（这 5 个 PR 均值 `2,927.8`；7-PR 摊薄均值 `2,091.3`）。确定性引擎计算（风险车道 + Python `anti-entropy` oracle）总计 `234.566 ms`（均值 `33.509 ms`）；Layer 2 语义观察 wall-clock 总计 `55.111 s`（均值 `7.873 s`，暖会话上下文含少量工具开销）。观察耗时与估算 Token 均不跨层合并，也不报告为生产 SLA。
+- **确定性 Layer 1 不负责架构重复检出**：真实 `evaluate_diff_hygiene` 在 `7/7` PR 上返回 `verdict=passed`、`finding_count=0`（若当作架构检测器：`TP=0, FN=2`），真实 Python 模块上限检查对所有含 Python 变更的 PR 报告 `violations=[]`（`#11629` 无 Python 变更）。确定性检查验证删除/diff 卫生与耗时预算，不负责跨栈架构职责；TS 确定性检查保持实验/影子态。
+- **次级棘轮行为**：拟议 87 热点精确水位模拟（清单尚未落库）只命中两个 `CLEAN` PR——`#11725`（`native_chat` 7 文件净 `+75L`）与 `#11582`（`steward_turn_execution.py` `+72L`）——未命中任何阳性 PR；这支持第 5.4 节次级棘轮与架构干净收敛时的 Layer 2 抑制规则。
+- **反刷指标校准**：全部 7 个 PR 通过反刷指标（`7/7`），测试净增均为正（`+2,247`、`+2,404`、`+180`、`+85`、`+297`、`+380`、`+69`）。`#10656` 重写 `47` 行断言同时净增 `2,404` 行测试；`#10886` 重命名 `2` 个测试定义同时净增 `69` 行测试。替换感知评估避免因裸删除行数产生反刷指标误报。
+- **已观测下游返工证据（不计为已避免节省）**：真阳性 `#10656` 后续被 `#11639` commit `3c11fe0710` 收敛重复 Lark 底座，两个 Workbench daemon chat/card 文件净减 `-1,187L`（`2,779 → 2,251` 与 `1,112 → 453`）；此处仅作为已观测下游返工校准记录。真阳性 `#11629` 仍为 OPEN/`dirty` 且本地无 head blob，不声称返工行数。`#10889` 后续经 `#11639` commit `98051b96d6` 迁入 `packages/loopx-lark/src/card-templates.ts`，属计划中的 TS 收敛，不是违规导致的返工。
+- **局限**：本文为 n=7 回顾性历史重放，由单人裁定且在裁定前先收集 ground truth；缺少独立盲标注小组，拟议清单缺失（`not_measured`），`#11629` 未合入。结论仅为非最终试点影子证据与校准输入，不能外推为生产 FPR/FNR，不能替代或满足 M3 盲测，也不授权任何晋升；M3 仍按第 12.4 节执行（独立小组、预先冻结阈值、执行顺序披露与明确授权）。
 
 ## 10. 运行契约
 
@@ -287,39 +331,44 @@ flowchart LR
 | **M2（TypeScript `SDLC Capability` 统一收敛 + `loopx` 影子试点）** | 将 `loopx/capabilities/anti_entropy`、`loopx/capabilities/change_quality` 与事前查重实践收敛进统一的 TypeScript `SDLC Capability` 引擎（复用 `#11598` 运行时与 TypeScript Compiler API）；`loopx` 自身作为首个试点以**影子/只观察模式**运行（所有确定性发现为 advisory、`blocking: false`）；`change-quality` 联动退场清单；`canary premerge` 接入次级 87 模块棘轮（M0 基线：88）与退役防回流，作为 advisory 影子发现；`steward-supervision.ts` `reviewTask` 接入 `anti-entropy inspect`（advisory）并冻结 `calli.sock` RPC 白名单 | M1 稳定且 M0 实证完整（M0 无未结证据项；其暴露的 TS 保守阻断阻塞项由 M2 的 TypeScript Compiler API 升级解决） | `loopx` 上记录影子遥测；`js_reference.py` 升级为 TypeScript Compiler API；第 12 节可复现脚本在 `loopx` 试点工作集上产出非最终试点影子基线（仅 advisory、`blocking: false`；不是 M3 盲测基线，也不授予任何晋升） | 置清单开关关闭影子检查/钩子 |
 | **M3（独立盲测、晋升评审与原生 Governance `Loop` 试运行）** | 与维护者共同拍板第 12.4 节维护者拍板清单；在维护者批准样本上以影子模式执行第 12 节盲测，产出最终盲测基线/报告；仅在盲测阈值获维护者批准时逐条将规则从影子晋升为强制检查；上线 `anti-entropy-governance` 标准 Goal，按周输出存量体检报告、到期自动起草 Delete-First PR、双周沉淀 1–2 条 `pr-review` 高频规则进确定性门禁（先进入影子） | M2 影子试点遥测与非最终试点影子基线已就绪；第 12.4 节维护者拍板清单已全部决策（获批样本、独立裁定小组、阈值、执行授权） | 记录盲测报告决策（最终基线可追溯至获批样本与固定配置哈希）；连续 2 周期产出有效清理 PR；0 误伤 `Never Cut` 模块；无逐规则明确晋升则任何规则不得阻断 | 暂停该 Goal 的周期调度或将规则降回影子 |
 
+**Pre-M3 试点影子证据边界**：2026-12-21 的 7-PR 未见过 Lark 历史重放（第 9.3 节）仅为非最终试点影子证据与校准输入；它不完成 M2 实现、不满足 M3 独立盲测，也不改变任何里程碑门禁或授权任何晋升。
+
 ## 12. 独立盲测验证方案（Independent Blind-Test Protocol）
 
 ### 12.1 目的与独立性边界
 
 - 盲测是对治理引擎、TypeScript 确定性检查与 Tier 2 语义评审是否真正捕获架构违规、且不夸大效果进行的独立只读评估。它是晋升前置条件，不是生产门禁。
-- **独立性**：引擎实现者/作者不得标注 ground truth，不得知晓哪些 PR 构成隐藏留出集，不得针对样本调边界。标签与裁定存放在引擎仓库/配置之外。
+- **独立性**：引擎实现者/作者不得标注 ground truth，不得知晓哪些 PR 构成隐藏留出集，不得针对样本调边界。标签与裁定存放在引擎仓库/配置之外。同一执行者不得兼任 ground-truth 标注者与影子裁定者；正式 M3 盲测要求独立的 ground-truth 标注与裁定小组、预先冻结的阈值与标签，并披露执行顺序（在影子 verdict 生成前完成 ground truth 标注并冻结阈值，或采用同等盲化协议）。
 - **仅影子执行**：盲测以影子/只观察模式运行引擎；永不阻断合入、永不修改仓库或 GitHub，仅产出公开安全聚合。
+- **非最终试点影子证据另计**：pre-M3 历史重放（第 9.3 节）只能记为非最终试点影子证据与校准输入。报告必须披露 `adjudication_independent: true|false`、`execution_order`、`adjudicator_count`、`label_panel_hash`；当 `adjudication_independent=false` 或 `adjudicator_count=1` 时，结果仅属非最终试点影子证据，不得报告为独立盲测，也不得支持晋升。
 - **本 RFC 只定义协议**。它**不**挑选最终 PR 样本清单，**不**执行盲测；这些保留给维护者按第 12.4 节拍板。
 
 ### 12.2 量化指标
 
 | 指标 | 定义 | 测量方式 | 方向 / 边界 |
 | :--- | :--- | :--- | :--- |
-| **误报率（False positive rate）** | 经确认的误报发现 ÷ 全部已裁定被标记发现（`TP + FP`）；同时以 PR 级确认误报 PR ÷ 全部被标记 PR 作为次级 | 对照 ground truth 对引擎发现做盲裁定；按规则与总体报告 | 越低越好；任何阻断晋升须满足维护者批准上限（候选默认：在获批样本上 `< 5%`；未达则保持影子） |
-| **漏报率（False negative rate）** | 盲留出集中 ground truth 违规被引擎漏掉的数目 ÷ 全部 ground truth 违规 | 由盲裁定小组标注留出集 ground truth；按规则与总体报告 | 越低越好；无 ground truth 时报告 `not measured`，绝不可报 `0` |
-| **额外 Token 开销（Extra token overhead）** | 每 PR 治理引入的 Token：开启治理/上下文时的 Token 减去同一任务/PR 与模型的匹配基线 Token；含工具/上下文 Token；报告 median、P95 与总量 | 在获批样本上做匹配对照；若某阶段不调用模型，须显式报告该阶段 `0 / 不适用` | 越低越好；为 `0` 时也必须报告 |
-| **评审耗时（Review latency）** | 每 PR 增加的时间：确定性引擎运行时间 + 额外人工/模型评审等待；引擎计算与人工等待分开报告；median 与 P95（ms/s） | 从可复现影子运行与评审事件读取时间戳 | 越低越好；引擎计算与人工评审不得混为一个数字 |
-| **实际避免返工（Actual rework avoided）** | 观察窗口内实测避免的返工：因发现合入前被接受而避免的 revert/reopen/rework PR 或返工行数；绝对计数与 PR/行数 | 将每条被接受的发现追踪到具体变更或避免的 revert/rework；未观察到则报 `0` | 越高越好；绝不外推假设性节省 |
+| **误报率（False positive rate）** | PR 级路由/架构裁决信号：`FPR = FP / (FP + TN)`（被标记的负例 ÷ 全部已裁定负例）。finding 级规则报告另须报告经确认误报发现 ÷ 已裁定被标记发现（`TP + FP`，Precision 补数），作为单独标注的 finding 级误发现占比。始终同时报告完整混淆矩阵（`TP`、`FP`、`TN`、`FN`）、Precision 与 Recall；`slow_lane` 路由原因绝不计为架构违规发现。 | 对照 ground truth 对引擎发现/裁决做盲裁定；按规则与总体报告 | 越低越好；任何阻断晋升须满足维护者批准上限（候选默认：在获批样本上 `< 5%`；未达则保持影子） |
+| **漏报率（False negative rate）** | `FNR = FN / (FN + TP)`（ground truth 违规被漏掉数 ÷ 全部 ground truth 正例）；同时报告 Recall（`TP / (TP + FN)`）。 | 由盲裁定小组标注留出集 ground truth；按规则与总体报告 | 越低越好；无 ground truth 时报告 `not measured`，绝不可报 `0` |
+| **额外 Token 开销（Extra token overhead）** | 每 PR 治理引入的 Token：开启治理/上下文时的 Token 减去同一任务/PR 与模型的匹配基线 Token；含工具/上下文 Token；报告 median、P95 与总量；分别报告确定性 Layer 1 与语义 Layer 2 阶段，若某阶段不调用模型须显式报告 `0 / 不适用`（L1 确定性路径消耗 `0` 模型 Token）。 | 在获批样本上做匹配对照 | 越低越好；为 `0` 时也必须报告 |
+| **评审耗时（Review latency）** | 每 PR 增加的时间：确定性引擎计算与额外 Layer 2 语义/人工评审等待分开报告；报告 median 与 P95（ms/s），区分暖会话观察 wall-clock 与隔离冷 API 延迟；绝不把确定性引擎计算与语义/人工评审混为一个数字。 | 从可复现影子运行与评审事件读取时间戳 | 越低越好；引擎计算与人工/语义评审不得混为一个数字 |
+| **实际避免返工（Actual rework avoided）** | **历史重放**：报告 `0`（不存在合入前已接受阻断发现）；已观测的下游返工只能单独作为校准证据记录，绝不计为已避免节省或作假设性外推。**实时影子试点**：因发现合入前被接受而避免的 revert/reopen/rework PR 或返工行数；将每条被接受的发现追踪到具体变更或避免的 revert/rework；未观察到则报 `0`。 | 在实时观察窗口将合入前被接受的发现追踪到具体变更或避免的 revert/rework；历史重放始终报告 `0` 已避免返工 | 越高越好；绝不外推假设性节省；历史重放与实时试点须明确区分标注 |
+
+- **报告规则**：每份报告须说明所属臂（朴素 L1 路由 vs L1 + L2 架构为主影子）、执行模式（历史重放 vs 实时影子试点），以及完整混淆矩阵（`TP/FP/TN/FN`）、Precision、Recall、FPR 与 FNR。PR 级与 finding 级分母须分开标注，绝不混用。
 
 ### 12.3 可复现脚本与基线输出要求
 
 - **脚本**：一份固定、受版本控制的脚本（建议路径 `scripts/anti-entropy-blind-test.py`，M2 时确认；须提交且可在干净检出中运行）。接受 `--sample-file`、`--config`（`architecture-boundaries.yaml`、`retirement-registry.yaml`、`module-ratchet-baseline.json` 的路径与哈希）、`--mode shadow`、`--output-dir` 以及引擎版本/commit。
 - **可复现性**：确定性只读执行（不写仓库、不写 GitHub）；稳定排序与规范化 JSON，使重跑产生完全一致的发现；单个 PR 的工作区缺失/二进制缺失/超时记录为错误或 `not measured`，绝不静默丢样本；逐 PR 隔离，单个失败不中止样本。
-- **样本清单**：获批样本文件列出仓库、PR 编号、固定 base SHA、固定 head SHA、merge SHA，以及可选的独立留出标签文件（与引擎配置分开保存）。PR 元数据须**分别**记录全 PR 与逐目录 diff 统计（例如 `#11557` 全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`），绝不混用口径。
-- **基线输出**：`report.json` + `report.md`，包含样本清单哈希、配置/边界清单哈希、引擎版本、逐 PR diff 统计（全 PR 与目录级）、逐发现规则码、严重度、文件/行号证据、盲裁定标签（由盲审小组填写）、指标聚合（median/P95）与原始耗时。在 M2 阶段，可复现脚本仅在 `loopx` 试点工作集上产出**非最终试点影子基线**（advisory 遥测；绝不作为晋升证据）。**最终盲测基线/报告**仅在 M3 阶段、第 12.4 节维护者拍板清单拍板后，在维护者批准的样本上产出，并以带日期账本条目记录在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下（本 RFC 仅保留指针；附录之前不得出现带日期标题）。原始日志留在仓库之外，仅保留公开安全聚合。
+- **样本清单**：获批样本文件列出仓库、PR 编号、固定 base SHA、固定 head SHA、merge SHA，以及可选的独立留出标签文件（与引擎配置分开保存）。PR 元数据须**分别**记录全 PR 与逐目录 diff 统计（例如 `#11557` 全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`），绝不混用口径。还须分别记录 `whole_pr`、`production_only`、`test_only`、`docs_only` 与 `per_file` 统计，以及 PR 状态、`mergeable_state` 与 `head_blob_available_locally`；清单缺失或 blob 不可用须输出 `not_measured`，绝不可推断为 0 误报率。
+- **基线输出**：`report.json` + `report.md`，包含样本清单哈希、配置/边界清单哈希、引擎版本、逐 PR diff 统计（全 PR 与目录级）、逐发现规则码、严重度、文件/行号证据、盲裁定标签（由盲审小组填写）、指标聚合（median/P95）与原始耗时。报告还须记录逐臂混淆矩阵与 Precision/Recall/FPR/FNR、分别列出的确定性与语义 Token/耗时聚合，以及裁定披露字段（`adjudication_independent`、`execution_order`、`adjudicator_count`、`label_panel_hash`）；当 `adjudication_independent=false` 或 `adjudicator_count=1` 时，报告仅标注为非最终试点影子证据，排除在晋升之外。在 M2 阶段，可复现脚本仅在 `loopx` 试点工作集上产出**非最终试点影子基线**（advisory 遥测；绝不作为晋升证据）。**最终盲测基线/报告**仅在 M3 阶段、第 12.4 节维护者拍板清单拍板后，在维护者批准的样本上产出，并以带日期账本条目记录在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下（本 RFC 仅保留指针；附录之前不得出现带日期标题）。原始日志留在仓库之外，仅保留公开安全聚合。
 
 ### 12.4 维护者拍板清单（Maintainer Decision Checklist）
 
-本 RFC **不**单方面挑选最终 PR 样本清单，**不**设定最终晋升阈值，也**未**执行盲测。以下每一项均在 M2 → M3 门禁由维护者拍板（M2 的非最终试点影子基线不要求先完成这些项），任何执行均需单独授权：
+本 RFC **不**单方面挑选最终 PR 样本清单，**不**设定最终晋升阈值，也**未**执行盲测。以下每一项均在 M2 → M3 门禁由维护者拍板（M2 的非最终试点影子基线不要求先完成这些项），任何执行均需单独授权。第 9.3 节的 pre-M3 7-PR 未见过 Lark 重放仅为非最终历史试点影子证据；它不挑选最终样本、不设定阈值、不满足任何清单项，也不授权晋升。
 
 - [ ] 最终 PR 样本清单与留出划分（来源仓库、数量、时间窗口、纳入/排除规则）。
-- [ ] Ground truth 标注 owner、盲裁定小组、利益冲突隔离与平局处理流程。
-- [ ] 各指标晋升阈值（误报率、漏报率、额外 Token 开销、评审耗时、实际避免返工），按规则/类别及观察窗口；以及任何 TypeScript 确定性检查是否可成为阻断项。
+- [ ] Ground truth 标注 owner、独立盲裁定小组、利益冲突隔离、平局处理流程、明确禁止同一执行者兼任 ground-truth 标注者与影子裁定者，以及必需披露字段（`adjudication_independent`、`execution_order`、`adjudicator_count`、`label_panel_hash`）。
+- [ ] 各指标晋升阈值（误报率、漏报率、额外 Token 开销、评审耗时、实际避免返工），按规则/类别及观察窗口，在 verdict 生成前预先冻结；以及任何 TypeScript 确定性检查是否可成为阻断项。
 - [ ] `loopx` 上晋升评审前的影子试点时长、遥测留存与隐私/公开安全评审。
 - [ ] 盲测运行的授权执行人/owner、预算与时间，以及 M3 公开安全最终报告存放位置。
 - [ ] 统一 `SDLC Capability` 在 `loopx/capabilities/` 中的标识符、包放置与归属是否批准（本 RFC 只提议收敛，不交付能力 id）。
@@ -358,11 +407,12 @@ flowchart LR
 5. **OD-5：独立盲测 PR 样本清单与晋升阈值**
    - **Owner**：Core Maintainers
    - **选项**：完全由第 12.4 节维护者拍板清单决定；本 RFC 刻意不定最终清单与阈值。
-   - **建议**：在 M2 试点影子遥测与非最终试点基线就绪后，维护者在 M2 → M3 门禁依据第 12.4 节候选维度选定最终样本与阈值，且单独授权 M3 盲测执行。
+   - **建议**：在 M2 试点影子遥测与非最终试点基线就绪后，维护者在 M2 → M3 门禁依据第 12.4 节候选维度选定最终样本与阈值，且单独授权 M3 盲测执行。第 9.3 节 pre-M3 7-PR 重放仅为校准证据，不决定最终样本或阈值。
 
 ## Appendix A: Execution ledger (non-normative)
 
 - **2026-12-20（M0 离线实证切片）**：在 `loopx-project/loopx @ f697d09e90` 上只读运行 `EXP-01`–`EXP-04`，验证 Python AST 0% 误报（`0/9`）、M0 88 模块棘轮 4.79 ms 命中 `live_decision.py` 656L 越线、`loopx anti-entropy inspect` CLI 暖 P95 374.76 ms，并观察到 `js_reference.py` 在 17 个抽样 TS 符号上的计算属性解构 `AE004` 保守阻断（`0/17` 通过；`17/17` 阻断）。同时记录 `#11557` 口径拆分（全 PR 净增 `+905` vs `native_chat` 目录净增 `+277`）、已合入 `#11639` 数据（`101 文件, +9,618/-5,805`）、`#11602` 重写（最终合并 `26 文件, +411/-175`）与 `#11598` TypeScript 能力/Provider 运行时。正式合入后按 M1–M3 在 `docs/architecture/rfcs/ledger/anti-entropy-governance/` 下持续记录。
+- **2026-12-21（pre-M3 7-PR 未见过 Lark 试点影子重放，历史/非最终）**：在锁定队列 `#11629`、`#10656`、`#11725`、`#11766`、`#10889`、`#11582`、`#10886`（明确排除 `#11574`）上只读重放，并对公开 `main @ 4db8749d18` 核验。朴素 L1 `slow_lane` 路由臂 `TP=2/FP=3/TN=2/FN=0`（Precision `40.0%`、Recall `100.0%`、FPR `60.0%`、FNR `0.0%`）vs L1 + L2 架构为主影子（`blocking: false`）`TP=2/FP=0/TN=5/FN=0`（Precision `100.0%`、Recall `100.0%`、FPR `0.0%`、FNR `0.0%`）；额外 Token 开销均值 `2,596.9` / 中位 `1,772` / P95 `4,293` tokens/PR；确定性耗时中位 `18.143 ms` / P95 `104.430 ms`；语义观察耗时中位 `8.296 s` / P95 `9.034 s`；实际避免返工 `0`。仅记录为非最终试点影子证据与校准输入，不是 M3 独立盲测；完整证据见第 9.3 节。
 
 ## Appendix B: Decision log
 
@@ -373,6 +423,7 @@ flowchart LR
 | 2026-12-20 | 将定位提升为通用 TypeScript `SDLC Capability` 统一收敛路线；`loopx` 作为首个影子/只观察试点；收敛 `anti_entropy`、`change_quality` 与事前查重 | 待 Maintainer 评审批准 | 仅单点工具；仅 Python 引擎；新增独立治理运行时 | Sections 1, 3, 5, 6, 8, 11, 13 |
 | 2026-12-20 | 左移至需求必要性、设计评审与事前查重；优先落地 Tier 2（Layer 2）语义架构评审；架构违规为主、LOC 为辅；加入反刷指标红线 | 待 Maintainer 评审批准 | LOC 优先治理；仅事后 diff 门禁 | Sections 1, 2, 5, 7, 9, 11 |
 | 2026-12-20 | 将 TypeScript 确定性检查降级为实验/影子（只观察）；修正 `#11557` 全 PR（`+905`）vs `native_chat` 目录（`+277`）口径；修正已合入 `#11639` 与重写后 `#11602` 事实；新增第 12 节独立盲测协议与维护者拍板清单 | 待 Maintainer 评审批准 | 将 TS 检查视为阻断门禁；混用全 PR 与目录 LOC | Sections 1, 2, 4, 6, 8, 9, 10, 11, 12, 13, Appendix C |
+| 2026-12-21 | 记录 7-PR 未见过 Lark pre-M3 非最终试点影子证据（历史重放，排除 `#11574`）并校准：第 12.2 节 `FPR = FP/(FP+TN)` / `FNR = FN/(FN+TP)` 与历史重放 vs 实时试点返工区分；纯 net-new/测试为主 CLEAN 边界；按 owner/职责判定跨栈语义而非 Python+TS 扩展名启发式；次级 87 热点棘轮与 Layer 2 抑制；M3 独立裁定者与执行顺序披露 | 待 Maintainer 评审批准 | 朴素 `slow_lane`/路由或文件扩展名跨栈启发式；棘轮覆盖架构裁决；将单人重放当作 M3 盲测 | Sections 1, 5.2, 5.4, 8, 9.2, 9.3, 11, 12.1–12.4, 13, Appendices A, C, E |
 
 ## Appendix C: Evidence registry
 
@@ -387,6 +438,7 @@ flowchart LR
 | E5 | Workbench TS 管家 M0 基线共 8 文件 12,585L 绕过 Core；`#11625` 删 `steward-main-wake.ts` `-853L`，其合并提交 `57935626c7` 剩余 7 文件合计 11,526L，与当前 post-`#11625` 基线一致（7 文件 11,526L；87 个现存热点模块：7 管家 + 79 `native_chat` + `live_decision.py`） | `f697d09e90` + PR `#11625` + 当前树 | 本地行数统计 `steward-*.ts` + GitHub PR 元数据 | **已核验**（M0 基线 `f697d09e90`：8 文件 `12,585L` [排除 `steward-main-wake.ts` 的 7 个兄弟文件反事实合计 `11,732L = 12,585 - 853`，不是任一提交树合计]；`#11625` 合并提交 `57935626c7` 删 `steward-main-wake.ts` `-853L` 后：7 文件 `11,526L`；当前 post-`#11625` 树：7 文件 `11,526L`，87 个现存模块；`#11625` `16 文件, +1,375/-4,601`） | 仅统计源码结构与公开 PR |
 | E6 | `loopx-workflow` 5 层全生命周期约束实测净降 `-21.0%` 且护栏 `498L <= 500L` | `JustinIanAI/loopx-workflow` PR `#207`, `#212`, `#216`, `#217`, `#223`, `#224` | GitHub PR metadata & validation matrices | **已核验**（`32,457L → 25,643L`, 诚实停在中期 Gate） | 公开仓库历史实证 |
 | E7 | 双语言 TypeScript 能力/Provider 运行时合入 | `loopx-project/loopx` PR `#11598`（合入 `2026-12-19T16:16:00Z`） | `loopx/extensions/ts_extension_host.ts`、`loopx/extensions/manifest.py`、`docs/reference/extensions.md`；GitHub PR 元数据 | **已核验**：`ts_module` 入口、TypeScript hook factory/展示校验器运行在与 Core `effect_runtime` 隔离的池化 Node.js worker 上；`15 文件, +1,445/-65` | 公开仓库源码与 PR 元数据 |
+| E8 | pre-M3 7-PR 未见过 Lark 影子重放：朴素 L1 `slow_lane` 路由 `TP=2/FP=3/TN=2/FN=0` vs L1 + L2 架构为主影子 `blocking: false` `TP=2/FP=0/TN=5/FN=0`；额外 Token 开销均值 `2,596.9` / 中位 `1,772` / P95 `4,293` tokens/PR；确定性耗时中位 `18.143 ms` / P95 `104.430 ms`；语义观察耗时中位 `8.296 s` / P95 `9.034 s`；实际避免返工 `0` | 锁定队列 `#11629`、`#10656`、`#11725`、`#11766`、`#10889`、`#11582`、`#10886`；明确排除 `#11574`；只读基线公开 `main @ 4db8749d18` | 公开 GitHub PR 元数据/diff + 只读 `main` 历史 + 确定性风险车道/anti-entropy 重放；不写仓库、不写 GitHub | **已核验为非最终历史试点影子证据**（n=7 回顾性、单人裁定；完整表与局限见第 9.3 节；不是 M3 独立盲测） | 仅公开 PR 元数据与源码统计；不可外推为生产 FPR/FNR，也不可用于晋升 |
 
 ### C.2 M0 离线重放实验实测结果（2026-12-20 于 `f697d09e90` 只读沙箱实跑）
 
@@ -416,3 +468,4 @@ flowchart LR
 4. **不跑真实代码库实验就会踩隐形地雷**：M0 实跑前，TS 词法器在单文件玩具用例（EXP-03）上表现完美；一放到真实 `steward-*.ts`（M0 `f697d09e90` 7 个兄弟文件反事实合计 `11,732L = 12,585 - 853`，不是任一提交树合计）上就暴露了计算属性解构触发 `17/17` 保守 `AE004` 阻断的问题，直接避免了贸然在主干开启 TS 阻断的事故。
 5. **小样本观察不是比率**：17 样本沙箱保守阻断是修复前置项的证据，不是生产误报率或拦截率；晋升必须走第 12 节盲测协议。
 6. **护栏自身必须有预算上限**：`loopx-workflow` Wave 0 将全部护栏代码压在 `498L <= 500L` 的经验必须继承，防止反熵增系统自身演变成最难维护的巨石模块；且治理目标绝不可通过削减测试、移除安全检查或弱化权限/访问约束来达成。
+7. **强影子重放仍不等于独立盲测**：即使 7-PR 历史重放显示 L1 + L2 零误杀，单人回顾性裁定者在生成 verdict 前先收集 ground truth 仍不满足第 12.1 节晋升独立性。报告必须披露 `adjudication_independent`、`execution_order`、`adjudicator_count` 与 `label_panel_hash`；否则结果仅属非最终试点影子证据。
