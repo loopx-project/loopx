@@ -43,6 +43,24 @@ const registry = (entries: unknown[]): unknown => ({
   entries,
 });
 
+const detectRetiredSymbolInFile = (
+  filePath: string,
+  file: { added_lines?: readonly string[]; patch_lines?: readonly string[] },
+) =>
+  detectRetiredTargetResurrection({
+    registry: parseRetirementRegistryDeclaration(
+      registry([
+        {
+          id: "retired-symbols",
+          status: "retired",
+          target_paths: [filePath],
+          target_symbols: ["legacy_render_card"],
+        },
+      ]),
+    ),
+    files: [{ path: filePath, status: "modified", ...file }],
+  });
+
 test("architecture boundary parser accepts parallel_overlap_patterns and forbidden_parallel_patterns", () => {
   const parsed = parseArchitectureBoundaryDeclaration(boundaries());
   assert.equal(parsed.schema_version, ARCHITECTURE_BOUNDARIES_SCHEMA_VERSION);
@@ -422,57 +440,252 @@ test("stateful unified diff hunk parser skips file headers and treats hunk prefi
   );
 });
 
-test("retired symbol resurrection ignores comments and string literals but flags code", () => {
-  const declaration = parseRetirementRegistryDeclaration(
-    registry([
-      {
-        id: "retired-symbols",
-        status: "retired",
-        target_paths: ["loopx/extensions/lark/module.py"],
-        target_symbols: ["legacy_render_card"],
-      },
-    ]),
+test("retired symbol resurrection ignores language-appropriate comments and literals but flags code", () => {
+  const ignoredPython = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.py",
+    {
+      added_lines: [
+        "# legacy_render_card() comment",
+        "value = 'legacy_render_card'",
+        'value = "legacy_render_card"',
+        'doc = """',
+        "legacy_render_card() still inside triple quoted text",
+        '"""',
+        'doc = """prefix \\""" legacy_render_card() still string"""',
+        'print(f"{{legacy_render_card()}}")',
+        "other = legacy_render_card_helper",
+      ],
+    },
   );
-  const ignored = detectRetiredTargetResurrection({
-    registry: declaration,
-    files: [
-      {
-        path: "loopx/extensions/lark/module.py",
-        status: "modified",
-        added_lines: [
-          "# legacy_render_card() comment",
-          "// legacy_render_card() comment",
-          "/* legacy_render_card() block comment */",
-          "value = 'legacy_render_card'",
-          'value = "legacy_render_card"',
-          "value = `legacy_render_card`",
-          'doc = """',
-          "legacy_render_card() still inside triple quoted text",
-          '"""',
-          "other = legacy_render_card_helper",
-        ],
-      },
+  assert.deepEqual(ignoredPython.symbol_resurrections, []);
+
+  const ignoredJs = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.ts",
+    {
+      added_lines: [
+        "#!/usr/bin/env node legacy_render_card()",
+        "// legacy_render_card() comment",
+        "/* legacy_render_card() block comment */",
+        "const value = 'legacy_render_card';",
+        'const other = "legacy_render_card";',
+        "const tpl = `legacy_render_card()`;",
+        "const regex = /legacy_render_card/;",
+        "const hash = value;",
+      ],
+    },
+  );
+  assert.deepEqual(ignoredJs.symbol_resurrections, []);
+
+  const flaggedJs = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.ts",
+    {
+      added_lines: [
+        "/* begin block",
+        "legacy_render_card() inside block comment",
+        'end block */ prefix = value + "string" + legacy_render_card(other)',
+      ],
+    },
+  );
+  assert.deepEqual(
+    flaggedJs.symbol_resurrections.map((entry) => entry.line),
+    ['end block */ prefix = value + "string" + legacy_render_card(other)'],
+  );
+
+  const flaggedPython = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.py",
+    {
+      added_lines: [
+        'doc = """',
+        "legacy_render_card() inside docstring",
+        '"""',
+        'doc = """prefix """ + legacy_render_card()',
+        "# 中文 legacy_render_card() comment",
+      ],
+    },
+  );
+  assert.deepEqual(
+    flaggedPython.symbol_resurrections.map((entry) => entry.line),
+    ['doc = """prefix """ + legacy_render_card()'],
+  );
+});
+
+test("language-aware lexer handles regex literals, template code and f-string expressions", () => {
+  const cases: Array<[string, 0 | 1, readonly string[]]> = [
+    ["const q = /\"/; legacy_render_card();", 0, ["const q = /\"/; legacy_render_card();"]],
+    ["const q = /#'/; legacy_render_card();", 0, ["const q = /#'/; legacy_render_card();"]],
+    ["const q = /[//]/; legacy_render_card();", 0, ["const q = /[//]/; legacy_render_card();"]],
+    ["const ratio = a / b / c; legacy_render_card();", 0, ["const ratio = a / b / c; legacy_render_card();"]],
+    ["if (ready) /\\\"/.test(value); legacy_render_card();", 0, ["if (ready) /\\\"/.test(value); legacy_render_card();"]],
+    ["const x = `${legacy_render_card()}`;", 0, ["const x = `${legacy_render_card()}`;"]],
+    ["const x = `${`${legacy_render_card()}`}`;", 0, ["const x = `${`${legacy_render_card()}`}`;"]],
+    ["const x = `legacy_render_card()`;", 0, []],
+    ['print(f"{legacy_render_card()}")', 1, ['print(f"{legacy_render_card()}")']],
+    ["print(F'{legacy_render_card()}')", 1, ["print(F'{legacy_render_card()}')"]],
+    ['print(rf"{legacy_render_card()}")', 1, ['print(rf"{legacy_render_card()}")']],
+    ["print(fr'{legacy_render_card()}')", 1, ["print(fr'{legacy_render_card()}')"]],
+    ['x = f"""{legacy_render_card()}"""', 1, ['x = f"""{legacy_render_card()}"""']],
+    ['x = f"{f\'{legacy_render_card()}\'}"', 1, ['x = f"{f\'{legacy_render_card()}\'}"']],
+    ['print(f"{{legacy_render_card()}}")', 1, []],
+    ['print(f"{{legacy_render_card()}} {legacy_render_card()}")', 1, ['print(f"{{legacy_render_card()}} {legacy_render_card()}")']],
+    ['print(f"{value:{legacy_render_card()}}")', 1, ['print(f"{value:{legacy_render_card()}}")']],
+    ['doc = """prefix \\""" legacy_render_card() still string"""', 1, []],
+    ['doc = """prefix """ + legacy_render_card()', 1, ['doc = """prefix """ + legacy_render_card()']],
+  ];
+  for (const [sourceLine, fileKind, expectedLines] of cases) {
+    const path = fileKind === 0
+      ? "loopx/extensions/lark/module.ts"
+      : "loopx/extensions/lark/module.py";
+    const detected = detectRetiredSymbolInFile(path, { added_lines: [sourceLine] });
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      expectedLines,
+      sourceLine,
+    );
+  }
+});
+
+test("unified diff lexical streaming keeps head-side context and added lines in order", () => {
+  const fnPatch = [
+    "@@ -1,3 +1,4 @@",
+    "-/* old opening",
+    "+/* new opening",
+    " context in comment",
+    " */",
+    "+legacy_render_card() after comment close",
+  ];
+  assert.deepEqual(
+    parseUnifiedDiffHunkLines(fnPatch).head_lines.map((entry) => ({
+      origin: entry.origin,
+      text: entry.text,
+      file_index: entry.file_index,
+    })),
+    [
+      { origin: "added", text: "/* new opening", file_index: 0 },
+      { origin: "context", text: "context in comment", file_index: 0 },
+      { origin: "context", text: "*/", file_index: 0 },
+      { origin: "added", text: "legacy_render_card() after comment close", file_index: 0 },
+    ],
+  );
+  const fnJs = detectRetiredSymbolInFile("loopx/extensions/lark/module.ts", {
+    patch_lines: fnPatch,
+  });
+  assert.deepEqual(
+    fnJs.symbol_resurrections.map((entry) => entry.line),
+    ["legacy_render_card() after comment close"],
+  );
+
+  const fpJs = detectRetiredSymbolInFile("loopx/extensions/lark/module.ts", {
+    patch_lines: [
+      "@@ -1,2 +1,3 @@",
+      " /* comment",
+      "+legacy_render_card() inside comment",
+      " */",
     ],
   });
-  assert.deepEqual(ignored.symbol_resurrections, []);
+  assert.deepEqual(fpJs.symbol_resurrections, []);
 
-  const flagged = detectRetiredTargetResurrection({
-    registry: declaration,
-    files: [
-      {
-        path: "loopx/extensions/lark/module.py",
-        status: "modified",
-        added_lines: [
-          "/* begin block",
-          "legacy_render_card() inside block comment",
-          'end block */ prefix = value + "string" + legacy_render_card(other)',
-        ],
-      },
+  const fpPython = detectRetiredSymbolInFile("loopx/extensions/lark/module.py", {
+    patch_lines: [
+      "@@ -1,2 +1,3 @@",
+      ' """docstring',
+      "+legacy_render_card() inside docstring",
+      ' """',
+    ],
+  });
+  assert.deepEqual(fpPython.symbol_resurrections, []);
+
+  const fnPython = detectRetiredSymbolInFile("loopx/extensions/lark/module.py", {
+    patch_lines: [
+      "@@ -1,3 +1,4 @@",
+      '-"""old opening',
+      '+"""new opening',
+      " docstring context",
+      ' """',
+      "+legacy_render_card() after docstring",
     ],
   });
   assert.deepEqual(
-    flagged.symbol_resurrections.map((entry) => entry.line),
-    ['end block */ prefix = value + "string" + legacy_render_card(other)'],
+    fnPython.symbol_resurrections.map((entry) => entry.line),
+    ["legacy_render_card() after docstring"],
+  );
+});
+
+test("unified diff parser handles bare patches and counted multi-file boundaries", () => {
+  const barePatch = [
+    "--- a/src/module.ts",
+    "+++ b/src/module.ts",
+    "-old",
+    "+legacy_render_card()",
+  ];
+  const bare = parseUnifiedDiffHunkLines(barePatch);
+  assert.deepEqual(bare.deleted, [{ line_index: 3, text: "old" }]);
+  assert.deepEqual(bare.added, [{ line_index: 4, text: "legacy_render_card()" }]);
+  assert.deepEqual(bare.head_lines, [
+    {
+      line_index: 4,
+      text: "legacy_render_card()",
+      origin: "added",
+      file_index: 0,
+    },
+  ]);
+  const detectedBare = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.ts",
+    { patch_lines: barePatch },
+  );
+  assert.deepEqual(
+    detectedBare.symbol_resurrections.map((entry) => ({
+      line: entry.line,
+      line_index: entry.line_index,
+    })),
+    [{ line: "legacy_render_card()", line_index: 4 }],
+  );
+
+  const bareSymbols = parseUnifiedDiffHunkLines([
+    '---PermissionError("removed")',
+    "+++return True",
+  ]);
+  assert.deepEqual(bareSymbols.deleted, [
+    { line_index: 1, text: '--PermissionError("removed")' },
+  ]);
+  assert.deepEqual(bareSymbols.added, [
+    { line_index: 2, text: "++return True" },
+  ]);
+
+  const multiFilePatch = [
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,1 +1,1 @@",
+    "-old",
+    "+new",
+    "--- a/src/b.ts",
+    "+++ b/src/b.ts",
+    "@@ -1,1 +1,1 @@",
+    "-oldb",
+    "+legacy_render_card()",
+  ];
+  const multiFile = parseUnifiedDiffHunkLines(multiFilePatch);
+  assert.deepEqual(multiFile.deleted, [
+    { line_index: 4, text: "old" },
+    { line_index: 9, text: "oldb" },
+  ]);
+  assert.deepEqual(multiFile.added, [
+    { line_index: 5, text: "new" },
+    { line_index: 10, text: "legacy_render_card()" },
+  ]);
+  assert.deepEqual(multiFile.head_lines, [
+    { line_index: 5, text: "new", origin: "added", file_index: 0 },
+    { line_index: 10, text: "legacy_render_card()", origin: "added", file_index: 1 },
+  ]);
+  const detectedMulti = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.ts",
+    { patch_lines: multiFilePatch },
+  );
+  assert.deepEqual(
+    detectedMulti.symbol_resurrections.map((entry) => ({
+      line: entry.line,
+      line_index: entry.line_index,
+    })),
+    [{ line: "legacy_render_card()", line_index: 10 }],
   );
 });
 

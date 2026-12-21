@@ -556,44 +556,776 @@ export interface UnifiedDiffHunkLine {
   text: string;
 }
 
+export interface UnifiedDiffHeadLine extends UnifiedDiffHunkLine {
+  origin: "context" | "added";
+  file_index: number;
+}
+
 export interface UnifiedDiffHunkContent {
   added: UnifiedDiffHunkLine[];
   deleted: UnifiedDiffHunkLine[];
+  head_lines: UnifiedDiffHeadLine[];
 }
 
 const UNIFIED_DIFF_HUNK_HEADER =
-  /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u;
+  /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/u;
+
+function parseUnifiedDiffHunkCounts(
+  line: string,
+): { oldCount: number; newCount: number } | null {
+  const match = UNIFIED_DIFF_HUNK_HEADER.exec(line);
+  if (match === null) return null;
+  const oldCount = match[2] === undefined
+    ? 1
+    : Number.parseInt(match[2], 10);
+  const newCount = match[4] === undefined
+    ? 1
+    : Number.parseInt(match[4], 10);
+  if (!Number.isFinite(oldCount) || !Number.isFinite(newCount)) return null;
+  return { oldCount, newCount };
+}
 
 /** Parse unified-diff lines statefully. File headers (`--- ` / `+++ `) and
- * metadata before the first hunk are ignored; inside a hunk, every `+`/`-`
- * line is content, including added lines starting with `++` and deleted lines
- * starting with `--`. Only the no-newline marker is skipped. */
+ * metadata are recognized outside hunks or before the first hunk. Inside a
+ * counted hunk, every `+`/`-` line is content (including `++...` / `--...`
+ * payloads), and hunk counts decide when the hunk ends so a following plain
+ * `--- ` / `+++ ` header pair starts a new file boundary. Bare hunkless patch
+ * bodies skip only an optional leading `--- ` / `+++ ` header pair. Head-side
+ * lines preserve context and added lines in source order for lexical scanning. */
 export function parseUnifiedDiffHunkLines(
   patchLines: readonly string[],
 ): UnifiedDiffHunkContent {
   const added: UnifiedDiffHunkLine[] = [];
   const deleted: UnifiedDiffHunkLine[] = [];
+  const headLines: UnifiedDiffHeadLine[] = [];
+  const pushHead = (
+    lineIndex: number,
+    text: string,
+    origin: "context" | "added",
+    fileIndex: number,
+  ): void => {
+    headLines.push({
+      line_index: lineIndex,
+      text,
+      origin,
+      file_index: fileIndex,
+    });
+  };
+  let hasHunkHeader = false;
+  for (const rawLine of patchLines) {
+    if (
+      typeof rawLine === "string"
+      && UNIFIED_DIFF_HUNK_HEADER.test(rawLine)
+    ) {
+      hasHunkHeader = true;
+      break;
+    }
+  }
+  if (!hasHunkHeader) {
+    let startIndex = 0;
+    while (startIndex < patchLines.length) {
+      const candidate = patchLines[startIndex];
+      if (typeof candidate !== "string") {
+        startIndex += 1;
+        continue;
+      }
+      if (
+        candidate.startsWith("diff --git ")
+        || candidate.startsWith("index ")
+        || candidate.startsWith("new file mode ")
+        || candidate.startsWith("deleted file mode ")
+        || candidate.startsWith("similarity index ")
+        || candidate.startsWith("rename from ")
+        || candidate.startsWith("rename to ")
+      ) {
+        startIndex += 1;
+        continue;
+      }
+      break;
+    }
+    const firstLine = patchLines[startIndex];
+    const secondLine = patchLines[startIndex + 1];
+    if (
+      typeof firstLine === "string"
+      && typeof secondLine === "string"
+      && firstLine.startsWith("--- ")
+      && secondLine.startsWith("+++ ")
+    ) {
+      startIndex += 2;
+    }
+    for (let index = startIndex; index < patchLines.length; index += 1) {
+      const rawLine = patchLines[index];
+      if (typeof rawLine !== "string") continue;
+      if (rawLine.startsWith("\\ No newline at end of file")) continue;
+      if (rawLine.startsWith("+")) {
+        const text = rawLine.slice(1);
+        added.push({ line_index: index + 1, text });
+        pushHead(index + 1, text, "added", 0);
+      } else if (rawLine.startsWith("-")) {
+        deleted.push({ line_index: index + 1, text: rawLine.slice(1) });
+      } else if (rawLine.startsWith(" ")) {
+        pushHead(index + 1, rawLine.slice(1), "context", 0);
+      } else if (rawLine === "") {
+        pushHead(index + 1, "", "context", 0);
+      }
+    }
+    return { added, deleted, head_lines: headLines };
+  }
+
   let inHunk = false;
+  let remainingOld = 0;
+  let remainingNew = 0;
+  let fileIndex = 0;
+  let fileOpen = false;
+  let fileHasContent = false;
+  let pendingOldHeader = false;
+  const startNewFile = (): void => {
+    if (fileOpen) fileIndex += 1;
+    fileOpen = true;
+    fileHasContent = false;
+    inHunk = false;
+    remainingOld = 0;
+    remainingNew = 0;
+    pendingOldHeader = false;
+  };
   for (let index = 0; index < patchLines.length; index += 1) {
     const rawLine = patchLines[index];
     if (typeof rawLine !== "string") continue;
     if (rawLine.startsWith("diff --git ")) {
-      inHunk = false;
+      startNewFile();
       continue;
     }
-    if (UNIFIED_DIFF_HUNK_HEADER.test(rawLine)) {
-      inHunk = true;
+    if (rawLine.startsWith("@@ ")) {
+      const counts = parseUnifiedDiffHunkCounts(rawLine);
+      if (counts === null) continue;
+      if (!fileOpen) {
+        fileOpen = true;
+        fileIndex = 0;
+        fileHasContent = false;
+      }
+      fileHasContent = true;
+      pendingOldHeader = false;
+      remainingOld = counts.oldCount;
+      remainingNew = counts.newCount;
+      inHunk = remainingOld > 0 || remainingNew > 0;
       continue;
     }
-    if (!inHunk) continue;
-    if (rawLine.startsWith("\\ No newline at end of file")) continue;
-    if (rawLine.startsWith("+")) {
-      added.push({ line_index: index + 1, text: rawLine.slice(1) });
-    } else if (rawLine.startsWith("-")) {
-      deleted.push({ line_index: index + 1, text: rawLine.slice(1) });
+    if (inHunk) {
+      if (rawLine.startsWith("\\ No newline at end of file")) continue;
+      if (rawLine.startsWith("+")) {
+        if (remainingNew > 0) {
+          const text = rawLine.slice(1);
+          added.push({ line_index: index + 1, text });
+          pushHead(index + 1, text, "added", fileIndex);
+          remainingNew -= 1;
+        }
+      } else if (rawLine.startsWith("-")) {
+        if (remainingOld > 0) {
+          deleted.push({ line_index: index + 1, text: rawLine.slice(1) });
+          remainingOld -= 1;
+        }
+      } else if (rawLine.startsWith(" ") || rawLine === "") {
+        if (remainingOld > 0 || remainingNew > 0) {
+          const text = rawLine === "" ? "" : rawLine.slice(1);
+          pushHead(index + 1, text, "context", fileIndex);
+          if (remainingOld > 0) remainingOld -= 1;
+          if (remainingNew > 0) remainingNew -= 1;
+        }
+      }
+      if (remainingOld <= 0 && remainingNew <= 0) inHunk = false;
+      continue;
     }
+    if (rawLine.startsWith("--- ")) {
+      pendingOldHeader = true;
+      continue;
+    }
+    if (rawLine.startsWith("+++ ")) {
+      if (pendingOldHeader) {
+        if (!fileOpen) {
+          fileOpen = true;
+          fileIndex = 0;
+          fileHasContent = false;
+        } else if (fileHasContent) {
+          fileIndex += 1;
+          fileHasContent = false;
+        }
+      }
+      pendingOldHeader = false;
+      continue;
+    }
+    pendingOldHeader = false;
   }
-  return { added, deleted };
+  return { added, deleted, head_lines: headLines };
+}
+
+type SourceLanguage = "js" | "python" | "generic";
+
+interface LexerContext {
+  source: string;
+  chars: string[];
+}
+
+function detectSourceLanguage(filePath: string): SourceLanguage {
+  const lower = filePath.toLowerCase();
+  if (/\.(?:[cm]?[jt]sx?)$/u.test(lower)) return "js";
+  if (
+    lower.endsWith(".py")
+    || lower.endsWith(".pyw")
+    || lower.endsWith(".pyi")
+  ) {
+    return "python";
+  }
+  return "generic";
+}
+
+function blankLexRange(
+  context: LexerContext,
+  start: number,
+  end: number,
+): void {
+  const limit = Math.min(end, context.chars.length);
+  for (let index = Math.max(0, start); index < limit; index += 1) {
+    const char = context.source[index]!;
+    if (char !== "\n" && char !== "\r") context.chars[index] = " ";
+  }
+}
+
+function isIdentifierStartChar(char: string | undefined): boolean {
+  if (char === undefined) return false;
+  const code = char.charCodeAt(0);
+  return char === "$"
+    || char === "_"
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122);
+}
+
+function isIdentifierPartChar(char: string | undefined): boolean {
+  if (char === undefined) return false;
+  const code = char.charCodeAt(0);
+  return char === "$"
+    || char === "_"
+    || (code >= 48 && code <= 57)
+    || (code >= 65 && code <= 90)
+    || (code >= 97 && code <= 122);
+}
+
+function isPyPrefixLetter(char: string | undefined): boolean {
+  if (char === undefined) return false;
+  const lower = char.toLowerCase();
+  return lower === "r" || lower === "u" || lower === "b" || lower === "f";
+}
+
+const PYTHON_STRING_PREFIXES: ReadonlySet<string> = new Set([
+  "r",
+  "u",
+  "b",
+  "f",
+  "fr",
+  "rf",
+  "br",
+  "rb",
+  "ur",
+  "ru",
+]);
+
+const JS_REGEX_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
+  "return",
+  "throw",
+  "case",
+  "delete",
+  "void",
+  "typeof",
+  "instanceof",
+  "in",
+  "of",
+  "new",
+  "yield",
+  "await",
+  "else",
+  "do",
+  "try",
+  "finally",
+  "if",
+  "while",
+  "for",
+  "with",
+  "switch",
+  "catch",
+]);
+
+function scanJsString(
+  context: LexerContext,
+  startIndex: number,
+  quote: string,
+): number {
+  blankLexRange(context, startIndex, startIndex + 1);
+  let index = startIndex + 1;
+  while (index < context.source.length) {
+    const char = context.source[index]!;
+    if (char === "\\") {
+      const end = Math.min(context.source.length, index + 2);
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (char === quote) {
+      blankLexRange(context, index, index + 1);
+      return index + 1;
+    }
+    if (char === "\n" || char === "\r") return index;
+    blankLexRange(context, index, index + 1);
+    index += 1;
+  }
+  return index;
+}
+
+function scanJsRegex(context: LexerContext, startIndex: number): number {
+  blankLexRange(context, startIndex, startIndex + 1);
+  let index = startIndex + 1;
+  let inClass = false;
+  while (index < context.source.length) {
+    const char = context.source[index]!;
+    if (char === "\\") {
+      const end = Math.min(context.source.length, index + 2);
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (char === "\n" || char === "\r") return index;
+    if (char === "[") {
+      inClass = true;
+      blankLexRange(context, index, index + 1);
+      index += 1;
+      continue;
+    }
+    if (char === "]" && inClass) {
+      inClass = false;
+      blankLexRange(context, index, index + 1);
+      index += 1;
+      continue;
+    }
+    if (char === "/" && !inClass) {
+      blankLexRange(context, index, index + 1);
+      index += 1;
+      while (isIdentifierPartChar(context.source[index])) {
+        blankLexRange(context, index, index + 1);
+        index += 1;
+      }
+      return index;
+    }
+    blankLexRange(context, index, index + 1);
+    index += 1;
+  }
+  return index;
+}
+
+function scanJsTemplate(context: LexerContext, startIndex: number): number {
+  blankLexRange(context, startIndex, startIndex + 1);
+  let index = startIndex + 1;
+  while (index < context.source.length) {
+    const char = context.source[index]!;
+    if (char === "\\") {
+      const end = Math.min(context.source.length, index + 2);
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (char === "`") {
+      blankLexRange(context, index, index + 1);
+      return index + 1;
+    }
+    if (char === "$" && context.source[index + 1] === "{") {
+      blankLexRange(context, index, index + 2);
+      index = scanJsCode(context, index + 2, true);
+      continue;
+    }
+    blankLexRange(context, index, index + 1);
+    index += 1;
+  }
+  return index;
+}
+
+function scanJsCode(
+  context: LexerContext,
+  startIndex: number,
+  stopAtBrace: boolean,
+): number {
+  const { source } = context;
+  let index = startIndex;
+  let regexAllowed = true;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let controlParenDepth: number | null = null;
+  let pendingControlHeader = false;
+  while (index < source.length) {
+    const char = source[index]!;
+    const next = source[index + 1];
+    if (
+      char === "\n"
+      || char === "\r"
+      || char === " "
+      || char === "\t"
+      || char === "\f"
+      || char === "\v"
+    ) {
+      index += 1;
+      continue;
+    }
+    if (index === 0 && char === "#" && next === "!") {
+      let end = index;
+      while (end < source.length && source[end] !== "\n" && source[end] !== "\r") {
+        end += 1;
+      }
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (char === "/" && next === "/") {
+      let end = index;
+      while (end < source.length && source[end] !== "\n" && source[end] !== "\r") {
+        end += 1;
+      }
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (char === "/" && next === "*") {
+      let end = index + 2;
+      while (
+        end < source.length
+        && !(source[end] === "*" && source[end + 1] === "/")
+      ) {
+        end += 1;
+      }
+      const limit = Math.min(source.length, end + 2);
+      blankLexRange(context, index, limit);
+      index = limit;
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      index = scanJsString(context, index, char);
+      regexAllowed = false;
+      continue;
+    }
+    if (char === "`") {
+      index = scanJsTemplate(context, index);
+      regexAllowed = false;
+      continue;
+    }
+    if (char === "/") {
+      if (regexAllowed) {
+        index = scanJsRegex(context, index);
+        regexAllowed = false;
+      } else {
+        blankLexRange(context, index, index + 1);
+        index += 1;
+        if (source[index] === "=") {
+          blankLexRange(context, index, index + 1);
+          index += 1;
+        }
+        regexAllowed = true;
+      }
+      continue;
+    }
+    if ((char === "+" || char === "-") && next === char) {
+      blankLexRange(context, index, index + 2);
+      index += 2;
+      continue;
+    }
+    if (isIdentifierStartChar(char)) {
+      let end = index + 1;
+      while (isIdentifierPartChar(source[end])) end += 1;
+      const token = source.slice(index, end);
+      if (
+        token === "if"
+        || token === "while"
+        || token === "for"
+        || token === "with"
+        || token === "switch"
+        || token === "catch"
+      ) {
+        pendingControlHeader = true;
+      } else if (token !== "await") {
+        pendingControlHeader = false;
+      }
+      regexAllowed = JS_REGEX_PREFIX_KEYWORDS.has(token);
+      index = end;
+      continue;
+    }
+    if (char >= "0" && char <= "9") {
+      let end = index + 1;
+      while (
+        end < source.length
+        && (isIdentifierPartChar(source[end]) || source[end] === ".")
+      ) {
+        end += 1;
+      }
+      regexAllowed = false;
+      index = end;
+      continue;
+    }
+    if (char === "}") {
+      pendingControlHeader = false;
+      if (stopAtBrace && braceDepth === 0) {
+        blankLexRange(context, index, index + 1);
+        return index + 1;
+      }
+      if (braceDepth > 0) braceDepth -= 1;
+      regexAllowed = true;
+      index += 1;
+      continue;
+    }
+    if (char === "{") {
+      pendingControlHeader = false;
+      braceDepth += 1;
+      regexAllowed = true;
+      index += 1;
+      continue;
+    }
+    if (char === "(") {
+      parenDepth += 1;
+      if (pendingControlHeader) {
+        controlParenDepth = parenDepth;
+        pendingControlHeader = false;
+      }
+      regexAllowed = true;
+      index += 1;
+      continue;
+    }
+    if (char === "[") {
+      regexAllowed = true;
+      index += 1;
+      continue;
+    }
+    if (char === ")") {
+      if (parenDepth > 0) {
+        const closingDepth = parenDepth;
+        parenDepth -= 1;
+        if (controlParenDepth === closingDepth) {
+          controlParenDepth = null;
+          regexAllowed = true;
+        } else {
+          regexAllowed = false;
+        }
+      } else {
+        regexAllowed = false;
+      }
+      index += 1;
+      continue;
+    }
+    if (char === "]" || char === "." || char === "#") {
+      regexAllowed = false;
+      index += 1;
+      continue;
+    }
+    regexAllowed = true;
+    index += 1;
+  }
+  return index;
+}
+
+function matchPythonStringPrefix(
+  source: string,
+  index: number,
+): { prefixLength: number; format: boolean } | null {
+  if (!isPyPrefixLetter(source[index])) return null;
+  if (index > 0 && isIdentifierPartChar(source[index - 1])) return null;
+  let end = index;
+  const letters: string[] = [];
+  while (
+    end < source.length
+    && letters.length < 2
+    && isPyPrefixLetter(source[end])
+  ) {
+    letters.push(source[end]!.toLowerCase());
+    end += 1;
+  }
+  const quote = source[end];
+  if (quote !== "'" && quote !== '"') return null;
+  const key = letters.join("");
+  if (!PYTHON_STRING_PREFIXES.has(key)) return null;
+  return { prefixLength: letters.length, format: letters.includes("f") };
+}
+
+function scanPythonFormatSpec(
+  context: LexerContext,
+  startIndex: number,
+): number {
+  const { source } = context;
+  let index = startIndex;
+  while (index < source.length) {
+    const char = source[index]!;
+    if (char === "{") {
+      blankLexRange(context, index, index + 1);
+      index = scanPythonCode(context, index + 1, true);
+      continue;
+    }
+    if (char === "}") {
+      blankLexRange(context, index, index + 1);
+      return index + 1;
+    }
+    if (char === "\n" || char === "\r") {
+      index += 1;
+      continue;
+    }
+    blankLexRange(context, index, index + 1);
+    index += 1;
+  }
+  return index;
+}
+
+function scanPythonString(
+  context: LexerContext,
+  startIndex: number,
+  prefixLength: number,
+  formatString: boolean,
+): number {
+  const { source } = context;
+  const quoteIndex = startIndex + prefixLength;
+  const quote = source[quoteIndex]!;
+  const quoteTriple = quote + quote + quote;
+  const triple = source.startsWith(quoteTriple, quoteIndex);
+  const delimiter = triple ? quoteTriple : quote;
+  blankLexRange(context, startIndex, quoteIndex + delimiter.length);
+  let index = quoteIndex + delimiter.length;
+  while (index < source.length) {
+    const char = source[index]!;
+    if (char === "\\") {
+      const end = Math.min(source.length, index + 2);
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    if (triple) {
+      if (source.startsWith(delimiter, index)) {
+        blankLexRange(context, index, index + 3);
+        return index + 3;
+      }
+    } else if (char === quote) {
+      blankLexRange(context, index, index + 1);
+      return index + 1;
+    } else if (char === "\n" || char === "\r") {
+      return index;
+    }
+    if (formatString && char === "{") {
+      if (source[index + 1] === "{") {
+        blankLexRange(context, index, index + 2);
+        index += 2;
+        continue;
+      }
+      blankLexRange(context, index, index + 1);
+      index = scanPythonCode(context, index + 1, true);
+      continue;
+    }
+    if (formatString && char === "}") {
+      if (source[index + 1] === "}") {
+        blankLexRange(context, index, index + 2);
+        index += 2;
+        continue;
+      }
+      blankLexRange(context, index, index + 1);
+      index += 1;
+      continue;
+    }
+    blankLexRange(context, index, index + 1);
+    index += 1;
+  }
+  return index;
+}
+
+function scanPythonCode(
+  context: LexerContext,
+  startIndex: number,
+  stopAtBrace: boolean,
+): number {
+  const { source } = context;
+  let index = startIndex;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  while (index < source.length) {
+    const char = source[index]!;
+    if (
+      char === "\n"
+      || char === "\r"
+      || char === " "
+      || char === "\t"
+      || char === "\f"
+      || char === "\v"
+    ) {
+      index += 1;
+      continue;
+    }
+    if (char === "#") {
+      let end = index;
+      while (end < source.length && source[end] !== "\n" && source[end] !== "\r") {
+        end += 1;
+      }
+      blankLexRange(context, index, end);
+      index = end;
+      continue;
+    }
+    const prefix = matchPythonStringPrefix(source, index);
+    if (prefix !== null) {
+      index = scanPythonString(
+        context,
+        index,
+        prefix.prefixLength,
+        prefix.format,
+      );
+      continue;
+    }
+    if (char === "'" || char === '"') {
+      index = scanPythonString(context, index, 0, false);
+      continue;
+    }
+    if (
+      stopAtBrace
+      && char === ":"
+      && braceDepth === 0
+      && parenDepth === 0
+      && bracketDepth === 0
+    ) {
+      blankLexRange(context, index, index + 1);
+      return scanPythonFormatSpec(context, index + 1);
+    }
+    if (char === "(") {
+      parenDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === ")") {
+      if (parenDepth > 0) parenDepth -= 1;
+      index += 1;
+      continue;
+    }
+    if (char === "[") {
+      bracketDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === "]") {
+      if (bracketDepth > 0) bracketDepth -= 1;
+      index += 1;
+      continue;
+    }
+    if (char === "{") {
+      braceDepth += 1;
+      index += 1;
+      continue;
+    }
+    if (char === "}") {
+      if (stopAtBrace && braceDepth === 0) {
+        blankLexRange(context, index, index + 1);
+        return index + 1;
+      }
+      if (braceDepth > 0) braceDepth -= 1;
+      index += 1;
+      continue;
+    }
+    index += 1;
+  }
+  return index;
 }
 
 interface LexicalScanState {
@@ -695,7 +1427,7 @@ function sanitizeCodeLine(rawLine: string, state: LexicalScanState): string {
   return output;
 }
 
-function sanitizedCodeLines(lines: readonly string[]): string[] {
+function sanitizedGenericLines(lines: readonly string[]): string[] {
   const state: LexicalScanState = {
     inBlockComment: false,
     tripleQuote: null,
@@ -704,25 +1436,44 @@ function sanitizedCodeLines(lines: readonly string[]): string[] {
   return lines.map((line) => sanitizeCodeLine(line, state));
 }
 
-function addedContentLines(
+function sanitizeHeadLines(
+  language: SourceLanguage,
+  lines: readonly string[],
+): string[] {
+  if (lines.length === 0) return [];
+  if (language === "generic") return sanitizedGenericLines(lines);
+  const source = lines.join("\n");
+  const context: LexerContext = {
+    source,
+    chars: source.split(""),
+  };
+  if (language === "js") {
+    scanJsCode(context, 0, false);
+  } else {
+    scanPythonCode(context, 0, false);
+  }
+  const sanitized = context.chars.join("").split("\n");
+  return lines.map((_, index) => sanitized[index] ?? "");
+}
+
+function headLinesForFile(
   file: RetiredTargetDiffFile,
-): Array<{ lineIndex: number; text: string }> {
+): UnifiedDiffHeadLine[] {
   if (Array.isArray(file.patch_lines) && file.patch_lines.length > 0) {
-    return parseUnifiedDiffHunkLines(file.patch_lines).added.map((entry) => ({
-      lineIndex: entry.line_index,
-      text: entry.text,
-    }));
+    return parseUnifiedDiffHunkLines(file.patch_lines).head_lines;
   }
   return (file.added_lines ?? []).map((text, index) => ({
-    lineIndex: index + 1,
+    line_index: index + 1,
     text,
+    origin: "added",
+    file_index: 0,
   }));
 }
 
 /** Detect retired file-path and retired-symbol resurrection in a diff.
  * Path resurrections inspect files present on the head side; symbol
- * resurrections inspect `+` lines only, ignoring removed/context lines and
- * comments or string literals. */
+ * resurrections inspect only added lines while streaming head-side context and
+ * added lines through a language-aware lexer scoped per file boundary. */
 export function detectRetiredTargetResurrection(params: {
   registry: RetirementRegistryDeclaration;
   files: readonly RetiredTargetDiffFile[];
@@ -754,33 +1505,49 @@ export function detectRetiredTargetResurrection(params: {
       }
     }
     if (targets.symbols.length === 0) continue;
-    const addedLines = addedContentLines(file);
-    if (addedLines.length === 0) continue;
-    const sanitizedLines = sanitizedCodeLines(
-      addedLines.map((entry) => entry.text),
-    );
-    for (const target of targets.symbols) {
-      if (
-        target.path !== null
-        && !matchesRepoPathPattern(filePath, target.path)
+    const headLines = headLinesForFile(file);
+    if (headLines.length === 0) continue;
+    const language = detectSourceLanguage(filePath);
+    let groupStart = 0;
+    while (groupStart < headLines.length) {
+      const groupFileIndex = headLines[groupStart]!.file_index;
+      let groupEnd = groupStart + 1;
+      while (
+        groupEnd < headLines.length
+        && headLines[groupEnd]!.file_index === groupFileIndex
       ) {
-        continue;
+        groupEnd += 1;
       }
-      for (let lineIndex = 0; lineIndex < addedLines.length; lineIndex += 1) {
-        const line = addedLines[lineIndex]!;
-        const sanitized = sanitizedLines[lineIndex]!;
-        if (!containsBoundedSymbol(sanitized, target.symbol)) continue;
-        const key = `${target.entry_id}\0${filePath}\0${target.symbol}`;
-        if (seenSymbols.has(key)) continue;
-        seenSymbols.add(key);
-        symbolResurrections.push({
-          symbol: target.symbol,
-          entry_id: target.entry_id,
-          path: filePath,
-          line_index: line.lineIndex,
-          line: line.text.trim().slice(0, 240),
-        });
+      const group = headLines.slice(groupStart, groupEnd);
+      const sanitizedLines = sanitizeHeadLines(
+        language,
+        group.map((entry) => entry.text),
+      );
+      for (const target of targets.symbols) {
+        if (
+          target.path !== null
+          && !matchesRepoPathPattern(filePath, target.path)
+        ) {
+          continue;
+        }
+        for (let offset = 0; offset < group.length; offset += 1) {
+          const line = group[offset]!;
+          if (line.origin !== "added") continue;
+          const sanitized = sanitizedLines[offset] ?? "";
+          if (!containsBoundedSymbol(sanitized, target.symbol)) continue;
+          const key = `${target.entry_id}\0${filePath}\0${target.symbol}`;
+          if (seenSymbols.has(key)) continue;
+          seenSymbols.add(key);
+          symbolResurrections.push({
+            symbol: target.symbol,
+            entry_id: target.entry_id,
+            path: filePath,
+            line_index: line.line_index,
+            line: line.text.trim().slice(0, 240),
+          });
+        }
       }
+      groupStart = groupEnd;
     }
   }
   return {
