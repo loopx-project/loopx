@@ -13,6 +13,7 @@
   "coordination.local_authority.todo_source",
   "coordination.local_authority.todo_snapshot",
   "todo.context.page",
+  "todo.markdown.render",
   "work_item.context.project",
   "work_item.yardstick.presentation",
   "capability_hook.turn_context.project",
