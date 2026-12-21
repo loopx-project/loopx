@@ -141,6 +141,34 @@ def _run_cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
     return code, json.loads(buf.getvalue())
 
 
+def test_material_recovery_checks_new_observe_only_routes_without_granting_access(tmp_path):
+    from loopx.extensions.lark import routed_inbox
+
+    project = _init_project(tmp_path)
+    config = _write_collector(project)
+    scope = dict(project=project, config_path=config)
+    event = {
+        "schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared",
+        "sender_type": "user", "sender_id": "ou_peer_hot00001", "create_time": "1734160000000",
+        "content": json.dumps({"text": "ordinary update"}), "mentions": [],
+    }
+    routed_inbox.ingest_routed_lark_event_inbox(
+        **scope, events=[dict(event, event_id="evt_primary", chat_id="oc_primaryhot0001")], execute=True,
+    )
+    page = routed_inbox.material_review_page(**scope, limit=1)
+    assert len(page["items"]) == 1
+    assert routed_inbox.material_review_page_existing_receipts(**scope, page=page) == []
+    alert = "oc_alerthot00001"
+    _run_collector_events(tmp_path, project, config, [dict(event, chat_id=alert, event_id="evt_shadow")])
+    with pytest.raises(ValueError, match="configured route_key"):
+        resolve_routed_lark_inbox_route(**scope, route_key=joined_chat_route_key(alert))
+    with pytest.raises(ValueError, match="receipt"):
+        routed_inbox.material_review_page_existing_receipts(**scope, page=page)
+    with pytest.raises(ValueError, match="exactly one"):
+        routed_inbox.acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
+
+
 def test_joined_wildcard_route_matching_and_routed_inbox_hot_wakeup(tmp_path: Path) -> None:
     """`joined:*` wakes routed urgency and resolves inbox strictly after Speak-Grant approval."""
     project = _init_project(tmp_path)

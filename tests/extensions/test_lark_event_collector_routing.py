@@ -912,6 +912,13 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
         == ".loopx/config/lark/requirements-beta.json"
     )
 
+    # A duplicate in the second route must not leave the first route partially acknowledged.
+    with pytest.raises(ValueError, match="valid Lark message ids"):
+        acknowledge_routed_lark_event_inbox(
+            project=project, config_path=collector,
+            message_ids=["om_public_alpha", "om_public_beta", "om_public_beta"], execute=True,
+        )
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
     acknowledged = acknowledge_routed_lark_event_inbox(
         project=project,
         config_path=collector,
@@ -1091,6 +1098,86 @@ def test_disabled_route_inbox_message_resolution_fails_closed(
             config_path=collector,
             message_id="om_public_fixture_disabled",
         )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_material_recovery_requires_an_unambiguous_ack_even_outside_page(tmp_path, monkeypatch, limit):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.extensions.lark import routed_inbox
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    for name in ("alpha", "beta"):
+        path = collector.parent / f"requirements-{name}.json"
+        config = json.loads(path.read_text())
+        config["material_review"] = {"enabled": True, "drain_limit": 10}
+        path.write_text(json.dumps(config))
+    event = {"schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared",
+             "content": "fixture", "create_time": "1796000000000"}
+    ingest_routed_lark_event_inbox(**scope, events=[
+        dict(event, chat_id=alpha, event_id="evt_alpha"),
+        dict(event, chat_id=beta, event_id="evt_beta", create_time="1796000000001"),
+    ], execute=True)
+    source = load_lark_event_inbox_config(project=project, config_path=collector.parent / "requirements-alpha.json")
+    assert record_verified_reply_receipt(
+        source, "om_shared", event_id="evt_alpha", provider_receipt="sha256:" + "a" * 64,
+        reply_message_id="om_sent",
+    )
+    monkeypatch.setattr(lark_inbox, "resolve_goal_lark_inbox_scope", lambda **_: (project, collector))
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (project / "registry.json", project))
+    page = routed_inbox.material_review_page(**scope, limit=limit)
+    assert len(page["items"]) == limit and page["items"][0]["event_id"] == "evt_alpha"
+    ref = page["material_review_page_ref"]
+    args = dict(registry_path=project / "registry.json", goal_id="demo", agent_id="agent", page_ref=ref, limit=limit)
+    with pytest.raises(ValueError, match="exactly one"):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)
+    blocked = lark_inbox.capture_material_review_work_lane(**args)
+    assert "error" in blocked and "recovery_note" not in blocked and "unacked" not in blocked
+    assert "om_shared" not in blocked["error"] and "requirements-" not in blocked["error"]
+    messages = []
+    service = SimpleNamespace(
+        store=SimpleNamespace(append_message=lambda _, **kw: messages.append(kw["text"])),
+        controller=SimpleNamespace(registry_path=args["registry_path"]),
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        service, {"goal_id": "demo", "agent_id": "agent"}, session="demo", page_ref=ref, drain_limit=limit,
+    )
+    assert "--expect-material-page" in messages[0] and "lark-inbox ack" not in messages[0]
+    assert "om_shared" not in messages[0]
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
+
+    # A malformed off-page capture is not proof the conflict is gone.
+    shadow = project / ".loopx/inbox/requirements-beta/om_shared.json"
+    other = shadow.read_bytes()
+    shadow.write_text("{")
+    single = routed_inbox.material_review_page(**scope, limit=1)
+    with pytest.raises(ValueError, match="receipt"):
+        routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    invoke = routed_inbox.invoke_ts_module_export
+
+    def concurrent_capture(*args):
+        proof = invoke(*args)
+        shadow.write_bytes(other)
+        return proof
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routed_inbox, "invoke_ts_module_export", concurrent_capture)
+        with pytest.raises(ValueError, match="state changed"):
+            routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    recovered = lark_inbox.capture_material_review_work_lane(
+        **dict(args, limit=1, page_ref=single["material_review_page_ref"]),
+    )
+    assert recovered["unacked"] == [{"message_id": "om_shared", "receipt_kind": "reply", "acknowledged": False}]
+    assert "without re-sending" in recovered["recovery_note"]
+    for expected in (1, 0):
+        assert acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)["new_count"] == expected
+    assert not (shadow.parent / "processed.json").exists()
 
 
 def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(tmp_path: Path) -> None:

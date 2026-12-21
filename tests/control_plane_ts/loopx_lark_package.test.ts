@@ -594,7 +594,12 @@ test("joined activity never schedules material review or changes the configured 
 });
 
 test("material recovery distinguishes pending work, partial evidence and verified final answers", () => {
-  const read = materialReviewReceipts;
+  const read = (rows: Parameters<typeof materialReviewReceipts>[0]["rows"], verified = true) =>
+    materialReviewReceipts({ rows, ack_routes_verified: verified });
+  const ambiguous = read([["pending", false, "sent_verified", false, true]], false);
+  assert.equal(ambiguous.recovery_available, false);
+  assert.equal(read([["pending", false, "pending", false, false]], false).recovery_available, false);
+  assert.equal(read([["committed", true, null, false, false]], false).verification.ok, true);
   assert.equal(read([["pending", false, "pending", false, false]]).recovery_available, true);
   for (const status of ["readback_unavailable", "source_changed", "not_captured", null]) {
     assert.equal(read([["pending", false, status, false, false]]).recovery_available, false);

@@ -578,9 +578,11 @@ def test_material_receipt_batch_keeps_missing_slots_and_does_not_mix_acknowledge
     assert proof["receipts"][0] is None
     assert proof["receipts"][1] == {"receipt_kind": "material_review", "acknowledged": False}
     assert proof["receipts"][3] == {"receipt_kind": "reply", "acknowledged": True}
-    assert len(batches) == 1 and len(batches[0]) == 100
+    assert len(batches) == 1 and batches[0]["ack_routes_verified"] is False
+    rows = batches[0]["rows"]
+    assert len(rows) == 100
     assert all(len(row) == 5 and row[4] is (i == 3) and row[0] in (None, "committed") and row[1] is False
-               and row[2] in (None, "pending", "sent_verified") and type(row[3]) is bool for i, row in enumerate(batches[0]))
+               and row[2] in (None, "pending", "sent_verified") and type(row[3]) is bool for i, row in enumerate(rows))
 
 
 def test_material_review_does_not_retry_unknown_effects():

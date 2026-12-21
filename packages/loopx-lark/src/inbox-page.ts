@@ -93,7 +93,11 @@ type MaterialObservation = readonly [
 
 // Positions belong to this captured page only. Even a missing route keeps
 // its slot. A receipt and its acknowledgement must come from the same read.
-export function materialReviewReceipts(rows: readonly MaterialObservation[]) {
+export function materialReviewReceipts(input: {
+  rows: readonly MaterialObservation[];
+  ack_routes_verified: boolean;
+}) {
+  const { rows } = input;
   if (!Array.isArray(rows) || rows.length > 100) throw new RangeError("Invalid material review page");
   const receipts = rows.map(([review, reviewAck, reply, replyAck, finalAnswer]: MaterialObservation) => {
     const answered = reply === "sent_verified" && finalAnswer === true;
@@ -106,9 +110,10 @@ export function materialReviewReceipts(rows: readonly MaterialObservation[]) {
   return {
     receipts,
     // An empty recovery list permits a new reply. Unknown evidence must never authorize it.
-    recovery_available: rows.length > 0 && rows.every(([review, reviewAck, reply, replyAck], index) =>
-      receipts[index] !== null
-      || (review === "pending" && reviewAck === false && reply === "pending" && replyAck === false),
+    recovery_available: input.ack_routes_verified === true && rows.length > 0 && rows.every(
+      ([review, reviewAck, reply, replyAck]: MaterialObservation, index) =>
+        receipts[index] !== null
+        || (review === "pending" && reviewAck === false && reply === "pending" && replyAck === false),
     ),
     verification: {
       schema_version: "lark_material_review_page_verification_v0",

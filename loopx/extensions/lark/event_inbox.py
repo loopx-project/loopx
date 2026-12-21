@@ -1958,6 +1958,19 @@ def existing_lark_event_inbox_bot_loop_guard(
     return reason if reason in BOT_LOOP_GUARD_REASONS else "bot_loop_cooldown"
 
 
+def validated_ack_ids(message_ids: Sequence[str]) -> list[str]:
+    normalized = list(
+        dict.fromkeys(
+            str(value).strip()
+            for value in message_ids
+            if MESSAGE_ID_PATTERN.fullmatch(str(value).strip())
+        )
+    )
+    if not normalized or len(normalized) != len(message_ids):
+        raise ValueError("ack requires valid Lark message ids")
+    return normalized
+
+
 def acknowledge_lark_event_inbox(
     *,
     project: str | Path,
@@ -1968,15 +1981,7 @@ def acknowledge_lark_event_inbox(
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
-    normalized = list(
-        dict.fromkeys(
-            str(value).strip()
-            for value in message_ids
-            if MESSAGE_ID_PATTERN.fullmatch(str(value).strip())
-        )
-    )
-    if not normalized or len(normalized) != len(message_ids):
-        raise ValueError("ack requires valid Lark message ids")
+    normalized = validated_ack_ids(message_ids)
     inbox = config["inbox_path"]
     lock = (
         exclusive_file_lock(
