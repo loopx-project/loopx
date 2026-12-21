@@ -120,6 +120,10 @@ def register_todo_continuation(
     parser.add_argument("--target-agent-id", help="Preview the proposed receiver with inspect. Required for transfer, optional for lease-free adoption.")
     parser.add_argument("--task-lease-idempotency-key", help="Current execution key; never a transfer grant.")
     parser.add_argument("--task-lease-expected-version", type=int, help="Current lease version paired with the execution key.")
+    parser.add_argument("--draft", action="store_true",
+                        help="Inspect only. Review your ordinary note and optional --from-context additions without writing.")
+    parser.add_argument("--draft-id",
+                        help="Prepare only. Confirm the reviewed draft using the same context, revision and execution proof.")
     parser.add_argument("--from-context", help="Path to a JSON file containing rich handoff context (work_summary, approaches_tried, next_steps, files_touched, key_decisions, open_questions).")
     parser.add_argument("--format", dest="handoff_format", choices=["markdown", "json", "digest"],
         help="Output format. 'digest' renders inspect as a readable handoff summary (inspect only).")
@@ -132,10 +136,15 @@ def handle_todo_continuation(
 ) -> int | None:
     if args.command != "handoff":
         return None
-    if args.action == "restore":
+    if args.action == "restore" and not args.draft and args.draft_id is None:
         from .handoff_restore import handle_handoff_restore
         return handle_handoff_restore(args, output_format=output_format, print_payload=print_payload)
     try:
+        if args.draft or args.draft_id is not None:
+            if ((args.draft and args.action != "inspect") or (args.draft_id is not None and args.action != "prepare")
+                    or args.target_agent_id is not None or args.rationale is not None or args.source_ref
+                    or args.handoff_format == "digest" or args.from_context == ""):
+                raise ValueError("Use inspect --draft or prepare --draft-id with one owner and optional --from-context")
         if args.input or args.input_format != "json":
             raise ValueError("--input/--input-format are only valid for restore")
         if not all((args.goal_id, args.todo_id, args.agent_id, args.session_id)):
@@ -188,7 +197,11 @@ def handle_todo_continuation(
             "artifacts": args.artifact,
             "target_agent_id": args.target_agent_id,
         }
-        if args.action == "prepare":
+        if args.draft:
+            request["draft"] = True
+        if args.draft_id is not None:
+            request["draft_id"] = args.draft_id
+        if args.action == "prepare" or args.draft:
             if getattr(args, "from_context", None):
                 context_path = Path(args.from_context).expanduser().resolve()
                 with open(context_path, "r", encoding="utf-8") as f:

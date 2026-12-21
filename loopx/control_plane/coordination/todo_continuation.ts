@@ -133,6 +133,33 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   return context;
 }
 
+function failedAttempts(context?: ContinuationNoteContext) {
+  return context?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null;
+}
+
+/** Build a local owner draft only. Never infer structured history from prose.
+ * After a lost response the original summary can only reconstruct the request
+ * at its OLD revision. The update receipt must match or its CAS will fail. */
+function draftContext(todo: JsonObject, supplement: unknown, replay: boolean, session: string) {
+  const context = supplement === undefined ? {} : canonicalAuthorityObject(supplement, "draft context");
+  let original = todo.note;
+  if (replay) {
+    const current = validateContinuationNote(original, computeContinuationTodoFacts(todo));
+    if (!current.valid || current.note?.source_session !== session) return null;
+    original = current.note.work_summary;
+  } else if (typeof original === "string" && original.trimStart().startsWith("{")) {
+    // Preserve opaque, malformed and stale structured records for manual review.
+    return null;
+  }
+  if (original != null && original !== "") {
+    if (context.work_summary !== undefined && context.work_summary !== original) return null;
+    context.work_summary = original;
+  }
+  if (typeof context.work_summary !== "string") return null;
+  validateRawContext(context);
+  return context;
+}
+
 /** Workbench reviews the recorded outputs in the original managed checkout.
  * Only the count and readiness leave Core. Explicit CLI inputs stay separate. */
 async function recordedOutputs(workspace: string, note: JsonObject) {
@@ -268,6 +295,14 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       || input.todo_id !== undefined || input.lease_proof !== undefined || input.target_agent_id !== undefined)) {
     return reject("invalid_continuation_request", "Claim summaries are read-only and take no Task or execution proof");
   }
+  const drafting = input.draft !== undefined || input.draft_id !== undefined;
+  if (drafting && (claims || input.target_agent_id != null ||
+      !(input.action === "inspect" && input.draft === true && input.draft_id === undefined ||
+        input.action === "prepare" && input.draft === undefined && typeof input.draft_id === "string") ||
+      Object.keys(input).some(k => !requestFields.includes(k) &&
+        !["draft", "draft_id", "lease_proof", "context"].includes(k)))) {
+    return reject("invalid_continuation_request", "Review or confirm one current owner draft without a receiver");
+  }
   const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
@@ -328,20 +363,48 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     : {allowed: true, reason_code: "lease_not_required"};
   const common = {goal_id: goalId, todo_id: todoId, expected_role: "agent",
     actor_agent_id: agentId, registered_agents: registered, dry_run: false, now: new Date()};
-  if (input.action === "prepare") {
+  if (input.action === "prepare" || drafting) {
     if (todo.claimed_by !== agentId) return reject("continuation_owner_required", "Only the current Todo owner can prepare a continuation note");
     // A leased handoff requires execution authority. Ordinary note-edit admission
     // cannot replace this check; the update below pins the same source CAS.
     if (leased && !execution.allowed) return reject(execution.reason_code,
       "Preparation requires the current execution lease and admission; inspect the reported authority gap");
-    const context = buildContextFromInput(input);
-    // Check required local inputs before replacing the owner's note. These
-    // paths never enter the receipt. The receiver checks its own workspace.
-    const artifacts = input.artifacts ?? [];
-    if (input.workspace !== undefined || !Array.isArray(artifacts) || artifacts.length) {
-      const inputs = await availability(input.workspace, artifacts, null);
-      if (!inputs.ready) return reject("continuation_not_ready",
-        "Restore the workspace or required artifacts and inspect the Todo before retrying the same operation.");
+    let context: ContinuationNoteContext;
+    if (drafting) {
+      const revision = input.action === "inspect" ? head.provider_revision :
+        requireAuthorityStoreId(input.expected_provider_revision, "reviewed revision");
+      const replay = revision !== head.provider_revision;
+      let draft: ReturnType<typeof draftContext>;
+      try {
+        draft = draftContext(todo, input.context, replay, sessionId);
+      } catch {
+        return reject("invalid_continuation_request", "Review the context fields and limits. The original note must fit in 2000 UTF-16 units.");
+      }
+      if (!draft) return reject("continuation_not_ready",
+        "Review the current plain note. Supply work_summary if absent. Keep existing or stale handoff records separate.");
+      const workspace = requireAuthorityStoreId(input.workspace, "workspace");
+      const artifacts = input.artifacts ?? [];
+      const inputs = await availability(workspace, artifacts, projection.leases.get(todoId)?.write_workspace);
+      const outputs = await recordedOutputs(workspace, draft);
+      if (!inputs.ready || inputs.workspace_matches === false || !outputs.ready) return reject("continuation_not_ready",
+        "Restore the original workspace and required inputs and outputs before reviewing or preparing.");
+      const id = canonicalAuthoritySha256({goalId, todoId, agentId, sessionId, revision, workspace,
+        artifacts, proof, context: draft});
+      if (input.action === "inspect") {
+        return {ok: true, action: "inspect", goal_id: goalId, todo_id: todoId, agent_id: agentId,
+          provider_revision: revision, draft: {id, context: draft, failed_attempt_count: failedAttempts(draft),
+            recorded_outputs: outputs}};
+      }
+      if (input.draft_id !== id) return reject("continuation_not_ready", "Review the changed draft before preparing");
+      context = draft;
+    } else {
+      context = buildContextFromInput(input);
+      const artifacts = input.artifacts ?? [];
+      if (input.workspace !== undefined || !Array.isArray(artifacts) || artifacts.length) {
+        const inputs = await availability(input.workspace, artifacts, null);
+        if (!inputs.ready) return reject("continuation_not_ready",
+          "Restore the workspace or required artifacts and inspect the Todo before retrying the same operation.");
+      }
     }
     const todoFacts = computeContinuationTodoFacts(todo);
     const noteObj = buildContinuationNote(context, sessionId, todoFacts);
@@ -350,6 +413,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       operation_id: requireAuthorityStoreId(input.operation_id, "operation id"),
       expected_provider_revision: requireAuthorityStoreId(input.expected_provider_revision, "expected revision"),
       patch: {note}, clear_fields: [],
+      ...(drafting ? {continuation_draft_id: String(input.draft_id)} : {}),
       lease_idempotency_key: proof?.idempotency_key, lease_expected_version: proof?.expected_version});
     const current = await store.loadAuthority();
     // Adoption can advance the revision before a lost prepare reply is
@@ -374,7 +438,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const note = noteValidation.note;
   // Build a digest-friendly summary. The CLI can render this as a readable
   // handoff context for the target agent.
-  const digest = validNote ? {
+  const digest: ContinuationNoteContext | undefined = validNote ? {
     work_summary: typeof note!.work_summary === "string" ? note!.work_summary : undefined,
     rationale: typeof note!.rationale === "string" ? note!.rationale : undefined,
     approaches_tried: Array.isArray(note!.approaches_tried) ? note!.approaches_tried : undefined,
@@ -411,7 +475,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     if (sameSession) return ["inspect_from_receiver",
       "The source session cannot adopt its own note. Have the receiving session run handoff inspect."];
     return owner
-      ? ["prepare_if_agreed", "For an agreed handoff, preserve existing Todo notes before replacing them with handoff prepare."]
+      ? ["prepare_if_agreed", note?.kind === CONTINUATION_NOTE_MARKER
+        ? "Review the existing record before using handoff prepare to replace it."
+        : "Review the original note with handoff inspect --draft. Confirm an agreed handoff with handoff prepare --draft-id."]
       : ["request_note", "Ask the current owner to use handoff prepare for an agreed handoff, then repeat handoff inspect."];
   };
   const [nextAction, nextStep] = inspectionStep();
@@ -443,7 +509,7 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,
       ...(environment.workspace_matches === undefined ? {} : {workspace_matches: environment.workspace_matches}),
       missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
-      failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
+      failed_attempt_count: failedAttempts(digest),
       next_action: nextAction};
     if (claims || targetAgentId !== null) return {ok: true, goal_id: goalId, agent_id: agentId,
       provider_revision: head.provider_revision, ...(claims ? {claimed_count: 1} : {target_agent_id: targetAgentId}), preview};

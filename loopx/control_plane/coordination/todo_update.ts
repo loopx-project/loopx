@@ -121,6 +121,8 @@ function updateRequestSha(input: CoordinationTodoUpdateInput): string {
     ...(input.expected_registry_sha256 === undefined ? {} :
       {expected_registry_sha256: input.expected_registry_sha256}),
     ...(input.authority_reason == null ? {} : {authority_reason: input.authority_reason}),
+    // An ordinary replacement receipt cannot attest to preserving the source note.
+    ...(input.continuation_draft_id === undefined ? {} : {continuation_draft_id: input.continuation_draft_id}),
     clear_fields: input.clear_fields, dry_run: input.dry_run,
     ...(input.monitor_observation === undefined ? {} : {monitor_observation: input.monitor_observation}),
     ...(input.completion_validation_revision === undefined ? {} :
