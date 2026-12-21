@@ -77,6 +77,84 @@ def test_http_open_wait_preserves_scoped_monitor_and_successor(tmp_path, provide
         worker.join()
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_path, monkeypatch, provider):
+    from urllib.parse import urlencode
+    from loopx.chat.store import ChatSessionStore
+
+    monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))
+    from canonical_authority_fixture import initialize_canonical_authority
+
+    runtime, registry, state = tmp_path / "runtime", tmp_path / "registry.json", tmp_path / "state.md"
+    goal = {"id": "reading-goal", "repo": str(tmp_path), "state_file": state.name, "status": "active",
+            "coordination": {"handoff_mode": "hard_lease", "registered_agents": ["agent-a", "agent-b", "agent-c"],
+                "thread_agent_bindings": [{"agent_id": "agent-a", "host_surface": "codex-app", "thread_id": "external"}]}}
+    registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [goal]}))
+    state.write_text("# Synthetic Goal\n\n## Agent Todo\n")
+    records = [{"schema_version": "todo_item_v0", "todo_id": todo_id, "index": i + 1,
+        "role": "agent", "status": "open", "done": False, "archive_state": "active", "text": "Same task title",
+        "claimed_by": owner, "source_section": "Agent Todo", "task_class": "advancement_task",
+        "note": "Original notes stay here", "excluded_agents": ["agent-c"]}
+        for i, (todo_id, owner) in enumerate([("todo_other", "agent-a"), ("todo_selected", "agent-a"), ("todo_peer", "agent-b")])]
+    initialize_canonical_authority(runtime, goal["id"], build_todo_runtime_shadow_projection(
+        goal_id=goal["id"], todos=records, handoff_mode="hard_lease"), state_path=state, provider=provider)
+    before = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"])
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path, server.runtime_root_override, server.verbose = registry, str(runtime), False
+    server.chat_store = ChatSessionStore(runtime)
+    session = server.chat_store.create_session(goal_id=goal["id"], managed_agent_id="agent-a",
+        managed_workspace_path=str(tmp_path.resolve()), channel_id="agent.agent-a", agent_id="codex",
+        adapter_kind="codex_app_server", upstream_thread_id="other-thread", executor_endpoint_id="codex")
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+
+    def read(path, query):
+        url = f"http://127.0.0.1:{server.server_port}/api/chat/todo/{path}?" + urlencode(query, doseq=True)
+        with urlopen(url, timeout=30) as response:
+            return json.load(response)
+
+    def denied(query):
+        with pytest.raises(HTTPError) as error:
+            read("handoff", query)
+        assert error.value.code in (400, 409)
+        assert "preview" not in json.load(error.value)
+
+    try:
+        task = {"goal_id": goal["id"], "todo_id": "todo_selected"}
+        detail = read("detail", task)
+        selected = {**task, **detail["review_basis"], "target_agent_id": "agent-b"}
+        source = {"goal_id": goal["id"], "agent_id": "agent-a", "goal_instance_id": ""}
+        attached = {**source, "host_surface": "codex-app", "session_id": "external"}
+        managed = {**source, "if_session_updated_at": session["updated_at"], "session_id": session["session_id"]}
+        for original in (attached, managed):
+            summary = read("handoff", original)
+            assert summary["claimed_count"] == 2 and summary["preview"] is None
+            review = read("handoff", {**original, **selected})
+            assert review["target_agent_id"] == "agent-b" and "claimed_count" not in review
+            preview = review["preview"]
+            assert preview["todo_id"] == "todo_selected" and preview["claimed_by"] == "agent-a"
+            assert preview["provider_revision"] == detail["review_basis"]["provider_revision"]
+            assert preview["execution_authority"]["allowed"] is False and preview["can_adopt"] is False
+            assert not {"note", "text", "digest", "lease_proof", "session_id", "next_step", "availability"} & preview.keys()
+            assert detail["note"] not in json.dumps(review) and str(tmp_path) not in json.dumps(review)
+        for bad in [{"todo_id": ["todo_other", "todo_selected"]}, {"todo_id": "todo_peer"},
+                    {"target_agent_id": "agent-a"}, {"target_agent_id": "agent-c"}, {"target_agent_id": "other"},
+                    {"lease_proof": "fake"}, {"if_session_updated_at": "old"}, {"goal_instance_id": "other"},
+                    *({key: "wrong"} for key in detail["review_basis"])]:
+            denied({**managed, **selected, **bad})
+        denied({**attached, **selected, "host_surface": "agy"})
+        denied({**attached, **selected, "target_agent_id": ""})
+        denied({**attached, **task, "target_agent_id": "agent-b"})
+        # Cancel the selection. Nothing acquired, adopted, or edited, even when a new registry invalidates the read.
+        registry.write_text(registry.read_text() + "\n")
+        denied({**managed, **selected})
+        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == before
+    finally:
+        server.shutdown()
+        server.server_close()
+        worker.join()
+
+
 @pytest.mark.parametrize(("provider", "global_directory"), [("file", False), ("sqlite", True)])
 def test_task_detail_follows_goal_source_instead_of_chat_storage(tmp_path, monkeypatch, provider, global_directory):
     monkeypatch.syspath_prepend(str(Path(__file__).parent / "control_plane"))

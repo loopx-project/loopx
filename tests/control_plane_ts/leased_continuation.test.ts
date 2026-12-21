@@ -67,6 +67,58 @@ async function patch(store: AuthorityStore, todoId: string, extra: JsonObject) {
 }
 
 for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: a pinned inspection refuses a new revision without disclosing the next note`, async t => {
+    const f = await fixture(t, provider);
+    const request = {...f.base, action: "inspect", expected_provider_revision: f.prepare.expected_provider_revision};
+    assert.equal((await executeTodoContinuation(f.store, request)).ok, true);
+    assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
+    const saved = await loaded(f.store);
+    const stale = await executeTodoContinuation(f.store, request);
+    assert.equal(stale.reason_code, "provider_revision_mismatch");
+    assert.equal(stale.preview, undefined);
+    assert.equal(stale.digest, undefined);
+    assert.equal((await executeTodoContinuation(f.store, {...request, expected_provider_revision: null})).note_state, "current");
+    assert.deepEqual(await loaded(f.store), saved);
+  });
+
+  test(`${provider}: selected receiver respects the same restrictions as claim transfer`, async t => {
+    const f = await fixture(t, provider);
+    const request = {...f.base, action: "inspect", target_agent_id: "agent-b", lease_proof: f.sourceProof};
+    const blocked: [JsonObject, string][] = [
+      [{bound_agent: "agent-a"}, "bound_agent_mismatch"],
+      [{bound_agent: null, excluded_agents: ["agent-b"]}, "actor_excluded"],
+    ];
+    for (const [constraint, code] of blocked) {
+      await patch(f.store, f.base.todo_id, constraint);
+      const before = await loaded(f.store);
+      const read = await executeTodoContinuation(f.store, {...request, expected_provider_revision: before.provider_revision});
+      assert.equal(read.reason_code, code);
+      assert.equal(read.preview, undefined);
+      assert.equal((await f.transfer()).reason_code, code);
+      assert.deepEqual(await loaded(f.store), before);
+    }
+  });
+
+  test(`${provider}: targeted preview is a compact read, including without proof`, async t => {
+    const f = await fixture(t, provider);
+    assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, true);
+    const before = await loaded(f.store);
+    const request = {...f.base, action: "inspect", target_agent_id: "agent-b", expected_provider_revision: before.provider_revision};
+    const result = await executeTodoContinuation(f.store, request);
+    assert.equal(result.target_agent_id, "agent-b");
+    assert.equal((result.preview as JsonObject).next_action, "inspect_with_proof");
+    assert.equal((result.preview as JsonObject).can_adopt, false);
+    assert.equal(JSON.stringify(result).includes(f.prepare.context.work_summary), false);
+    assert.deepEqual(Object.keys(result).sort(), ["agent_id", "goal_id", "ok", "preview", "provider_revision", "target_agent_id"]);
+    const missing = await executeTodoContinuation(f.store, {...request, lease_proof: f.sourceProof, artifacts: ["missing.md"]});
+    assert.equal((missing.preview as JsonObject).next_action, "restore_inputs");
+    for (const bad of [{target_agent_id: "agent-a"}, {target_agent_id: "not-registered"},
+      {agent_id: "agent-b", target_agent_id: "agent-a"}]) {
+      assert.equal((await executeTodoContinuation(f.store, {...request, ...bad})).ok, false);
+    }
+    assert.deepEqual(await loaded(f.store), before);
+  });
+
   test(`${provider}: a required file gates prepare before it can replace the selected note`, async t => {
     const f = await fixture(t, provider);
     const original = "Keep the first attempt for review.";
@@ -399,6 +451,13 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CL
   assert.deepEqual(await loaded(f.store), beforePrepare);
   assert.equal((await f.store.readReceipt("cli-prepare")).status, "missing");
   const pending = await handoff("prepare", "agent-a", "source", prepareArgs);
+  await assert.rejects(handoff("inspect", "agent-a", "source",
+    ["--expected-revision", String(f.prepare.expected_provider_revision)]), error => {
+    const stale = JSON.parse((error as Error & {stdout: string}).stdout);
+    assert.equal(stale.reason_code, "provider_revision_mismatch");
+    assert.equal(stale.digest, undefined);
+    return true;
+  });
   assert.equal(pending.ok, true); // Missing local display declaration cannot erase the canonical write.
   assert.equal(pending.projection_delivery, "pending");
   assert.equal(pending.projection_outbox.retry_business_mutation, false);
