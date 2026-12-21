@@ -59,8 +59,11 @@ test("previous-outcome claims need subsequent evidence; old comparison evidence 
   assert.match(String(strideReviewMismatch(decision, context)), /subsequent/);
   assert.equal(strideReviewMismatch({...decision, previous_review: {...review,
     evidence_refs: ["evidence:before", "evidence:after"]}}, context), null);
-  assert.equal(strideReviewMismatch({...decision, previous_review: {...review,
-    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}}, context), null);
+  const allUnknown = {...decision, previous_review: {...review,
+    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}};
+  assert.match(String(strideReviewMismatch(allUnknown, context)), /all unknown/);
+  assert.equal(strideReviewMismatch(allUnknown, {...context,
+    decision_followthrough: {...context.decision_followthrough, observations: []}}), null);
 });
 
 test("another Todo's activity cannot establish execution or benefit of the declared experiment", () => {
@@ -80,8 +83,11 @@ test("another Todo's activity cannot establish execution or benefit of the decla
   // Negative experiments may complete; neither a score threshold nor success is required.
   assert.equal(strideReviewMismatch({...proposal, previous_review: {...review,
     goal_gain: "regressed", evidence_refs: ["evidence:experiment"]}}, context), null);
-  assert.equal(strideReviewMismatch({...proposal, previous_review: {...review,
-    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}}, context), null);
+  const allUnknown = {...proposal, previous_review: {...review,
+    adoption: "unknown", information_gain: "unknown", goal_gain: "unknown", evidence_refs: []}};
+  assert.match(String(strideReviewMismatch(allUnknown, context)), /all unknown/);
+  assert.equal(strideReviewMismatch(allUnknown, {...context,
+    decision_followthrough: {...context.decision_followthrough, observations: []}}), null);
 });
 
 test("Explore review keeps bare lowercase digest revisions and unavailable null distinct", () => {
@@ -543,7 +549,7 @@ test("all decision codecs reject non-string reference identities without coercio
   assert.equal(initialContract.explore_basis, null);
   assert.match(String(initialContract.rule), /Omit previous_review when stride_control\.previous_decision_ref is null/);
   assert.match(String(initialContract.rule), /When stride_control\.explore_basis is null, omit explore_review or report no_applicable_evidence or unavailable/);
-  assert.match(String(initialContract.rule), /post-decision evidence \(decision_followthrough or scoped history; else unknown, not pre-decision evidence\)/);
+  assert.match(String(initialContract.rule), /post-decision evidence \(decision_followthrough or scoped history\)/);
 });
 
 test("stride_decision_v3 provides lightweight always-on default stride without weakening governance", () => {
