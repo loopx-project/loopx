@@ -516,6 +516,11 @@ test("language-aware lexer handles regex literals, template code and f-string ex
     ["const q = /[//]/; legacy_render_card();", 0, ["const q = /[//]/; legacy_render_card();"]],
     ["const ratio = a / b / c; legacy_render_card();", 0, ["const ratio = a / b / c; legacy_render_card();"]],
     ["if (ready) /\\\"/.test(value); legacy_render_card();", 0, ["if (ready) /\\\"/.test(value); legacy_render_card();"]],
+    ['export default /"/; legacy_render_card();', 0, ['export default /"/; legacy_render_card();']],
+    ["const ratio = {a: 1} / 2; legacy_render_card();", 0, ["const ratio = {a: 1} / 2; legacy_render_card();"]],
+    ["const ratio = {a: 1} / 2 / 3; legacy_render_card();", 0, ["const ratio = {a: 1} / 2 / 3; legacy_render_card();"]],
+    ["const ratio = {a: 1} / legacy_render_card() / 3;", 0, ["const ratio = {a: 1} / legacy_render_card() / 3;"]],
+    ["const ratio = function() { return 2; } / 2; legacy_render_card();", 0, ["const ratio = function() { return 2; } / 2; legacy_render_card();"]],
     ["const x = `${legacy_render_card()}`;", 0, ["const x = `${legacy_render_card()}`;"]],
     ["const x = `${`${legacy_render_card()}`}`;", 0, ["const x = `${`${legacy_render_card()}`}`;"]],
     ["const x = `legacy_render_card()`;", 0, []],
@@ -558,12 +563,13 @@ test("unified diff lexical streaming keeps head-side context and added lines in 
       origin: entry.origin,
       text: entry.text,
       file_index: entry.file_index,
+      hunk_index: entry.hunk_index,
     })),
     [
-      { origin: "added", text: "/* new opening", file_index: 0 },
-      { origin: "context", text: "context in comment", file_index: 0 },
-      { origin: "context", text: "*/", file_index: 0 },
-      { origin: "added", text: "legacy_render_card() after comment close", file_index: 0 },
+      { origin: "added", text: "/* new opening", file_index: 0, hunk_index: 0 },
+      { origin: "context", text: "context in comment", file_index: 0, hunk_index: 0 },
+      { origin: "context", text: "*/", file_index: 0, hunk_index: 0 },
+      { origin: "added", text: "legacy_render_card() after comment close", file_index: 0, hunk_index: 0 },
     ],
   );
   const fnJs = detectRetiredSymbolInFile("loopx/extensions/lark/module.ts", {
@@ -610,6 +616,60 @@ test("unified diff lexical streaming keeps head-side context and added lines in 
   );
 });
 
+test("multi-hunk lexical scanning resets state across omitted unchanged lines", () => {
+  const twoHunkPatch = [
+    "@@ -1,2 +1,2 @@",
+    "-x",
+    "+/* comment opened in hunk1",
+    " context1",
+    "@@ -20,1 +20,2 @@",
+    "+legacy_render_card()",
+    " context2",
+  ];
+  assert.deepEqual(
+    parseUnifiedDiffHunkLines(twoHunkPatch).head_lines.map((entry) => ({
+      text: entry.text,
+      origin: entry.origin,
+      file_index: entry.file_index,
+      hunk_index: entry.hunk_index,
+    })),
+    [
+      {
+        text: "/* comment opened in hunk1",
+        origin: "added",
+        file_index: 0,
+        hunk_index: 0,
+      },
+      {
+        text: "context1",
+        origin: "context",
+        file_index: 0,
+        hunk_index: 0,
+      },
+      {
+        text: "legacy_render_card()",
+        origin: "added",
+        file_index: 0,
+        hunk_index: 1,
+      },
+      {
+        text: "context2",
+        origin: "context",
+        file_index: 0,
+        hunk_index: 1,
+      },
+    ],
+  );
+  const detected = detectRetiredSymbolInFile(
+    "loopx/extensions/lark/module.ts",
+    { patch_lines: twoHunkPatch },
+  );
+  assert.deepEqual(
+    detected.symbol_resurrections.map((entry) => entry.line),
+    ["legacy_render_card()"],
+  );
+});
+
 test("unified diff parser handles bare patches and counted multi-file boundaries", () => {
   const barePatch = [
     "--- a/src/module.ts",
@@ -626,6 +686,7 @@ test("unified diff parser handles bare patches and counted multi-file boundaries
       text: "legacy_render_card()",
       origin: "added",
       file_index: 0,
+      hunk_index: 0,
     },
   ]);
   const detectedBare = detectRetiredSymbolInFile(
@@ -673,8 +734,8 @@ test("unified diff parser handles bare patches and counted multi-file boundaries
     { line_index: 10, text: "legacy_render_card()" },
   ]);
   assert.deepEqual(multiFile.head_lines, [
-    { line_index: 5, text: "new", origin: "added", file_index: 0 },
-    { line_index: 10, text: "legacy_render_card()", origin: "added", file_index: 1 },
+    { line_index: 5, text: "new", origin: "added", file_index: 0, hunk_index: 0 },
+    { line_index: 10, text: "legacy_render_card()", origin: "added", file_index: 1, hunk_index: 1 },
   ]);
   const detectedMulti = detectRetiredSymbolInFile(
     "loopx/extensions/lark/module.ts",

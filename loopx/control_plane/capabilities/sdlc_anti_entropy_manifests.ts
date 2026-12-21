@@ -559,6 +559,7 @@ export interface UnifiedDiffHunkLine {
 export interface UnifiedDiffHeadLine extends UnifiedDiffHunkLine {
   origin: "context" | "added";
   file_index: number;
+  hunk_index: number;
 }
 
 export interface UnifiedDiffHunkContent {
@@ -603,12 +604,14 @@ export function parseUnifiedDiffHunkLines(
     text: string,
     origin: "context" | "added",
     fileIndex: number,
+    hunkIndex: number,
   ): void => {
     headLines.push({
       line_index: lineIndex,
       text,
       origin,
       file_index: fileIndex,
+      hunk_index: hunkIndex,
     });
   };
   let hasHunkHeader = false;
@@ -660,13 +663,13 @@ export function parseUnifiedDiffHunkLines(
       if (rawLine.startsWith("+")) {
         const text = rawLine.slice(1);
         added.push({ line_index: index + 1, text });
-        pushHead(index + 1, text, "added", 0);
+        pushHead(index + 1, text, "added", 0, 0);
       } else if (rawLine.startsWith("-")) {
         deleted.push({ line_index: index + 1, text: rawLine.slice(1) });
       } else if (rawLine.startsWith(" ")) {
-        pushHead(index + 1, rawLine.slice(1), "context", 0);
+        pushHead(index + 1, rawLine.slice(1), "context", 0, 0);
       } else if (rawLine === "") {
-        pushHead(index + 1, "", "context", 0);
+        pushHead(index + 1, "", "context", 0, 0);
       }
     }
     return { added, deleted, head_lines: headLines };
@@ -676,6 +679,7 @@ export function parseUnifiedDiffHunkLines(
   let remainingOld = 0;
   let remainingNew = 0;
   let fileIndex = 0;
+  let hunkIndex = -1;
   let fileOpen = false;
   let fileHasContent = false;
   let pendingOldHeader = false;
@@ -705,6 +709,7 @@ export function parseUnifiedDiffHunkLines(
       }
       fileHasContent = true;
       pendingOldHeader = false;
+      hunkIndex += 1;
       remainingOld = counts.oldCount;
       remainingNew = counts.newCount;
       inHunk = remainingOld > 0 || remainingNew > 0;
@@ -716,7 +721,7 @@ export function parseUnifiedDiffHunkLines(
         if (remainingNew > 0) {
           const text = rawLine.slice(1);
           added.push({ line_index: index + 1, text });
-          pushHead(index + 1, text, "added", fileIndex);
+          pushHead(index + 1, text, "added", fileIndex, hunkIndex);
           remainingNew -= 1;
         }
       } else if (rawLine.startsWith("-")) {
@@ -727,7 +732,7 @@ export function parseUnifiedDiffHunkLines(
       } else if (rawLine.startsWith(" ") || rawLine === "") {
         if (remainingOld > 0 || remainingNew > 0) {
           const text = rawLine === "" ? "" : rawLine.slice(1);
-          pushHead(index + 1, text, "context", fileIndex);
+          pushHead(index + 1, text, "context", fileIndex, hunkIndex);
           if (remainingOld > 0) remainingOld -= 1;
           if (remainingNew > 0) remainingNew -= 1;
         }
@@ -851,6 +856,8 @@ const JS_REGEX_PREFIX_KEYWORDS: ReadonlySet<string> = new Set([
   "with",
   "switch",
   "catch",
+  "default",
+  "export",
 ]);
 
 function scanJsString(
@@ -879,45 +886,54 @@ function scanJsString(
   return index;
 }
 
-function scanJsRegex(context: LexerContext, startIndex: number): number {
-  blankLexRange(context, startIndex, startIndex + 1);
+function findJsRegexEnd(source: string, startIndex: number): number | null {
   let index = startIndex + 1;
   let inClass = false;
-  while (index < context.source.length) {
-    const char = context.source[index]!;
+  while (index < source.length) {
+    const char = source[index]!;
+    if (char === "\n" || char === "\r") return null;
     if (char === "\\") {
-      const end = Math.min(context.source.length, index + 2);
-      blankLexRange(context, index, end);
-      index = end;
+      const escaped = source[index + 1];
+      if (escaped === undefined || escaped === "\n" || escaped === "\r") {
+        return null;
+      }
+      index += 2;
       continue;
     }
-    if (char === "\n" || char === "\r") return index;
     if (char === "[") {
       inClass = true;
-      blankLexRange(context, index, index + 1);
       index += 1;
       continue;
     }
     if (char === "]" && inClass) {
       inClass = false;
-      blankLexRange(context, index, index + 1);
       index += 1;
       continue;
     }
     if (char === "/" && !inClass) {
-      blankLexRange(context, index, index + 1);
-      index += 1;
-      while (isIdentifierPartChar(context.source[index])) {
-        blankLexRange(context, index, index + 1);
-        index += 1;
-      }
-      return index;
+      let end = index + 1;
+      while (isIdentifierPartChar(source[end])) end += 1;
+      return end;
     }
-    blankLexRange(context, index, index + 1);
     index += 1;
   }
-  return index;
+  return null;
 }
+
+type JsBraceKind = "expression" | "block";
+
+const JS_BLOCK_BRACE_PREFIXES: ReadonlySet<string> = new Set([
+  "",
+  ";",
+  "}",
+  "{",
+  "control-close",
+  "else",
+  "do",
+  "try",
+  "finally",
+  "catch",
+]);
 
 function scanJsTemplate(context: LexerContext, startIndex: number): number {
   blankLexRange(context, startIndex, startIndex + 1);
@@ -953,10 +969,14 @@ function scanJsCode(
   const { source } = context;
   let index = startIndex;
   let regexAllowed = true;
-  let braceDepth = 0;
+  let lastToken = stopAtBrace ? "=" : "";
+  const braceStack: JsBraceKind[] = [];
   let parenDepth = 0;
   let controlParenDepth: number | null = null;
   let pendingControlHeader = false;
+  let functionPendingKind: JsBraceKind | null = null;
+  let functionParamsParenDepth: number | null = null;
+  let nextFunctionBodyKind: JsBraceKind | null = null;
   while (index < source.length) {
     const char = source[index]!;
     const next = source[index + 1];
@@ -1005,26 +1025,34 @@ function scanJsCode(
     if (char === "'" || char === '"') {
       index = scanJsString(context, index, char);
       regexAllowed = false;
+      lastToken = "value";
       continue;
     }
     if (char === "`") {
       index = scanJsTemplate(context, index);
       regexAllowed = false;
+      lastToken = "value";
       continue;
     }
     if (char === "/") {
       if (regexAllowed) {
-        index = scanJsRegex(context, index);
-        regexAllowed = false;
-      } else {
+        const regexEnd = findJsRegexEnd(source, index);
+        if (regexEnd !== null) {
+          blankLexRange(context, index, regexEnd);
+          index = regexEnd;
+          regexAllowed = false;
+          lastToken = "value";
+          continue;
+        }
+      }
+      blankLexRange(context, index, index + 1);
+      index += 1;
+      if (source[index] === "=") {
         blankLexRange(context, index, index + 1);
         index += 1;
-        if (source[index] === "=") {
-          blankLexRange(context, index, index + 1);
-          index += 1;
-        }
-        regexAllowed = true;
       }
+      regexAllowed = true;
+      lastToken = "/";
       continue;
     }
     if ((char === "+" || char === "-") && next === char) {
@@ -1036,6 +1064,12 @@ function scanJsCode(
       let end = index + 1;
       while (isIdentifierPartChar(source[end])) end += 1;
       const token = source.slice(index, end);
+      if (token === "function" && lastToken !== "." && lastToken !== "#") {
+        functionPendingKind = JS_BLOCK_BRACE_PREFIXES.has(lastToken)
+          ? "block"
+          : "expression";
+        functionParamsParenDepth = null;
+      }
       if (
         token === "if"
         || token === "while"
@@ -1049,6 +1083,7 @@ function scanJsCode(
         pendingControlHeader = false;
       }
       regexAllowed = JS_REGEX_PREFIX_KEYWORDS.has(token);
+      lastToken = token;
       index = end;
       continue;
     }
@@ -1061,39 +1096,56 @@ function scanJsCode(
         end += 1;
       }
       regexAllowed = false;
+      lastToken = "value";
       index = end;
       continue;
     }
     if (char === "}") {
       pendingControlHeader = false;
-      if (stopAtBrace && braceDepth === 0) {
+      if (stopAtBrace && braceStack.length === 0) {
         blankLexRange(context, index, index + 1);
         return index + 1;
       }
-      if (braceDepth > 0) braceDepth -= 1;
-      regexAllowed = true;
+      const kind = braceStack.pop() ?? "block";
+      regexAllowed = kind === "block";
+      lastToken = kind === "block" ? "}" : "value";
       index += 1;
       continue;
     }
     if (char === "{") {
       pendingControlHeader = false;
-      braceDepth += 1;
+      let kind: JsBraceKind;
+      if (nextFunctionBodyKind !== null) {
+        kind = nextFunctionBodyKind;
+        nextFunctionBodyKind = null;
+      } else if (JS_BLOCK_BRACE_PREFIXES.has(lastToken)) {
+        kind = "block";
+      } else {
+        kind = "expression";
+      }
+      braceStack.push(kind);
       regexAllowed = true;
+      lastToken = "{";
       index += 1;
       continue;
     }
     if (char === "(") {
       parenDepth += 1;
+      if (functionPendingKind !== null && functionParamsParenDepth === null) {
+        functionParamsParenDepth = parenDepth;
+      }
       if (pendingControlHeader) {
         controlParenDepth = parenDepth;
         pendingControlHeader = false;
       }
       regexAllowed = true;
+      lastToken = "(";
       index += 1;
       continue;
     }
     if (char === "[") {
       regexAllowed = true;
+      lastToken = "[";
       index += 1;
       continue;
     }
@@ -1101,24 +1153,40 @@ function scanJsCode(
       if (parenDepth > 0) {
         const closingDepth = parenDepth;
         parenDepth -= 1;
+        if (functionParamsParenDepth === closingDepth) {
+          nextFunctionBodyKind = functionPendingKind;
+          functionPendingKind = null;
+          functionParamsParenDepth = null;
+        }
         if (controlParenDepth === closingDepth) {
           controlParenDepth = null;
           regexAllowed = true;
+          lastToken = "control-close";
         } else {
           regexAllowed = false;
+          lastToken = "value";
         }
       } else {
         regexAllowed = false;
+        lastToken = "value";
       }
       index += 1;
       continue;
     }
-    if (char === "]" || char === "." || char === "#") {
+    if (char === "]") {
       regexAllowed = false;
+      lastToken = "value";
+      index += 1;
+      continue;
+    }
+    if (char === "." || char === "#") {
+      regexAllowed = false;
+      lastToken = char;
       index += 1;
       continue;
     }
     regexAllowed = true;
+    lastToken = char;
     index += 1;
   }
   return index;
@@ -1467,6 +1535,7 @@ function headLinesForFile(
     text,
     origin: "added",
     file_index: 0,
+    hunk_index: 0,
   }));
 }
 
@@ -1511,10 +1580,12 @@ export function detectRetiredTargetResurrection(params: {
     let groupStart = 0;
     while (groupStart < headLines.length) {
       const groupFileIndex = headLines[groupStart]!.file_index;
+      const groupHunkIndex = headLines[groupStart]!.hunk_index;
       let groupEnd = groupStart + 1;
       while (
         groupEnd < headLines.length
         && headLines[groupEnd]!.file_index === groupFileIndex
+        && headLines[groupEnd]!.hunk_index === groupHunkIndex
       ) {
         groupEnd += 1;
       }
