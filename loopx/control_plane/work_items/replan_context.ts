@@ -991,11 +991,26 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("previous decision changed; refresh replan context before reviewing its outcome");
   }
   const refs = request.evidence_refs;
+  const source = objectOrNull(previous!._source_facts)!;
+  if (request.continuation_todo_id !== undefined) {
+    const todo = identifier(request.continuation_todo_id, "continuation_todo_id");
+    // A path may also cite arbitrary artifacts. Only a canonical work reference
+    // can establish subsequent delivery. Never promote an agent-supplied alias.
+    const work = Array.isArray(refs) && scoped.find(row =>
+      Number(objectOrNull(row._source_facts)!.history_position) > Number(source.history_position) &&
+      row.todo_id === todo && observationTodo(row) === todo && !isAccountingRow(row) &&
+      !acceptedDecisionSource(row) && (row.delivery_outcome === "outcome_progress" ||
+        row.delivery_outcome === "primary_goal_outcome") &&
+      (row.progress_observation === null || objectOrNull(row.progress_observation)?.result_class === "advanced") &&
+      recordedTodoIdentity(row, todo) && !hasConflictingTodoSettlement(row, todo) &&
+      refs.includes(workEvidenceRef(row)));
+    return {previous_decision_ref: decision.evidence_ref, continuation_todo_id: todo,
+      evidence_ref: work ? workEvidenceRef(work) : null};
+  }
   if (!Array.isArray(refs) || refs.length > STRIDE_REVIEW_REFERENCE_LIMIT || new Set(refs).size !== refs.length) {
     throw new EffectRuntimeRequestError(`previous review accepts at most ${STRIDE_REVIEW_REFERENCE_LIMIT} distinct evidence references`);
   }
   for (const ref of refs) identifier(ref, "review evidence reference");
-  const source = objectOrNull(previous!._source_facts)!;
   const targets = new Set(plannedTodoIds(source));
   const citations = refs.map(ref => {
     const matches = scoped.filter(row => workEvidenceRef(row) === ref || historicalEvidenceRef(row) === ref

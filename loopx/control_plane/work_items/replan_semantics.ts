@@ -949,6 +949,9 @@ export function projectReplanSemantics(value: unknown): JsonObject {
             reference_obligation_id: obligation.obligation_id, options: [true, false]},
           rule: "Choose once in agent_vision.periodic_review. Copy both reference IDs from stride_control. " +
             "review=false: retain this active Todo with evidence-linked path_delta continue/no_change and omit stride_decision. " +
+            "After continue/no_change on this Todo, include its subsequent progress evidence_ref from " +
+            "decision_followthrough (ordinary_work.evidence or advanced observations) in path_delta.evidence_refs. " +
+            "If uncertain, choose review=true. " +
             "review=true: review now with stride_decision even if retaining the route. Keep all gates and settle this Turn once.",
         } : {
           rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
@@ -999,6 +1002,15 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       !["continue", "no_change"].includes(pathOutcome) || vision.state !== "active" ||
       !strings(vision.todo_delta).includes("retain:" + retained))) {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
+  }
+  if (continueWork) {
+    const previous = object(object(context.decision_followthrough).previous_decision);
+    const replay = object(request.stride_review_evidence);
+    if (previous.todo_id === retained && ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
+        (replay.previous_decision_ref !== previous.evidence_ref || replay.continuation_todo_id !== retained ||
+         typeof replay.evidence_ref !== "string" || !strings(path.evidence_refs).includes(replay.evidence_ref))) {
+      throw new EffectRuntimeRequestError("Repeated periodic_review=false requires a subsequent progress evidence_ref for this Todo in path_delta.evidence_refs. Use review=true with stride_decision to reassess without switching tasks.");
+    }
   }
   const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
   const missingStride = !continueWork && (freshPath || requiredStrideReview) &&

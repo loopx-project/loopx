@@ -504,6 +504,7 @@ def qualify_todo_stride_meta_goal_writeback(
 
 def replay_stride_review_evidence(
     *, context: Mapping[str, Any], review: Mapping[str, Any], runs: Iterable[Mapping[str, Any]],
+    continuation_todo_id: str | None = None,
 ) -> dict[str, Any]:
     """Transport complete existing history; return only the cited source facts."""
     from .replan_history_codec import project_replan_request
@@ -514,6 +515,7 @@ def replay_stride_review_evidence(
             "operation": "review_evidence", "obligation": None, "goal_id": context["goal_id"],
             "agent_id": context["agent_id"], "previous_decision_ref": previous["evidence_ref"],
             "evidence_refs": review.get("evidence_refs", []),
+            **({"continuation_todo_id": continuation_todo_id} if continuation_todo_id else {}),
             "goal_facts": {"goal_ref": previous.get("goal_ref")},
             "rows": replan_evidence_rows(runs, goal_id=context["goal_id"], agent_id=context["agent_id"],
                 include_decisions=True, history_newest_first=True),

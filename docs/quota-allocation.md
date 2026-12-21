@@ -135,7 +135,16 @@ When `writeback_contract.periodic_review` is offered, choose once in
 `review` to a boolean. With `true`, review now and submit the evidence-linked
 `stride_decision` even if the route stays unchanged. With `false`, omit the
 stride, retain the bound active Todo and give an evidence-linked `continue`
-or `no_change` path. At writeback the bound Todo itself must still be runnable
+or `no_change` path. If the previous decision continued that same Todo
+(`continue` or `no_change`), include in `path_delta.evidence_refs` a canonical
+`evidence_ref` for its subsequent work. Look in `decision_followthrough`
+under `ordinary_work.evidence` or `observations`. The record must have a
+matching Todo settlement identity and report `outcome_progress` or
+`primary_goal_outcome`. A typed observation must be `advanced`. This checks
+attribution only. If progress is uncertain, choose `true` and reassess
+without having to switch tasks.
+
+At writeback the bound Todo itself must still be runnable
 for the agent. Another runnable Todo cannot substitute for it. Other triggers
 keep their existing gates.
 Validate and settle the work once. Retry the original effect on interruption.
@@ -155,7 +164,12 @@ cannot establish the benefit of the other branch.
 可以在同一轮完成自主重规划和交付，包括绑定前合法新增的任务。仍需通过工作区和认领检查。
 若回写契约提供选择，在 `agent_vision.periodic_review` 复制上下文和义务标识，回答一次。
 选 `review=true` 就在本轮复盘，即使保留路线也须提交有证据的步幅决策。选 `false`
-则省去步幅决策，用证据说明继续或不变。写回时当前执行者仍须能执行所保留的绑定任务，
+则省去步幅决策，用证据说明继续或不变。若上次决策已对同一任务选择 `continue` 或
+`no_change`，本次 `path_delta.evidence_refs` 要引用该任务在上次决策后的进展记录。
+从 `decision_followthrough` 的 `ordinary_work.evidence` 或 `observations` 选取原始
+`evidence_ref`。记录须匹配任务结算身份，结果为 `outcome_progress` 或
+`primary_goal_outcome`，如有类型化观察则须为 `advanced`。此检查只确认归属。
+进展存疑时选 `true` 复盘，仍可保留原任务。写回时当前执行者仍须能执行所保留的绑定任务，
 其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
 推荐项、纯规划回执或待结算记录均不授权交付。
