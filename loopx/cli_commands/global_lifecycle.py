@@ -11,35 +11,68 @@ state and spends no quota.
 from __future__ import annotations
 
 from pathlib import Path
+from importlib import import_module
 from typing import Any
 
-from ..control_plane.presentation.global_manager_contract import (
-    GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION as SCHEMA_VERSION,
-)
-from ..control_plane.goals.lifecycle_board import (
-    GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION,
-    GAP_PROJECTION_NOT_DERIVED,
-    PHASE_ORDER,
-    build_global_goal_lifecycle_board,
-)
-from ..control_plane.projection_envelope_facts import (
-    render_projection_envelope_markdown,
-    seal_projection_envelope,
-    source_fact,
-)
-from ..control_plane.runtime.time import now_utc_iso
-from ..presentation.markdown import as_dict, as_list
-from ..presentation.public_safety import public_safe_boundary, redact_public_text
-from ..status import collect_status
-from .summary_all_registration import GLOBAL_LIFECYCLE_SUBCOMMAND
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "SCHEMA_VERSION": (
+        "..control_plane.presentation.global_manager_contract",
+        "GLOBAL_MANAGER_COMMAND_RESPONSE_SCHEMA_VERSION",
+    ),
+    "GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION": (
+        "..control_plane.goals.lifecycle_board",
+        "GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION",
+    ),
+    "GAP_PROJECTION_NOT_DERIVED": (
+        "..control_plane.goals.lifecycle_board",
+        "GAP_PROJECTION_NOT_DERIVED",
+    ),
+    "PHASE_ORDER": ("..control_plane.goals.lifecycle_board", "PHASE_ORDER"),
+    "build_global_goal_lifecycle_board": (
+        "..control_plane.goals.lifecycle_board",
+        "build_global_goal_lifecycle_board",
+    ),
+    "render_projection_envelope_markdown": (
+        "..control_plane.projection_envelope_facts",
+        "render_projection_envelope_markdown",
+    ),
+    "seal_projection_envelope": (
+        "..control_plane.projection_envelope_facts",
+        "seal_projection_envelope",
+    ),
+    "source_fact": ("..control_plane.projection_envelope_facts", "source_fact"),
+    "now_utc_iso": ("..control_plane.runtime.time", "now_utc_iso"),
+    "as_dict": ("..presentation.markdown", "as_dict"),
+    "as_list": ("..presentation.markdown", "as_list"),
+    "public_safe_boundary": ("..presentation.public_safety", "public_safe_boundary"),
+    "redact_public_text": ("..presentation.public_safety", "redact_public_text"),
+    "collect_status": ("..status", "collect_status"),
+    "GLOBAL_LIFECYCLE_SUBCOMMAND": (
+        ".summary_all_registration",
+        "GLOBAL_LIFECYCLE_SUBCOMMAND",
+    ),
+}
 
 
-COMMAND = f"/loopx-{GLOBAL_LIFECYCLE_SUBCOMMAND}"
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+COMMAND = "/loopx-global-lifecycle"
 GAP_LIMIT = 8
 
 
 def _redact_text(value: object, *, limit: int = 220) -> str:
-    redacted: str = redact_public_text(
+    redacted: str = _resolve("redact_public_text")(
         value,
         limit=limit,
         replacements={"/loop-global-lifecycle": COMMAND},
@@ -82,7 +115,7 @@ def _global_membership(
     contradicts the published denominator must never certify a whole estate.
     """
 
-    global_registry = as_dict(status_payload.get("global_registry"))
+    global_registry = _resolve("as_dict")(status_payload.get("global_registry"))
     if global_registry.get("available") is not True:
         # The envelope already reports the membership source itself as missing.
         return None, None
@@ -110,7 +143,7 @@ def _scope_counts(
     never reached some in-scope Goals is an omission, not a smaller estate.
     """
 
-    global_registry = as_dict(status_payload.get("global_registry"))
+    global_registry = _resolve("as_dict")(status_payload.get("global_registry"))
     available = global_registry.get("available") is True
     global_count = global_registry.get("global_goal_count")
     expected = (
@@ -139,6 +172,8 @@ def _envelope(
     board: dict[str, Any] | None,
     failed_status_goals: int = 0,
 ) -> dict[str, Any]:
+    as_dict = _resolve("as_dict")
+    as_list = _resolve("as_list")
     status_envelope = as_dict(status_payload.get("projection_envelope"))
     # Only a sealed upstream envelope may be composed; an absent or foreign
     # status envelope stays out rather than failing this read.
@@ -194,7 +229,10 @@ def _envelope(
     without_projection = summary.get("goals_without_projection")
     if isinstance(without_projection, int) and without_projection:
         omitted.append(
-            {"reason": GAP_PROJECTION_NOT_DERIVED, "count": without_projection}
+            {
+                "reason": _resolve("GAP_PROJECTION_NOT_DERIVED"),
+                "count": without_projection,
+            }
         )
     without_identity = summary.get("goals_without_identity")
     if isinstance(without_identity, int) and without_identity:
@@ -217,9 +255,10 @@ def _envelope(
         and expected is not None
         else 0
     )
-    sealed: dict[str, Any] = seal_projection_envelope(
+    source_fact = _resolve("source_fact")
+    sealed: dict[str, Any] = _resolve("seal_projection_envelope")(
         projection="global_goal_lifecycle",
-        observed_at=now_utc_iso(),
+        observed_at=_resolve("now_utc_iso")(),
         sources=[
             source_fact(
                 "global_registry",
@@ -277,15 +316,15 @@ def build_global_lifecycle_error(
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "ok": False,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": _resolve("SCHEMA_VERSION"),
         "request": _request(limit=limit, phases=phases, agent_id=agent_id),
-        "generated_at": now_utc_iso(),
+        "generated_at": _resolve("now_utc_iso")(),
         "error_code": _redact_text(error_code, limit=120),
         "error": _redact_text(error),
         "omissions": [
             "Raw/private failure details and local paths were intentionally omitted."
         ],
-        "boundary": public_safe_boundary(),
+        "boundary": _resolve("public_safe_boundary")(),
     }
     try:
         payload["projection_envelope"] = _envelope(
@@ -299,7 +338,7 @@ def build_global_lifecycle_error(
 
 
 def _status_failure_count(status_payload: dict[str, Any]) -> int:
-    contract = as_dict(status_payload.get("contract"))
+    contract = _resolve("as_dict")(status_payload.get("contract"))
     diagnostics = contract.get("error_diagnostics")
     if not isinstance(diagnostics, list):
         return 0
@@ -322,7 +361,7 @@ def build_global_lifecycle(
     # A blank value still means "the caller asked for an Agent scope": dropping
     # it here would silently return the unfiltered estate.
     requested_agent = _redact_text(agent_id, limit=120) if agent_id is not None else None
-    unknown = sorted(set(wanted) - set(PHASE_ORDER))
+    unknown = sorted(set(wanted) - set(_resolve("PHASE_ORDER")))
     if unknown:
         return build_global_lifecycle_error(
             "Unsupported lifecycle phase filter: " + ", ".join(unknown) + ".",
@@ -336,7 +375,7 @@ def build_global_lifecycle(
     # the whole estate. The cap is generous enough to cover ordinary estates.
     scan_limit = max(min(max(1, limit), 200) * 25, 2500)
     try:
-        status_payload = collect_status(
+        status_payload = _resolve("collect_status")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_override,
             limit=scan_limit,
@@ -353,6 +392,7 @@ def build_global_lifecycle(
             agent_id=requested_agent,
             error_code="status_collection_unavailable",
         )
+    now_utc_iso = _resolve("now_utc_iso")
     status_read_at = now_utc_iso()
     if status_payload.get("ok") is not True:
         return build_global_lifecycle_error(
@@ -366,7 +406,7 @@ def build_global_lifecycle(
         )
     members, membership_error = _global_membership(status_payload)
     try:
-        board = build_global_goal_lifecycle_board(
+        board = _resolve("build_global_goal_lifecycle_board")(
             status_payload,
             limit=max(1, limit),
             phases=wanted,
@@ -385,7 +425,7 @@ def build_global_lifecycle(
             status_read_at=status_read_at,
             error_code="lifecycle_board_boundary_rejected",
         )
-    summary = as_dict(board.get("summary"))
+    summary = _resolve("as_dict")(board.get("summary"))
     envelope = _envelope(
         status_payload,
         status_read_at=status_read_at,
@@ -394,12 +434,12 @@ def build_global_lifecycle(
     )
     return {
         "ok": True,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": _resolve("SCHEMA_VERSION"),
         "request": _request(
             limit=max(1, limit), phases=wanted, agent_id=requested_agent
         ),
         "generated_at": now_utc_iso(),
-        "board_schema_version": GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION,
+        "board_schema_version": _resolve("GLOBAL_GOAL_LIFECYCLE_BOARD_SCHEMA_VERSION"),
         "summary": {
             **summary,
             "headline": (
@@ -430,11 +470,13 @@ def build_global_lifecycle(
                 "board never re-derives a lifecycle or a second acceptance verdict."
             ),
         ],
-        "boundary": public_safe_boundary(),
+        "boundary": _resolve("public_safe_boundary")(),
     }
 
 
 def _render_goal_line(goal: dict[str, Any]) -> str:
+    as_dict = _resolve("as_dict")
+    as_list = _resolve("as_list")
     line = (
         f"- goal=`{_redact_text(goal.get('goal_id'), limit=120)}` "
         f"phase=`{_redact_text(goal.get('lifecycle_phase'), limit=40)}` "
@@ -466,6 +508,11 @@ def _render_goal_line(goal: dict[str, Any]) -> str:
 
 
 def render_global_lifecycle_markdown(payload: dict[str, Any]) -> str:
+    as_dict = _resolve("as_dict")
+    as_list = _resolve("as_list")
+    render_projection_envelope_markdown = _resolve(
+        "render_projection_envelope_markdown"
+    )
     if not payload.get("ok"):
         lines = [
             "# LoopX Global Lifecycle Unavailable",

@@ -4,40 +4,9 @@ import argparse
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from functools import partial
+from importlib import import_module
 from pathlib import Path
-from typing import TYPE_CHECKING, TypedDict
-
-from ..control_plane.coordination.local_authority import (
-    read_canonical_todos_if_promoted,
-)
-from ..control_plane.quota.error_codes import QuotaCommandValidationError
-from ..control_plane.runtime.status_projection_cache import (
-    cached_goal_run_index_is_current,
-    load_status_projection_cache,
-    resolve_status_projection_cache_runtime_root,
-    status_projection_cache_metadata,
-    write_status_projection_cache,
-)
-from ..control_plane.scheduler.execution_context import (
-    GUIDED_START_TURN_RUNTIME_PROFILES,
-    HostSurface,
-    SchedulerExecutionContextResolution,
-    SchedulerRuntimeProfile,
-    scheduler_execution_context_for_runtime_profile,
-    scheduler_runtime_profile_for_execution_context,
-    resolve_scheduler_execution_context,
-)
-from ..control_plane.scheduler.state import (
-    APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY,
-)
-from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
-from ..turn_identity import mint_turn_instance_id, normalize_turn_instance_id
-from .quota_cache_freshness import cached_goal_projection_miss_reason
-from .quota_request import (
-    QUOTA_COMMAND_DETAIL_SECTIONS,
-    quota_detail_sections_from_args,
-    validate_quota_command_request,
-)
+from typing import TYPE_CHECKING, Any, TypedDict
 
 if TYPE_CHECKING:
     from ..control_plane.capability_hooks import InteractionProjectionHookRegistration
@@ -45,6 +14,106 @@ if TYPE_CHECKING:
         BoundedResearchFrontierProjector,
         ProgressReviewContextReader,
     )
+    from ..control_plane.scheduler.execution_context import (
+        SchedulerExecutionContextResolution,
+        SchedulerRuntimeProfile,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "read_canonical_todos_if_promoted": (
+        "..control_plane.coordination.local_authority",
+        "read_canonical_todos_if_promoted",
+    ),
+    "QuotaCommandValidationError": (
+        "..control_plane.quota.error_codes",
+        "QuotaCommandValidationError",
+    ),
+    "cached_goal_run_index_is_current": (
+        "..control_plane.runtime.status_projection_cache",
+        "cached_goal_run_index_is_current",
+    ),
+    "load_status_projection_cache": (
+        "..control_plane.runtime.status_projection_cache",
+        "load_status_projection_cache",
+    ),
+    "resolve_status_projection_cache_runtime_root": (
+        "..control_plane.runtime.status_projection_cache",
+        "resolve_status_projection_cache_runtime_root",
+    ),
+    "status_projection_cache_metadata": (
+        "..control_plane.runtime.status_projection_cache",
+        "status_projection_cache_metadata",
+    ),
+    "write_status_projection_cache": (
+        "..control_plane.runtime.status_projection_cache",
+        "write_status_projection_cache",
+    ),
+    "GUIDED_START_TURN_RUNTIME_PROFILES": (
+        "..control_plane.scheduler.execution_context",
+        "GUIDED_START_TURN_RUNTIME_PROFILES",
+    ),
+    "HostSurface": ("..control_plane.scheduler.execution_context", "HostSurface"),
+    "SchedulerExecutionContextResolution": (
+        "..control_plane.scheduler.execution_context",
+        "SchedulerExecutionContextResolution",
+    ),
+    "SchedulerRuntimeProfile": (
+        "..control_plane.scheduler.execution_context",
+        "SchedulerRuntimeProfile",
+    ),
+    "scheduler_execution_context_for_runtime_profile": (
+        "..control_plane.scheduler.execution_context",
+        "scheduler_execution_context_for_runtime_profile",
+    ),
+    "scheduler_runtime_profile_for_execution_context": (
+        "..control_plane.scheduler.execution_context",
+        "scheduler_runtime_profile_for_execution_context",
+    ),
+    "resolve_scheduler_execution_context": (
+        "..control_plane.scheduler.execution_context",
+        "resolve_scheduler_execution_context",
+    ),
+    "APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY": (
+        "..control_plane.scheduler.state",
+        "APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY",
+    ),
+    "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK": (
+        "..status",
+        "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK",
+    ),
+    "collect_status": ("..status", "collect_status"),
+    "mint_turn_instance_id": ("..turn_identity", "mint_turn_instance_id"),
+    "normalize_turn_instance_id": ("..turn_identity", "normalize_turn_instance_id"),
+    "cached_goal_projection_miss_reason": (
+        ".quota_cache_freshness",
+        "cached_goal_projection_miss_reason",
+    ),
+    "QUOTA_COMMAND_DETAIL_SECTIONS": (
+        ".quota_request",
+        "QUOTA_COMMAND_DETAIL_SECTIONS",
+    ),
+    "quota_detail_sections_from_args": (
+        ".quota_request",
+        "quota_detail_sections_from_args",
+    ),
+    "validate_quota_command_request": (
+        ".quota_request",
+        "validate_quota_command_request",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 QUOTA_SCHEDULER_COMMANDS = frozenset(
@@ -115,6 +184,11 @@ def live_admission_inputs(
 def scheduler_execution_context_from_args(
     args: argparse.Namespace,
 ) -> Mapping[str, object] | SchedulerExecutionContextResolution | None:
+    QuotaCommandValidationError = _resolve("QuotaCommandValidationError")
+    SchedulerExecutionContextResolution = _resolve(
+        "SchedulerExecutionContextResolution"
+    )
+    SchedulerRuntimeProfile = _resolve("SchedulerRuntimeProfile")
     host_surface = getattr(args, "host_surface", None)
     scheduler_owner = getattr(args, "scheduler_owner", None)
     execution_mode = getattr(args, "execution_mode", None)
@@ -162,7 +236,7 @@ def scheduler_execution_context_from_args(
             raise QuotaCommandValidationError("invalid managed Turn scheduler context")
         return turn_context
     if effective_runtime_profile:
-        return scheduler_execution_context_for_runtime_profile(
+        return _resolve("scheduler_execution_context_for_runtime_profile")(
             effective_runtime_profile
         )
     if any(explicit_scheduler_fields):
@@ -196,6 +270,8 @@ def validate_quota_command_context_request(
     """Validate the request before any provider read or local projection write."""
 
     command = args.quota_command
+    QuotaCommandValidationError = _resolve("QuotaCommandValidationError")
+    QUOTA_COMMAND_DETAIL_SECTIONS = _resolve("QUOTA_COMMAND_DETAIL_SECTIONS")
     if getattr(args, "heartbeat_guidance", None) is not None:
         from ..control_plane.heartbeat.agent import parse_heartbeat_guidance
 
@@ -236,7 +312,7 @@ def validate_quota_command_context_request(
 
     begin_turn = bool(getattr(args, "begin_turn", False))
     try:
-        heartbeat_turn_id = normalize_turn_instance_id(
+        heartbeat_turn_id = _resolve("normalize_turn_instance_id")(
             getattr(args, "turn_instance_id", None)
         )
     except ValueError as exc:
@@ -271,7 +347,13 @@ def validate_quota_command_context_request(
         if command in QUOTA_SCHEDULER_COMMANDS
         else None
     )
-    resolved_scheduler_context = resolve_scheduler_execution_context(scheduler_context)
+    HostSurface = _resolve("HostSurface")
+    APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY = _resolve(
+        "APP_AUTOMATION_STATEFUL_BACKOFF_STATE_KEY"
+    )
+    resolved_scheduler_context = _resolve("resolve_scheduler_execution_context")(
+        scheduler_context
+    )
     neutral_rrule = str(
         getattr(args, "app_automation_current_rrule", None) or ""
     ).strip()
@@ -336,12 +418,15 @@ def validate_quota_command_context_request(
                 f"{app_label} scheduler follow-up requires the app_automation state key"
             )
         args.state_key = supplied_state_key or default_state_key
-    validate_quota_command_request(args)
+    _resolve("validate_quota_command_request")(args)
     if begin_turn:
-        profile = scheduler_runtime_profile_for_execution_context(scheduler_context)
-        if profile not in GUIDED_START_TURN_RUNTIME_PROFILES:
+        guided_profiles = _resolve("GUIDED_START_TURN_RUNTIME_PROFILES")
+        profile = _resolve("scheduler_runtime_profile_for_execution_context")(
+            scheduler_context
+        )
+        if profile not in guided_profiles:
             allowed_profiles = _format_runtime_profile_choices(
-                GUIDED_START_TURN_RUNTIME_PROFILES
+                guided_profiles
             )
             raise QuotaCommandValidationError(
                 f"--begin-turn requires runtime-profile {allowed_profiles}; "
@@ -376,7 +461,7 @@ def prepare_quota_command_context(
         validate_quota_command_context_request(args)
     )
     if begin_turn:
-        heartbeat_turn_id = mint_turn_instance_id(prefix="guided-start")
+        heartbeat_turn_id = _resolve("mint_turn_instance_id")(prefix="guided-start")
     if before_status_collection is not None:
         force_projection_refresh = before_status_collection(heartbeat_turn_id) or force_projection_refresh
 
@@ -386,8 +471,10 @@ def prepare_quota_command_context(
         requested_limit = 0
     status_limit = max(0, requested_limit)
     if command in QUOTA_SCHEDULER_COMMANDS:
-        status_limit = max(status_limit, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK)
-    runtime_root = resolve_status_projection_cache_runtime_root(
+        status_limit = max(
+            status_limit, _resolve("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK")
+        )
+    runtime_root = _resolve("resolve_status_projection_cache_runtime_root")(
         registry_path=registry_path,
         runtime_root_override=runtime_root_arg,
     )
@@ -395,7 +482,7 @@ def prepare_quota_command_context(
         # A selected provider outage precedes unrelated status preparation.
         # An unmigrated source may still recover its original quota transaction;
         # fresh-work admission remains inside that transaction's source lock.
-        read_canonical_todos_if_promoted(
+        _resolve("read_canonical_todos_if_promoted")(
             runtime_root=runtime_root, goal_id=args.goal_id,
         )
     # Observation commands use the same scoped collector/cache as execution
@@ -410,7 +497,7 @@ def prepare_quota_command_context(
         bool(getattr(args, "use_projection_cache", False))
         and not force_projection_refresh
     ):
-        status_payload, cache_metadata = load_status_projection_cache(
+        status_payload, cache_metadata = _resolve("load_status_projection_cache")(
             registry_path=registry_path,
             runtime_root=runtime_root,
             limit=status_limit,
@@ -426,13 +513,13 @@ def prepare_quota_command_context(
             and command in QUOTA_SCHEDULER_COMMANDS
             and status_goal_id
         ):
-            if not cached_goal_run_index_is_current(
+            if not _resolve("cached_goal_run_index_is_current")(
                 status_payload, runtime_root=runtime_root, goal_id=status_goal_id,
             ):
                 status_payload = None
                 cache_metadata["hit"] = False
                 cache_metadata["miss_reason"] = "run_index_changed"
-            elif cache_miss_reason := cached_goal_projection_miss_reason(
+            elif cache_miss_reason := _resolve("cached_goal_projection_miss_reason")(
                 status_payload,
                 registry_path=registry_path,
                 runtime_root=runtime_root,
@@ -444,7 +531,7 @@ def prepare_quota_command_context(
     # Bind the same lane and history policy for the initial read and any
     # fresh read, including a rejected cache hit. Only ACKs tolerate damaged history.
     reload_status = partial(
-        status_collector or collect_status,
+        status_collector or _resolve("collect_status"),
         registry_path=registry_path,
         runtime_root_override=runtime_root_arg,
         limit=status_limit,
@@ -463,7 +550,7 @@ def prepare_quota_command_context(
                 # valid scheduler return can still be recorded. That partial
                 # view must never become the cache consumed by strict status
                 # readers under the same key.
-                cache_metadata = status_projection_cache_metadata(
+                cache_metadata = _resolve("status_projection_cache_metadata")(
                     registry_path=registry_path,
                     runtime_root=runtime_root,
                     limit=status_limit,
@@ -480,7 +567,7 @@ def prepare_quota_command_context(
                     "skipped_reason": "tolerant_scheduler_followup_view",
                 })
             else:
-                cache_metadata = write_status_projection_cache(
+                cache_metadata = _resolve("write_status_projection_cache")(
                     registry_path=registry_path,
                     runtime_root=runtime_root,
                     limit=status_limit,
@@ -506,6 +593,6 @@ def prepare_quota_command_context(
         operator_inbox_urgency_projector=operator_inbox_urgency_projector_factory(
             runtime_root_arg=runtime_root
         ),
-        detail_sections=quota_detail_sections_from_args(args),
+        detail_sections=_resolve("quota_detail_sections_from_args")(args),
         heartbeat_turn_id=heartbeat_turn_id,
     )
