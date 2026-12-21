@@ -123,9 +123,10 @@ export function recoverableProgress(
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
-  const lockTimeout = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
-    && failure.result_kind === undefined && observed;
-  const contended = lockTimeout && preparedWriteback(original);
+  const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
+  const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
+  const interruptedWrite = interrupted && preparedWriteback(original);
+  const contended = lockTimeout && interruptedWrite;
   const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
   // The host succeeded. Match the failed phase in both observations before
@@ -140,7 +141,10 @@ export function recoverableProgress(
     && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
     && facts.pending_writeback === true && facts.later === undefined;
   // A repair is a validated request for further work, never a completed task.
-  const repair = contended && journal.host_result_kind === "repair_required" && journal.result_kind === "repair_required"
+  // Expiry alone says nothing about delivery. Require the same original prepared
+  // effect as a lock timeout, but retain the expired-generation lease check below.
+  const repair = interruptedWrite && (lockTimeout || leaseFailure)
+    && journal.host_result_kind === "repair_required" && journal.result_kind === "repair_required"
     && prior._automatic_continuation === true && facts.later === undefined
     && (awaitingScheduler(inspection) || (preparedWriteback(inspection) && facts.pending_writeback === true));
   // After a successful debit the failure receipt has been superseded.
@@ -168,7 +172,7 @@ export function recoverableProgress(
   // Recovery can itself stop after the debit. The original observation
   // identifies the interruption, the current journal owns the remaining work.
   if (awaitingScheduler(inspection)) {
-    return (schedulerRead || lockTimeout || paidReview)
+    return (schedulerRead || lockTimeout || repair || paidReview)
       && facts.settled === true && paid && journal.scheduler === undefined
       && journal.effect_attempts === undefined ? {} : null;
   }
@@ -184,8 +188,8 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if (contended || staleWrite || displaced) {
-    // A timeout says nothing about delivery. A later attempt needs both
+  if (contended || repair || staleWrite || displaced) {
+    // An interrupted write needs both
     // the original prepared effect and an explicit absence from Quota.
     const attempt = jsonObject(facts.writeback_attempt);
     if ((!staleWrite && (attempt?.status !== "prepared"
