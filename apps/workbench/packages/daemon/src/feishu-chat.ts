@@ -1402,9 +1402,9 @@ export class FeishuChat {
 
   private async settleCardAction(action: CardActionEvent): Promise<void> {
     // Settings can change while a previous update for this message is in flight.
-    if (!this.canHandleCardAction(action)) return;
-    if (await this.cards.settleInteractiveCardAction(action)) return;
-    if (!this.canHandleCardAction(action)) return;
+    const canSettle = () => this.canHandleCardAction(action);
+    if (await this.cards.settleInteractiveCardAction(action, canSettle)) return;
+    if (!canSettle()) return;
 
     const dedupKey = `${action.messageId}:${action.actionId}`;
     const value = action.actionValue;

@@ -297,15 +297,23 @@ export class LarkInteractiveCardTracker {
     });
   }
 
-  async settleInteractiveCardAction(action: CardActionEvent): Promise<boolean> {
+  async settleInteractiveCardAction(action: CardActionEvent, canSettle?: () => boolean): Promise<boolean> {
     const dedupKey = `${action.messageId}:${action.actionId}`;
     if (this.hasHandledAction(dedupKey)) return true;
 
     // Consume stale or conflicting clicks without handing them to a host command.
     if (this.getRecentlyClosed(action.messageId)) return true;
+    const intent = decodeInteractiveCardIntent(action, (id) => this.cardIndex.get(id));
+    if (intent.kind === "other") return this.cardIndex.has(action.messageId);
+
+    // The platform may deliver the click before the send process returns its message ID.
+    const target = intent.kind === "approval" ? this.approvals.get(intent.approvalId) : this.inputs.get(intent.inputId);
+    if (target?.cardMessageId === null) {
+      await target.sending.catch(() => undefined);
+      if (target.closed || target.cardMessageId !== action.messageId || this.hasHandledAction(dedupKey)) return true;
+    }
+    if (this.host.isStopped?.() || (canSettle && !canSettle())) return true;
     const binding = this.cardIndex.get(action.messageId);
-    const intent = decodeInteractiveCardIntent(action, () => binding);
-    if (intent.kind === "other") return binding !== undefined;
 
     if (intent.kind === "approval") {
       if (binding && (binding.kind !== "approval" || binding.id !== intent.approvalId)) return true;

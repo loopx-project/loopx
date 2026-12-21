@@ -327,3 +327,35 @@ test('unrelated input callbacks cannot consume a question or redirect its custom
   await submit({});
   assert.deepEqual(answers, [{ answers: { other: ['Two'] } }]);
 });
+
+test('a click racing the send acknowledgement waits for both the binding and current permission', async () => {
+  for (const outcome of ['sent', 'wrong-message', 'revoked', 'failed']) {
+    const effects: string[] = [];
+    const tracker = new LarkInteractiveCardTracker({
+      resolveApproval: id => { effects.push(id); return true; },
+      answerInput: () => assert.fail('unexpected input'),
+      updateCard: async id => { effects.push(id); },
+    });
+    const delivery = Promise.withResolvers<void>();
+    tracker.approvals.set('a', {
+      approvalId: 'a', threadId: 'th', threadTitle: 'Thread', turnId: 'turn', title: 'Request',
+      options: [], cardMessageId: null, sending: delivery.promise, closed: false, resolvedLocally: false, at: 0,
+    });
+    const action = cardActionOf({
+      type: 'card.action.trigger', operator_id: 'ou_owner', message_id: 'om_pending',
+      action_value: { a: 'approval', id: 'a', opt: '__cancel__' },
+    })!;
+    let allowed = true;
+    const result = tracker.settleInteractiveCardAction(action, () => allowed);
+    assert.deepEqual(effects, []);
+    allowed = outcome !== 'revoked';
+    if (outcome !== 'failed') {
+      const id = outcome === 'wrong-message' ? 'om_elsewhere' : 'om_pending';
+      tracker.approvals.get('a')!.cardMessageId = id;
+      tracker.bindCardMessage(id, 'approval', 'a');
+    }
+    delivery.resolve();
+    assert.equal(await result, true);
+    assert.deepEqual(effects, outcome === 'sent' ? ['a', 'om_pending'] : [], outcome);
+  }
+});
