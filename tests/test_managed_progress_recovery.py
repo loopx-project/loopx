@@ -21,9 +21,9 @@ from test_native_steward_turn_host import cli, managed_fixture
 steward = steward_fixture
 
 
-def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=False):
+def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=False, kind="validated_progress"):
     candidate = {
-        "result_kind": "validated_progress", "classification": "implementation",
+        "result_kind": kind, "classification": "implementation",
         "summary": "Verified the original readiness signal.",
         "next_action": "Continue with the second readiness signal.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
@@ -256,11 +256,31 @@ def _check_recovered_view(store, runtime, turn, *, independent=False):
     assert store.load_turn(sid, tid)["response"] == turn["response"]
 
 
+def _interrupt_scheduler(service, actor, monkeypatch):
+    from loopx.cli_commands import turn_run_once
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    read = turn_run_once.build_live_quota_should_run_decision
+
+    def stale(status, **kwargs):
+        if kwargs.get("route_source") == "loopx_turn_run_once":
+            raise StaleCanonicalQuotaSourceError("Competing scheduler snapshot")
+        return read(status, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(turn_run_once, "build_live_quota_should_run_decision", stale)
+        with pytest.raises(ValueError, match="no confirmed receipt"):
+            progress.settle_idle_progress(service, actor)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("kind", ["validated_progress", "repair_required"])
+def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, tmp_path, monkeypatch, provider, kind):
     from contextlib import contextmanager
 
-    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    service, sid, actor, tid, capture = _managed_progress(
+        steward, tmp_path, monkeypatch, provider, kind=kind, checkpoint=kind == "repair_required" and provider == "sqlite",
+    )
     store, runtime, *_ = steward
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     acquire = execution_preparation.exclusive_mutation_file_lock
@@ -280,7 +300,9 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
 
     with monkeypatch.context() as patch:
         patch.setattr(execution_preparation, "exclusive_mutation_file_lock", contention)
-        accepted, created = service.submit(sid, agent_id=actor["agent_id"], operation_id="contended", todo_id=tid)
+        accepted, created = service.submit(
+            sid, agent_id=actor["agent_id"], operation_id="contended", todo_id=tid, _automatic=kind == "repair_required",
+        )
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
@@ -298,6 +320,8 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
         ("observed_effects", "spend", None), ("lease", "idempotency_key", "another"),
         ("lease", "status", "active"), ("lease", "released_at", facts["lease"]["expires_at"]),
         ("prior", "created_at", "invalid"), ("admitted", "content_revision", "another"),
+        ("lease", "owner", "other"), ("lease", "lease_epoch", facts["lease"]["lease_epoch"] + 1),
+        ("todo", "claimed_by", "other"), ("journal", "host_attempt_count", 2),
     ):
         altered = deepcopy(facts)
         altered[group][field] = invalid
@@ -319,8 +343,23 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
 
     raw = store.messages(sid)
     assert project_native_turn_feedback(raw, sid, store.load_turn, store=store, controller=runtime) == raw
+    if kind == "repair_required":
+        for invalid in ({"pending_writeback": False}, {"prior": {**facts["prior"], "_automatic_continuation": False}}):
+            assert not service.admit(req, progress_settlement={**facts, **invalid})["resume_progress"]
+        store.update_session(sid, continue_goal=False)
+        assert not progress.settle_idle_progress(service, actor)
+        store.update_session(sid, continue_goal=True)
+        if provider == "sqlite":
+            _interrupt_scheduler(service, actor, monkeypatch)
     pump_managed_session_monitors(runtime)
-    result = progress.recovered_progress(store, turn)
+    if kind == "validated_progress":
+        result = progress.recovered_progress(store, turn)
+    else:
+        assert progress.recovered_progress(store, turn) is None
+        result, = [e["payload"] for e in store.events_after(sid, turn["turn_id"], None)
+                   if e["kind"] == "native_loopx.result" and e["payload"].get("status") == "committed"]
+        assert result["receipt"]["result_kind"] == kind
+        assert next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)["status"] == "open"
     assert result and result["resume_turn_key"] == key and result["status"] == "committed"
     assert result["effects"]["host_invoked"] is False and result["quota_slot_spend_count"] == 1
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
@@ -330,7 +369,9 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
             ]
     assert not progress.settle_idle_progress(service, actor)
     assert store.previous_reply_turn(sid)["response"]["native_loopx"] == failed
-    _check_recovered_view(store, runtime, turn)
+    assert result["result_kind"] == kind
+    if kind == "validated_progress":
+        _check_recovered_view(store, runtime, turn)
     assert capture.read_bytes() == saved
 
 

@@ -101,7 +101,22 @@ export function recoverableProgress(
       || inspection.journal_consistent !== true || inspection.journal_status !== journal.status
       || recovery?.reinvoke_host !== false || recorded?.host_invoked !== true
       || identity?.goal_id !== actor.goal_id || identity?.agent_id !== actor.agent_id
-      || identity?.turn_instance_id !== request.turn_instance_id || typeof identity?.todo_id !== "string"
+      || identity?.turn_instance_id !== request.turn_instance_id) return null;
+  const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+  const replan = bound?.binding_kind === "autonomous_replan";
+  if (replan) {
+    const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
+    const source = jsonObject(receipt?.lineage);
+    if (prior._automatic_continuation !== true || request.todo_id !== null || request.advancement_choices !== undefined
+        || facts.later !== undefined || facts.obligation !== bound.replan_obligation_id
+        || validation.validator_kind !== "callback" || journal.host_result_kind !== "replan_required"
+        || failure.error_code !== "index_digest_conflict" || failure.result_kind !== "quota_spend_failed"
+        || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
+        || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
+        || receipt?.turn_key !== key || receipt.failed_phase !== "quota_spend"
+        || receipt.settlement_effect_id !== bound.effect_id || source?.replan_obligation_id !== bound.replan_obligation_id
+        || source.todo_id !== "" || source.goal_id !== actor.goal_id || source.agent_id !== actor.agent_id) return null;
+  } else if (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
@@ -117,14 +132,22 @@ export function recoverableProgress(
   // rechecking its receipt and, for a write, the original lease generation.
   const rejected = observed && rejectedSettlement(failure, original);
   const retry = rejected && prior._automatic_continuation === true
-    && journal.result_kind === failure.result_kind && journal.host_result_kind === "validated_progress"
+    && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
     && rejectedSettlement(failure, inspection) && inspection.last_recovery === null && inspection.replay_legal === true;
   const indexRace = retry && failure.error_code === "index_digest_conflict"
     && failure.result_kind === "quota_spend_failed" && facts.attempt === null;
   const staleWrite = retry && failure.error_code === "quota_canonical_source_changed"
     && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
     && facts.pending_writeback === true && facts.later === undefined;
-  if (!indexRace && !staleWrite && (journal.result_kind !== "validated_progress"
+  // A repair is a validated request for further work, never a completed task.
+  const repair = contended && journal.host_result_kind === "repair_required" && journal.result_kind === "repair_required"
+    && prior._automatic_continuation === true && facts.later === undefined
+    && (awaitingScheduler(inspection) || (preparedWriteback(inspection) && facts.pending_writeback === true));
+  // After a successful debit the failure receipt has been superseded.
+  // Only the scheduler handoff can still be due on that original identity.
+  const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
+  if (replan && !paidReview && !(indexRace && facts.original_receipt === true)) return null;
+  if (!indexRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || contended || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
@@ -136,8 +159,7 @@ export function recoverableProgress(
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
   }
-  const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-  if (bound?.binding_kind !== "todo") return null;
+
   const run = jsonObject(facts.spend_run);
   const spendRef = bound.effect_id + "#quota_spend";
   const paid = run?.classification === "quota_slot_spent" && run.effect_ref === spendRef
@@ -146,7 +168,7 @@ export function recoverableProgress(
   // Recovery can itself stop after the debit. The original observation
   // identifies the interruption, the current journal owns the remaining work.
   if (awaitingScheduler(inspection)) {
-    return (schedulerRead || lockTimeout)
+    return (schedulerRead || lockTimeout || paidReview)
       && facts.settled === true && paid && journal.scheduler === undefined
       && journal.effect_attempts === undefined ? {} : null;
   }
@@ -173,7 +195,7 @@ export function recoverableProgress(
         })) return null;
   }
   if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
-      || todo?.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
+      || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
       || admitted?.content_revision !== todo.content_revision || admitted.todo_id !== todo.todo_id

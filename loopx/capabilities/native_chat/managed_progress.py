@@ -1,4 +1,4 @@
-"""Finish validated managed progress through its original Turn, without a second host call."""
+"""Finish an interrupted managed settlement through its original Turn without invoking the host."""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -47,7 +47,13 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
 
 
 def _settled(evidence: QuotaSettlementReadback, identity: SettlementIdentity) -> bool:
-    return (evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and evidence.identity.value == identity
+    return evidence.replay_phase == ReceiptBoundReplayPhase.SETTLED and _accounted(evidence, identity)
+
+
+def _accounted(evidence: QuotaSettlementReadback, identity: SettlementIdentity) -> bool:
+    # A paid repair may still owe a Vision checkpoint. Keep that obligation
+    # separate from confirming the two original effects.
+    return (evidence.identity.value == identity
             and evidence.delivery.failure is None and evidence.spend.failure is None and evidence.writeback.failure is None
             and all(isinstance(row, Mapping) and row.get("settlement_identity") == identity.as_dict()
                     for row in (evidence.writeback_run, evidence.spend_run)))
@@ -240,14 +246,20 @@ def _settlement_facts(
         raise ValueError("managed progress journal unavailable")
     plan = journal["plan"]
     identity = plan["transaction"]["settlement_plan"]["identity"]
-    # Omitted Todo selection is legal. Use the actual Turn binding to
-    # distinguish a review without a lease, even when its reply was lost.
-    if identity.get("replan_obligation_id"):
-        return None
+    obligation = identity.get("replan_obligation_id")
+    if obligation:
+        from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
+        from .managed_route import owns_replan
+
+        admitted, _ = admitted_replan_obligation_and_packet(plan)
+        if (not isinstance(obligation, str) or admitted.get("obligation_id") != obligation
+                or not owns_replan(actor, turn, obligation) or later is not None
+                or (plan.get("goal_ref") or {}).get("goal_instance_id") != actor.get("goal_instance_id")):
+            return None
     inspection = inspect_loopx_turn_journal(root, goal_id=goal, agent_id=agent, turn_key=key)
     contract = plan["work_contract"]
     tid = identity.get("todo_id")
-    if not isinstance(tid, str) or not tid:
+    if not obligation and (not isinstance(tid, str) or not tid):
         raise ValueError("managed progress requires a task settlement")
     basis: dict[str, Any] = {
         "prior": _fields(turn, "session_id", "client_turn_id", "origin", "status", "loopx_execution",
@@ -267,11 +279,22 @@ def _settlement_facts(
         basis["failure"]["journal_observation"] = failure.get("journal_observation")
     if later is not None:
         basis["later"] = [_intervening(service.store, row, actor) for row in later]
+    basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
     if journal["status"] == "committed":
-        return basis
+        # Public progress can be reconstructed after lost Chat publication.
+        # A paid repair or replan stays in the original journal.
+        return basis if journal.get("result_kind") == "validated_progress" else None
     decision = inspection.get("recovery_decision")
     spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
     scheduler = isinstance(decision, Mapping) and decision.get("resume_from") == "scheduler_apply"
+    if obligation:
+        if not (spend or scheduler):
+            return None
+        basis["obligation"] = obligation
+        receipt = failure.get("receipt") or {}
+        basis["original_receipt"] = receipt == journal.get("receipt")
+        basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
+        basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
     if spend or scheduler or later is not None or failure.get("error_code") in (
         LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
     ):
@@ -279,13 +302,14 @@ def _settlement_facts(
         # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
         registry, _ = native_goal_source(service.controller, goal)
-        bound = SettlementIdentity(goal, agent, tid, request["turn_instance_id"])
+        bound = SettlementIdentity(goal, agent, tid, request["turn_instance_id"], replan_obligation_id=obligation)
+        if bound.as_dict() != identity:
+            return None
         readback = read_original_settlement(
             runtime_root=root, registry_path=registry, goal_ref=plan.get("goal_ref"),
             settlement_identity=bound,
         )
         attempts = journal.get("effect_attempts") or {}
-        basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
         if spend or scheduler:
             if scheduler:
                 basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
@@ -325,7 +349,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
 
     req = turn["loopx_request"]
     actor = req["actor"]
-    selected = {**req, "todo_id": facts["identity"]["todo_id"]}
+    selected = {**req, "todo_id": facts["identity"].get("todo_id")}
     key = facts["journal"]["turn_key"]
     host = StewardTurnHost(service.controller)
     args = _build_selected_parser("turn").parse_args([
@@ -364,8 +388,12 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
                 **host._task_lease_proof(selected, lease), "expected_writeback_source": facts["writeback_source"],
             }) if lease else None,
         )
-    if (result.get("resume_turn_key") != key or result.get("result_kind") != "validated_progress"
-            or not committed_steward_result_matches_request(result, selected, runtime_root=root)):
+    kind = facts["journal"]["host_result_kind"]
+    if (result.get("resume_turn_key") != key or result.get("result_kind") != kind
+            or result.get("status") != "committed" or result.get("ok") is not True
+            or (result.get("receipt") or {}).get("settlement_effect_id") != facts["identity"]["effect_id"]
+            or (kind == "validated_progress"
+                and not committed_steward_result_matches_request(result, selected, runtime_root=root))):
         raise ValueError("the original progress settlement has no confirmed receipt")
     return result
 
@@ -479,7 +507,18 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
             raise ValueError("the original progress journal is not committed")
-        if "spend_run" in facts:
+        if saved["result_kind"] != "validated_progress":
+            from ...cli_commands.turn_settlement_probes import read_original_settlement
+
+            identity = SettlementIdentity(actor["goal_id"], actor["agent_id"], facts["identity"].get("todo_id"),
+                                          turn["loopx_request"]["turn_instance_id"],
+                                          replan_obligation_id=facts.get("obligation"))
+            evidence = read_original_settlement(runtime_root=root, registry_path=registry,
+                                                goal_ref=saved["plan"].get("goal_ref"), settlement_identity=identity)
+            if (saved["result_kind"] != result["result_kind"] or saved["receipt"] != result["receipt"]
+                    or not _accounted(evidence, identity)):
+                raise ValueError("the original settlement has no matching receipts")
+        elif "spend_run" in facts:
             # This invocation only confirmed a debit or schedule. Publish the complete
             # committed journal so consumers see the complete receipt chain.
             from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
