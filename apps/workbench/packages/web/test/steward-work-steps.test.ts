@@ -13,7 +13,7 @@ import {
   pickLatestStatusLabel,
   resolveStewardProgressLabel,
 } from '../src/loopx/steward-work-steps.js';
-import { StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
+import { CoreWorkTimeline, StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -468,4 +468,121 @@ test('0-step sending/streaming/stopping progress labels work across zh/en/ja and
   } finally {
     await act(async () => renderer?.unmount());
   }
+});
+
+test('shortens workspace paths in step titles and targets, invokes onOpenFile with full path, and falls back to clipboard with timer cleanup', async t => {
+  setLocale('zh');
+  const root = '/repo/example-workspace';
+  const fullPath = `${root}/apps/workbench/packages/web/src/components/ExamplePanel.tsx`;
+  const readStep: ManagerWorkStep = {
+    id: 'r-abs',
+    kind: 'command',
+    verb: 'read',
+    state: 'completed',
+    title: fullPath,
+    detail: `cat ${fullPath}`,
+    exit_code: 0,
+  };
+  const longNonPathStep: ManagerWorkStep = {
+    id: 'note-long',
+    kind: 'command',
+    state: 'completed',
+    title: 'Inspect the remote configuration and compare all active rules carefully',
+    detail: 'loopx inspect --all',
+    exit_code: 0,
+  };
+  const formatted = formatWorkStepDisplay(readStep, [root]);
+  assert.equal(formatted.fullTarget, fullPath);
+  assert.equal(formatted.displayTarget, 'apps/workbench/packages/web/src/components/ExamplePanel.tsx');
+  assert.equal(formatted.isFileTarget, true);
+
+  const nonPath = formatWorkStepDisplay(longNonPathStep, [root]);
+  assert.equal(nonPath.isFileTarget, false);
+
+  const opened: string[] = [];
+  const copied: string[] = [];
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { isSecureContext: true } });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (value: string) => { copied.push(value); } } },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => ({ value: '', style: {}, setAttribute() {}, select() {}, setSelectionRange() {}, remove() {} }),
+      body: { appendChild() {} },
+      execCommand: () => false,
+    },
+  });
+  t.after(() => {
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+  });
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(createElement(CoreWorkTimeline, {
+      live: false,
+      roots: [root],
+      steps: [readStep, longNonPathStep],
+      onOpenFile: async (path: string) => {
+        opened.push(path);
+        if (opened.length === 2) throw new Error('unavailable');
+      },
+    }));
+  });
+  await act(async () => { ui.root.findByProps({ className: 'step-head run-head' }).props.onClick(); });
+
+  // Non-path long title renders plain target text without a clickable file button.
+  const longItem = ui.root.findByProps({ 'data-work-step': 'note-long' });
+  await act(async () => { longItem.findByType('button').props.onClick(); });
+  assert.equal(longItem.findAllByProps({ className: 'file-link steward-work-step-target-btn' }).length, 0);
+
+  // File step shows shortened path as a clickable button, keeps full path in title & invokes onOpenFile.
+  const readItem = ui.root.findByProps({ 'data-work-step': 'r-abs' });
+  await act(async () => { readItem.findByType('button').props.onClick(); });
+  const targetBtn = readItem.findByProps({ className: 'file-link steward-work-step-target-btn' });
+  assert.equal(textOf(targetBtn.children), 'apps/workbench/packages/web/src/components/ExamplePanel.tsx');
+  assert.match(String(targetBtn.props.title), /\/repo\/example-workspace\/apps\/workbench\/packages\/web\/src\/components\/ExamplePanel\.tsx/);
+  assert.match(readItem.findByType('pre').props.className, /\bstep-command\b/);
+
+  await act(async () => { targetBtn.props.onClick(); });
+  assert.deepEqual(opened, [fullPath]);
+  assert.deepEqual(copied, []);
+
+  // Second click fails onOpenFile and falls back to clipboard copy with status note, then unmounts cleanly.
+  await act(async () => {
+    targetBtn.props.onClick();
+    await new Promise(resolve => setImmediate(resolve));
+  });
+  assert.deepEqual(opened, [fullPath, fullPath]);
+  assert.deepEqual(copied, [fullPath]);
+  assert.equal(textOf(readItem.findByProps({ role: 'status' }).children), '已复制路径');
+  await act(async () => { ui.unmount(); });
+});
+
+test('CoreWorkTimeline shortens absolute path command titles via roots and preserves fullTitle tooltip', () => {
+  setLocale('zh');
+  const root = '/repo/workspace';
+  const step: ManagerWorkStep = {
+    id: 'cmd-abs',
+    kind: 'command',
+    state: 'completed',
+    title: `Check ${root}/apps/workbench/src/index.ts`,
+    detail: `node ${root}/apps/workbench/src/index.ts`,
+    exit_code: 0,
+  };
+  const formatted = formatWorkStepDisplay(step, [root]);
+  assert.equal(formatted.title, 'Check apps/workbench/src/index.ts');
+  assert.equal(formatted.fullTitle, `Check ${root}/apps/workbench/src/index.ts`);
+  const groups = groupStewardWorkSteps([step], false, [root]);
+  assert.equal(groups[0]!.title, 'Check apps/workbench/src/index.ts');
+  assert.equal(groups[0]!.fullTitle, `Check ${root}/apps/workbench/src/index.ts`);
 });

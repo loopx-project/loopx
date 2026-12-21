@@ -228,6 +228,8 @@ export function StewardConversation({
   onOpenEntity,
   onOpenGoal,
   onOpenThread,
+  roots,
+  onOpenFile,
   noteTargetKey,
   note,
   onNoteConsumed,
@@ -251,6 +253,8 @@ export function StewardConversation({
   onOpenEntity?: (target: EntityTarget) => void;
   onOpenGoal?: (goalId: string) => void;
   onOpenThread?: (threadId: string) => void;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
   noteTargetKey?: string;
   note?: (DraftNote & { nonce: number }) | null;
   onNoteConsumed?: (id: string) => void;
@@ -1578,7 +1582,10 @@ export function StewardConversation({
   const waiting = new Set(queue?.map(row => row.turnId));
   const visible = waiting.size ? messages?.filter(m => m.role !== 'user' || !m.turnId || !waiting.has(m.turnId)) : messages;
   const groupedMessages = visible ? groupStewardMessages(managerCardMessages(visible)) : null;
-  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd);
+  const processFor = storedTurnWork(messages, token, sessionId, turn?.turnId, recordScrollEnd, {
+    roots,
+    onOpenFile,
+  });
   const handleEntityOpen = (target: EntityTarget) => {
     if (onOpenEntity) {
       onOpenEntity(target);
@@ -1724,6 +1731,8 @@ export function StewardConversation({
             stopping={turn.state === 'stopping'}
             startedAt={turn.startedAt}
             endedAt={turn.endedAt}
+            roots={roots}
+            onOpenFile={onOpenFile}
           />
         ) : null}
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>

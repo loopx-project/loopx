@@ -4,7 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n/index.js';
 import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
-import { storedTurnWork } from '../src/components/StoredTurnWork.js';
+import { resolveTurnTimeBounds, StoredTurnWork, storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
 import { CoreWorkTimeline, StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
 
@@ -530,4 +530,55 @@ test('repeated reads with durations expose both times on the group click, never 
   await press(ui.root.findByProps({ className: 'step-head run-head' }));
   assert.match(JSON.stringify(ui.toJSON()), /读取管家状态.*1\.2 秒.*读取管家状态.*3\.3 秒/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /rawPayload-0|rawPayload-1/);
+});
+
+test('StoredTurnWork displays exact pre-open duration from paired transcript bounds, refines with replay timestamps, and falls back to inspect', async t => {
+  localSession(t);
+  const userMsg = {
+    id: 'u1', role: 'user' as const, turnId: 't-dur',
+    createdAt: '2026-04-01T10:00:00.000Z', text: 'Check this',
+  };
+  const replyMsg = {
+    id: 'a1', role: 'agent' as const, turnId: 't-dur',
+    createdAt: '2026-04-01T10:00:33.000Z', text: 'Done',
+  };
+  assert.deepEqual(resolveTurnTimeBounds([userMsg, replyMsg], replyMsg), {
+    startedAt: '2026-04-01T10:00:00.000Z',
+    endedAt: '2026-04-01T10:00:33.000Z',
+  });
+  // System, unpaired, equal, reversed, and invalid bounds must never fabricate a duration.
+  const systemUser = { ...userMsg, origin: 'native_loopx' as const };
+  assert.deepEqual(resolveTurnTimeBounds([systemUser, replyMsg], replyMsg), {});
+  assert.deepEqual(resolveTurnTimeBounds([replyMsg], replyMsg), {});
+  assert.deepEqual(resolveTurnTimeBounds([userMsg, { ...replyMsg, createdAt: userMsg.createdAt }], { ...replyMsg, createdAt: userMsg.createdAt }), {});
+  assert.deepEqual(resolveTurnTimeBounds([userMsg, { ...replyMsg, createdAt: '2026-04-01T09:59:59.000Z' }], { ...replyMsg, createdAt: '2026-04-01T09:59:59.000Z' }), {});
+  assert.deepEqual(resolveTurnTimeBounds([userMsg, { ...replyMsg, createdAt: 'not-a-date' }], { ...replyMsg, createdAt: 'not-a-date' }), {});
+
+  // Authoritative replay timestamps refine the pre-open transcript estimate.
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    frame({ id: '1', kind: 'turn.started', payload: {} }, { created_at: '2026-04-01T10:00:10.000Z' })
+    + frame(work('one'))
+    + terminal({ created_at: '2026-04-01T10:00:22.000Z' }),
+  ));
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(storedTurnWork([userMsg, replyMsg], 'tok', 'sess-1')(replyMsg)!);
+  });
+  t.after(() => act(async () => ui.unmount()));
+  const toggle = () => ui.root.findByProps({ 'data-stored-turn-work': 't-dur' });
+  const textOf = (renderer: ReactTestRenderer) => JSON.stringify(renderer.toJSON());
+  assert.match(textOf(ui), /用时 33 秒/);
+  assert.doesNotMatch(textOf(ui), /查看过程/);
+  await press(toggle());
+  assert.match(textOf(ui), /用时 12 秒/);
+
+  // Explicit bounds on StoredTurnWork work directly; absent bounds show inspect.
+  let direct!: ReactTestRenderer;
+  await act(async () => {
+    direct = create(React.createElement(StoredTurnWork, {
+      sessionId: 'sess-2', turnId: 't-empty', token: 'tok', startedAt: null, endedAt: null,
+    }));
+  });
+  t.after(() => act(async () => direct.unmount()));
+  assert.match(textOf(direct), /查看过程/);
 });

@@ -1,5 +1,7 @@
-import { memo, useId, useMemo, useState } from 'react';
+import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { copyText } from '../clipboard';
 import { t } from '../i18n';
+import { shortenPaths } from '../paths';
 import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
 import { EntityMarkdown } from './EntityMarkdown';
 import { WorkRun, useWorkDisclosure, useWorkDuration } from './WorkTimeline';
@@ -56,6 +58,10 @@ export interface StewardWorkStepsProps {
   turnState?: ManagerTurnState;
   startedAt?: string | null;
   endedAt?: string | null;
+  /** Workspace root paths used to shorten absolute paths like Chat's StepRow. */
+  roots?: readonly string[];
+  /** Optional host file opener; falls back to copying the path when absent or on error. */
+  onOpenFile?: (path: string) => Promise<void>;
 }
 
 /** Live progress for both steward and managed turns. */
@@ -68,6 +74,8 @@ export function StewardWorkSteps({
   turnState,
   startedAt = null,
   endedAt = null,
+  roots,
+  onOpenFile,
 }: StewardWorkStepsProps) {
   const { open, toggle } = useWorkDisclosure(live);
   const actions = useMemo(() => workActions(steps), [steps]);
@@ -142,7 +150,7 @@ export function StewardWorkSteps({
 
       {open ? (
         <div id={panelId} className="work-body core-work-timeline" data-steward-steps-panel="true">
-          <CoreWorkTimeline steps={steps} live={live} />
+          <CoreWorkTimeline steps={steps} live={live} roots={roots} onOpenFile={onOpenFile} />
         </div>
       ) : null}
     </section>
@@ -154,8 +162,16 @@ const WorkNote = memo(function WorkNote({ text }: { text: string }) {
 });
 
 /** Use the chat timeline's note boundaries and call counts, keeping Core's own detail renderer. */
-export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: {
-  steps: readonly ManagerWorkStep[]; live: boolean;
+export const CoreWorkTimeline = memo(function CoreWorkTimeline({
+  steps,
+  live,
+  roots,
+  onOpenFile,
+}: {
+  steps: readonly ManagerWorkStep[];
+  live: boolean;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 }) {
   const byId = new Map(steps.map(step => [step.id, step]));
   const entries: WorkEntry[] = [];
@@ -177,7 +193,14 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: 
     const state = status === 'running' ? (live ? 'in_progress' : 'interrupted') : status;
     entries.push({ kind: 'step', step: { id, title, kind, status: state, diffs: [] } });
   }
-  const rows = (items: typeof steps) => <StepList groups={groupStewardWorkSteps(items, live)} live={live} />;
+  const rows = (items: typeof steps) => (
+    <StepList
+      groups={groupStewardWorkSteps(items, live, roots)}
+      live={live}
+      roots={roots}
+      onOpenFile={onOpenFile}
+    />
+  );
   return <>{workSections(entries).map(section => {
     if (section.kind === 'note' && summaries.has(section)) {
       return <div className="work-note" key={section.key} style={{ whiteSpace: 'pre-wrap' }}>{section.text}</div>;
@@ -190,8 +213,94 @@ export const CoreWorkTimeline = memo(function CoreWorkTimeline({ steps, live }: 
   })}</>;
 });
 
-function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWorkSteps>; live: boolean }) {
+function FileTargetButton({
+  fullTarget,
+  displayTarget,
+  onOpenFile,
+}: {
+  fullTarget: string;
+  displayTarget: string;
+  onOpenFile?: (path: string) => Promise<void>;
+}) {
+  const [note, setNote] = useState<string | null>(null);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  const showNote = (message: string) => {
+    if (!mountedRef.current) return;
+    if (timerRef.current !== null) clearTimeout(timerRef.current);
+    setNote(message);
+    timerRef.current = setTimeout(() => {
+      timerRef.current = null;
+      if (mountedRef.current) setNote(null);
+    }, 2200);
+  };
+
+  const copyFallback = async () => {
+    const ok = await copyText(fullTarget);
+    showNote(ok ? t('view.pathCopied') : t('view.copyFailedSelect'));
+  };
+
+  const handleClick = () => {
+    if (onOpenFile) {
+      try {
+        void onOpenFile(fullTarget).catch(() => {
+          void copyFallback();
+        });
+      } catch {
+        void copyFallback();
+      }
+    } else {
+      void copyFallback();
+    }
+  };
+
+  return (
+    <div className="steward-work-step-target">
+      <button
+        type="button"
+        className="file-link steward-work-step-target-btn"
+        title={onOpenFile ? t('view.openFile', fullTarget) : t('view.copyPath', fullTarget)}
+        onClick={handleClick}
+      >
+        {displayTarget}
+      </button>
+      {note ? (
+        <span className="file-link-note steward-work-step-target-note" role="status">
+          {note}
+        </span>
+      ) : null}
+    </div>
+  );
+}
+
+function StepList({
+  groups,
+  live,
+  roots,
+  onOpenFile,
+}: {
+  groups: ReturnType<typeof groupStewardWorkSteps>;
+  live: boolean;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
+}) {
   const panelId = useId();
+  const rootList = useMemo(
+    () => (roots?.length ? roots.map(root => root.trim()).filter(root => root && root !== '/') : []),
+    [roots],
+  );
   const [expandedIds, setExpandedIds] = useState<ReadonlySet<string>>(() => new Set());
   const toggleRow = (id: string) => {
     setExpandedIds(current => {
@@ -224,7 +333,7 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
             <span className={`steward-step-ico is-${group.state}`} aria-hidden="true">
               <ActivityIcon kind={group.activityKind} size={15} />
             </span>
-            <span className="step-title steward-work-step-title" title={group.title}>{group.title}</span>
+            <span className="step-title steward-work-step-title" title={group.fullTitle ?? group.title}>{group.title}</span>
             {group.items.length > 1 ? (
               <span className="steward-work-step-mult">×{group.items.length}</span>
             ) : null}
@@ -262,7 +371,17 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
                 <div id={detailId} className="step-detail steward-work-step-detail">
                   <div className="step-detail-content">
                     {single.fullTarget ? (
-                      <div className="steward-work-step-target">{single.fullTarget}</div>
+                      single.isFileTarget ? (
+                        <FileTargetButton
+                          fullTarget={single.fullTarget}
+                          displayTarget={single.displayTarget ?? single.fullTarget}
+                          onOpenFile={onOpenFile}
+                        />
+                      ) : (
+                        <div className="steward-work-step-target" title={single.fullTarget}>
+                          {single.displayTarget ?? single.fullTarget}
+                        </div>
+                      )
                     ) : null}
                     {single.rawDetail ? (
                       <pre className={single.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
@@ -275,26 +394,30 @@ function StepList({ groups, live }: { groups: ReturnType<typeof groupStewardWork
                 <div id={detailId} className="step-detail steward-work-step-detail is-group">
                   <div className="step-detail-content">
                     <ul className="steward-work-step-sublist">
-                      {group.items.map((item, idx) => (
-                        <li
-                          key={item.step.id}
-                          className="steward-work-step-subitem"
-                          data-work-step={item.step.id}
-                        >
-                          <div className="steward-work-step-subhead">
-                            <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
-                              <ActivityIcon kind={item.activityKind} size={13} />
-                            </span>
-                            <span className="steward-work-step-sublabel">{item.step.title || item.title}</span>
-                            <span className="steward-work-step-subidx">#{idx + 1}</span>
-                          </div>
-                          {item.rawDetail && item.rawDetail !== item.step.title ? (
-                            <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
-                              <code>{item.rawDetail}</code>
-                            </pre>
-                          ) : null}
-                        </li>
-                      ))}
+                      {group.items.map((item, idx) => {
+                        const rawLabel = item.step.title || item.title;
+                        const label = rootList.length ? shortenPaths(rawLabel, rootList) : rawLabel;
+                        return (
+                          <li
+                            key={item.step.id}
+                            className="steward-work-step-subitem"
+                            data-work-step={item.step.id}
+                          >
+                            <div className="steward-work-step-subhead">
+                              <span className={`steward-step-ico is-${item.step.state === 'running' && !live ? 'unknown' : item.step.state}`} aria-hidden="true">
+                                <ActivityIcon kind={item.activityKind} size={13} />
+                              </span>
+                              <span className="steward-work-step-sublabel" title={rawLabel}>{label}</span>
+                              <span className="steward-work-step-subidx">#{idx + 1}</span>
+                            </div>
+                            {item.rawDetail && item.rawDetail !== item.step.title ? (
+                              <pre className={item.isShellCommand ? 'step-command steward-work-step-code' : 'steward-work-step-code'}>
+                                <code>{item.rawDetail}</code>
+                              </pre>
+                            ) : null}
+                          </li>
+                        );
+                      })}
                     </ul>
                   </div>
                 </div>

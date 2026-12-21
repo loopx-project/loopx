@@ -3567,43 +3567,48 @@ button.goal-distance-chip:hover {
 }
 
 .steward-work-steps-bar,
-.steward-work-steps-trigger {
+.steward-work-steps-trigger,
+.stored-turn-work .work-toggle {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   min-width: 0;
   max-width: 100%;
   min-height: 28px;
-  padding: 2px 0;
+  padding: 0;
   border: 0;
   border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font: inherit;
-  font-size: 13px;
-  font-weight: 450;
+  font-size: 14px;
+  font-weight: 400;
   line-height: 1.4;
   font-variant-numeric: tabular-nums;
   text-align: left;
   white-space: nowrap;
 }
 
-.steward-work-steps-trigger {
+.steward-work-steps-trigger,
+.stored-turn-work .work-toggle {
   cursor: pointer;
   transition: color 0.12s ease;
 }
 
 @media (hover: hover) {
-  .steward-work-steps-trigger:hover {
+  .steward-work-steps-trigger:hover,
+  .stored-turn-work .work-toggle:hover {
     color: var(--text);
   }
 }
 
-.steward-work-steps-trigger.is-open {
+.steward-work-steps-trigger.is-open,
+.stored-turn-work .work-toggle.is-open {
   color: var(--text);
 }
 
-.steward-work-steps-trigger:focus-visible {
+.steward-work-steps-trigger:focus-visible,
+.stored-turn-work .work-toggle:focus-visible {
   outline: 2px solid var(--loop-kbd-focus);
   outline-offset: 2px;
 }
@@ -3667,6 +3672,7 @@ button.goal-distance-chip:hover {
   margin-bottom: 6px;
 }
 
+.stored-turn-work .work-toggle,
 .stored-turn-work .steward-work-steps-trigger {
   flex-wrap: wrap;
   white-space: normal;
@@ -3748,7 +3754,7 @@ button.goal-distance-chip:hover {
   flex: 1 1 auto;
   min-width: 0;
   color: var(--text);
-  font-size: 13px;
+  font-size: 13.5px;
   font-weight: 450;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3787,12 +3793,17 @@ button.goal-distance-chip:hover {
 /* On-demand expanded command/detail preview matching ThreadView .step-detail */
 .steward-work-steps .steward-work-step-detail {
   min-width: 0;
-  margin: 3px 0 8px 23px;
+  margin: 2px 0 8px 23px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--code-bg);
 }
 
 .steward-work-step-target {
+  position: relative;
   margin: 0;
-  padding: 7px 10px;
+  padding: 8px 12px;
   color: var(--muted);
   font-family: var(--mono);
   font-size: 12px;
@@ -3801,17 +3812,55 @@ button.goal-distance-chip:hover {
   word-break: break-word;
 }
 
+.steward-work-step-target-btn {
+  display: inline;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--wb-link, #2563eb);
+  font: inherit;
+  text-align: left;
+  text-decoration: underline;
+  text-decoration-color: var(--wb-link-underline, rgba(37, 99, 235, 0.36));
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  transition: color 0.14s ease, text-decoration-color 0.14s ease;
+}
+
+@media (hover: hover) {
+  .steward-work-step-target-btn:hover {
+    color: var(--wb-link-hover, #1d4ed8);
+    text-decoration-color: var(--wb-link-underline-hover, rgba(29, 78, 216, 0.72));
+  }
+}
+
+.steward-work-step-target-btn:focus-visible {
+  outline: 2px solid var(--wb-link, #2563eb);
+  outline-offset: 2px;
+  border-radius: 3px;
+}
+
+.steward-work-step-target-note {
+  position: static;
+  display: inline-block;
+  margin-left: 8px;
+  vertical-align: middle;
+}
+
 .steward-work-steps .steward-work-step-detail pre.steward-work-step-code {
   margin: 0;
-  padding: 8px 10px;
+  padding: 10px 12px;
   color: var(--text);
   font-family: var(--mono);
-  font-size: 12px;
+  font-size: 12.5px;
   line-height: 1.5;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   word-break: break-word;
-  max-height: 160px;
+  max-height: min(360px, 50dvh);
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-width: thin;
@@ -3881,21 +3930,33 @@ button.goal-distance-chip:hover {
 }
 
 @media (max-width: 640px) {
-  .steward-work-steps .work-toggle {
+  .steward-work-steps .work-toggle,
+  .stored-turn-work .work-toggle {
     min-height: 34px;
+    flex-wrap: wrap;
+    white-space: normal;
   }
   .steward-work-steps .steward-work-step-row {
     min-height: 32px;
     padding: 3px 6px 3px 2px;
+    gap: 6px;
+  }
+  .steward-work-step-badge,
+  .steward-work-step-mult {
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .steward-work-steps .steward-work-step-detail {
-    margin-left: 16px;
+    margin-left: 12px;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .steward-work-breath-dot { animation: none; opacity: 0.72; }
   .steward-work-steps-trigger,
+  .stored-turn-work .work-toggle,
+  .steward-work-step-target-btn,
   .steward-work-step-row.is-expandable { transition: none; }
 }
 
