@@ -1109,14 +1109,12 @@ function AgentConversations({
       <div className="original-live-surface">
         <StewardWorkSteps
           key={liveTurn.turnId}
-          initiallyOpen
           live
           turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
           startedAt={liveTurn.startedAt}
           statusSteps={liveTurn.steps}
           steps={liveTurn.workSteps ?? []}
           earlierSteps={liveTurn.earlierSteps}
-          expandCompletedRuns
         />
         {liveTurn.answer && <div className="original-live-answer">
           <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>
