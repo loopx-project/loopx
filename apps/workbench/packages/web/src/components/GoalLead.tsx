@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { randomUuid } from '../random-id';
 import { redactRawPathsInText } from '../loopx/scope-paths';
 import { readLeadResult, goalLeadMode, type LeadAction, type LeadMode, type Squad } from '../loopx/manager';
 import { IconActivity, IconFiles, IconArrowRight, IconChevron, IconRefresh } from './icons';
@@ -180,7 +181,7 @@ export function GoalLead({token, session, sync, disabled, onQuote}: {
     const template = operation === 'start' && squad
       ? {squad_id:squad.id, paused_agents:squad.paused_agents} : {};
     const key = JSON.stringify([session,operation,settings,template]);
-    if (retry.current?.key !== key) retry.current = {key,id:crypto.randomUUID()};
+    if (retry.current?.key !== key) retry.current = {key,id:randomUuid()};
     void read({operation,operation_id:retry.current.id,settings,...template});
   };
   const canTrace = mode && (finished || mode.status === 'blocked') && !active && !mode.recovery;

@@ -42,7 +42,7 @@ import type { VoiceService } from './voice-service.js';
 import { sendToolArtifact } from './borrowing-server.js';
 import { PetService } from './pets.js';
 import { CoreError, coreJson } from './adapters/loopx/core.js';
-import { attachedHandoff, corePath, coreUrl, isOwnerSessionAction, proxyToCore } from './adapters/loopx/proxy.js';
+import { attachedHandoff, corePath, coreUrl, isStewardUploads, ownerSessionRestriction, proxyToCore } from './adapters/loopx/proxy.js';
 import { isLoopxPermission } from './adapters/loopx/binding.js';
 import type { LoopxService } from './adapters/loopx/service.js';
 import { isLinkTokenScope, linkTokenDenial, LinkTokens, type LinkTokenScope } from './link-tokens.js';
@@ -599,7 +599,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       return sendJson(res, 200, await registry.discoverAccounts());
     }
 
-    const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null }, signedReportPreviewRoute);
+    const route = () => dispatch(req, res, url, { isPermanentToken, isLinkToken: activeLink !== null, linkScope: activeLink?.scope ?? null }, signedReportPreviewRoute);
     // Signed previews validate their own scope before touching files or Core.
     // Downloads acquire current project roots at the point their signature has been checked.
     const download = method === 'GET' && /^\/api\/threads\/[^/]+\/download$/.test(path);
@@ -612,7 +612,7 @@ export function createHttpServer(deps: HttpDeps): Server {
     req: IncomingMessage,
     res: ServerResponse,
     url: URL,
-    authCtx: { isPermanentToken: boolean; isLinkToken: boolean },
+    authCtx: { isPermanentToken: boolean; isLinkToken: boolean; linkScope: LinkTokenScope | null },
     signedReportPreviewRoute: boolean,
   ): Promise<void> => {
     const path = url.pathname;
@@ -730,6 +730,7 @@ export function createHttpServer(deps: HttpDeps): Server {
       const endpoint = deps.coreUrl ?? deps.loopx?.coreEndpoint;
       const options = {
         localOwner: authCtx.isPermanentToken && !trusted,
+        stewardOperator: (authCtx.isPermanentToken || authCtx.linkScope === 'operator') && !trusted,
         allowedWorkdirs,
         onGoalTitle: deps.loopx?.syncGoalTitle.bind(deps.loopx),
         observeGoalTitles: deps.loopx?.observeGoalTitles.bind(deps.loopx),
@@ -982,7 +983,8 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (parts[4] === 'hosts') throw new HttpError(400, 'a machine does not pass requests on to others');
         const rest = path.slice(`/api/hosts/${parts[2]}/proxy/`.length);
         const target = `/api/${rest}`;
-        if (isOwnerSessionAction(corePath(target)) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
+        const targetCorePath = corePath(target);
+        if (ownerSessionRestriction(targetCorePath) || isStewardUploads(targetCorePath) || attachedHandoff(target)?.[2]) throw new HttpError(403, 'Local owner access required');
         return hosts.proxy(decodeURIComponent(parts[2]), target + url.search, req, res);
       }
     }

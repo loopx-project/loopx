@@ -30,6 +30,7 @@ from loopx.chat.agent import (
 )
 from loopx.cli_commands.opencode2_goal_worker import (
     _GoalQuotaLoopbackBridge,
+    _GoalQuotaLoopbackHandler,
     evaluate_goal_quota_in_process,
     handle_opencode2_goal_worker_command,
     register_opencode2_goal_worker_command,
@@ -405,6 +406,66 @@ def test_oar_goal_worker_uses_parent_loopback_quota_bridge_without_loopx_cli_for
     assert calls[0]["goal_id"] == "goal-bridge-py-e2e"
     assert calls[0]["agent_id"] == "agent-e2e"
     assert calls[0]["available_capabilities"] == ["cap_one"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_quota_bridge_only_records_complete_correlated_polls(tmp_path, monkeypatch, provider):
+    import secrets
+    import socket
+
+    from canonical_authority_fixture import isolate_sqlite_runtime
+    from loopx.control_plane.quota.host_poll_receipts import read_host_poll_receipt, receipt_path_for_goal
+    from tests.control_plane.test_quota_settlement_cli import AGENT_ID, GOAL_ID, _spend_run_count, _write_fixture
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    project, runtime, registry = _write_fixture(tmp_path, provider=provider)
+    goal = json.loads(registry.read_text())["goals"][0]
+    receipt = receipt_path_for_goal(goal, project / goal["state_file"])
+    assert receipt is not None
+    server = SimpleNamespace(**{
+        "expected_goal_id": GOAL_ID, "token": secrets.token_hex(16), "evaluator": evaluate_goal_quota_in_process,
+    })
+    poll = {
+        "token": server.token, "goal_id": GOAL_ID, "agent_id": AGENT_ID, "keep_alive": True,
+        "registry_path": str(registry), "directory": str(project),
+    }
+
+    def exchange(*frames):
+        client, parent = socket.socketpair()
+        with client, parent:
+            parent.settimeout(5)
+            client.settimeout(5)
+            client.sendall(b"".join(frames))
+            client.shutdown(socket.SHUT_WR)
+            _GoalQuotaLoopbackHandler(parent, None, server)
+            parent.shutdown(socket.SHUT_WR)
+            with client.makefile("rb") as replies:
+                return [json.loads(line) for line in replies]
+
+    def frame(**fields):
+        return json.dumps({**poll, **fields}).encode() + b"\n"
+
+    # Even a syntactically complete JSON object can be an unfinished NDJSON frame.
+    complete = frame(request_id="first")
+    truncated = frame(request_id="second")[:-1]
+    first, = exchange(complete, truncated)
+    assert first["request_id"] == "first" and first["ok"] is True
+    saved = read_host_poll_receipt(receipt)
+    assert saved and saved["poll_count"] == 1
+    for invalid in [frame(), frame(request_id=" "), frame(request_id=1), b"[]\n", b"bad\n"]:
+        error, = exchange(invalid)
+        assert error["error"]["code"] == "invalid_request"
+    denied, = exchange(frame(**{"request_id": "invalid-token", "token": server.token + "非"}))
+    assert denied["error"]["code"] == "unauthorized"
+    assert read_host_poll_receipt(receipt) == saved
+
+    # A scope error preserves the connection. Only the next valid poll advances the receipt.
+    wrong, fresh = exchange(frame(request_id="foreign", goal_id="other"), frame(request_id="third"))
+    assert wrong["request_id"] == "foreign" and wrong["error"]["code"] == "goal_scope_mismatch"
+    assert fresh["request_id"] == "third" and fresh["ok"] is True
+    updated = read_host_poll_receipt(receipt)
+    assert updated and updated["poll_count"] == 2
+    assert _spend_run_count(runtime) == 0
 
 
 def test_parent_quota_probe_requires_the_worker_directory(tmp_path: Path) -> None:

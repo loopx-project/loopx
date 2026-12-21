@@ -25,10 +25,8 @@ const MAX_SUBAGENT_TOOL_ARG_CHARS = 4_000;
 
 const MAX_TRANSCRIPT_LINE_BYTES = 1024 * 1024;
 const MAX_CACHE_ENTRIES = 128;
-const MAX_DB_CACHE_ENTRIES = 32;
 const MAX_PENDING_TOOLS = 512;
 const transcriptCache = new Map<string, { mtimeMs: number; size: number; rows: ObservedHostSubagent[] }>();
-const databaseCache = new Map<string, { mtimeMs: number; size: number; rows: Map<string, SummaryLifecycle> }>();
 const inFlight = new Map<string, Promise<ObservedHostSubagent[]>>();
 let transcriptParseCount = 0;
 
@@ -284,30 +282,22 @@ function cacheRows(path: string, mtimeMs: number, size: number, rows: ObservedHo
   while (transcriptCache.size > MAX_CACHE_ENTRIES) transcriptCache.delete(transcriptCache.keys().next().value!);
 }
 
-function databaseRows(storeDir: string, parentId: string): Map<string, SummaryLifecycle> {
+function databaseRows(storeDir: string, parentId: string, childIds: string[]): Map<string, SummaryLifecycle> {
   const dbPath = join(storeDir, 'conversation_summaries.db');
-  const cacheKey = `${dbPath}\0${parentId}`;
   try {
-    const st = lstatSync(dbPath);
-    if (!st.isFile()) return new Map();
-    const cached = databaseCache.get(cacheKey);
-    if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) {
-      databaseCache.delete(cacheKey);
-      databaseCache.set(cacheKey, cached);
-      return cached.rows;
-    }
+    if (!lstatSync(dbPath).isFile()) return new Map();
+    // A WAL commit need not change the main file. Read only the observed children by primary key.
     const db = new DatabaseSync(dbPath, { readOnly: true });
-    let rows = new Map<string, SummaryLifecycle>();
     try {
       const selected = db.prepare(`SELECT conversation_id, status, killed, not_fully_idle, step_count, last_modified_time
-        FROM conversation_summaries WHERE parent_conversation_id = ?`).all(parentId) as unknown as Array<SummaryLifecycle & { conversation_id?: unknown }>;
-      rows = new Map(selected.flatMap(row => typeof row.conversation_id === 'string'
-        ? [[row.conversation_id, row] as const] : []));
+        FROM conversation_summaries WHERE parent_conversation_id = ?
+          AND conversation_id IN (SELECT value FROM json_each(?))`).all(parentId, JSON.stringify(childIds));
+      const rows = new Map<string, SummaryLifecycle>();
+      for (const row of selected) {
+        if (typeof row.conversation_id === 'string') rows.set(row.conversation_id, row as unknown as SummaryLifecycle);
+      }
+      return rows;
     } finally { db.close(); }
-    databaseCache.delete(cacheKey);
-    databaseCache.set(cacheKey, { mtimeMs: st.mtimeMs, size: st.size, rows });
-    while (databaseCache.size > MAX_DB_CACHE_ENTRIES) databaseCache.delete(databaseCache.keys().next().value!);
-    return rows;
   } catch {
     return new Map();
   }
@@ -321,7 +311,7 @@ function dbTimeMs(value: unknown): number | null {
 async function applySummaryCrossCheck(storeDir: string, parentId: string, rows: ObservedHostSubagent[]) {
   const active = rows.filter(row => row.status === 'running' && row.conversationId);
   if (!active.length) return rows;
-  const summaries = databaseRows(storeDir, parentId);
+  const summaries = databaseRows(storeDir, parentId, active.map(row => row.conversationId!));
   for (const row of active) {
     const summary = summaries.get(row.conversationId!);
     if (!summary) continue;
@@ -387,13 +377,12 @@ export async function observeAgySubagents(storeDirs: readonly string[], sessionI
 
 export function clearAgySubagentObserverCache() {
   transcriptCache.clear();
-  databaseCache.clear();
   inFlight.clear();
   transcriptParseCount = 0;
 }
 
 export function agySubagentObserverCacheStats() {
-  return { entries: transcriptCache.size, databaseEntries: databaseCache.size, parses: transcriptParseCount };
+  return { entries: transcriptCache.size, parses: transcriptParseCount };
 }
 
 function clampText(text: string, maxChars: number): string {

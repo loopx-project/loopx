@@ -11,8 +11,9 @@ from ...agent_registry import registered_agent_ids_for_goal
 from ...configuration_transaction import (
     configuration_payload_revision,
     goal_capability_configuration_revision,
+    require_expected_configuration_plan_revision,
 )
-from ...configure_goal import configure_goal
+from ...configure_goal import agent_preference_plan, configure_goal
 from ...global_registry import (
     sanitize_goal_for_global,
     sync_project_registry_to_global,
@@ -580,6 +581,8 @@ def configure_goal_with_global_sync(
     runtime_root_override: str | None,
     execute: bool,
     expected_goal_configuration_revision: str | None = None,
+    agent_preferences_json: str | None = None,
+    expected_preference_revision: str | None = None,
     align_codex_subagent_capacity: bool = False,
     codex_home_override: Path | None = None,
     codex_host_capacity_planner: Callable[..., dict[str, Any]] | None = None,
@@ -605,6 +608,8 @@ def configure_goal_with_global_sync(
         receipt: dict[str, Any] | None = None,
         plan_before_apply: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        if "agent_preference_plan" in payload:
+            return payload
         orchestration = (payload.get("after") or {}).get("orchestration") or {}
         required_children = (
             int(orchestration.get("max_children") or 0)
@@ -706,15 +711,55 @@ def configure_goal_with_global_sync(
             )
         return payload
 
-    if not execute:
-        preview = _configure_goal_with_global_sync_unlocked(
-            registry_path=source_registry_path,
-            goal_id=goal_id,
-            runtime_root_override=runtime_root_override,
-            execute=False,
-            **configure_options,
+    if expected_preference_revision is not None and agent_preferences_json is None:
+        raise ValueError("--expected-preference-revision requires --agent-preferences-json")
+
+    def preview_source(transaction: ProjectRegistryTransaction | None = None) -> dict[str, Any]:
+        target = None
+        if agent_preferences_json is not None:
+            target = resolve_configure_goal_sync_target(
+                registry_path=source_registry_path, goal_id=goal_id, runtime_root_override=runtime_root_override,
+            )
+            configure_options["_preferences_for_source"] = preference_planner(target["target_global_registry"])
+        return _configure_goal_with_global_sync_unlocked(
+            registry_path=source_registry_path, goal_id=goal_id, runtime_root_override=runtime_root_override,
+            execute=False, registry_transaction=transaction, _target_resolution=target, **configure_options,
         )
-        return add_host_capacity(preview)
+
+    def preference_planner(target_registry: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
+        assert agent_preferences_json is not None
+        if align_codex_subagent_capacity or any(
+            value is not None and value is not False and value != []
+            for value in configure_options.values()
+        ):
+            raise ValueError("change agent preferences separately from other Goal settings")
+        if execute and not expected_preference_revision:
+            raise ValueError("preview first and pass --expected-preference-revision with --execute")
+        # Preview reads the same source snapshot as configure_goal. During apply
+        # all preflights and the write share one locked transaction preimage.
+        plan: dict[str, Any] | None = None
+
+        def preferences_for_source(goal: dict[str, Any]) -> dict[str, Any]:
+            nonlocal plan
+            if plan is None:
+                candidate = agent_preference_plan(
+                    agent_preferences_json, coordination=goal.get("coordination") or {},
+                    registered_agents=registered_agent_ids_for_goal(goal), goal_id=goal_id,
+                    binding_revision=goal_agent_binding_revision(goal_id, goal, source_registry=source_registry_path),
+                    projection_revision=configuration_payload_revision(target_registry),
+                )
+                if execute or expected_preference_revision is not None:
+                    require_expected_configuration_plan_revision(
+                        expected_plan_revision=expected_preference_revision,
+                        actual_plan_revision=candidate["plan_revision"], subject="agent preference",
+                    )
+                plan = candidate
+            return plan
+
+        return preferences_for_source
+
+    if not execute:
+        return add_host_capacity(preview_source())
     with _locked_goal_projection(
         requested_registry=requested_registry_path,
         source_registry=source_registry_path,
@@ -749,16 +794,8 @@ def configure_goal_with_global_sync(
             )
             if actual_revision != expected_goal_configuration_revision:
                 raise ValueError("Goal configuration changed; preview again")
-        preview = _configure_goal_with_global_sync_unlocked(
-            registry_path=source_registry_path,
-            goal_id=goal_id,
-            runtime_root_override=runtime_root_override,
-            execute=False,
-            registry_transaction=registry_transaction,
-            **configure_options,
-        )
-        preview = add_host_capacity(preview)
-        capacity_plan = preview["codex_host_capacity"]
+        preview = add_host_capacity(preview_source(registry_transaction))
+        capacity_plan = preview.get("codex_host_capacity") or {}
         sync_plan = preview.get("global_sync")
         preview_target_resolution = (
             sync_plan.get("target_resolution")

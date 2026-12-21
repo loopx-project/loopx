@@ -7,7 +7,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
-from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+from .attachments import (
+    normalize_local_chat_attachments,
+    validate_chat_turn_envelope,
+)
+from .steward_uploads import local_owner_steward, normalize_upload_ids
 
 if TYPE_CHECKING:
     from .runtime import ChatRuntimeController
@@ -79,13 +83,34 @@ class ChatTurnPreconditionFailed(ValueError):
     """A different revision won admission before this message was sent."""
 
 
+def steering_turn_input(body: dict[str, object], *, local: bool) -> tuple[str, str, list[object]]:
+    """Live steering accepts a bounded message or local images, never file uploads."""
+    if set(body) - {"message", "client_ingress_id", "attachments"}:
+        raise ValueError("unknown steering field")
+    validate_chat_turn_envelope(body)
+    attachments = body.get("attachments", [])
+    if not isinstance(attachments, list) or (attachments and not local):
+        raise ValueError("steering images require a local image list")
+    message = body.get("message")
+    ingress_id = body.get("client_ingress_id")
+    if not isinstance(message, str) or not (message.strip() or attachments) or len(message) > 12000:
+        raise ValueError("a message of 1–12000 characters or an image is required")
+    if not isinstance(ingress_id, str) or not ingress_id.strip():
+        raise ValueError("client_ingress_id is required")
+    return message, ingress_id, attachments
+
+
 def local_turn_input(
     session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
 ) -> tuple[str, str | None, list[dict[str, object]]]:
     """Validate the complete local submission before admission or durable queueing."""
     validate_chat_turn_envelope(body)
-    if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
+    if set(body) - {"message", "client_turn_id", "attachments", "uploads", "delivery", "if_session_updated_at"}:
         raise ValueError("unknown turn field")
+    local_steward = local_owner_steward(session)
+    if "uploads" in body and not local_steward:
+        raise ValueError("file uploads require a local-owner Steward conversation")
+    upload_ids = normalize_upload_ids(body.get("uploads")) if local_steward else []
     if body.get("delivery") not in (None, "queue"):
         raise ValueError("delivery must be queue when supplied")
     version = body.get("if_session_updated_at")
@@ -96,9 +121,10 @@ def local_turn_input(
     ):
         raise ValueError("a turn precondition requires a direct managed member message")
     message = str(body.get("message") or "").strip()
-    if not message:
-        raise ValueError("message is required")
     attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
+    # Local Steward attachments have already passed the image-only validator.
+    if not message and not (local_steward and attachments) and not upload_ids:
+        raise ValueError("message is required unless images or uploaded files are attached")
     return message, version if isinstance(version, str) else None, attachments
 
 
@@ -264,6 +290,10 @@ class IngressStoreHostProtocol(Protocol):
 
     def _turn_path(self, session_id: str, turn_id: str) -> Path: ...
 
+    def _locked_turn_path(
+        self, session_id: str, turn_id: str, operation: str
+    ) -> AbstractContextManager[Path]: ...
+
     def _event_path(self, session_id: str, turn_id: str) -> Path: ...
 
     def _ingress_path(self, session_id: str, client_ingress_id: str) -> Path: ...
@@ -328,6 +358,7 @@ class IngressStoreHostProtocol(Protocol):
         text: str,
         turn_id: str | None = None,
         attachments: list[dict[str, object]] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, object] | None = None,

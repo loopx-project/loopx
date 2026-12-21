@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from functools import partial
 import hashlib
 import logging
+import os
 from pathlib import Path
 import shutil
 from subprocess import Popen
@@ -20,6 +21,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 from ...chat.manager import MANAGER_AGENT_OBJECTIVE
 from ...file_lock import try_exclusive_file_lock
 from ..background_runtime import HostedWorker
+from ..ts_runtime import invoke_ts_module_export
 from .cli_resolution import LarkCliUnavailableError
 from .goal_channel_contracts import bindings_for_goal
 from .goal_channel_operation import OPERATION_CARD_ACTION_SCHEMA_VERSION, handle_goal_channel_operation_callback
@@ -140,6 +142,7 @@ class LarkGoalTopicRuntimeService:
         self._retiring_workers: set[threading.Thread] = set()
         self._message_consumers: dict[str, MessageConsumer] = {}
         self._default_home = Path.home()
+        self._lease_dir = os.environ.get("LOOPX_LARK_EVENT_BUS_LEASE_DIR", "").strip()
         self._health: dict[str, Payload] = {}
         self._closed = threading.Event()
         self._delivery_wakeup = threading.Event()
@@ -501,6 +504,8 @@ class LarkGoalTopicRuntimeService:
 
     def _consumer_lease_dir(self) -> Path:
         """Keep unpatched consumer lease paths scoped to construction HOME."""
+        if self._lease_dir:
+            return Path(self._lease_dir)
         home_func = getattr(Path.home, "__func__", None)
         unpatched = (
             home_func is not None
@@ -772,7 +777,7 @@ class LarkGoalTopicRuntimeService:
                     # A bot App can have several local profile aliases and Chat
                     # servers can use different runtime roots or ports. The
                     # consumer lease must therefore be machine/App scoped.
-                    app_id = str(profile_config.get("bot_app_id") or "")
+                    app_id = str(profile_config.get("bot_app_id") or "").strip()
                     # Legacy group listeners retain their original profile
                     # lease alongside the resolved App lease.
                     digests = {self._consumer_lease_key(profile, profile_config)}
@@ -785,7 +790,13 @@ class LarkGoalTopicRuntimeService:
                         acquired = [leases.enter_context(try_exclusive_file_lock(
                             lease_dir / key,
                             operation="lark_event_consumer")) for key in sorted(digests)]
-                        if any(lease is None for lease in acquired):
+                        if any(lease is None for lease in acquired) or (
+                            app_id and invoke_ts_module_export(
+                                "packages/loopx-lark/src/event-bus-lease.ts", "coreCanStartBotConsumer",
+                                {"leaseDir": str(lease_dir), "botAppId": app_id},
+                            ) is not True
+                        ):
+                            leases.close()
                             self._update_health(profile, status="standby", error_code="lark_event_consumer_owned_elsewhere")
                             stop.wait(5)
                             continue

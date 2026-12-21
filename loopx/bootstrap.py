@@ -306,14 +306,7 @@ def build_goal_entry(
             "max_children": max(0, max_children),
             "allowed_domains": allowed_domains,
         },
-        "coordination": {
-            "write_scope": write_scope,
-            "requires_parent_approval": [
-                "write",
-                "publish",
-                "production-action",
-            ],
-        },
+        "coordination": {"write_scope": write_scope},
         "execution_profile": compact_execution_profile(execution_profile),
         "next_probe": next_probe
         or f"loopx --registry .loopx/registry.json check --scan-root {project}",

@@ -138,6 +138,82 @@ def resolve_goal_lark_inbox_scope(
     return project, _goal_inbox_config(goal, agent_id=agent_id)
 
 
+def capture_material_review_work_lane(
+    *, registry_path: Path, goal_id: str, agent_id: str, page_ref: str, limit: int = 20,
+) -> dict[str, Any]:
+    """Shared capture for `OPERATOR_INBOX_MATERIAL_REVIEW_DUE` across `loopx turn` and managed sessions."""
+    if not page_ref:
+        return {"error": "operator inbox material review turn is missing material_review_page_ref"}
+    try:
+        inbox_project, inbox_config = resolve_goal_lark_inbox_scope(
+            registry_path=registry_path, goal_id=goal_id, agent_id=agent_id,
+        )
+        if not inbox_config:
+            return {"error": "goal does not configure a Lark event inbox for material review verification"}
+        limit = max(1, min(int(limit), 100))
+        page = _host_export("material_review_page")(
+            project=inbox_project, config_path=inbox_config, limit=limit, expected=page_ref,
+        )
+        if (not isinstance(page, dict) or page.get("material_review_page_ref") != page_ref
+                or not isinstance(page.get("items"), list) or not 1 <= len(page["items"]) <= limit):
+            return {"error": "the original inbox page is unavailable or changed"}
+        existing = _host_export("material_review_page_existing_receipts")(
+            project=inbox_project, config_path=inbox_config, page=page,
+        )
+    except (OSError, ValueError) as exc:
+        return {"error": f"could not capture original material review page: {exc}"}
+    unacked = [row for row in existing if isinstance(row, dict) and not row.get("acknowledged")]
+    summary = ", ".join(f"{row['message_id']} ({row.get('receipt_kind') or 'verified'})" for row in unacked if row.get("message_id"))
+    recovery_note = (
+        f"\nRecovery check: prior verified event receipts already exist without ACK for [{summary}]. "
+        "Verify and run `loopx lark-inbox ack` for those message_ids without re-sending duplicate replies."
+        if summary else ""
+    )
+    return {
+        "project": inbox_project, "config_path": inbox_config, "expected": page_ref,
+        "page": page, "unacked": unacked, "recovery_note": recovery_note,
+    }
+
+
+def verify_material_review_work_lane(
+    captured_page_state: object, expected_page_ref: str,
+) -> dict[str, Any]:
+    def fail(msg: str) -> dict[str, Any]:
+        return {"status": "failed", "validator_kind": "work_lane", "recovery_kind": "repair_required", "summary": msg}
+
+    if not isinstance(expected_page_ref, str) or not expected_page_ref:
+        return fail("operator inbox material review plan is missing material_review_page_ref")
+    if not isinstance(captured_page_state, dict):
+        return fail("original material review page capture is missing")
+    if captured_page_state.get("error"):
+        return fail(str(captured_page_state["error"]))
+    page = captured_page_state.get("page")
+    items = page.get("items") if isinstance(page, dict) else None
+    if (captured_page_state.get("expected") != expected_page_ref or not isinstance(items, list)
+            or not 1 <= len(items) <= 100 or page.get("material_review_page_ref") != expected_page_ref
+            or not captured_page_state.get("project") or not captured_page_state.get("config_path")):
+        return fail("original material review page capture is missing or does not match the planned page")
+    try:
+        verification = _host_export("verify_material_review_page")(
+            project=captured_page_state["project"], config_path=captured_page_state["config_path"],
+            page=page, expected=expected_page_ref,
+        )
+    except (OSError, ValueError) as exc:
+        return fail(f"operator inbox material review page verification failed: {exc}")
+    if (not isinstance(verification, dict) or verification.get("material_review_page_ref") != expected_page_ref
+            or verification.get("schema_version") != "lark_material_review_page_verification_v0"
+            or verification.get("write_performed") is not False):
+        return fail("the verifier did not confirm the original inbox page")
+    settled, total = verification.get("settled_count"), verification.get("item_count")
+    # Validate the extension response without coercing booleans or fractional counts into integers.
+    if (type(settled) is not int or type(total) is not int or total != len(items) or not 0 <= settled <= total
+            or verification.get("ok") is not (settled == total)):
+        return fail("the inbox verification counts are inconsistent")
+    if verification.get("ok") is True:
+        return {"status": "passed", "validator_kind": "work_lane", "summary": f"operator inbox material review page verified ({settled}/{total} settled)"}
+    return fail(f"operator inbox material review page unsettled ({settled}/{total} items have verified disposition/reply receipts and ACK)")
+
+
 _DEFAULT_INBOX_CONTEXT = _inbox_context
 
 
@@ -582,7 +658,7 @@ def handle_lark_inbox_command(
         project: Path | None = None
         config_path: str | None = None
         if args.lark_inbox_command == "card-templates":
-            from ..extensions.lark.presentation.card_templates import (
+            from ..extensions.lark.ts_bridge import (
                 PRESET_CARD_TEMPLATE_SCHEMA_VERSION,
                 get_preset_card_template,
                 list_preset_card_templates,

@@ -19,7 +19,7 @@ Python 只做 IO 适配；归一化、边界和建议决策唯一归属
 loopx configure-goal --goal-id example --capability-improvement-mode bounded \
   --capability-discovery-budget-minutes 5 --capability-max-trials 1
 # 先检查 preview，再明确追加 --execute 应用。
-loopx capability inspect --goal-id example --format json
+loopx capability inspect --goal-id example --setting goal_capability_organization --format json
 loopx configure-goal --goal-id example --clear-capability-improvement-configuration
 # 明确追加 --execute 清除 override，恢复默认关闭。
 ```
@@ -38,19 +38,45 @@ Todo、租约、quota、能力／provider readiness 与受保护操作仍由原 
 
 ```sh
 loopx agent-context --goal-id example --agent-id coordinator --phase before_plan \
-  --capability-planning-trigger replan --capability-gap-ref example/gap \
+  --todo-id todo_example0001 --capability-planning-trigger replan --capability-gap-ref example/gap \
   --capability-candidate-json '{"capability_id":"example-source","applicable":true,"enabled":false,"configuration_ref":"owner/config-v1","effect_ref":"experiment/baseline","rollback_ref":"owner/rollback"}'
 ```
 
-优先建议检查适用且已启用的直接能力。否则，试用提议要求明确适用性、关闭状态、
+当 managed Turn 或 attached quota 给出 `agent_context.scope.todo_id` 时，
+试用提案和反馈两次读取都要带上同一 ID。按 Goal 读取时省略 `--todo-id`。
+换掉或省略原任务 ID，原任务的反馈就会标为过期。该参数仅用于 `before_plan`，
+由调用方提供。读取不核实归属、不认领任务，也不会自动取回历史反馈。
+
+先看 `capability show <id>` 给出的配置 ID。例如，`explore` 对应 `explore_harness`。
+需要查找时，用 `loopx capability inspect --goal-id example --setting` 列出 ID，
+再在命令末尾加上准确的配置 ID。如果单项配置能完整描述候选所依赖的配置，
+就用该项的 `effective_configuration.effective_revision` 作为 `configuration_ref`。
+无关改动也可能改变 `goal_configuration_revision`，而切换模式后目录条目可能照旧。
+其他情况向原配置负责人查询引用。未知时保留缺项，另行核实具体操作是否可用。
+例如，Explore 的 evidence 模式允许读取证据图，分支规划仍然关闭。
+
+只有核实当前步骤所需的输入后，才把候选标为 `applicable`。例如，比较依赖原始版本时，
+应先取得并核实该版本。核实失败时，暂时略过比较或将它标为不适用，独立工作可继续。
+
+适用且已启用的能力与配置组合优先于试用。同一组合重复出现时，建议不变。
+若有多个不同组合，顾问返回 `continue_current_work` 和原因
+`multiple_direct_capabilities`，由调用者判断先后，不按列表顺序挑选，也不提议试用。
+独立操作可直接按原负责方的规则执行。
+
+没有适用且已启用的组合时，才考虑试用。试用提议要求明确适用性、关闭状态、
 配置 owner 引用、效果基线与回滚引用。缺失／未知或试用预算为零时继续当前工作；
 未给候选时可在预算内进行有界发现。引用和调用者观察**不认证执行授权**；行动前
 仍读回原 owner。
 
 ### 经同一规划入口消费试用反馈
 
-试用提案现在返回 `trial_basis_digest`。原 owner 记录结果后，调用者可在
-`--capability-candidate-json` 的同一候选中附加可选 `trial_feedback`，例如：
+保存提案的作用域、缺口和 `trial_basis_digest`。同一能力的两个版本可能具有相同的引用，
+接收方应按提案中的 `candidate_revision` 辨认选中版本。原候选未声明版本时继续省略该字段。
+只使用可公开的版本标识。
+
+下次读取时，先向原负责人核实适用性和启用状态，保留选中版本及对应的配置、效果与回退引用。
+原负责人记录结果后，在 `--capability-candidate-json` 的同一候选中附上可选的
+`trial_feedback`，使用原提案的摘要。
 
 ```json
 {"outcome_ref":"owner/outcome-v1","trial_basis_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","status":"failed"}

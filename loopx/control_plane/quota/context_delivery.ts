@@ -1,6 +1,7 @@
 /** Presentation of immutable quota, Turn and work-context captures. No admission or state writes.
  * Confirmed final input and explicit native-hook continuity assumptions remain
  * distinct; successful capture handoff alone is never retained-input proof. */
+import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
@@ -628,7 +629,34 @@ function targetBinding(request: JsonObject, context: JsonObject, surface: Surfac
   return binding;
 }
 
-function compatible(base: JsonObject, target: JsonObject): boolean {
+// The cursor identifies the intended owner. Both saved projections may
+// predate the host's write checks, so verify their declared owners as well.
+function projectionOwners(context: JsonObject, managed: boolean): (JsonObject | null)[] {
+  if (!managed) return [context];
+  const packet = jsonObject(context.request);
+  return [packet, jsonObject(packet?.task_context), jsonObject(jsonObject(packet?.detail_ref)?.captured_decision)];
+}
+
+function compatible(base: JsonObject, target: JsonObject, prior: JsonObject, current: JsonObject): boolean {
+  const managed = target.surface === "managed_model_input";
+  const before = projectionOwners(prior, managed), after = projectionOwners(current, managed);
+  for (const source of [...before, ...after]) {
+    if (!source) continue;
+    if ((source.goal_id !== undefined && source.goal_id !== target.goal_id)
+        || (source.agent_id !== undefined && source.agent_id !== target.agent_id)
+        || (source.agent_identity != null && jsonObject(source.agent_identity)?.agent_id !== target.agent_id)) return false;
+  }
+  // Older unbound captures can compare only with other unbound captures.
+  let reference: unknown;
+  for (const [index, source] of after.entries()) {
+    const ref = source?.goal_ref;
+    if (!equal(before[index]?.goal_ref, ref)) return false;
+    if (ref === undefined) continue;
+    const parsed = parseExactGoalRef(ref);
+    if (parsed.kind !== "parsed" || parsed.value.goalId.value !== target.goal_id
+        || (reference !== undefined && !equal(reference, ref))) return false;
+    reference = ref;
+  }
   return ["goal_id", "agent_id", "session_id", "context_epoch", "projection_version", "surface", "continuity_generation"]
     .every(key => base[key] === target[key]);
 }
@@ -734,7 +762,7 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   const fileBacked = !retained && continuity?.basis === "captured_file"
     && continuity.capture_bytes_verified === true && equal(continuity.target, binding);
   if (surface === "managed_inbox" && !fileBacked) return fullResult("source_not_reusable");
-  if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target)
+  if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target, prior, context)
       || (fileBacked && binding.capture_id === target.capture_id)
       || binding.context_digest !== digest(prior)) return fullResult("baseline_unavailable");
   const depth = baseline?.ancestry;
@@ -802,7 +830,7 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const fileBacked = delivery.continuity_basis === "captured_file";
     if (surface === "managed_inbox" && !fileBacked) return fallback();
     if (delivery.schema_version !== VERSION || delivery.mode !== "delta" || !equal(delivery.target, target)
-        || !equal(delivery.base, base) || !compatible(base, target) || base.context_digest !== digest(context)
+        || !equal(delivery.base, base) || !compatible(base, target, context, currentContext) || base.context_digest !== digest(context)
         || (fileBacked && base.capture_id === target.capture_id)
         || !Number.isSafeInteger(baseline.ancestry) || Number(baseline.ancestry) < 0
         || delivery.ancestry !== Number(baseline.ancestry) + 1 || Number(delivery.ancestry) > MAX_ANCESTRY) return fallback();

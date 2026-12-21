@@ -42,9 +42,11 @@ def uses_effect_bound_start_identity(
     host: str,
     adapter_request_schema: str | None,
     validation_command_json: str | None = None,
+    *,
+    native_in_process: bool = False,
 ) -> bool:
     """These Host routes can reserve the same start before a Turn plan exists."""
-    return host == "codex-cli" or (
+    return host == "codex-cli" or (not native_in_process and host in {"oar", "dsh"}) or (
         host == "generic-cli"
         and adapter_request_schema == COMPLETE_TURN_HOST_REQUEST_SCHEMA
         and bool(validation_command_json)

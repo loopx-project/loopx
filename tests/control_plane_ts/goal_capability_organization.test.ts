@@ -46,6 +46,27 @@ test("direct-first: already-enabled applicable capability wins over a proposed t
   assert.equal(plan.execution_authorized, false);
 });
 
+test("distinct direct options give the same advice in either order without opening a trial", () => {
+  const source = { ...trial, enabled: true };
+  const plan = (...candidates: object[]) =>
+    planCapabilityImprovement(policy, { gap_ref: "example/gap", candidates }, scope);
+  for (const other of [{ ...source, capability_id: "compare" }, { ...source, configuration_ref: "owner/v2" }]) {
+    const options = [source, other, { ...trial, capability_id: "alternative" }];
+    const before = structuredClone(options);
+    const result = plan(...options);
+    assert.deepEqual(options, before);
+    assert.deepEqual(result, plan(...[...options].reverse()));
+    assert.equal(result.recommendation, "continue_current_work");
+    assert.equal(result.reason_code, "multiple_direct_capabilities");
+    assert.equal(result.execution_authorized, false);
+    assert.equal(result.capability_id, undefined);
+    assert.equal(result.configuration_ref, undefined);
+    assert.equal(result.trial_basis_digest, undefined);
+  }
+  assert.deepEqual(plan(source, { ...source }), plan(source));
+  assert.deepEqual(plan(source, { ...source, configuration_ref: null }), plan(source));
+});
+
 test("trial needs applicability, explicit off state, owner, effect and rollback refs", () => {
   const plan = (candidate: object) => planCapabilityImprovement(policy, { gap_ref: "example/gap", candidates: [candidate] });
   assert.equal(plan(trial).recommendation, "propose_reversible_trial");
@@ -101,6 +122,57 @@ test("failed trials do not hide independent candidates or enabled direct paths",
   assert.equal(planCapabilityImprovement({ ...policy, max_trials: 0 }, {
     gap_ref: "example/gap", candidates: [{ ...failed, trial_feedback: "invalid" }, direct],
   }, scope).recommendation, "inspect_direct_capability");
+});
+
+test("adding an unreviewed copy never reopens a reviewed trial basis", () => {
+  const plan = (...candidates: object[]) =>
+    planCapabilityImprovement(policy, { gap_ref: "example/gap", candidates }, scope);
+  const digest = plan(trial).trial_basis_digest;
+  const copy = { ...trial, candidate_revision: null };
+  const next = { ...trial, candidate_revision: "provider/v2" };
+  assert.deepEqual(plan(copy, { ...trial, candidate_revision: [] }), plan(copy));
+  assert.deepEqual(plan(next, { ...trial, trial_feedback: "invalid" }), plan(next));
+  assert.throws(() => plan(copy, { ...trial, trial_feedback: "invalid" }));
+  assert.deepEqual(plan(copy, { ...trial, applicable: false, trial_feedback: "invalid" }), plan(copy));
+  for (const status of ["failed", "no_evidence", "succeeded"]) {
+    const observed = { ...trial, trial_feedback: { status, trial_basis_digest: digest, outcome_ref: "owner/result" } };
+    const stale = { ...next, trial_feedback: observed.trial_feedback };
+    for (const rows of [[copy, observed], [observed, copy], [copy, observed, trial]]) {
+      assert.deepEqual(plan(...rows), plan(observed));
+      assert.deepEqual(plan(...rows, next), plan(next));
+    }
+    assert.deepEqual(plan(next, stale), plan(stale));
+    assert.deepEqual(plan(stale, next), plan(stale));
+    assert.deepEqual(plan(copy, observed, { ...trial, enabled: true }), plan({ ...trial, enabled: true }));
+  }
+});
+
+test("a proposal identifies only the selected revision within the shared context budget", () => {
+  const revision = "v".repeat(120);
+  const ref = "r".repeat(120);
+  const candidate = { ...trial, capability_id: ref, configuration_ref: ref, effect_ref: ref,
+    rollback_ref: ref, candidate_revision: revision, private_detail: "withhold" };
+  const packet = evaluateGoalAgentContext({
+    ...input, scope: { goal_id: "g".repeat(40), agent_id: "a".repeat(40), todo_id: "t".repeat(40) },
+    orchestration: { mode: "multi_subagent", spawn_allowed: true, max_children: 6 },
+    observations: { capability_improvement: { gap_ref: ref, candidates: [
+      { ...trial, candidate_revision: "inapplicable", applicable: false },
+      candidate, { ...candidate, candidate_revision: "unselected" },
+    ] } },
+  })!;
+  assert.deepEqual(packet.failures, []);
+  const contributions = packet.contributions as { capability_id: string, facts: Record<string, unknown> }[];
+  assert.equal(contributions.length, 2);
+  const { facts } = contributions.find(row => row.capability_id === "goal_capability_organization")!;
+  assert.equal(facts.candidate_revision, revision);
+  assert.doesNotMatch(JSON.stringify(packet), /inapplicable|unselected|withhold/);
+  const plan = (row: object) => planCapabilityImprovement(policy, {
+    gap_ref: "example/gap", candidates: [row],
+  }, scope);
+  assert.equal(plan(trial).candidate_revision, undefined);
+  assert.deepEqual(plan({ ...trial, candidate_revision: null }), plan(trial));
+  assert.throws(() => plan({ ...trial, candidate_revision: revision + "x" }), /bounded reference/);
+  assert.equal(plan({ ...candidate, enabled: true }).candidate_revision, undefined);
 });
 
 test("trial feedback requires an exact lowercase enveloped digest", () => {
@@ -162,6 +234,24 @@ test("shared before-plan projection discloses replan and ignores unrelated priva
   assert.ok(!JSON.stringify(packet).includes("private result"));
   assert.deepEqual(packet.failures, []);
   assert.equal(evaluateGoalAgentContext({ ...input, phase: "before_delegate" }), null);
+});
+
+test("the optional method-gap read requires a selected Todo at replan and allows zero trials", () => {
+  const advice = (todo_id: string | null, trigger: string, max_trials: number) => {
+    const packet = evaluateGoalAgentContext({
+      ...input, scope: { ...scope, todo_id }, capability_improvement: { ...policy, max_trials },
+      observations: { capability_improvement: { trigger }, private_note: "never echo this" },
+    })!;
+    assert.equal(packet.authority, "guidance_only");
+    assert.deepEqual(packet.failures, []);
+    const [row] = packet.contributions as { guidance: string[]; facts: { recommendation: string } }[];
+    assert.equal(row.facts.recommendation, "continue_current_work");
+    assert.ok(!JSON.stringify(row).includes("never echo this"));
+    return row.guidance.join(" ");
+  };
+  assert.doesNotMatch(advice(null, "replan", 1), /--capability-gap-ref/);
+  assert.doesNotMatch(advice(scope.todo_id, "before_plan", 1), /--capability-gap-ref/);
+  assert.match(advice(scope.todo_id, "replan", 0), /--todo-id .*--capability-gap-ref/);
 });
 
 test("bad policy/candidate advice fails open without changing other capability context", () => {

@@ -299,3 +299,38 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
         assert _original_summary({"host_result": {**host, **change}}, "same") is None
+
+
+def test_interval_wait_renders_distinct_non_failure_feedback_and_reprojects_saved_failure_copy():
+    result = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "interval_wait",
+        "error_code": "interval_wait",
+        "admission": {"admitted": False, "reason": "minimum_interval_wait"},
+        "effects": {"host_invoked": False, "state_written": False},
+    }
+    expected = "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
+    assert incomplete_turn_feedback(result) == expected
+    assert "本轮执行失败" not in incomplete_turn_feedback(result)
+
+    stale_saved = "本轮执行失败。本次调用未调用执行器，未写回任务状态。"
+    rows = [
+        {
+            "turn_id": "t-wait",
+            "session_id": "s1",
+            "role": "agent",
+            "text": stale_saved,
+            "message_id": "managed.t-wait.completed",
+        }
+    ]
+    turn = {
+        "turn_id": "t-wait",
+        "session_id": "s1",
+        "origin": "native_loopx",
+        "loopx_execution": True,
+        "status": "completed",
+        "response": {"message": stale_saved, "native_loopx": result},
+    }
+    projected = project_native_turn_feedback(rows, "s1", lambda _s, _t: turn)
+    assert projected[0]["text"] == expected

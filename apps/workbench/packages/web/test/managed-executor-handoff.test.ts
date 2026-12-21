@@ -2,18 +2,19 @@ import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create } from 'react-test-renderer';
-import { HandoffChoice } from '../src/components/HandoffPicker';
+import { HandoffChoice, LoopPermission } from '../src/components/HandoffPicker';
 import { AgentHandoffDialog } from '../src/components/AgentHandoffDialog';
 import type { Thread } from '../src/api';
 import { Dialog } from '../src/components/Dialog';
-import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview } from '../src/components/ManagedExecutorHandoff';
+import { ManagedExecutorHandoff, ManagedHandoffOwner, ManagedHandoffReview, ManagedPermissionButton, PermissionReview } from '../src/components/ManagedExecutorHandoff';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import {
-  handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
+  changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
 import { ManagedConversation, OriginalConversations, originalPollDelayMs } from '../src/components/OriginalConversations';
 import { t } from '../src/i18n';
+import { openOriginalTools } from './popover-test-utils';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
 const source: OriginalConversation = {
@@ -297,7 +298,7 @@ test('success reopens the verified session without its old subscription', async 
 });
 
 for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Linked session')
-  + ' keeps the editor, history, unsent text and removable images through handoff', async ctx => {
+  + ' closes the + Popover while keeping ManagedHandoffReview mounted and preserves the editor, history, unsent text and images', async ctx => {
   Object.assign(globalThis, {
     document: Object.assign(new EventTarget(), { body: { nodeType: 1, children: [], createNodeMock: () => null } }),
     sessionStorage: { getItem: () => null },
@@ -338,7 +339,7 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
       messages: [{ role: 'user', text: 'Stored message', message_id: 'stored' }] });
     if (url.endsWith('/oar-status')) return Response.json({ ok: true, ...row, observation: null });
     if (url.includes('/native-turn')) return Response.json({ ok: true, available: true, session_id: sid,
-      managed_agent_id: 'writer', continue_goal: false, turn: null, message_read_only: !moved });
+      managed_agent_id: 'writer', continue_goal: false, turn: null });
     if (url.endsWith('/chat/capabilities')) return Response.json({ ok: true, adapters: [codex, adapter] });
     if (url === '/api/loopx/capabilities') return Response.json({ agents: [
       { agent: 'native', goalAgentId: 'agy-cli', available: true, reviewedLaunch: { executorId: 'agy-cli' } },
@@ -372,7 +373,12 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
     assert.match(JSON.stringify(ui.toJSON()), /Stored message/);
   };
   const open = async () => {
+    await openOriginalTools(ui);
     await act(async () => ui.root.findByProps({ 'data-managed-handoff': 'true' }).props.onClick());
+    assert.equal(ui.root.findAllByProps({ role: 'menu' })
+      .some(node => node.props['aria-label'] === t('loopx.original.composerTools')), false,
+    'choosing handoff closes the owning + Popover immediately');
+    assert.ok(ui.root.findByType(ManagedHandoffReview), 'the review Dialog survives Popover children unmounting');
     const picker = ui.root.findByType(HandoffChoice).props;
     act(() => picker.onChange(picker.items[0].id));
     return ui.root.findByType(Dialog).props;
@@ -404,7 +410,10 @@ for (const directory of [false, true]) test((directory ? 'Goal directory' : 'Lin
   checkDraft();
   assert.match(JSON.stringify(ui.toJSON()), /carbon/);
   assert.match(JSON.stringify(ui.toJSON()), new RegExp(t('loopx.switch.done')));
-  assert.equal(ui.root.findByProps({ 'data-managed-handoff': 'true' }).children.join(''), t('loopx.switch.open', 'codex'));
+  await openOriginalTools(ui);
+  const handoffButton = ui.root.findByProps({ 'data-managed-handoff': 'true' });
+  assert.equal(handoffButton.props.title, t('loopx.switch.open', 'codex'));
+  assert.equal(handoffButton.findByProps({ className: 'pop-item-label' }).children.join(''), t('loopx.switch.choose'));
   const send = () => ui.root.findByProps({ type: 'submit' });
   assert.equal(send().props.disabled, true);
   act(() => ui.root.findByProps({ className: 'attachment-remove' }).props.onClick());
@@ -488,5 +497,75 @@ test('contradictory observed permissions require a new read instead of enabling 
   assert.equal(probe.mock.callCount(), 0);
   assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.permissionChanged')));
   assert.equal(ui.root.findAllByType('button').length, 0);
+  act(() => ui.unmount());
+});
+
+test('Codex task access requires an idle local revision and a matching receipt for each new mode', async ctx => {
+  const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
+  let receipt: Record<string, unknown> = {};
+  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: receipt }));
+  for (const mode of modes) {
+    const row = { ...source, requiredMode: mode === 'read_only' ? modes[1] : modes[0] };
+    const save = () => changeManagedPermission(row, mode, 'test', signal);
+    receipt = { ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+      managed_permission: { required_mode: mode, adapter_mode: null } };
+    assert.equal((await save()).requiredMode, mode);
+    const init = (mock.mock.calls.at(-1)!.arguments as unknown as [string, RequestInit])[1];
+    assert.deepEqual(JSON.parse(String(init.body)), { goal_id: 'site', goal_instance_id: 'first',
+      managed_agent_id: 'writer', if_session_updated_at: row.updatedAt, from_executor: 'codex', executor: 'codex',
+      permission_only: true, if_permission_mode: mode, confirm_unrestricted: mode === 'unrestricted_explicit' });
+    receipt = { ...receipt, updated_at: source.updatedAt };
+    await assert.rejects(save());
+    receipt = { ...receipt, updated_at: session.updated_at, managed_permission: undefined };
+    await assert.rejects(save());
+    const count = mock.mock.callCount();
+    await assert.rejects(changeManagedPermission({ ...row, status: 'busy' }, mode, 'test', signal));
+    setLoopxHostId('remote');
+    try { await assert.rejects(save()); } finally { setLoopxHostId(null); }
+    assert.equal(mock.mock.callCount(), count);
+  }
+});
+
+test('running access opens for the owner and a draft needs confirmation against the first idle revision', async ctx => {
+  const mock = ctx.mock.method(globalThis, 'fetch', async () => Response.json({ ok: true, session: {
+    ...session, agent_id: 'codex', executor_endpoint_id: 'codex',
+    managed_permission: { required_mode: 'unrestricted_explicit', adapter_mode: null },
+  } }));
+  const row = { ...source, requiredMode: 'workspace_write' } as const;
+  const active = { ...row, status: 'busy', activeTurnId: 'turn' };
+  let saved = false;
+  const props = { source: active, token: 'test', blocked: false, onPending() {}, onRead() { saved = true; } };
+  const trigger = (value: boolean) => React.createElement(ManagedHandoffOwner.Provider, { value },
+    React.createElement(ManagedPermissionButton, props));
+  const ui = create(trigger(false));
+  assert.equal(ui.toJSON(), null);
+  act(() => ui.update(trigger(true)));
+  assert.ok(!ui.root.findByType('button').props.disabled);
+  const view = (current: OriginalConversation) => React.createElement(PermissionReview,
+    { ...props, source: current, initial: row.requiredMode, close() {} });
+  act(() => ui.update(view(active)));
+  const dialog = () => ui.root.findByType(Dialog).props;
+  const picker = () => ui.root.findByType(LoopPermission).props;
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.waitAccess')));
+  assert.equal(picker().locked, false);
+  act(() => picker().onChange('unrestricted_explicit'));
+  act(() => ui.update(view({ ...active, updatedAt: '2025-03-04T13:21:30Z' })));
+  assert.equal(dialog().confirmDisabled, true);
+  await act(async () => dialog().onConfirm());
+  assert.equal(mock.mock.callCount(), 0);
+  const idle = { ...row, updatedAt: '2025-03-04T13:21:54Z' };
+  act(() => ui.update(view(idle)));
+  assert.equal(picker().value, 'unrestricted_explicit');
+  assert.equal(dialog().confirmDisabled, false);
+  assert.equal(mock.mock.callCount(), 0);
+  await act(async () => dialog().onConfirm());
+  assert.equal(saved, true);
+  const init = (mock.mock.calls[0].arguments as unknown as [string, RequestInit])[1];
+  assert.equal(JSON.parse(String(init.body)).if_session_updated_at, idle.updatedAt);
+  act(() => ui.update(view({ ...idle, updatedAt: session.updated_at })));
+  assert.equal(dialog().confirmDisabled, true);
+  act(() => ui.update(view({ ...idle, executorId: 'agy-cli' })));
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.switch.fixedAccess')));
+  assert.equal(ui.root.findAllByType(LoopPermission).length, 0);
   act(() => ui.unmount());
 });

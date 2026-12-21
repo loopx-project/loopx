@@ -9,15 +9,17 @@ from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from enum import Enum, auto
+from functools import partial
 from pathlib import Path
 from time import monotonic, time
-from typing import Any
+from typing import Any, NamedTuple
 
 from ...file_lock import exclusive_file_lock
 from ..external_connector_runtime import external_event_ref
+from ..ts_runtime import invoke_ts_module_export
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
-    _event_from_file,
+    _captured_events_for_ids,
     _inspect_state_path,
     _load_processed,
     load_lark_event_inbox_config,
@@ -30,22 +32,13 @@ from .joined_chat_speak_policy import (
     consume_dynamic_joined_inbox_one_shot_grant,
     is_dynamic_joined_inbox_outbound_allowed,
 )
-from .presentation.markdown_post import (
+from .outbound import (
+    _call_ts_outbound,
     lark_markdown_post_content,
     lark_markdown_preview_matches,
-    lark_markdown_readback_matches,
-)
-
-from .outbound import (
-    LarkOutboundTextError,
     DEFAULT_LARK_TEXT_LIMIT,
-    LARK_POST_REQUEST_MAX_BYTES,
-    expected_lark_mention_identities,
-    lark_member_identities,
-    lark_provider_preview_matches_outbound,
-    lark_readback_matches_outbound,
-    normalize_lark_outbound_text,
-    validate_lark_text_request_size,
+    PreparedLarkReply,
+    prepare_lark_reply,
 )
 
 CommandRunner = Callable[[Sequence[str]], Mapping[str, Any]]
@@ -344,19 +337,12 @@ def _verified_mention_aliases(
     runner: CommandRunner,
     base: Sequence[str],
     chat_id: str,
-    reply_text: str,
-) -> tuple[dict[str, str] | None, str | None]:
-    expected_mentions = expected_lark_mention_identities(reply_text)
-    if not expected_mentions:
-        return {}, None
-    member_identity_sets: dict[str, set[str]] = {}
-    bot_alias_candidates: dict[str, set[str]] = {}
-    for identity_kind in sorted(set(expected_mentions.values())):
-        expected_identities = {
-            identity
-            for identity, declared_kind in expected_mentions.items()
-            if declared_kind == identity_kind
-        }
+    expected: Mapping[str, str],
+) -> dict[str, str] | None:
+    if not expected:
+        return {}
+    responses = {}
+    for identity_kind in sorted(set(expected.values())):
         members = _call(
             runner,
             [
@@ -377,32 +363,9 @@ def _verified_mention_aliases(
             ],
         )
         if members.get("returncode") != 0:
-            return None, "lark_inbox_reply_mention_identity_unresolved"
-        member_payload = _json_object(members.get("stdout"))
-        member_identity_sets[identity_kind] = lark_member_identities(member_payload)
-        member_data = member_payload.get("data", member_payload)
-        bots = member_data.get("bots", []) if isinstance(member_data, Mapping) else []
-        for member in bots if isinstance(bots, list) else []:
-            if not isinstance(member, Mapping):
-                continue
-            app_id, member_id = member.get("app_id"), member.get("member_id")
-            if (
-                isinstance(app_id, str)
-                and app_id
-                and isinstance(member_id, str)
-                and member_id in expected_identities
-            ):
-                bot_alias_candidates.setdefault(app_id, set()).add(member_id)
-    if any(
-        identity not in member_identity_sets.get(identity_kind, set())
-        for identity, identity_kind in expected_mentions.items()
-    ):
-        return None, "lark_inbox_reply_mention_identity_unresolved"
-    return {
-        app_id: next(iter(identities))
-        for app_id, identities in bot_alias_candidates.items()
-        if len(identities) == 1 and next(iter(identities)) in expected_mentions
-    }, None
+            return None
+        responses[identity_kind] = _json_object(members.get("stdout"))
+    return _call_ts_outbound({"op": "verify_mentions", "expected": expected, "responses": responses})
 
 
 def _bot_identity_verification(
@@ -487,10 +450,7 @@ def _verified_sender_and_source(
 
 def _readback_publisher_matches(message: Mapping[str, Any], publisher: Mapping[str, object]) -> bool | None:
     sender = message.get("sender")
-    deleted = message.get("deleted", False)
-    if deleted is True:
-        return False
-    if deleted is not False or not publisher.get("app_id") or not isinstance(sender, Mapping):
+    if not publisher.get("app_id") or not isinstance(sender, Mapping):
         return None
     if sender.get("sender_type") != "app":
         return False if sender.get("sender_type") == "user" else None
@@ -506,6 +466,7 @@ def _readback_publisher_matches(message: Mapping[str, Any], publisher: Mapping[s
 
 def _result(
     *,
+    content_format: str,
     status: str,
     ok: bool,
     execute: bool,
@@ -525,6 +486,7 @@ def _result(
     packet: dict[str, Any] = {
         "ok": ok,
         "schema_version": "lark_event_inbox_reply_v0",
+        "content_format": content_format,
         "status": status,
         "execute": execute,
         "idempotency_key": receipt,
@@ -551,38 +513,11 @@ def _result(
     return packet
 
 
-def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool | None:
-    """A new result must be visible in its authorized main chat."""
-    if not message.get("chat_id"):
-        return None
-    parents = reply_parent_observations(message)
-    if message.get("chat_id") != chat_id or parents or message.get("root_id") not in (None, "", message.get("message_id")):
-        return False
-    if parents is None:
-        return None
-    raw_pos = message.get("thread_message_position")
-    position = "" if raw_pos is None else str(raw_pos).strip()
-    if position == "-1":
-        return True
-    if re.fullmatch(r"[0-9]+", position):
-        return False
-    return None if position or message.get("thread_id") not in (None, "") else True
-
-
 def _captured_source_event(config: Mapping[str, Any], source_message_id: str) -> Mapping[str, Any] | None:
-    if not source_message_id:
+    inbox = config.get("inbox_path")
+    if not source_message_id or not isinstance(inbox, Path):
         return None
-    inbox = config["inbox_path"]
-    return next(
-        (
-            event
-            for path in (inbox.glob("*.json") if isinstance(inbox, Path) and inbox.is_dir() else [])
-            if path.name != "processed.json"
-            if (event := _event_from_file(path)) is not None
-            if event.get("message_id") == source_message_id
-        ),
-        None,
-    )
+    return next(_captured_events_for_ids(inbox, {source_message_id}), None)
 
 
 def _read_placement_message(
@@ -605,125 +540,121 @@ def _read_placement_message(
     return original if isinstance(original, Mapping) and original.get("message_id") == locator else None
 
 
-def _source_thread_readback_matches(
-    message: Mapping[str, Any],
-    *,
-    chat_id: str,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool | None:
-    source = source_event or {}
-    expected_thread = source.get("thread_id")
-    expected_root = source.get("root_id")
-    if not expected_root and not expected_thread and not source.get("parent_id"):
-        # A reply can promote a top-level source into a thread.
-        expected_root = source_message_id
-    if (not source_message_id or message.get("chat_id") != chat_id
-            or message.get("message_id") in (source_message_id, expected_root)
-            or (expected_root and message.get("root_id") not in (None, "", expected_root))):
-        return False
-    if expected_thread and message.get("thread_id") not in (None, "", expected_thread):
-        return False
-    raw_position = message.get("thread_message_position")
-    position = "" if raw_position is None else str(raw_position).strip()
-    if position == "-1":
-        return False
-    parents = reply_parent_observations(message)
-    if parents and any(parent != source_message_id for parent in parents):
-        return False
-    if not parents or (position and re.fullmatch(r"[0-9]{1,12}", position) is None):
-        return None
-    if not expected_root and (not expected_thread or message.get("thread_id") != expected_thread):
-        return None
-    return True
+class _ReplyReadback(NamedTuple):
+    placement: bool | None
+    matches: bool
+    previous: bool
 
 
-def _verify_explicit_placement_readback(
-    message: Mapping[str, Any] | None,
-    *,
-    chat_id: str,
-    reply_placement: str | None,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool | None:
-    if message is None or not message.get("chat_id"):
-        return None
-    if reply_placement is None:
-        if message.get("chat_id") != chat_id:
-            return False
-        parents = reply_parent_observations(message)
-        if parents is None:
-            return None
-        return not any(parent != source_message_id for parent in parents)
-    if reply_placement == "chat_root":
-        locator = message.get("message_id")
-        if not isinstance(locator, str) or not MESSAGE_ID_PATTERN.fullmatch(locator):
-            return None
-        source = source_event or {}
-        if locator in (source_message_id, source.get("root_id"), source.get("parent_id")):
-            return False
-        return _private_root_readback_matches(message, chat_id)
-    if reply_placement == "source_thread":
-        return _source_thread_readback_matches(
-            message,
-            chat_id=chat_id,
-            source_message_id=source_message_id,
-            source_event=source_event,
+def _reply_readback(
+    *, message: Mapping[str, Any], placement_message: Mapping[str, Any] | None,
+    chat_id: str, reply_placement: str | None, source_message_id: str,
+    source_event: Mapping[str, Any] | None, text: str, markdown: bool,
+    attachment_keys: tuple[str, ...] = (), attachment_names: tuple[str, ...] = (),
+    image_keys: tuple[str, ...] = (), bot_aliases: Mapping[str, str] | None = None,
+    editing: bool = False, previous_text: str | None = None,
+) -> _ReplyReadback:
+    # Keep ID parsing with the other transport observations. Never copy the
+    # source body, thread history or a second provider body into the request.
+    observed = None
+    if placement_message is not None:
+        row = placement_message
+        locator = row.get("message_id")
+        position = row.get("thread_message_position")
+        observed = {
+            "messageId": locator if isinstance(locator, str) and MESSAGE_ID_PATTERN.fullmatch(locator) else None,
+            "chatId": row.get("chat_id"), "threadId": row.get("thread_id"), "rootId": row.get("root_id"),
+            "parents": reply_parent_observations(row), "deleted": row.get("deleted", False),
+            "position": "" if position is None else str(position).strip(),
+        }
+    result = invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "verifyLarkReplyReadback", {
+        "route": {
+            "mode": reply_placement, "chatId": chat_id, "sourceId": source_message_id, "observed": observed,
+            "source": {key: (source_event or {}).get(key) for key in ("root_id", "thread_id", "parent_id")},
+        },
+        "message": {key: message[key] for key in (
+            "message_id", "chat_id", "msg_type", "message_type", "body", "content", "mentions", "sender", "deleted",
+        ) if key in message},
+        "text": text, "markdown": markdown, "editing": editing,
+        "previousText": previous_text, "attachmentKeys": attachment_keys, "attachmentNames": attachment_names,
+        "imageKeys": image_keys, "verifiedBotAliases": dict(bot_aliases or {}),
+    })
+    return _ReplyReadback(result["placement"], result["matches"], result["previous"])
+
+
+class _ReplyIntent(NamedTuple):
+    source_message_id: str
+    source_event: Mapping[str, Any] | None
+    reply: PreparedLarkReply
+    placement: str
+    receipt: str | None = None
+    blocker: str | None = None
+
+
+def _prepare_inbox_reply(
+    *, config: Mapping[str, Any], message_id: str | None, text: str, content_format: str,
+    reply_placement: str | None, delivery_id: str | None, attachment_keys: tuple[str, ...],
+    image_keys: tuple[str, ...], short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
+) -> _ReplyIntent:
+    if not config["enabled"]:
+        raise ValueError("lark event inbox is not enabled")
+    source_message_id = str(message_id or "").strip()
+    if source_message_id and not MESSAGE_ID_PATTERN.fullmatch(source_message_id):
+        raise ValueError("lark inbox reply requires a valid message id")
+    source_event = _captured_source_event(config, source_message_id)
+    if source_message_id and source_event is None:
+        raise ValueError(
+            "lark inbox reply source message is not captured by this inbox"
         )
-    return False
-
-
-def _explicit_placement_readback_matches(
-    message: Mapping[str, Any],
-    *,
-    chat_id: str,
-    reply_placement: str | None,
-    source_message_id: str,
-    source_event: Mapping[str, Any] | None,
-) -> bool:
-    return bool(
-        _verify_explicit_placement_readback(
-            message,
-            chat_id=chat_id,
-            reply_placement=reply_placement,
-            source_message_id=source_message_id,
-            source_event=source_event,
-        )
+    if reply_placement is not None and (
+        reply_placement not in {"chat_root", "source_thread"} or source_event is None
+    ):
+        raise ValueError("a new result requires its captured authorization source")
+    if content_format not in {"text", "markdown"}:
+        raise ValueError("unsupported Lark reply content format")
+    reply_config = config["reply"]
+    reply = prepare_lark_reply(
+        text, source=source_event, policy=reply_config["placement_policy"],
+        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=content_format == "markdown",
     )
+    markdown = reply["contentFormat"] == "markdown"
+    if attachment_keys and (not markdown or len(attachment_keys) > 4
+                            or any(not re.fullmatch(r"file_[A-Za-z0-9_-]{1,240}", key) for key in attachment_keys)):
+        raise ValueError("result files require bounded post attachment keys")
+    if image_keys and (not markdown or len(image_keys) > 4
+                       or any(not re.fullmatch(r"img_[A-Za-z0-9_-]{1,240}", key) for key in image_keys)):
+        raise ValueError("App images require bounded post image keys")
+    if not reply["text"]:
+        raise ValueError("lark inbox reply requires non-empty text")
 
-
-def _default_reply_placement(
-    policy: object,
-    source_event: Mapping[str, Any] | None,
-    topic_root_message_id: str = "",
-) -> str:
-    if source_event is None:
-        return "chat_root"
-    chat_type = str(source_event.get("chat_type") or "").strip().lower()
-    chat_mode = str(source_event.get("chat_mode") or "").strip().lower()
-    thread_id = str(source_event.get("thread_id") or "").strip()
-    if chat_type == "group":
-        # Ordinary Feishu groups default to flat main-group replies; only an
-        # explicit thread_id, native topic-group mode, or pinned Goal Topic
-        # thread enters reply-in-thread.
-        source_is_threaded = bool(
-            chat_mode == "topic"
-            or thread_id
-            or (
-                topic_root_message_id
-                and str(source_event.get("root_id") or "").strip()
-                == topic_root_message_id
-            )
-        )
-    else:
-        source_is_threaded = bool(
-            source_event.get("parent_id")
-            or source_event.get("root_id")
-            or source_event.get("thread_id")
-        )
-    if policy == "source_context" and not source_is_threaded:
-        return "chat_root"
-    return "source_thread"
+    placement = reply_placement or reply["placement"]
+    intent = _ReplyIntent(source_message_id, source_event, reply, placement)
+    if reply_config.get("enabled") is not True:
+        return intent._replace(blocker="lark_inbox_reply_sender_unconfigured")
+    if not is_dynamic_joined_inbox_outbound_allowed(
+        config, source_event=source_event, source_message_id=source_message_id
+    ):
+        return intent._replace(blocker="lark_inbox_reply_speak_grant_required")
+    if delivery_id is not None and (not isinstance(delivery_id, str)
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
+        raise ValueError("invalid native delivery identity")
+    digest = hashlib.sha256(
+        json.dumps(
+            {
+                "message_id": source_message_id,
+                "placement": placement,
+                "text": reply["text"],
+                **({"delivery_id": delivery_id} if delivery_id is not None else {}),
+                **({"content_format": "markdown"} if markdown else {}),
+                **({"attachment_keys": attachment_keys} if attachment_keys else {}),
+                **({"image_keys": image_keys} if image_keys else {}),
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    return intent._replace(receipt=f"sha256:{digest}")
 
 
 def _deliver_lark_inbox_outbound(
@@ -763,95 +694,25 @@ def _deliver_lark_inbox_outbound(
     """
 
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
-    if not config["enabled"]:
-        raise ValueError("lark event inbox is not enabled")
-    source_message_id = str(message_id or "").strip()
-    if source_message_id and not MESSAGE_ID_PATTERN.fullmatch(source_message_id):
-        raise ValueError("lark inbox reply requires a valid message id")
-    source_event = _captured_source_event(config, source_message_id)
-    if source_message_id and source_event is None:
-        raise ValueError(
-            "lark inbox reply source message is not captured by this inbox"
-        )
-    if reply_placement is not None and (
-        reply_placement not in {"chat_root", "source_thread"} or source_event is None
-    ):
-        raise ValueError("a new result requires its captured authorization source")
-    if content_format not in {"text", "markdown"}:
-        raise ValueError("unsupported Lark reply content format")
-    # Structured mentions retain the existing identity-verified text transport.
-    markdown = content_format == "markdown" and not expected_lark_mention_identities(text)
-    if attachment_keys and (not markdown or len(attachment_keys) > 4
-                            or any(not re.fullmatch(r"file_[A-Za-z0-9_-]{1,240}", key) for key in attachment_keys)):
-        raise ValueError("result files require bounded post attachment keys")
-    if image_keys and (not markdown or len(image_keys) > 4
-                       or any(not re.fullmatch(r"img_[A-Za-z0-9_-]{1,240}", key) for key in image_keys)):
-        raise ValueError("App images require bounded post image keys")
-    reply_text = normalize_lark_outbound_text(
-        text,
-        limit=None if source_event is not None else short_message_limit,
-        preserve_format=markdown,
+    intent = _prepare_inbox_reply(
+        config=config, message_id=message_id, text=text, content_format=content_format,
+        reply_placement=reply_placement, delivery_id=delivery_id, attachment_keys=attachment_keys,
+        image_keys=image_keys, short_message_limit=short_message_limit,
     )
-    # Reject an oversized content lower bound before building a CLI argument.
-    # The full rendered request body is checked again after provider preview.
-    if not markdown:
-        validate_lark_text_request_size({"content": json.dumps({"text": reply_text}, ensure_ascii=False, separators=(",", ":"))})
-    if not reply_text:
-        raise ValueError("lark inbox reply requires non-empty text")
-
+    source_message_id, source_event = intent.source_message_id, intent.source_event
+    reply, placement, receipt = intent.reply, intent.placement, intent.receipt
+    reply_text = reply["text"]
+    markdown = reply["contentFormat"] == "markdown"
+    reply_result = partial(_result, content_format=reply["contentFormat"], execute=execute, receipt=receipt)
+    if receipt is None:
+        return reply_result(status="gate_required", ok=False, blocker=intent.blocker)
     reply_config = config["reply"]
-    if reply_config.get("enabled") is not True:
-        return _result(
-            status="gate_required",
-            ok=False,
-            execute=execute,
-            receipt=None,
-            blocker="lark_inbox_reply_sender_unconfigured",
-        )
-
     profile = str(reply_config["sender_profile"])
     chat_id = str(reply_config["chat_id"])
-    if not is_dynamic_joined_inbox_outbound_allowed(
-        config, source_event=source_event, source_message_id=source_message_id
-    ):
-        return _result(
-            status="gate_required",
-            ok=False,
-            execute=execute,
-            receipt=None,
-            blocker="lark_inbox_reply_speak_grant_required",
-        )
-    placement = reply_placement or _default_reply_placement(
-        reply_config["placement_policy"],
-        source_event,
-        str(config.get("topic_root_message_id") or "").strip(),
-    )
-    if delivery_id is not None and (not isinstance(delivery_id, str)
-            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}", delivery_id)):
-        raise ValueError("invalid native delivery identity")
-    digest = hashlib.sha256(
-        json.dumps(
-            {
-                "message_id": source_message_id,
-                "placement": placement,
-                "text": reply_text,
-                **({"delivery_id": delivery_id} if delivery_id is not None else {}),
-                **({"content_format": "markdown"} if markdown else {}),
-                **({"attachment_keys": attachment_keys} if attachment_keys else {}),
-                **({"image_keys": image_keys} if image_keys else {}),
-            },
-            ensure_ascii=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    receipt = f"sha256:{digest}"
     if not execute and not provider_preflight:
-        return _result(
+        return reply_result(
             status="preview_ready",
             ok=True,
-            execute=False,
-            receipt=receipt,
             placement=placement,
             format_preflight_passed=True,
         )
@@ -886,7 +747,7 @@ def _deliver_lark_inbox_outbound(
         + destination
         + [
             "--idempotency-key",
-            f"loopx-{digest[:32]}",
+            f"loopx-{receipt.removeprefix('sha256:')[:32]}",
             "--as",
             "bot",
             "--format",
@@ -906,7 +767,7 @@ def _deliver_lark_inbox_outbound(
         )
 
     preview = None
-    if overlap_source_preflight and source_authority_verifier is not None and not expected_lark_mention_identities(reply_text):
+    if overlap_source_preflight and source_authority_verifier is not None and not reply["mentions"]:
         # Only the native completed, target-frozen stop opts into scheduling.
         # A dry-run is not authority: join both reads before any intent/write.
         # Keep the authority callback on its caller's thread and discard the
@@ -919,59 +780,47 @@ def _deliver_lark_inbox_outbound(
     else:
         identity_verified, membership_verified = verify_source()
     if not identity_verified:
-        return _result(
+        return reply_result(
             status="gate_required",
             ok=False,
-            execute=execute,
-            receipt=receipt,
             blocker="lark_inbox_reply_sender_identity_mismatch",
             format_preflight_passed=True,
         )
 
     if not membership_verified:
-        return _result(
+        return reply_result(
             status="gate_required",
             ok=False,
-            execute=execute,
-            receipt=receipt,
             identity_verified=True,
             blocker="lark_inbox_reply_sender_not_in_configured_chat",
             format_preflight_passed=True,
         )
 
-    bot_aliases, mention_error = _verified_mention_aliases(
-        runner=runner, base=base, chat_id=chat_id, reply_text=reply_text
+    verify_mentions = partial(
+        _verified_mention_aliases, runner=runner, base=base, chat_id=chat_id, expected=reply["mentions"]
     )
-    if mention_error:
-        return _result(
+    bot_aliases = verify_mentions()
+    if bot_aliases is None:
+        return reply_result(
             status="gate_required",
             ok=False,
-            execute=execute,
-            receipt=receipt,
             identity_verified=True,
             membership_verified=True,
             placement=placement,
-            blocker=mention_error,
+            blocker="lark_inbox_reply_mention_identity_unresolved",
             format_preflight_passed=True,
         )
 
     if preview is None:
         preview = _call(runner, provider_args + ["--dry-run"])
-    provider_preview_verified = bool(
-        preview.get("returncode") == 0
-        and (
-            lark_markdown_preview_matches(text=reply_text, payload=_json_object(preview.get("stdout")), attachment_keys=attachment_keys, image_keys=image_keys)
-            if markdown else lark_provider_preview_matches_outbound(
-                outbound_text=reply_text, payload=_json_object(preview.get("stdout")),
-            )
-        )
-    )
-    if not provider_preview_verified:
-        return _result(
+    plan = _call_ts_outbound({
+        "text": reply_text, "payload": _json_object(preview.get("stdout")), "markdown": markdown,
+        "attachmentKeys": attachment_keys, "imageKeys": image_keys,
+    }, post_export="planLarkReplyPreview") if preview.get("returncode") == 0 else None
+    if plan is None:
+        return reply_result(
             status="gate_required",
             ok=False,
-            execute=execute,
-            receipt=receipt,
             identity_verified=True,
             membership_verified=True,
             placement=placement,
@@ -979,51 +828,43 @@ def _deliver_lark_inbox_outbound(
             format_preflight_passed=True,
             provider_preview_performed=True,
         )
-    preview_payload = _json_object(preview.get("stdout"))
-    preview_data = preview_payload.get("data")
-    api_calls = preview_payload.get("api")
-    if not isinstance(api_calls, list) and isinstance(preview_data, Mapping):
-        api_calls = preview_data.get("api")
-    for call in api_calls if isinstance(api_calls, list) else []:
-        if isinstance(call, Mapping) and isinstance(call.get("body"), Mapping):
-            if not markdown:
-                validate_lark_text_request_size(call["body"])
-            body_bytes = len(json.dumps(call["body"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            if markdown and body_bytes > LARK_POST_REQUEST_MAX_BYTES:
-                from .post_delivery import deliver_post_parts
-                from .presentation.markdown_parts import split_lark_markdown_posts
+    if (parts := plan["parts"]) is not None:
+        from .post_delivery import deliver_post_parts
 
-                parts = split_lark_markdown_posts(reply_text, call["body"])
-                if len(parts) < 2:
-                    raise LarkOutboundTextError("provider post serialization cannot fit the rich part plan")
-                if not execute:
-                    return {**_result(status="preview_ready", ok=True, execute=False,
-                        receipt=receipt, placement=placement, format_preflight_passed=True,
-                        provider_preview_performed=True, provider_preview_verified=True),
-                        "content_format": "markdown", "delivery_part_count": len(parts)}
-                # The batch can publish a part or a stall notice before it returns a locator.
-                if before_provider_send is not None:
-                    before_provider_send()
-                return deliver_post_parts(receipt=receipt,
-                    intent_digest=_intent_digest(profile, chat_id, receipt),
-                    template=call["body"], reply_text=reply_text, arguments={
-                        "project": project, "config_path": config_path, "message_id": message_id,
-                        "runner": runner, "before_send": before_send,
-                        "delivery_attempt_recorder": delivery_attempt_recorder,
-                        "source_membership_verifier": source_membership_verifier,
-                        "source_authority_verifier": source_authority_verifier,
-                        **({"reply_placement": reply_placement} if reply_placement is not None else {}),
-                        **({"delivery_id": delivery_id} if delivery_id is not None else {}),
-                        "finalize_reactions": finalize_reactions,
-                        "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
+        if not execute:
+            return {
+                **reply_result(status="preview_ready", ok=True, placement=placement,
+                               format_preflight_passed=True, provider_preview_performed=True,
+                               provider_preview_verified=True),
+                "delivery_part_count": len(parts),
+            }
+        # The batch can publish a part or a stall notice before it returns a locator.
+        if before_provider_send is not None:
+            before_provider_send()
+        batch = deliver_post_parts(receipt=receipt,
+            intent_digest=_intent_digest(profile, chat_id, receipt),
+            template=plan["template"], parts=parts, arguments={
+                "text": reply_text,
+                "project": project, "config_path": config_path, "message_id": message_id,
+                "runner": runner, "before_send": before_send,
+                "delivery_attempt_recorder": delivery_attempt_recorder,
+                "source_membership_verifier": source_membership_verifier,
+                "source_authority_verifier": source_authority_verifier,
+                **({"reply_placement": reply_placement} if reply_placement is not None else {}),
+                **({"delivery_id": delivery_id} if delivery_id is not None else {}),
+                "finalize_reactions": finalize_reactions,
+                "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
+        batch.setdefault("content_format", reply["contentFormat"])
+        return batch
     original_publisher = publisher.copy()
     configured_app = reply_config.get("bot_app_id")
     if publisher_attempt_recorder is not None and (
         not publisher or configured_app and configured_app != publisher["app_id"]
     ):
-        return _result(status="gate_required", ok=False, execute=execute, receipt=receipt,
-                       placement=placement, blocker="lark_inbox_reply_sender_identity_mismatch",
-                       format_preflight_passed=True)
+        return reply_result(
+            status="gate_required", ok=False, placement=placement,
+            blocker="lark_inbox_reply_sender_identity_mismatch", format_preflight_passed=True,
+        )
     guidance = None
     if before_send is not None:
         # Bind review to destination/profile as well as content and placement.
@@ -1033,13 +874,11 @@ def _deliver_lark_inbox_outbound(
         scoped_hook = bind_destination(chat_id) if bind_destination else before_send
         guidance = scoped_hook(intent_digest)
         if guidance.get("continue_delivery") is not True or not execute:
-            return _result(
+            return reply_result(
                 status="agent_review_required"
                 if guidance.get("agent_review_required")
                 else "preview_ready",
                 ok=True,
-                execute=execute,
-                receipt=receipt,
                 identity_verified=True,
                 membership_verified=True,
                 placement=placement,
@@ -1048,11 +887,9 @@ def _deliver_lark_inbox_outbound(
                 provider_preview_verified=True,
             ) | {"outbound_guidance": dict(guidance)}
     if not execute:
-        return _result(
+        return reply_result(
             status="preview_ready",
             ok=True,
-            execute=False,
-            receipt=receipt,
             identity_verified=True,
             membership_verified=True,
             placement=placement,
@@ -1072,6 +909,7 @@ def _deliver_lark_inbox_outbound(
         # CLI timeout before the provider's one-hour deduplication limit.
         try:
             authorized = (all(verify_source()) and publisher == original_publisher
+                          and verify_mentions() == bot_aliases
                           and scoped_hook(intent_digest).get("continue_delivery") is True)
             if authorized and before_provider_send is not None:
                 before_provider_send()
@@ -1081,11 +919,9 @@ def _deliver_lark_inbox_outbound(
         if authorized and all(0 <= seconds < 3600 - 30 for seconds in elapsed):
             send = _call(runner, provider_args)
     if send.get("returncode") != 0:
-        return {**_result(
+        return {**reply_result(
             status="gate_required",
             ok=False,
-            execute=True,
-            receipt=receipt,
             identity_verified=True,
             membership_verified=True,
             placement=placement,
@@ -1116,11 +952,9 @@ def _deliver_lark_inbox_outbound(
                     }
                 )
             except (OSError, TypeError, ValueError):
-                return _result(
+                return reply_result(
                     status="sent_unverified",
                     ok=False,
-                    execute=True,
-                    receipt=receipt,
                     identity_verified=True,
                     membership_verified=True,
                     write_performed=True,
@@ -1130,11 +964,9 @@ def _deliver_lark_inbox_outbound(
                     provider_preview_performed=True,
                     provider_preview_verified=True,
                 )
-        return _result(
+        return reply_result(
             status="sent_unverified",
             ok=False,
-            execute=True,
-            receipt=receipt,
             identity_verified=True,
             membership_verified=True,
             write_performed=True,
@@ -1158,11 +990,9 @@ def _deliver_lark_inbox_outbound(
             elif delivery_attempt_recorder is not None:
                 delivery_attempt_recorder(attempt)
         except (OSError, TypeError, ValueError):
-            return _result(
+            return reply_result(
                 status="sent_unverified",
                 ok=False,
-                execute=True,
-                receipt=receipt,
                 identity_verified=True,
                 membership_verified=True,
                 write_performed=True,
@@ -1189,32 +1019,19 @@ def _deliver_lark_inbox_outbound(
     )
     readback_payload = _json_object(readback.get("stdout"))
     readback_message = _message(readback_payload, reply_message_id)
-    placement_ok = (
-        _verify_explicit_placement_readback(
-            _read_placement_message(readback_message, reply_placement, runner, base),
-            chat_id=chat_id,
-            reply_placement=reply_placement,
-            source_message_id=source_message_id,
-            source_event=source_event,
+    verified = False
+    if readback.get("returncode") == 0 and readback_message is not None:
+        proof = _reply_readback(
+            message=readback_message, placement_message=_read_placement_message(readback_message, reply_placement, runner, base),
+            chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+            source_event=source_event, text=reply_text, markdown=markdown, attachment_keys=attachment_keys,
+            attachment_names=attachment_names, image_keys=image_keys, bot_aliases=bot_aliases,
         )
-        if readback.get("returncode") == 0 and readback_message is not None
-        else False
-    )
-    verified = bool(
-        readback.get("returncode") == 0
-        and readback_message is not None
-        and placement_ok is True
-        and (publisher_attempt_recorder is None or _readback_publisher_matches(readback_message, original_publisher) is True)
-        and (lark_markdown_readback_matches(text=reply_text, message=readback_message, attachment_keys=attachment_keys,
-                                          attachment_names=attachment_names, image_keys=image_keys)
-             if markdown else lark_readback_matches_outbound(
-            outbound_text=reply_text,
-            message=readback_message,
-            # mget may report a bot's app_id instead of its member_id. Only
-            # accept an unambiguous mapping verified for the mention's declared kind.
-            verified_bot_aliases=bot_aliases or {},
-        ))
-    )
+        verified = (
+            proof.placement is True and proof.matches is True
+            and (publisher_attempt_recorder is None
+                 or _readback_publisher_matches(readback_message, original_publisher) is True)
+        )
     receipt_persisted: bool | None = None
     receipt_persist_error: str | None = None
     if (
@@ -1264,7 +1081,7 @@ def _deliver_lark_inbox_outbound(
         and receipt_persisted is not False
         and (not finalize_reactions or reaction_cleanup_verified)
     )
-    result = _result(
+    result = reply_result(
         status=(
             "sent_verified"
             if completed
@@ -1275,8 +1092,6 @@ def _deliver_lark_inbox_outbound(
             else "sent_unverified"
         ),
         ok=completed,
-        execute=True,
-        receipt=receipt,
         identity_verified=True,
         membership_verified=True,
         write_performed=True,
@@ -1365,7 +1180,7 @@ def reply_lark_event_inbox(
     admits this request from the original private source, never a group.
     """
 
-    result = _deliver_lark_inbox_outbound(
+    return _deliver_lark_inbox_outbound(
         project=project,
         config_path=config_path,
         message_id=message_id,
@@ -1391,10 +1206,6 @@ def reply_lark_event_inbox(
         attachment_names=attachment_names,
         image_keys=image_keys,
     )
-
-    result.setdefault("content_format", "markdown" if content_format == "markdown"
-                      and not expected_lark_mention_identities(text) else "text")
-    return result
 
 
 def verify_lark_inbox_reply(
@@ -1448,11 +1259,20 @@ def verify_lark_inbox_reply(
     reply_config = config["reply"]
     profile = str(reply_config.get("sender_profile") or "")
     chat_id = str(reply_config.get("chat_id") or "")
+
+    def prepare(content_format: str) -> _ReplyIntent:
+        return _prepare_inbox_reply(
+            config=config, message_id=message_id, text=text, content_format=content_format,
+            reply_placement=reply_placement, delivery_id=delivery_id,
+            attachment_keys=attachment_keys, image_keys=image_keys,
+        )
+
+    intent = prepare("markdown")
     if batch:
-        original = reply_lark_event_inbox(project=project, config_path=config_path,
-            message_id=message_id, text=text, content_format="markdown", attachment_keys=attachment_keys, image_keys=image_keys,
-            reply_placement=reply_placement, delivery_id=delivery_id)
-        receipt = original["idempotency_key"]
+        receipt = intent.receipt
+        if not receipt or intent.reply["contentFormat"] != "markdown":
+            return {"ok": False, "verification_performed": False, "reply_verified": False,
+                    "blocker": "provider_verification_unavailable"}
         return verify_post_parts(receipt=receipt, intent_digest=_intent_digest(profile, chat_id, receipt),
             attempt=attempt, resume=resume_parts, arguments={"project": project,
                 "config_path": config_path, "message_id": message_id, "runner": runner,
@@ -1461,38 +1281,16 @@ def verify_lark_inbox_reply(
                 **({"reply_placement": reply_placement} if reply_placement is not None else {}),
                 **({"delivery_id": delivery_id} if delivery_id is not None else {}),
                 "before_send": before_send, "finalize_reactions": finalize_reactions,
-                "text": normalize_lark_outbound_text(text, limit=None, preserve_format=True),
+                "text": intent.reply["text"],
                 "attachment_keys": attachment_keys, "attachment_names": attachment_names, "image_keys": image_keys})
-    preview = None
-    candidates = [(text, "markdown")]
-    if not attachment_keys and not image_keys:
-        # Historical text receipts are read-only compatibility, never a new
-        # downgrade from an oversized Markdown reply.
-        candidates.append((text, "text"))
-    for candidate_text, content_format in candidates:
-        candidate = reply_lark_event_inbox(
-            project=project,
-            config_path=config_path,
-            message_id=message_id,
-            text=candidate_text,
-            content_format=content_format,
-            reply_placement=reply_placement,
-            delivery_id=delivery_id,
-            execute=False,
-            runner=runner,
-            attachment_keys=attachment_keys,
-            image_keys=image_keys,
-        )
-        receipt = str(candidate.get("idempotency_key") or "")
-        if (
-            attempt.get("provider_receipt") == receipt
-            and attempt.get("intent_digest")
-            == _intent_digest(profile, chat_id, receipt)
-        ):
-            preview = candidate
-            expected_text = candidate_text
-            break
-    if preview is None:
+
+    # Only a historical plain-text receipt can need a second candidate.
+    if (intent.receipt and attempt.get("provider_receipt") != intent.receipt
+            and intent.reply["contentFormat"] == "markdown" and not attachment_keys and not image_keys):
+        intent = prepare("text")
+    receipt = intent.receipt
+    if (not receipt or attempt.get("provider_receipt") != receipt
+            or attempt.get("intent_digest") != _intent_digest(profile, chat_id, receipt)):
         return {
             "ok": False,
             "verification_performed": True,
@@ -1519,12 +1317,13 @@ def verify_lark_inbox_reply(
             "reply_verified": False,
             "blocker": "provider_verification_unavailable",
         }
-    markdown = preview.get("content_format") == "markdown"
-    reply_text = normalize_lark_outbound_text(expected_text, limit=None, preserve_format=markdown)
-    bot_aliases, mention_error = _verified_mention_aliases(
-        runner=runner, base=base, chat_id=chat_id, reply_text=reply_text
+    reply = intent.reply
+    markdown = reply["contentFormat"] == "markdown"
+    reply_text = reply["text"]
+    bot_aliases = _verified_mention_aliases(
+        runner=runner, base=base, chat_id=chat_id, expected=reply["mentions"]
     )
-    if mention_error:
+    if bot_aliases is None:
         return {
             "ok": False,
             "verification_performed": False,
@@ -1562,41 +1361,23 @@ def verify_lark_inbox_reply(
             "reply_verified": False,
             "blocker": "provider_message_missing",
         }
-    verified = (
-        lark_markdown_readback_matches(text=reply_text, message=message, attachment_keys=attachment_keys,
-                                      attachment_names=attachment_names, image_keys=image_keys)
-        if markdown
-        else lark_readback_matches_outbound(
-            outbound_text=reply_text,
-            message=message,
-            verified_bot_aliases=bot_aliases or {},
-        )
-    )
-    if not verified:
-        return {
-            "ok": False,
-            "verification_performed": True,
-            "reply_verified": False,
-            "blocker": "provider_delivery_mismatch",
-        }
-    source_message_id = str(message_id or "").strip()
+    source_message_id = intent.source_message_id
     source_event = _captured_source_event(config, source_message_id) if source_message_id else None
-    placement_ok = _verify_explicit_placement_readback(
-        _read_placement_message(message, reply_placement, runner, base),
-        chat_id=chat_id,
-        reply_placement=reply_placement,
-        source_message_id=source_message_id,
-        source_event=source_event,
+    proof = _reply_readback(
+        message=message, placement_message=_read_placement_message(message, reply_placement, runner, base),
+        chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+        source_event=source_event, text=reply_text, markdown=markdown, attachment_keys=attachment_keys,
+        attachment_names=attachment_names, image_keys=image_keys, bot_aliases=bot_aliases,
     )
     publisher_ok = True if original_publisher is None else _readback_publisher_matches(message, original_publisher)
-    if placement_ok is False or publisher_ok is False:
+    if proof.matches is not True or proof.placement is False or publisher_ok is False:
         return {
             "ok": False,
             "verification_performed": True,
             "reply_verified": False,
             "blocker": "provider_delivery_mismatch",
         }
-    if placement_ok is None or publisher_ok is None:
+    if proof.placement is not True or publisher_ok is not True:
         return {
             "ok": False,
             "verification_performed": False,
@@ -1606,7 +1387,7 @@ def verify_lark_inbox_reply(
     return _verified_reply_result(
         project=project, config_path=config_path, config=config,
         message_id=source_message_id, source_event=source_event,
-        provider_receipt=str(attempt.get("idempotency_key") or preview.get("idempotency_key") or provider_message_id),
+        provider_receipt=receipt,
         reply_message_id=provider_message_id, runner=runner, finalize_reactions=finalize_reactions,
         record_event_receipt=record_event_receipt,
     )
@@ -1721,11 +1502,10 @@ def update_lark_inbox_reply(
     # Rich mentions use the existing identity-verified text sender instead.
     if desired.get("content_format") != "markdown":
         return {"ok": False, "reply_verified": False, "blocker": "provider_update_format_unsupported"}
-    text = normalize_lark_outbound_text(text, limit=None, preserve_format=True)
-    content = lark_markdown_post_content(text)
-    body = {"msg_type": "post", "content": content}
-    if len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) > LARK_POST_REQUEST_MAX_BYTES:
+    edit = _call_ts_outbound(text, post_export="prepareLarkPostEdit")
+    if edit is None:
         return {"ok": False, "reply_verified": False, "blocker": "provider_update_too_large"}
+    text, content = edit["text"], edit["content"]
     if source_authority_verifier is not None:
         identity, membership = _verified_sender_and_source(
             runner=runner, base=base, profile=profile, chat_id=chat_id, message_id=message_id,
@@ -1739,33 +1519,35 @@ def update_lark_inbox_reply(
         return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
     ref = str(attempt["message_ref"])
     read_args = [*base, "im", "+messages-mget", "--message-ids", ref, "--as", "bot", "--no-reactions", "--format", "json"]
-    readback = _call(runner, read_args)
-    message = _message(_json_object(readback.get("stdout")), ref)
-    if readback.get("returncode") != 0 or message is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
     source_message_id = str(message_id or "").strip()
     source_event = _captured_source_event(config, source_message_id) if reply_placement is not None else None
-    if message.get("chat_id") != chat_id:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_intent_conflict"}
-    placement_ok = _verify_explicit_placement_readback(
-        _read_placement_message(message, reply_placement, runner, base),
-        chat_id=chat_id,
-        reply_placement=reply_placement,
-        source_message_id=source_message_id,
-        source_event=source_event,
-    )
-    if placement_ok is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
-    if (placement_ok is not True
-            or not isinstance(message.get("sender"), Mapping)
-            or message["sender"].get("sender_type") != "app"):
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_intent_conflict"}
+
+    def read_current(*, previous: str | None = None) -> _ReplyReadback:
+        readback = _call(runner, read_args)
+        message = _message(_json_object(readback.get("stdout")), ref)
+        if readback.get("returncode") != 0 or message is None:
+            return _ReplyReadback(None, False, False)
+        return _reply_readback(
+            message=message, placement_message=_read_placement_message(message, reply_placement, runner, base),
+            chat_id=chat_id, reply_placement=reply_placement, source_message_id=source_message_id,
+            source_event=source_event, text=text, markdown=True, editing=True, previous_text=previous,
+        )
+
+    def invalid_target(proof: _ReplyReadback) -> dict[str, Any] | None:
+        if proof.placement is True:
+            return None
+        blocker = "provider_verification_unavailable" if proof.placement is None else "provider_delivery_intent_conflict"
+        return {"ok": False, "reply_verified": False, "blocker": blocker}
+
+    proof = read_current(previous=previous_text if require_previous_text_match else None)
+    if error := invalid_target(proof):
+        return error
     receipt = str(desired["idempotency_key"])
     updated_attempt = {**attempt, "provider_receipt": receipt,
                        "intent_digest": _intent_digest(profile, chat_id, receipt)}
     edit_limit_reached = False
-    if not lark_markdown_readback_matches(text=text, message=message):
-        if require_previous_text_match and not lark_markdown_readback_matches(text=previous_text, message=message):
+    if proof.matches is not True:
+        if require_previous_text_match and proof.previous is not True:
             return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_mismatch"}
         edit_args = [*base, "im", "+messages-edit", "--message-id", ref,
                      "--msg-type", "post", "--content", content, "--as", "bot", "--format", "json"]
@@ -1783,17 +1565,16 @@ def update_lark_inbox_reply(
             and error.get("type") == "api" and error.get("code") == 230072
             for channel in ("stdout", "stderr")
         )
-        # An error or timeout may follow an applied edit. Readback, not the
-        # command return code, decides whether this exact body reached Lark.
-        readback = _call(runner, read_args)
-        message = _message(_json_object(readback.get("stdout")), ref)
+    # The provider may have applied an edit before losing the acknowledgement.
+    # Keep the attempt even when a fresh read cannot prove the same live target.
     delivery_attempt_recorder(updated_attempt)
-    if readback.get("returncode") != 0 or message is None:
-        return {"ok": False, "reply_verified": False, "blocker": "provider_verification_unavailable"}
-    if not lark_markdown_readback_matches(text=text, message=message):
-        if edit_limit_reached:
-            return {"ok": False, "reply_verified": False, "blocker": "provider_update_edit_limit"}
-        return {"ok": False, "reply_verified": False, "blocker": "provider_delivery_mismatch"}
+    if proof.matches is not True:
+        proof = read_current()
+        if error := invalid_target(proof):
+            return error
+        if proof.matches is not True:
+            blocker = "provider_update_edit_limit" if edit_limit_reached else "provider_delivery_mismatch"
+            return {"ok": False, "reply_verified": False, "blocker": blocker}
     return _verified_reply_result(project=project, config_path=config_path, message_id=message_id,
                                   runner=runner, finalize_reactions=finalize_reactions)
 
@@ -1834,10 +1615,6 @@ def send_lark_inbox_message(
         short_message_limit=short_message_limit,
     )
     result["schema_version"] = "lark_outbound_message_v0"
-    result.setdefault(
-        "content_format",
-        "markdown" if content_format == "markdown" and not expected_lark_mention_identities(text) else "text",
-    )
     blocker = result.get("blocker")
     if isinstance(blocker, str):
         result["blocker"] = blocker.replace(

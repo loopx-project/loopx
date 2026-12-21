@@ -1,6 +1,21 @@
-import { spawn, type ChildProcess } from 'node:child_process';
-import { createInterface } from 'node:readline';
-import { larkProcess, messageCandidates, source, summary, timestamp, withSender, type LarkChannel, type LarkChannelSettings, type LarkRealtimeStatus, type LarkSignal } from './lark.js';
+import {
+  LarkEventConsumeSupervisor,
+  defaultBotEventBusLeaseDir,
+  detectBotEventBusConflict,
+  leaseBlockingOwnerToBotConflict,
+  type LarkBotEventPeer,
+} from '@loopx/lark';
+import {
+  messageCandidates,
+  source,
+  summary,
+  timestamp,
+  withSender,
+  type LarkChannel,
+  type LarkChannelSettings,
+  type LarkRealtimeStatus,
+  type LarkSignal,
+} from './lark.js';
 import { resourceId, type MeetingReference } from './lark-material.js';
 
 type ObjectValue = Record<string, any>;
@@ -48,134 +63,161 @@ export function eventSignals(input: unknown, key: string, settings: LarkChannelS
   return [];
 }
 
-interface Consumer {
-  key: string; status: LarkRealtimeStatus; child?: ChildProcess;
-  cancelRetry?: () => void; attempts: number; stopped: boolean; closed?: Promise<void>;
-}
-export interface LarkEventsOptions {
-  executable?: string; env?: NodeJS.ProcessEnv;
-  /** Tests can advance retry deadlines without waiting ten real minutes. */
-  schedule?: (callback: () => void, delayMs: number) => () => void;
+interface ConsumerEntry {
+  key: string;
+  status: LarkRealtimeStatus;
+  supervisor: LarkEventConsumeSupervisor;
 }
 
-/** One CLI consumer per event key shares the CLI's local bus. No live connection during preflight. */
+export interface LarkEventsOptions {
+  executable?: string;
+  env?: NodeJS.ProcessEnv;
+  /** Optional local directory for atomic cross-stack `--as bot` event-bus disk leases. */
+  leaseDir?: string;
+  /** Tests can advance retry deadlines without waiting ten real minutes. */
+  schedule?: (callback: () => void, delayMs: number) => () => void;
+  /** Active cross-stack `--as bot` event-bus peers (Core `lark-bridge` and Workbench `FeishuChat`) for preflight collision detection. */
+  botPeers?: () => Promise<LarkBotEventPeer[]> | LarkBotEventPeer[];
+}
+
+/** One CLI consumer per event key shares the CLI's local bus via `LarkEventConsumeSupervisor`. */
 export class LarkEvents {
-  private consumers: Consumer[] = [];
+  private consumers: ConsumerEntry[] = [];
   private unsubscribe?: () => void;
   private signature = '';
   private processing: Promise<unknown> = Promise.resolve();
   private readonly retiring = new Set<Promise<void>>();
-  constructor(private readonly channel: LarkChannel, private readonly options: LarkEventsOptions = {}) {}
+
+  constructor(private readonly channel: LarkChannel, private readonly options: LarkEventsOptions = {}) {
+    if (this.options.botPeers) {
+      this.channel.setBotPeersProvider(this.options.botPeers);
+    }
+  }
+
   start(): void {
     if (this.unsubscribe) return;
     this.unsubscribe = this.channel.onSettingsChanged(() => this.configure());
     this.configure();
   }
+
   private configure(): void {
     const settings = this.channel.settings();
     const keys = settings.enabled ? settings.events ?? ['im.message.receive_v1'] : [];
-    const signature = JSON.stringify(keys);
+    const signature = JSON.stringify([settings.profile ?? '', keys]);
     if (signature === this.signature) return;
     this.signature = signature;
-    for (const consumer of this.consumers) this.stop(consumer);
-    this.consumers = keys.map(key => ({ key, status: 'connecting', attempts: 0, stopped: false }));
+    for (const entry of this.consumers) this.retire(entry);
+    if (!keys.some((k) => k.startsWith('im.'))) this.channel.setBotConflict(null);
+    this.consumers = keys.map((key) => this.createConsumer(key, settings.profile));
     this.publish();
-    for (const consumer of this.consumers) void this.connect(consumer);
+    for (const entry of this.consumers) entry.supervisor.start();
   }
+
+  private createConsumer(key: string, profile?: string): ConsumerEntry {
+    const identity: 'bot' | 'user' = key.startsWith('im.') ? 'bot' : 'user';
+    const leaseDir = this.options.leaseDir ?? defaultBotEventBusLeaseDir(this.options.env);
+    const entry: ConsumerEntry = {
+      key,
+      status: 'connecting',
+      supervisor: null as unknown as LarkEventConsumeSupervisor,
+    };
+    const supervisor = new LarkEventConsumeSupervisor({
+      executable: this.options.executable,
+      env: this.options.env,
+      eventKey: key,
+      identity,
+      profile,
+      schedule: this.options.schedule,
+      beforeConnect: async () => {
+        const loggedIn = await this.channel.ready();
+        if (!supervisor.isRunning()) return { proceed: false, retry: false };
+        if (identity === 'bot' && this.options.botPeers) {
+          let peers: LarkBotEventPeer[] = [];
+          try {
+            peers = await this.options.botPeers();
+          } catch {
+            peers = [];
+          }
+          if (!supervisor.isRunning()) return { proceed: false, retry: false };
+          const conflict = detectBotEventBusConflict({
+            selfOwner: 'workbench-lark-channel',
+            eventKey: key,
+            identity: 'bot',
+            profile: this.channel.settings().profile,
+            appId: this.channel.currentAppId(),
+            peers,
+          });
+          this.channel.setBotConflict(conflict);
+          if (conflict) {
+            return { proceed: false, status: 'busy-elsewhere' };
+          }
+        } else if (identity === 'bot') {
+          this.channel.setBotConflict(null);
+        }
+        if (!loggedIn) {
+          return { proceed: false, status: 'unavailable' };
+        }
+        return { proceed: true, botAppId: this.channel.currentAppId() };
+      },
+      ...(identity === 'bot'
+        ? {
+            lease: {
+              leaseDir,
+              ownerStack: 'workbench-daemon',
+              holderId: 'workbench-lark-channel',
+              onLeaseConflict: (outcome) => {
+                this.channel.setBotConflict(
+                  leaseBlockingOwnerToBotConflict(outcome.blocking_owner, key, 'workbench-lark-channel'),
+                );
+              },
+            },
+          }
+        : {}),
+      onStatusChange: (next) => {
+        entry.status = next;
+        this.publish();
+      },
+      onEvent: (value, { markLive, diagnoseErrorPayload }) => {
+        const signals = eventSignals(value, key, this.channel.settings());
+        // External message text must not be interpreted as a consumer diagnostic.
+        if (!signals.length) {
+          const err = object(value).error;
+          if (err) diagnoseErrorPayload(err);
+          return;
+        }
+        markLive();
+        this.processing = this.processing
+          .catch(() => undefined)
+          .then(async () => {
+            if (supervisor.isRunning()) await this.channel.receive(signals);
+          })
+          .catch(() => supervisor.reportError());
+      },
+    });
+    entry.supervisor = supervisor;
+    return entry;
+  }
+
   private publish(): void {
     const priority: LarkRealtimeStatus[] = ['busy-elsewhere', 'console-off', 'unavailable', 'error', 'connecting', 'live'];
-    this.channel.setRealtime(priority.find(s => this.consumers.some(c => c.status === s)) ?? 'off');
+    this.channel.setRealtime(priority.find((s) => this.consumers.some((c) => c.status === s)) ?? 'off');
   }
-  private set(consumer: Consumer, status: LarkRealtimeStatus): void {
-    if (consumer.stopped) return;
-    consumer.status = status;
-    this.publish();
-  }
-  private retry(consumer: Consumer): void {
-    if (consumer.stopped || consumer.cancelRetry) return;
-    const delay = consumer.status === 'busy-elsewhere' || consumer.status === 'console-off' ? 600_000
-      : consumer.status === 'unavailable' ? 300_000 : Math.min(300_000, 5000 * 2 ** Math.min(consumer.attempts++, 6));
-    const schedule = this.options.schedule ?? ((callback, ms) => { const timer = setTimeout(callback, ms); timer.unref(); return () => clearTimeout(timer); });
-    consumer.cancelRetry = schedule(() => { consumer.cancelRetry = undefined; void this.connect(consumer); }, delay);
-  }
-  private async connect(consumer: Consumer): Promise<void> {
-    if (consumer.stopped) return;
-    this.set(consumer, 'connecting');
-    if (!await this.channel.ready()) {
-      this.set(consumer, 'unavailable'); this.retry(consumer); return;
-    }
-    if (!consumer.stopped) this.launch(consumer, true);
-  }
-  private launch(consumer: Consumer, preflight: boolean): void {
-    const { executable, env } = larkProcess(this.options);
-    const identity = consumer.key.startsWith('im.') ? 'bot' : 'user';
-    const child = spawn(executable, ['event', 'consume', consumer.key, '--as', identity, ...(preflight ? ['--dry-run'] : [])],
-      { env, stdio: ['pipe', 'pipe', 'pipe'], ...(preflight ? { timeout: 20_000 } : {}) });
-    consumer.child = child;
-    let output = '', diagnostics = '', malformed = false;
-    let finish!: () => void;
-    consumer.closed = new Promise(resolve => { finish = resolve; });
-    const diagnose = (text: string) => {
-      if (/another event bus is already connected/i.test(text)) { this.set(consumer, 'busy-elsewhere'); child.kill('SIGTERM'); }
-      else if (/console_event_published[^\n]*(?:blocked|missing|not.ok)|event types not subscribed|subscribe.*event.*console/i.test(text)) this.set(consumer, 'console-off');
-      else if (/not logged in|credentials.*(?:missing|unavailable)|login required/i.test(text)) this.set(consumer, 'unavailable');
-      else if (!preflight && /\bready\b/i.test(text) && consumer.status === 'connecting') this.set(consumer, 'live');
-    };
-    child.stderr!.on('data', chunk => {
-      diagnostics = (diagnostics + String(chunk)).slice(-16_000); diagnose(diagnostics);
+
+  private retire(entry: ConsumerEntry): void {
+    const done = entry.supervisor.stop('off').finally(() => {
+      this.retiring.delete(done);
     });
-    if (preflight) child.stdout!.on('data', chunk => { output = (output + String(chunk)).slice(-128_000); diagnose(output); });
-    else {
-      const lines = createInterface({ input: child.stdout!, crlfDelay: Infinity });
-      lines.on('line', line => {
-        if (consumer.stopped) return;
-        if (!line.trimStart().startsWith('{')) { diagnose(line); return; }
-        let signals: LarkSignal[];
-        try {
-          const value = JSON.parse(line);
-          signals = eventSignals(value, consumer.key, this.channel.settings());
-          // External message text must not be interpreted as a consumer diagnostic.
-          if (!signals.length && value.error) diagnose(JSON.stringify(value.error));
-        } catch { malformed = true; this.set(consumer, 'error'); return; }
-        if (!signals.length) return;
-        this.set(consumer, 'live'); consumer.attempts = 0;
-        this.processing = this.processing.catch(() => undefined).then(async () => {
-          if (!consumer.stopped) await this.channel.receive(signals);
-        }).catch(() => this.set(consumer, 'error'));
-      });
-    }
-    child.on('error', error => this.set(consumer, (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unavailable' : 'error'));
-    child.on('close', code => {
-      consumer.child = undefined; finish();
-      if (consumer.stopped) return;
-      if (preflight && output.trimStart().startsWith('{')) {
-        try {
-          const decision = object(object(JSON.parse(output).data).decision);
-          const conditions = Array.isArray(decision.preconditions) ? decision.preconditions : [];
-          if (conditions.some(c => c.name === 'console_event_published' && c.status !== 'ok')) this.set(consumer, 'console-off');
-          else if (conditions.some(c => c.name === 'credentials_available' && c.status !== 'ok')) this.set(consumer, 'unavailable');
-          else if (code === 0 && decision.status === 'ready') { this.launch(consumer, false); return; }
-          else this.set(consumer, 'error');
-        } catch { this.set(consumer, 'error'); }
-      } else if (!['busy-elsewhere', 'console-off', 'unavailable'].includes(consumer.status)) this.set(consumer, 'error');
-      if (malformed && consumer.status === 'live') this.set(consumer, 'error');
-      this.retry(consumer);
-    });
+    this.retiring.add(done);
   }
-  private stop(consumer: Consumer): void {
-    consumer.stopped = true; consumer.cancelRetry?.(); consumer.cancelRetry = undefined;
-    if (consumer.child) {
-      const child = consumer.child;
-      child.kill('SIGTERM');
-      const timer = setTimeout(() => child.kill('SIGKILL'), 2000); timer.unref();
-      const closed = consumer.closed!.finally(() => { clearTimeout(timer); this.retiring.delete(closed); });
-      this.retiring.add(closed);
-    }
-  }
+
   async dispose(): Promise<void> {
-    this.unsubscribe?.(); this.unsubscribe = undefined; this.signature = '';
-    for (const consumer of this.consumers) this.stop(consumer);
-    this.consumers = []; this.publish();
+    this.unsubscribe?.();
+    this.unsubscribe = undefined;
+    this.signature = '';
+    for (const entry of this.consumers) this.retire(entry);
+    this.consumers = [];
+    this.channel.setBotConflict(null);
+    this.publish();
     await Promise.all([...this.retiring]);
     await this.processing;
   }

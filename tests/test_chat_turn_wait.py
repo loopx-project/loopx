@@ -71,7 +71,7 @@ def test_wait_for_turn_defaults_to_unbounded_wait_until_terminal(monkeypatch) ->
     completion.is_set.return_value = True
     runtime.turn_done_events[("session", "turn")] = completion  # type: ignore[assignment]
     monkeypatch.setattr(
-        "loopx.chat_runtime.time",
+        "loopx.chat.runtime.time",
         SimpleNamespace(monotonic=Mock(side_effect=[0.0, 3600.0, 7200.0]), sleep=Mock()),
     )
 

@@ -8,13 +8,18 @@ import { connectLarkBridge, type LarkBridgeConnection, type LarkBridgeSnapshot }
 import { getLoopxHostId } from '../loopx/host-url';
 import { IconCheck, IconChevron } from './icons';
 import { SettingsSection, usePageDraft } from './PageNavigation';
+import { notifyLoopDefaultsChanged } from '../loopx/launch';
+import { applyMachineNamespace } from '../loopx/manager';
+import type { PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
+import { loopAccessOptions, permissionLabel } from './HandoffPicker';
+import { Dialog } from './Dialog';
 import { Popover } from './Popover';
 
 type Option = { value: string; label: string; hint?: string; disabled?: boolean };
-function Field({ label, options, value, select, disabled, note }: {
-  label: string; options: Option[]; value: string; select: (next: string) => void; disabled?: boolean; note?: string;
+function Field({ label, options, value, select, disabled, note, displayValue }: {
+  label: string; options: Option[]; value: string; select: (next: string) => void; disabled?: boolean; note?: string; displayValue?: string;
 }) {
-  const display = options.find(item => item.value === value)?.label ?? value;
+  const display = displayValue ?? options.find(item => item.value === value)?.label ?? value;
   return <div className="bridge-model-field">
     <span>{label}</span>
     <Popover label={label} triggerLabel={label + ' · ' + display} triggerClassName="bridge-model-choice"
@@ -47,6 +52,48 @@ function policyLabel(value: string): string {
 }
 
 type HostProps = { token?: string; hostId: string | null };
+
+type Settings = Awaited<ReturnType<typeof readStewardModel>>;
+
+function LocalLoopDefault({ token, source, onSaved }: { token?: string; source: Settings; onSaved: (data: Settings) => void }) {
+  const current = source.loop;
+  const [next, setNext] = useState<PermissionMode>();
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  if (!current || getLoopxHostId()) return null;
+  const full = next === 'unrestricted_explicit';
+  const save = async () => {
+    if (!next || busy || getLoopxHostId()) return;
+    setBusy(true);
+    try {
+      const saved = await applyMachineNamespace(token, 'managed_loop', {
+        schema_version: 'managed_loop_defaults_v1', permission_mode: next, confirm_unrestricted: full, all_supported_executors: true,
+      }, AbortSignal.timeout(30_000), { hostId: null, revision: current.revision });
+      const observed = await readStewardModel(token, null);
+      if (!saved || observed.loop?.mode !== next || observed.loop.codexOnly || getLoopxHostId()) throw new Error();
+      onSaved(observed);
+      notifyLoopDefaultsChanged();
+      setNext(undefined);
+    } catch { setFailed(true); }
+    finally { setBusy(false); }
+  };
+  return <>
+    <Field label={t('loopx.switch.default')} note={current.codexOnly ? t('loopx.switch.codexOnly') : undefined} options={loopAccessOptions().map(value => ({ value, label: permissionLabel(value) }))}
+      displayValue={permissionLabel(current.mode)}
+      value={current.mode} disabled={busy} select={value => {
+        setFailed(false);
+        setNext(loopAccessOptions().find(item => item === value && (current.codexOnly || item !== current.mode)));
+      }} />
+    {next && <Dialog title={t('loopx.switch.default')} danger={full} confirmDisabled={busy || failed}
+      confirmLabel={t(full ? 'loopx.switch.allowFull' : 'loopx.switch.saveAccess')} cancelDisabled={busy}
+      onConfirm={save} onCancel={() => setNext(undefined)}>
+      <strong>{next === current.mode ? permissionLabel(next) : permissionLabel(current.mode) + ' → ' + permissionLabel(next)}</strong>
+      <p>{t('loopx.switch.newOnly')}</p>
+      {full && <p>{t('loopx.switch.fullNote')}</p>}
+      {failed && <p role="alert">{t('loopx.switch.changed')}</p>}
+    </Dialog>}
+  </>;
+}
 
 export function StewardSettings({ token, hostId, onNavigate }: HostProps & { onNavigate: (path: string) => void }) {
   return <SettingsSection title={t('loopx.steward')}>
@@ -120,7 +167,7 @@ export function ExecutorModelEditor(props: EditorProps) {
       return () => controller.abort();
     }
     Promise.all([
-      bridgeExecutorOptions(token, hostId, signal),
+      bridgeExecutorOptions(token, hostId, signal, true),
       readStewardModel(token, hostId, signal),
     ]).then(([options, settings]) => {
       if (signal.aborted) return;
@@ -230,6 +277,8 @@ export function ExecutorModelEditor(props: EditorProps) {
     </details>}
     <p className="loopx-notify-note">{project ? t('loopx.bridge.modelProject')
       : policyEditable ? t('loopx.bridge.modelSharedPolicy', policyLabel(policy)) : t('loopx.bridge.modelShared')}</p>
+    {!project && !hostId && source && !changed && !saving &&
+      <LocalLoopDefault token={token} source={source} onSaved={setSource} />}
     {error && <p role="alert" className="personal-warning">{error}</p>}
     {saved && !changed && !error && <p className="bridge-model-saved" role="status">{t('loopx.bridge.modelSaved', saved)}</p>}
     {(project || changed || error || saving) && <div className="settings-actions-inline">

@@ -1,4 +1,6 @@
 """Conditional first wake through the native-turn transport and real Session store."""
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -66,11 +68,14 @@ def test_first_wake_does_not_overwrite_a_newer_pause(steward, tmp_path, monkeypa
 
 def native_post(controller, sid, agent):
     handler = ChatQueueRequestMixin()
-    handler.server = SimpleNamespace(runtime_controller=controller)
+    handler.server = SimpleNamespace(runtime_controller=controller, chat_store=controller.store)
+    handler._local_image_controller = lambda: controller
+    handler._session_context = lambda row: {
+        "project": Path(row["managed_workspace_path"]), "objective": "Inspect readiness"}
 
     def post(**fields):
         responses = []
-        handler._read_json = lambda: {"agent_id": agent, **fields}
+        handler._read_json = lambda **_kw: {"agent_id": agent, **fields}
         handler._send_json = lambda value, status=200: responses.append((status, value))
         handler._send_error = lambda message, status, **kw: responses.append((status, message))
         handler._managed_native_turn(sid, execute=True)
@@ -142,3 +147,104 @@ def test_first_manual_turn_preserves_a_pause_during_admission(steward, tmp_path,
         assert status == 202 and raced["created"] is False
         assert raced["turn"]["turn_id"] == accepted["turn"]["turn_id"]
     assert capture.read_bytes() == after
+
+
+@pytest.mark.parametrize(("mode", "expected"), [
+    ("workspace_write", "workspaceWrite"), ("unrestricted_explicit", "dangerFullAccess"),
+    ("read_only", None),
+])
+def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
+    steward, tmp_path, monkeypatch, mode, expected,
+):
+    store, runtime, *_ = steward
+    _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
+    sid = session["session_id"]
+    from loopx.capabilities.native_chat import codex_adapter
+    fake = Path(runtime.codex_bin)
+    fake.write_text(fake.read_text().replace('    elif method == "turn/start":',
+        '    elif method == "config/read":\n        result = {"config": {}}\n    elif method == "turn/start":'))
+    monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
+    store.handoff_managed_session(store.load_session(sid), {"managed_permission_mode": mode}, before_publish=lambda: None)
+    post = native_post(runtime, sid, actor["agent_id"])
+    params = dict(operation_id="same-instruction", if_executor_id="codex", if_permission_mode=mode,
+                  goal_instance_id=session.get("goal_instance_id"), message="Describe the current change.")
+    from loopx.capabilities.native_chat.steward_commands import native_agent_todos
+    before = native_agent_todos(runtime, actor)
+    assert before
+    start = capture.stat().st_size
+    if expected is None:
+        assert post(**params)[0] == 409
+        assert store.turn_for_client(sid, "managed.input.same-instruction") is None
+        assert native_agent_todos(runtime, actor) == before
+        return
+    for change in ({"todo_id": "other"}, {"if_executor_id": "other"}, {"goal_instance_id": "stale"},
+                   {"if_permission_mode": "workspace_write" if mode != "workspace_write" else "unrestricted_explicit"}):
+        assert post(**{**params, **change})[0] == 409
+    status, receipt = post(**params)
+    assert status == 202 and receipt["created"] and receipt["session_id"] == sid
+    turn = store.load_turn(sid, receipt["turn_id"])
+    assert turn["loopx_request"]["todo_id"] is None
+    done = finish(runtime, turn)
+    assert done["status"] == "completed", done.get("error")
+    status, replay = post(**params)
+    assert status == 202 and not replay["created"] and replay["turn_id"] == turn["turn_id"]
+    calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
+    starts = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert len(starts) == 1 and starts[0]["sandboxPolicy"]["type"] == expected
+    assert starts[0]["input"][0]["text"] == params["message"]
+    assert native_agent_todos(runtime, actor) == before
+    assert post(**{**params, "message": "A different request."})[0] == 409
+
+
+def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path, monkeypatch):
+    from tests.capabilities.test_managed_executor_handoff import _source
+    store, runtime, *_ = steward
+    sid, client, transfer, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert transfer()[0] == 200
+    row = store.load_session(sid)
+    post = native_post(runtime, sid, row["managed_agent_id"])
+    client.responses[:] = ["Verified the original workspace."]
+    params = dict(operation_id="handoff-input", if_permission_mode="unrestricted_explicit",
+                  goal_instance_id=row.get("goal_instance_id"), message="Check the workspace.")
+    assert post(if_executor_id="codex", **params)[0] == 409
+    status, receipt = post(if_executor_id="agy-cli", **params)
+    assert status == 202, receipt
+    result = finish(runtime, store.load_turn(sid, receipt["turn_id"]))
+    assert result["status"] == "completed", result.get("error")
+    assert len(client.prompts) == 1 and params["message"] in client.prompts[0]["input"]
+    assert store.load_session(sid)["upstream_thread_id"] == row["upstream_thread_id"]
+
+
+def test_queued_instructions_keep_the_linked_checkout_and_order(steward, tmp_path, monkeypatch):
+    from tests.capabilities.test_managed_executor_handoff import _source
+    from loopx.capabilities.native_chat.steward_commands import native_agent_todos
+
+    store, runtime, _, _, _, capture, _ = steward
+    sid, _, _, service, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    current = store.load_session(sid)
+    agent = current["managed_agent_id"]
+    checkout = current["managed_worktree"]
+    assert checkout != current["managed_workspace_path"]
+    post = native_post(runtime, sid, agent)
+    actor = service._request(sid, agent, "reference")["actor"]
+    initial = native_agent_todos(runtime, actor)
+    start = capture.stat().st_size
+    with monkeypatch.context() as held:
+        # Persist both inputs before the worker starts, as on a busy receiver.
+        held.setattr(runtime, "resume_session_queue", lambda **_kw: None)
+        receipts = []
+        for number in ("first", "second"):
+            status, receipt = post(message=number, operation_id=number, if_executor_id="codex",
+                if_permission_mode="workspace_write", goal_instance_id=current.get("goal_instance_id"))
+            assert status == 202 and receipt["status"] == "queued"
+            receipts.append(receipt)
+    assert len(store.queued_turns(sid)) == 2
+    runtime.resume_session_queue(session_id=sid, work_dir=Path(current["managed_workspace_path"]), objective="Review")
+    for receipt in receipts:
+        result = finish(runtime, store.load_turn(sid, receipt["turn_id"]))
+        assert result["status"] == "completed", result.get("error")
+    calls = [json.loads(line) for line in capture.read_bytes()[start:].splitlines()]
+    turns = [call["params"] for call in calls if call["method"] == "turn/start"]
+    assert [turn["input"][0]["text"] for turn in turns] == ["first", "second"]
+    assert all(turn["sandboxPolicy"]["writableRoots"] == [checkout] for turn in turns)
+    assert native_agent_todos(runtime, actor) == initial

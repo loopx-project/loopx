@@ -402,6 +402,8 @@ def assert_cli_events(root: Path, provider: str) -> None:
         "--format",
         "json",
         "refresh-state",
+        "--delivery-workspace-path",
+        str(project),
         "--goal-id",
         cli_goal_id,
         "--classification",

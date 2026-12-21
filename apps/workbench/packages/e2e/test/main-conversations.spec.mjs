@@ -869,14 +869,24 @@ test('a single loop message becomes an unsent quote for the same Goal, with regi
   assert.equal(fakeCore.state.stewardTurns.length, prior);
 });
 
+// These scenarios open an existing Goal in the steward, independently of executor launch.
+function existingTeamGoal(title) {
+  const goalId = 'goal-team-' + ++fakeCore.state.seq;
+  const goal = {
+    goalId, title, objective: title, status: 'running', workspace: daemon.workdir,
+    agentId: 'codex-cli', updatedAt: new Date().toISOString(), todos: {user: [], agent: []},
+  };
+  fakeCore.state.goals.set(goalId, goal);
+  return goal;
+}
+
 test('a receipt can request evidence from one member without losing the ordinary draft or accepting the Goal', async t => {
   const page = await browser.newPage({viewport: {width: 390, height: 844}});
   t.after(() => page.close());
-  const scope = await launch('结算页发布检查');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('结算页发布检查');
   goal.members = ['desktop', 'mobile'];
   const report = (agent_id, purpose) => ({
-    schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId, agent_id,
+    schema_version: 'collaboration_request_readback_v0', goal_id: goal.goalId, agent_id,
     request_id: 'preview-' + agent_id, request_revision: 2, read_status: 'supplied', decision: 'adopt',
     brief: {purpose}, returns: [{phase: 'conclusion', request_revision: 2, status: 'delivered'}],
   });
@@ -891,19 +901,27 @@ test('a receipt can request evidence from one member without losing the ordinary
   ]}];
   const prior = fakeCore.state.stewardTurns.length;
   await openUi(page, daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   const rows = page.locator('.steward-delegations li');
   await rows.nth(2).waitFor({timeout: 12_000});
   const input = page.locator('.steward-composer textarea');
   const ask = rows.nth(1).getByRole('button', {name: /mobile/});
   const original = '@desktop 请整理报告';
   await input.fill(original);
+  const preview = page.locator('.steward-composer .steward-image-thumb');
+  await page.locator('.steward-composer input[accept="image/*"]').setInputFiles({
+    name: 'ordinary.png', mimeType: 'image/png',
+    buffer: await page.screenshot({clip: {x: 0, y: 0, width: 16, height: 16}}),
+  });
+  await preview.waitFor();
   assert.equal(await rows.nth(2).getByRole('button').count(), 0);
   assert.equal(await ask.count(), 1);
   await ask.click();
+  assert.equal(await preview.count(), 0);
   assert.equal(await input.evaluate(el => document.activeElement === el), true);
   await input.press('Escape');
   assert.equal(await input.inputValue(), original);
+  assert.equal(await preview.count(), 1);
   await ask.click();
   await input.fill('> 抄送 @desktop');
   const send = page.locator('.steward-composer .send-btn');
@@ -913,7 +931,9 @@ test('a receipt can request evidence from one member without losing the ordinary
   await input.fill('只补一张提交后的截图。');
   const attempts = [];
   const intercept = async route => {
-    attempts.push(route.request().postDataJSON().client_turn_id);
+    const posted = route.request().postDataJSON();
+    assert.equal(posted.attachments?.length ?? 0, 0);
+    attempts.push(posted.client_turn_id);
     if (attempts.length === 1) return route.fulfill({status: 503, json: {error: 'unavailable'}});
     return route.continue();
   };
@@ -924,6 +944,7 @@ test('a receipt can request evidence from one member without losing the ordinary
   assert.equal(await input.inputValue(), '只补一张提交后的截图。');
   await send.click();
   await until(() => input.inputValue(), text => text === original);
+  assert.equal(await preview.count(), 1);
   await page.unroute(turns, intercept);
   page.off('request', watch);
   assert.ok(attempts[0]);
@@ -931,27 +952,26 @@ test('a receipt can request evidence from one member without losing the ordinary
   assert.deepEqual(writes, []);
   assert.equal(fakeCore.state.stewardTurns.length, prior + 1);
   const sent = fakeCore.state.stewardTurns.at(-1);
-  assert.equal(sent.goalId, scope.goalId);
+  assert.equal(sent.goalId, goal.goalId);
   assert.match(sent.message, /手机端提交结果/);
   assert.match(sent.message, /preview-mobile · r2/);
   assert.match(sent.message, /@mobile .*只补一张提交后的截图/);
   assert.ok(!sent.message.includes('@desktop'));
-  assert.deepEqual(await tasks(scope), []);
+  assert.deepEqual(await tasks(goal), []);
 });
 
 test('a revised request arriving during editing cannot receive the old evidence draft', async t => {
   const page = await browser.newPage({viewport: {width: 390, height: 844}});
   t.after(() => page.close());
-  const scope = await launch('手机预览复查');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('手机预览复查');
   goal.members = ['mobile'];
-  const request = {schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId,
+  const request = {schema_version: 'collaboration_request_readback_v0', goal_id: goal.goalId,
     agent_id: 'mobile', request_id: 'preview', request_revision: 1, decision: 'adopt',
     brief: {purpose: '提交结果'}, returns: [{phase: 'conclusion', status: 'delivered', request_revision: 1}]};
   goal.messages = [{role: 'agent', message_id: 'preview', text: '已回报', collaborations: [request]}];
   const prior = fakeCore.state.stewardTurns.length;
   await openUi(page, daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   const input = page.locator('.steward-composer textarea');
   await input.fill('继续汇总。');
   await page.locator('.steward-delegations button').click();
@@ -972,12 +992,11 @@ test('a revised request arriving during editing cannot receive the old evidence 
 test('the Goal team drafts parallel assignments then hands selected references to an independent reviewer', async t => {
   const page = await browser.newPage({viewport: {width: 1380, height: 864}});
   t.after(() => page.close());
-  const scope = await launch('检查两个端的优惠');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('检查两个端的优惠');
   goal.members = ['desktop', 'mobile', 'review'];
   const prior = fakeCore.state.stewardTurns.length;
   await openUi(page, daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   const team = page.getByRole('button', {name: /团队协作/});
   const input = page.locator('.steward-composer textarea');
   const send = page.locator('.steward-composer .send-btn');
@@ -999,7 +1018,7 @@ test('the Goal team drafts parallel assignments then hands selected references t
   await send.click();
   await until(() => input.inputValue(), value => value === normal);
   const first = fakeCore.state.stewardTurns.at(-1);
-  assert.equal(first.goalId, scope.goalId);
+  assert.equal(first.goalId, goal.goalId);
   assert.match(first.message, /^@desktop 桌面满减金额\n@mobile 手机实付金额/);
   assert.ok(!first.message.includes('@review'));
   // The second member has only been notified. A later report arrives on the original request.
@@ -1025,7 +1044,7 @@ test('the Goal team drafts parallel assignments then hands selected references t
   await send.click();
   await until(() => input.inputValue(), value => value === normal);
   const review = fakeCore.state.stewardTurns.at(-1);
-  assert.equal(review.goalId, scope.goalId);
+  assert.equal(review.goalId, goal.goalId);
   assert.match(review.message, /request-0 · r1[\s\S]*request-1 · r1[\s\S]*@review 核对两个端的价差/);
   assert.deepEqual(review.message.match(/@\w+/g), ['@review']);
   assert.equal(fakeCore.state.stewardTurns.length, prior + 2);
@@ -1034,12 +1053,11 @@ test('the Goal team drafts parallel assignments then hands selected references t
 test('review uses only matching visible returns and opt-in excerpts, and keeps blocked work separate', async t => {
   const page = await browser.newPage({viewport: {width: 390, height: 844}});
   t.after(() => page.close());
-  const scope = await launch('复核实付金额');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('复核实付金额');
   goal.members = ['mobile', 'qa', 'review'];
   const key = 'conclusion-02';
   const result = {phase: 'conclusion', request_revision: 2, status: 'delivered', result_key: key};
-  const receipt = {schema_version: 'collaboration_request_readback_v0', goal_id: scope.goalId,
+  const receipt = {schema_version: 'collaboration_request_readback_v0', goal_id: goal.goalId,
     request_id: 'discount', agent_id: 'mobile', request_revision: 2, decision: 'adopt',
     brief: {purpose: '手机端金额'}, returns: [result]};
   const handoff = 'handoff.' + createHash('sha256').update('["discount", "conclusion-02"]').digest('hex');
@@ -1052,7 +1070,7 @@ test('review uses only matching visible returns and opt-in excerpts, and keeps b
     {role: 'agent', message_id: 'unrelated', text: '无关消息', return_delivery: delivery},
   ];
   await openUi(page,daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   await page.getByRole('button', {name: /团队协作/}).click();
   const board = page.locator('.gt-board');
   assert.equal(await board.locator('.gt-node').count(), 2);
@@ -1068,7 +1086,7 @@ test('review uses only matching visible returns and opt-in excerpts, and keeps b
   await excerpts.click();
   await board.locator('.gt-review .gt-primary').click();
   await page.locator('.steward-composer .send-btn').click();
-  await until(async () => fakeCore.state.stewardTurns.at(-1), row => row?.goalId === scope.goalId);
+  await until(async () => fakeCore.state.stewardTurns.at(-1), row => row?.goalId === goal.goalId);
   const body = fakeCore.state.stewardTurns.at(-1).message;
   assert.match(body, /实付 119 元/);
   assert.doesNotMatch(body, /无关消息|另一目标|@qa/);
@@ -1078,11 +1096,10 @@ test('review uses only matching visible returns and opt-in excerpts, and keeps b
 test('the Goal lead confirms bindings, retries a lost launch and reads a member without sending a chat turn', async t => {
   const page = await browser.newPage({viewport: {width: 1280, height: 840}});
   t.after(() => page.close());
-  const scope = await launch('两端结算一致性验收');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('两端结算一致性验收');
   goal.members = ['lead', 'desktop', 'mobile', 'review', 'repair', 'regression'];
   const prior = fakeCore.state.stewardTurns.length;
-  const session = 'coord-' + scope.goalId;
+  const session = 'coord-' + goal.goalId;
   const snapshot = {
     ok: true, session_id: session, enabled: false, paused: false, conversation_busy: false,
     recovery_required: false, registered_agents: goal.members, native: {status: 'absent'},
@@ -1115,7 +1132,7 @@ test('the Goal lead confirms bindings, retries a lost launch and reads a member 
     return route.fulfill({json: snapshot});
   });
   await openUi(page, daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   const button = name => page.getByRole('button', {name, exact: true});
   await page.getByRole('button', {name: /团队协作/}).click();
   await button('管家带队').click();
@@ -1152,10 +1169,9 @@ test('the Goal lead confirms bindings, retries a lost launch and reads a member 
 test('the steward compares checked deliveries, scopes follow-ups and quotes only selected differences', async t => {
   const page = await browser.newPage({viewport: {width: 1280, height: 844}});
   t.after(() => page.close());
-  const scope = await launch('两端结算一致性验收');
-  const goal = fakeCore.state.goals.get(scope.goalId);
+  const goal = existingTeamGoal('两端结算一致性验收');
   goal.members = ['lead', 'desktop', 'mobile', 'review'];
-  const session = 'coord-' + scope.goalId;
+  const session = 'coord-' + goal.goalId;
   const rows = ['desktop', 'mobile', 'review', 'review'].map((agent_id, i) => ({
     agent_id, operation_id: agent_id + '-' + (i + 1), status: i === 2 ? 'rejected' : 'accepted',
   }));
@@ -1185,7 +1201,7 @@ test('the steward compares checked deliveries, scopes follow-ups and quotes only
     return route.fulfill({json: {ok: true, ...row, agent_id: mismatched ? 'unrelated' : row.agent_id, artifacts}});
   });
   await openUi(page, daemon);
-  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(scope.goalId) + '/steward');
+  await page.goto(daemon.base + '/#/goals/' + encodeURIComponent(goal.goalId) + '/steward');
   const button = name => page.getByRole('button', {name, exact: true});
   const composer = page.locator('.steward-composer textarea');
   await composer.fill('请重点核对金额');
@@ -1235,7 +1251,7 @@ test('the steward compares checked deliveries, scopes follow-ups and quotes only
 test('squad templates carry reviewed methods into a new Goal only after checking its own roster', async t => {
   const page = await browser.newPage({viewport: {width: 1376, height: 924}});
   t.after(() => page.close());
-  const goals = await Promise.all([launch('春季运费核验'), launch('年末运费核验')]);
+  const goals = [existingTeamGoal('春季运费核验'), existingTeamGoal('年末运费核验')];
   const roster = ['lead','edge','split'];
   const members = roster.slice(1).map(id => ({id, agent_id: id, todo_id: 'test-' + id}));
   const saved = [];
@@ -1244,7 +1260,7 @@ test('squad templates carry reviewed methods into a new Goal only after checking
   let shortRoster = true;
   let changed = false;
   for (const [i, scope] of goals.entries()) {
-    fakeCore.state.goals.get(scope.goalId).members = roster;
+    scope.members = roster;
     const session = 'coord-' + scope.goalId;
     const snapshot = {
       ok: true, session_id: session, enabled: !i, paused: false, conversation_busy: false,
@@ -1370,9 +1386,9 @@ test('squad templates carry reviewed methods into a new Goal only after checking
 test('squad performance loads only on demand and compares matched runs without launching work', async t => {
   const page = await browser.newPage({viewport:{width:1376,height:924}});
   t.after(() => page.close());
-  const scope = await launch('发布前回归核验');
+  const scope = existingTeamGoal('发布前回归核验');
   const members = ['lead','edge','split'];
-  fakeCore.state.goals.get(scope.goalId).members = members;
+  scope.members = members;
   const session_id = 'coord-' + scope.goalId;
   const name = '回归核验组';
   const sample = (index, learned, covered) => ({
@@ -1471,9 +1487,9 @@ test('squad performance loads only on demand and compares matched runs without l
 test('artifact lineage previews the exact downstream branch and rechecks only a confirmed assignment', async t => {
   const page = await browser.newPage({viewport:{width:1376,height:924}});
   t.after(() => page.close());
-  const scope = await launch('结算页 · 发布前核验');
+  const scope = existingTeamGoal('结算页 · 发布前核验');
   const roster = ['lead','build','qa','signoff','policy','fix'];
-  fakeCore.state.goals.get(scope.goalId).members = roster;
+  scope.members = roster;
   const session_id = 'coord-' + scope.goalId;
   const deliveries = [
     ['build','checkout-v1.mjs'], ['qa','regression-v1.json'], ['signoff','release-v1.json'],
