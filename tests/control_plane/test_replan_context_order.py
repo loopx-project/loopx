@@ -373,3 +373,74 @@ def test_carrier_metadata_preserves_unconditional_stride_and_rejects_non_boolean
         with pytest.raises(ValueError, match="boolean or unknown"):
             project_replan_context(goal_id="evidence-goal", agent_id="agent-a", runs=rows,
                 history_newest_first=invalid)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_repeat_retention_needs_review_of_subsequent_work(typed):
+    from loopx.control_plane.work_items.progress_observation import (
+        build_replan_action_packet, semantic_delta_from_writeback,
+    )
+
+    _, prior, work = _rows()
+    if not typed:
+        work.pop("progress_observation")
+    prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
+    prior_vision = prior["agent_vision"]
+    prior_vision["path_delta"]["outcome"] = "continue"
+    prior_vision["todo_delta"] = ["retain:todo-a"]
+    prior_vision["vision_patch"] = {"acceptance_summary": "Verify the remaining inputs."}
+    obligation = {"obligation_id": "replan-1111111111111111", "agent_id": "agent-a",
+                  "triggers": [{"kind": "periodic_review_due"}]}
+    history = [work, prior]
+    obligation["replan_context"] = context = build_replan_context(
+        obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
+    )
+    packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+    assert packet["writeback_contract"]["repeat_retention"]["todo_ids"] == ["todo-a"]
+    choice = packet["writeback_contract"]["periodic_review"]
+    proposal = {**prior_vision, "state": "active",
+        "vision_patch": {**prior_vision["vision_patch"], "last_patch_summary": "Batch two."},
+        "path_delta": {**prior_vision["path_delta"], "evidence_refs": ["artifact:batch-two"]},
+        "periodic_review": {**{k: v for k, v in choice.items() if k != "options"}, "review": False}}
+
+    def qualify():
+        return semantic_delta_from_writeback(
+            obligation=obligation, history_runs=history, agent_vision=proposal,
+            bound_work_todo_id="todo-a", runnable_bound_todo_id="todo-a", open_runnable_advancement_count=1,
+            progress_observation={"schema_version": "typed_progress_observation_v0", "work_item_id": "todo-a",
+                "surface_id": "surface-two", "result_class": "advanced", "evidence_ids": ["artifact:batch-two"]},
+        )
+
+    refused = qualify()
+    assert "new_surface" in refused["outcomes"]
+    assert not refused["accepted"] and refused["reason_code"] == "periodic_retention_requires_review"
+    proposal["periodic_review"]["review"] = True
+    proposal["stride_decision"] = stride = packet["stride_control"]["minimal_example"]
+    assert not qualify()["accepted"]
+    follow = context["decision_followthrough"]
+    evidence = follow["observations"] if typed else follow["ordinary_work"]["evidence"]
+    stride["previous_review"]["evidence_refs"] = [evidence[0]["evidence_ref"]]
+    assert qualify()["accepted"]
+    # Replay the first post-decision result even after newer work pushes it off the display.
+    first_ref = evidence[0]["evidence_ref"]
+    for index in range(8):
+        result, _ = _settled_pair(turn_instance_id=f"probe-{index}")
+        result["health_check"] = f"Evaluate input {index}."
+        if typed:
+            result["progress_observation"]["surface_id"] = f"surface-new-{index}"
+        else:
+            result.pop("progress_observation")
+        history.insert(0, result)
+    obligation["replan_context"] = context = build_replan_context(
+        obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
+    )
+    follow = context["decision_followthrough"]
+    visible = follow["observations"] if typed else follow["ordinary_work"]["evidence"]
+    assert first_ref not in {item["evidence_ref"] for item in visible}
+    proposal["periodic_review"]["reference_context_id"] = stride["reference_context_id"] = context["context_id"]
+    assert qualify()["accepted"]
+    stride["previous_review"]["evidence_refs"] = ["artifact:batch-two"]
+    assert not qualify()["accepted"]
+    stride["previous_review"]["evidence_refs"] = []
+    proposal["path_delta"]["outcome"] = "replan"
+    assert qualify()["accepted"]
