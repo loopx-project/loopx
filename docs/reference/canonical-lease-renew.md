@@ -449,8 +449,8 @@ check also protects the legacy path; release at that generation remains legal.
 As the current owner, run `handoff inspect --draft` for one task. The draft
 contains local note text. Keep it private. Inspect does not write or acquire
 execution. For a hard lease, use the current proof in its original worktree.
-If execution has ended, obtain a new authorized execution first. Review again
-with that proof. Never borrow a running session's lease.
+If execution has ended, use the explicit idle flow below or obtain new
+execution and review again with that proof. Never borrow a running session's lease.
 
 ```bash
 task=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
@@ -481,8 +481,35 @@ keeps its explicit replacement behavior.
 下一步和产物。草稿只读，取消时直接丢弃。普通备注逐字保留，缺失时需明确提供
 `work_summary`。空白、超长、以左花括号开头或与输入冲突的备注需人工复核。
 两步使用同一份补充文件，未提供尝试记录时失败次数未知。确认准备只保存记录。
-硬租约已释放时须另获执行权并重新预览。保存后查验，转交前另行复核和确认。
+硬租约已释放时可走下面的空闲流程，也可另获执行权再预览。保存后另行确认转交。
 省略草稿编号的原有准备命令仍可替换备注。
+
+### Prepare one idle task
+
+For an open hard-lease task still assigned to you, use the original workspace.
+Omit lease proof and the receiver. Inspect checks whether a new execution is
+possible. Closing the preview leaves the task untouched.
+
+```bash
+idle=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
+      --workspace . --idle --from-context context.json)
+loopx --registry registry.json handoff inspect --format json "${idle[@]}" --draft
+# Review draft.context privately. Use draft.id and provider_revision from this inspection.
+loopx --registry registry.json handoff prepare --format json "${idle[@]}" \
+  --draft-id "$draft_id" --expected-revision "$revision" --operation-id save-once
+```
+
+Confirmation authorizes a fresh execution for that note only. One commit
+saves the note and records the new execution as released. An active execution
+blocks this path even when you hold it. If the response is lost, retry the
+identical request. Check `note_readback_verified`. Inspect again without
+`--idle` before choosing a receiver or authorizing a transfer. Registry and
+file checks are observations outside the provider transaction.
+
+任务仍归自己、处于开放状态且无人执行时，可在原工作区加 `--idle` 预览。
+不传执行凭据和接收人。明确确认后，系统只为保存说明申请一次新执行权，
+在同一笔提交中保存并释放。已有执行时不能借用。响应丢失用原参数重试，
+核对保存结果后去掉 `--idle`，重新查看，再单独确认转交。
 
 ### Transfer one prepared task between turns
 
