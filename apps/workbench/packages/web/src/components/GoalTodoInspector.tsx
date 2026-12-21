@@ -1,3 +1,4 @@
+import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { IconChevron } from './icons';
@@ -584,6 +585,10 @@ export function GoalTodoInspector({
             {detail.updatedAt ? <div><dt>{t('loopx.tasks.updated')}</dt><dd>{detail.updatedAt}</dd></div> : null}
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
+
+          {!readOnly && !pending && token && hasExplicitRegisteredAgents && detail.goalId === goalId &&
+            <TaskHandoffReview detail={detail} agents={availableAgents} token={token}
+              onRefresh={() => setReloadNonce(n => n + 1)} />}
 
           {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
             <section className="goal-todo-inspector-section" data-inspector-section="monitor">

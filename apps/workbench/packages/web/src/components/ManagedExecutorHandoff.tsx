@@ -18,9 +18,12 @@ function summaryLabel({ count, note, failures }: TaskSummary) {
   if (!count) return t('loopx.handoff.noClaims');
   const claims = t('loopx.handoff.claims', count);
   if (count !== 1) return claims;
-  const history = note === 'stale' ? t('loopx.handoff.staleNote') : note === 'missing' ? t('loopx.handoff.missingNote')
+  return claims + ' · ' + handoffHistory({ note, failures });
+}
+
+export function handoffHistory({ note, failures }: Pick<TaskSummary, 'note' | 'failures'>) {
+  return note === 'stale' ? t('loopx.handoff.staleNote') : note === 'missing' ? t('loopx.handoff.missingNote')
     : failures == null ? t('loopx.handoff.unrecorded') : t('loopx.handoff.attempts', failures);
-  return claims + ' · ' + history;
 }
 
 export function HandoffTasks({ token, source }: { token: string; source: HandoffTaskSource }) {
