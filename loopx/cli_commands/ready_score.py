@@ -1,19 +1,63 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..control_plane.quota.error_codes import QuotaIdentityPreconditionError
-from ..doctor import collect_doctor
-from ..quota import build_quota_should_run
-from ..ready_score import (
-    build_ready_score_report,
-    render_ready_score_markdown,
-    select_ready_score_goal_id,
-)
-from ..status import collect_status
+if TYPE_CHECKING:
+    from ..control_plane.coordination.local_authority import (
+        LocalCoordinationAuthorityUnavailable,
+    )
+    from ..control_plane.quota.error_codes import QuotaIdentityPreconditionError
+    from ..doctor import collect_doctor
+    from ..quota import build_quota_should_run
+    from ..ready_score import (
+        build_ready_score_report,
+        render_ready_score_markdown,
+        select_ready_score_goal_id,
+    )
+    from ..status import collect_status
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "QuotaIdentityPreconditionError": (
+        "..control_plane.quota.error_codes",
+        "QuotaIdentityPreconditionError",
+    ),
+    "collect_doctor": ("..doctor", "collect_doctor"),
+    "build_quota_should_run": ("..quota", "build_quota_should_run"),
+    "build_ready_score_report": ("..ready_score", "build_ready_score_report"),
+    "render_ready_score_markdown": ("..ready_score", "render_ready_score_markdown"),
+    "select_ready_score_goal_id": ("..ready_score", "select_ready_score_goal_id"),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def _ensure_runtime_imports() -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name, (module_name, attr_name) in _LAZY_EXPORTS.items():
+        if name in module_globals:
+            continue
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name, __package__), attr_name)
+        globals().setdefault(name, value)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 PrintPayload = Callable[
@@ -55,6 +99,7 @@ def handle_ready_score_command(
 ) -> int | None:
     if args.command != "ready-score":
         return None
+    _ensure_runtime_imports()
     doctor_payload = collect_doctor()
     limit = max(0, args.limit)
     # Readiness gaps that `status` and `quota should-run` report as typed failures

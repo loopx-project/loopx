@@ -2,62 +2,195 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..capabilities.pr_review_queue import (
-    DEFAULT_REVIEW_PRIORITY,
-    build_pull_request_review_queue_observation,
-    normalize_fresh_audit_exact_heads,
-    resolve_private_verify_tree_mount,
-)
-from ..capabilities.machine_configuration.builtins import (
-    build_builtin_machine_configuration_registry,
-)
-from ..capabilities.machine_configuration.store import read_machine_configuration
-from ..capabilities.pr_review_queue.model_coverage import current_review_model_family
-from ..capabilities.pr_review_queue.result_check import check_review_result
-from ..capabilities.pr_review_queue.readiness_observation import (
-    observation_key,
-    read_readiness_observations,
-    record_readiness_observation,
-)
-from ..capabilities.pr_review_queue.core import repositories_match_scope
-from ..capabilities.pr_review_queue.github_source import (
-    scan_github_pull_request_targets,
-)
-from ..capabilities.pr_review_queue.multirepo_scan import (
-    _IncompleteMultiRepoReadinessError,
-    _IncompleteMultiRepoTargetScanError,
-    resolve_multirepo_readiness_target,
-    scan_multirepo_pull_requests,
-)
-from ..file_lock import exclusive_file_lock
-from ..codex_app_thread_activity import current_codex_execution_identity
-from ..control_plane.projects.registry_codec import load_registry
-from ..pr_review import (
-    build_pr_review_packet,
-    load_pr_fixture,
-    normalize_pr_state_filter,
-    render_pr_review_markdown,
-    resolve_current_github_login,
-    resolve_current_github_repository,
-    scan_github_pull_requests,
-)
-from ..pr_review_merge_readiness import (
-    build_pr_merge_readiness_packet,
-    fetch_github_pull_request,
-    fetch_github_review_thread_summary,
-)
-from ..registry import atomic_write_json, find_registry_goal
-from ..capabilities.pr_review_queue.goal_configuration import resolve_configuration
-from ..capabilities.pr_review_queue.order import configuration as order_configuration
-from ..thread_agent_binding import resolve_thread_agent_binding
-from ._host_thread import ambient_host_thread_id
+if TYPE_CHECKING:
+    from ..capabilities.machine_configuration.builtins import (
+        build_builtin_machine_configuration_registry,
+    )
+    from ..capabilities.machine_configuration.store import read_machine_configuration
+    from ..capabilities.pr_review_queue import (
+        DEFAULT_REVIEW_PRIORITY,
+        build_pull_request_review_queue_observation,
+        normalize_fresh_audit_exact_heads,
+        resolve_private_verify_tree_mount,
+    )
+    from ..capabilities.pr_review_queue.core import repositories_match_scope
+    from ..capabilities.pr_review_queue.github_source import (
+        scan_github_pull_request_targets,
+    )
+    from ..capabilities.pr_review_queue.goal_configuration import resolve_configuration
+    from ..capabilities.pr_review_queue.model_coverage import current_review_model_family
+    from ..capabilities.pr_review_queue.multirepo_scan import (
+        _IncompleteMultiRepoReadinessError,
+        _IncompleteMultiRepoTargetScanError,
+        resolve_multirepo_readiness_target,
+        scan_multirepo_pull_requests,
+    )
+    from ..capabilities.pr_review_queue.order import configuration as order_configuration
+    from ..capabilities.pr_review_queue.readiness_observation import (
+        observation_key,
+        read_readiness_observations,
+        record_readiness_observation,
+    )
+    from ..capabilities.pr_review_queue.result_check import check_review_result
+    from ..codex_app_thread_activity import current_codex_execution_identity
+    from ..control_plane.projects.registry_codec import load_registry
+    from ..file_lock import exclusive_file_lock
+    from ..pr_review import (
+        build_pr_review_packet,
+        load_pr_fixture,
+        normalize_pr_state_filter,
+        render_pr_review_markdown,
+        resolve_current_github_login,
+        resolve_current_github_repository,
+        scan_github_pull_requests,
+    )
+    from ..pr_review_merge_readiness import (
+        build_pr_merge_readiness_packet,
+        fetch_github_pull_request,
+        fetch_github_review_thread_summary,
+    )
+    from ..registry import atomic_write_json, find_registry_goal
+    from ..thread_agent_binding import resolve_thread_agent_binding
+    from ._host_thread import ambient_host_thread_id
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_REVIEW_PRIORITY": ("..capabilities.pr_review_queue", "DEFAULT_REVIEW_PRIORITY"),
+    "build_pull_request_review_queue_observation": (
+        "..capabilities.pr_review_queue",
+        "build_pull_request_review_queue_observation",
+    ),
+    "normalize_fresh_audit_exact_heads": (
+        "..capabilities.pr_review_queue",
+        "normalize_fresh_audit_exact_heads",
+    ),
+    "resolve_private_verify_tree_mount": (
+        "..capabilities.pr_review_queue",
+        "resolve_private_verify_tree_mount",
+    ),
+    "build_builtin_machine_configuration_registry": (
+        "..capabilities.machine_configuration.builtins",
+        "build_builtin_machine_configuration_registry",
+    ),
+    "read_machine_configuration": (
+        "..capabilities.machine_configuration.store",
+        "read_machine_configuration",
+    ),
+    "current_review_model_family": (
+        "..capabilities.pr_review_queue.model_coverage",
+        "current_review_model_family",
+    ),
+    "check_review_result": (
+        "..capabilities.pr_review_queue.result_check",
+        "check_review_result",
+    ),
+    "observation_key": (
+        "..capabilities.pr_review_queue.readiness_observation",
+        "observation_key",
+    ),
+    "read_readiness_observations": (
+        "..capabilities.pr_review_queue.readiness_observation",
+        "read_readiness_observations",
+    ),
+    "record_readiness_observation": (
+        "..capabilities.pr_review_queue.readiness_observation",
+        "record_readiness_observation",
+    ),
+    "repositories_match_scope": (
+        "..capabilities.pr_review_queue.core",
+        "repositories_match_scope",
+    ),
+    "scan_github_pull_request_targets": (
+        "..capabilities.pr_review_queue.github_source",
+        "scan_github_pull_request_targets",
+    ),
+    "_IncompleteMultiRepoReadinessError": (
+        "..capabilities.pr_review_queue.multirepo_scan",
+        "_IncompleteMultiRepoReadinessError",
+    ),
+    "_IncompleteMultiRepoTargetScanError": (
+        "..capabilities.pr_review_queue.multirepo_scan",
+        "_IncompleteMultiRepoTargetScanError",
+    ),
+    "resolve_multirepo_readiness_target": (
+        "..capabilities.pr_review_queue.multirepo_scan",
+        "resolve_multirepo_readiness_target",
+    ),
+    "scan_multirepo_pull_requests": (
+        "..capabilities.pr_review_queue.multirepo_scan",
+        "scan_multirepo_pull_requests",
+    ),
+    "exclusive_file_lock": ("..file_lock", "exclusive_file_lock"),
+    "current_codex_execution_identity": (
+        "..codex_app_thread_activity",
+        "current_codex_execution_identity",
+    ),
+    "load_registry": ("..control_plane.projects.registry_codec", "load_registry"),
+    "build_pr_review_packet": ("..pr_review", "build_pr_review_packet"),
+    "load_pr_fixture": ("..pr_review", "load_pr_fixture"),
+    "normalize_pr_state_filter": ("..pr_review", "normalize_pr_state_filter"),
+    "render_pr_review_markdown": ("..pr_review", "render_pr_review_markdown"),
+    "resolve_current_github_login": ("..pr_review", "resolve_current_github_login"),
+    "resolve_current_github_repository": ("..pr_review", "resolve_current_github_repository"),
+    "scan_github_pull_requests": ("..pr_review", "scan_github_pull_requests"),
+    "build_pr_merge_readiness_packet": (
+        "..pr_review_merge_readiness",
+        "build_pr_merge_readiness_packet",
+    ),
+    "fetch_github_pull_request": (
+        "..pr_review_merge_readiness",
+        "fetch_github_pull_request",
+    ),
+    "fetch_github_review_thread_summary": (
+        "..pr_review_merge_readiness",
+        "fetch_github_review_thread_summary",
+    ),
+    "atomic_write_json": ("..registry", "atomic_write_json"),
+    "find_registry_goal": ("..registry", "find_registry_goal"),
+    "resolve_configuration": (
+        "..capabilities.pr_review_queue.goal_configuration",
+        "resolve_configuration",
+    ),
+    "order_configuration": ("..capabilities.pr_review_queue.order", "configuration"),
+    "resolve_thread_agent_binding": (
+        "..thread_agent_binding",
+        "resolve_thread_agent_binding",
+    ),
+    "ambient_host_thread_id": ("._host_thread", "ambient_host_thread_id"),
+}
+
+
+def _resolve_lazy_export(name: str) -> Any:
+    module_name, attr_name = _LAZY_EXPORTS[name]
+    value = getattr(importlib.import_module(module_name, __package__), attr_name)
+    globals().setdefault(name, value)
+    return globals()[name]
+
+
+def _ensure_runtime_imports() -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name, (module_name, attr_name) in _LAZY_EXPORTS.items():
+        if name in module_globals:
+            continue
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _resolve_lazy_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -81,6 +214,7 @@ def _read_json_object(path: Path, *, label: str) -> dict[str, Any]:
 
 
 def _read_checkpoint(path: Path) -> tuple[dict[str, object] | None, str | None]:
+    _resolve_lazy_export("exclusive_file_lock")
     with exclusive_file_lock(path, operation="pr_review_checkpoint_read"):
         digest = _file_digest(path)
         if digest is None:
@@ -98,6 +232,8 @@ def _write_checkpoint(
     repository: str | None,
     autonomous_review: dict[str, object],
 ) -> None:
+    _resolve_lazy_export("exclusive_file_lock")
+    _resolve_lazy_export("atomic_write_json")
     checkpoint = {
         "schema_version": CHECKPOINT_SCHEMA_VERSION,
         "repository": repository,
@@ -254,6 +390,7 @@ def _resolve_pr_review_state_filter(
 ) -> str:
     if raw_state is None and target_exact_heads:
         return "all"
+    _resolve_lazy_export("normalize_pr_state_filter")
     return normalize_pr_state_filter(raw_state)
 
 
@@ -267,6 +404,7 @@ def handle_pr_review_command(
 ) -> int | None:
     if args.command != "pr-review":
         return None
+    _ensure_runtime_imports()
     checkpoint_path: Path | None = None
     execution: dict[str, Any] | None = None
     resolved_review_priority = DEFAULT_REVIEW_PRIORITY
