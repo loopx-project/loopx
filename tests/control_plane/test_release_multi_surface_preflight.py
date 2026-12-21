@@ -11,6 +11,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT_PATH = REPO_ROOT / "scripts" / "release_multi_surface_preflight.py"
+DSH_TARBALL = (
+    "https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.7/"
+    "dsh-loopx-plugin-0.1.1-beta.7.tgz"
+)
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -199,7 +203,7 @@ def _published_release(_repo: str, tag: str) -> dict[str, Any]:
             200,
             {
                 "dist-tags": {"latest": "0.1.1-beta.7"},
-                "versions": {"0.1.1-beta.7": {}},
+                "versions": {"0.1.1-beta.7": {"version": "0.1.1-beta.7"}},
                 "maintainers": [{"name": "fixture-maintainer"}],
             },
             "published",
@@ -219,8 +223,6 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
     mod = runpy.run_path(str(SCRIPT_PATH))
     run_preflight = mod["run_preflight"]
 
-    expected_dsh_tarball = "https://github.com/loopx-project/loopx/releases/download/dsh-loopx-plugin-v0.1.1-beta.7/dsh-loopx-plugin-0.1.1-beta.7.tgz"
-
     reads: list[str] = []
 
     def fake_gh_release(_gh_repo: str, tag: str) -> dict[str, Any]:
@@ -229,14 +231,14 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
 
     def fake_http(url: str) -> tuple[int | None, str, str | None]:
         if "pypi.org/pypi/loopx/json" in url:
-            return 200, json.dumps({"releases": {"2.4.0": []}}), None
+            return 200, json.dumps({"releases": {"2.4.0": [{"filename": "loopx-2.4.0.tar.gz"}]}}), None
         if "desktop-updater.json" in url:
             return (
                 200,
                 json.dumps(
                     {
                         "version": "2.4.0",
-                        "platforms": {"darwin-aarch64": {"url": "https://example.com/LoopX.app.tar.gz"}},
+                        "platforms": {"darwin-aarch64": {"signature": "fixture", "url": "https://example.com/LoopX.app.tar.gz"}},
                     }
                 ),
                 None,
@@ -244,7 +246,7 @@ def test_fixture_online_classifies_npm_bootstrap_staging_and_published(
         if "registry.npmjs.org/dsh-loopx-plugin" in url:
             return npm_status, json.dumps(npm_payload), None
         if "awesome-dsh-plugin" in url:
-            return 200, f"tarball: {expected_dsh_tarball}\n", None
+            return 200, f"tarball: {DSH_TARBALL}\n", None
         return 404, "", "HTTP 404"
 
     result = run_preflight(
@@ -284,7 +286,7 @@ def test_release_readback_never_combines_two_partial_publications(published_repo
     for core, guide in ((True, False), (False, True), (True, True)):
         result = run(
             repo_root=published_repo, selected_surfaces=("core", "notes"), online=True, require_published=True,
-            gh_release=changing_release, http_get=lambda url: (200, '{"releases":{"2.4.0":[{}]}}', None),
+            gh_release=changing_release, http_get=lambda url: (200, '{"releases":{"2.4.0":[{"filename":"loopx-2.4.0.tar.gz"}]}}', None),
         )
         assert result["ok"] is (core and guide)
         assert result["surfaces"]["core"]["published_ok"] is core
@@ -330,6 +332,27 @@ def test_unverified_reads_do_not_recommend_republishing(
     assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
 
 
+def test_invalid_target_records_cannot_confirm_publication(published_repo: Path) -> None:
+    run = runpy.run_path(str(SCRIPT_PATH))["run_preflight"]
+
+    def http(url: str) -> tuple[int, str, None]:
+        if "awesome-dsh-plugin" in url:
+            return 200, f"tarball: {DSH_TARBALL}\ntarball : https://example.invalid/other.tgz\n", None
+        return 200, json.dumps({
+            "releases": {"2.4.0": None},
+            "version": "2.4.0", "platforms": {"darwin-aarch64": False},
+            "versions": {"0.1.1-beta.7": None}, "dist-tags": {"latest": "0.1.1-beta.7"},
+        }), None
+
+    result = run(
+        repo_root=published_repo, selected_surfaces=("core", "desktop", "dsh", "notes"),
+        online=True, require_published=True, gh_release=_published_release, http_get=http,
+    )
+    assert not result["published_complete"]
+    assert sorted(r["surface"] for r in result["remediations"]) == ["core", "desktop", "dsh", "dsh"]
+    assert {r["code"] for r in result["remediations"]} == {"release_readback_unavailable"}
+
+
 def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -359,7 +382,7 @@ def test_fixture_detects_bilingual_note_gap_updater_version_skew_and_keep_proxy(
 
     def stale_http(url: str) -> tuple[int | None, str, str | None]:
         if "desktop-updater.json" in url:
-            return 200, json.dumps({"version": "2.3.0", "platforms": {"darwin-aarch64": {"url": "https://example.com"}}}), None
+            return 200, json.dumps({"version": "2.3.0", "platforms": {"darwin-aarch64": {"signature": "fixture", "url": "https://example.com"}}}), None
         return 404, "", "HTTP 404"
 
     bad_online = run_preflight(

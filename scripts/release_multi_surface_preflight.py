@@ -73,6 +73,41 @@ def _json_object(text: str, *mapping_keys: str) -> dict[str, Any]:
     return data
 
 
+def _web_url(value: object) -> bool:
+    if not isinstance(value, str) or re.search(r"[\s\x00-\x1f\\]", value):
+        return False
+    try:
+        url = urllib.parse.urlsplit(value)
+        return bool(
+            url.scheme in ("http", "https") and url.hostname and url.username is None
+            and url.port != 0 and not url.netloc.endswith(":")
+        )
+    except ValueError:
+        return False
+
+
+def _catalog_tarball(text: str) -> str | None:
+    # Only the online catalog needs the test extra. Inspect the mapping before
+    # constructing a dict, which would silently discard duplicate keys.
+    import yaml  # type: ignore[import-untyped]
+
+    try:
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except (yaml.YAMLError, RecursionError):
+        return None
+    if not isinstance(root, yaml.MappingNode) or root.tag != "tag:yaml.org,2002:map":
+        return None
+    fields = {}
+    for key, value in root.value:
+        if key.tag != "tag:yaml.org,2002:str" or not isinstance(key, yaml.ScalarNode) or key.value in fields:
+            return None
+        fields[key.value] = value
+    node = fields.get("tarball")
+    if not isinstance(node, yaml.ScalarNode) or node.tag != "tag:yaml.org,2002:str":
+        return None
+    return node.value if _web_url(node.value) else None
+
+
 def _gh_release_view(github_repo: str, tag: str) -> dict[str, Any]:
     if not shutil.which("gh"):
         return {"available": False, "error": "gh CLI not found"}
@@ -225,7 +260,13 @@ def _check_core(
         pypi_has_version = False
         if code == 200:
             try:
-                pypi_has_version = version in _json_object(body, "releases")["releases"]
+                files = _json_object(body, "releases")["releases"].get(version, [])
+                if not isinstance(files, list) or any(
+                    not isinstance(item, dict) or not isinstance(item.get("filename"), str) or not item["filename"].strip()
+                    for item in files
+                ):
+                    raise ValueError("invalid PyPI release files")
+                pypi_has_version = bool(files)
             except ValueError:
                 err = "invalid PyPI json"
         surface["online"] = {
@@ -360,7 +401,13 @@ def _check_desktop(
                 raw_ver = feed_payload.get("version")
                 feed_version = raw_ver if isinstance(raw_ver, str) else None
                 platforms = feed_payload.get("platforms")
-                feed_platforms_non_empty = isinstance(platforms, dict) and bool(platforms)
+                if not feed_version or not feed_version.strip() or not isinstance(platforms, dict) or any(
+                    not platform.strip() or not isinstance(entry, dict) or not _web_url(entry.get("url"))
+                    or not isinstance(entry.get("signature"), str) or not entry["signature"].strip()
+                    for platform, entry in platforms.items()
+                ):
+                    raise ValueError("invalid updater metadata")
+                feed_platforms_non_empty = bool(platforms)
             except ValueError:
                 feed_err = "invalid updater json"
         updater_feed_ok = bool(
@@ -494,7 +541,11 @@ def _check_dsh(
                     raise ValueError("expected a maintainer list")
                 versions = list(npm_data["versions"])
                 latest_tag = npm_data["dist-tags"].get("latest")
-                npm_has_version = version in versions
+                if version in versions:
+                    target = npm_data["versions"][version]
+                    if not isinstance(target, dict) or target.get("version") != version:
+                        raise ValueError("invalid npm target version")
+                    npm_has_version = True
                 npm_maintainers = [
                     str(m.get("name") or m.get("username"))
                     for m in maintainers
@@ -516,11 +567,12 @@ def _check_dsh(
         cat_code, cat_body, cat_err = http_get(cat_url)
         catalog_tarball = None
         if cat_code == 200:
-            entries = re.findall(r"^tarball:(.*)$", cat_body, flags=re.MULTILINE)
-            if len(entries) == 1 and re.fullmatch(r"https?://\S+", entries[0].strip()):
-                catalog_tarball = entries[0].strip()
-            else:
-                cat_err = "expected a single catalog tarball URL"
+            try:
+                catalog_tarball = _catalog_tarball(cat_body)
+                if catalog_tarball is None:
+                    cat_err = "expected a single catalog tarball URL"
+            except ImportError:
+                cat_err = "PyYAML required for the online catalog. Run with uv run --extra test."
         catalog_ok = catalog_tarball == expected_tarball_url
 
         surface["online"] = {
