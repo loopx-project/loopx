@@ -1285,10 +1285,17 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
+    spend_conflict = False
+
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
+        nonlocal spend_conflict
         try:
             return invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
+            # Preserve only a typed conflict bound to this invocation. The
+            # generic failure reason must never authorize a later retry.
+            identity = exc.settlement_identity
+            spend_conflict = identity is not None and effect_ref == identity.effect_id + "#quota_spend"
             # A failed run-index precondition proves this spend did not commit.
             # Project it as a settlement rejection; ambiguous provider errors
             # must remain prepared for readback and recovery.
@@ -1379,13 +1386,10 @@ def _typed_settlement_stage(
             receipt=failure["receipt"],
         )
         persist_journal(journal)
-        return execution_payload(
-            plan,
-            journal,
-            execute=True,
-            replayed=False,
-            effects=effects,
-        )
+        execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+        if spend_conflict and result_kind == LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            execution["error_code"] = QuotaRunIndexConflict.reason_code
+        return execution
 
     settlement_state = settlement_result.value
     if settlement_state is None:

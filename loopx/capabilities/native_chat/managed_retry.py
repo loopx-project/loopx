@@ -9,7 +9,7 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
+from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION, TURN_START_HOOK_RESULT_SCHEMA_VERSION
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.host_failure import extract_quota_reset_seconds
@@ -129,7 +129,7 @@ def _unbound_choice(operation: str, turn: Mapping[str, Any]) -> bool:
         return False
     native = completed_native_execution(turn) or {}
     return (turn.get("status") == "interrupted" or (
-        native.get("ok") is False and native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
+        native.get("ok") is False
         and isinstance(native.get("agent_selection"), Mapping)
         and native["agent_selection"].get("todo_id") is None))
 
@@ -234,8 +234,21 @@ def retry_candidate(
     return None, prior
 
 
-def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
-    """Hook effects are recorded separately from the native Turn flags."""
+def _repeatable_turn_start(result: Mapping[str, Any], *, before_selection: bool = False) -> bool:
+    """A local observation is not task execution. Unknown or external writes still block."""
+    def repeatable(row: Any) -> bool:
+        if not isinstance(row, Mapping) or row.get("external_writes_performed") is not False:
+            return False
+        if row.get("local_private_state_mutated") is False:
+            return True
+        readback = row.get("readback")
+        return (before_selection and row.get("local_private_state_mutated") is True
+                and row.get("schema_version") == TURN_START_HOOK_RESULT_SCHEMA_VERSION
+                and row.get("phase") == "turn_start" and row.get("status") == "observed"
+                and row.get("error_code") is None and isinstance(readback, Mapping)
+                and readback.get("ok") is True and readback.get("state_written") is True
+                and readback.get("todo_write_performed") is False)
+
     if "turn_start_capability_hook_dispatch" not in result:
         return True
     dispatch = result["turn_start_capability_hook_dispatch"]
@@ -246,8 +259,7 @@ def _unmodified_turn_start(result: Mapping[str, Any]) -> bool:
         dispatch.get("schema_version") == TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
         and dispatch.get("phase") == "turn_start" and dispatch.get("failures") == []
         and isinstance(rows, list) and dispatch.get("invoked_count") == len(rows) == dispatch.get("registered_count")
-        and all(isinstance(row, Mapping) and row.get("external_writes_performed") is False
-                and row.get("local_private_state_mutated") is False for row in rows)
+        and all(map(repeatable, rows))
     )
 
 
@@ -434,16 +446,22 @@ def recovery_probe(
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
-        # The selector may have recorded a model start and its cadence.
-        # Never classify that as zero writes or fabricate a completed reply.
-        selection_only = bool(choices and native.get("agent_selection") and set(native) <= {
-            "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
-            "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
-            "action_portfolio",
-        } and (
-            native.get("error_code") in (None, "action_selection_required", "quota_exhausted")
-            or (interrupted and native.get("error_code") == "interrupted")
-        ))
+        # Pass selection evidence intact to Core. Only Core classifies the refusal.
+        selection = native.get("agent_selection")
+        effects = native.get("effects")
+        # Zero-write preflight failures retain the regular admission path,
+        # including a planned Turn key on lock contention.
+        before_selection = (isinstance(selection, Mapping) and selection.get("host_invoked") is False
+                            and isinstance(effects, Mapping) and effects.get("state_written") is True)
+        selection_only = bool(
+            choices and isinstance(selection, Mapping) and selection.get("todo_id") is None
+            and (selection.get("host_invoked") is True or before_selection)
+            and set(native) <= {
+                "ok", "schema_version", "mode", "error", "effects", "effects_scope", "agent_selection",
+                "turn_start_capability_hook_dispatch", "error_code", "selection_required", "turn_instance_id",
+                "action_portfolio",
+            }
+        )
         refused = (native.get("error_code") == "stale_goal_authority" and bool(todo_id)
                    and not preparing and choices is None and watch is None and obligation is None)
         oar_input_refused = (
@@ -459,7 +477,7 @@ def recovery_probe(
         elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
               or (not selection_only and (interrupted
                   or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
-              or not _unmodified_turn_start(native)
+              or not _repeatable_turn_start(native, before_selection=selection_only and before_selection and not interrupted)
               or (not interrupted and events[-1].get("payload") != {"response": prior.get("response")})):
             return False
         registry, root = native_goal_source(service.controller, actor["goal_id"])

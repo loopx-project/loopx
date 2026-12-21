@@ -362,13 +362,12 @@ def test_prepared_spend_lock_timeout_resumes_original_effect_once(steward, tmp_p
     for group, field, invalid in (
         ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
         ("attempt", "effect_ref", "foreign#quota_spend"), ("attempt", "status", "aborted"),
-        ("spend_observation", "recorded", True), ("spend_observation", "failure", None),
         ("spend_run", "agent_id", "another"), ("identity", "effect_id", "foreign"),
     ):
         altered = deepcopy(facts)
         altered[group][field] = invalid
         assert not service.admit(req, progress_settlement=altered)["resume_progress"], (group, field)
-    for altered in ({"writeback_confirmed": False}, {"spend_observation": None}, {"later": []}):
+    for altered in ({"writeback_confirmed": False}, {"pending_spend": False}, {"later": []}):
         assert not service.admit(req, progress_settlement={**facts, **altered})["resume_progress"]
     assert progress.settle_idle_progress(service, req["actor"])
     assert not progress.settle_idle_progress(service, req["actor"])
@@ -735,9 +734,11 @@ def test_stale_writeback_recognizes_only_the_later_committed_original(steward, t
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("conflicts,checkpoint", [(1, False), (2, False), (2, True)])
+@pytest.mark.parametrize("conflicts,checkpoint,automatic", [
+    (1, False, False), (2, False, False), (2, True, False), (2, False, True), (2, True, True),
+])
 def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
-    steward, tmp_path, monkeypatch, provider, conflicts, checkpoint,
+    steward, tmp_path, monkeypatch, provider, conflicts, checkpoint, automatic,
 ):
     from loopx.control_plane.quota import slot_accounting
 
@@ -797,12 +798,28 @@ def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
         assert result["scheduler"]["completed"]
     else:
         assert result["result_kind"] == "quota_spend_failed" and result["quota_slot_spend_count"] == 0
-        assert not progress.settle_idle_progress(service, req["actor"])
+        assert result.get("error_code") == "index_digest_conflict"
         assert len(attempts) == 2 and not progress.recovered_progress(store, turn)
-
-        # An explicit retry may settle the original Turn. Only its committed
-        # result can be published alongside the immutable failure.
         saved = capture.read_bytes()
+        facts = progress._settlement_facts(service, turn, result, root)
+        assert facts["pending_spend"] and service.admit(req, progress_settlement=facts)["retry_spend"]
+        for change in ({"pending_spend": False}, {"attempt": {}}, {"later": []},
+                       {"failure": {**facts["failure"], "error_code": "budget"}},
+                       {"inspection": {**facts["inspection"], "last_recovery": {}}},
+                       {"journal": {**facts["journal"], "host_result_kind": "wait"}}):
+            assert not service.admit(req, progress_settlement={**facts, **change})["resume_progress"]
+        if automatic:
+            assert progress.settle_idle_progress(service, req["actor"])
+            assert not progress.settle_idle_progress(service, req["actor"])
+            recovered = progress.recovered_progress(store, turn)
+            assert recovered and recovered["receipt"]["settlement_effect_id"] + "#quota_spend" == ref
+            assert [a[0] for a in attempts] == [ref, ref, ref]
+            assert capture.read_bytes() == saved and progress.load_turn_journal(path)["writeback"] == journal["writeback"]
+            assert store.previous_reply_turn(sid)["response"]["native_loopx"] == result
+            assert_accounted()
+            return
+
+        # An independent repair may win the race before the monitor.
         repaired = _repair_failed_turn(registry, root, req, result)
         assert repaired["status"] == "committed" and repaired["result_kind"] == "validated_progress"
         settled = index.read_bytes()
@@ -904,6 +921,7 @@ def test_managed_spend_preserves_refusals_on_fresh_admission(steward, tmp_path, 
     accepted, _ = service.submit(sid, agent_id=actor["agent_id"], operation_id="quota-refused", todo_id=tid)
     turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     result = turn["response"]["native_loopx"]
+    assert result.get("error_code") != "index_digest_conflict"
     assert len(attempts) == (2 if rejection == "budget" else 1)
     if rejection == "budget":
         assert attempts[0][0] is not attempts[1][0] and attempts[0][1] == attempts[1][1]

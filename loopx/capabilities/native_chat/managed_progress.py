@@ -290,10 +290,8 @@ def _settlement_facts(
             else:
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
-                basis["spend_observation"] = {
-                    "failure": readback.spend.failure.kind.value if readback.spend.failure else None,
-                    "recorded": readback.spend_run is not None or readback.spend_event is not None,
-                }
+                basis["pending_spend"] = readback.pending_spend_for(bound)
+                basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis["writeback_attempt"] = attempts.get("durable_writeback")
@@ -332,6 +330,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
     ])
     args.host, args.session_scope = req["host"], "agent"
+    args.retry_failed_turn = facts.get("retry_spend") is True and facts["journal"]["status"] == "failed"
     if args.host == "oar":
         from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
         from .steward_managed_mode import managed_session_host_for_session
