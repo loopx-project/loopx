@@ -7,20 +7,63 @@ retains adapter timeout policy and server/transport lifecycle ownership.
 from __future__ import annotations
 
 import argparse
+import importlib
 import math
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
-from ..hosts.kiro_cli import KIRO_CLI_BIN
-from ..paths import default_public_scan_root
-from .support_control_agent_runtime import (
-    ensure_agent_runtime_path,
-    register_agent_runtime_arguments,
-)
-from .support_control_chat_endpoint import register_chat_endpoint_command
-from .support_control_registry import explicit_global_registry
+if TYPE_CHECKING:
+    from ..chat.server_defaults import DEFAULT_CHAT_HOST, DEFAULT_CHAT_PORT
+    from ..hosts.kiro_cli import KIRO_CLI_BIN
+    from ..paths import default_public_scan_root
+    from .support_control_agent_runtime import (
+        ensure_agent_runtime_path,
+        register_agent_runtime_arguments,
+    )
+    from .support_control_chat_endpoint import register_chat_endpoint_command
+    from .support_control_registry import explicit_global_registry
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_CHAT_HOST": ("..chat.server_defaults", "DEFAULT_CHAT_HOST"),
+    "DEFAULT_CHAT_PORT": ("..chat.server_defaults", "DEFAULT_CHAT_PORT"),
+    "KIRO_CLI_BIN": ("..hosts.kiro_cli", "KIRO_CLI_BIN"),
+    "default_public_scan_root": ("..paths", "default_public_scan_root"),
+    "ensure_agent_runtime_path": (
+        ".support_control_agent_runtime",
+        "ensure_agent_runtime_path",
+    ),
+    "register_agent_runtime_arguments": (
+        ".support_control_agent_runtime",
+        "register_agent_runtime_arguments",
+    ),
+    "register_chat_endpoint_command": (
+        ".support_control_chat_endpoint",
+        "register_chat_endpoint_command",
+    ),
+    "explicit_global_registry": (".support_control_registry", "explicit_global_registry"),
+}
+
+
+def _ensure_lazy_exports(*names: str) -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name in names:
+        if name in module_globals:
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        _ensure_lazy_exports(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def chat_server_options(
@@ -34,6 +77,11 @@ def chat_server_options(
     """
     if args.command != "chat":
         raise ValueError("native Chat options require the chat command")
+    _ensure_lazy_exports(
+        "ensure_agent_runtime_path",
+        "explicit_global_registry",
+        "KIRO_CLI_BIN",
+    )
     ensure_agent_runtime_path()
     chat_registry_path = (
         explicit_global_registry(args.runtime_root, registry_path=registry_path)
@@ -96,6 +144,14 @@ def register_chat_and_dashboard_commands(
     subparsers: argparse._SubParsersAction,
     add_subcommand_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
+    _ensure_lazy_exports(
+        "DEFAULT_CHAT_HOST",
+        "DEFAULT_CHAT_PORT",
+        "KIRO_CLI_BIN",
+        "default_public_scan_root",
+        "register_agent_runtime_arguments",
+        "register_chat_endpoint_command",
+    )
     chat_parser = subparsers.add_parser(
         "chat",
         help="Open the local Goal Studio and review Agent-proposed LoopX Todos.",
