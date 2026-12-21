@@ -557,10 +557,22 @@ def _captured_events_for_ids(inbox: Path, message_ids: set[str]) -> Iterator[dic
                 return
 
 
-def _captured_files(files: CaptureFiles) -> tuple[dict[str, tuple[str, Path]], int]:
+def _captured_files(
+    files: CaptureFiles, *, processed: Collection[str] = (),
+    pending_reads: dict[str, dict[str, Any]] | None = None,
+) -> tuple[dict[str, tuple[str, Path]], int]:
+    def load(path: Path) -> dict[str, Any] | None:
+        mid = path.stem
+        if pending_reads is None or mid in processed or not MESSAGE_ID_PATTERN.fullmatch(mid):
+            return _event_from_file(path, include_thread_context=False)
+        event = _event_from_file(path)
+        if event is not None and event["message_id"] == mid:
+            pending_reads[mid] = event
+        return event
+
     events: dict[str, tuple[str, Path]] = {}
     invalid = 0
-    for row in files.scan(lambda path: _event_from_file(path, include_thread_context=False)):
+    for row in files.scan(load):
         if row is None:
             invalid += 1
             continue
@@ -1459,16 +1471,24 @@ def inspect_loaded_inbox(
         }
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
-    captures, invalid_count = _captured_files(CaptureFiles(inbox, config["config_file_path"]))
-    pending = sorted((created, mid, path) for mid, (created, path) in captures.items() if mid not in processed)
     requested = int(limit)
+    files = CaptureFiles(inbox, config["config_file_path"])
+    # Only a full drain already needs all pending bodies. Keep these reads
+    # local to this call. Paged and filtered reads still hydrate on demand.
+    reads: dict[str, dict[str, Any]] = {}
+    captures, invalid_count = _captured_files(
+        files, processed=processed, pending_reads=reads if requested == 0 and not material_only else None,
+    )
+    pending = sorted((created, mid, path) for mid, (created, path) in captures.items() if mid not in processed)
     # Internal retention/retry callers request the entire pending set with zero.
     bound = min(requested, 100) if requested > 0 else len(pending)
     bounded: list[dict[str, Any]] = []
     for _, mid, path in pending:
         if material_only and not config["material_review"]["enabled"]:
             break
-        event = _event_from_file(path)
+        event = reads.pop(mid, None)
+        if event is None or not files.unchanged(path):
+            event = _event_from_file(path)
         if event is None or event["message_id"] != mid:
             continue
         if material_only and _event_attention_kind(

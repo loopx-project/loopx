@@ -253,6 +253,61 @@ def test_legacy_copy_cannot_override_the_topic_selected_by_reply(tmp_path):
     assert result["items"][0].get("thread_id") == "omt_canonical"
 
 
+def test_full_pending_scan_reads_cold_captures_once_and_preserves_thread(tmp_path, monkeypatch):
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    args = dict(project=tmp_path, config_path=config)
+    for i in (1, 2, 3):
+        (config.parent / f"om_{i:06d}.json").write_text(json.dumps(_event_payload(i)))
+    (config.parent / "00-legacy.json").write_text(json.dumps(_event_payload(2, content="obsolete")))
+    event_inbox.acknowledge_lark_event_inbox(**args, message_ids=["om_000001"], execute=True)
+    reads = []
+    load = event_inbox._event_from_file
+
+    def observe(path, *, include_thread_context=True):
+        reads.append((path.name, include_thread_context))
+        return load(path, include_thread_context=include_thread_context)
+
+    monkeypatch.setattr(event_inbox, "_event_from_file", observe)
+    result = event_inbox.inspect_lark_event_inbox(**args, limit=0)
+    assert [item["message_id"] for item in result["items"]] == ["om_000002", "om_000003"]
+    assert result["items"][0]["content"] == "ordinary update"
+    assert result["items"][0]["thread_context"]["messages"][0]["content"] == "thread body 2"
+    assert reads == [
+        ("00-legacy.json", False), ("om_000001.json", False),
+        ("om_000002.json", True), ("om_000003.json", True),
+    ]
+    assert not (config.parent / ".state" / INBOX_INDEX_FILENAME).exists()
+    reads.clear()
+    event_inbox.inspect_lark_event_inbox(**args, limit=1)
+    assert [name for name, full in reads if full] == ["om_000002.json"]
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "different_id"])
+def test_full_pending_scan_rechecks_canonical_source_before_return(tmp_path, monkeypatch, change):
+    import os
+
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
+    path = config.parent / "om_000001.json"
+    path.write_text(json.dumps(_event_payload(1, content="old")))
+    scan = event_inbox._captured_files
+
+    def concurrent_scan(*args, **kwargs):
+        result = scan(*args, **kwargs)
+        if change == "remove":
+            path.unlink()
+        else:
+            updated = path.with_suffix(".new")
+            updated.write_text(json.dumps(_event_payload(2 if change == "different_id" else 1, content="new")))
+            st = path.stat()
+            os.utime(updated, ns=(st.st_atime_ns, st.st_mtime_ns))
+            updated.replace(path)
+        return result
+
+    monkeypatch.setattr(event_inbox, "_captured_files", concurrent_scan)
+    result = event_inbox.inspect_lark_event_inbox(project=tmp_path, config_path=config, limit=0)
+    assert [item["content"] for item in result["items"]] == (["new"] if change == "replace" else [])
+
+
 def test_unreadable_event_can_be_retried_without_a_metadata_change(tmp_path, monkeypatch):
     config = _write_config(tmp_path, inbox_dir=".loopx/inbox", config_rel=".loopx/inbox/inbox.json")
     args = dict(project=tmp_path, config_path=config)
