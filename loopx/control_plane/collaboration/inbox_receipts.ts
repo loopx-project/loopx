@@ -44,22 +44,28 @@ function receiverFollowthrough(value: unknown): JsonObject {
     : "return_answer";
   const reportHandoff = kind === "awaiting_conclusion" && step === "review_request_work"
     && work.some(item => item.handoff_confirmed === true);
-  const remaining = work.some(item => item.status !== "done" && item.handoff_confirmed !== true);
+  let nextAction: string | undefined;
+  if (recoverInput) {
+    nextAction = "Recover the original input version or ask the requester to revise the request before continuing. "
+      + "Preserve the recorded adoption and linked work.";
+  } else if (reportHandoff) {
+    const remaining = work.some(item => item.status !== "done" && item.handoff_confirmed !== true);
+    nextAction = remaining
+      ? "Report only confirmed handoffs to the original requester as progress with remaining_work. "
+        + "Finish your work and verify unresolved links before a final conclusion."
+      : "Review and report the handoff to the original requester. Keep the original adoption and work links.";
+    nextAction += " Only the direct requester receives a child request's reply. "
+      + "For a checked output, ask the original requester to contact the producer directly.";
+  }
   return {
     step,
-    ...(recoverInput ? {next_action: "Recover the original input version or ask the requester to revise the request before continuing. " +
-      "Preserve the recorded adoption and linked work."} : {}),
+    ...(nextAction ? {next_action: nextAction} : {}),
     assessment_required: decision === null,
     recorded_decision: decision,
     linked_todos: work,
     evidence_refs: refs,
     answer_owed: kind !== "settled",
     request_completion: "not_established_by_receipts_or_todo_status",
-    ...(reportHandoff ? {next_action: remaining
-      ? "Report only the confirmed Todo handoffs as progress to the original requester and include remaining_work. "
-        + "Continue the open work you still own and verify unresolved links before returning a final conclusion."
-      : "Review the confirmed Todo handoffs and report the handoff to the original requester. "
-        + "Preserve the original adoption and work links."} : {}),
   };
 }
 
