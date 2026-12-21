@@ -4,6 +4,7 @@
  * (dry-run/apply creation, exact detail inspection, completed history pagination, delivery map and typed updates).
  */
 import type { GoalInlineTurnArtifact } from './goal-loop-turn';
+import { taskHandoffBasis } from './launch';
 import { LoopxStatusError } from './status';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 import {
@@ -813,6 +814,64 @@ export async function fetchGoalTodoDetail(
   const raw = await requestJson<unknown>(token, `/api/loopx/api/chat/todo/detail?${query}`, { signal: options.signal });
   return parseGoalTodoDetail(raw, options.role ?? 'agent');
 }
+
+function returnRequest(input: unknown) {
+  const row = rec(input);
+  const id = str(row.request_id);
+  const receiver = str(row.agent_id);
+  const total = row.return_count;
+  const replies = row.return_replies;
+  if (!id || !receiver || typeof total !== 'number' || !Number.isSafeInteger(total) || total < 0
+    || !Array.isArray(replies) || replies.length !== Math.min(total, 16)) throw new Error('Incomplete request');
+  const seen = new Set<string>();
+  const results = replies.map((entry: unknown) => {
+    const reply = rec(entry);
+    const phase = reply.phase;
+    const key = str(reply.result_key ?? phase);
+    if ((phase !== 'decision' && phase !== 'conclusion') || !key || seen.has(key)
+      || !new RegExp('^' + phase + '(-[0-9]{8})?$').test(key)) throw new Error('Invalid result identity');
+    seen.add(key);
+    return {
+      key, decision: phase === 'decision', revision: positiveCount(reply.request_revision),
+      created: str(reply.created_at), status: str(reply.status), disposition: str(reply.requester_disposition),
+    };
+  });
+  return {
+    id, receiver, requester: str(row.source_agent_id), revision: positiveCount(row.request_revision),
+    delivery: str(rec(row.delivery).status), read: str(rec(row.read).status), decision: str(rec(row.decision).status),
+    evidence: positiveCount(row.evidence_count), warning: row.has_warnings !== false, total, results,
+  };
+}
+
+function positiveCount(value: unknown) {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
+/** One snapshot of the selected task's linked requests. Each verdict belongs to a single reply. */
+export async function fetchTaskReturns(token: string, task: TodoDetail, offset: number, signal: AbortSignal) {
+  const basis = taskHandoffBasis(task.reviewBasis);
+  if (getLoopxHostId() || !basis || task.role !== 'agent' || !token || !task.todoId || !task.goalId
+    || !Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid task');
+  const query = new URLSearchParams({ goal_id: task.goalId, todo_id: task.todoId, ...basis, offset: String(offset) });
+  const page = rec(await requestJson<unknown>(token, `/api/loopx/api/chat/todo/returns?${query}`,
+    { signal, cache: 'no-store' }, null));
+  const { rows, matched } = page;
+  if (signal.aborted || getLoopxHostId() || page.ok !== true || page.goal_id !== task.goalId
+    || page.todo_id !== task.todoId || page.offset !== offset
+    || Object.entries(basis).some(([key, value]) => rec(page.review_basis)[key] !== value)
+    || typeof matched !== 'number' || !Number.isSafeInteger(matched) || matched < 0
+    || !Array.isArray(rows) || rows.length !== Math.min(8, Math.max(0, matched - offset))) {
+    throw new Error('Invalid return page');
+  }
+  const requests = rows.map(returnRequest);
+  if (new Set(requests.map(row => row.id)).size !== requests.length) throw new Error('Repeated request');
+  const coverage = rec(page.coverage);
+  return {
+    requests, matched, offset,
+    partial: coverage.scan_complete !== true || coverage.legacy_audience_scan_complete !== true || coverage.unreadable !== 0,
+  };
+}
+
 
 export interface CompletedTodosPage {
   items: Task[];
