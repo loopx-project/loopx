@@ -3,7 +3,8 @@ import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { jsonObject, requireBoolean, requireJsonObject, requireStringLiteral } from "../runtime_decode.ts";
 import {receiverDecision, sameRequest} from "./semantic_request.ts";
 import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
-import {requestControlView} from "./request_control.ts";
+import {isCanonicalTodoId} from "../todos/identity.ts";
+import {readRequestControl, requestControlView} from "./request_control.ts";
 import {collaborationResultObservations, latestReceiverResult, resultRemainingWork} from "./result_publication.ts";
 
 type Observation =
@@ -62,7 +63,35 @@ function receiverFollowthrough(value: unknown): JsonObject {
   };
 }
 
-export function projectReceiverFollowthrough(params: JsonObject): JsonObject {
+// The compact read receipt supplies only the revision identity. Use the scoped
+// entry already read for that receipt, never a caller-supplied effect or title.
+export function amendmentWorkLinkGuidance(entry: JsonObject, supplied: JsonObject, advice: JsonObject): string | undefined {
+  if (advice.step !== "review_request_work" || advice.answer_owed !== true || advice.next_action !== undefined
+      || !Object.hasOwn(entry, "request_control") || entry.request_id !== supplied.request_id
+      || entry.agent_id !== supplied.agent_id) return;
+  const work = advice.linked_todos;
+  if (!Array.isArray(work) || work.length >= 16) return;
+  let state;
+  try {
+    state = readRequestControl(entry);
+  } catch (error) {
+    // A changed source must not turn optional advice into a new receipt gate.
+    if (error instanceof EffectRuntimeRequestError) return;
+    throw error;
+  }
+  if (state.cancellation || state.revisions.length !== supplied.request_revision
+      || state.reservations.some(row => !row.terminal)) return;
+  for (const {binding, terminal} of state.reservations) {
+    if (binding.request_revision !== supplied.request_revision || binding.request_digest !== supplied.request_revision_digest
+        || terminal?.outcome !== "committed") continue;
+    const id = terminal.todo_id;
+    if (typeof id !== "string" || !isCanonicalTodoId(id) || work.some(todo => jsonObject(todo)?.todo_id === id)) continue;
+    return `To show replies in the history of ${id}, first verify you own the task. If authorized, use `
+      + "manager-inbox link --related-todo-id or link_work. In managed inbox_actions, return results without link fields.";
+  }
+}
+
+export function projectReceiverFollowthrough(params: JsonObject): {items: JsonObject[]} {
   if (!Array.isArray(params.observations) || params.observations.length > 20) {
     throw new EffectRuntimeRequestError("receiver followthrough batch must contain at most 20 requests");
   }
