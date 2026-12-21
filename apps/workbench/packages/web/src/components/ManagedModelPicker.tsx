@@ -7,6 +7,9 @@ import { Popover } from './Popover';
 import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh } from './icons';
 import {
   fetchExecutorModelCatalog,
+  invalidateExecutorModelCatalog,
+  ManagedDirectoryChanged,
+  OriginalConversationReadError,
   peekExecutorModelCatalog,
   saveManagedModelSettings,
   type ManagedModelOption,
@@ -62,6 +65,7 @@ export interface ManagedModelPickerProps {
   blocked?: boolean;
   onPending?: (active: boolean) => void;
   onRead?: (row: OriginalConversation) => void;
+  onConflict?: () => void;
 }
 
 /**
@@ -77,6 +81,7 @@ export function ManagedModelPicker({
   blocked = false,
   onPending,
   onRead,
+  onConflict,
 }: ManagedModelPickerProps) {
   const narrow = useIsNarrow();
   const executor = target.executorId || '';
@@ -87,6 +92,7 @@ export function ManagedModelPicker({
   const [loadedCatalog, setLoadedCatalog] = useState<ManagedModelOption[] | null | undefined>(undefined);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
+  const [saveConflict, setSaveConflict] = useState(false);
   const [overrideSelection, setOverrideSelection] = useState<PendingModelSelection | null>(null);
 
   const saveRequestRef = useRef<AbortController | null>(null);
@@ -94,8 +100,10 @@ export function ManagedModelPicker({
   const mounted = useRef(true);
   const onPendingRef = useRef(onPending);
   const onReadRef = useRef(onRead);
+  const onConflictRef = useRef(onConflict);
   onPendingRef.current = onPending;
   onReadRef.current = onRead;
+  onConflictRef.current = onConflict;
 
   const releaseLease = useCallback(() => {
     if (!leaseActiveRef.current) return;
@@ -111,6 +119,7 @@ export function ManagedModelPicker({
     setLoadedCatalog(undefined);
     setSaving(false);
     setSaveError(null);
+    setSaveConflict(false);
     setOverrideSelection(null);
     return () => {
       mounted.current = false;
@@ -136,9 +145,11 @@ export function ManagedModelPicker({
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
     setOverrideSelection({ model: nextModel, effort: nextEffort, confirmed: false, forTargetKey: capturedTargetKey });
     setSaveError(null);
+    setSaveConflict(false);
     setSaving(true);
     leaseActiveRef.current = true;
     onPendingRef.current?.(true);
+    let didConflict = false;
     void saveManagedModelSettings(
       target,
       { model: nextModel, effort: nextEffort },
@@ -157,16 +168,29 @@ export function ManagedModelPicker({
         });
         onReadRef.current?.(updated);
       })
-      .catch(() => {
+      .catch(err => {
         if (!mounted.current || controller.signal.aborted || saveRequestRef.current !== controller) return;
         setOverrideSelection(null);
-        setSaveError(t('loopx.original.dialSaveFailed'));
+        const conflict = err instanceof ManagedDirectoryChanged
+          || (err instanceof OriginalConversationReadError && err.status === 409);
+        if (conflict) {
+          didConflict = true;
+          invalidateExecutorModelCatalog(target.goalId, executor, token, target.sessionId);
+          setLoadedCatalog(undefined);
+          setSaveConflict(true);
+          setSaveError(t('loopx.original.dialConflict'));
+        } else {
+          setSaveError(t('loopx.original.dialSaveFailed'));
+        }
       })
       .finally(() => {
         if (saveRequestRef.current === controller) {
           saveRequestRef.current = null;
           if (mounted.current && !controller.signal.aborted) setSaving(false);
           releaseLease();
+          if (didConflict && mounted.current && !controller.signal.aborted) {
+            onConflictRef.current?.();
+          }
         }
       });
   }, [supported, running, blocked, target, targetKey, token, releaseLease]);
@@ -178,13 +202,16 @@ export function ManagedModelPicker({
   const knownCatalog = loadedCatalog !== undefined ? loadedCatalog : cachedCatalog;
   const knownModel = knownCatalog?.find(item => item.id === selection.model);
   const knownNoEffort = Boolean(knownModel && knownModel.efforts.length === 0);
+  const confirmedKnownEffort = knownModel
+    ? (knownModel.efforts.length > 0 && selection.effort && knownModel.efforts.includes(selection.effort) ? selection.effort : null)
+    : selection.effort;
   const displayModelName = knownModel?.label || selection.model || executor || t('statusPanel.model');
-  const gaugeLevel = knownNoEffort ? null : managedEffortGaugeLevel(selection.effort, knownModel?.efforts);
+  const gaugeLevel = knownNoEffort ? null : managedEffortGaugeLevel(confirmedKnownEffort, knownModel?.efforts);
 
   const routeSummary = [
     executor,
     displayModelName,
-    !knownNoEffort && selection.effort ? effortLabel(selection.effort) : null,
+    !knownNoEffort && confirmedKnownEffort ? effortLabel(confirmedKnownEffort) : null,
   ]
     .filter(Boolean)
     .join(' · ');
@@ -220,6 +247,7 @@ export function ManagedModelPicker({
       selection={selection}
       saving={saving}
       saveError={saveError}
+      saveConflict={saveConflict}
       onSave={saveSelection}
       onCatalogLoaded={setLoadedCatalog}
     />}
@@ -234,6 +262,7 @@ function ManagedModelPanel({
   selection,
   saving,
   saveError,
+  saveConflict,
   onSave,
   onCatalogLoaded,
 }: {
@@ -244,6 +273,7 @@ function ManagedModelPanel({
   selection: { model: string; effort: string | null; pending: boolean };
   saving: boolean;
   saveError: string | null;
+  saveConflict: boolean;
   onSave: (nextModel: string, nextEffort: string | null) => void;
   onCatalogLoaded: (models: ManagedModelOption[] | null) => void;
 }) {
@@ -308,6 +338,14 @@ function ManagedModelPanel({
   }, [supported, target.goalId, target.sessionId, executor, token]);
 
   useEffect(() => {
+    if (saveConflict) {
+      catalogRequest.current?.abort();
+      catalogRequest.current = null;
+      setCatalog(null);
+      setLoadingCatalog(false);
+      setCatalogFailed(false);
+      return;
+    }
     if (!supported) {
       catalogRequest.current?.abort();
       catalogRequest.current = null;
@@ -338,7 +376,7 @@ function ManagedModelPanel({
       catalogRequest.current?.abort();
       catalogRequest.current = null;
     };
-  }, [supported, running, target.goalId, target.sessionId, executor, token, loadCatalog]);
+  }, [saveConflict, supported, running, target.goalId, target.sessionId, executor, token, loadCatalog]);
 
   useEffect(() => {
     mounted.current = true;
@@ -354,18 +392,18 @@ function ManagedModelPanel({
   const levels = selectedModel?.efforts ?? [];
   const noEffort = Boolean(selectedModel && levels.length === 0);
   const displayModelName = selectedModel?.label || selection.model || executor || t('statusPanel.model');
-  // Core does not clear effort to null when a model declares discrete levels;
-  // normalize null/unknown values to levels[0] so heading, slider, and no-op agree.
-  const selectedEffort = levels.length > 0
-    ? (selection.effort && levels.includes(selection.effort) ? selection.effort : levels[0]!)
+  // Never coerce a missing/unknown effort into levels[0]; keep it unset (default)
+  // until the server reports or the user explicitly chooses a supported level.
+  const confirmedEffort = levels.length > 0 && selection.effort && levels.includes(selection.effort)
+    ? selection.effort
     : null;
-  const shownEffort = preview === undefined ? selectedEffort : preview;
+  const shownEffort = preview === undefined ? confirmedEffort : preview;
   const locked = !supported || running || blocked || saving;
 
   function handleEffortChange(next: string | null) {
     setPreview(undefined);
     if (locked || !selectedModel || levels.length === 0) return;
-    if ((next ?? null) === selectedEffort) return;
+    if ((next ?? null) === confirmedEffort) return;
     onSave(selectedModel.id, next);
   }
 
@@ -373,8 +411,8 @@ function ManagedModelPanel({
     setPreview(undefined);
     setShowModels(false);
     if (row.id === selection.model) return;
-    const nextEffort = row.efforts.length > 0
-      ? (selection.effort && row.efforts.includes(selection.effort) ? selection.effort : row.efforts[0]!)
+    const nextEffort = selection.effort && row.efforts.includes(selection.effort)
+      ? selection.effort
       : null;
     onSave(row.id, nextEffort);
   }
@@ -495,7 +533,7 @@ function ManagedModelPanel({
       <EffortSlider
         key={`${selection.model}:${levels.join(',')}`}
         levels={levels}
-        value={selectedEffort}
+        value={confirmedEffort}
         includeDefault={false}
         disabled={locked}
         onPreview={setPreview}
@@ -522,7 +560,7 @@ function ManagedModelPanel({
       </div>
     )}
 
-    {supported && !running && !loadingCatalog && !catalogFailed && catalog && catalog.length === 0 && (
+    {supported && !running && !loadingCatalog && !catalogFailed && !saveConflict && catalog && catalog.length === 0 && (
       <div className="pop-note">{t('pickers.noModels')}</div>
     )}
 

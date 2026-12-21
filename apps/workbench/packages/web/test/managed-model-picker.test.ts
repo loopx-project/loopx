@@ -10,6 +10,7 @@ import { t } from '../src/i18n';
 import {
   clearExecutorModelCatalogCache,
   fetchExecutorModelCatalog,
+  peekExecutorModelCatalog,
   type OriginalConversation,
 } from '../src/loopx/original-conversations';
 
@@ -243,6 +244,8 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
   assert.deepEqual(JSON.parse(calls[1]!.body!), {
     agent_model_id: 'gemini-4-helium',
     agent_reasoning_effort: 'medium',
+    expected_agent_id: 'agy-cli',
+    if_session_updated_at: agySession.updatedAt,
   });
 
   // Update parent target with confirmed readback -> shows pending-next-turn notice.
@@ -269,6 +272,8 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
   assert.deepEqual(JSON.parse(saveCalls[1]!.body!), {
     agent_model_id: 'gemini-4-helium',
     agent_reasoning_effort: 'high',
+    expected_agent_id: 'agy-cli',
+    if_session_updated_at: '2026-12-21T02:01:00Z',
   });
   assert.deepEqual(pendingEvents, [true, false, true, false]);
 
@@ -293,6 +298,8 @@ test('effort card + < Choose model apply immediately with zero Apply button, zer
   assert.deepEqual(JSON.parse(fastSave.body!), {
     agent_model_id: 'gemini-no-effort',
     agent_reasoning_effort: null,
+    expected_agent_id: 'agy-cli',
+    if_session_updated_at: '2026-12-21T02:01:00Z',
   });
 
   act(() => ui.unmount());
@@ -645,44 +652,172 @@ test('closing popover while save is in flight keeps request alive, calls onRead,
   act(() => ui.unmount());
 });
 
-test('effort=null normalizes to levels[0] consistently across heading, slider aria, and no-op ArrowLeft', async ctx => {
-  let saveCalls = 0;
-  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+test('unknown or missing effort shows default and first explicit low selection saves once (Home and pointer)', async ctx => {
+  const savedBodies: Array<Record<string, unknown>> = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
     if (url.endsWith('/model-settings')) {
-      saveCalls += 1;
-      return Response.json({ ok: false }, { status: 500 });
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      savedBodies.push(body);
+      return Response.json({
+        ok: true,
+        session: {
+          session_id: 'sess-agy-1',
+          goal_id: 'goal-1',
+          goal_instance_id: 'inst-1',
+          managed_agent_id: 'builder',
+          channel_id: 'agent.builder',
+          session_mode: 'managed_runtime',
+          status: 'ready',
+          agent_id: 'agy-cli',
+          executor_endpoint_id: 'agy-cli',
+          agent_model_id: 'gemini-4-neon',
+          agent_reasoning_effort: null,
+          requested_agent_model_id: body.agent_model_id,
+          requested_agent_reasoning_effort: body.agent_reasoning_effort,
+          model_settings_supported: true,
+          updated_at: '2026-12-21T02:03:00Z',
+        },
+      });
     }
     throw new Error(`Unexpected fetch: ${url}`);
   });
 
+  // 1) Missing effort -> default heading, null gauge, unset slider; first Home saves 'low', second Home is no-op.
+  let currentTarget: OriginalConversation = { ...agySession, effort: undefined };
   const ui = create(React.createElement(ManagedModelPicker, {
-    target: { ...agySession, effort: undefined },
+    target: currentTarget,
     token: 'tok',
+    onRead: row => { currentTarget = row; },
   }));
+  assert.equal(ui.root.findByType(IconEffortGauge).props.level, null);
   await act(async () => {
     ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
   });
 
   const heading = ui.root.findByProps({ className: 'effort-value' });
   const slider = ui.root.findByProps({ role: 'slider' });
-  const expectedLow = EFFORT_LABELS['low'] ?? 'low';
-  assert.equal(allText(heading), expectedLow);
-  assert.equal(slider.props['aria-valuenow'], 0);
-  assert.equal(slider.props['aria-valuetext'], expectedLow);
+  assert.equal(allText(heading), t('pickers.default'));
+  assert.equal(slider.props['aria-valuetext'], t('pickers.default'));
+  assert.match(slider.props.className, /\bis-default\b/);
+  assert.equal(slider.findAll(n => typeof n.props.className === 'string' && n.props.className.includes('filled')).length, 0);
+  assert.equal(ui.root.findByType(IconEffortGauge).props.level, null);
 
-  // ArrowLeft at index 0 is a no-op (no redundant POST).
   await act(async () => {
-    slider.props.onKeyDown({ key: 'ArrowLeft', preventDefault() {} });
-    await new Promise(resolve => setTimeout(resolve, 0));
+    slider.props.onKeyDown({ key: 'Home', preventDefault() {} });
   });
-  assert.equal(saveCalls, 0);
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0]!.agent_reasoning_effort, 'low');
 
-  // ArrowRight moves to medium and triggers a real save.
+  // After readback updates selection.effort to 'low', pressing Home again sends 0 additional requests.
   await act(async () => {
-    slider.props.onKeyDown({ key: 'ArrowRight', preventDefault() {} });
+    ui.update(React.createElement(ManagedModelPicker, {
+      target: currentTarget,
+      token: 'tok',
+      onRead: row => { currentTarget = row; },
+    }));
   });
-  assert.equal(saveCalls, 1);
+  assert.equal(allText(ui.root.findByProps({ className: 'effort-value' })), EFFORT_LABELS['low'] ?? 'low');
+  await act(async () => {
+    ui.root.findByProps({ role: 'slider' }).props.onKeyDown({ key: 'Home', preventDefault() {} });
+  });
+  assert.equal(savedBodies.length, 1);
+  act(() => ui.unmount());
+
+  // 2) Unmatched effort string -> also displays default/null gauge; switching model sends null,
+  //    and pointer click on stop 0 explicitly saves 'low'.
+  savedBodies.length = 0;
+  const unmatchedTarget: OriginalConversation = { ...agySession, effort: 'ultra' };
+  const ptrUi = create(React.createElement(ManagedModelPicker, {
+    target: unmatchedTarget,
+    token: 'tok',
+  }));
+  await act(async () => {
+    ptrUi.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.equal(allText(ptrUi.root.findByProps({ className: 'effort-value' })), t('pickers.default'));
+  assert.equal(ptrUi.root.findByType(IconEffortGauge).props.level, null);
+
+  // Switching to another model with efforts when current effort is unmatched sends null instead of fabricating efforts[0].
+  await act(async () => {
+    ptrUi.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const heliumBtn = ptrUi.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini 4 Helium'))!;
+    heliumBtn.props.onClick();
+  });
+  assert.equal(savedBodies.length, 1);
+  assert.equal(savedBodies[0]!.agent_model_id, 'gemini-4-helium');
+  assert.equal(savedBodies[0]!.agent_reasoning_effort, null);
+
+  const ptrSlider = ptrUi.root.findByProps({ role: 'slider' });
+  const rail = { getBoundingClientRect: () => ({ left: 0, width: 100 }) };
+  const pointerEvent = {
+    isPrimary: true, button: 0, pointerId: 1, clientX: 0,
+    preventDefault() {},
+    currentTarget: {
+      focus() {},
+      querySelector: () => rail,
+      setPointerCapture() {},
+      hasPointerCapture: () => true,
+      releasePointerCapture() {},
+    },
+  };
+  await act(async () => {
+    ptrSlider.props.onPointerDown(pointerEvent);
+    ptrSlider.props.onPointerUp(pointerEvent);
+  });
+  assert.equal(savedBodies.length, 2);
+  assert.equal(savedBodies[1]!.agent_reasoning_effort, 'low');
+  act(() => ptrUi.unmount());
+});
+
+test('409 conflict invalidates catalog cache, clears stale panel, surfaces conflict message, and triggers onConflict after lease release', async ctx => {
+  const calls: Array<{ url: string; body?: Record<string, unknown> }> = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    calls.push({ url, body: typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined });
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      return Response.json({ ok: false, error_code: 'session_conflict', error: 'session changed' }, { status: 409 });
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const events: string[] = [];
+  const ui = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+    onPending: active => events.push(active ? 'pending:true' : 'pending:false'),
+    onConflict: () => events.push('conflict'),
+  }));
+
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  assert.ok(peekExecutorModelCatalog('goal-1', 'agy-cli', 'tok', 'sess-agy-1'));
+  await act(async () => {
+    ui.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const heliumBtn = ui.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini 4 Helium'))!;
+    heliumBtn.props.onClick();
+  });
+
+  const saveCall = calls.find(c => c.url.endsWith('/model-settings'));
+  assert.ok(saveCall);
+  assert.deepEqual(saveCall.body, {
+    agent_model_id: 'gemini-4-helium',
+    agent_reasoning_effort: 'medium',
+    expected_agent_id: 'agy-cli',
+    if_session_updated_at: agySession.updatedAt,
+  });
+  assert.equal(peekExecutorModelCatalog('goal-1', 'agy-cli', 'tok', 'sess-agy-1'), undefined);
+  assert.equal(calls.filter(c => c.url.endsWith('/api/chat/agent-model-options')).length, 1);
+  assert.equal(allText(ui.root.findByProps({ role: 'alert' })), t('loopx.original.dialConflict'));
+  assert.equal(ui.root.findAllByProps({ role: 'slider' }).length, 0);
+  assert.deepEqual(events, ['pending:true', 'pending:false', 'conflict']);
   act(() => ui.unmount());
 });
 

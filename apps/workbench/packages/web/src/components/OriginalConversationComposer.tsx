@@ -148,6 +148,7 @@ export interface OriginalConversationComposerProps {
     blocked: boolean;
     onPending: (active: boolean) => void;
     onRead: (row: OriginalConversation) => void;
+    onConflict?: () => void;
   };
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
@@ -681,6 +682,7 @@ export function OriginalConversationComposer(props: OriginalConversationComposer
             blocked={Boolean(modelHandoff?.blocked)}
             onPending={modelHandoff?.onPending}
             onRead={modelHandoff?.onRead}
+            onConflict={modelHandoff?.onConflict}
           />}
           {showStop ? stopSlot : showSplit ? <SplitSendButton
             key={activeTurn?.turnId}

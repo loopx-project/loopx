@@ -362,20 +362,35 @@ def _session_model_catalog(controller: ChatRuntimeController, session: dict[str,
     return None
 
 
+def _optional_snapshot_token(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field} must be a non-empty string")
+    return value
+
+
 def configure_session_model(controller: ChatRuntimeController, session_id: str, *, model: str,
-                            effort: str | None = None) -> dict[str, Any]:
+                            effort: str | None = None,
+                            expected_agent_id: str | None = None,
+                            if_session_updated_at: str | None = None) -> dict[str, Any]:
     """Save same-executor choices for the Session's next Turn, never replace it.
 
     Ordinary Codex sessions may save while busy (the active Turn keeps its
-    adapter). Managed Goal sessions reject updates while a Turn is active so
-    the in-flight execution boundary stays unambiguous. Between Turns the
-    existing resume owner confirms the requested settings on the same thread.
+    adapter). Managed Goal sessions require expected_agent_id and
+    if_session_updated_at and reject updates while a Turn is active so both the
+    executor binding and the in-flight execution boundary stay unambiguous.
+    Between Turns the existing resume owner confirms the requested settings on
+    the same thread.
     """
+    from ...chat.store import ChatSessionConflictError
     from ...hosts.errors import CodexChatAgentError
 
     model = normalize_agent_model_id(model)
     if effort is not None:
         effort = normalize_agent_reasoning_effort(effort)
+    expected_agent_id = _optional_snapshot_token(expected_agent_id, "expected_agent_id")
+    if_session_updated_at = _optional_snapshot_token(if_session_updated_at, "if_session_updated_at")
     with controller._session_adapter_lock(session_id):
         session = controller.store.load_session(session_id)
         if session is None or session.get("status") == "closed":
@@ -384,6 +399,17 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
             raise CodexChatAgentError("Change this conversation's configuration in its owning host or settings.",
                                       error_code="unsupported_configuration", gate=None)
         is_managed = session.get("managed_agent_id") is not None
+        if is_managed and (expected_agent_id is None or if_session_updated_at is None):
+            raise ValueError("managed model settings require expected_agent_id and if_session_updated_at")
+        if (
+            (expected_agent_id is not None and session.get("agent_id") != expected_agent_id)
+            or (if_session_updated_at is not None and session.get("updated_at") != if_session_updated_at)
+        ):
+            raise CodexChatAgentError(
+                "The session changed; refresh its current executor and settings before retrying.",
+                error_code="session_conflict",
+                gate=None,
+            )
         if is_managed and (session.get("status") in {"busy", "resuming"} or session.get("active_turn_id")):
             raise CodexChatAgentError("Wait for the active turn to finish before changing this session's model.",
                                       error_code="session_busy", gate=None)
@@ -410,12 +436,21 @@ def configure_session_model(controller: ChatRuntimeController, session_id: str, 
         if session.get("project_context") is not None:
             controller.project_contexts.session_context(session)
         expected_statuses = {"ready", "resume_failed"} if is_managed else {"ready", "busy", "resuming", "resume_failed"}
-        return controller.store.update_session(
-            session_id,
-            expected_statuses=expected_statuses,
-            requested_agent_model_id=model,
-            requested_agent_reasoning_effort=selected_effort,
-        )
+        try:
+            return controller.store.update_session(
+                session_id,
+                expected_statuses=expected_statuses,
+                expected_updated_at=if_session_updated_at,
+                expected_agent_id=expected_agent_id,
+                requested_agent_model_id=model,
+                requested_agent_reasoning_effort=selected_effort,
+            )
+        except ChatSessionConflictError as exc:
+            raise CodexChatAgentError(
+                "The session changed; refresh its current executor and settings before retrying.",
+                error_code="session_conflict",
+                gate=None,
+            ) from exc
 
 
 def observed_model_settings(adapter: ChatRuntimeAdapter, requested_effort: str | None = None,

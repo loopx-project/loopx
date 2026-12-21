@@ -3983,6 +3983,7 @@ export const ja: Messages = {
   'loopx.original.dialReadOnlyHint': 'このセッションではモデル変更できません。別モデルを使うには新しいセッションを開始してください。',
   'loopx.original.dialLoadFailed': 'モデル一覧を読み込めません。',
   'loopx.original.dialSaveFailed': 'モデル設定を保存できませんでした。再試行してください。',
+  'loopx.original.dialConflict': 'セッションが変更されました。最新の実行環境と設定を読み込み直してください。',
   'loopx.original.sendError': 'メッセージを完了できませんでした。会話を確認して再試行してください。',
   'loopx.original.task': '管理対象タスク',
   'loopx.original.chooseTask': 'タスクを選択',

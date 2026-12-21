@@ -1396,6 +1396,7 @@ function AgentConversations({
           running: Boolean(activeTurn),
           blocked: controlBusy || refreshError,
           onPending: setHandoffPending,
+          onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
             if (selectedRef.current?.sessionId !== row.sessionId) return;
             // Same-executor model/effort updates retain the live composer and capabilities

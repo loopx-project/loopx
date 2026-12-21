@@ -412,28 +412,49 @@ def test_managed_oar_same_executor_model_settings_and_negative_cases(tmp_path, m
         assert sess_opt_status == 200 and sess_opt_body["supported"] is True
         assert [row["value"] for row in sess_opt_body["model"]["options"]] == ["first-model", "second-model"]
 
-        # Reject invalid model & effort without mutating the session.
+        # Reject missing or malformed snapshot guards on managed sessions.
         before = store.load_session(sid)
-        bad_model_status, bad_model = post(f"/api/chat/sessions/{sid}/model-settings",
-            {"agent_model_id": "gpt-6-luna", "agent_reasoning_effort": "high"})
+        for missing_body in (
+            {"agent_model_id": "second-model", "agent_reasoning_effort": "high"},
+            {"agent_model_id": "second-model", "expected_agent_id": agent_id},
+            {"agent_model_id": "second-model", "if_session_updated_at": before["updated_at"]},
+            {"agent_model_id": "second-model", "expected_agent_id": "", "if_session_updated_at": before["updated_at"]},
+            {"agent_model_id": "second-model", "expected_agent_id": agent_id, "if_session_updated_at": "   "},
+        ):
+            missing_status, _ = post(f"/api/chat/sessions/{sid}/model-settings", missing_body)
+            assert missing_status == 400, missing_body
+        assert store.load_session(sid) == before
+
+        # Reject invalid model & effort without mutating the session.
+        bad_model_status, bad_model = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "gpt-6-luna", "agent_reasoning_effort": "high",
+            "expected_agent_id": agent_id, "if_session_updated_at": before["updated_at"],
+        })
         assert bad_model_status == 424 and bad_model["error_code"] == "unsupported_configuration"
-        bad_effort_status, bad_effort = post(f"/api/chat/sessions/{sid}/model-settings",
-            {"agent_model_id": "second-model", "agent_reasoning_effort": "ultra"})
+        bad_effort_status, bad_effort = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "second-model", "agent_reasoning_effort": "ultra",
+            "expected_agent_id": agent_id, "if_session_updated_at": before["updated_at"],
+        })
         assert bad_effort_status == 424 and bad_effort["error_code"] == "unsupported_configuration"
         assert store.load_session(sid) == before
 
         # Reject updates while a managed turn is busy.
         store.update_session(sid, status="busy", active_turn_id="active-turn")
         busy_snapshot = store.load_session(sid)
-        busy_status, busy_body = post(f"/api/chat/sessions/{sid}/model-settings",
-            {"agent_model_id": "second-model", "agent_reasoning_effort": "high"})
+        busy_status, busy_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "second-model", "agent_reasoning_effort": "high",
+            "expected_agent_id": agent_id, "if_session_updated_at": busy_snapshot["updated_at"],
+        })
         assert busy_status == 409 and busy_body["error_code"] == "session_busy"
         assert store.load_session(sid) == busy_snapshot
         store.update_session(sid, status="ready", active_turn_id=None)
 
         # Save same-executor model & effort without replacing the thread or executor.
-        status, body = post(f"/api/chat/sessions/{sid}/model-settings",
-            {"agent_model_id": "second-model", "agent_reasoning_effort": "high"})
+        ready_snapshot = store.load_session(sid)
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "second-model", "agent_reasoning_effort": "high",
+            "expected_agent_id": agent_id, "if_session_updated_at": ready_snapshot["updated_at"],
+        })
         assert status == 200, body
         after = store.load_session(sid)
         assert after["session_id"] == sid
@@ -460,8 +481,10 @@ def test_managed_codex_and_claude_same_executor_model_settings(tmp_path, monkeyp
     try:
         sid = session["session_id"]
         assert store.public_session(session)["model_settings_supported"] is True
-        status, body = post(f"/api/chat/sessions/{sid}/model-settings",
-            {"agent_model_id": "second", "agent_reasoning_effort": "high"})
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "second", "agent_reasoning_effort": "high",
+            "expected_agent_id": "codex", "if_session_updated_at": session["updated_at"],
+        })
         assert status == 200 and body["session"]["requested_agent_model_id"] == "second"
         assert body["session"]["requested_agent_reasoning_effort"] == "high"
         assert store.load_session(sid)["upstream_thread_id"] == "codex-thread"
@@ -515,13 +538,18 @@ def test_managed_codex_and_claude_same_executor_model_settings(tmp_path, monkeyp
             {"agent_model_id": "gpt-6-luna"},
             {"agent_model_id": "claude-opus-4-6", "agent_reasoning_effort": "high"},
         ):
-            bad_status, bad_body = post(f"/api/chat/sessions/{sid}/model-settings", payload)
+            bad_status, bad_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+                **payload,
+                "expected_agent_id": "claude-code",
+                "if_session_updated_at": before["updated_at"],
+            })
             assert bad_status == 424 and bad_body["error_code"] == "unsupported_configuration"
         assert store.load_session(sid) == before
 
         # Concrete Claude model ID with catalog effort works.
         ok_status, ok_body = post(f"/api/chat/sessions/{sid}/model-settings", {
             "agent_model_id": "claude-sonnet-4-6", "agent_reasoning_effort": "medium",
+            "expected_agent_id": "claude-code", "if_session_updated_at": before["updated_at"],
         })
         assert ok_status == 200, ok_body
         assert ok_body["session"]["requested_agent_model_id"] == "claude-sonnet-4-6"
@@ -530,6 +558,7 @@ def test_managed_codex_and_claude_same_executor_model_settings(tmp_path, monkeyp
         # Switching to a model without effort support omits requested effort without corrupting observed effort.
         opus_status, opus_body = post(f"/api/chat/sessions/{sid}/model-settings", {
             "agent_model_id": "claude-opus-4-6",
+            "expected_agent_id": "claude-code", "if_session_updated_at": ok_body["session"]["updated_at"],
         })
         assert opus_status == 200, opus_body
         assert opus_body["session"]["requested_agent_model_id"] == "claude-opus-4-6"
@@ -665,5 +694,129 @@ def test_agent_model_options_session_scoped_discovery_and_guards(tmp_path, monke
         })
         assert wt_status == 200 and wt_body["supported"] is True
         assert seen_cwds == [str(verified_wt)]
+    finally:
+        cleanup()
+
+
+def test_managed_model_settings_rejects_stale_executor_after_in_place_handoff(tmp_path, monkeypatch):
+    store, _controller, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id="opencode", adapter_kind="oar_runtime",
+        upstream_mode="default", model="shared-model", effort="medium",
+    )
+    sid = session["session_id"]
+    stale_executor = session["agent_id"]
+    stale_updated_at = session["updated_at"]
+    probed_runtimes: list[str] = []
+
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=lambda rid, **_kw: (
+            probed_runtimes.append(rid) or {
+                "available": True,
+                "models": {"kind": "ok", "models": [
+                    {"id": "shared-model", "displayName": "Shared", "effortLevels": ["low", "high"]},
+                ]},
+            } if rid in {"opencode", "pi"} else {"available": False}
+        ),
+    ))
+    try:
+        # In-place handoff reuses the same session_id on a replacement executor with overlapping model ID.
+        handed_off = store.handoff_managed_session(
+            store.load_session(sid),
+            {
+                "agent_id": "pi",
+                "executor_endpoint_id": "pi",
+                "adapter_kind": "oar_runtime",
+                "upstream_mode": "default",
+                "upstream_thread_id": "pi-thread",
+                "agent_model_id": "shared-model",
+                "agent_reasoning_effort": "low",
+                "agent_service_tier": None,
+                "requested_agent_model_id": "shared-model",
+                "requested_agent_reasoning_effort": "low",
+            },
+            before_publish=lambda: None,
+        )
+        assert handed_off["session_id"] == sid
+        assert handed_off["agent_id"] == "pi"
+        assert handed_off["updated_at"] != stale_updated_at
+
+        # Stale save from old executor window must return 409 before catalog probe or write.
+        stale_status, stale_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "shared-model",
+            "agent_reasoning_effort": "high",
+            "expected_agent_id": stale_executor,
+            "if_session_updated_at": stale_updated_at,
+        })
+        assert stale_status == 409 and stale_body["error_code"] == "session_conflict"
+        assert probed_runtimes == []
+        after_stale = store.load_session(sid)
+        assert after_stale == handed_off
+        assert after_stale["agent_id"] == "pi"
+        assert after_stale["requested_agent_reasoning_effort"] == "low"
+
+        # Fresh snapshot save against the replacement executor succeeds.
+        fresh_status, fresh_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "shared-model",
+            "agent_reasoning_effort": "high",
+            "expected_agent_id": "pi",
+            "if_session_updated_at": handed_off["updated_at"],
+        })
+        assert fresh_status == 200, fresh_body
+        assert fresh_body["session"]["agent_id"] == "pi"
+        assert fresh_body["session"]["requested_agent_reasoning_effort"] == "high"
+    finally:
+        cleanup()
+
+
+def test_managed_model_settings_rejects_handoff_racing_between_load_and_atomic_write(tmp_path, monkeypatch):
+    store, _controller, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id="opencode", adapter_kind="oar_runtime",
+        upstream_mode="default", model="shared-model", effort="medium",
+    )
+    sid = session["session_id"]
+    stale_updated_at = session["updated_at"]
+    raced_session: dict = {}
+
+    def racing_probe(rid, **_kw):
+        if rid == "opencode" and not raced_session:
+            raced_session.update(store.handoff_managed_session(
+                store.load_session(sid),
+                {
+                    "agent_id": "pi",
+                    "executor_endpoint_id": "pi",
+                    "adapter_kind": "oar_runtime",
+                    "upstream_mode": "default",
+                    "upstream_thread_id": "pi-race-thread",
+                    "agent_model_id": "shared-model",
+                    "agent_reasoning_effort": "low",
+                    "agent_service_tier": None,
+                    "requested_agent_model_id": "shared-model",
+                    "requested_agent_reasoning_effort": "low",
+                },
+                before_publish=lambda: None,
+            ))
+        return {
+            "available": True,
+            "models": {"kind": "ok", "models": [
+                {"id": "shared-model", "displayName": "Shared", "effortLevels": ["low", "high"]},
+            ]},
+        } if rid == "opencode" else {"available": False}
+
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=racing_probe,
+    ))
+    try:
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "shared-model",
+            "agent_reasoning_effort": "high",
+            "expected_agent_id": "opencode",
+            "if_session_updated_at": stale_updated_at,
+        })
+        assert status == 409 and body["error_code"] == "session_conflict"
+        persisted = store.load_session(sid)
+        assert raced_session
+        assert persisted == raced_session
+        assert persisted["agent_id"] == "pi"
+        assert persisted["requested_agent_reasoning_effort"] == "low"
     finally:
         cleanup()

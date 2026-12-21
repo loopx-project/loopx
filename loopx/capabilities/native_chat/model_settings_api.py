@@ -123,19 +123,36 @@ class ChatModelSettingsRequestMixin:
     def _configure_session_model(self, session_id: str) -> None:
         try:
             body = self._read_json()
-            if "agent_model_id" not in body or set(body) - {"agent_model_id", "agent_reasoning_effort"}:
-                raise ValueError("model settings require agent_model_id and optional agent_reasoning_effort")
+            allowed_keys = {
+                "agent_model_id",
+                "agent_reasoning_effort",
+                "expected_agent_id",
+                "if_session_updated_at",
+            }
+            if "agent_model_id" not in body or set(body) - allowed_keys:
+                raise ValueError(
+                    "model settings require agent_model_id and optional "
+                    "agent_reasoning_effort, expected_agent_id, if_session_updated_at"
+                )
+            for field in ("expected_agent_id", "if_session_updated_at"):
+                if field in body and (not isinstance(body[field], str) or not body[field].strip()):
+                    raise ValueError(f"{field} must be a non-empty string")
             session = self.server.chat_store.load_session(session_id)
             if session is None:
                 raise KeyError("chat session was not found")
             self._session_context(session)
-            updated = self.server.runtime_controller.configure_session_model(session_id,
-                model=body["agent_model_id"], effort=body.get("agent_reasoning_effort"))
+            updated = self.server.runtime_controller.configure_session_model(
+                session_id,
+                model=body["agent_model_id"],
+                effort=body.get("agent_reasoning_effort"),
+                expected_agent_id=body.get("expected_agent_id"),
+                if_session_updated_at=body.get("if_session_updated_at"),
+            )
         except KeyError:
             self._send_error("chat session was not found", status=404)
             return
         except CodexChatAgentError as exc:
-            status = 409 if exc.error_code == "session_busy" else 424
+            status = 409 if exc.error_code in {"session_busy", "session_conflict"} else 424
             self._send_error(str(exc), status=status, error_code=exc.error_code, gate=exc.gate)
             return
         except (ValueError, TypeError) as exc:

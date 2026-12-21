@@ -719,6 +719,16 @@ export function peekExecutorModelCatalog(
   return cloneCatalog(entry.models);
 }
 
+export function invalidateExecutorModelCatalog(
+  goalId: string,
+  executorId: string,
+  token: string | undefined,
+  sessionId?: string,
+): void {
+  if (!modelValue(executorId)) return;
+  executorCatalogCache.delete(executorCatalogCacheKey(goalId, executorId, token, sessionId));
+}
+
 export function clearExecutorModelCatalogCache(): void {
   executorCatalogCache.clear();
 }
@@ -786,6 +796,7 @@ export async function saveManagedModelSettings(
 ): Promise<OriginalConversation> {
   signal.throwIfAborted();
   if (!row.modelSettingsSupported || !modelValue(row.executorId) || !modelValue(choice.model)
+    || !row.updatedAt || !row.updatedAt.trim()
     || (choice.effort != null && !modelValue(choice.effort))) {
     throw new ManagedDirectoryChanged();
   }
@@ -797,6 +808,8 @@ export async function saveManagedModelSettings(
     body: JSON.stringify({
       agent_model_id: choice.model,
       agent_reasoning_effort: choice.effort ?? null,
+      expected_agent_id: row.executorId,
+      if_session_updated_at: row.updatedAt,
     }),
   });
   if (!response.ok) throw new OriginalConversationReadError(response.status);

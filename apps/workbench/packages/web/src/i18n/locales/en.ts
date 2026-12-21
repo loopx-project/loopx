@@ -3987,6 +3987,7 @@ export const en: Messages = {
   'loopx.original.dialReadOnlyHint': 'Model changes are unavailable for this session. Start a new session to choose another.',
   'loopx.original.dialLoadFailed': 'Could not load models.',
   'loopx.original.dialSaveFailed': 'Could not save model settings. Retry.',
+  'loopx.original.dialConflict': 'Session changed. Refresh to load the current executor and settings.',
   'loopx.original.sendError': 'Could not finish the message. Check the conversation and retry.',
   'loopx.original.task': 'Managed task',
   'loopx.original.chooseTask': 'Choose a task',
