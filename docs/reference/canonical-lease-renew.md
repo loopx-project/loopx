@@ -388,6 +388,14 @@ loopx --registry registry.json todo update \
   --task-lease-idempotency-key execution-b --task-lease-expected-version 4
 ```
 
+For a handover based on a preview, add `--expected-revision "$revision"` to
+`transfer --transfer-claim`. Use the exact `provider_revision` from the reviewed
+`handoff inspect` response. A note edit can leave the lease version unchanged.
+Any change to the Goal's coordination revision before the write requires a fresh
+review. After a lost response, retry with the **original** revision and arguments.
+Changing or dropping that revision cannot replay the receipt. Omitting the option
+on the initial call keeps the existing transfer behavior.
+
 The sender must hold the exact active owner/key/version tuple and the open active
 Agent Todo claim. Both agents must satisfy the existing registration, exclusion
 and binding rules. A fixed `bound_agent` is preserved; this command cannot change
@@ -738,8 +746,13 @@ claim；两种转交都不覆盖 exclusion 或扩大 scope。释放只凭匹配 
 和绑定规则。固定 `bound_agent` 不会被偷偷改写。未认领任务继续使用原 lease-only
 操作，旧 writer 拒绝联合交接，不模拟两次独立写入。
 
-联合提交保留 Todo ID、依赖、要求、证据和 scope；旧 continuation note 保留原文，
-但 claim 改变后其 facts 校验失效。相同 Agent 换新 execution key 只推进租约，不伪造
+从预览发起交接时，给 `transfer --transfer-claim` 加上 `--expected-revision "$revision"`，
+传入已复核的 `handoff inspect` 结果中的 `provider_revision`。修改备注可能不改变租约版本。
+写入前若 Goal 协调版本已变化，须重新复核。响应丢失时按原版本和原参数重试，删除或更换
+版本无法重放该回执。首次调用省略该选项时保留原有行为。
+
+联合提交保留 Todo ID、依赖、要求、证据和 scope。有效的 continuation note 随 claim
+一起更新事实绑定，已失效及普通备注保留原文。相同 Agent 换新 execution key 只推进租约，不伪造
 claim 修改。旧执行者不能继续更新/完成，新执行者沿用普通 proof-bearing 命令。
 回执中的 `claimed_by` 是历史交接结果；重放不会恢复旧归属。开始新操作前 inspect，
 丢响应重试则沿用原参数及原 version。digest 绑定显式选项、接收者/key 和 TTL，不能
