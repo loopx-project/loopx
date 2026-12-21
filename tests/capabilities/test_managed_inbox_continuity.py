@@ -9,7 +9,7 @@ import pytest
 from loopx.cli_commands.manager_inbox import _read_markdown
 from loopx.control_plane.collaboration.peers import request
 from loopx.control_plane.turn_driver.decision_capture import read_context_capture_file
-from loopx.control_plane.turn_driver.session_context import managed_session_inbox_delivery
+from loopx.control_plane.turn_driver.session_context import managed_session_inbox_delivery, managed_session_model_delivery
 from test_managed_turn_operator_inbox import _deliver
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import managed_fixture
@@ -57,6 +57,87 @@ def test_continuity_requires_the_same_member_session_grant_and_epoch(tmp_path, c
     assert _render(tmp_path, "first", snapshot)[0] == snapshot
     current = _snapshot("current")
     assert _render(tmp_path, "second", current, **change)[0] == current
+
+
+def test_actor_lifetime_resets_both_streams_even_when_the_request_has_no_reference(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    packet = {"detail_ref": {"context_read": "current"}, "task_context": {"goal_id": "goal"}}
+    instructions = "Preserve the current scope. " * 400
+    full = instructions + json.dumps(packet)
+    for i, instance in enumerate("aabba"):
+        turn = f"turn-{i}"
+        settings = dict(root=tmp_path / "context-delivery", host="codex", session_id="session",
+                        native_session="thread", identity={"agent_id": "member", "goal_id": "goal"},
+                        policy={"type": "readOnly"}, capture_id=turn, epoch="v1", goal_instance_id=instance)
+        model = managed_session_model_delivery(**settings)(instructions, packet, full)
+        inbox, digest = _render(tmp_path, turn, _snapshot(turn), goal_instance_id=instance)
+        if i in (1, 3):
+            assert '"continuity_basis":"captured_file"' in model
+            assert digest is None and inbox["mode"] == "delta"
+        else:
+            assert model == full
+            assert digest and inbox == _snapshot(turn)
+
+
+@pytest.mark.parametrize("conflict", [
+    {"goal_ref": {"goal_id": "goal", "goal_instance_id": "ginst_" + "b" * 32}},
+    {"goal_ref": {"goal_id": "other", "goal_instance_id": "ginst_" + "a" * 32}},
+    {"task_context": {"goal_ref": {"goal_id": "goal", "goal_instance_id": "ginst_" + "b" * 32}}},
+    {"task_context": {"agent_identity": {"agent_id": "other"}}},
+    {"detail_ref": {"context_read": "current", "captured_decision": {"goal_id": "other", "agent_id": "member"}}},
+])
+def test_conflicting_actor_and_packet_do_not_advance_the_model_cursor(tmp_path, conflict, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    settings = dict(root=tmp_path / "delivery", host="oar",
+                    session_id="session", native_session="thread",
+                    identity={"agent_id": "member", "goal_id": "goal"}, policy={},
+                    epoch="before", goal_instance_id="ginst_" + "a" * 32)
+    instructions = "Preserve the current scope. " * 400
+    packet = {"detail_ref": {"context_read": "current"}, "task_context": {
+        "goal_id": "goal", "agent_identity": {"agent_id": "member"},
+        "goal_ref": {"goal_id": "goal", "goal_instance_id": settings["goal_instance_id"]}}}
+
+    def render(turn, payload):
+        full = instructions + json.dumps(payload)
+        return managed_session_model_delivery(**settings, capture_id=turn)(instructions, payload, full)
+
+    invalid = {**packet, **conflict}
+    assert render("cold-conflict", invalid) == instructions + json.dumps(invalid)
+    assert not settings["root"].exists()
+    render("original", packet)
+    cursor, = settings["root"].rglob("session.json")
+    before = cursor.read_bytes()
+    for turn in ("conflict", "repeated"):
+        assert render(turn, invalid) == instructions + json.dumps(invalid)
+        assert cursor.read_bytes() == before
+    assert '"continuity_basis":"captured_file"' in render("same-owner", packet)
+
+
+def test_unbound_host_does_not_save_contradictory_lifetimes(tmp_path, monkeypatch):
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    render = managed_session_model_delivery(
+        root=tmp_path / "delivery", host="oar", session_id="session", native_session="thread",
+        identity={"agent_id": "member", "goal_id": "goal"}, policy={}, capture_id="one", epoch="before")
+    packet = {"detail_ref": {"context_read": "current"},
+              "goal_ref": {"goal_id": "goal", "goal_instance_id": "ginst_" + "a" * 32},
+              "task_context": {"goal_ref": {"goal_id": "goal", "goal_instance_id": "ginst_" + "b" * 32}}}
+    assert render("read", packet, "full") == "full"
+    assert not (tmp_path / "delivery").exists()
+
+
+@pytest.mark.parametrize("change", [
+    {"epoch": ""}, {"native_session": " "}, {"session_id": ""}, {"capture_id": ""},
+    {"identity": {"goal_id": "goal"}}, {"goal_instance_id": " "},
+])
+def test_incomplete_session_uses_full_inputs_without_creating_a_cursor(tmp_path, change):
+    settings = dict(root=tmp_path / "delivery", host="codex", session_id="session", native_session="thread",
+                    identity={"agent_id": "member", "goal_id": "goal"}, policy={}, capture_id="one",
+                    epoch="before", goal_instance_id="original")
+    settings.update(change)
+    packet = {"detail_ref": {"context_read": "current"}, "task_context": {}}
+    assert managed_session_model_delivery(**settings)("read", packet, "full") == "full"
+    assert managed_session_inbox_delivery(_snapshot("current"), 5000, **settings) is None
+    assert not settings["root"].exists()
 
 
 @pytest.mark.parametrize("missing", [True, False])

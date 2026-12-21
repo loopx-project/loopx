@@ -21,6 +21,7 @@
   "work_item.task_graph.goal_topology",
   "work_item.task_graph.status",
   "work_item.replan_semantics.project",
+  "work_item.autonomous_replan_ack_history.project",
   "quota.settlement.read",
   "quota.spend.commit",
   "quota.turn_envelope.evaluate",
@@ -33,6 +34,7 @@
   "state.recovery.archive.verify",
   "state.recovery.manifest.verify",
   "runtime.checkpoint_artifacts",
+  "runtime.reward_rendering.project",
   "explore.yardstick_fidelity.evaluate",
   "explore.counterfactual_continuation.evaluate",
   "explore.evolutionary_population.evaluate",
@@ -40,7 +42,9 @@
   "explore.checkpoint_ratchet.evaluate",
   "work_item.external_progress_review.evaluate",
   "goals.goal_channel_projection.policy",
+  "goal.lifecycle_board.project",
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
-  "agents.scope.evaluate"
+  "agents.scope.evaluate",
+  "status.diagnose_projection.project"
 ]

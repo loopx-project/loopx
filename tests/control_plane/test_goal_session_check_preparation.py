@@ -1084,3 +1084,24 @@ def test_unbound_legacy_session_direct_send_preserves_default_native_payload(
     assert (
         fixture.native.execution_mode is False and fixture.native.sandbox == "read-only"
     )
+
+
+def test_managed_full_access_needs_current_grant_and_resets_on_chat(original_check, monkeypatch):
+    from loopx.capabilities.native_chat import codex_adapter
+    session, adapter = original_check.native, original_check.adapter
+    host = {"config": {}}
+    monkeypatch.setattr(codex_adapter, "host_network_sandbox_disabled", lambda: False)
+    captured = _capture_native_dispatch(original_check, monkeypatch, host_config=host)
+    policy = {"type": "dangerFullAccess"}
+    session._launch_guard = codex_adapter.CodexNetworkTaskGuard(nullcontext, session)
+    with pytest.raises(ValueError):
+        adapter.start_native_task_turn("No permission.", None, policy)
+    session._launch_guard = codex_adapter.CodexNetworkTaskGuard(nullcontext, session, full_access=True)
+    adapter.start_native_task_turn("Approved.", None, policy)
+    assert captured[-1]["params"]["sandboxPolicy"] == policy
+    host["config"]["default_permissions"] = "restricted"
+    with pytest.raises(ValueError):
+        adapter.start_native_task_turn("Changed.", None, policy)
+    session._launch_guard = None
+    adapter.start_turn("Read only.", None)
+    assert captured[-1]["params"]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}

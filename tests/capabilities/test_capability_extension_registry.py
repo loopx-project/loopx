@@ -509,6 +509,44 @@ def test_cli_lists_and_shows_explicit_extension_manifest(
     assert shown["capability"]["provider_state"]["ready"] is False
 
 
+def test_discover_public_outcomes_then_inspect_without_enabling(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    manifest = _write_manifest(tmp_path / "extension.toml")
+    runtime = tmp_path / "runtime"
+    route = ["--runtime-root", str(runtime), "capability"]
+    source = ["--extension-manifest", str(manifest)]
+    query = [*route, "list", *source, "--outcomes"]
+    assert main([*query, "--format", "json"]) == 0
+    page = json.loads(capsys.readouterr().out)
+    rows = []
+    while True:
+        assert page["read_only"] and not page["execution_authorized"]
+        assert 0 < len(page["capabilities"]) <= 8
+        rows.extend(page["capabilities"])
+        if page["next_page"] is None:
+            break
+        assert page["next_page"] == page["page"] + 1
+        assert main([*query, str(page["next_page"]), "--format", "json"]) == 0
+        page = json.loads(capsys.readouterr().out)
+    assert [row["id"] for row in rows] == [*BUILTIN_IDS, "sample-report"]
+    match, = [row for row in rows if row["user_value"] == "Prove provider-aware capability composition."]
+    assert match["provider_ready"] is False and "entry_command" not in match
+    assert main([*route, "show", match["id"], *source, "--format", "json"]) == 0
+    detail = json.loads(capsys.readouterr().out)["capability"]
+    assert detail["user_value"] == match["user_value"]
+    assert detail["provider_state"]["installed"] is False
+    assert main([*query, str(page["page"])]) == 0
+    markdown = capsys.readouterr().out
+    assert "sample-report" in markdown and "sample-internal-helper" not in markdown
+    assert "sample-extension report" not in markdown
+    for invalid in ("0", "-1", str(page["page"] + 1)):
+        with pytest.raises(SystemExit) as rejected:
+            main([*query, invalid])
+        assert rejected.value.code == 2
+    assert not runtime.exists()
+
+
 def test_installed_runtime_is_catalog_truth_and_cli_default(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
@@ -554,7 +592,20 @@ def test_installed_runtime_is_catalog_truth_and_cli_default(
     shown = json.loads(capsys.readouterr().out)
     assert shown["capability"]["provider_state"]["ready"] is True
 
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"common_runtime_root": str(runtime_root), "goals": []}))
+    route = ["--registry", str(registry), "--format", "json", "capability"]
+    last_page = [*route, "list", "--outcomes", str(len(BUILTIN_IDS) // 8 + 1)]
+    assert main(last_page) == 0
+    row = json.loads(capsys.readouterr().out)["capabilities"][-1]
+    assert row["id"] == "sample-report" and row["provider_ready"]
+    assert main([*route, "show", row["id"]]) == 0
+    assert json.loads(capsys.readouterr().out)["capability"]["provider_state"]["ready"]
+
     disable_extension("sample-extension", state_file=state_file, execute=True)
+    assert main(last_page) == 0
+    row = json.loads(capsys.readouterr().out)["capabilities"][-1]
+    assert row["id"] == "sample-report" and not row["provider_ready"]
     disabled = build_capability_detail_packet(
         "sample-report",
         extension_state_file=state_file,

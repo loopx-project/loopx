@@ -20,10 +20,9 @@ from loopx.capabilities.native_chat.external_conversations import STEWARD_BINDIN
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.chat import store as chat_store
 from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore, _atomic_write_json
-from loopx.extensions.lark import identity_shapes
+from loopx.extensions.lark import identity_shapes, outbound
 from loopx.extensions.lark import private_conversations as head_mod
 from loopx.extensions.lark.conversation_identity import identity_ref, lark_private_source
-from loopx.extensions.lark.private_delivery_discovery import PrivateDeliveryDiscovery
 
 
 BASELINE_COMMIT = "f0ca9cef0e394b62d4a0f28c54beba16cb7aa29c"
@@ -32,27 +31,34 @@ BASELINE_COMMIT = "f0ca9cef0e394b62d4a0f28c54beba16cb7aa29c"
 @cache
 def _load_baseline_module(ref: str = BASELINE_COMMIT) -> ModuleType:
     repo_root = Path(__file__).resolve().parents[2]
-    proc = subprocess.run(
-        ["git", "show", f"{ref}:loopx/extensions/lark/private_conversations.py"],
-        cwd=repo_root,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        check=False,
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        detail = proc.stderr.strip() or f"exit={proc.returncode}"
-        raise RuntimeError(f"paired equivalence baseline {ref} is unavailable: {detail}")
+
+    def pinned(name: str):
+        path = f"{ref}:loopx/extensions/lark/{name}.py"
+        proc = subprocess.run(["git", "show", path], cwd=repo_root, capture_output=True,
+                              text=True, encoding="utf-8", check=False)
+        if proc.returncode != 0 or not proc.stdout.strip():
+            detail = proc.stderr.strip() or f"exit={proc.returncode}"
+            raise RuntimeError(f"paired equivalence baseline {path} is unavailable: {detail}")
+        return proc.stdout, path
+
+    discovery_source, discovery_path = pinned("private_delivery_discovery")
+    source, path = pinned("private_conversations")
     module_name = f"loopx.extensions.lark._baseline_{ref[:12]}_private_conversations"
     mod = ModuleType(module_name)
     mod.__file__ = str(repo_root / "loopx" / "extensions" / "lark" / "private_conversations.py")
     mod.__package__ = "loopx.extensions.lark"
     sys.modules[module_name] = mod
     try:
-        # The pinned source predates the store move. Resolve its import only during loading.
+        # Keep the old receipt decisions independent of the candidate. Only
+        # bind historical import locations while loading the pinned sources.
         with pytest.MonkeyPatch.context() as imports:
             imports.setitem(sys.modules, "loopx.chat_store", chat_store)
-            exec(compile(proc.stdout, f"{ref}:loopx/extensions/lark/private_conversations.py", "exec"), mod.__dict__)
+            imports.setitem(sys.modules, "loopx.extensions.lark.presentation.markdown_post", outbound)
+            discovery = ModuleType("loopx.extensions.lark.private_delivery_discovery")
+            discovery.__package__ = mod.__package__
+            imports.setitem(sys.modules, discovery.__name__, discovery)
+            exec(compile(discovery_source, discovery_path, "exec"), discovery.__dict__)
+            exec(compile(source, path, "exec"), mod.__dict__)
     except Exception as exc:
         sys.modules.pop(module_name, None)
         raise RuntimeError(f"paired equivalence baseline {ref} failed to load: {exc}") from exc
@@ -542,6 +548,37 @@ def test_message_normalization_and_status_equivalence() -> None:
     assert baseline["cmd_inputs"] == ["/stop", "@_user_1 /stop", "quote @_user_1 /stop", None]
 
 
+def test_private_delivery_hints_follow_the_current_receipt_without_per_record_calls(monkeypatch):
+    from loopx.extensions.lark import private_delivery_discovery as discovery
+
+    original = discovery.invoke_ts_module_export
+    calls = []
+
+    def observe(module, export, payload):
+        assert all(len(flags) == 8 and all(type(flag) is bool for flag in flags) for flags in payload)
+        calls.append(export)
+        return original(module, export, payload)
+
+    monkeypatch.setattr(discovery, "invoke_ts_module_export", observe)
+    discovery._delivery_hints.cache_clear()
+    unknown = {"started": True, "blocker": "provider_delivery_receipt_unknown"}
+    for index in range(512):
+        phase = {"verified": True}
+        images = {"status": "pending", "next_check_at": index + 1}
+        row = {
+            "status": "accepted", "request_ref": str(index), "answer_images": images,
+            "context_recovery": {"version": 1, "presentation_key": "current"},
+            "deliveries": {"terminal": unknown, "terminal.recovery.current": phase},
+        }
+        assert discovery.private_delivery_hint(row, index) == (False, True, True)
+        assert discovery.private_delivery_hint(row, index + 1) == (False, True, False)
+        phase.update(unknown, verified=False)
+        assert discovery.private_delivery_hint(row, index) == (True, False, False)
+        phase["attempt"] = {"message_ref": f"om_{index}"}
+        assert discovery.private_delivery_hint(row, index) == (False, False, False)
+    assert calls == ["privateDeliveryHints"]
+
+
 def test_debounce_backoff_and_queue_discovery_equivalence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     outputs = []
     for label, mod in _variants():
@@ -585,8 +622,8 @@ def test_debounce_backoff_and_queue_discovery_equivalence(tmp_path: Path, monkey
         transport.root = deliv_dir
         transport._context_recovery_probe_at = {}
         transport._historical_image_probe_at = {}
-        transport._delivery_discovery = PrivateDeliveryDiscovery(deliv_dir)
-        transport._body_discovery = PrivateDeliveryDiscovery(deliv_dir)
+        transport._delivery_discovery = mod.PrivateDeliveryDiscovery(deliv_dir)
+        transport._body_discovery = mod.PrivateDeliveryDiscovery(deliv_dir)
         transport._web_projection_paths = lambda: []
         transport.core = SimpleNamespace(
             root=ext_dir,

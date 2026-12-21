@@ -181,7 +181,6 @@ class _QuotaDecisionPreparation:
     goal_frontier_projection: dict[str, Any]
     latest_replan_ack: dict[str, Any] | None
     projection_gap: dict[str, Any] | None
-    boundary_projection_repair: dict[str, Any] | None
     include_scheduler_detail: bool
     codex_app_current_rrule: Any
     codex_app_automation_id: Any
@@ -1171,7 +1170,6 @@ def _prepare_quota_should_run_item(
         normal_delivery_allowed = False
         recovery_allowed = False
         reason = str(projection_gap_repair.get("reason") or reason)
-    boundary_projection_repair = None
     state_path = goal_state_path(registry_goal)
     return _QuotaDecisionPreparation(
         status_payload=status_payload,
@@ -1231,7 +1229,6 @@ def _prepare_quota_should_run_item(
         goal_frontier_projection=goal_frontier_projection,
         latest_replan_ack=goal_frontier_context.get("latest_replan_ack"),
         projection_gap=projection_gap,
-        boundary_projection_repair=boundary_projection_repair,
         include_scheduler_detail=include_scheduler_detail,
         codex_app_current_rrule=codex_app_current_rrule,
         codex_app_automation_id=codex_app_automation_id,

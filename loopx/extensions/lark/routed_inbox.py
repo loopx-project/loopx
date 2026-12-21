@@ -6,6 +6,7 @@ from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..ts_runtime import TsExtensionInvocationError, TsExtensionRuntimeUnavailableError, invoke_ts_module_export
 from .event_collector import (
     SUPPORTED_CONFIG_SCHEMA_VERSIONS as COLLECTOR_SCHEMA_VERSIONS,
 )
@@ -151,46 +152,44 @@ def _select_bounded_routed_items(
     *,
     limit: int,
 ) -> list[dict[str, Any]]:
-    """Select up to ``limit`` items without letting one noisy joined group starve other routes."""
+    """Pass only ordering and existing grant facts to the shared page selector."""
+    items = [*static_items, *joined_items]
     cap = max(1, min(int(limit), 100))
 
-    def _chrono_key(item: Mapping[str, Any]) -> tuple[str, str]:
-        return (str(item.get("create_time") or ""), str(item.get("message_id") or ""))
+    def chronological(item: Mapping[str, Any]) -> tuple[str, str]:
+        return str(item.get("create_time") or ""), str(item["message_id"])
 
-    priority_items = sorted(
-        [
-            *static_items,
-            *(item for item in joined_items if item.get("outbound_reply_allowed") is True),
-        ],
-        key=_chrono_key,
-    )
-    selected: list[dict[str, Any]] = priority_items[:cap]
-    remaining = cap - len(selected)
-    if remaining > 0:
-        by_route: dict[str, list[dict[str, Any]]] = {}
-        for item in joined_items:
-            if item.get("outbound_reply_allowed") is True:
-                continue
-            by_route.setdefault(str(item.get("route_key") or ""), []).append(item)
-        for queue in by_route.values():
-            queue.sort(key=_chrono_key)
-        route_order = sorted(by_route, key=lambda rk: _chrono_key(by_route[rk][0]))
-        round_idx = 0
-        while remaining > 0:
-            progressed = False
-            for rk in route_order:
-                queue = by_route[rk]
-                if round_idx < len(queue):
-                    selected.append(queue[round_idx])
-                    remaining -= 1
-                    progressed = True
-                    if remaining == 0:
-                        break
-            if not progressed:
-                break
-            round_idx += 1
-    selected.sort(key=_chrono_key)
-    return selected
+    # Configured routes alone form a single chronological stream. No joined
+    # group can compete for a slot, so a cold CLI needs no policy worker.
+    if not joined_items:
+        return sorted(items, key=chronological)[:cap]
+    keys = [chronological(item) for item in items]
+    ranks = {key: i for i, key in enumerate(sorted(set(keys)))}
+    rows: list[tuple[int, int | None, bool]] = []
+    routes: dict[str, int] = {}
+    window: list[int] = []
+
+    def select() -> list[int]:
+        picked = invoke_ts_module_export(
+            "packages/loopx-lark/src/inbox-page.ts",
+            "selectRoutedInboxPage",
+            {"rows": [rows[i] for i in window], "limit": cap},
+        )
+        return [window[i] for i in picked]
+
+    for index, item in enumerate(items):
+        route = None
+        if index >= len(static_items):
+            key = str(item["route_key"])
+            # Keep complete routes together under the host's 1 MB request limit.
+            # Adding another route can displace winners but cannot promote a
+            # discarded item. Preserve input order for ties in the next batch.
+            if key not in routes and len(window) >= 20_000:
+                window = sorted(select())
+            route = routes.setdefault(key, len(routes))
+        rows.append((ranks[keys[index]], route, item.get("outbound_reply_allowed") is True))
+        window.append(index)
+    return [items[i] for i in select()]
 
 
 def inspect_routed_lark_event_inbox(
@@ -392,39 +391,8 @@ def verify_material_review_page(
     if page.get("material_review_page_ref") != expected or _material_page_ref(project, config_path, page) != expected:
         raise ValueError("original material page does not match the expected reference")
 
-    routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
-    if routed:
-        _, routes = _collector_routes(project=project, config_path=config_path)
-        configs = {r["route_key"]: r["inbox"] for r in routes}
-    else:
-        configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
-
-    settled = 0
-    for item in page["items"]:
-        if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
-            raise ValueError("invalid event in the original material page")
-        route = item.get("route_key") if routed else None
-        if routed and not isinstance(route, str):
-            raise ValueError("invalid route in the original material page")
-        config = configs.get(route)
-        if config is None or not config["enabled"]:
-            continue
-        event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
-        observation = read_material_review(config, item["message_id"], reviewed_event=event)
-        if observation.get("status") == "committed" and observation.get("acknowledged") is True:
-            settled += 1
-            continue
-        reply_observation = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
-        if reply_observation.get("status") == "sent_verified" and reply_observation.get("acknowledged") is True:
-            settled += 1
-    return {
-        "ok": settled == len(page["items"]),
-        "schema_version": "lark_material_review_page_verification_v0",
-        "material_review_page_ref": expected,
-        "item_count": len(page["items"]),
-        "settled_count": settled,
-        "write_performed": False,
-    }
+    proof = _material_receipts(project, config_path, page["items"])
+    return {**proof["verification"], "material_review_page_ref": expected}
 
 
 def material_review_page_existing_receipts(
@@ -432,8 +400,19 @@ def material_review_page_existing_receipts(
 ) -> list[dict[str, Any]]:
     """Read existing content-free disposition/reply receipts for a captured material page."""
     items = page.get("items")
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not items:
         return []
+    proof = _material_receipts(project, config_path, items)
+    return [
+        {"message_id": item["message_id"], **receipt}
+        for item, receipt in zip(items, proof["receipts"], strict=True) if receipt is not None
+    ]
+
+
+def _material_receipts(project: str | Path, config_path: str | Path, items: list[Any]) -> dict[str, Any]:
+    """Read private evidence afresh. Only statuses and ACK flags cross the bridge."""
+    if len(items) > 100:
+        raise ValueError("expected a bounded original material page")
     routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
     if routed:
         _, routes = _collector_routes(project=project, config_path=config_path)
@@ -441,31 +420,30 @@ def material_review_page_existing_receipts(
     else:
         configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
 
-    existing: list[dict[str, Any]] = []
+    rows = []
     for item in items:
         if not isinstance(item, dict) or not isinstance(item.get("message_id"), str):
-            continue
+            raise ValueError("invalid event in the original material page")
         route = item.get("route_key") if routed else None
+        if routed and not isinstance(route, str):
+            raise ValueError("invalid route in the original material page")
         config = configs.get(route)
         if config is None or not config["enabled"]:
+            rows.append((None, False, None, False))
             continue
         event = {k: v for k, v in item.items() if k != "reply_guidance"} if routed else item
-        mat = read_material_review(config, item["message_id"], reviewed_event=event)
-        if mat.get("status") == "committed":
-            existing.append({
-                "message_id": item["message_id"],
-                "receipt_kind": "material_review",
-                "acknowledged": bool(mat.get("acknowledged")),
-            })
-            continue
-        rep = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
-        if rep.get("status") == "sent_verified":
-            existing.append({
-                "message_id": item["message_id"],
-                "receipt_kind": "reply",
-                "acknowledged": bool(rep.get("acknowledged")),
-            })
-    return existing
+        review = read_material_review(config, item["message_id"], reviewed_event=event)
+        reply = {}
+        if not review.get("receipt") or review.get("acknowledged") is not True:
+            reply = read_verified_reply_receipt(config, item["message_id"], reviewed_event=event)
+        rows.append((
+            review.get("status"), review.get("acknowledged") is True,
+            reply.get("status"), reply.get("acknowledged") is True,
+        ))
+    try:
+        return invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "materialReviewReceipts", rows)
+    except (TsExtensionInvocationError, TsExtensionRuntimeUnavailableError) as exc:
+        raise ValueError("material receipt verification unavailable") from exc
 
 
 def project_routed_lark_event_inbox_urgency(
@@ -559,15 +537,6 @@ def _routed_urgency(
         for projection in all_projections
         if projection.get("oldest_pending_age_seconds") is not None
     ]
-    count_fields = (
-        "pending_count",
-        "direct_question_count",
-        "direct_mention_count",
-        "reply_to_bot_count",
-        "attention_required_count",
-        "material_review_count",
-        "material_attachment_count",
-    )
     reply_due = any(
         projection.get("reply_due") is True
         and (allowed_reply_set is None or route_key in allowed_reply_set)
@@ -586,13 +555,6 @@ def _routed_urgency(
             ):
                 reply_due = True
                 break
-    material_review_due = (
-        False
-        if defer_material_review_preemption
-        else any(
-            projection.get("material_review_due") is True for projection in projections
-        )
-    )
     joined_pending_count = sum(
         int(projection.get("pending_count") or 0) for projection in joined_projections
     )
@@ -616,26 +578,22 @@ def _routed_urgency(
         "oldest_pending_at": min(oldest_values) if oldest_values else None,
         "oldest_pending_age_seconds": max(age_values) if age_values else None,
         "reply_due": reply_due,
-        "material_review_due": material_review_due,
-        "material_review_drain_limit": min(
-            (
-                int(projection.get("material_review_drain_limit") or 20)
-                for projection in projections
-                if projection.get("material_review_due") is True
-            ),
-            default=20,
-        ),
         "local_private_content_returned": False,
         "chat_ids_returned": False,
         "profiles_returned": False,
     }
-    result.update(
+    # Configured routes are capped by the collector. Keep unbounded joined
+    # observations local and pass only their total, without routing identities.
+    counts = invoke_ts_module_export(
+        "packages/loopx-lark/src/inbox-page.ts",
+        "routedInboxCounts",
         {
-            field: sum(int(projection.get(field) or 0) for projection in projections)
-            for field in count_fields
-        }
+            "configured": projections,
+            "joinedPending": joined_pending_count,
+            "deferMaterial": defer_material_review_preemption,
+        },
     )
-    result["pending_count"] = int(result.get("pending_count") or 0) + joined_pending_count
+    result.update(counts)
     return result
 
 

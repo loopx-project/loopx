@@ -10,6 +10,7 @@ from pathlib import Path
 from tempfile import mkdtemp
 from typing import Any
 
+from ..goals.goal_ref_validation import GOAL_INSTANCE_ID
 from .codex_context import NativeContextPreparation, captured_file_context_directory, prepare_codex_context
 
 
@@ -46,26 +47,39 @@ def _file_delta_wire(delta: Mapping[str, Any]) -> dict[str, Any]:
     return wire
 
 
-InboxDelivery = Callable[[dict, int], tuple[dict, dict | None] | None]
+InboxDelivery = Callable[[dict[str, Any], int], tuple[dict[str, Any], dict[str, Any] | None] | None]
+
+
+def _identified_session(identity: Mapping[str, Any], session_id: str, native_session: str,
+                        capture_id: str, epoch: str, goal_instance_id: str | None) -> bool:
+    required: tuple[object, ...] = (
+        identity.get("goal_id"), identity.get("agent_id"), session_id, native_session, capture_id, epoch,
+    )
+    if goal_instance_id is not None:
+        required += (goal_instance_id,)
+    return all(isinstance(value, str) and value.strip() for value in required)
 
 
 def managed_session_inbox_delivery(
-    view: dict, output_bytes: int, *, root: Path, host: str, native_session: str, session_id: str,
+    view: dict[str, Any], output_bytes: int, *, root: Path, host: str, native_session: str, session_id: str,
     identity: Mapping[str, Any], policy: Mapping[str, Any], capture_id: str, epoch: str,
     goal_instance_id: str | None, prune_root: Callable[[Path], None] | None = None,
     progressive_enabled: bool = True, delta_enabled: bool = True,
-) -> tuple[dict, dict | None] | None:
+) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     """Offer an exact Inbox comparison and its current recovery from a single host read."""
     from ..effect_runtime import EffectRuntimeRemoteError, EffectRuntimeStartupError
     from ..quota.error_codes import QuotaDecisionTransportError
     from .native_context_profile import private_capture_supported
 
     if (not private_capture_supported() or os.environ.get("LOOPX_CONTEXT_DELIVERY") == "off"
-            or not (session_id and native_session and capture_id and epoch)):
+            or not _identified_session(identity, session_id, native_session, capture_id, epoch, goal_instance_id)):
         return None
     # Keep both immutable files and the mutable cursor separate from model inputs.
-    scope = json.dumps(["managed_inbox", session_id, native_session, goal_instance_id])
-    generation = sha256(json.dumps([epoch, policy, progressive_enabled], sort_keys=True).encode()).hexdigest()
+    # Keep one cursor per thread so returning to an earlier lifetime also starts cold.
+    scope = json.dumps(["managed_inbox", session_id, native_session])
+    generation = sha256(
+        json.dumps([epoch, policy, progressive_enabled, goal_instance_id], sort_keys=True).encode()
+    ).hexdigest()
     try:
         if not delta_enabled:
             if not progressive_enabled:
@@ -144,13 +158,42 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
     return shown if len(shown.encode()) < len(full.encode()) else full
 
 
+def _matches_cursor_owner(packet: Mapping[str, Any], detail: Mapping[str, Any],
+                          identity: Mapping[str, Any], goal_instance_id: str | None) -> bool:
+    # Check the file destination before allocating a capture or touching its
+    # cursor, including on the first Turn when there is no baseline to compare.
+    task = packet.get("task_context", {})
+    capture = detail.get("captured_decision", {})
+    for source in (packet, task, capture):
+        if not isinstance(source, Mapping):
+            return False
+        if any(key in source and source[key] != identity[key] for key in ("goal_id", "agent_id")):
+            return False
+        agent = source.get("agent_identity")
+        if agent is not None and (not isinstance(agent, Mapping) or agent.get("agent_id") != identity["agent_id"]):
+            return False
+        if "goal_ref" not in source:
+            continue
+        ref = source["goal_ref"]
+        if not isinstance(ref, Mapping) or ref.get("goal_id") != identity["goal_id"]:
+            return False
+        instance = ref.get("goal_instance_id")
+        if not isinstance(instance, str) or not GOAL_INSTANCE_ID.fullmatch(instance):
+            return False
+        if goal_instance_id is not None and instance != goal_instance_id:
+            return False
+        goal_instance_id = instance
+    return True
+
+
 def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
-    prune_root: Callable[[Path], None] | None = None,
+    prune_root: Callable[[Path], None] | None = None, goal_instance_id: str | None = None,
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
+    from ..quota.execution_prompt_rules import ADMITTED_TASK_SCOPE_RULE
     from .native_context_profile import private_capture_supported
 
     def deliver(instructions: str, packet: Mapping[str, Any], full: str) -> str:
@@ -162,10 +205,13 @@ def managed_session_model_delivery(
             or not detail.get("context_read")
         ):
             return full
-        # A new grant, prompt contract, session, or detected compaction starts cold.
+        if (not _identified_session(identity, session_id, native_session, capture_id, epoch, goal_instance_id)
+                or not _matches_cursor_owner(packet, detail, identity, goal_instance_id)):
+            return full
+        # A new Goal lifetime, grant, prompt contract or compaction starts cold.
         scope = json.dumps([session_id, native_session])
         generation = sha256(
-            json.dumps([epoch, policy, instructions], sort_keys=True).encode()
+            json.dumps([epoch, policy, instructions, goal_instance_id], sort_keys=True).encode()
         ).hexdigest()
         try:
             prepared, _ = prepare_session_file_context(
@@ -182,7 +228,7 @@ def managed_session_model_delivery(
                 "For missing facts use recovery.command with --select /instructions, "
                 "--select /request/detail_ref or the specific /request/task_context child. "
                 "Use only this Turn's readers for offloaded sources and staged review. "
-                "Return the required result JSON.\n"
+                f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
             )
             required = (prepared.initial_read_plan or {}).get("required_outcomes")
             if required:

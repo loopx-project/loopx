@@ -2,7 +2,7 @@
 
 from urllib.parse import parse_qs, urlparse
 
-from loopx.extensions.lark.bot_scopes import (
+from loopx.extensions.lark.ts_bridge import (
     CORE_BOT_SCOPES,
     RECOMMENDED_BOT_SCOPES,
     recommended_bot_scope_apply_url,

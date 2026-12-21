@@ -185,7 +185,8 @@ def _read(home: Path, automation_id: str, connection: sqlite3.Connection) -> tup
 
 
 def build_plan(*, registry: Path, home: Path | None = None,
-               runtime_root: str | None = None, cli_bin: str = "loopx") -> dict[str, Any]:
+               runtime_root: str | None = None, cli_bin: str = "loopx",
+               for_install: bool = False) -> dict[str, Any]:
     from loopx.agent_registry import registered_agent_ids_for_goal
     from loopx.history import load_registry
     from loopx.registry import registry_goals
@@ -208,6 +209,10 @@ def build_plan(*, registry: Path, home: Path | None = None,
                     raise ValueError("ambiguous Goal/agent bindings; select and migrate through the App")
                 if goal_id not in goals or agent_id not in registered_agent_ids_for_goal(goals[goal_id]):
                     entry.update(status="unmanaged", reason="no unique registered Goal/agent binding")
+                elif for_install and item.get("status") == "PAUSED":
+                    # _read verified both stores. Explicit migration plans still
+                    # offer a preview, but an install needs no prompt or write.
+                    entry["status"] = "paused"
                 else:
                     desired = bootstrap_prompt(registry=registry, goal_id=goal_id, agent_id=agent_id,
                         runtime_root=runtime_root, capabilities=infer_available_capabilities_from_prompt(prompt),

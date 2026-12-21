@@ -178,7 +178,7 @@ def manager_executor_model(
         "model": str(allocation["model"]),
         "reasoning_effort": str(allocation["reasoning_effort"]),
     }
-    if allocation["executor_endpoint"] == "antigravity":
+    if allocation["executor_endpoint"] in {"antigravity", "agy-cli"}:
         model["model_source"] = str(allocation["model_source"])
         if allocation.get("configured_reasoning_effort"):
             model["configured_reasoning_effort"] = str(allocation["configured_reasoning_effort"])

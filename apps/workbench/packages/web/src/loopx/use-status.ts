@@ -1,34 +1,49 @@
+import { randomUuid } from '../random-id';
 import type { Api, StewardLedgerSnapshot } from '../api';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   fetchLoopxStatus, loopxFailureOf,
   type LoopxStatus, type LoopxStatusFailure,
 } from './status';
-import { fetchGoalCapabilities, type GoalAgentCapability } from './launch';
+import { fetchGoalCapabilities, fetchJoinOptions, loopDefaultsChanged, type GoalAgentCapability } from './launch';
 
 const noCapabilities: GoalAgentCapability[] = [];
 
 /** Keep pending, failed and empty capability reads distinct, even across A → B → A. */
-export function useGoalCapabilities(token: string | undefined, hostId: string | null) {
+export function useGoalCapabilities(token: string | undefined, hostId: string | null, joinGoalId?: string) {
   const [attempt, retry] = useState(0);
-  const scope = useMemo(() => ({ token, hostId, attempt }), [token, hostId, attempt]);
-  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null }>();
+  useEffect(() => {
+    if (joinGoalId || hostId || !token || typeof window === 'undefined') return;
+    const refresh = () => retry(value => value + 1);
+    window.addEventListener(loopDefaultsChanged, refresh);
+    const onStorage = (event: StorageEvent) => { if (event.key === loopDefaultsChanged) refresh(); };
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(loopDefaultsChanged, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, [token, hostId, joinGoalId]);
+  const scope = useMemo(() => ({ token, hostId, attempt, joinGoalId }), [token, hostId, attempt, joinGoalId]);
+  const [result, setResult] = useState<{ scope: typeof scope; agents: GoalAgentCapability[] | null; workspace?: string }>();
   useEffect(() => {
     if (!scope.token) return;
     const controller = new AbortController();
-    const publish = (agents: GoalAgentCapability[] | null) => {
-      if (!controller.signal.aborted) setResult({ scope, agents });
+    const publish = (agents: GoalAgentCapability[] | null, workspace?: string) => {
+      if (!controller.signal.aborted) setResult({ scope, agents, workspace });
     };
-    void fetchGoalCapabilities(scope.token, controller.signal, scope.hostId).then(
-      agents => publish(Array.isArray(agents) && agents.every(cap =>
+    const read: Promise<{ agents: GoalAgentCapability[]; workspace?: string }> = scope.joinGoalId
+      ? fetchJoinOptions(scope.token, scope.joinGoalId, AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]), scope.hostId)
+      : fetchGoalCapabilities(scope.token, controller.signal, scope.hostId).then(agents => ({ agents }));
+    void read.then(
+      ({ agents, workspace }) => publish(Array.isArray(agents) && agents.every(cap =>
         typeof cap?.agent === 'string' && cap.agent.trim() && typeof cap.available === 'boolean' && Array.isArray(cap.permissions)
-      ) ? agents : null),
+      ) ? agents : null, workspace),
       () => publish(null),
     );
     return () => controller.abort();
   }, [scope]);
   const agents = result?.scope === scope ? result.agents : undefined;
-  return { agents: agents ?? noCapabilities, pending: Boolean(token) && agents === undefined,
+  return { agents: agents ?? noCapabilities, workspace: agents ? result?.workspace : undefined, pending: Boolean(token) && agents === undefined,
     failed: agents === null, retry: () => retry(value => value + 1) };
 }
 
@@ -141,7 +156,7 @@ export function useLoopxStatus(token: string | undefined, refreshMs = 15000, hos
       try {
         // Pair the local background ledger with this read only. A retry or a
         // different host must never borrow a pre-mutation directory.
-        current.directoryRead = hostId === null ? globalThis.crypto?.randomUUID?.() : undefined;
+        current.directoryRead = hostId === null ? globalThis.crypto && randomUuid() : undefined;
         const status = await fetchLoopxStatus({
           token, hostId, signal, directoryRead: current.directoryRead,
           onDirectory: rows => { current.directoryRead = undefined; publish(rows, true); },

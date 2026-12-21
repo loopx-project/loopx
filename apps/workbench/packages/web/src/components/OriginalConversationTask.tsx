@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
+import { randomUuid } from '../random-id';
 import { OriginalTaskDeclined, originalTaskTurn, type OriginalConversation, type OriginalTaskAttempt } from '../loopx/original-conversations';
 import { getLoopxHostId } from '../loopx/host-url';
 import { fetchGoalTasks, type Task } from '../loopx/tasks';
@@ -46,7 +47,7 @@ export function OriginalConversationTask({ target, token }: { target: OriginalCo
       }
       // An old attempt without a refusal may already have reached Core.
       const knownUnsubmitted = !saved || saved.declined === true;
-      if (run && !saved) saved = { todo, operation: crypto.randomUUID() };
+      if (run && !saved) saved = { todo, operation: randomUuid() };
       if (saved) {
         assertHost();
         select(saved.todo);

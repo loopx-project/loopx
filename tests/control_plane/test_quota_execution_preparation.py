@@ -1605,7 +1605,7 @@ def test_projected_claim_prepares_the_same_receipt_bound_turn(
             command = shlex.split(page["next_command"])
         values = {row["pointer"]: row["value"] for row in json.loads(selected)["selections"]}
         boundary = packet["goal_boundary"]
-        assert boundary["write_scope"] == scopes and boundary["requires_parent_approval"] == ["publish"]
+        assert boundary["write_scope"] == scopes and "requires_parent_approval" not in boundary
         assert values["/heartbeat_receipt"] == packet["heartbeat_receipt"]
         if deferred:
             marker = "/goal_boundary/write_scope"
@@ -1926,6 +1926,7 @@ def _writeback_guard_fixture(
             "semantic_replan_guard": None,
             "heartbeat_receipt": None,
             "supersede_event": None,
+            "successor_supersede_writeback": False,
             "identity": SimpleNamespace(
                 value=SimpleNamespace(turn_instance_id="turn-1"),
             ),

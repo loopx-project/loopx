@@ -100,43 +100,39 @@ def test_public_renew_preserves_canonical_authority_and_historical_receipt(tmp_p
         return json.loads(child.stdout)
 
     before = outside_provider()
-    try:
-        first = renew(1)
-        assert first["ok"] and first["source_authority"] == provider + "_v0"
-        assert first["decision_read_from_provider"] is True and first["legacy_fallback_used"] is False
-        assert "lease_path" not in first and "projection_delivery" not in first and "authority_shadow" not in first
-        assert first["lease"]["version"] == 2 and first["lease"]["lease_epoch"] == 7
-        assert first["lease"]["write_scopes"] == lease["write_scopes"]
-        second = renew(2)
-        assert second["lease"]["version"] == 3
-        # Guard the actual source IO, not the name of a retired capture helper.
-        # Both read_bytes and read_text enter Path.open, even for missing files.
-        display_path, original_open = state.resolve(), Path.open
-        def forbidden_display_open(path, *args, **kwargs):
-            if path.resolve() == display_path:
-                raise AssertionError("canonical renew accessed the Goal display")
-            return original_open(path, *args, **kwargs)
-        with monkeypatch.context() as guard:
-            guard.setattr(Path, "open", forbidden_display_open)
-            third = renew_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal,
-                todo_id="todo_renew", owner="agent-a", idempotency_key="execution-a", expected_version=3, ttl_seconds=600)
-        assert third["lease"]["version"] == 4
-        current = read_head()
-        inspected = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
-            "task-lease", "inspect", "--goal-id", goal, "--todo-id", "todo_renew"], capture_output=True, text=True, timeout=60, check=True)
-        observed = json.loads(inspected.stdout)
-        assert observed["source_authority"] == provider + "_v0" and observed["active"] is True
-        assert observed["lease"] == third["lease"] and observed["lease_path"] is None
-        replay = renew(1)
-        assert replay["idempotent"] is True and replay["status"] == "replayed"
-        assert replay["lease"] == first["lease"] and replay["original_receipt"] == first["original_receipt"]
-        assert read_head() == current
-        changed = renew(1, 900, expected_exit=1)
-        assert changed["error_code"] == "coordination_operation_identity_mismatch"
-        assert read_head() == current
-        assert outside_provider() == before
-        assert (state.read_bytes() if state.exists() else None) == display_before
-        assert current["cursor"] == "4" and current["head"]["todos"] == projection["todos"]
-    finally:
-        subprocess.run([sys.executable, "-c", "from loopx.control_plane.effect_runtime import effect_runtime_result; effect_runtime_result('runtime.shutdown',{},retry_safe=False)"],
-                       capture_output=True, text=True, timeout=30, check=True)
+    first = renew(1)
+    assert first["ok"] and first["source_authority"] == provider + "_v0"
+    assert first["decision_read_from_provider"] is True and first["legacy_fallback_used"] is False
+    assert "lease_path" not in first and "projection_delivery" not in first and "authority_shadow" not in first
+    assert first["lease"]["version"] == 2 and first["lease"]["lease_epoch"] == 7
+    assert first["lease"]["write_scopes"] == lease["write_scopes"]
+    second = renew(2)
+    assert second["lease"]["version"] == 3
+    # Guard the actual source IO, not the name of a retired capture helper.
+    # Both read_bytes and read_text enter Path.open, even for missing files.
+    display_path, original_open = state.resolve(), Path.open
+    def forbidden_display_open(path, *args, **kwargs):
+        if path.resolve() == display_path:
+            raise AssertionError("canonical renew accessed the Goal display")
+        return original_open(path, *args, **kwargs)
+    with monkeypatch.context() as guard:
+        guard.setattr(Path, "open", forbidden_display_open)
+        third = renew_task_lease(registry_path=registry, runtime_root=runtime, goal_id=goal,
+            todo_id="todo_renew", owner="agent-a", idempotency_key="execution-a", expected_version=3, ttl_seconds=600)
+    assert third["lease"]["version"] == 4
+    current = read_head()
+    inspected = subprocess.run([sys.executable, "-m", "loopx.cli", "--registry", str(registry), "--format", "json",
+        "task-lease", "inspect", "--goal-id", goal, "--todo-id", "todo_renew"], capture_output=True, text=True, timeout=60, check=True)
+    observed = json.loads(inspected.stdout)
+    assert observed["source_authority"] == provider + "_v0" and observed["active"] is True
+    assert observed["lease"] == third["lease"] and observed["lease_path"] is None
+    replay = renew(1)
+    assert replay["idempotent"] is True and replay["status"] == "replayed"
+    assert replay["lease"] == first["lease"] and replay["original_receipt"] == first["original_receipt"]
+    assert read_head() == current
+    changed = renew(1, 900, expected_exit=1)
+    assert changed["error_code"] == "coordination_operation_identity_mismatch"
+    assert read_head() == current
+    assert outside_provider() == before
+    assert (state.read_bytes() if state.exists() else None) == display_before
+    assert current["cursor"] == "4" and current["head"]["todos"] == projection["todos"]

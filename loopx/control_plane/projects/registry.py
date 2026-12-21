@@ -36,6 +36,7 @@ from ...repository_identity import (
 )
 from .contract import validate_project_record_bindings
 from .registration_state import (
+    registration_goal_matches,
     registration_state_matches,
     registration_state_updated_at,
     render_registration_state,
@@ -386,7 +387,7 @@ def _register_project_goal_unlocked(
         )
         if existing_project is not None and existing_project != project_record:
             raise ValueError(f"project_id conflicts with existing registration: {project_id}")
-        if existing_goal is not None and existing_goal != goal_record:
+        if existing_goal is not None and not registration_goal_matches(existing_goal, goal_record):
             raise ValueError(f"goal_id conflicts with existing registration: {goal_id}")
         if existing_project is None and existing_goal is not None:
             raise ValueError(f"goal_id exists without its ProjectRecord: {goal_id}")

@@ -650,6 +650,12 @@ inside that source topic. Existing configs without the field retain the legacy
 `source_thread` policy. `reply.editorial_style=bullet_points_preferred` projects
 an operator hint for structured replies; the command preserves line breaks.
 
+A recalled message can still contain the expected text. It cannot confirm a
+send, a retry, or an edit. After a progress edit, LoopX reads the same message
+again and checks the chat, placement, app sender type, and body together.
+Explicit topic replies also require a fresh direct parent from the provider.
+If the parent cannot be verified, retry the read before sending anything else.
+
 In an ordinary group, a top-level human message can mention both the manager
 Bot and a worker Bot in the same chat. When the provider identifies both Bots
 and the worker has an executable managed Session route, the worker handles the

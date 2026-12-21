@@ -1210,13 +1210,16 @@ main blocker or keeps following a stale local-only benchmark staging todo.
 
 **Trigger**
 
-- a typed machine-configuration namespace is about to change; the built-in
-  namespaces are `change_quality_qualification`, `codex_chat`, `context_delivery`,
-  `explore_harness`, `goal_closeout`, `goal_storage`, `manager_runtime`,
-  `periodic_report`, `pull_request_review`, `steward_executor`, `steward_memory`,
-  `todo_replan_cadence`, and `verify_tree_packs`. The public catalog returned by
-  `loopx machine-config describe` is authoritative, so this inventory has to stay
-  complete rather than approximate;
+- A change affects a built-in machine configuration namespace. The current
+  list includes `change_quality_qualification`, `codex_chat`, `context_delivery`,
+  `explore_harness`, `goal_closeout`, `goal_storage`, `managed_loop`,
+  `manager_runtime`, `periodic_report`, `pull_request_review`, `steward_executor`,
+  `steward_memory`, `todo_replan_cadence`, `turn_memory` and `verify_tree_packs`.
+  Check this inventory against `loopx machine-config describe`.
+- `managed_loop` sets permissions for new local Codex Loops. It defaults to
+  workspace write access. Full access requires explicit confirmation. Operators
+  can extend the setting to all supported Loop executors. Existing sessions,
+  ordinary Chat and Goal approvals keep their current permissions.
 - `goal_closeout` configures an optional command for terminal Goal transitions.
   The local operator sets the command through the machine-config CLI. The
   Dashboard shows whether a command is configured and can adjust its timeout.
@@ -1256,6 +1259,15 @@ main blocker or keeps following a stale local-only benchmark staging todo.
   credentials (`OPENVIKING_*` stays in the Chat host environment and is scrubbed
   from worker environments) and never leaks into group chats, project
   conversations, or worker Agents;
+- `turn_memory` carries default-off local operator bindings
+  (`turn_memory_defaults_v1`, empty `bindings: []` by default) for optional
+  Agent-scoped recall and capture (`goal_id`, `goal_instance_id`, `agent_id`,
+  `extension_id`, `recall`, and `capture`). `loopx machine-config inspect`
+  reports binding counts without exposing provider credentials; every provider
+  call re-verifies the active grant against the Goal instance and Agent, and
+  removing or disabling a binding leaves historical receipts intact while
+  granting no execution authority; see
+  `loopx/capabilities/turn_memory/README.md`;
 - `verify_tree_packs` registers optional local checkouts of external VerifyTree
   packs (`pack_id`, `repository`, `local_path`, `access_mode`, and `tiers` in
   `L2_private_deep` / `L3_held_out`) configured through the local machine-config
