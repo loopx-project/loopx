@@ -535,8 +535,12 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
   const followthrough = reviewFollowthrough(context);
+  const boundTodo = jsonObject(follow?.previous_decision)?.todo_id;
+  const prioritizeBound = typeof boundTodo === "string" && followthrough.observedTodoIds.has(boundTodo);
   const reviewEvidenceRefs = followthrough.rows
     .filter(row => followthrough.retainedTodoIds.size === 0 || followthrough.retainedTodoIds.has(String(row.todo_id)))
+    // Put the original binding ahead of sibling results before applying the citation cap.
+    .sort((a, b) => prioritizeBound ? Number(b.todo_id === boundTodo) - Number(a.todo_id === boundTodo) : 0)
     .map(row => typeof row.evidence_ref === "string" ? row.evidence_ref : null)
     .filter((ref): ref is string => ref !== null)
     .slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
