@@ -97,6 +97,7 @@ from ..work_items.action_portfolio import (
 )
 from ..work_items.action_selection_contract import (
     action_selection_context,
+    project_unbound_advancement_choice,
     apply_action_selection_recovery_projection,
 )
 from ..work_items.goal_route_hint import build_goal_route_hint
@@ -1455,6 +1456,7 @@ def _build_active_quota_payload(
         payload,
         replay_phase=prepared.receipt_bound_replay_phase,
     )
+    project_unbound_advancement_choice(payload)
     obligation = _dict_field(payload, "autonomous_replan_obligation")
     if obligation is not None and not unadmitted_action_selection(payload):
         obligation = prepared.prioritize_initial_replan_todo(obligation, _dict_field(payload, "selected_todo"))

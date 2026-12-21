@@ -262,7 +262,7 @@ def compact_quota_todo_summary_for_payload(summary: PayloadView) -> Payload:
     compact: Payload = {}
     compacted_lanes: dict[str, dict[str, int]] = {}
     for key, value in summary.items():
-        if key == "advancement_frontier_revision_index":
+        if key in {"advancement_frontier_revision_index", "advancement_choice"}:
             # Decision input is complete by construction, but it is not an
             # agent-facing diagnostic surface.
             continue
@@ -553,6 +553,7 @@ def select_quota_todo_contexts(
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
     include_execution_holds: bool = False, monitor_history: PayloadView | None = None,
+    progress_todo_ids: Sequence[str] = (),
     consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
@@ -578,6 +579,8 @@ def select_quota_todo_contexts(
             request, consume_backlog_hygiene=role == "agent" and consume_backlog_hygiene,
             hygiene_ack_sources=hygiene_ack_sources,
         )
+        if role == "agent" and progress_todo_ids:
+            cast(Payload, request["selection"])["progress_todo_ids"] = progress_todo_ids
         if summary_req is not None:
             if role == "agent" and include_execution_holds and (authority_checks or "source_reference" in summary_req):
                 summary_req["include_execution_holds"] = True

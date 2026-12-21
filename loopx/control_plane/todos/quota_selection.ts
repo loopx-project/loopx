@@ -143,6 +143,31 @@ function claimScope(source: readonly Row[], selected: readonly Row[], agent: str
   };
 }
 
+// Surface a cross-priority choice after sustained work. This only reserves
+// space in a bounded candidate set. It never changes the execution order.
+const P1 = todoPriorityRank("P1"), P2 = todoPriorityRank("P2");
+
+function advancementChoice(executable: Row[], ids: unknown): JsonObject | undefined {
+  if (!Array.isArray(ids) || ids.length < 3) return;
+  const first = executable.find(row => !row.missing.length);
+  if (!first || first.priority !== P1 || !first.payload.todo_id) return;
+  const siblings = new Map<string, number>();
+  const recent = new Set(ids.slice(0, 3));
+  for (const row of executable) {
+    if (row.missing.length) continue;
+    if (row.priority < P1) return;
+    const id = row.payload.todo_id;
+    if (typeof id !== "string" || !id || row.claim !== first.claim || row.profileRank !== first.profileRank) continue;
+    if (row.priority === P1 || row.priority === P2) recent.delete(id);
+    if (row.priority === P2) siblings.set(id, siblings.size);
+  }
+  if (recent.size || !siblings.size) return;
+  // Rotate visibility among siblings using the most recently advanced P2.
+  const cursor = ids.find(id => siblings.has(id));
+  const next = cursor === undefined ? 0 : (siblings.get(cursor)! + 1) % siblings.size;
+  return {todo_id: [...siblings.keys()][next], primary_todo_id: first.payload.todo_id, progress_todo_ids: ids};
+}
+
 export function projectQuotaSelection(value: unknown, observedAt: number | null = null,
   includeGateItems = false, snapshot?: JsonObject): JsonObject {
   const request = requireJsonObject(value, "quota selection");
@@ -247,6 +272,10 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ? Math.max(Number(request.source_open_count), displayed.length) : displayed.length;
   const claimVisibility = visibility(blocking, agent, backlog, visibilityLimit);
   if (agent && !userMode) {
+    if (sourceComplete && !catchUp && (!head || head.priority >= P1)) {
+      const choice = advancementChoice(executable, request.progress_todo_ids);
+      if (choice) claimVisibility.advancement_choice = choice;
+    }
     if (catchUp) claimVisibility.overdue_monitor_turn = {
       todo_id: catchUp.payload.todo_id, after_todo_id: first!.payload.todo_id,
     };
@@ -803,6 +832,16 @@ export function composeQuotaSummary(request: JsonObject, planning: JsonObject): 
     active_next_action_executable_items: lanes.active_next_action_executable_items,
     backlog_items: lane("display_open_items").slice(0, 8), executable_backlog_items: executable.slice(0, 8),
   };
+  // Keep the ranked head for monitor arbitration. Reserve a bounded backlog
+  // slot so a deep offer crosses the same capability gate as every other Todo.
+  const visibility = planning.claim_visibility;
+  const offer = summaryObject(visibility) ? visibility.advancement_choice : null;
+  if (summaryObject(offer)) {
+    const target = executable.find(row => row.todo_id === offer.todo_id);
+    if (target && !executable.slice(0, 8).includes(target)) {
+      summary.executable_backlog_items = [...executable.slice(0, 7), target];
+    }
+  }
   // A sibling can keep the count positive. Check the complete scoped lane
   // before any display cap, returning only the matching identity to writeback.
   const bound = input.bound_work_todo_id;
