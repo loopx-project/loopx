@@ -1450,6 +1450,14 @@ path, and canary route rather than as a user-facing release baseline.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
   and [Workbench installation options](releases/v2.4.3.md#install-and-update).
 
+- `v2.4.4` shipped on 2026-12-21 UTC at
+  `8c69ffbe55acdce6ca5dfd199de5ecc6ba57e0ef`.
+  The tag and `stable` resolved to this commit at promotion. The nine release
+  checks included all three offline VerifyTree packs. We verified 17 release
+  assets, a fresh installation and an upgrade from `v2.4.3`.
+  See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
+  and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
