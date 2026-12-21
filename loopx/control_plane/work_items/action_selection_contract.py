@@ -51,21 +51,6 @@ def action_portfolio_requires_explicit_selection(
     )
 
 
-def project_unbound_advancement_choice(payload: dict[str, Any]) -> None:
-    """Keep the provisional continuity anchor out of an Agent-owned choice."""
-    portfolio = payload.get("action_portfolio")
-    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
-    if not isinstance(policy, Mapping) or policy.get("recommendation_role") != "none":
-        return
-    for key in ("selected_todo", "agent_lane_next_action", "goal_route_hint"):
-        payload.pop(key, None)
-    instruction = "Compare runnable work against Goal acceptance and bind one eligible Todo."
-    payload["recommended_action"] = instruction
-    lane = payload.get("work_lane_contract")
-    if isinstance(lane, Mapping):
-        payload["work_lane_contract"] = {**lane, "action": instruction}
-
-
 def action_portfolio_selection_command_template(
     payload: Mapping[str, Any],
     *,

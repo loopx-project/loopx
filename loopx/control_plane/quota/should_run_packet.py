@@ -97,7 +97,6 @@ from ..work_items.action_portfolio import (
 )
 from ..work_items.action_selection_contract import (
     action_selection_context,
-    project_unbound_advancement_choice,
     apply_action_selection_recovery_projection,
 )
 from ..work_items.goal_route_hint import build_goal_route_hint
@@ -1175,6 +1174,21 @@ def _resolve_quota_should_run_route(
     )
 
 
+def _project_unbound_advancement_choice(payload: dict[str, Any]) -> None:
+    """Keep the provisional continuity anchor out of an Agent-owned choice."""
+    portfolio = payload.get("action_portfolio")
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+    if not isinstance(policy, Mapping) or policy.get("recommendation_role") != "none":
+        return
+    for key in ("selected_todo", "agent_lane_next_action", "goal_route_hint"):
+        payload.pop(key, None)
+    instruction = "Compare runnable work against Goal acceptance and bind one eligible Todo."
+    payload["recommended_action"] = instruction
+    lane = payload.get("work_lane_contract")
+    if isinstance(lane, Mapping):
+        payload["work_lane_contract"] = {**lane, "action": instruction}
+
+
 def _build_active_quota_payload(
     prepared: _QuotaDecisionPreparation,
     route: _QuotaDecisionRoute,
@@ -1456,7 +1470,7 @@ def _build_active_quota_payload(
         payload,
         replay_phase=prepared.receipt_bound_replay_phase,
     )
-    project_unbound_advancement_choice(payload)
+    _project_unbound_advancement_choice(payload)
     obligation = _dict_field(payload, "autonomous_replan_obligation")
     if obligation is not None and not unadmitted_action_selection(payload):
         obligation = prepared.prioritize_initial_replan_todo(obligation, _dict_field(payload, "selected_todo"))
