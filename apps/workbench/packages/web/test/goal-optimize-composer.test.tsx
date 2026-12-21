@@ -292,6 +292,257 @@ test('P1#2: Composer fill shows the undo-fill chip and undo restores the exact p
   } finally { await h.unmount(); }
 });
 
+const codexMention = { id: 'codex', kind: 'agent' as const, label: 'codex' };
+const statusCommand = { name: 'status', description: 'Show status', kind: 'command' as const };
+const pngBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+
+/** Minimal Image/FileReader/URL stubs so a real file-pick runs through prepareImage in node tests. */
+function installImageStubs(): () => void {
+  const prevImage = Object.getOwnPropertyDescriptor(globalThis, 'Image');
+  const prevReader = Object.getOwnPropertyDescriptor(globalThis, 'FileReader');
+  const prevCreate = URL.createObjectURL;
+  const prevRevoke = URL.revokeObjectURL;
+  class StubImage {
+    naturalWidth = 120;
+    naturalHeight = 80;
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    set src(_url: string) { this.onload?.(); }
+  }
+  class StubFileReader {
+    result = '';
+    onload: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    async readAsDataURL(blob: Blob) {
+      const buffer = Buffer.from(await blob.arrayBuffer());
+      this.result = `data:${blob.type};base64,${buffer.toString('base64')}`;
+      this.onload?.();
+    }
+  }
+  Object.defineProperty(globalThis, 'Image', { value: StubImage, configurable: true });
+  Object.defineProperty(globalThis, 'FileReader', { value: StubFileReader, configurable: true });
+  URL.createObjectURL = () => 'blob:goal-optimize-test-shot';
+  URL.revokeObjectURL = () => {};
+  return () => {
+    if (prevImage) Object.defineProperty(globalThis, 'Image', prevImage);
+    else Reflect.deleteProperty(globalThis, 'Image');
+    if (prevReader) Object.defineProperty(globalThis, 'FileReader', prevReader);
+    else Reflect.deleteProperty(globalThis, 'FileReader');
+    URL.createObjectURL = prevCreate;
+    URL.revokeObjectURL = prevRevoke;
+  };
+}
+
+interface ScopeProbe {
+  renderer: ReactTestRenderer;
+  sent: any[][];
+  api: { goalDraft: (input: any, signal?: AbortSignal) => Promise<GoalDraftResult> };
+  signal: { current?: AbortSignal };
+  typeAt: (value: string) => Promise<void>;
+  updateGoal: (goalOptimize: any) => Promise<void>;
+  flush: () => Promise<void>;
+  unmount: () => Promise<void>;
+}
+
+async function mountScopeProbe(initialCwd: string, onSend: (...args: any[]) => void): Promise<ScopeProbe> {
+  const restoreGlobals = setupGlobals();
+  const restoreImages = installImageStubs();
+  const d = deferredLike<GoalDraftResult>();
+  const signal: { current?: AbortSignal } = { current: undefined };
+  const api = { goalDraft: (_input: any, sig?: AbortSignal) => { signal.current = sig; return d.promise; } };
+  const sent: any[][] = [];
+  let renderer!: ReactTestRenderer;
+  const props = () => ({
+    ...baseProps(async (...args: any[]) => { sent.push(args); await onSend(...args); }),
+    commands: [statusCommand],
+    mentionOptions: [codexMention],
+  });
+  await act(async () => {
+    renderer = create(React.createElement(Composer, { ...props(), goalOptimize: { api, cwd: initialCwd } }), {
+      createNodeMock: () => ({ style: {}, focus() {}, scrollTo() {}, scrollIntoView() {}, querySelector: () => ({ scrollIntoView() {} }), contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }),
+    });
+  });
+  const flush = () => act(async () => { await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r)); });
+  const typeAt = async (value: string) => {
+    await act(async () => {
+      renderer.root.findByType('textarea').props.onChange({ target: { value, selectionStart: value.length, selectionEnd: value.length } });
+    });
+  };
+  const updateGoal = async (next: any) => {
+    await act(async () => { renderer.update(React.createElement(Composer, { ...props(), goalOptimize: next })); });
+  };
+  return {
+    renderer, sent, api, signal, typeAt, updateGoal, flush,
+    unmount: async () => {
+      await act(async () => renderer.unmount());
+      restoreImages();
+      restoreGlobals();
+      await act(async () => d.resolve(result));
+    },
+  };
+}
+
+/**
+ * The P1 regression: a cwd change / prop removal must not detach the draft identity. Content added
+ * through state-only paths (slash-command pick, @mention pick, image pick) must still land in
+ * draftRef and reach onSend with exact text/mentions/images, while the transition cancels the
+ * in-flight optimization and removes the stale strip.
+ */
+async function assertScopeTransitionKeepsDraft(kind: 'cold-start' | 'cwd-switch' | 'off'): Promise<void> {
+  const probe = await mountScopeProbe(kind === 'cold-start' ? '' : '/tmp/project-a', () => Promise.resolve());
+  try {
+    const root = () => probe.renderer.root;
+    await probe.typeAt(request);
+    const optimizeBtn = () => root().findAll(n => n.props.className?.includes?.('goal-optimize-btn'))[0];
+    await act(async () => { optimizeBtn().props.onClick(); });
+    await probe.flush();
+    assert.ok(probe.signal.current, `${kind}: optimization started`);
+
+    const nextGoal = kind === 'cold-start'
+      ? { api: probe.api, cwd: '/tmp/project-a' }
+      : kind === 'cwd-switch'
+        ? { api: probe.api, cwd: '/tmp/project-b' }
+        : undefined;
+    await probe.updateGoal(nextGoal);
+    assert.equal(probe.signal.current!.aborted, true, `${kind}: transition aborts the in-flight request`);
+    assert.equal(root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0, `${kind}: stale strip dismissed`);
+
+    // Clear the long request, then exercise each state-only content path AFTER the transition.
+    await probe.typeAt('');
+    await probe.typeAt('/stat');
+    await probe.flush();
+    const statusRow = root().findAll(n => n.type === 'button' && n.props.className?.includes?.('command-item'))
+      .find(n => nodeText(n).includes('status'));
+    assert.ok(statusRow, `${kind}: /status row visible`);
+    await act(async () => { statusRow.props.onClick(); });
+    assert.equal(root().findByType('textarea').props.value, '/status ');
+
+    await probe.typeAt('/status @codex');
+    await probe.flush();
+    const mentionRow = root().findAll(n => n.props.role === 'option' && n.props.className?.includes?.('pop-item'))
+      .find(n => nodeText(n).includes('codex'));
+    assert.ok(mentionRow, `${kind}: @codex mention row visible`);
+    await act(async () => { mentionRow.props.onClick(); });
+    await probe.flush();
+
+    const file = new File([pngBytes], 'shot.png', { type: 'image/png' });
+    const fileInput = root().findAll(n => n.type === 'input' && n.props.type === 'file')[0];
+    await act(async () => { fileInput.props.onChange({ target: { files: [file], value: '' } }); });
+    await probe.flush();
+
+    const sendBtn = root().findByProps({ className: 'send-btn' });
+    await act(async () => { sendBtn.props.onClick({ preventDefault() {} }); });
+    await probe.flush();
+
+    assert.equal(probe.sent.length, 1, `${kind}: exactly one send`);
+    const [text, images, mentions] = probe.sent[0];
+    assert.equal(String(text).trim(), '/status', `${kind}: exact slash text survives (got ${JSON.stringify(text)})`);
+    assert.equal(images.length, 1, `${kind}: image not dropped`);
+    assert.equal(images[0].name, 'shot.png');
+    assert.equal(mentions.length, 1, `${kind}: mention not dropped`);
+    assert.equal(mentions[0].id, 'codex');
+  } finally {
+    await probe.unmount();
+  }
+}
+
+test('R3-P1: cold-start cwd load (\'\' -> \'/tmp/project-a\') keeps slash/mention/image and cancels optimize', async () => {
+  await assertScopeTransitionKeepsDraft('cold-start');
+});
+
+test('R3-P1: cwd switch (\'/tmp/project-a\' -> \'/tmp/project-b\') keeps slash/mention/image and cancels optimize', async () => {
+  await assertScopeTransitionKeepsDraft('cwd-switch');
+});
+
+test('R3-P1: goalOptimize toggled off keeps slash/mention/image and dismisses the strip', async () => {
+  await assertScopeTransitionKeepsDraft('off');
+});
+
+function docEscape(init: Record<string, unknown> = {}) {
+  const event = new Event('keydown');
+  Object.assign(event, { key: 'Escape', isComposing: false, keyCode: 0, ...init });
+  return event;
+}
+
+test('R3-P2#2: document Escape from the ✨ button / strip cancels loading, closes the strip and refocuses the textarea', async () => {
+  const restore = setupGlobals();
+  const d = deferredLike<GoalDraftResult>();
+  let abortSignal: AbortSignal | undefined;
+  const api = { goalDraft: (_i: any, signal?: AbortSignal) => { abortSignal = signal; return d.promise; } };
+  const focusCalls: string[] = [];
+  let renderer!: ReactTestRenderer;
+  try {
+    await act(async () => {
+      renderer = create(
+        React.createElement(Composer, { ...baseProps(async () => {}), commands: [statusCommand], goalOptimize: { api, cwd: '/tmp/project-a' } }),
+        {
+          createNodeMock: (element: any) => element.type === 'textarea'
+            ? { style: {}, focus: () => focusCalls.push('textarea'), scrollTo() {}, scrollIntoView() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) }
+            : { style: {}, focus() {}, scrollTo() {}, scrollIntoView() {}, contains: () => false, getBoundingClientRect: () => ({ height: 0 }) },
+        },
+      );
+    });
+    const root = () => renderer.root;
+    const flush = () => act(async () => { await new Promise(r => setImmediate(r)); });
+    const trigger = () => root().findAll(n => n.props.className?.includes?.('goal-optimize-btn'))[0];
+    await act(async () => { root().findByType('textarea').props.onChange({ target: { value: request } }); });
+    await act(async () => { trigger().props.onClick(); });
+    await flush();
+    assert.equal(abortSignal?.aborted, false, 'loading started');
+
+    // Focus is on the ✨ button in the real browser: the textarea handler never sees this Escape.
+    await act(async () => { document.dispatchEvent(docEscape()); });
+    assert.equal(abortSignal!.aborted, true, 'document Escape cancels the in-flight request');
+    assert.equal(root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0, 'loading surface closes');
+    assert.ok(focusCalls.includes('textarea'), 'focus returns to the textarea');
+    await act(async () => d.resolve(result));
+
+    // Ready strip: Escape dispatched while a strip button holds focus (same document path).
+    await act(async () => { trigger().props.onClick(); });
+    await flush();
+    await flush();
+    assert.ok(root().findAll(n => n.props.className === 'goal-optimize-strip')[0], 'strip ready');
+    const callsBefore = focusCalls.length;
+    // IME composition must be ignored by the document handler.
+    await act(async () => { document.dispatchEvent(docEscape({ isComposing: true, keyCode: 229 })); });
+    assert.ok(root().findAll(n => n.props.className === 'goal-optimize-strip')[0], 'IME Escape leaves the strip');
+    assert.equal(focusCalls.length, callsBefore, 'IME Escape does not refocus');
+    await act(async () => { document.dispatchEvent(docEscape()); });
+    assert.equal(root().findAll(n => n.props.className === 'goal-optimize-strip').length, 0, 'plain document Escape closes the strip');
+    assert.ok(focusCalls.length > callsBefore, 'plain Escape refocuses the textarea');
+
+    // A higher-priority open slash menu owns Escape: the optimize strip must yield.
+    await act(async () => { trigger().props.onClick(); });
+    await flush();
+    await flush();
+    assert.ok(root().findAll(n => n.props.className === 'goal-optimize-strip')[0], 'strip ready again');
+    await act(async () => { root().findByType('textarea').props.onChange({ target: { value: '/sta', selectionStart: 4, selectionEnd: 4 } }); });
+    await flush();
+    assert.ok(root().findAll(n => n.props.className?.includes?.('command-item')).length > 0, 'slash menu open');
+    await act(async () => { document.dispatchEvent(docEscape()); });
+    assert.ok(root().findAll(n => n.props.className === 'goal-optimize-strip')[0], 'open slash menu makes optimize Escape yield');
+  } finally {
+    await act(async () => renderer.unmount());
+    restore();
+  }
+});
+
+test('R3-P2#3: re-optimizing while a fill-undo chip exists keeps a single layer (undoCount 0) and no stack', async () => {
+  const h = await mountOptimizedComposer(async () => {});
+  try {
+    await h.runOptimize();
+    await h.clickButton(t('goalOptimize.fill'));
+    assert.equal(h.renderer.root.findAll(n => n.props.className === 'goal-fill-undo').length, 1, 'one undo chip after fill');
+    // Re-run optimization on the filled text: run() clears fillUndo and the phase gate hides it.
+    const btn = h.renderer.root.findAll(n => n.props.className?.includes?.('goal-optimize-btn'))[0];
+    await h.clickNode(btn);
+    await act(async () => { await new Promise(r => setImmediate(r)); await new Promise(r => setImmediate(r)); });
+    const undoCount = h.renderer.root.findAll(n => n.props.className === 'goal-fill-undo').length;
+    assert.equal(undoCount, 0, 'strictly single layer: no undo chip stacked under the new strip');
+    assert.ok(h.findByClass('goal-optimize-strip'), 'the fresh strip is shown on its own');
+  } finally { await h.unmount(); }
+});
+
 function deferredLike<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;

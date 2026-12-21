@@ -293,6 +293,27 @@ test('optimize flow: a deterministic 4xx response is non-retryable; 5xx stays re
   } finally { await act(async () => h502.renderer.unmount()); }
 });
 
+test('optimize flow: an AuthError (401, no numeric status) is non-retryable and hides Retry', async () => {
+  // The real Api client throws AuthError for 401; it carries no `.status`, so the name marker is
+  // what must classify it as deterministic instead of offering a pointless retry.
+  const apiAuth: GoalOptimizeApi = {
+    goalDraft: async () => {
+      const error = new Error('unauthorized') as Error & { name?: string };
+      error.name = 'AuthError';
+      throw error;
+    },
+  };
+  const h = mount({ api: apiAuth, initial: request });
+  try {
+    await h.click(h.optimizeButton());
+    await act(async () => { await new Promise(r => setImmediate(r)); });
+    assert.equal(h.phase(), 'error');
+    const notice = h.root().findByProps({ className: 'goal-optimize-notice' });
+    assert.ok(nodeText(notice).includes(t('goalOptimize.rejected')));
+    assert.equal(h.root().findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry'))).length, 0, 'AuthError hides Retry');
+  } finally { await act(async () => h.renderer.unmount()); }
+});
+
 test('optimize flow: the fill-undo chip clears on dismiss and on scope/cwd switch', async () => {
   const api: GoalOptimizeApi = { goalDraft: async () => result };
   const h = mount({ api, initial: request, scope: 's1', cwd: '/a' });

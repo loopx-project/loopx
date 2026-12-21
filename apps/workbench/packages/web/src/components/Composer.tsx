@@ -589,7 +589,11 @@ export function Composer({
   const addRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const isTouch = useIsTouch();
-  const scope = JSON.stringify([draftKey, draftGeneration, goalOptimize?.cwd ?? '', Boolean(goalOptimize)]);
+  // Scope is the draft identity only. goalOptimize cwd/presence must NOT join it: the optimize
+  // hook watches cwd and api through independent effects, while a scope change here would flip
+  // loadedScope and stop the render-time draftRef sync, silently dropping state-only additions
+  // (images/mentions/slash-command fills) that land after a cold-start cwd load or cwd switch.
+  const scope = JSON.stringify([draftKey, draftGeneration]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
   const [unconfirmed, setUnconfirmed] = useState<UnconfirmedDraft[]>();
@@ -1483,6 +1487,23 @@ export function Composer({
     focusTextarea: () => ref.current?.focus(),
     launch: (value) => { updateDraft({ text: value }, false); void submit(); },
   });
+  // Clicking the ✨ button moves focus onto it (outside the textarea), so the textarea's own
+  // onKeyDown never sees Escape. Mirror the addOpen document listener: a document-level Escape
+  // closes/cancels an active optimize surface and returns focus to the box. Higher-priority overlays
+  // keep their own Escape handling; IME composition keeps its native Escape semantics.
+  useEffect(() => {
+    if (!goalOptimize || !optimize.active) return;
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (isImeComposing({ nativeEvent: event })) return;
+      if (addOpen || menuOpen || mentionOpen || editingNoteId) return;
+      event.preventDefault();
+      optimize.dismiss();
+      ref.current?.focus();
+    };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [goalOptimize, optimize.active, optimize.dismiss, addOpen, menuOpen, mentionOpen, editingNoteId]);
   const compositionEnd = () => {
     composing.current = false;
     if (imeFallbackTask.current !== null) {
@@ -2003,7 +2024,7 @@ export function Composer({
               onClose={optimize.dismiss}
             />
           )}
-          {goalOptimize && optimize.fillUndo && (
+          {goalOptimize && optimize.phase === 'idle' && optimize.canUndoFill && (
             <GoalOptimizeFillUndo onUndo={optimize.undoFill} onDismiss={optimize.dismissFillUndo} />
           )}
           <textarea

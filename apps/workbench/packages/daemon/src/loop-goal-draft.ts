@@ -39,6 +39,14 @@ const LIMITS = { title: 120, text: 1500, evidence: 300 };
 const README_BYTES = 4096;
 const README_LINES = 40;
 const object = (v: unknown): Record<string, any> => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : {};
+/**
+ * Truncate to at most `max` Unicode codepoints (not UTF-16 code units) so an emoji spanning two
+ * code units is never cut in half and no lone surrogate is produced.
+ */
+function sliceCodepoints(text: string, max: number): string {
+  const chars = Array.from(text);
+  return chars.length > max ? chars.slice(0, max).join('') : text;
+}
 const text = (v: unknown, max: number, name: string, required = false): string => {
   if (v === undefined && !required) return '';
   if (typeof v !== 'string') throw new HttpError(400, `${name} must be a string`);
@@ -57,8 +65,8 @@ const KANA_RE = /[\u3040-\u30FF]/;
 export function freeformTitle(objective: string): string {
   const firstLine = objective.split(/\r?\n/).map(line => line.trim()).find(Boolean) ?? objective.trim();
   const compact = firstLine.replace(/\s+/g, ' ').trim();
-  const chars = Array.from(compact);
-  return chars.length > 60 ? `${chars.slice(0, 59).join('').trimEnd()}…` : compact;
+  if (Array.from(compact).length <= 60) return compact;
+  return `${sliceCodepoints(compact, 59).trimEnd()}…`;
 }
 /** Rules fallback keeps the user's language: Japanese kana, Chinese Han, otherwise English. */
 export function freeformRules(objective: string): Pick<GoalDraftResult, 'completion' | 'boundary'> {
@@ -81,22 +89,27 @@ export function freeformRules(objective: string): Pick<GoalDraftResult, 'complet
 }
 
 /**
- * Parse the first JSON object in a model reply. Models may wrap JSON in ```json / ```JSON fences
- * (with leading newlines), add a brief prose preamble or trailing commentary. A balanced-brace
- * scan (string-aware) keeps extraction robust without relying on a greedy first-{…last-} match.
- * Throws SyntaxError when no object can be found, so callers degrade to the rules draft.
+ * Parse the first usable JSON object in a model reply. Models may wrap JSON in ```json / ```JSON
+ * fences (with leading newlines), emit several fences (a non-JSON example before the real one), or
+ * add a brief prose preamble / trailing commentary. Every fenced block is tried (an explicit json
+ * fence first), and a balanced-brace scan (string-aware) keeps extraction robust without relying on
+ * a greedy first-{…last-} match. Throws SyntaxError when no object can be found, so callers
+ * degrade to the rules draft.
  */
 export function extractJsonObject(reply: string): unknown {
   const trimmed = reply.trim();
   if (!trimmed) throw new SyntaxError('empty model reply');
   // Fast path: the whole reply is JSON (possibly a fenced block with no prose).
   try { return JSON.parse(trimmed); } catch { /* keep looking */ }
-  // A fenced block anywhere in the reply: prefer its contents, case-insensitive json tag.
-  const fence = trimmed.match(/```(?:json|JSON)?[^\n]*\n?([\s\S]*?)```/);
-  if (fence) {
-    const inner = fence[1].trim();
-    try { return JSON.parse(inner); } catch { /* fall through to brace scan */ }
-    const fromFence = scanJsonObject(inner);
+  // Every fenced block anywhere in the reply. Prefer an explicit json-tagged fence, then try the
+  // rest in document order so a decoy non-JSON fence never hides the real JSON fence.
+  const fences = [...trimmed.matchAll(/```([^\n`]*)\r?\n?([\s\S]*?)```/g)]
+    .map(match => ({ tag: (match[1] ?? '').trim().toLowerCase(), body: (match[2] ?? '').trim() }))
+    .filter(fence => fence.body.length > 0);
+  fences.sort((a, b) => Number(b.tag.includes('json')) - Number(a.tag.includes('json')));
+  for (const fence of fences) {
+    try { return JSON.parse(fence.body); } catch { /* try brace scan inside this fence */ }
+    const fromFence = scanJsonObject(fence.body);
     if (fromFence !== undefined) return fromFence;
   }
   const scanned = scanJsonObject(trimmed);
@@ -104,30 +117,38 @@ export function extractJsonObject(reply: string): unknown {
   return scanned;
 }
 
-/** Locate the first balanced `{…}` object, honoring JSON strings and escapes. */
+/**
+ * Locate the first balanced `{…}` object that parses, honoring JSON strings and escapes. A brace
+ * block that is balanced but not valid JSON (e.g. a `{my-repo}` placeholder in a prose preamble)
+ * is skipped and scanning resumes at the next `{`, rather than aborting the whole extraction.
+ */
 function scanJsonObject(text: string): unknown {
-  const start = text.indexOf('{');
-  if (start < 0) return undefined;
-  let depth = 0;
-  let inString = false;
-  let escaped = false;
-  for (let i = start; i < text.length; i += 1) {
-    const ch = text[i];
-    if (inString) {
-      if (escaped) escaped = false;
-      else if (ch === '\\') escaped = true;
-      else if (ch === '"') inString = false;
-      continue;
-    }
-    if (ch === '"') inString = true;
-    else if (ch === '{') depth += 1;
-    else if (ch === '}') {
-      depth -= 1;
-      if (depth === 0) {
-        const candidate = text.slice(start, i + 1);
-        try { return JSON.parse(candidate); } catch { return undefined; }
+  let start = text.indexOf('{');
+  while (start >= 0) {
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < text.length; i += 1) {
+      const ch = text[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === '{') depth += 1;
+      else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) { end = i; break; }
       }
     }
+    if (end >= 0) {
+      const candidate = text.slice(start, end + 1);
+      try { return JSON.parse(candidate); } catch { /* malformed block: try the next brace */ }
+    }
+    start = text.indexOf('{', start + 1);
   }
   return undefined;
 }
@@ -299,12 +320,12 @@ export class LoopGoalDraft {
     const objective = typeof parsed.objective === 'string' ? parsed.objective.trim() : '';
     if (!objective || objective.length > LIMITS.text) throw new Error('model objective unusable');
     const title = typeof parsed.title === 'string' && parsed.title.trim()
-      ? parsed.title.trim().slice(0, LIMITS.title)
+      ? sliceCodepoints(parsed.title.trim(), LIMITS.title)
       : input.draft.title;
     const defaults = freeformRules(objective);
     const completion = typeof parsed.completion === 'string' && parsed.completion.trim() ? parsed.completion.trim() : defaults.completion;
     const boundary = typeof parsed.boundary === 'string' && parsed.boundary.trim() ? parsed.boundary.trim() : defaults.boundary;
-    if (completion.length > LIMITS.text || boundary.length > LIMITS.text || title.length > LIMITS.title) throw new Error('model text too long');
+    if (completion.length > LIMITS.text || boundary.length > LIMITS.text || Array.from(title).length > LIMITS.title) throw new Error('model text too long');
     return { title, objective, completion, boundary, generatedBy: 'model' };
   }
 }

@@ -73,6 +73,8 @@ export interface GoalOptimizeController {
   /** False for deterministic 4xx / over-length failures: the notice hides Retry. */
   errorRetryable: boolean;
   fillUndo: FillUndoState | null;
+  /** Whether a fill-undo chip is currently available (drives the single-layer render gate). */
+  canUndoFill: boolean;
   canAccept: boolean;
   toggle: () => void;
   retry: () => void;
@@ -179,6 +181,9 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
     controllerRef.current = controller;
     const seq = seqRef.current + 1;
     seqRef.current = seq;
+    // Re-optimizing after fill-to-edit starts a fresh layer: drop the previous undo snapshot so
+    // the undo chip can never stack on top of the new strip/notice (single-layer invariant).
+    setFillUndo(null);
     setError(null);
     setErrorRetryable(true);
     setResult(null);
@@ -198,8 +203,11 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
       const status = typeof (caught as { status?: unknown } | null)?.status === 'number'
         ? (caught as { status: number }).status
         : 0;
+      // AuthError (a 401) carries no `.status`, so the numeric range check alone would wrongly
+      // offer Retry for a credential failure that retrying cannot fix.
+      const authError = caught instanceof Error && caught.name === 'AuthError';
       // 4xx is deterministic: retrying cannot help (oversized text, validation, permission).
-      const retryable = !(status >= 400 && status < 500);
+      const retryable = !authError && !(status >= 400 && status < 500);
       setErrorRetryable(retryable);
       setError(retryable ? t('goalOptimize.failed') : t('goalOptimize.rejected'));
       setPhase('error');
@@ -260,7 +268,7 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
     visible: Boolean(api) && (trimmedLength >= OPTIMIZE_MIN_CHARS || phase === 'loading'),
     active: phase !== 'idle',
     busy: phase === 'loading',
-    phase, result, error, errorRetryable, fillUndo,
+    phase, result, error, errorRetryable, fillUndo, canUndoFill: Boolean(fillUndo),
     canAccept: acceptEnabled,
     toggle, retry: () => void run(), dismiss, accept, fill, undoFill, dismissFillUndo,
   };

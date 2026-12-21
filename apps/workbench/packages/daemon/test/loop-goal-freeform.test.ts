@@ -219,3 +219,54 @@ test('P2#3: language detection separates Japanese kana from strict Han Chinese',
     assert.match(ja.boundary, /不可逆操作/);
   } finally { await f.close(); }
 });
+
+test('R3-P2#4: a {placeholder} brace block in the preamble is skipped and the bare JSON still parses', () => {
+  const obj = { title: '真实标题', objective: 'o', completion: 'c', boundary: 'b' };
+  const reply = `Here is the goal for {my-repo}:\n${JSON.stringify(obj)}`;
+  assert.deepEqual(extractJsonObject(reply), obj, 'the malformed {my-repo} block does not abort the scan');
+  // The placeholder itself is balanced but not JSON; scanning must resume at the next '{'.
+  assert.throws(() => extractJsonObject('for {my-repo} only'), /no JSON object/);
+});
+
+test('R3-P2#4: every fence is tried: a non-JSON fence before the ```json fence does not hide it', () => {
+  const obj = { objective: 'real-o', completion: 'real-c', boundary: 'real-b' };
+  const reply = [
+    '先给一个示例片段：',
+    '```txt',
+    'this is not json {broken',
+    '```',
+    '下面才是正式结果：',
+    '```json',
+    JSON.stringify(obj),
+    '```',
+  ].join('\n');
+  assert.deepEqual(extractJsonObject(reply), obj, 'the later json fence wins after the decoy fence');
+
+  // An invalid JSON fence followed by a valid one is also recovered by trying each body.
+  const second = '```json\n{not valid json\n```\n\n```json\n' + JSON.stringify(obj) + '\n```';
+  assert.deepEqual(extractJsonObject(second), obj);
+});
+
+test('R3-P2#4: a model title with an emoji straddling UTF-16 index 119/120 is truncated by codepoints', async () => {
+  const f = fixture();
+  f.store.saveHubSetting('loopDiscovery', { agent: 'writer' });
+  // 119 BMP letters place the emoji's high/low surrogate pair at UTF-16 indices 119 and 120.
+  const emojiTitle = `${'a'.repeat(119)}😀${'b'.repeat(40)}`;
+  assert.equal(emojiTitle[119], '\uD83D', 'precondition: index 119 is the emoji high surrogate');
+  assert.equal(emojiTitle[120], '\uDE00', 'precondition: index 120 is the emoji low surrogate');
+  const reply = JSON.stringify({
+    title: emojiTitle,
+    objective: '检查仓库链接',
+    completion: '产出清单',
+    boundary: '只读',
+  });
+  const draft = f.drafts({ ask: f.onAsk(reply) });
+  try {
+    const result = await draft.draft(freeformBody());
+    assert.equal(result.generatedBy, 'model');
+    assert.equal(result.title.isWellFormed(), true, 'no lone surrogate after codepoint truncation');
+    assert.equal(Array.from(result.title).length, 120, 'exactly 120 codepoints');
+    assert.ok(result.title.includes('😀'), 'the emoji whole pair is preserved');
+    assert.ok(!result.title.includes('b'), 'the trailing run beyond the cap is cut');
+  } finally { await f.close(); }
+});
