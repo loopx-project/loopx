@@ -11,6 +11,9 @@ from typing import Any
 
 import pytest
 
+from loopx.control_plane.testing.actual_default_model_behavior_validators import (
+    _tool_repeat_diagnostic,
+)
 from loopx.control_plane.testing.model_tool_behavior import (
     QuotaToolContext,
     QUOTA_FIRST_TOOL_INSTRUCTION,
@@ -390,6 +393,7 @@ def test_terminal_failure_receipt_does_not_echo_cli_or_model_text(
     assert receipt["qualification_passed"] is False
     assert receipt["failure_code"] == "tool_execution_failed"
     assert "private-model-payload" not in json.dumps(receipt)
+    assert _tool_repeat_diagnostic(receipt, 1)["tool_error_counts"] == {"tool_runtime_error": 1}
 
 
 @pytest.mark.skipif(not shell_isolation_available(), reason="Draft authoring requires native OS isolation")
@@ -898,6 +902,8 @@ def test_nonzero_after_composed_writeback_cannot_advance_to_terminal(
     assert receipt["tool_call_count"] == len(transport.requests) == 4
     assert receipt["settlement_receipt_steps"] == ["validation"]
     assert "synthetic post-effect" not in json.dumps(receipt)
+    # Even after a real write, classify the process exit without inferring rollback.
+    assert _tool_repeat_diagnostic(receipt, 1)["tool_error_counts"] == {"loopx_cli_nonzero": 1}
     # Independent canonical readback proves that the failure did not roll back
     # the real write and its runtime-owned debit; no terminal effect followed.
     readback = read_heartbeat_settlement(
