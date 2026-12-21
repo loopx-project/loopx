@@ -1205,6 +1205,16 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
             const disposition = byKey.get(item.result_key ?? item.phase);
             if (disposition !== undefined) item.requester_disposition = disposition;
           }
+          // Only the local Task history requests citations. Reuse the replies
+          // validated by agendaResults, never the latest request-wide evidence.
+          const todo = params.checked_output_todo_id;
+          if (typeof todo === "string" && isCanonicalTodoId(todo) && !links.unavailable
+              && Array.isArray(links.value.todo_ids) && links.value.todo_ids.includes(todo)) {
+            for (const item of returns.slice(-16)) {
+              const output = jsonObject(reads.replies.get(String(item.result_key ?? item.phase))?.checked_output);
+              if (output?.todo_id === todo) item.checked_output = output;
+            }
+          }
         }
       } catch (error) {
         if (!recordFailure(error)) throw error;

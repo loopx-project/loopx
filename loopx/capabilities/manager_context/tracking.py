@@ -181,11 +181,14 @@ def query(
     request_id=None,
     agent_id=None,
     related_todo_id=None,
+    include_checked_outputs=False,
     offset=0,
     limit=8,
 ):
     """External callers see only requests from their exact audience, never raw text."""
     observation = nullcontext()
+    if include_checked_outputs and related_todo_id is None:
+        raise ValueError("Checked outputs require a selected Task")
     if related_todo_id is not None:
         from ...control_plane.todos.contract import TODO_ID_PATTERN
 
@@ -295,6 +298,7 @@ def query(
         snapshot = read_inbox_transaction(root, {
             "operation": "receipt_states", "rows": page, "include_agenda": True,
             "include_requester_disposition": owner_scope,
+            **({"checked_output_todo_id": related_todo_id} if include_checked_outputs else {}),
         }) if page else {"items": [], "agenda_items": [], "return_items": []}
         for row, state, agenda, return_statuses in zip(
             page, snapshot["items"], snapshot["agenda_items"], snapshot["return_items"], strict=True,
