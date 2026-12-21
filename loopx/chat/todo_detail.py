@@ -1,5 +1,6 @@
 """Loopback Task detail and reviewed handoff through the existing Todo owner."""
 
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -77,6 +78,13 @@ def _return_summary(row):
 
 
 class TodoDetailRequestMixin:
+    def _todo_get_routes(self) -> dict[str, Callable[[], None]]:
+        return {
+            "/api/chat/todo/handoff": self._todo_handoff,
+            "/api/chat/todo/detail": self._todo_detail,
+            "/api/chat/todo/returns": self._todo_returns,
+        }
+
     def _todo_handoff(self, *, post: bool = False) -> None:
         """Share the original session and source checks across preview and explicit confirmation."""
         from ..chat import _stable_digest
