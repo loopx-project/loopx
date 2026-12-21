@@ -521,6 +521,8 @@ test("language-aware lexer handles regex literals, template code and f-string ex
     ["const ratio = {a: 1} / 2 / 3; legacy_render_card();", 0, ["const ratio = {a: 1} / 2 / 3; legacy_render_card();"]],
     ["const ratio = {a: 1} / legacy_render_card() / 3;", 0, ["const ratio = {a: 1} / legacy_render_card() / 3;"]],
     ["const ratio = function() { return 2; } / 2; legacy_render_card();", 0, ["const ratio = function() { return 2; } / 2; legacy_render_card();"]],
+    ["const C = class {} / 2; legacy_render_card();", 0, ["const C = class {} / 2; legacy_render_card();"]],
+    ["const C = class { m() { return 2; } } / 2; legacy_render_card();", 0, ["const C = class { m() { return 2; } } / 2; legacy_render_card();"]],
     ["const x = `${legacy_render_card()}`;", 0, ["const x = `${legacy_render_card()}`;"]],
     ["const x = `${`${legacy_render_card()}`}`;", 0, ["const x = `${`${legacy_render_card()}`}`;"]],
     ["const x = `legacy_render_card()`;", 0, []],
@@ -545,6 +547,84 @@ test("language-aware lexer handles regex literals, template code and f-string ex
       detected.symbol_resurrections.map((entry) => entry.line),
       expectedLines,
       sourceLine,
+    );
+  }
+});
+
+test("JS declaration bodies close as blocks while member-access names remain plain", () => {
+  const declarations = [
+    "function f() {}",
+    "function* g() {}",
+    "async function f() {}",
+    "export function f() {}",
+    "export async function f() {}",
+    "export default function f() {}",
+    "export default async function f() {}",
+    "async function* g() {}",
+    "export function* g() {}",
+    "export default function* g() {}",
+    "class A {}",
+    "export class A {}",
+    "export default class A {}",
+    "abstract class A {}",
+    "export abstract class A {}",
+    "interface Foo { a: number }",
+    "enum E { A }",
+    "const enum E { A }",
+    "namespace N {}",
+    "declare class A {}",
+    "declare namespace N {}",
+    "class A { m() { return 1; } }",
+    "lbl: { x(); }",
+    "type T = number;",
+    "declare function f(): void;",
+  ];
+  for (const declaration of declarations) {
+    const afterRegex = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      {
+        added_lines: [
+          declaration,
+          '/"/.test(x); legacy_render_card();',
+        ],
+      },
+    );
+    assert.deepEqual(
+      afterRegex.symbol_resurrections.map((entry) => entry.line),
+      ['/"/.test(x); legacy_render_card();'],
+      declaration,
+    );
+    const ignoredRegex = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      {
+        added_lines: [
+          declaration,
+          "/legacy_render_card/.test(x);",
+        ],
+      },
+    );
+    assert.deepEqual(ignoredRegex.symbol_resurrections, [], declaration);
+  }
+
+  const memberAccessLines = [
+    "const x = cfg.default / legacy_render_card() / 2;",
+    "const x = cfg.export / legacy_render_card() / 2;",
+    "const x = cfg.in / legacy_render_card() / 2;",
+    "const x = cfg?.default / legacy_render_card() / 2;",
+    "const x = this.#default / legacy_render_card() / 2;",
+    "const x = cfg.function / legacy_render_card() / 2;",
+    "const x = cfg.class / legacy_render_card() / 2;",
+    "const x = cfg.namespace / legacy_render_card() / 2;",
+  ];
+  for (const line of memberAccessLines) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: [line] },
+    );
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      [line],
+      line,
     );
   }
 });

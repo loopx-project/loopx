@@ -920,7 +920,19 @@ function findJsRegexEnd(source: string, startIndex: number): number | null {
   return null;
 }
 
-type JsBraceKind = "expression" | "block";
+type JsBraceKind =
+  | "expression"
+  | "block"
+  | "class-expression"
+  | "class-block";
+
+function isJsBlockBraceKind(kind: JsBraceKind): boolean {
+  return kind === "block" || kind === "class-block";
+}
+
+function isJsClassBraceKind(kind: JsBraceKind): boolean {
+  return kind === "class-expression" || kind === "class-block";
+}
 
 const JS_BLOCK_BRACE_PREFIXES: ReadonlySet<string> = new Set([
   "",
@@ -933,6 +945,7 @@ const JS_BLOCK_BRACE_PREFIXES: ReadonlySet<string> = new Set([
   "try",
   "finally",
   "catch",
+  "label-colon",
 ]);
 
 function scanJsTemplate(context: LexerContext, startIndex: number): number {
@@ -970,13 +983,17 @@ function scanJsCode(
   let index = startIndex;
   let regexAllowed = true;
   let lastToken = stopAtBrace ? "=" : "";
+  let statementStart = !stopAtBrace;
+  let labelIdentifier = false;
+  let constEnumPending = false;
   const braceStack: JsBraceKind[] = [];
   let parenDepth = 0;
   let controlParenDepth: number | null = null;
   let pendingControlHeader = false;
-  let functionPendingKind: JsBraceKind | null = null;
+  let functionPendingKind: "block" | "expression" | null = null;
   let functionParamsParenDepth: number | null = null;
   let nextFunctionBodyKind: JsBraceKind | null = null;
+  let pendingDeclarationBodyKind: JsBraceKind | null = null;
   while (index < source.length) {
     const char = source[index]!;
     const next = source[index + 1];
@@ -1022,16 +1039,22 @@ function scanJsCode(
       index = limit;
       continue;
     }
+    const previousLabelAllowed = labelIdentifier;
+    labelIdentifier = false;
+    const constEnumPendingBefore = constEnumPending;
+    constEnumPending = false;
     if (char === "'" || char === '"') {
       index = scanJsString(context, index, char);
       regexAllowed = false;
       lastToken = "value";
+      statementStart = false;
       continue;
     }
     if (char === "`") {
       index = scanJsTemplate(context, index);
       regexAllowed = false;
       lastToken = "value";
+      statementStart = false;
       continue;
     }
     if (char === "/") {
@@ -1042,6 +1065,7 @@ function scanJsCode(
           index = regexEnd;
           regexAllowed = false;
           lastToken = "value";
+          statementStart = false;
           continue;
         }
       }
@@ -1053,22 +1077,85 @@ function scanJsCode(
       }
       regexAllowed = true;
       lastToken = "/";
+      statementStart = false;
       continue;
     }
     if ((char === "+" || char === "-") && next === char) {
       blankLexRange(context, index, index + 2);
       index += 2;
+      statementStart = false;
       continue;
     }
     if (isIdentifierStartChar(char)) {
       let end = index + 1;
       while (isIdentifierPartChar(source[end])) end += 1;
       const token = source.slice(index, end);
-      if (token === "function" && lastToken !== "." && lastToken !== "#") {
-        functionPendingKind = JS_BLOCK_BRACE_PREFIXES.has(lastToken)
-          ? "block"
-          : "expression";
+      if (lastToken === "." || lastToken === "?." || lastToken === "#") {
+        regexAllowed = false;
+        statementStart = false;
+        lastToken = "value";
+        index = end;
+        continue;
+      }
+      const wasStatementStart = statementStart;
+      if (token === "function") {
+        functionPendingKind = wasStatementStart ? "block" : "expression";
         functionParamsParenDepth = null;
+        regexAllowed = false;
+        statementStart = false;
+        lastToken = token;
+        index = end;
+        continue;
+      }
+      if (token === "class") {
+        pendingDeclarationBodyKind = wasStatementStart
+          ? "class-block"
+          : "class-expression";
+        regexAllowed = false;
+        statementStart = false;
+        lastToken = token;
+        index = end;
+        continue;
+      }
+      if (
+        token === "interface"
+        || token === "enum"
+        || token === "namespace"
+      ) {
+        if (
+          wasStatementStart
+          || (token === "enum" && constEnumPendingBefore)
+        ) {
+          pendingDeclarationBodyKind = "block";
+          regexAllowed = false;
+          statementStart = false;
+          lastToken = token;
+          index = end;
+          continue;
+        }
+      }
+      if (
+        token === "export"
+        || token === "default"
+        || token === "declare"
+        || token === "abstract"
+        || token === "async"
+      ) {
+        if (wasStatementStart) {
+          statementStart = true;
+          regexAllowed = JS_REGEX_PREFIX_KEYWORDS.has(token);
+          lastToken = token;
+          index = end;
+          continue;
+        }
+      }
+      if (token === "const" && wasStatementStart) {
+        constEnumPending = true;
+        regexAllowed = false;
+        statementStart = false;
+        lastToken = token;
+        index = end;
+        continue;
       }
       if (
         token === "if"
@@ -1083,6 +1170,8 @@ function scanJsCode(
         pendingControlHeader = false;
       }
       regexAllowed = JS_REGEX_PREFIX_KEYWORDS.has(token);
+      statementStart = false;
+      labelIdentifier = wasStatementStart;
       lastToken = token;
       index = end;
       continue;
@@ -1097,6 +1186,7 @@ function scanJsCode(
       }
       regexAllowed = false;
       lastToken = "value";
+      statementStart = false;
       index = end;
       continue;
     }
@@ -1107,8 +1197,12 @@ function scanJsCode(
         return index + 1;
       }
       const kind = braceStack.pop() ?? "block";
-      regexAllowed = kind === "block";
-      lastToken = kind === "block" ? "}" : "value";
+      const blockLike = isJsBlockBraceKind(kind);
+      regexAllowed = blockLike;
+      lastToken = blockLike ? "}" : "value";
+      const insideClass = braceStack.length > 0
+        && isJsClassBraceKind(braceStack[braceStack.length - 1]!);
+      statementStart = blockLike && !insideClass;
       index += 1;
       continue;
     }
@@ -1118,14 +1212,28 @@ function scanJsCode(
       if (nextFunctionBodyKind !== null) {
         kind = nextFunctionBodyKind;
         nextFunctionBodyKind = null;
-      } else if (JS_BLOCK_BRACE_PREFIXES.has(lastToken)) {
-        kind = "block";
+      } else if (pendingDeclarationBodyKind !== null) {
+        kind = pendingDeclarationBodyKind;
+        pendingDeclarationBodyKind = null;
       } else {
-        kind = "expression";
+        const insideClass = braceStack.length > 0
+          && isJsClassBraceKind(braceStack[braceStack.length - 1]!);
+        if (
+          insideClass
+          && (lastToken === "params-close" || lastToken === "static")
+        ) {
+          kind = "block";
+        } else if (JS_BLOCK_BRACE_PREFIXES.has(lastToken)) {
+          kind = "block";
+        } else {
+          kind = "expression";
+        }
       }
       braceStack.push(kind);
       regexAllowed = true;
       lastToken = "{";
+      statementStart = isJsBlockBraceKind(kind)
+        && !isJsClassBraceKind(kind);
       index += 1;
       continue;
     }
@@ -1140,16 +1248,19 @@ function scanJsCode(
       }
       regexAllowed = true;
       lastToken = "(";
+      statementStart = false;
       index += 1;
       continue;
     }
     if (char === "[") {
       regexAllowed = true;
       lastToken = "[";
+      statementStart = false;
       index += 1;
       continue;
     }
     if (char === ")") {
+      let controlClosed = false;
       if (parenDepth > 0) {
         const closingDepth = parenDepth;
         parenDepth -= 1;
@@ -1160,33 +1271,70 @@ function scanJsCode(
         }
         if (controlParenDepth === closingDepth) {
           controlParenDepth = null;
-          regexAllowed = true;
-          lastToken = "control-close";
-        } else {
-          regexAllowed = false;
-          lastToken = "value";
+          controlClosed = true;
         }
-      } else {
-        regexAllowed = false;
-        lastToken = "value";
       }
+      regexAllowed = controlClosed;
+      lastToken = controlClosed ? "control-close" : "params-close";
+      statementStart = controlClosed;
       index += 1;
       continue;
     }
     if (char === "]") {
       regexAllowed = false;
       lastToken = "value";
+      statementStart = false;
       index += 1;
       continue;
     }
     if (char === "." || char === "#") {
       regexAllowed = false;
       lastToken = char;
+      statementStart = false;
+      index += 1;
+      continue;
+    }
+    if (char === "?" && next === ".") {
+      regexAllowed = false;
+      lastToken = "?.";
+      statementStart = false;
+      index += 2;
+      continue;
+    }
+    if (char === ";") {
+      if (parenDepth === 0) {
+        functionPendingKind = null;
+        functionParamsParenDepth = null;
+        nextFunctionBodyKind = null;
+        pendingDeclarationBodyKind = null;
+        pendingControlHeader = false;
+        controlParenDepth = null;
+      }
+      regexAllowed = true;
+      lastToken = ";";
+      const insideClass = braceStack.length > 0
+        && isJsClassBraceKind(braceStack[braceStack.length - 1]!);
+      statementStart = !insideClass;
+      index += 1;
+      continue;
+    }
+    if (char === ":" && previousLabelAllowed) {
+      regexAllowed = true;
+      lastToken = "label-colon";
+      statementStart = true;
+      index += 1;
+      continue;
+    }
+    if (char === ":") {
+      regexAllowed = true;
+      lastToken = ":";
+      statementStart = false;
       index += 1;
       continue;
     }
     regexAllowed = true;
     lastToken = char;
+    statementStart = false;
     index += 1;
   }
   return index;
