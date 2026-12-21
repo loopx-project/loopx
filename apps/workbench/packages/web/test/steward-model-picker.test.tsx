@@ -4,6 +4,7 @@ import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { StewardModelPicker, nextModelEffort, visibleStewardExecutors, type StewardModelChange } from '../src/components/StewardModelPicker';
 import { IconCheck } from '../src/components/icons';
+import { clearExecutorModelCaches, readStewardModel, saveStewardModel } from '../src/loopx/executor-model';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
 
@@ -62,6 +63,7 @@ const mountedPickers = new Set<ReactTestRenderer>();
 afterEach(async () => {
   await act(async () => mountedPickers.forEach(renderer => renderer.unmount()));
   mountedPickers.clear();
+  clearExecutorModelCaches();
   globalThis.fetch = originalFetch;
   setLoopxHostId(null);
 });
@@ -376,6 +378,7 @@ test('explicit read-only mode is non-interactive and a failed machine read hides
   assert.match(byTestId(renderer.root, 'steward-model-readonly').props.title, /codex · gpt-5.4 · high/);
   await act(async () => renderer.unmount());
 
+  clearExecutorModelCaches();
   fx.failReads();
   const failed = await renderPicker();
   assert.equal(failed.renderer.toJSON(), null);
@@ -662,4 +665,167 @@ test('out-of-order stale onOpen revision response cannot overwrite newer default
   await click(renderer, 'steward-model-option-gpt-5.4');
   assert.equal(fx.applies().length, 1, 'save must use rev-2 and succeed without CAS mismatch');
   assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+});
+
+test('opening popover while model discovery is in flight keeps the request instead of aborting and restarting', async ctx => {
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  let modelCalls = 0;
+  let firstSignal: AbortSignal | null | undefined;
+  let releaseModels!: () => void;
+  const gate = new Promise<void>(resolve => { releaseModels = resolve; });
+  ctx.after(() => releaseModels());
+
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/agent-model-options')) {
+      modelCalls++;
+      firstSignal = init?.signal;
+      await gate;
+      return Response.json({ agent_id: 'codex', supported: true, model: {
+        options: MODELS.codex!.map(row => ({ value: row.value, label: row.label, reasoning_efforts: row.efforts })),
+      } });
+    }
+    return baseFetch(input, init);
+  };
+
+  const { renderer } = await renderPicker();
+  assert.equal(modelCalls, 1, 'mount started model discovery');
+  assert.equal(firstSignal?.aborted, false);
+
+  await open(renderer);
+  assert.equal(modelCalls, 1, 'opening popover mid-flight must not fire a second request');
+  assert.equal(firstSignal?.aborted, false, 'opening popover mid-flight must not abort the first request');
+
+  await act(async () => { releaseModels(); await flush(); });
+  assert.equal(modelCalls, 1);
+  assert.equal(renderer.root.findAllByProps({ role: 'slider' }).length, 1);
+  assert.equal(fx.applies().length, 0);
+});
+
+test('remounting StewardModelPicker renders immediately from module caches without extra fetches', async () => {
+  const fx = fixture();
+  const first = await renderPicker();
+  assert.equal(fx.calls.filter(c => c.path.endsWith('/machine-configuration')).length, 1);
+  assert.equal(fx.calls.filter(c => c.path.endsWith('/agent-model-options')).length, 1);
+  await act(async () => first.renderer.unmount());
+  mountedPickers.delete(first.renderer);
+
+  const beforeConfig = fx.calls.filter(c => c.path.endsWith('/machine-configuration')).length;
+  const beforeModels = fx.calls.filter(c => c.path.endsWith('/agent-model-options')).length;
+  let remounted!: ReactTestRenderer;
+  await act(async () => {
+    remounted = create(<StewardModelPicker token={fixtureToken} hostId={null} sessionId="session-1"
+      modelSettingsSupported onModelChanged={() => {}} />);
+    mountedPickers.add(remounted);
+  });
+  // Synchronous first render already has cached source, label, and gauge — zero null pop-in!
+  assert.equal(allByTestId(remounted.root, 'steward-model-trigger').length, 1);
+  assert.equal(textOf(byTestId(remounted.root, 'steward-model-trigger')), 'GPT-5.4');
+  assert.equal(remounted.root.findAllByProps({ className: 'model-trigger-gauge' }).length, 1);
+  await act(async () => flush());
+  assert.equal(fx.calls.filter(c => c.path.endsWith('/machine-configuration')).length, beforeConfig);
+  assert.equal(fx.calls.filter(c => c.path.endsWith('/agent-model-options')).length, beforeModels);
+});
+
+test('cold-load pending trigger renders known sessionSelection instead of null until defaults load or fail', async ctx => {
+  fixture();
+  const baseFetch = globalThis.fetch;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  ctx.after(() => release());
+  let shouldFail = false;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/machine-configuration')) {
+      await gate;
+      if (shouldFail) return Response.json({ error: 'offline' }, { status: 503 });
+    }
+    return baseFetch(input, init);
+  };
+
+  let renderer!: ReactTestRenderer;
+  await act(async () => {
+    renderer = create(<StewardModelPicker token={fixtureToken} hostId={null} sessionId="session-1"
+      sessionSelection={{ endpoint: 'codex', model: 'gpt-5.4', effort: 'high' }} />);
+    mountedPickers.add(renderer);
+  });
+  assert.equal(allByTestId(renderer.root, 'steward-model-trigger-pending').length, 1);
+  assert.equal(textOf(byTestId(renderer.root, 'steward-model-trigger-pending')), 'gpt-5.4');
+  shouldFail = true;
+  await act(async () => { release(); await flush(); });
+  assert.equal(renderer.toJSON(), null, 'failed initial read hides the pending shell');
+});
+
+test('manual refresh sends force_refresh: true and updates the cached catalog', async () => {
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  let version = 1;
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/agent-model-options')) {
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+      fx.calls.push({ path, method: init?.method ?? 'POST', body });
+      return Response.json({ agent_id: 'codex', supported: true, model: {
+        options: [{ value: 'gpt-5.4', label: `GPT-5.4 v${version++}`, reasoning_efforts: ['low', 'high'] }],
+      } });
+    }
+    return baseFetch(input, init);
+  };
+
+  const { renderer } = await renderPicker();
+  assert.equal(textOf(byTestId(renderer.root, 'steward-model-trigger')), 'GPT-5.4 v1');
+  await open(renderer);
+  await act(async () => {
+    renderer.root.findByProps({ 'aria-label': t('pickers.refreshModels') }).props.onClick();
+    await flush();
+  });
+  const modelPosts = fx.calls.filter(c => c.path.endsWith('/agent-model-options'));
+  assert.equal(modelPosts.length, 2);
+  assert.equal(modelPosts[0]!.body.force_refresh, undefined);
+  assert.equal(modelPosts[1]!.body.force_refresh, true);
+  assert.equal(textOf(byTestId(renderer.root, 'steward-model-trigger')), 'GPT-5.4 v2');
+});
+
+test('concurrent readStewardModel calls coalesce and saveStewardModel invalidates the cache', async ctx => {
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  let reads = 0;
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  ctx.after(() => release());
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/machine-configuration') && (init?.method ?? 'GET') === 'GET') {
+      reads++;
+      if (reads === 1) await gate;
+    }
+    return baseFetch(input, init);
+  };
+
+  const ac1 = new AbortController();
+  const ac2 = new AbortController();
+  const p1 = readStewardModel(fixtureToken, null, ac1.signal);
+  const p2 = readStewardModel(fixtureToken, null, ac2.signal);
+  assert.equal(reads, 1, 'concurrent calls share one fetch');
+  // Aborting one waiter must NOT abort the shared request for the remaining waiter.
+  ac1.abort();
+  await assert.rejects(p1);
+  release();
+  const snap = await p2;
+  assert.equal(snap.config.executor_model, 'gpt-5.4');
+  assert.equal(reads, 1);
+
+  // Subsequent read hits cache.
+  const cached = await readStewardModel(fixtureToken, null);
+  assert.equal(cached.config.executor_model, 'gpt-5.4');
+  assert.equal(reads, 1);
+
+  // saveStewardModel invalidates cache and performs a fresh forced readback.
+  await saveStewardModel(fixtureToken, snap, { endpoint: 'codex', model: 'gpt-5.3-codex', effort: 'medium' });
+  assert.equal(reads, 2);
+  assert.equal(fx.stored.executor_model, 'gpt-5.3-codex');
+  const afterSave = await readStewardModel(fixtureToken, null);
+  assert.equal(afterSave.config.executor_model, 'gpt-5.3-codex');
+  assert.equal(reads, 2);
 });
