@@ -182,6 +182,7 @@ interface ClaimRead {
     note_state: 'current' | 'stale' | 'missing'; failed_attempt_count: number | null;
     can_adopt: boolean; execution_authority: { allowed: boolean } | null; next_action: string;
     source_session_matches: boolean | null;
+    recorded_outputs?: { ready: boolean; count: number };
   };
 }
 
@@ -250,7 +251,7 @@ export async function previewTaskHandoff(token: string, source: ManagedSource, t
     throw new Error('Invalid task selection');
   }
   const path = managedTaskPath(source, { ...fields, todo_id: todoId, target_agent_id: target });
-  const data = await call<ClaimRead & { target_agent_id: string }>(token, path, undefined, signal, null);
+  const data = await call<ClaimRead & { target_agent_id: string; review_id?: string }>(token, path, undefined, signal, null);
   checkSource(data, source);
   const { preview } = data;
   if (data.target_agent_id !== target || data.provider_revision !== fields.provider_revision
@@ -258,8 +259,25 @@ export async function previewTaskHandoff(token: string, source: ManagedSource, t
     || (preview.next_action !== 'inspect_with_proof' && preview.next_action !== 'resolve_execution')
     || (preview.note_state === 'current' ? typeof preview.source_session_matches !== 'boolean'
       : preview.source_session_matches !== null)) throw new Error('Unverified task preview');
+  const outputs = preview.recorded_outputs;
+  const id = data.review_id;
+  if (outputs && (preview.note_state !== 'current' || !preview.source_session_matches ||
+      typeof outputs.ready !== 'boolean' || !Number.isSafeInteger(outputs.count) || outputs.count < 0)) {
+    throw new Error('Invalid output review');
+  }
+  if (id !== undefined && (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id) || !outputs?.ready)) {
+    throw new Error('Unverified transfer selection');
+  }
+  // Keep the original query and confirmation together, even on a retry after a lost response.
+  const transfer = id && outputs?.ready ? async () => {
+    if (getLoopxHostId()) throw new Error('Local owner required');
+    const result = await call<{ ok: boolean; review_id: string; goal_id: string; todo_id: string; claimed_by: string }>(
+      token, path, { confirm_transfer: true, review_id: id }, AbortSignal.timeout(60_000), null);
+    if (result.ok !== true || result.review_id !== id || result.goal_id !== source.goalId ||
+        result.todo_id !== todoId || result.claimed_by !== target) throw new Error('Check current ownership');
+  } : null;
   return { ...taskHistory(data, source), needsProof: preview.next_action === 'inspect_with_proof',
-    otherSession: preview.source_session_matches === false };
+    otherSession: preview.source_session_matches === false, outputs, transfer };
 }
 
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>

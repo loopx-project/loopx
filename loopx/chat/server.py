@@ -1713,6 +1713,7 @@ class ChatRequestHandler(
             CHAT_PROJECTION_MESSAGES_PATH: self._record_projection_exchange,
             CHAT_ACTION_PREVIEW_PATH: self._action_preview,
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
+            "/api/chat/todo/handoff": lambda: self._todo_handoff(transfer=True),
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
             DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,
