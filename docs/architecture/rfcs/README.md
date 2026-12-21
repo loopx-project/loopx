@@ -337,6 +337,11 @@ Paired diffs do not certify translation accuracy.
   - **Current boundary:** Supporting outcomes preserve cumulative requirements
     through the existing Goal authority. Installed/model adoption and comparative
     benefit remain unqualified; declarations do not grant execution authority.
+- [Evidence-driven Goal Frontier and Agent Vision v0](goal-frontier-evidence-and-vision-v0.md)
+  ([中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md))
+  - **Delivery on `main`:** Proposal only. Existing Vision and replan behavior remains in place.
+  - **Current boundary:** Separate equivalent decision cleanup from tree-driven
+    feedback and strategy changes. Real next-Turn behavior and cost remain unqualified.
 - [Goal Direction Baseline v0](goal-direction-baseline-v0.md)
   ([中文版](goal-direction-baseline-v0.zh-CN.md))
   - **Delivery on `main`:** M1's provider-neutral, Agent-scoped read model and
