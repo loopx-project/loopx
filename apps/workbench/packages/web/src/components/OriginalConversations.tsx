@@ -1125,7 +1125,7 @@ function AgentConversations({
           onOpenFile={onOpenFile}
         />
         {liveTurn.answer && <div className="original-live-answer">
-          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} /></TurnResultMessage>
+          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
         </div>}
         {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
       </div>

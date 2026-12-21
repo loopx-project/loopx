@@ -21,7 +21,8 @@ import { TODO_IMPORTANCES, TODO_LANES, TODO_SOURCE_TYPES, todoThread, urgencyOf 
 import type { InjectionGate } from './injections.js';
 import { readText, type TextFile } from './browse.js';
 import { sniffImageType, sniffSvg } from './attachments.js';
-import { expandHome, stripFileUrl, type ThreadManager } from './threads.js';
+import { IMAGE_PATH } from './outputs.js';
+import { expandHome, stripFileUrl, type AskedPath, type ThreadManager } from './threads.js';
 import { noteFile } from './writing.js';
 import { SummaryService } from './summary.js';
 
@@ -358,6 +359,47 @@ export class PersonalService {
     const { real, root } = this.resolvePersonalFile(rawPath);
     const file = readText(real);
     return { root, path: real, ...file, editable: false };
+  }
+
+  /** At most this many paths are asked about at once, matching `ThreadManager.MAX_ASKED_PATHS`. */
+  static readonly MAX_ASKED_PATHS = 50;
+
+  /**
+   * Classifies paths a Steward message names without leaking filesystem existence outside
+   * `personal.dir`, `proactive.repos`, or `noteFile`: missing, out-of-bounds, traversal,
+   * symlink escape, and directory targets all return `'missing'`.
+   */
+  personalPaths(rawPaths: unknown): { paths: AskedPath[] } {
+    if (!Array.isArray(rawPaths) || rawPaths.length > PersonalService.MAX_ASKED_PATHS) {
+      throw new HttpError(400, `paths must be a list of at most ${PersonalService.MAX_ASKED_PATHS}`);
+    }
+    const kind = (rawPath: string): AskedPath['kind'] => {
+      if (!rawPath.trim() || rawPath.length > 4096 || rawPath.includes('\0')) {
+        throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      }
+      let real: string;
+      try {
+        real = this.resolvePersonalFile(rawPath).real;
+      } catch (error) {
+        if (error instanceof HttpError && error.status === 404) return 'missing';
+        throw error;
+      }
+      let stat: ReturnType<typeof statSync>;
+      try {
+        stat = statSync(real);
+      } catch {
+        return 'missing';
+      }
+      if (!stat.isFile()) return 'missing';
+      return IMAGE_PATH.test(real) ? 'image' : 'file';
+    };
+    const paths = rawPaths.map(rawPath => {
+      if (typeof rawPath !== 'string' || !rawPath) {
+        throw new HttpError(400, 'each path must be a non-empty string of at most 4096 characters');
+      }
+      return { path: rawPath, kind: kind(rawPath) };
+    });
+    return { paths };
   }
 
   /** Read-only image check matching thread image serving semantics for Steward file links. */

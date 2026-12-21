@@ -6,7 +6,9 @@ import { copyText } from '../clipboard';
 import { fileRef } from '../files';
 import { t } from '../i18n';
 import { MARKDOWN_REHYPE_PLUGINS, preserveNonHtmlTags } from '../markdown-html';
-import { entityLinks, trimAutolinkJunk, type EntityLinkIndex } from '../markdown-links';
+import { entityLinks, pathLinks, trimAutolinkJunk, type EntityLinkIndex } from '../markdown-links';
+import { usePathLinks, type AskPaths } from '../path-presence';
+import { findInlineFileRef, findPathRefs, uniquePaths } from '../path-refs';
 import { HTML_FILE, IMAGE_FILE, linkTarget } from '../paths';
 
 export type EntityTarget =
@@ -18,6 +20,19 @@ export interface FileLinkHandlers {
   openText?: (path: string) => Promise<void>;
   openFile?: (path: string) => Promise<void>;
   openPreview?: (path: string) => void;
+  /** Optional path-existence probe matching `ThreadView`'s `usePathLinks` source. */
+  paths?: { scope: string; ask: AskPaths };
+}
+
+function askedPathsFor(text: string): string[] {
+  const out = uniquePaths(findPathRefs(text), 24);
+  if (out.length >= 24) return out;
+  const withoutFences = text.replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '');
+  for (const m of withoutFences.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
+    const ref = findInlineFileRef(m[1]!);
+    if (ref && !out.includes(ref.path) && out.length < 24) out.push(ref.path);
+  }
+  return out;
 }
 
 export const EntityJump = createContext<{ open: (target: EntityTarget) => void } | null>(null);
@@ -236,6 +251,7 @@ const SHARED_COMPONENTS = { a: SharedEntityLink };
  */
 export function EntityMarkdown({
   text,
+  done = true,
   entityIndex,
   onOpenEntity,
   onOpenThread,
@@ -244,6 +260,7 @@ export function EntityMarkdown({
   linkTabIndex,
 }: {
   text: string;
+  done?: boolean;
   entityIndex?: EntityLinkIndex | null;
   onOpenEntity?: (target: EntityTarget) => void;
   onOpenThread?: (threadId: string) => void;
@@ -266,10 +283,15 @@ export function EntityMarkdown({
     () => (onOpenFile ? { openText: onOpenFile } : inheritedFile),
     [onOpenFile, inheritedFile],
   );
-  const plugins = useMemo(
-    () => [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags, entityLinks(entityIndex ?? null)],
-    [entityIndex],
-  );
+  const pathSource = fileValue?.paths;
+  const asked = useMemo(() => (done && pathSource ? askedPathsFor(text) : []), [done, pathSource, text]);
+  const { linkable, key } = usePathLinks(pathSource?.scope, asked, pathSource?.ask, done);
+  const plugins = useMemo(() => {
+    const base = [remarkGfm, trimAutolinkJunk, preserveNonHtmlTags];
+    return key
+      ? [...base, pathLinks(linkable), entityLinks(entityIndex ?? null)]
+      : [...base, entityLinks(entityIndex ?? null)];
+  }, [entityIndex, linkable, key]);
 
   const rendered = (
     <Markdown

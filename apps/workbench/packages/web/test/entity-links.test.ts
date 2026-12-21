@@ -9,6 +9,7 @@ import { buildEntityLinkIndex, entityLinks } from '../src/markdown-links.js';
 import { EntityMarkdown, FileLinkJump, type EntityTarget } from '../src/components/EntityMarkdown.js';
 import { EntityDetailDrawer } from '../src/components/EntityDetailDrawer.js';
 import { ApiError, type AgentInfo, type Api, type StewardTaskRecord } from '../src/api.js';
+import { resetPathPresence, type PathKind } from '../src/path-presence.js';
 import { t } from '../src/i18n/index.js';
 
 test('linkTarget parses goal://, todo://, task://, thread:// and rejects unsafe/empty schemes', () => {
@@ -309,5 +310,84 @@ test('EntityMarkdown file links fall back to copy + status note on failure or mi
     else Object.defineProperty(globalThis, 'document', { configurable: true, value: prevDocument });
     if (prevNavigator === undefined) delete (globalThis as { navigator?: unknown }).navigator;
     else Object.defineProperty(globalThis, 'navigator', { configurable: true, value: prevNavigator });
+  }
+});
+
+test('EntityMarkdown auto-links bare paths via FileLinkJump.paths, skips missing/fenced paths, and suppresses probing while done=false', async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  resetPathPresence();
+  const askedBatches: string[][] = [];
+  const textOpened: string[] = [];
+  const known = new Map<string, PathKind>([
+    ['scripts/run_ui_rsi_suite.mjs', 'file'],
+    ['styles.css', 'file'],
+    ['sidebar.spec.mjs', 'file'],
+    ['missing/ghost.ts', 'missing'],
+    ['secret/denied.ts', 'denied'],
+  ]);
+  const paths = {
+    scope: 'host-a\nthread-1',
+    ask: async (list: string[]) => {
+      askedBatches.push(list);
+      return list.map(path => ({ path, kind: known.get(path) ?? 'missing' }));
+    },
+  };
+  const message = [
+    '已更新 scripts/run_ui_rsi_suite.mjs 和 `styles.css` 与 `sidebar.spec.mjs`，',
+    '跳过 missing/ghost.ts 和 secret/denied.ts。',
+    '',
+    '```txt',
+    '`fenced.css`',
+    '```',
+  ].join('\n');
+
+  try {
+    // Streaming (done=false): must NEVER probe paths or render bare-path links
+    let renderer!: ReactTestRenderer;
+    await act(async () => {
+      renderer = create(
+        createElement(
+          FileLinkJump.Provider,
+          { value: { openText: async (p) => { textOpened.push(p); }, paths } },
+          createElement(EntityMarkdown, { text: message, done: false }),
+        ),
+      );
+    });
+    await new Promise(resolve => setTimeout(resolve, 90));
+    assert.equal(askedBatches.length, 0, 'done=false must never call paths.ask');
+    assert.equal(renderer.root.findAllByProps({ className: 'file-link' }).length, 0);
+    await act(async () => { renderer.unmount(); });
+
+    // Completed (done=true default): probes once, links existing bare & inline-code filenames, skips missing/denied/fenced
+    await act(async () => {
+      renderer = create(
+        createElement(
+          FileLinkJump.Provider,
+          { value: { openText: async (p) => { textOpened.push(p); }, paths } },
+          createElement(EntityMarkdown, { text: message }),
+        ),
+      );
+    });
+    await act(async () => {
+      await new Promise(resolve => setTimeout(resolve, 100));
+    });
+    assert.equal(askedBatches.length, 1);
+    assert.ok(askedBatches[0]!.includes('scripts/run_ui_rsi_suite.mjs'));
+    assert.ok(askedBatches[0]!.includes('styles.css'));
+    assert.ok(askedBatches[0]!.includes('sidebar.spec.mjs'));
+    assert.ok(!askedBatches[0]!.includes('fenced.css'), 'fenced code spans must not be probed');
+
+    const links = renderer.root.findAllByProps({ className: 'file-link' });
+    assert.equal(links.length, 3);
+    const clickEvent = () => ({ preventDefault() {}, currentTarget: { focus() {} } });
+    await act(async () => {
+      links[0]!.props.onClick(clickEvent());
+      links[1]!.props.onClick(clickEvent());
+      links[2]!.props.onClick(clickEvent());
+    });
+    assert.deepEqual(textOpened, ['scripts/run_ui_rsi_suite.mjs', 'styles.css', 'sidebar.spec.mjs']);
+    await act(async () => { renderer.unmount(); });
+  } finally {
+    resetPathPresence();
   }
 });

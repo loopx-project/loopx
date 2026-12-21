@@ -2349,6 +2349,10 @@ export class Api {
     return this.request('GET', '/api/personal/router');
   }
   personalProfile(): Promise<{ text: string; updatedAt: string | null; path: string; isTemplate: boolean; rev: number }> { return this.request('GET', '/api/personal/profile'); }
+  personalPaths(paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', '/api/personal/paths', { paths });
+    return answer.then(res => res.paths);
+  }
   personalText(path: string): Promise<TextFile> {
     return this.request('GET', `/api/personal/text?path=${encodeURIComponent(path)}`);
   }

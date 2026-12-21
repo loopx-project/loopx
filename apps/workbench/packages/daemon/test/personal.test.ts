@@ -1495,3 +1495,72 @@ test('personal text and image routes enforce strict read-only root containment',
     assert.equal((await h.api(`/api/personal/files?path=${encodeURIComponent(escapeLink)}`)).status, 404);
   } finally { await h.close(); }
 });
+
+test('POST /api/personal/paths classifies contained files/images and fails closed as missing without leaking existence', async () => {
+  const h = await setup();
+  try {
+    const repo = join(h.dir, 'allowed-repo');
+    mkdirSync(repo);
+    await exec('git', ['init'], { cwd: repo });
+    await h.service.proactive.save({ repos: [repo] });
+
+    const notes = join(h.cwd, 'notes.md');
+    writeFileSync(notes, '# ok\n');
+    const subDir = join(h.cwd, 'sub');
+    mkdirSync(subDir);
+    const repoFile = join(repo, 'app.ts');
+    writeFileSync(repoFile, 'export const a = 1;\n');
+    const outsideSecret = join(h.outside, 'secret.txt');
+    writeFileSync(outsideSecret, 'secret\n');
+    const escapeLink = join(h.cwd, 'escape.txt');
+    symlinkSync(outsideSecret, escapeLink);
+    const imgPath = join(h.cwd, 'shot.png');
+    writeFileSync(imgPath, 'png-placeholder');
+
+    const ask = [
+      'notes.md',
+      repoFile,
+      'app.ts',
+      'file://' + notes,
+      'shot.png',
+      'does-not-exist.txt',
+      outsideSecret,
+      'file://' + outsideSecret,
+      '../elsewhere/secret.txt',
+      escapeLink,
+      'escape.txt',
+      subDir,
+      'sub',
+    ];
+    const res = await h.api('/api/personal/paths', 'POST', { paths: ask });
+    assert.equal(res.status, 200);
+    const body = await res.json();
+    assert.deepEqual(body, {
+      paths: [
+        { path: 'notes.md', kind: 'file' },
+        { path: repoFile, kind: 'file' },
+        { path: 'app.ts', kind: 'file' },
+        { path: 'file://' + notes, kind: 'file' },
+        { path: 'shot.png', kind: 'image' },
+        { path: 'does-not-exist.txt', kind: 'missing' },
+        { path: outsideSecret, kind: 'missing' },
+        { path: 'file://' + outsideSecret, kind: 'missing' },
+        { path: '../elsewhere/secret.txt', kind: 'missing' },
+        { path: escapeLink, kind: 'missing' },
+        { path: 'escape.txt', kind: 'missing' },
+        { path: subDir, kind: 'missing' },
+        { path: 'sub', kind: 'missing' },
+      ],
+    });
+
+    // Reject invalid payloads and >50 entries with 400
+    assert.equal((await h.api('/api/personal/paths', 'POST', {})).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: 'notes.md' })).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', [])).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: [''] })).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: ['  '] })).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: [42] })).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: ['a\0b'] })).status, 400);
+    assert.equal((await h.api('/api/personal/paths', 'POST', { paths: Array.from({ length: 51 }, (_, i) => `f${i}.txt`) })).status, 400);
+  } finally { await h.close(); }
+});

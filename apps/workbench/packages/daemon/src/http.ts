@@ -899,6 +899,13 @@ export function createHttpServer(deps: HttpDeps): Server {
       if (method === 'GET') return sendJson(res, 200, manager.personal.profile());
       if (method === 'PUT') return sendJson(res, 200, await manager.personal.saveProfile(await readJson(req)));
     }
+    if (path === '/api/personal/paths' && method === 'POST') {
+      const body = await readJson(req);
+      const rawPaths = body && typeof body === 'object' && !Array.isArray(body)
+        ? (body as { paths?: unknown }).paths
+        : undefined;
+      return sendJson(res, 200, manager.personal.personalPaths(rawPaths));
+    }
     if (path === '/api/personal/text' && method === 'GET') {
       return sendJson(res, 200, manager.personal.readPersonalText(url.searchParams.get('path')));
     }

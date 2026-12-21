@@ -1691,7 +1691,8 @@ button.goal-task-session { padding-inline: 7px; }
 .original-composer-pill.collapsed .original-composer-bar { display: contents; padding: 0; }
 .original-composer-pill.collapsed .original-composer-tools,
 .original-composer-pill.collapsed .original-composer-actions { display: contents; }
-.original-composer-pill.collapsed .original-composer-tools .pop { order: -1; }
+.original-composer-pill.collapsed .original-composer-tools .pop { order: -1; flex: none; }
+.original-composer-pill.collapsed .original-composer-actions .pop { flex: none; }
 .original-composer-pill.collapsed.has-permission .original-composer-tools .pop,
 .original-composer-pill.collapsed.has-actions .original-composer-tools .pop,
 .original-composer-pill.collapsed.has-usage-ring .original-composer-tools .pop { order: -1; }

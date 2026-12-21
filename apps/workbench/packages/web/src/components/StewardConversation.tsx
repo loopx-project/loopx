@@ -1738,6 +1738,7 @@ export function StewardConversation({
         {turn.answer ? <div className={`row assistant${turn.state === 'streaming' ? ' streaming' : ''}`}>
           <EntityMarkdown
             text={turn.answer}
+            done={false}
             entityIndex={entityIndex}
             onOpenEntity={handleEntityOpen}
             onOpenThread={onOpenThread}

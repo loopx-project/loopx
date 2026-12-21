@@ -172,6 +172,8 @@ import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
 import { FileLinkJump, type EntityTarget, type FileLinkHandlers } from './components/EntityMarkdown';
+import { OPTIMISTIC_THREAD_PREFIX } from './optimistic';
+import type { PathKind } from './path-presence';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import { isSubagentRefreshTool } from '../../daemon/src/subagent-tool';
@@ -2600,6 +2602,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       openText: (path) => openFileLink(path),
       openFile: (path) => openThreadPicture(selectedId, path),
       openPreview: (path) => openHtmlPreview(selectedId, path),
+      paths: !api.demo && !selectedId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+        ? { scope: `${api.host ?? ''}\n${selectedId}`, ask: (list) => api.threadPaths(selectedId, list) }
+        : undefined,
     } : null),
     [api, selectedId, openFileLink, openThreadPicture, openHtmlPreview],
   );
@@ -2607,6 +2612,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     () => (api ? {
       openText: openPersonalFileLink,
       openFile: openPersonalPicture,
+      paths: !api.demo
+        ? { scope: `${api.host ?? ''}\n:personal`, ask: (list) => api.personalPaths(list) }
+        : undefined,
     } : null),
     [api, openPersonalFileLink, openPersonalPicture],
   );
@@ -2639,6 +2647,33 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           await openPersonalPicture(raw);
         }
       },
+      paths: !api.demo && !threadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+        ? {
+            scope: `${api.host ?? ''}\n${threadId}:goal-steward`,
+            ask: async (list) => {
+              let threadResults: Array<{ path: string; kind: PathKind }>;
+              try {
+                threadResults = await api.threadPaths(threadId, list);
+              } catch {
+                return api.personalPaths(list);
+              }
+              const unresolved = threadResults
+                .filter(item => item.kind === 'missing' || item.kind === 'denied')
+                .map(item => item.path);
+              if (unresolved.length === 0) return threadResults;
+              try {
+                const fallback = new Map((await api.personalPaths(unresolved)).map(item => [item.path, item.kind]));
+                return threadResults.map(item => {
+                  if (item.kind !== 'missing' && item.kind !== 'denied') return item;
+                  const next = fallback.get(item.path);
+                  return next && next !== 'missing' && next !== 'denied' ? { path: item.path, kind: next } : item;
+                });
+              } catch {
+                return threadResults;
+              }
+            },
+          }
+        : undefined,
     };
   }, [api, readerGoalBoundThread?.id, stewardFileLinks, openHtmlPreview, openPersonalFileLink, openThreadPicture, openPersonalPicture]);
   const launchedRoots = useMemo(
