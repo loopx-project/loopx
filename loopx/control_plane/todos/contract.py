@@ -1083,7 +1083,11 @@ def todo_contract_diagnostics(
     """Read-only canonical Todo diagnostics; the shared TS owner keeps the rule."""
     # Transport only bounded semantic facts, never narrative text.
     rows = [
-        {field: todo.get(field) for field in TODO_CONTRACT_DIAGNOSTIC_FIELDS}
+        {
+            field: value
+            for field in TODO_CONTRACT_DIAGNOSTIC_FIELDS
+            if (value := todo.get(field)) is not None
+        }
         for todo in todos
     ]
     diagnostics: list[dict[str, object]] = []
