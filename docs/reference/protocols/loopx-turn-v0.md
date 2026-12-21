@@ -213,6 +213,12 @@ Nonempty lanes, counts, references, upstream truncation and unknown fields
 remain visible. Complete summaries are available through the original source
 reader when needed.
 
+When a captured Turn offloads the Agent summary, a positive Quota
+`stale_peer_watches` count stays visible with `diagnostic_only: true` and a
+pointer to the original diagnostic. Read that pointer to check which peers
+may need attention. Missing check evidence cannot establish readiness or
+authorize polling, reassignment or a quota debit.
+
 内置模型 renderer 在校验 adapter 请求中的完整来源后派生
 `loopx_turn_model_context_v0`。`task_context` 保留任务事实、backlog、必需读取、
 范围、执行要求和未知新增信息。来源绑定、effect projection、scheduler/automation
@@ -246,6 +252,10 @@ Goal acceptance 中识别独立后继；自定义 `todo_write_hint.rule` 文本�
 
 对于获准执行的普通任务，视图可以省去已知为空的 Todo 摘要列表。非空列表、计数、
 引用、来源截断信息和未知字段继续可见。需要完整摘要时，使用原有来源读取入口。
+
+当托管 Turn 将 Agent 摘要移至原始记录时，若 Quota 的 `stale_peer_watches` 计数为正，
+精简视图保留计数、`diagnostic_only: true` 和指向原始诊断的指针。可按指针核对哪些同伴
+可能需要关注。缺少巡检证据不能证明已就绪，也不授权巡检、转派或扣额。
 
 Use `loopx turn plan --include-transaction-detail --format markdown` to inspect
 `should_run`, the effective action, reason and selected work summary. Its **Full

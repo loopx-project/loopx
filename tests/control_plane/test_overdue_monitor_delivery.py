@@ -115,3 +115,82 @@ json.dump(dict(schema_version="loopx_turn_result_v0", turn_key=request["turn_key
     assert rc == 0 and result["result_kind"] == "wait", result
     assert (host / "observed").exists()
     assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("due", ["2001", "2099"], ids=["overdue", "future"])
+def test_peer_watch_survives_managed_summary_offload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, due: str,
+) -> None:
+    import shlex
+
+    from loopx.control_plane.turn_driver.decision_capture import (
+        prepare_turn_decision_capture, private_capture_supported,
+    )
+    from loopx.control_plane.turn_driver.executor import build_loopx_turn_host_request
+    from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
+    from tests.control_plane.test_unified_thin_delta_turn_driver import _read_pinned_selection
+
+    if not private_capture_supported():
+        pytest.skip("private capture reader unavailable")
+    # This disposable Goal has no repository, even when pytest nests its
+    # temporary directory under a checkout.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.resolve()))
+    _, runtime, registry = _write_live_fixture(tmp_path, provider=provider, extra_agent_todo_lines=(
+        "- [ ] [P2] Check input.",
+        "  <!-- loopx:todo todo_id=todo_peer_watch status=open claimed_by=observer "
+        "task_class=continuous_monitor action_kind=monitor target_key=source watch_only=true "
+        f"next_due_at={due}-01-01T00%3A00%3A00Z priority=P2 -->",
+    ))
+    config = json.loads(registry.read_text(encoding="utf-8"))
+    config["goals"][0]["coordination"]["registered_agents"].append("observer")
+    registry.write_text(json.dumps(config), encoding="utf-8")
+    scope = ("--goal-id", "loopx-turn-fixture", "--agent-id", "codex-fixture",
+             "--turn-instance-id", "turn-peer-watch")
+    # Plan before opening a native receipt so the two readers see the same work.
+    rc, plan = _run_cli(registry, runtime, "turn", "plan", *scope, "--host", "generic-cli",
+                        "--execution-mode", "isolated-headless", "--include-transaction-detail")
+    assert rc == 0 and plan["route"]["would_invoke_host"], plan["work_contract"].get("reason")
+    captured = prepare_turn_decision_capture(
+        plan, journal_path=tmp_path / "journal.json", decision=plan["work_contract"], existing_journal=False,
+    )
+    model = extract_turn_authority(build_loopx_turn_host_request(captured))["_model_input"]
+    context = model["task_context"]
+    rc, native = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *scope)
+    assert rc == 0, native
+    for view in (native, context):
+        assert view["selected_todo"]["todo_id"] == "todo_fixture0001"
+        assert "auxiliary_monitor_poll" not in view["work_lane_contract"]
+    assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0
+    summary = context["agent_todo_summary"]
+    assert summary["offloaded"]
+    key = "stale_peer_watches"
+    if due == "2099":
+        assert key not in native["agent_todo_summary"] and key not in summary
+        return
+    signal = native["agent_todo_summary"][key]
+    assert signal["count"] == 1 and signal["items"] == [{
+        "claimed_by": "observer", "todo_id": "todo_peer_watch", "next_due_at": "2001-01-01T00:00:00Z",
+    }]
+    pointer = "/agent_todo_summary/stale_peer_watches"
+    assert summary[key] == {"count": 1, "diagnostic_only": True, "pointer": pointer}
+
+    # Only the peer executes its own check. The latest guard clears the
+    # signal, while the earlier Turn must still recover its original sample.
+    peer = ("--goal-id", "loopx-turn-fixture", "--agent-id", "observer",
+            "--turn-instance-id", "turn-peer-check")
+    rc, check = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *peer)
+    assert rc == 0 and check["selected_todo"]["todo_id"] == "todo_peer_watch"
+    for replay in (False, True):
+        rc, result = _run_cli(
+            registry, runtime, "quota", "monitor-poll", *peer, "--todo-id", "todo_peer_watch",
+            "--target-key", "source", "--result-hash", "unchanged",
+            "--next-due-at", "2099-01-01T00:00:00Z", "--execute",
+        )
+        assert rc == 0 and result["replayed"] is replay and not result["material_change"], result
+    rc, latest = _run_cli(registry, runtime, "quota", "should-run", "--codex-app", *scope)
+    assert rc == 0 and key not in latest["agent_todo_summary"]
+    assert latest["heartbeat_receipt"]["settlement_identity"] == native["heartbeat_receipt"]["settlement_identity"]
+    assert _spend_run_count(runtime, goal_id="loopx-turn-fixture") == 0
+    reader = shlex.split(model["detail_ref"]["context_read"])
+    assert _read_pinned_selection([*reader, "--select", pointer], pointer, paginated=False) == signal

@@ -1080,7 +1080,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 2. Compact agent_todo_summary and user_todo_summary to actionable scalar counts.
   const origAgentSummary = jsonObject(decision.agent_todo_summary);
   if (origAgentSummary && Object.hasOwn(thin, "agent_todo_summary")) {
-    recordOffload("/agent_todo_summary", origAgentSummary);
+    const pointer = "/agent_todo_summary";
+    recordOffload(pointer, origAgentSummary);
+    // Keep the Quota signal discoverable without copying peer records into
+    // every prompt. A display sample may be shorter than the full count.
+    const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
     const deferred = jsonObject(origAgentSummary.deferred_work_counts);
     const executableCount = typeof origAgentSummary.executable_count === "number"
       ? origAgentSummary.executable_count
@@ -1092,8 +1096,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
       executable_count: executableCount,
       blocked_count: blockedCount,
+      ...(typeof watchCount === "number" && Number.isSafeInteger(watchCount) && watchCount > 0
+        ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
+        : {}),
       offloaded: true,
-      pointer: "/agent_todo_summary",
+      pointer,
     };
   }
   const origUserSummary = jsonObject(decision.user_todo_summary);
