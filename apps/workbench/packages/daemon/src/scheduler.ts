@@ -12,7 +12,7 @@ import type { ThreadManager } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
 
 /** A schedule as the API returns it: the stored record plus what the page shows beside it. */
-export interface ScheduleView extends ScheduleRecord {
+export interface ScheduleView extends Omit<ScheduleRecord, 'recoveryFrom'> {
   /** The cron expression in words. Empty when uncommon: the page shows the raw expression. */
   description: string;
   /** When this runs next. Null when disabled, or when the expression never matches again. */
@@ -31,6 +31,11 @@ export interface ScheduleView extends ScheduleRecord {
 interface RunOutcome {
   status: ScheduleRunRecord['status'];
   message: string | null;
+}
+
+/** A PATCH invalidates work already waiting on project access, thread setup or turn admission. */
+interface ScheduleTick {
+  edited: Set<string>;
 }
 
 function runOutcome(end: TurnEnd, quiet: boolean): RunOutcome {
@@ -118,6 +123,7 @@ export class Scheduler {
   private readonly outcomes = new Map<string, RunOutcome>();
   /** Covers async thread setup before a durable running row exists. */
   private readonly firing = new Set<string>();
+  private readonly pendingTicks = new Set<ScheduleTick>();
 
   constructor(
     private readonly store: Store,
@@ -136,14 +142,15 @@ export class Scheduler {
     for (const l of this.listeners) l();
   }
 
-  /** Starts ticking. First closes out what a restart or downtime left behind. */
-  start(): void {
+  /** Starts ticking and returns the first pass, including any catch-up admissions. */
+  start(): Promise<void> {
     this.stopped = false;
     const now = new Date();
     const catchUp = this.recover(now);
     this.unsubscribe = this.manager.subscribe((ev) => this.onTurnEvent(ev));
-    void this.tickWithCurrentRoots(now, catchUp);
+    const firstTick = this.tickWithCurrentRoots(now, catchUp);
     this.timer = setInterval(() => void this.tick(), TICK_MS);
+    return firstTick;
   }
 
   dispose(): void {
@@ -208,16 +215,21 @@ export class Scheduler {
       this.store.updateScheduleRun(run.id, { status: 'error', finishedAt: now.toISOString(), message: 'daemon 重启时被打断' });
     }
     const toCatchUp: string[] = [];
+    // The startup tick owns the current minute, even when we start partway through it.
+    const currentMinute = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
     for (const s of this.conversationSchedules()) {
-      if (this.expired(s, now) || !s.enabled || !s.lastFiredAt) continue;
+      if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;
       try {
         fields = parseCron(s.cron);
       } catch {
         continue;
       }
-      const missed = countCronFires(fields, new Date(s.lastFiredAt), now, s.timezone);
-      if (missed > 0) {
+      const missed = s.recoveryFrom ? countCronFires(fields, new Date(s.recoveryFrom), currentMinute, s.timezone) : 0;
+      this.store.transaction(() => {
+        // A receipt and its recovery boundary must survive a second restart together.
+        this.store.updateSchedule(s.id, { recoveryFrom: now.toISOString() });
+        if (missed <= 0) return;
         this.store.insertScheduleRun({
           id: randomUUID(),
           scheduleId: s.id,
@@ -226,14 +238,10 @@ export class Scheduler {
           turnId: null,
           startedAt: now.toISOString(),
           finishedAt: now.toISOString(),
-          message: missed < 0 ? '停机期间错过了多次运行' : `停机期间错过了 ${missed} 次运行`,
+          message: `停机期间错过了 ${missed} 次运行`,
         });
-        if (s.catchUp) {
-          toCatchUp.push(s.id);
-        }
-      }
-      // Whether or not anything was missed, downtime has been accounted for up to now.
-      this.store.updateSchedule(s.id, { lastFiredAt: now.toISOString() });
+      });
+      if (missed > 0 && s.catchUp) toCatchUp.push(s.id);
     }
     return toCatchUp;
   }
@@ -243,22 +251,25 @@ export class Scheduler {
     return this.tickWithCurrentRoots(now);
   }
 
-  private tickWithCurrentRoots(now: Date, catchUp?: string[]): Promise<void> {
+  private async tickWithCurrentRoots(now: Date, catchUp?: string[]): Promise<void> {
+    const tick: ScheduleTick = { edited: new Set() };
+    this.pendingTicks.add(tick);
     const run = async () => {
-      if (!catchUp) return this.runTick(now);
+      if (!catchUp) return this.runTick(now, tick);
       if (this.stopped) return;
-      // A grant lookup may yield; a schedule can be removed or disabled before admission.
-      const starts = catchUp.flatMap(id => {
-        const schedule = this.store.getSchedule(id);
-        return schedule ? [this.fire(schedule, now)] : [];
-      });
-      await Promise.all([...starts, this.runTick(now)]);
+      const starts = catchUp.map(id => this.fire(id, now, tick));
+      await Promise.all([...starts, this.runTick(now, tick)]);
     };
-    return this.manager.dirs ? this.manager.dirs.withCurrentRoots(run) : run();
+    try {
+      await (this.manager.dirs ? this.manager.dirs.withCurrentRoots(run) : run());
+    } finally {
+      this.pendingTicks.delete(tick);
+    }
   }
 
-  private async runTick(now: Date): Promise<void> {
+  private async runTick(now: Date, tick: ScheduleTick): Promise<void> {
     for (const s of this.conversationSchedules()) {
+      if (tick.edited.has(s.id)) continue;
       if (this.expired(s, now) || !s.enabled) continue;
       let fields: CronFields;
       try {
@@ -269,8 +280,7 @@ export class Scheduler {
       if (!cronMatches(fields, now, s.timezone)) continue;
       const key = minuteKey(now, s.timezone);
       if (s.lastFiredAt && minuteKey(new Date(s.lastFiredAt), s.timezone) === key) continue;
-      this.store.updateSchedule(s.id, { lastFiredAt: now.toISOString() });
-      await this.fire(s, now);
+      await this.fire(s.id, now, tick);
     }
     await this.followUps();
     await this.reviews();
@@ -413,26 +423,35 @@ export class Scheduler {
    * Sends the schedule's prompt: in its bound thread (`same`), or a fresh one (`new`). A previous
    * run still going means this one is skipped, not stacked — nothing piles up unattended.
    */
-  private async fire(s: ScheduleRecord, at: Date, manual = false): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
-    if (this.firing.has(s.id)) return { status: 'skipped', message: '上一轮正在启动，这次跳过' };
-    this.firing.add(s.id);
+  private async fire(id: string, at: Date, tick?: ScheduleTick): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
+    const s = tick ? this.store.getSchedule(id) : this.schedule(id);
+    if (!s) return { status: 'skipped', message: '定时任务已删除' };
+    if (tick) {
+      if (this.stopped || !s.enabled || tick.edited.has(id) || (s.recoveryFrom && Date.parse(s.recoveryFrom) > at.getTime())) {
+        return { status: 'skipped' };
+      }
+      // Consume a busy minute too. This progress must not cancel an earlier start still in setup.
+      this.store.updateSchedule(id, { lastFiredAt: at.toISOString(), recoveryFrom: at.toISOString() });
+    }
+    if (this.firing.has(id)) return { status: 'skipped', message: '上一轮正在启动，这次跳过' };
+    this.firing.add(id);
     try {
-      return await this.fireReady(s, at, manual);
+      return await this.fireReady(s, at, tick);
     } finally {
-      this.firing.delete(s.id);
+      this.firing.delete(id);
     }
   }
 
-  private async fireReady(s: ScheduleRecord, at: Date, manual: boolean): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
-    s = this.schedule(s.id);
+  private async fireReady(s: ScheduleRecord, at: Date, tick?: ScheduleTick): Promise<{ status: 'running' | 'skipped' | 'error'; message?: string }> {
     if (this.targetsLoop(s)) {
       this.store.deleteSchedule(s.id);
       return { status: 'skipped', message: '定时消息只能发给普通对话，请选择其他对话' };
     }
     if (this.expired(s, at)) return { status: 'skipped', message: '定时任务已到期或达到运行次数' };
-    if (!manual && (this.stopped || !s.enabled)) return { status: 'skipped' };
     const now = at.toISOString();
+    const superseded = () => tick?.edited.has(s.id) || !this.store.getSchedule(s.id);
     const record = (status: 'skipped' | 'error', message: string, threadId: string | null = null): { status: 'skipped' | 'error'; message: string } => {
+      if (superseded()) return { status: 'skipped', message: '定时任务已更新' };
       this.store.insertScheduleRun({ id: randomUUID(), scheduleId: s.id, status, threadId, turnId: null, startedAt: now, finishedAt: now, message });
       return { status, message };
     };
@@ -452,10 +471,12 @@ export class Scheduler {
           title: `${shortDate(at, s.timezone)} ${s.name}`,
           permissionMode: s.permissionMode,
           schedule: { id: s.id, name: s.name },
+          beforePersist: () => {
+            if (superseded()) throw new HttpError(409, 'schedule changed');
+          },
         });
         threadId = thread.id;
         created = true;
-        if (s.mode === 'same') this.store.updateSchedule(s.id, { threadId: thread.id });
       } catch (err) {
         return record('error', err instanceof Error ? err.message : String(err));
       }
@@ -470,11 +491,18 @@ export class Scheduler {
         // rolls back both the reservation and run row; errors after a committed start still count.
         const current = this.schedule(s.id);
         this.checkTarget(current);
+        if (tick?.edited.has(s.id)) throw new HttpError(409, 'schedule changed');
         if (this.expired(current, new Date(Math.max(at.getTime(), Date.now())))) throw new HttpError(409, 'schedule expired');
-        if (!manual && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
+        if (tick && (this.stopped || !current.enabled)) throw new HttpError(409, 'schedule disabled');
         if (this.store.runningScheduleRun(s.id)) throw new HttpError(409, 'schedule already running');
         const runCount = (current.runCount ?? 0) + 1;
-        this.store.updateSchedule(s.id, { runCount, ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}) });
+        // Publish the first same-mode binding only with the committed turn. A binding
+        // saved during setup belongs to the user and must survive a rejected start.
+        this.store.updateSchedule(s.id, {
+          runCount,
+          ...(created && !newThread && current.mode === 'same' && !current.threadId ? { threadId } : {}),
+          ...(current.maxRuns != null && runCount >= current.maxRuns ? { enabled: false } : {}),
+        });
         this.store.insertScheduleRun({ id: runId, scheduleId: s.id, status: 'running', threadId, newThread,
           turnId, startedAt: now, finishedAt: null, message: null });
       });
@@ -489,8 +517,9 @@ export class Scheduler {
     } catch (err) {
       // Discard only setup that never committed a turn; actual conversation history survives.
       if (created && !this.store.listEventsOfType(threadId, 'turn.started').length) {
-        await this.manager.deleteThread(threadId).catch(() => undefined);
-        if (this.store.getSchedule(s.id)?.threadId === threadId) this.store.updateSchedule(s.id, { threadId: null });
+        await this.manager.deleteThread(threadId, { ifEmpty: 'unbound' }).catch(error => {
+          if (!(error instanceof HttpError && (error.status === 404 || error.status === 409))) console.warn('schedule setup cleanup failed:', error);
+        });
       }
       const current = this.store.getSchedule(s.id);
       if (!current) return { status: 'skipped', message: '定时任务已删除' };
@@ -503,8 +532,7 @@ export class Scheduler {
 
   /** Fires now, whatever the clock says and whether the schedule is enabled. */
   async runNow(id: string): Promise<{ status: string; message?: string }> {
-    const s = this.schedule(id);
-    const out = await this.fire(s, new Date(), true);
+    const out = await this.fire(id, new Date());
     this.changed();
     return out;
   }
@@ -527,8 +555,9 @@ export class Scheduler {
       }
       const expired = this.expired(s, new Date());
       const next = fields && s.enabled && !expired ? nextCron(fields, new Date(), s.timezone) : null;
+      const { recoveryFrom: _recoveryFrom, ...record } = s;
       return {
-        ...s,
+        ...record,
         enabled: s.enabled && !expired,
         description: fields ? describeCron(fields) : '',
         nextRunAt: next && (s.endAt == null || next.getTime() < Date.parse(s.endAt)) ? next.toISOString() : null,
@@ -590,6 +619,7 @@ export class Scheduler {
     const name = this.name(input.name, prompt);
     const timezone = this.timezone(input.timezone);
     const catchUp = input.catchUp === true;
+    const enabled = input.enabled !== false;
     const mode = input.mode === 'same' ? 'same' : input.mode === 'new' ? 'new' : undefined;
     if (!mode) throw new HttpError(400, "mode must be 'new' or 'same'");
     const thread = this.boundThread(input.threadId, mode);
@@ -603,13 +633,14 @@ export class Scheduler {
       mode,
       threadId: thread?.id ?? null,
       permissionMode: this.permission(agent, input.permissionMode),
-      enabled: input.enabled !== false,
+      enabled,
       timezone,
       catchUp,
       endAt: this.endAt(input.endAt),
       maxRuns: this.maxRuns(input.maxRuns),
       runCount: 0,
       lastFiredAt: null,
+      recoveryFrom: enabled ? now : null,
       createdAt: now,
       updatedAt: now,
     };
@@ -657,8 +688,20 @@ export class Scheduler {
     }
     if (input.permissionMode !== undefined) patch.permissionMode = this.permission(agent, input.permissionMode);
     if (input.enabled !== undefined) patch.enabled = input.enabled === true;
-    this.checkTarget({ ...current, ...patch });
+    const next = { ...current, ...patch };
+    this.checkTarget(next);
+    const now = new Date();
+    if (next.enabled && (!current.enabled || scheduleExpired(current, now)
+      || next.cron !== current.cron || next.timezone !== current.timezone)) {
+      patch.recoveryFrom = now.toISOString();
+    }
     this.store.updateSchedule(id, patch);
+    // A pause and resume can share a timestamp. Invalidate pending ticks on effective edits
+    // to execution settings, independently of display names and ordinary clock progress.
+    const keys = Object.keys(patch) as (keyof ScheduleRecord)[];
+    if (keys.some(key => key !== 'name' && current[key] !== patch[key])) {
+      for (const tick of this.pendingTicks) tick.edited.add(id);
+    }
     this.changed();
     return this.view(id);
   }
