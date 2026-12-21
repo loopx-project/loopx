@@ -1,4 +1,4 @@
-import { createContext, useContext, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
 import { handoffTasks, type HandoffTaskSource } from '../loopx/launch';
@@ -7,8 +7,12 @@ import {
   changeManagedPermission, handoffManagedSession, managedHandoffDestinations, managedHandoffSource,
   OriginalConversationReadError, type HandoffDestination, type OriginalConversation,
 } from '../loopx/original-conversations';
+import { modes, type PermissionMode } from '../../../daemon/src/adapters/loopx/handoff-destination';
 import { HandoffPicker, LoopPermission, permissionLabel, type HandoffSelection } from './HandoffPicker';
 import { Dialog } from './Dialog';
+import { Popover } from './Popover';
+import { IconAlertTriangle } from './icons';
+import { PermissionModeRow, permissionModeIcon, permissionShieldLabel } from './PermissionShield';
 
 export const ManagedHandoffOwner = createContext(false);
 
@@ -59,41 +63,68 @@ type Props = {
   onRead: (row: OriginalConversation) => void;
 };
 
-export function ManagedExecutorHandoff(props: Props) {
+/**
+ * Destination discovery and review lifetime live above the + popover. The menu can therefore
+ * close before the Dialog opens without aborting discovery or unmounting the review.
+ */
+export function useManagedExecutorHandoff(props: Omit<Props, 'source'> & { source: OriginalConversation | null | undefined }) {
   const owner = useContext(ManagedHandoffOwner);
   const { source, token, blocked } = props;
   const [destinations, setDestinations] = useState<HandoffDestination[]>([]);
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [review, setReview] = useState<OriginalConversation>();
-  const eligible = owner && managedHandoffSource(source);
+  const eligible = Boolean(source && owner && managedHandoffSource(source));
   useLayoutEffect(() => {
     setDestinations([]);
     setFailed(false);
     setReview(undefined);
-    if (!eligible || source.requiredMode === null) return;
+    if (!eligible || !source || source.requiredMode === null) return;
     const controller = new AbortController();
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
     void managedHandoffDestinations(source.executorId!, token, signal, source.requiredMode).then(option => {
       if (!signal.aborted) setDestinations(option);
     }).catch(() => { if (!controller.signal.aborted) setFailed(true); });
     return () => controller.abort();
-  }, [eligible, attempt, token, source.goalId, source.instance, source.agentId, source.sessionId, source.executorId, source.requiredMode]);
-  if (eligible && source.requiredMode === null) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
-  if (eligible && failed) return <button type="button" className="ghost" disabled={blocked}
-    onClick={() => setAttempt(n => n + 1)}>{t('loopx.switch.retry')}</button>;
-  if (!eligible || !destinations.length) return null;
+  }, [eligible, attempt, token, source?.goalId, source?.instance, source?.agentId, source?.sessionId, source?.executorId, source?.requiredMode]);
   const available = destinations.some(option => option.available);
+  const reviewDialog = review && source && destinations.length ? <ManagedHandoffReview {...props}
+    source={review} destinations={destinations}
+    blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} /> : null;
+  return {
+    source,
+    eligible,
+    failed,
+    retry: () => setAttempt(n => n + 1),
+    destinations,
+    available,
+    buttonLabel: title(destinations),
+    permissionChanged: eligible && source?.requiredMode === null,
+    unavailableReason: !available && destinations.length
+      ? t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')
+      : '',
+    openReview: () => { if (source) setReview(source); },
+    closeReview: () => setReview(undefined),
+    reviewDialog,
+  };
+}
+
+export function ManagedExecutorHandoff(props: Props) {
+  const { blocked } = props;
+  const handoff = useManagedExecutorHandoff(props);
+  if (handoff.permissionChanged) return <span role="alert">{t('loopx.switch.permissionChanged')}</span>;
+  if (handoff.failed) return <button type="button" className="ghost" disabled={blocked}
+    onClick={handoff.retry}>{t('loopx.switch.retry')}</button>;
+  if (!handoff.eligible || !handoff.destinations.length) return null;
   return <>
     <button type="button" className="ghost" data-managed-handoff="true"
-      disabled={blocked || !available} onClick={() => setReview(source)}>
-      {title(destinations)}
+      disabled={blocked || !handoff.available} onClick={handoff.openReview}>
+      {handoff.buttonLabel}
     </button>
-    {!available && <span className="original-control-reason">
-      {t(destinations.some(option => option.supported) ? 'loopx.switch.unavailable' : 'loopx.switch.unsupported')}
+    {handoff.unavailableReason && <span className="original-control-reason">
+      {handoff.unavailableReason}
     </span>}
-    {review && createPortal(<ManagedHandoffReview {...props} source={review} destinations={destinations}
-      blocked={blocked || review.updatedAt !== source.updatedAt} close={() => setReview(undefined)} />, document.body)}
+    {handoff.reviewDialog && createPortal(handoff.reviewDialog, document.body)}
   </>;
 }
 
@@ -105,7 +136,7 @@ export function ManagedPermissionButton(props: AccessProps) {
   const [editing, setEditing] = useState(false);
   if (!owner || !source.requiredMode) return null;
   return <>
-    <button type="button" className="original-loop-permission" data-permission={source.requiredMode}
+    <button type="button" role="menuitem" className="original-loop-permission" data-permission={source.requiredMode}
       aria-haspopup="dialog" aria-expanded={editing} aria-label={t('statusPanel.permission') + ' · ' + permissionLabel(source.requiredMode)}
       onClick={() => setEditing(true)}>
       {permissionLabel(source.requiredMode)}
@@ -159,6 +190,151 @@ export function PermissionReview({ source, token, initial, blocked, running, onP
       {!busy && (changed || failed || (!active && !ready)) && <p role="alert">{t('loopx.switch.changed')}</p>}
     </div>
   </Dialog>;
+}
+
+/**
+ * Calli-style independent permission shield in the composer bottom bar.
+ * The popover is a single Liquid Glass layer: Codex sessions switch inline, while executors whose
+ * native CLI fixes the tier only explain the current mode. All PermissionReview safety invariants
+ * (running-turn guard, pinned idle revision, external-change alert, 30s request) are preserved.
+ */
+export function ManagedPermissionShield(props: AccessProps) {
+  const owner = useContext(ManagedHandoffOwner);
+  const { source } = props;
+  if (!owner || !source.requiredMode) return null;
+  return <ManagedPermissionPopover key={source.sessionId} {...props} />;
+}
+
+function ManagedPermissionPopover(props: AccessProps) {
+  const { source } = props;
+  const mode = source.requiredMode!;
+  const Icon = permissionModeIcon(mode);
+  const label = t('statusPanel.permission') + ' · ' + permissionShieldLabel(mode);
+  return <Popover
+    label={t('statusPanel.permission')}
+    triggerClassName={`tool-btn icon-only composer-permission managed-permission-trigger${mode === 'unrestricted_explicit' ? ' warn' : ''}`}
+    triggerLabel={label}
+    triggerTitle={label}
+    triggerTestId="managed-permission-trigger"
+    panelClassName="permission-shield-panel managed-permission-panel"
+    trigger={<Icon size={17} />}
+  >
+    {close => <ManagedPermissionCard {...props} close={close} />}
+  </Popover>;
+}
+
+function ManagedPermissionCard({ source, token, blocked, running, onPending, onRead, close }: AccessProps & { close: () => void }) {
+  const [opened] = useState(source);
+  const current = source.requiredMode as PermissionMode;
+  const [armedFull, setArmedFull] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [failed, setFailed] = useState(false);
+  const active = running || source.status === 'busy' || !!source.activeTurnId;
+  const ready = !blocked && !active && managedHandoffSource(source);
+  // Pin the first idle revision; never rebase a confirmed choice onto a newer timestamp.
+  const [revision, setRevision] = useState(ready ? source.updatedAt : null);
+  const changed = source.goalId !== opened.goalId || source.instance !== opened.instance
+    || source.sessionId !== opened.sessionId || source.agentId !== opened.agentId
+    || source.executorId !== opened.executorId || source.subscriptionSlot !== opened.subscriptionSlot
+    || source.requiredMode !== opened.requiredMode || (revision !== null && revision !== source.updatedAt);
+  useLayoutEffect(() => {
+    if (!changed && ready && revision === null) setRevision(source.updatedAt);
+  }, [changed, ready, revision, source.updatedAt]);
+
+  // Synchronous request lock plus a one-shot pending lease. The lease is released exactly once,
+  // including on unmount, so the parent's handoffPending can never stick true.
+  const request = useRef<AbortController | null>(null);
+  const leaseActive = useRef(false);
+  const mounted = useRef(true);
+  const onPendingRef = useRef(onPending);
+  onPendingRef.current = onPending;
+  const releaseLease = () => {
+    if (!leaseActive.current) return;
+    leaseActive.current = false;
+    onPendingRef.current?.(false);
+  };
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      request.current?.abort();
+      releaseLease();
+    };
+    // releaseLease only reads refs; mount-only cleanup is intentional.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const locked = busy || failed || changed;
+  const canSwitch = !locked && ready && Boolean(revision);
+  const isCodex = source.executorId === 'codex';
+  const alert = !busy && (changed || failed || (!active && !ready));
+
+  const apply = async (next: PermissionMode) => {
+    if (busy || changed || !ready || !revision || !managedHandoffSource(source) || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+    leaseActive.current = true;
+    setBusy(true);
+    setFailed(false);
+    onPending(true);
+    try {
+      const row = await changeManagedPermission(source, next, token, signal);
+      if (controller.signal.aborted || !mounted.current) return;
+      onRead(row);
+      close();
+    } catch {
+      if (controller.signal.aborted || !mounted.current) return;
+      setFailed(true);
+    } finally {
+      if (request.current === controller) request.current = null;
+      if (mounted.current && !controller.signal.aborted) setBusy(false);
+      releaseLease();
+    }
+  };
+
+  const choose = (next: PermissionMode) => {
+    if (!canSwitch) return;
+    if (next === current) { close(); return; }
+    if (next === 'unrestricted_explicit') {
+      // One inline confirmation row inside the same popover — never a second dialog.
+      setArmedFull(true);
+      return;
+    }
+    setArmedFull(false);
+    void apply(next);
+  };
+
+  return <div className="permission-shield-card">
+    <div className="pop-title">{t('statusPanel.permission')}</div>
+    {active && <p role="status" className="permission-shield-hint">{t('loopx.switch.waitAccess')}</p>}
+    {!isCodex ? <>
+      <PermissionModeRow mode={current} checked disabled />
+      <p className="permission-shield-note">{t('loopx.switch.fixedAccess')}</p>
+    </> : <>
+      {modes.map(option => <PermissionModeRow
+        key={option}
+        mode={option}
+        checked={option === current}
+        pending={armedFull && option === 'unrestricted_explicit'}
+        disabled={!canSwitch}
+        onSelect={choose}
+      />)}
+      {armedFull && !busy && !locked && <div className="permission-full-confirm" role="group" aria-label={t('loopx.switch.allowFull')}>
+        <p className="permission-full-note"><IconAlertTriangle size={15} />{t('loopx.switch.fullNote')}</p>
+        <div className="permission-full-actions">
+          <button type="button" className="ghost" disabled={busy} onClick={() => setArmedFull(false)}>
+            {t('common.cancel')}
+          </button>
+          <button type="button" className="primary permission-full-allow" disabled={!canSwitch} onClick={() => void apply('unrestricted_explicit')}>
+            {t('loopx.switch.allowFull')}
+          </button>
+        </div>
+      </div>}
+      {busy && <p role="status" className="permission-shield-hint">{t('loopx.permissionShield.managedSaving')}</p>}
+      {alert && <p role="alert" className="permission-shield-alert">{t('loopx.switch.changed')}</p>}
+    </>}
+  </div>;
 }
 
 export function ManagedHandoffReview({ source, destinations, token, blocked, close, onPending, onRead, continuation }: Props & { destinations: HandoffDestination[]; close: () => void }) {

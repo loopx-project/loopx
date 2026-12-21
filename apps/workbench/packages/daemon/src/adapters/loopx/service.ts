@@ -82,6 +82,11 @@ function launchText(value: unknown, field: string, headers: string[] = []) {
   return text;
 }
 
+// A new conversation never opts into full access by inheritance.
+function defaultJoinPermission(ceiling: LoopxPermission): LoopxPermission {
+  return ceiling === 'full_access' ? 'workspace_auto' : ceiling;
+}
+
 function managedPermissionMode(permission: LoopxPermission): ManagedPermissionMode {
   if (permission === 'read_only') return 'read_only';
   if (permission === 'full_access') return 'unrestricted_explicit';
@@ -541,7 +546,9 @@ export class LoopxService implements LoopxHooks {
   }
 
   /** Which of this daemon's agents can hold a Goal conversation, and under which permissions. */
-  capabilities(owner = false) {
+  capabilities(owner = false, ceiling?: LoopxPermission) {
+    const levels = ceiling ? LOOPX_PERMISSIONS.filter(level => !exceedsGoalPermission(level, ceiling)) : LOOPX_PERMISSIONS;
+    const defaultLevel = ceiling ? defaultJoinPermission(ceiling) : 'workspace_auto';
     return [...this.deps.adapters].map(([agent, adapter]) => {
       const goalAgent = goalAgentFor(adapter.id);
       const executorId = owner && this.reviewedExecutor(agent, goalAgent);
@@ -553,11 +560,19 @@ export class LoopxService implements LoopxHooks {
         ...(executorId ? { reviewedLaunch: { executorId } } : {}),
         ...(managed ? { managedLaunch: owner ? { subscriptions: true, fullAccess: true, maxLength: CORE_GOAL_TEXT_MAX } : {} } : {}),
         ...(goalAgent === null ? { reason: '该 agent 还不能承载 LoopX Goal' } : {}),
-        permissions: LOOPX_PERMISSIONS.map((id) => ({ id, ...(goalAgent ? permissionAvailable(adapter, id) : { ok: false, reason: '该 agent 还不能承载 LoopX Goal' }) }))
-          .map(({ id, ok, reason }) => ({ id, available: ok, ...(reason ? { reason } : {}), isDefault: id === 'workspace_auto',
+        permissions: levels.map((id) => ({ id, ...(goalAgent ? permissionAvailable(adapter, id) : { ok: false, reason: '该 agent 还不能承载 LoopX Goal' }) }))
+          .map(({ id, ok, reason }) => ({ id, available: ok, ...(reason ? { reason } : {}), isDefault: id === defaultLevel,
             ...(id === 'workspace_auto' ? { sandboxed: workspaceSandboxed(adapter.id) } : {}) })),
       };
     });
+  }
+
+  /** Show the options for this registered project. Joining still checks again before writing. */
+  async joinCapabilities(joinGoalId: string) {
+    const workspace = await this.resolveGoalWorkspace(joinGoalId, []);
+    const defaults = this.bindings.joinDefaults(joinGoalId);
+    const ceiling = defaults?.workspace === workspace ? defaults.permission : 'read_only';
+    return { joinGoalId, workspace, agents: this.capabilities(false, ceiling) };
   }
 
   private pick(agent: unknown, permission: unknown) {
@@ -1283,9 +1298,7 @@ export class LoopxService implements LoopxHooks {
    */
   private prepareGoalPermission(goalId: string, agent: unknown, requestedPermission: unknown) {
     const select = (ceiling: LoopxPermission) => {
-      const asked = requestedPermission === undefined
-        ? ceiling === 'full_access' ? 'workspace_auto' : ceiling
-        : requestedPermission;
+      const asked = requestedPermission === undefined ? defaultJoinPermission(ceiling) : requestedPermission;
       if (isLoopxPermission(asked) && exceedsGoalPermission(asked, ceiling)) {
         throw new HttpError(409, '所选权限超过此 Goal 的权限上限', { code: 'permission_mismatch' });
       }
@@ -2087,7 +2100,9 @@ export class LoopxService implements LoopxHooks {
     }
     if (path === '/api/loopx/health' && method === 'GET') { send(res, 200, await this.health()); return true; }
     if (path === '/api/loopx/capabilities' && method === 'GET') {
-      send(res, 200, { agents: this.capabilities(owner), ...(owner && localCore(this.core) && { localOwner: true }) });
+      const goal = url.searchParams.get('joinGoalId');
+      send(res, 200, goal !== null ? await this.joinCapabilities(asText(goal, 'joinGoalId', 200))
+        : { agents: this.capabilities(owner), ...(owner && localCore(this.core) && { localOwner: true }) });
       return true;
     }
     if (path === '/api/loopx/workspaces' && method === 'GET') {

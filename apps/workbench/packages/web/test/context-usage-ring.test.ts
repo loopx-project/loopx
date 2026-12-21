@@ -538,7 +538,7 @@ test('composer pill gains has-usage-ring only when Core reports usage', async ()
   }
 });
 
-test('mobile CSS gives the ring/actions pill the two-row wrap at <=640px', async () => {
+test('mobile CSS gives the expanded ring/actions pill a non-wrapping two-row layout', async () => {
   const { readFile } = await import('node:fs/promises');
   const { fileURLToPath } = await import('node:url');
   const cssPath = fileURLToPath(new URL('../src/loopx/loopx.css', import.meta.url));
@@ -562,7 +562,12 @@ test('mobile CSS gives the ring/actions pill the two-row wrap at <=640px', async
   const wrapBlock = blocks.find((b) => b.includes('.original-composer-pill.has-usage-ring'));
   assert.ok(wrapBlock, 'a media block targets .has-usage-ring');
   assert.match(wrapBlock!, /max-width:\s*640px/);
-  assert.match(wrapBlock!, /\.original-composer-pill\.has-actions/);
-  assert.match(wrapBlock!, /flex-wrap:\s*wrap/);
-  assert.match(wrapBlock!, /textarea[^}]*order:\s*-1[^}]*flex:\s*0 0 100%/);
+  assert.match(wrapBlock!, /\.original-composer-pill\.has-actions:not\(\.collapsed\)/);
+  assert.match(wrapBlock!, /flex-wrap:\s*nowrap/);
+  assert.match(wrapBlock!, /textarea[^}]*order:\s*-1[^}]*flex:\s*0 0 auto[^}]*width:\s*100%/);
+  assert.doesNotMatch(wrapBlock!, /textarea[^}]*flex:\s*0 0 100%/,
+    'a 100% flex basis resolves against the column height and can push tools sideways');
+  assert.match(css, /\.original-composer-pill\.has-permission:not\(\.collapsed\)[^{]*\{[^}]*flex-wrap:\s*nowrap/);
+  assert.match(css, /\.original-composer-pill\.collapsed textarea\.original-composer-input\s*\{[^}]*order:\s*0/);
+  assert.match(css, /\.original-composer-tools\s*\{[^}]*gap:\s*6px/);
 });

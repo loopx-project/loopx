@@ -432,3 +432,35 @@ test('idle instructions use the current Loop permission and cannot promote an ol
   assert.match(sent[0]!, /\/sessions\/s\/native-turn$/);
   await act(async () => ui.unmount());
 });
+
+function instructionStorageKey(t: typeof target, operatorLinkId?: string) {
+  return JSON.stringify(['loopx.managed.instruction', t.goalId, t.instance, t.agentId, t.sessionId,
+    t.executorId, t.requiredMode, ...(operatorLinkId ? [operatorLinkId] : [])]);
+}
+
+test('a corrupt storage key arms storageFailed but a later valid key resets it on storageKey change', async ctx => {
+  const { React, act, create, OriginalConversationComposer, store } = await renderImages(ctx);
+  store.set(instructionStorageKey(target), '{not valid json');
+  let ui!: ReturnType<typeof create>;
+  await act(async () => {
+    ui = create(React.createElement(OriginalConversationComposer, { target, onHistory: () => {} }));
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  assert.equal(ui.root.findByType('textarea').props.disabled, true, 'corrupt record locks initially');
+  assert.ok(ui.root.findAllByProps({ role: 'alert' }).length >= 1);
+
+  const nextTarget = { ...target, sessionId: 's-next' };
+  store.set(instructionStorageKey(nextTarget), JSON.stringify({
+    id: 'op-next', message: 'clean next session draft',
+    imageKey: 'a'.repeat(64),
+  }));
+  await act(async () => {
+    ui.update(React.createElement(OriginalConversationComposer, { target: nextTarget, onHistory: () => {} }));
+  });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  const editor = ui.root.findByType('textarea');
+  assert.equal(editor.props.disabled, false, 'storageFailed resets when storageKey changes');
+  assert.equal(editor.props.value, 'clean next session draft');
+  assert.equal(ui.root.findAllByProps({ role: 'alert' }).length, 0);
+  await act(async () => ui.unmount());
+});

@@ -239,6 +239,8 @@ interface Props {
   /** Identity of a running turn eligible for non-interrupting guidance. */
   steeringTurn?: string;
   disabled?: boolean;
+  /** An accepted draft may only retry its acknowledgement. */
+  inputLocked?: boolean;
   /** Disables submission without blocking typing (e.g. while draft model preferences are loading). */
   sendDisabled?: boolean;
   /** Allows sending with an empty text box (e.g. handoff continuation without an extra note). */
@@ -371,6 +373,7 @@ export function Composer({
   running,
   steeringTurn,
   disabled,
+  inputLocked,
   sendDisabled,
   allowEmptySend = false,
   sendLabel,
@@ -1076,7 +1079,7 @@ export function Composer({
       leaving.current?.();
     };
   }, []);
-  const collapsed = !voiceControls && narrow && !header && !hasContent && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
+  const collapsed = !allowEmptySend && !voiceControls && narrow && !header && !hasContent && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
   // Fallback auto-resize for browsers without CSS `field-sizing: content` (older iOS Safari, Firefox).
   useLayoutEffect(() => {
     if (SUPPORTS_FIELD_SIZING) return;
@@ -1738,7 +1741,7 @@ export function Composer({
             onSelect={(e) => readSelection(e.currentTarget)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
-            disabled={disabled}
+            disabled={disabled || inputLocked}
             aria-label={t('composer.message')}
             aria-expanded={menuOpen || mentionOpen}
             aria-autocomplete="list"
@@ -1771,7 +1774,7 @@ export function Composer({
                     value={m.task ?? ''}
                     placeholder={taker ? t('composer.takeoverTask') : t('composer.taskPlaceholder')}
                     aria-label={t('composer.taskFor', m.label)}
-                    disabled={disabled}
+                    disabled={disabled || inputLocked}
                     onChange={(e) => { const task = e.target.value; setMentions(prev => prev.map(v => v === m ? { ...v, task } : v)); }}
                     onKeyDown={(e) => {
                       // Enter leaves the line for the message; a task is one line of intent, not an essay.
@@ -1802,7 +1805,7 @@ export function Composer({
                 className="tool-btn icon-only composer-add"
                 aria-label={t('actions.forkAddImage')}
                 title={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('actions.forkAddImage')}
-                disabled={disabled || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
+                disabled={disabled || inputLocked || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
                 onClick={() => fileRef.current?.click()}
               >
                 <IconPlus size={20} />

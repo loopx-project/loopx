@@ -5079,23 +5079,32 @@
 .compact .loop-goal-toggle, .compact .loop-goal-title { min-height: 42px; font-size: 15px; }
 .compact .loop-goal-members { margin-inline-start: 17px; }
 
-.dialog.new-goal-chat { width: min(440px, 100%); min-width: 0; max-height: calc(100dvh - 32px); overflow-y: auto; font-size: 14px; }
-.new-goal-chat dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 14px; }
-.new-goal-chat dt, .new-goal-chat small { color: var(--muted); }
-.new-goal-chat dd, .new-goal-chat fieldset span { margin: 0; text-overflow: ellipsis; white-space: nowrap; overflow: hidden; }
-.new-goal-chat fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
-.new-goal-chat legend { padding: 0; margin-bottom: 5px; }
-.new-goal-chat fieldset button {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 36px; padding: 0 9px;
-  background: transparent; color: var(--text); border: 0; border-radius: var(--radius); font: inherit;
+.bound-goal-canvas { display: flex; flex-direction: column; height: 100%; min-height: 0; min-width: 0; }
+.bound-goal-canvas .topbar { justify-content: flex-start; gap: 12px; }
+.bound-goal-body {
+  flex: 1; width: min(100%, 720px); margin-inline: auto; padding: 24px 20px;
+  display: flex; flex-direction: column; align-items: center; gap: 18px; overflow: auto;
 }
-.new-goal-chat fieldset button:hover, .new-goal-chat fieldset button[aria-pressed=true] { background: var(--hover); }
-.new-goal-chat fieldset span { flex: 1; text-align: start; }
-.new-goal-chat textarea {
-  display: block; width: 100%; margin-top: 6px; padding: 10px; resize: vertical; font: inherit;
-  border: 1px solid var(--border-strong); background: var(--bg); color: var(--text); border-radius: var(--radius);
+.bound-goal-body dl { margin: auto 0 0; min-width: 0; max-width: 100%; text-align: center; }
+.bound-goal-body dt, .bound-goal-body legend { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.bound-goal-body dd { margin: 4px 0; overflow-wrap: anywhere; color: var(--muted); }
+.bound-goal-body dd:first-of-type { font-size: 22px; font-weight: 620; color: var(--text); }
+.bound-goal-body .join-agents {
+  display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; min-width: 0; padding: 0; margin: 0; border: 0;
 }
-.new-goal-chat [role=alert] { overflow-wrap: anywhere; }
+.bound-goal-body .join-agents button {
+  display: inline-flex; align-items: center; max-width: 100%; min-height: 38px; padding: 6px 10px;
+  gap: 6px; border: 1px solid var(--border); border-radius: 20px; font-size: 13px;
+}
+.bound-goal-body .join-agents span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.bound-goal-body .join-agents button:hover, .bound-goal-body .join-agents [aria-pressed=true] { background: var(--hover); border-color: var(--muted); }
+.bound-goal-body .join-agents small { color: var(--muted); }
+.bound-goal-body [role=alert] { overflow-wrap: anywhere; }
+.bound-goal-body::after { content: ''; margin-bottom: auto; }
+@media (max-width: 700px) {
+  .bound-goal-body { padding: 12px; gap: 12px; }
+  .bound-goal-body .join-agents button { min-height: 40px; }
+}
 
 /* Goal activity reuses the existing status dots and the conversation's inline panel. */
 .loop-goal-dispatch-row, .wb-dispatch-row {
@@ -5232,4 +5241,68 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .wb-dispatch-row .is-live, .wb-sup-pill .is-running, .loop-goal .sidebar-ws-dot.is-running { animation: none; }
+}
+
+/* Managed auto-continue: one quiet topbar capsule, with emerald reserved for
+   "waiting for the next turn" and blue for an executing turn. */
+:root {
+  --loopx-autocontinue: #047857;
+  --loopx-autocontinue-bg: color-mix(in srgb, #059669 10%, var(--surface));
+  --loopx-autocontinue-border: color-mix(in srgb, #059669 28%, var(--border));
+  --loopx-running: #2563eb;
+}
+:root[data-theme='dark'] {
+  --loopx-autocontinue: #34d399;
+  --loopx-autocontinue-bg: color-mix(in srgb, #34d399 12%, var(--surface));
+  --loopx-autocontinue-border: color-mix(in srgb, #34d399 30%, var(--border));
+  --loopx-running: #60a5fa;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) {
+    --loopx-autocontinue: #34d399;
+    --loopx-autocontinue-bg: color-mix(in srgb, #34d399 12%, var(--surface));
+    --loopx-autocontinue-border: color-mix(in srgb, #34d399 30%, var(--border));
+    --loopx-running: #60a5fa;
+  }
+}
+.goal-reader-tools, .managed-thread-header-tools { align-items: center; gap: 4px; }
+.managed-thread-header-tools { display: flex; flex: none; }
+.managed-thread-header-tools:empty { display: none; }
+.managed-header-autocontinue {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  min-height: 30px; padding: 4px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill); background: color-mix(in srgb, var(--surface-2) 62%, transparent);
+  color: var(--muted); font: inherit; font-size: 11px; font-weight: 620; line-height: 1;
+  white-space: nowrap; cursor: pointer;
+  transition: background .16s ease, color .16s ease, border-color .16s ease, transform .12s ease;
+}
+.managed-header-autocontinue:hover:not(:disabled) { transform: translateY(-1px); color: var(--text); }
+.managed-header-autocontinue:active:not(:disabled) { transform: scale(.975); }
+.managed-header-autocontinue:focus-visible { outline: 2px solid var(--loopx-running); outline-offset: 2px; }
+.managed-header-autocontinue:disabled { opacity: .58; cursor: default; }
+.managed-header-autocontinue.is-autocontinue {
+  color: var(--loopx-autocontinue); background: var(--loopx-autocontinue-bg);
+  border-color: var(--loopx-autocontinue-border);
+  box-shadow: inset 0 1px 0 color-mix(in srgb, var(--surface) 45%, transparent);
+}
+.managed-header-autocontinue.is-running {
+  color: var(--loopx-running); background: color-mix(in srgb, var(--loopx-running) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--loopx-running) 26%, var(--border));
+}
+.managed-header-auto-infinity { font-size: 15px; font-weight: 700; line-height: 1; }
+.managed-header-auto-pulse {
+  width: 5px; height: 5px; flex: none; border-radius: 50%; background: currentColor;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--loopx-running) 13%, transparent);
+  animation: managed-auto-pulse 1.55s ease-in-out infinite;
+}
+@keyframes managed-auto-pulse { 0%, 100% { opacity: 1; } 50% { opacity: .42; } }
+
+@media (max-width: 640px) {
+  .managed-header-autocontinue { min-height: 29px; padding: 4px 8px; gap: 4px; font-size: 10.5px; }
+  .managed-header-auto-infinity { font-size: 14px; }
+  .goal-reader-tools { gap: 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .managed-header-auto-pulse { animation: none; }
+  .managed-header-autocontinue:hover:not(:disabled) { transform: none; }
 }
