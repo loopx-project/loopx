@@ -694,12 +694,37 @@ def test_lost_spend_response_uses_original_quota_run(steward, tmp_path, monkeypa
     if loss == "reply":
         assert original["ok"] and original["status"] == "committed"
         assert not progress.settle_idle_progress(service, actor)
+        wake = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+        assert wake["effective_action"] == "normal_run" and wake["selected_todo"]["todo_id"] == tid
         result = original
     else:
         assert original["ok"] is False
         assert original["journal_observation"]["recovery_decision"]["resume_from"] == "quota_spend"
         ref = progress.load_turn_journal(path)["effect_attempts"]["quota_spend"]["effect_ref"]
         if loss == "unconfirmed":
+            before = index.read_bytes()
+            native = cli(runtime, "quota", "should-run", "--goal-id", actor["goal_id"],
+                         "--agent-id", actor["agent_id"], "--dry-run", "--context-delivery", "off")
+            codex = cli(runtime, "quota", "should-run", "--goal-id", actor["goal_id"],
+                        "--agent-id", actor["agent_id"], "--runtime-profile", "codex_app_heartbeat",
+                        "--turn-instance-id", "independent-wake", "--context-delivery", "off")
+            managed = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+            scheduler = cli(runtime, "quota", "should-run", "--goal-id", actor["goal_id"],
+                            "--agent-id", actor["agent_id"], "--runtime-profile", "generic_cli",
+                            "--scheduler-observation")
+            for decision in (native, codex, managed):
+                assert decision["normal_delivery_allowed"] is False
+            for wake in (native, codex, managed, scheduler):
+                assert wake["effective_action"] == "unsettled_host_turn_recovery"
+                assert not wake.get("selected_todo") and not wake.get("execution_preparation")
+                debt = wake["unsettled_host_turn_recovery"]
+                assert debt["prior_turn_instance_id"] == req["turn_instance_id"]
+                assert debt["binding_id"] == tid and debt["settlement_effect_id"] + "#quota_spend" == ref
+                assert debt["missing_receipts"] == ["quota_spend_receipt"]
+                assert debt["repair"] == "resume_prior_turn"
+            for _ in range(2):
+                assert continuation.advance_idle_session(service, actor) is None
+            assert index.read_bytes() == before
             assert not progress.settle_idle_progress(service, actor)
             assert not progress.recovered_progress(store, turn)
             assert progress.load_turn_journal(path)["status"] == "in_progress"

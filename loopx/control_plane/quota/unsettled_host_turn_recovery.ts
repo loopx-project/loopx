@@ -257,7 +257,7 @@ async function preflightPriorHostTurnCloseoutForOwner(
     request.goal_id,
     request.agent_id,
     request.exclude_turn_instance_id,
-    { progressTodoId: request.progress_todo_id },
+    { progressTodoId: request.progress_todo_id, inspectRunOnceWritebacks: true },
   );
   // Ordinary prior-Turn selection excludes the replaying Turn and all its
   // successors. Preserve prior debt precedence, then inspect the replaying
