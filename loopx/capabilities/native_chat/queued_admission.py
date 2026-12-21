@@ -26,11 +26,13 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
                  origin: str, external_agent_target: dict[str, Any] | None,
+                 uploads: list[dict[str, Any]] | None = None,
                  validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
     from ...chat.attachments import require_text_document_route
+    from ...chat.steward_uploads import local_owner_steward
     from ...chat.store import CHAT_SESSION_MODE_ATTACHED
 
     require_text_document_route(session, attachments, origin=origin)
@@ -43,7 +45,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
         return _enqueue_bound(controller, session, client_turn_id, message, attachments, origin)
     if work_dir is None:
         raise ValueError("the conversation's runtime context is required")
-    if session.get("steward_context") is not None:
+    if session.get("steward_context") is not None and not local_owner_steward(session):
         if origin not in {"lark", "external"}:
             raise ValueError("bound steward Chat requires its external source admission")
         controller.project_contexts.session_context(session)
@@ -75,6 +77,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             origin=origin,
             validate_session=validate_session,
         )

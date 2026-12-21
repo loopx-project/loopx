@@ -71,7 +71,7 @@ AGENT_REASONING_CHECKLIST = [
     "判断当前 goal 是否已连接：若没有 registry goal 或 attention item，先接入而不是猜任务。",
     "判断是否存在 user/controller gate：开放 user todo、operator_question、interaction_contract.user_channel 都要纳入判断。",
     "判断是否可自主推进：只有在用户 gate 不阻塞所选路径、quota 允许、goal_boundary 允许、且有明确 agent todo/recommended_action 时才推进。",
-    "判断是否应先自修复：state_projection_gap、boundary_projection_gap、stale action、todo 投影缺口优先于普通 delivery。",
+    "判断是否应先自修复：state_projection_gap、stale action、todo 投影缺口优先于普通 delivery。",
     "向用户汇报时给出自己的结论，不要把 machine_signals 当成最终裁决；引用具体 evidence 字段说明理由。",
 ]
 

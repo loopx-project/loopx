@@ -480,7 +480,10 @@ def format_mention_steering_message(
     ])
     lines = [
         f"Group mention on bound Inbox route `{route}` (message_id=`{message_id}`).",
-        "Use it as steering input in this session. Within your authorized session and Goal write scope, execute requested deliverables (e.g., creating docs, code/tests, MR updates) directly in this turn. For multi-round engineering follow-ups that cannot finish in this single turn, register/update canonical agent Todos so autonomous continuation completes all remaining steps. Your final response will be delivered as Markdown to the source thread and acknowledged automatically if not already replied; explicit Inbox & Todo commands remain available when needed:",
+        "Use it as steering input in this session. Within session permissions and explicit restrictions, "
+        "execute requested deliverables directly in this turn. For work that needs more turns, create or update "
+        "the agent's canonical Todos so it can continue automatically. The final Markdown response goes to "
+        "the source thread and is acknowledged automatically unless already answered. Available commands:",
         f"- Reply: `{reply_cmd}`",
         f"- Acknowledge after replying: `{ack_cmd}`",
         f"- Register multi-step agent Todo: `{todo_add_cmd}`",

@@ -25,9 +25,7 @@ import {readDelegationReviewFrontierRevision} from "../work_items/replan_semanti
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
 import {quotaCooldownSeconds} from "../quota/run_decision.ts";
-import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
-import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
-import {canonicalWriteScope} from "../work_items/write_scope_codec.ts";
+import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
   headBindingExplicitlyBindsCurrentHead,
@@ -529,6 +527,23 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
     const move = requireJsonObject(params.handoff, "managed executor handoff");
     const host = managedSessionHostForSession(source);
     const target = typeof move.executor === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(move.executor);
+    const reconnect = move.reconnect_after_turn_id !== undefined;
+    if (reconnect) {
+      const history = source.upstream_context_history;
+      const prior = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+      // Only the just-published handoff may replace a missing transport.
+      // Even an explicit pause supersedes that original session version.
+      if (host !== "oar" || !target || move.executor !== source.agent_id || move.permission_only !== undefined
+          || prior?.agent_id !== "codex" || prior.handoff_at !== source.updated_at || source.continue_goal != null
+          || typeof source.upstream_thread_id !== "string" || !source.upstream_thread_id.trim()
+          || typeof prior.thread_id !== "string" || !prior.thread_id.trim() || source.upstream_thread_id === prior.thread_id
+          || source.managed_subscription != null
+          || typeof move.reconnect_after_turn_id !== "string" || !/^[a-f0-9]{32}$/.test(move.reconnect_after_turn_id)
+          || source.agent_model_id !== move.agent_model_id || source.requested_agent_model_id !== move.agent_model_id
+          || (source.requested_agent_reasoning_effort ?? null) !== move.agent_reasoning_effort) {
+        throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
+      }
+    }
     const checkout = source.managed_worktree == null
       ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
@@ -543,7 +558,7 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || move.from_executor !== source.agent_id
         || (move.permission_only === true
           ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
-          : move.executor === source.agent_id)
+          : !reconnect && move.executor === source.agent_id)
         || (!target && move.executor !== "codex")
         || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
         || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
@@ -933,14 +948,26 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   // A linked Git checkout changes the delivery directory only. Registration,
   // lifetime and owner scope remain tied to the original Goal above.
-  const delivery = session.managed_worktree ?? goal.workspace_path;
+  const checkout = session.managed_worktree;
   const restoring = params.missing_worktree !== undefined;
-  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
-      (session.managed_worktree !== undefined
-      && (typeof delivery !== "string" || delivery === goal.workspace_path
-        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+  const absent = params.absent_checkout !== undefined;
+  if ((restoring ? params.missing_worktree : absent ? params.absent_checkout : params.observed_worktree) !== checkout ||
+      (checkout !== undefined && (typeof checkout !== "string" || checkout === goal.workspace_path
+        || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
   }
+  if (absent) {
+    const contract = jsonObject(params.workspace_contract);
+    const preview = !turn && request.turn_instance_id === "managed-session.preview" && request.todo_id === null;
+    const independent = typeof request.todo_id === "string" && contract?.todo_id === request.todo_id
+      && contract.requirement === "not_required" && session.continue_goal === true;
+    if (restoring || params.observed_worktree !== undefined || !hasWorktreeRegistration(session)
+        || request.work_kind !== "native_turn" || request.advancement_choices !== undefined
+        || request.creation_request !== undefined || !(preview || independent)) {
+      throw new EffectRuntimeRequestError("this task requires its original managed worktree");
+    }
+  }
+  const delivery = absent ? goal.workspace_path : checkout ?? goal.workspace_path;
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
@@ -986,6 +1013,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
+    ...(request.material_review_page_ref === undefined ? [] : ["material_review_page_ref"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
@@ -998,11 +1026,20 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
-  if (request.idle_delegation !== undefined) {
-    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+  const page = request.material_review_page_ref;
+  if (page !== undefined || request.idle_delegation !== undefined) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
       request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || !/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
+    }
+  }
+  if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
+    throw new EffectRuntimeRequestError("inbox review requires the original page");
+  }
+  if (request.idle_delegation !== undefined) {
+    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
       Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
@@ -2579,11 +2616,8 @@ export function bindStewardManagedActor(params: JsonObject): JsonObject {
     session_id: current.sessionId, source_ref: current.source, creation_operation_id: current.creation});
 }
 
-/** Adapt a current, already admitted native Task to the host's existing
- * sandbox vocabulary. A Task selection or check confirmation grants no writes.
- * Only the existing whole-workspace approval is expressible here. The current
- * Task lease cannot enlarge it. Narrower scopes remain read-only; the native
- * transport pins the same workspace roots in the guarded Task-start frame.
+/** The Loop selects host access. Directory hints coordinate work between peers.
+ * A write still requires the same admitted task, current lease and actual checkout.
  */
 export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject {
   const mode = params.session_permission_mode === undefined ? "workspace_write" : params.session_permission_mode;
@@ -2623,11 +2657,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     );
   }
 
-  const boundary = projectTurnBoundary(authority);
-  // Quota already combines the configured Goal scope and active approvals.
-  // Historical inputs may only carry the validated approval summary.
-  const scopes = boundary.write_scope ?? jsonObject(boundary.checkpointed_boundary_authority)?.active_write_scope;
-  if (codex && (params.creation_read_only === true || mode === "read_only" || !Array.isArray(scopes) || !scopes.length)) return readonly;
+  if (codex && (params.creation_read_only === true || mode === "read_only")) return readonly;
 
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -2641,24 +2671,14 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
   }
   const workspace = paths.resolve(actor.workspace_path);
-  // A legacy empty lease inventory never expands the Goal's authority.
-  const wholeLease = lease.write_scopes.length === 0 || lease.write_scopes.includes("**");
   if (!codex) {
-    // These hosts already own their sandboxes. Disclose the advisory scope
-    // without claiming a locally enforced read-only boundary.
-    const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
-    const access = {workspacePath: workspace, readOnlyEnforced: false,
-      admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
-    return {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
-      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false};
+    return {type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false, readOnlyEnforced: false,
+      workspacePath: workspace, admittedWriteScope: "workspace_write"};
   }
-
-  // Match absolute scopes only at the registered root from admission.
-  // A linked checkout receives the grant, never the primary directory.
-  if (!wholeLease || paths.parse(workspace).root === workspace) return readonly;
-  const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
-    allowed_scopes: scopes}).allowed_write_scopes;
-  if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
+  if (paths.parse(workspace).root === workspace) {
+    throw new EffectRuntimeRequestError("a filesystem root is not a task checkout");
+  }
   // Only a current host observation can lift the offline default of older
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);

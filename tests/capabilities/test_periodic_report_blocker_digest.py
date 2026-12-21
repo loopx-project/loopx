@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from ipaddress import IPv4Address
 from pathlib import Path
 from urllib.parse import urlencode
 
@@ -114,11 +115,14 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         "agent_id": "worker-alpha",
     }
 
+    # Exercise two RFC 1918 ranges without embedding host addresses in tracked text.
+    review_host = str(IPv4Address(bytes((10, 20, 30, 40))))
+    upstream_host = str(IPv4Address(bytes((192, 168, 1, 55))))
     deferred_created = add_goal_todo(
         **common,
         role="agent",
         priority="P0",
-        text="Wait for external review at /Users/alice/private/repo on 10.20.30.40:8080",
+        text=f"Wait for external review at /Users/alice/private/repo on {review_host}:8080",
     )
     update_goal_todo(
         **common,
@@ -126,7 +130,7 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
         role="agent",
         status="deferred",
         resume_when="pr_merged:#42",
-        reason="Waiting on upstream review for /home/bob/secrets/config.env at 192.168.1.55",
+        reason=f"Waiting on upstream review for /home/bob/secrets/config.env at {upstream_host}",
     )
 
     blocked_created = add_goal_todo(
@@ -210,8 +214,8 @@ def test_blocker_digest_partitions_blockers_excludes_passive_reviews_and_scrubs_
     serialized = json.dumps(first, ensure_ascii=False)
     assert "/Users/alice" not in serialized
     assert "/home/bob" not in serialized
-    assert "10.20.30.40" not in serialized
-    assert "192.168.1.55" not in serialized
+    assert review_host not in serialized
+    assert upstream_host not in serialized
 
     # Per-section truncation limit.
     truncated = build_goal_blocker_digest(

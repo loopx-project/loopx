@@ -99,27 +99,31 @@ def register_todo_continuation(
     add_format: Callable[[argparse.ArgumentParser], None],
 ) -> None:
     parser = subparsers.add_parser(
-        "handoff", help="Explicit cross-agent Todo handoff: prepare/inspect/adopt ownership, or restore content without authority changes."
+        "handoff", help="Explicit cross-agent Todo handoff: prepare/inspect/transfer/adopt, or restore content without authority changes."
     )
     # Note: we don't use add_format here because we need a custom --format
     # with a 'digest' choice. We add it manually below.
-    parser.add_argument("action", choices=["prepare", "inspect", "adopt", "restore"])
+    parser.add_argument("action", choices=["prepare", "inspect", "transfer", "adopt", "restore"])
     parser.add_argument("--goal-id")
-    parser.add_argument("--todo-id")
+    parser.add_argument("--todo-id", action="append", help="Select exactly one Todo for prepare, inspect, transfer or adopt.")
     parser.add_argument("--agent-id")
     parser.add_argument("--session-id", help="Current host session identifier; provenance, not authorization.")
     parser.add_argument("--input", help="restore only: producer output file, or - for stdin.")
     parser.add_argument("--input-format", choices=["json", "markdown"], default="json",
                         help="restore input representation; JSON is recommended for transport fidelity.")
-    parser.add_argument("--operation-id", help="Stable retry identity, required for prepare/adopt.")
-    parser.add_argument("--expected-revision", help="Exact revision from inspect, required for prepare/adopt.")
+    parser.add_argument("--operation-id", help="Stable retry identity, required for prepare/transfer/adopt.")
+    parser.add_argument("--expected-revision", help="Exact revision from inspect, required for prepare/transfer/adopt.")
     parser.add_argument("--rationale", help="Decision rationale (legacy, prepare only). Prefer --from-context for rich handoff.")
     parser.add_argument("--source-ref", action="append", default=[], help="Compact source pointer (legacy, prepare only). Prefer --from-context.")
     parser.add_argument("--workspace", default=".", help="Target workspace to check locally; not persisted.")
     parser.add_argument("--artifact", action="append", default=[], help="Required workspace-relative artifact to check locally.")
-    parser.add_argument("--target-agent-id", help="For adopt: the registered agent to hand off to (default: current agent).")
+    parser.add_argument("--target-agent-id", help="Preview the proposed receiver with inspect. Required for transfer, optional for lease-free adoption.")
     parser.add_argument("--task-lease-idempotency-key", help="Current execution key; never a transfer grant.")
     parser.add_argument("--task-lease-expected-version", type=int, help="Current lease version paired with the execution key.")
+    parser.add_argument("--draft", action="store_true",
+                        help="Inspect only. Review your ordinary note and optional --from-context additions without writing.")
+    parser.add_argument("--draft-id",
+                        help="Prepare only. Confirm the reviewed draft using the same context, revision and execution proof.")
     parser.add_argument("--from-context", help="Path to a JSON file containing rich handoff context (work_summary, approaches_tried, next_steps, files_touched, key_decisions, open_questions).")
     parser.add_argument("--format", dest="handoff_format", choices=["markdown", "json", "digest"],
         help="Output format. 'digest' renders inspect as a readable handoff summary (inspect only).")
@@ -132,31 +136,59 @@ def handle_todo_continuation(
 ) -> int | None:
     if args.command != "handoff":
         return None
-    if args.action == "restore":
+    if args.action == "restore" and not args.draft and args.draft_id is None:
         from .handoff_restore import handle_handoff_restore
         return handle_handoff_restore(args, output_format=output_format, print_payload=print_payload)
     try:
+        if args.draft or args.draft_id is not None:
+            if ((args.draft and args.action != "inspect") or (args.draft_id is not None and args.action != "prepare")
+                    or args.target_agent_id is not None or args.rationale is not None or args.source_ref
+                    or args.handoff_format == "digest" or args.from_context == ""):
+                raise ValueError("Use inspect --draft or prepare --draft-id with one owner and optional --from-context")
         if args.input or args.input_format != "json":
             raise ValueError("--input/--input-format are only valid for restore")
         if not all((args.goal_id, args.todo_id, args.agent_id, args.session_id)):
-            raise ValueError("prepare/inspect/adopt require --goal-id, --todo-id, --agent-id and --session-id")
+            raise ValueError("prepare/inspect/transfer/adopt require --goal-id, --todo-id, --agent-id and --session-id")
+        if len(args.todo_id) != 1 or not args.todo_id[0]:
+            raise ValueError("Select exactly one --todo-id for this handoff")
         if args.action != "inspect" and (not args.operation_id or not args.expected_revision):
-            raise ValueError("prepare/adopt require --operation-id and --expected-revision; reuse both on retry")
+            raise ValueError("prepare/transfer/adopt require --operation-id and --expected-revision; reuse both on retry")
         if args.action != "prepare" and (args.rationale or args.source_ref):
             raise ValueError("decision rationale and source references belong to prepare")
-        if args.action != "adopt" and args.target_agent_id:
-            raise ValueError("--target-agent-id is only valid for adopt action")
-        if args.action != "inspect" and getattr(args, "handoff_format", None) == "digest":
-            raise ValueError("--format digest is only valid for inspect action")
-        registry = load_registry(registry_path)
+        if args.action == "prepare" and args.target_agent_id:
+            raise ValueError("--target-agent-id is only valid for inspect, transfer or adopt")
+        if (args.action != "inspect" or args.target_agent_id) and getattr(args, "handoff_format", None) == "digest":
+            raise ValueError("--format digest is only valid for inspect without a target")
+        transfer = {}
+        if args.action == "transfer":
+            from ..control_plane.coordination.authority_source_capture import authority_registry_source
+            from ..control_plane.goals.activation import goal_is_stopped
+            from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
+            from ..registry import find_registry_goal
+
+            if not args.target_agent_id or args.from_context is not None or args.rationale is not None:
+                raise ValueError("transfer requires --target-agent-id and uses the existing prepared note")
+            with authority_registry_source(registry_path) as routing:
+                registry_path, runtime_root_arg = resolve_goal_command_source(registry_path, runtime_root_arg, args.goal_id)
+                with authority_registry_source(registry_path, routing_registry_witness=routing) as witness:
+                    registry = load_registry(registry_path)
+                    goal = find_registry_goal(registry, args.goal_id)
+                    if not goal or goal.get("status", "active") not in {"active", "ready"} or goal_is_stopped(goal):
+                        raise ValueError("Transfer requires an active Goal")
+                    agents = registered_agent_ids_from_registry(registry_path, args.goal_id)
+                    transfer = {"registry_source": witness, "expected_registry_sha256": witness["sha256"]}
+        else:
+            registry = load_registry(registry_path)
+            agents = registered_agent_ids_from_registry(registry_path, args.goal_id)
         root = resolve_runtime_root(registry, runtime_root_arg)
         # Nest context separately; TypeScript owns its closed semantic schema.
         request = {
             "runtime_root": str(root),
             "goal_id": args.goal_id,
-            "todo_id": args.todo_id,
+            "todo_id": args.todo_id[0],
             "agent_id": args.agent_id,
-            "registered_agents": registered_agent_ids_from_registry(registry_path, args.goal_id),
+            "registered_agents": agents,
+            **transfer,
             "action": args.action,
             "session_id": args.session_id,
             "operation_id": args.operation_id,
@@ -165,7 +197,11 @@ def handle_todo_continuation(
             "artifacts": args.artifact,
             "target_agent_id": args.target_agent_id,
         }
-        if args.action == "prepare":
+        if args.draft:
+            request["draft"] = True
+        if args.draft_id is not None:
+            request["draft_id"] = args.draft_id
+        if args.action == "prepare" or args.draft:
             if getattr(args, "from_context", None):
                 context_path = Path(args.from_context).expanduser().resolve()
                 with open(context_path, "r", encoding="utf-8") as f:

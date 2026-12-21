@@ -332,6 +332,16 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
     ])
     args.host, args.session_scope = req["host"], "agent"
+    if args.host == "oar":
+        from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
+        from .steward_managed_mode import managed_session_host_for_session
+
+        # The managed Session owns the endpoint even after adapter eviction.
+        # Settlement needs its CLI route without opening a provider session.
+        session = service.store.load_session(actor["session_id"])
+        if not session or managed_session_host_for_session(session) != "oar":
+            raise ValueError("the original managed OAR session is unavailable")
+        args.oar_runtime = OAR_CHAT_RUNTIME_BY_AGENT_ID[session["executor_endpoint_id"]]["runtime_id"]
 
     def refuse_dispatch(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
         raise ValueError("settlement cannot dispatch the host or launch a validator")

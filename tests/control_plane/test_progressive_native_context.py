@@ -649,10 +649,10 @@ def test_turn_choice_shares_progressive_requirements_and_exact_filtered_readback
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     decision = _choice_fixture(count=40)
     before = copy.deepcopy(decision)
-    inline = _choice_payload(tmp_path, decision, host, local_member=host != "codex-cli")
+    inline = _choice_payload(tmp_path, decision, host, local_member=host == "codex-app-server")
     assert not (tmp_path / "context-delivery").exists()
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
-    view = _choice_payload(tmp_path, decision, host, local_member=host != "codex-cli")
+    view = _choice_payload(tmp_path, decision, host, local_member=host == "codex-app-server")
     assert decision == before
     assert len(json.dumps(inline, separators=(",", ":")).encode()) > 185000
     assert len(json.dumps(view).encode()) < 64000
@@ -694,7 +694,9 @@ def test_choice_keeps_full_view_when_transport_is_unavailable_or_unnecessary(tmp
     small = payload()
     assert _choice_payload(tmp_path, small)["planning_horizon"] == small["planning_horizon"]
     large = _choice_fixture()
-    assert _choice_payload(tmp_path, large, "oar")["planning_horizon"] == large["planning_horizon"]
+    # OAR supports local pointers without a member selector. Exercise a
+    # selector that has no local reader for the inline-only path.
+    assert _choice_payload(tmp_path, large, local_member=False)["planning_horizon"] == large["planning_horizon"]
     assert not (tmp_path / "context-delivery").exists()
     monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
     inline = _choice_payload(tmp_path, large)

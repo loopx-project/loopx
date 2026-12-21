@@ -764,6 +764,12 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
             ),
         )
 
+    # These lazy imports bind the command functions by value. Load them before
+    # patching so later managed sessions cannot inherit this test's Goal source.
+    from importlib import import_module
+
+    import_module("loopx.capabilities.native_chat.managed_goal_continuation")
+    import_module("loopx.capabilities.native_chat.steward_reports")
     monkeypatch.setattr("loopx.cli_commands.turn.handle_turn_command", fake_handle_turn_command)
     monkeypatch.setattr(
         "loopx.capabilities.native_chat.steward_commands.native_goal_source",

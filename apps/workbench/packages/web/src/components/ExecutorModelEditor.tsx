@@ -167,7 +167,7 @@ export function ExecutorModelEditor(props: EditorProps) {
       return () => controller.abort();
     }
     Promise.all([
-      bridgeExecutorOptions(token, hostId, signal),
+      bridgeExecutorOptions(token, hostId, signal, true),
       readStewardModel(token, hostId, signal),
     ]).then(([options, settings]) => {
       if (signal.aborted) return;

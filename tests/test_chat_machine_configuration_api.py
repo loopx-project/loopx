@@ -443,6 +443,7 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
         "explore_harness",
         "goal_closeout",
         "goal_storage",
+        "managed_loop",
         "manager_runtime",
         "periodic_report",
         "pull_request_review",
@@ -454,6 +455,11 @@ def test_inspection_lists_registered_namespaces_without_local_refs(
     ]
     namespace_catalog = {
         item["namespace"]: item for item in response["namespace_catalog"]["namespaces"]
+    }
+    assert namespace_catalog["managed_loop"]["configuration_template"] == {
+        "schema_version": "managed_loop_defaults_v1",
+        "permission_mode": "workspace_write",
+        "confirm_unrestricted": False,
     }
     assert namespace_catalog["periodic_report"]["configuration_template"] == {
         "schema_version": "periodic_report_machine_defaults_v0",
@@ -557,6 +563,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
     # Machine-only capabilities are the ones a Goal cannot override: the
     # manager profile, native host defaults, steward executor and storage target.
     machine_only = {
+        "managed_loop",
         "manager_runtime",
         "steward_executor",
         "steward_memory",
@@ -588,7 +595,7 @@ def test_machine_catalog_discovers_goal_features_without_granting_machine_writes
             assert item["machine_namespace"] == capability_id
             expected_writable = (
                 []
-                if capability_id in {"turn_memory", "verify_tree_packs"}
+                if capability_id in {"managed_loop", "turn_memory", "verify_tree_packs"}
                 else ["machine"]
             )
             assert item["configuration_editor"]["writable_scopes"] == expected_writable
@@ -779,6 +786,7 @@ def test_the_steward_executor_namespace_is_editable_and_read_back(
         "executor_reasoning_effort",
     ]
     assert capability["configuration_editor"]["fields"][1]["options"] == [
+        "agy-cli",
         "antigravity",
         "codex",
         "dsh",

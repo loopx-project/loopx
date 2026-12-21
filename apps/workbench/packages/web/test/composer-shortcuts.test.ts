@@ -4,10 +4,7 @@ import { createElement, type ComponentProps } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
 import { ApiError, type Thread } from '../src/api.js';
 import { Composer } from '../src/components/Composer.js';
-import {
-  OriginalConversationComposer,
-  SWAP_QUEUE_STEER_KEY,
-} from '../src/components/OriginalConversationComposer.js';
+import { OriginalConversationComposer } from '../src/components/OriginalConversationComposer.js';
 import { t } from '../src/i18n/index.js';
 import {
   runOptimisticMainSend,
@@ -145,8 +142,7 @@ test('Composer keeps idle bar unchanged while supporting Enter/Cmd+Enter/Ctrl+En
     };
 
     await typeText('hello idle');
-    assert.equal(renderer!.root.findAllByProps({ 'data-composer-swap': 'true' }).length, 0, 'idle composer hides swap toggle');
-    assert.equal(renderer!.root.findAll(n => n.props?.['data-composer-secondary'] !== undefined).length, 0, 'idle composer hides secondary mode pill');
+    assert.equal(renderer!.root.findAllByProps({ className: 'split-send-primary' }).length, 0);
 
     // Shift+Enter, Alt+Enter, and IME composing (isComposing / keyCode 229) never submit.
     for (const ignored of [
@@ -195,11 +191,12 @@ test('Composer keeps idle bar unchanged while supporting Enter/Cmd+Enter/Ctrl+En
   }
 });
 
-test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, and syncs ⇄ swap toggle with OriginalConversationComposer', async () => {
+test('Composer scopes the split action and keyboard shortcuts to one eligible turn', async () => {
   const env = setupDomGlobals({ finePointer: true });
   const submissions: Array<{ text: string; mode: string | undefined }> = [];
   const baseProps: ComponentProps<typeof Composer> = {
     draftKey: 'running-thread',
+    steeringTurn: 'first',
     running: true,
     placeholder: 'Queue follow-up',
     onSend: (text, _images, _mentions, _videos, _onCreated, _references, _identity, mode) => {
@@ -234,9 +231,9 @@ test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, 
   let originalUi: ReactTestRenderer | undefined;
   try {
     await act(async () => {
-      composerUi = create(createElement(Composer, baseProps), { createNodeMock: nodeMock });
+      composerUi = create(createElement(Composer, baseProps), { createNodeMock: el => el.type === 'textarea' ? nodeMock() : null });
       originalUi = create(createElement(OriginalConversationComposer, {
-        target: originalTarget,
+        target: originalTarget, steering: { images: false },
         activeTurn: { turnId: 'turn-1', status: 'running', eventsPath: '/events', startedAt: null },
         onHistory() {},
       }));
@@ -251,19 +248,11 @@ test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, 
       });
     };
 
-    // Empty running box keeps bar uncluttered (only stop button, no swap or secondary button).
-    assert.equal(composerUi!.root.findAllByProps({ 'data-composer-swap': 'true' }).length, 0);
-    assert.equal(composerUi!.root.findAll(n => n.props?.['data-composer-secondary'] !== undefined).length, 0);
-
-    // Typing content reveals swap toggle (aria-pressed=false), secondary steer pill, and primary queue send button.
+    const primarySendBtn = () => composerUi!.root.findByProps({ className: 'split-send-primary' });
+    const toggle = () => composerUi!.root.findAllByProps({ className: 'split-send-toggle' });
+    assert.equal(toggle().length, 0);
+    assert.equal(composerUi!.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
     await typeText('queue by enter');
-    const swapBtn = () => composerUi!.root.findByProps({ 'data-composer-swap': 'true' });
-    const secondaryBtn = () => composerUi!.root.find(n => n.type === 'button' && n.props?.['data-composer-secondary'] !== undefined);
-    const primarySendBtn = () => composerUi!.root.find(n => n.type === 'button' && typeof n.props?.className === 'string' && n.props.className.startsWith('send-btn') && !n.props.className.includes('stop'));
-
-    assert.equal(swapBtn().props['aria-pressed'], false);
-    assert.equal(secondaryBtn().props['data-composer-secondary'], 'steer');
-    assert.equal(secondaryBtn().children.join(''), t('loopx.original.steerShort'));
     assert.equal(primarySendBtn().props['aria-label'], t('composer.queueSend'));
     assert.equal(primarySendBtn().props.title, t('loopx.original.queueShortcutHint', true));
 
@@ -304,55 +293,45 @@ test('Composer active turn defaults Enter to queue and Cmd/Ctrl+Enter to steer, 
     await act(async () => {
       textarea().props.onKeyDown(keyEvent({ ctrlKey: true }).event);
     });
-    // Clicking the secondary pill also steers.
-    await typeText('steer by pill');
-    await act(async () => {
-      secondaryBtn().props.onClick();
-    });
     assert.deepEqual(submissions, [
       { text: 'queue by enter', mode: 'queue' },
       { text: 'steer by cmd+enter', mode: 'steer' },
       { text: 'steer by ctrl+enter', mode: 'steer' },
-      { text: 'steer by pill', mode: 'steer' },
     ]);
 
-    // Toggling ⇄ in Composer persists SWAP_QUEUE_STEER_KEY and immediately syncs OriginalConversationComposer.
-    await typeText('swapped enter steers');
-    await act(async () => {
-      swapBtn().props.onClick();
-    });
-    assert.equal(env.localData.get(SWAP_QUEUE_STEER_KEY), '1');
-    assert.equal(swapBtn().props['aria-pressed'], true);
-    assert.equal(secondaryBtn().props['data-composer-secondary'], 'queue');
-    assert.equal(secondaryBtn().children.join(''), t('loopx.original.queue'));
+    await typeText('enter steers');
+    await act(async () => toggle()[0]!.props.onClick());
+    const choices = composerUi!.root.findAllByProps({ role: 'menuitemradio' });
+    assert.deepEqual(choices.map(node => node.props['aria-checked']), [true, false]);
+    await act(async () => choices[1]!.props.onClick());
+    assert.equal(submissions.length, 3);
     assert.equal(primarySendBtn().props['aria-label'], t('loopx.original.steer'));
     assert.equal(primarySendBtn().props.title, t('loopx.original.steerShortcutHint', true));
-    assert.equal(originalUi!.root.findByType('form').props['data-original-composer-swapped'], 'true');
-    assert.equal(originalUi!.root.findByType('form').props['data-original-composer-mode'], 'steer');
+    assert.equal(originalUi!.root.findByType('form').props['data-original-composer-mode'], 'queue');
 
-    // When swapped: Enter steers, Cmd+Enter queues.
     await act(async () => {
       textarea().props.onKeyDown(keyEvent().event);
     });
-    await typeText('swapped cmd+enter queues');
+    await typeText('cmd+enter queues');
     await act(async () => {
       textarea().props.onKeyDown(keyEvent({ metaKey: true }).event);
     });
     assert.deepEqual(submissions.slice(-2), [
-      { text: 'swapped enter steers', mode: 'steer' },
-      { text: 'swapped cmd+enter queues', mode: 'queue' },
+      { text: 'enter steers', mode: 'steer' },
+      { text: 'cmd+enter queues', mode: 'queue' },
     ]);
 
-    // Toggling ⇄ back in OriginalConversationComposer syncs Composer back to queue-first.
-    await typeText('back to default');
-    const origSwapBtn = originalUi!.root.findByProps({ 'data-original-composer-swap': 'true' });
-    await act(async () => {
-      origSwapBtn.props.onClick();
-    });
-    assert.equal(env.localData.get(SWAP_QUEUE_STEER_KEY), undefined);
-    assert.equal(swapBtn().props['aria-pressed'], false);
-    assert.equal(secondaryBtn().props['data-composer-secondary'], 'steer');
+    await typeText('next turn');
+    await act(async () => composerUi!.update(createElement(Composer, { ...baseProps, steeringTurn: 'second' })));
     assert.equal(primarySendBtn().props['aria-label'], t('composer.queueSend'));
+    await act(async () => primarySendBtn().props.onClick());
+    assert.deepEqual(submissions.at(-1), { text: 'next turn', mode: 'queue' });
+
+    await act(async () => composerUi!.update(createElement(Composer, { ...baseProps, steeringTurn: undefined })));
+    await typeText('no steering');
+    assert.equal(toggle().length, 0);
+    await act(async () => textarea().props.onKeyDown(keyEvent({ ctrlKey: true }).event));
+    assert.deepEqual(submissions.at(-1), { text: 'no steering', mode: 'queue' });
   } finally {
     await act(async () => {
       composerUi?.unmount();

@@ -17,12 +17,10 @@ from .cli_transport import CommandRunner
 from .goal_channel_transport import call, json_payload, lark_args
 from .inbox_reactions import _reconcile_outbound_input_reactions
 from .inbox_reply import SourceAuthorityVerifier, _message
-from .outbound import normalize_lark_outbound_text
 from .private_delivery_discovery import (
     answer_image_retry_delay,
-    answer_image_retry_waits,
+    private_delivery_hint,
     answer_image_source_matches,
-    historical_image_reply_matches,
     historical_image_source,
     load_historical_image_plan,
     private_answer_images,
@@ -30,7 +28,7 @@ from .private_delivery_discovery import (
 )
 from .private_source_verification import Payload, PayloadView, _ensure_dict, _mapping, _pc, _str_field
 from .private_web_projection import _same_fields
-from .return_files import read_answer_images
+from .return_files import image_post_matches, read_answer_images
 
 if TYPE_CHECKING:
     from ...capabilities.native_chat.conversation_bindings import ChatConversationBindings
@@ -201,7 +199,7 @@ class PrivateAnswerImageMixin:
         if state.get("status") == "delivered" and _mapping(deliveries.get(media_phase)).get("images_verified") is True:
             return True
         now = pc.datetime.now(timezone.utc).timestamp()
-        if answer_image_retry_waits(record, now):
+        if private_delivery_hint(record, now).wait:
             return False
         _bump_image_retry(path, record, state, now)
         try:
@@ -291,14 +289,14 @@ class PrivateAnswerImageMixin:
                 chat_id = _str_field(event, "chat_id")
                 plan_message_id = _str_field(plan, "message_id")
                 terminal_text = _str_field(_mapping(_mapping(record.get("deliveries")).get("terminal")), "text")
-                original_text = normalize_lark_outbound_text(terminal_text, limit=None, preserve_format=True)
+                bot_ids = (_str_field(observation, "bot_app_id"), _str_field(observation, "bot_open_id"))
 
                 def original_pair_matches() -> bool:
                     source_msg, reply_msg = self._original_message_pair(
                         profile, message_id, plan_message_id, runner=self._read_answer_image_source,
                     )
-                    return answer_image_source_matches(source_msg, event) and historical_image_reply_matches(
-                        reply_msg, chat_id, observation, original_text,
+                    return answer_image_source_matches(source_msg, event) and image_post_matches(
+                        reply_msg, chat_id, terminal_text, (), bot_ids=bot_ids,
                     )
 
                 if not original_pair_matches():
@@ -351,7 +349,7 @@ class PrivateAnswerImageMixin:
                 sent = _message(json_payload(output), sent_ref) if output.get("returncode") == 0 else None
                 raw_keys = media.get("image_keys")
                 keys = tuple(str(k) for k in raw_keys) if isinstance(raw_keys, list) else ()
-                if not historical_image_reply_matches(sent, chat_id, observation, _str_field(media, "text"), keys):
+                if not image_post_matches(sent, chat_id, _str_field(media, "text"), keys, bot_ids=bot_ids):
                     return 0
             except (KeyError, ValueError, OSError, http.client.HTTPException):
                 return 0

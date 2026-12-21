@@ -354,6 +354,7 @@ def test_builtin_catalog_lists_every_owner_in_namespace_order() -> None:
         "explore_harness",
         "goal_closeout",
         "goal_storage",
+        "managed_loop",
         "manager_runtime",
         "periodic_report",
         "pull_request_review",

@@ -174,16 +174,24 @@ def test_report_publication_recovery(steward, tmp_path, monkeypatch, provider, r
 
 
 def test_local_report_rejects_source_substitution_before_original_model(steward, tmp_path, monkeypatch):
+    from datetime import timezone
+
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window
     from loopx.capabilities.periodic_report.pending_intent import _canonical_digest
     from loopx.registry import atomic_write_json
 
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch)
     store, _, bot, _, _, capture, _ = steward
     sid = session["session_id"]
-    reports.frontier(sid)
-    _, window = reports.current_window(sid)
-    request = {"actor": reports.selected(sid)["actor"], "report_window_id": window["window_id"]}
+    # Admit the real window without launching a competing report Turn.
     messages, calls, writes = store.messages(sid), capture.read_bytes(), list(bot.writes)
+    actor = reports.selected(sid)["actor"]
+    window = admit_cadence_window(
+        runtime_root=reports.goal_runtime_root(actor["goal_id"]),
+        goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+        subscription=reports.subscription(sid), now=datetime.now(timezone.utc),
+    )["window"]
+    request = {"actor": actor, "report_window_id": window["window_id"]}
     reports.prepare(request, None)
     folder = attempt_directory(reports.root, window)
     original_source = (folder / "source.json").read_bytes()

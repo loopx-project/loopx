@@ -1,5 +1,6 @@
-"""Loopback-only exact Task request reads over the existing Todo owner."""
+"""Loopback Task detail and reviewed handoff through the existing Todo owner."""
 
+from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from .todo_source import resolve_chat_todo_source
@@ -44,7 +45,182 @@ _PUBLIC_DETAIL_FIELDS = (
 )
 
 
+def _review_basis(source, authority):
+    from .todo_action_contracts import CANONICAL_UPDATE_BASIS_SCHEMA_VERSION
+
+    return {"schema_version": CANONICAL_UPDATE_BASIS_SCHEMA_VERSION,
+            "provider_revision": authority["provider_revision"],
+            "source_authority": authority["source_authority"],
+            "source_identity": source.source_identity,
+            "registry_sha256": source.registry_sha256}
+
+
 class TodoDetailRequestMixin:
+    def _todo_handoff(self, *, transfer: bool = False) -> None:
+        """Share the original session and source checks across preview and explicit confirmation."""
+        from ..chat import _stable_digest
+        from ..agent_registry import registered_agent_ids_for_goal
+        from ..capabilities.native_chat.managed_worktree import observed_worktree
+        from ..capabilities.native_chat.steward_managed_mode import registered_managed_session_identity
+        from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS, effect_runtime_result
+        from ..thread_agent_binding import resolve_thread_agent_binding
+
+        if not is_loopback_host(str(self.server.server_address[0])):
+            return self._send_error("Task previews require a loopback server.", status=403)
+        if not self._require_loopback_origin():
+            return
+        query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        identity = {"goal_id", "agent_id", "goal_instance_id", "session_id"}
+        # Keep the session summary unselectable. A separate, explicit pair
+        # must include the entire review basis from Task detail. Never accept
+        # execution credentials, artifacts or a workspace in either query.
+        basis = {"schema_version", "provider_revision", "source_authority", "source_identity", "registry_sha256"}
+        selection = {"todo_id", "target_agent_id"} | basis
+        selected = selection <= set(query)
+        extra = set(query) - identity
+        if selected:
+            extra -= selection
+        if (extra not in ({"host_surface"}, {"if_session_updated_at"})
+                or not identity <= set(query)
+                or any(len(v) != 1 or (not v[0] and k != "goal_instance_id") for k, v in query.items())):
+            return self._send_error("Select one original Agent session.", status=400)
+        managed = selected and "if_session_updated_at" in query
+        owner = self.headers.get_all("X-LoopX-Local-Owner", []) == ["1"]
+        if transfer and (not managed or not owner):
+            return self._send_error("Select a managed session as the local owner.", status=403)
+        goal, agent, session_id = (query[k][0] for k in ("goal_id", "agent_id", "session_id"))
+        instance = query["goal_instance_id"][0] or None
+
+        def original_source():
+            source = resolve_chat_todo_source(self.server, goal)
+            session = None
+            if "host_surface" in query:
+                binding = resolve_thread_agent_binding(source.goal, host_surface=query["host_surface"][0],
+                                                       thread_id=session_id, exact_surface=True)
+                if (binding["status"] != "bound" or len(binding["matches"]) != 1 or binding["agent_id"] != agent
+                        or binding["thread_id"] != session_id or binding["host_surface"] != query["host_surface"][0]):
+                    raise ValueError("Attached session changed")
+            else:
+                session = self.server.chat_store.load_session(session_id)
+                if (not session or session.get("session_id") != session_id or session.get("status") != "ready"
+                        or session.get("active_turn_id") or session.get("updated_at") != query["if_session_updated_at"][0]):
+                    raise ValueError("Managed session changed")
+            current = registered_managed_session_identity(registry_path=source.registry_path, goal_id=goal,
+                                                         agent_id=agent, session=session)
+            if current["goal_instance_id"] != instance or source.goal.get("goal_instance_id") != instance:
+                raise ValueError("Goal changed")
+            workspace = Path(source.goal["repo"]).resolve()
+            if managed and owner:
+                workspace = observed_worktree(self.server.chat_store, session) or workspace
+            return source, workspace
+
+        try:
+            source, workspace = original_source()
+            scope: dict[str, object] = {"inspect_claims": True}
+            if selected:
+                source.require_review({"source_identity": query["source_identity"][0]})
+                if query["registry_sha256"][0] != source.registry_sha256:
+                    raise ValueError("Task registration changed")
+                scope = {"todo_id": query["todo_id"][0], "target_agent_id": query["target_agent_id"][0],
+                         "expected_provider_revision": query["provider_revision"][0]}
+            request = {
+                **scope, "runtime_root": str(source.runtime_root),
+                "goal_id": goal, "agent_id": agent, "session_id": session_id,
+                "registered_agents": registered_agent_ids_for_goal(source.goal),
+                "workspace": str(workspace),
+            }
+            review_id = None
+            if managed and owner:
+                request["review_outputs"] = True
+                review_id = _stable_digest({"selection": query, "workspace": str(workspace),
+                                            "routing": source.routing_registry_witness}, length=64)
+            if transfer:
+                body = self._read_json(max_bytes=1024)
+                if (body.get("confirm_transfer") is not True or set(body) != {"confirm_transfer", "review_id"}
+                        or body["review_id"] != review_id or review_id is None):
+                    raise ValueError("Review the original selection")
+                receipt = self._transfer_reviewed_task(source, workspace, request, original_source, review_id,
+                                                      {k: query[k][0] for k in basis})
+                return self._send_json(receipt)
+            result = effect_runtime_result("coordination.local_authority.todo_continuation",
+                {"action": "inspect", **request}, timeout=CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS)
+            if (result.get("ok") is not True or result.get("decision_read_from_provider") is not True
+                    or result.get("legacy_fallback_used") is not False or result.get("goal_id") != goal
+                    or result.get("agent_id") != agent or original_source() != (source, workspace)):
+                raise ValueError("Task source changed")
+            if selected:
+                preview = result["preview"]
+                if (_review_basis(source, result) != {key: query[key][0] for key in basis}
+                        or result.get("target_agent_id") != scope["target_agent_id"]
+                        or not isinstance(preview, dict) or preview.get("todo_id") != scope["todo_id"]
+                        or preview.get("claimed_by") != agent or preview.get("agent_id") != agent
+                        or preview.get("goal_id") != goal or preview.get("provider_revision") != result["provider_revision"]):
+                    raise ValueError("Selected task changed")
+            confirmation = {}
+            if review_id and (result["preview"].get("recorded_outputs") or {}).get("ready") is True:
+                confirmation["review_id"] = review_id
+            field = "target_agent_id" if selected else "claimed_count"
+            return self._send_json({"ok": True, "goal_instance_id": instance, **confirmation,
+                **{k: result[k] for k in ("goal_id", "agent_id", "provider_revision", field, "preview")}})
+        except (KeyError, TypeError, ValueError, RuntimeError, OSError):
+            return self._send_error("Refresh the original Agent session to check its tasks.", status=409)
+
+    def _transfer_reviewed_task(self, source, workspace, request, original_source, review_id, basis):
+        from .session_open import require_regular_session_paths
+        from ..control_plane.coordination.authority_source_capture import authority_registry_source
+        from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
+        from ..control_plane.quota.unsettled_host_turn import owed_host_turn_recovery
+        from ..control_plane.todos.provider_projection import settle_canonical_todo_projection
+        from ..file_lock import exclusive_cross_runtime_file_lock
+        from ..rollout_event_log import rollout_event_log_path
+
+        goal, agent, sid = (request[k] for k in ("goal_id", "agent_id", "session_id"))
+        store = self.server.chat_store
+        require_regular_session_paths(store, sid)
+        log = rollout_event_log_path(source.runtime_root, goal)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        # Serialize with host admission and session changes. Never reuse the
+        # browser's view as proof of idle execution or rebase onto a new head.
+        with exclusive_cross_runtime_file_lock(log, operation="reviewed_task_transfer"), \
+                store._locked_session_path(sid, "reviewed_task_transfer"):
+            if (original_source() != (source, workspace)
+                    or store.queued_turns(sid, strict=True, include_reserved=True)
+                    or owed_host_turn_recovery(registry_path=source.registry_path, runtime_root=source.runtime_root,
+                                               goal_id=goal, agent_id=agent) is not None):
+                raise ValueError("Finish pending work in the original session")
+            existing = list_goal_todos(**source.writer_scope(), goal_id=goal, role="agent", todo_id=request["todo_id"])
+            authority = existing.get("authority_read") or {}
+            # The operation receipt handles exact retries after the provider revision advances.
+            if (authority.get("decision_read_from_provider") is not True
+                    or _review_basis(source, authority) != {**basis, "provider_revision": authority["provider_revision"]}):
+                raise ValueError("Task authority changed")
+            with authority_registry_source(source.registry_path, routing_registry_witness=source.routing_registry_witness) as witness:
+                if witness["sha256"] != source.registry_sha256:
+                    raise ValueError("Task registration changed")
+                result = effect_runtime_result("coordination.local_authority.todo_continuation", {
+                    **request, "action": "transfer", "operation_id": "chat-handoff:" + review_id,
+                    "expected_registry_sha256": source.registry_sha256, "registry_source": witness,
+                }, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+        receipt = result.get("result") or {}
+        if (result.get("ok") is not True or receipt.get("transferred") is not True
+                or result.get("decision_read_from_provider") is not True or result.get("legacy_fallback_used") is not False
+                or result.get("source_authority") != basis["source_authority"]
+                or any(result.get(k) != request[k] for k in ("goal_id", "todo_id", "agent_id", "target_agent_id"))
+                or receipt.get("claimed_by") != request["target_agent_id"]):
+            raise ValueError("The transfer could not be confirmed")
+        delivery = settle_canonical_todo_projection(result, registry_path=source.registry_path,
+                                                     runtime_root=source.runtime_root, goal_id=goal)
+        # A replay proves the earlier commit. Show success only for a matching current assignment.
+        read = list_goal_todos(**source.writer_scope(), goal_id=goal, role="agent", todo_id=request["todo_id"])
+        todo = read.get("todo") or {}
+        authority = read.get("authority_read") or {}
+        if (original_source() != (source, workspace) or todo.get("todo_id") != request["todo_id"]
+                or todo.get("claimed_by") != request["target_agent_id"] or authority.get("decision_read_from_provider") is not True
+                or authority.get("source_authority") != basis["source_authority"]):
+            raise ValueError("Refresh the current task owner")
+        return {"ok": True, "goal_id": goal, "todo_id": todo["todo_id"], "claimed_by": todo["claimed_by"],
+                "review_id": review_id, "projection_delivery": delivery.get("projection_delivery")}
+
     def _todo_detail(self) -> None:
         if not is_loopback_host(str(self.server.server_address[0])):
             self._send_error("Task requests require a loopback LoopX Chat server.", status=403)
@@ -88,12 +264,7 @@ class TodoDetailRequestMixin:
             authority = payload.get("authority_read") or {}
             # Echo the same canonical CAS used by the existing Chat edit owner.
             # Legacy display reads deliberately cannot authorize inline edits.
-            basis = ({"schema_version": "loopx_chat_canonical_update_basis_v0",
-                "provider_revision": authority["provider_revision"],
-                "source_authority": authority["source_authority"],
-                "source_identity": source.source_identity,
-                "registry_sha256": source.registry_sha256}
-                if authority.get("decision_read_from_provider") is True else None)
+            basis = _review_basis(source, authority) if authority.get("decision_read_from_provider") is True else None
             extra = {
                 field: item[field]
                 for field in _PUBLIC_DETAIL_FIELDS

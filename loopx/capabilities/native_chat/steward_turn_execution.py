@@ -358,6 +358,7 @@ def execute_steward_turn(
     actor = as_mapping(admitted["actor"])
     local_session = actor.get("schema_version") == "loopx_managed_session_actor_v0"
     report_work = request.get("work_kind") == "report"
+    review_page = request.get("material_review_page_ref")
     managed_native = local_session and request.get("work_kind") == "native_turn"
     steward_advancement = not local_session and not report_work
     managed_turn = ManagedSessionTurn(host.controller) if local_session and not report_work else None
@@ -478,8 +479,8 @@ def execute_steward_turn(
         on_usage: Callable[[Mapping[str, object]], None],
     ) -> str:
         """One observation on the accepted native session, before any task lease exists."""
-        if intake:
-            raise ValueError("a retained intake cannot select an advancement task")
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot select an advancement task")
         if not original_thread:
             raise ValueError("Selection requires the original managed thread")
         current(None)
@@ -537,8 +538,8 @@ def execute_steward_turn(
                     or preparation.get("state") != "ready" or preparation.get("handoff_mode") != "hard_lease"
                     or decision.get("normal_delivery_allowed") is not True or preparation.get("delivery_allowed") is not True):
                 return None
-        if intake:
-            raise ValueError("a retained intake cannot acquire a task lease")
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot acquire a task lease")
         todo_id = str(preparation["todo_id"])
         if (
             decision.get("goal_id") != actor["goal_id"]
@@ -583,6 +584,13 @@ def execute_steward_turn(
             and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        if review_page is not None or dispatch_work_lane:
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+            # The idle observation binds the page. Only the fresh work contract can authorize it.
+            active_page, limit = operator_inbox_material_review_lane_fields(authority)
+            if not dispatch_work_lane or not active_page or active_page != review_page:
+                raise ValueError("the original idle inbox review changed before launch")
         dispatch_governance = governance_work or bool(
             managed_native
             and not dispatch_work_lane
@@ -663,7 +671,6 @@ def execute_steward_turn(
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
-                "goal_workspace_path": admitted["goal_workspace_path"],
                 **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
@@ -733,7 +740,7 @@ def execute_steward_turn(
                 native_session=original_thread, session_id=session_id,
                 identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
-                epoch=adapter.context_generation,
+                epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
                 prune_root=maybe_prune_for_capture_location,
             )
             if compare:
@@ -742,7 +749,6 @@ def execute_steward_turn(
                 # A proven no-start may still have staged a file the receiver never saw.
                 fresh_inbox = intake and client.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
-                                        goal_instance_id=actor.get("goal_instance_id"),
                                         progressive_enabled=progressive, delta_enabled=compare and not fresh_inbox)
         prompt = build_steward_turn_prompt(
             host,
@@ -784,17 +790,17 @@ def execute_steward_turn(
             MATERIAL_REVIEW_WORK_LANE_REMINDER,
             undeclared_task_prompt_suffix,
         )
-        from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
         if dispatch_work_lane:
-            page_ref, limit = operator_inbox_material_review_lane_fields(authority)
             captured_material_page_state.clear()
             captured_material_page_state.update(
                 capture_material_review_work_lane(
                     registry_path=registry_path, goal_id=str(actor["goal_id"]),
-                    agent_id=str(actor["agent_id"]), page_ref=page_ref, limit=limit,
+                    agent_id=str(actor["agent_id"]), page_ref=active_page, limit=limit,
                 )
             )
+            if captured_material_page_state.get("error"):
+                raise ValueError("the original idle inbox page is unavailable before launch")
             prompt += MATERIAL_REVIEW_WORK_LANE_REMINDER + str(captured_material_page_state.get("recovery_note") or "")
         prompt += undeclared_task_prompt_suffix(
             observation_only=observation_only, write_authorized=write_authorized_undeclared,
@@ -807,10 +813,8 @@ def execute_steward_turn(
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
-            prompt += ("\nThe current Todo lease and effective Goal scope permit ordinary in-scope edits "
-                       "in this delivery checkout. Use project-relative paths here. The project grant "
-                       "maps to this checkout, including when the registered project is elsewhere. "
-                       "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
+            prompt += ("\nThis Loop permits edits in the delivery checkout. "
+                       "Use project-relative paths. For tests that need TMPDIR, "
                        "use a private temporary directory here and clean it up.")
             network_task = managed_policy.get("networkAccess") is True
             prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
@@ -845,8 +849,10 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
-                    if full_task and (host.store.load_session(session_id) or {}).get("managed_permission_mode") != "unrestricted_explicit":
-                        raise ValueError("managed Codex permission changed before launch")
+                    if managed_todo_execution and "session_permission_mode" in policy_params:
+                        fresh = host.store.load_session(session_id)
+                        if not fresh or fresh.get("managed_permission_mode", "workspace_write") != policy_params["session_permission_mode"]:
+                            raise ValueError("managed Codex permission changed before launch")
                     if (observation_only or write_authorized_undeclared) and managed_turn:
                         managed_turn.recheck_observation(dict(request))
                 except FirstPartyHostRuntimeRejected as exc:
@@ -1170,11 +1176,6 @@ def execute_steward_turn(
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 
-        dispatch_material_review = bool(
-            managed_native
-            and request.get("todo_id") is None
-            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
-        )
         managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
         scheduled_work = request.get("work_kind") == "scheduled_task"
         if managed_native or report_work or scheduled_work:
@@ -1191,7 +1192,7 @@ def execute_steward_turn(
                 managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
                     runtime_root_arg=runtime_root,
                     allowed_reply_routes=(),
-                    defer_material_review_preemption=not dispatch_material_review,
+                    defer_material_review_preemption=review_page is None,
                 )
 
         def invoke_turn(turn_args: object, *, primary: bool = False) -> dict[str, object]:
@@ -1285,7 +1286,7 @@ def execute_steward_turn(
         elif managed_turn is not None:
             task_validator = managed_turn.validator(
                 dict(request), turn_id=turn_id,
-                captured_material_page_state=captured_material_page_state if dispatch_material_review else None,
+                captured_material_page_state=captured_material_page_state if review_page is not None else None,
             )
             completion_lease_resolver = managed_completion_lease_proof
         elif steward_advancement:

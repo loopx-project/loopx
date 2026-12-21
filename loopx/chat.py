@@ -82,6 +82,7 @@ _MESSAGE_PAYLOAD_FIELDS = (
     "turn_id",
     "origin",
     "attachments",
+    "uploads",
     "goal_draft",
 )
 
@@ -93,7 +94,7 @@ def require_matching_message_replay(
     for field in _MESSAGE_PAYLOAD_FIELDS:
         existing_value = existing.get(field)
         candidate_value = candidate.get(field)
-        if field == "attachments":
+        if field in {"attachments", "uploads"}:
             existing_value = [] if existing_value is None else existing_value
             candidate_value = [] if candidate_value is None else candidate_value
         if existing_value != candidate_value:

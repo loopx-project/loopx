@@ -134,7 +134,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         )
         controller.store.update_turn(sid, prior.turn["turn_id"], status="completed")
         controller.store.update_session(sid, active_turn_id=None)
-        if mode == "independent":
+        if mode in ("independent", "manual"):
             choices[0] = ids["todo_ids"][1]
         if mode == "new-wait":
             # Simulate the retained attempt first becoming visible during observation.
@@ -175,13 +175,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                     "summary": "Waiting for a verified subtotal.", "next_action": "Check the subtotal."})}
             return {"message": progress}
         assert "action_portfolio" in prompt and "planning_horizon" in prompt
-        if mode in ("retained", "independent"):
+        if mode in ("retained", "independent", "manual"):
             assert "automatic_todo_ids" in prompt
             data = json.loads(prompt.split("\n", 1)[1])
             assert set(data["automatic_todo_ids"]) == set(ids["todo_ids"][:2])
             assert retained_id not in {item["todo_id"] for item in data["action_portfolio"]["suggested_actions"]}
-        if mode == "manual":
-            assert "automatic_todo_ids" not in prompt
         index = sum(scope == "readOnly" for _, scope in dispatches) - 1
         # The explicit Turn selects the same Todo as the failed first admission.
         chosen = choices[max(0, index - 1) if selection_gap or agent_chosen else index]
@@ -209,8 +207,14 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert status == 202
         done = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn"]["turn_id"], timeout_sec=20)
         result = done["response"]["native_loopx"]
-        assert result["receipt"]["lineage"]["todo_id"] == retained_id
+        assert result["receipt"]["lineage"]["todo_id"] == choices[0] != retained_id
         assert result["effects"]["quota_spent"] is True
+        endpoint = f"/api/chat/sessions/{sid}/native-turn"
+        status, again = request(endpoint, {"agent_id": "codex", "operation_id": "manual"})
+        assert status == 202 and not again["created"] and again["turn"]["turn_id"] == done["turn_id"]
+        status, inspected = request(endpoint + "?agent_id=codex&operation_id=manual")
+        assert status == 200 and inspected["turn"]["turn_id"] == done["turn_id"]
+        assert "_managed_wake_id" not in again["turn"]
         return
 
     # Launch through the same idle-session path as the service.
@@ -399,7 +403,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         operation = "advancement.manual-progress" if single else "explicit-progress"
         body = {"agent_id": "codex", "todo_id": choices[0], "operation_id": operation}
         if agent_chosen:
-            body.pop("todo_id")  # Workbench Advance lets the original Loop select.
+            body.pop("todo_id")
         if selection_gap:
             failed = first_done["response"]["native_loopx"]
             assert failed["ok"] is False and failed["agent_selection"]["todo_id"] == choices[0]
@@ -417,9 +421,17 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 assert other["response"]["native_loopx"]["receipt"]["lineage"]["todo_id"] == choices[1]
             body.pop("todo_id")
         url = f"/api/chat/sessions/{sid}/native-turn"
+        if selection_gap:
+            # The same missing execution proof holds a button wake and a timer tick.
+            assert request(url, body)[0] == 409
+        if agent_chosen or selection_gap:
+            # An explicit one-off selection is still available on a paused Loop.
+            assert request(url, {"agent_id": "codex", "continue_goal": False})[0] == 200
         status, accepted = request(url, body)
         assert status == 202
         direct = controller.wait_for_turn(session_id=sid, turn_id=accepted["turn"]["turn_id"], timeout_sec=20)
+        if agent_chosen or selection_gap:
+            assert request(url, {"agent_id": "codex", "continue_goal": True})[0] == 200
         fresh = direct["response"]["native_loopx"]
         assert fresh["result_kind"] == "validated_progress" and fresh["status"] == "committed"
         assert fresh["receipt"]["lineage"]["todo_id"] == choices[0]

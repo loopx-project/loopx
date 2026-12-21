@@ -53,17 +53,21 @@ def _confirms_foreign_peer_link(
     peer_agent_id: str,
     thread_link: str,
     host_surface: str | None,
+    runtime_root: Path | None = None,
 ) -> bool:
     from ..thread_agent_binding import (
         ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
+        MANAGED_RUNTIME_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
     if host_surface is not None and host_surface not in (
-        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+        CODEX_THREAD_HOST_SURFACES
+        | ANTIGRAVITY_THREAD_HOST_SURFACES
+        | MANAGED_RUNTIME_THREAD_HOST_SURFACES
     ):
         return False
     try:
@@ -71,6 +75,7 @@ def _confirms_foreign_peer_link(
             registry_path=registry_path,
             thread_link=thread_link,
             host_surface=host_surface,
+            runtime_root=runtime_root,
         )
     except ThreadBindingRequestError:
         return False
@@ -581,6 +586,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     agent_id=args.peer_agent_id,
                     thread_link=args.peer_thread_link,
                     host_surface=args.peer_host_surface,
+                    runtime_root=runtime_root,
                 )
                 if route["status"] != "resolved":
                     if (
@@ -592,6 +598,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                             peer_agent_id=args.peer_agent_id,
                             thread_link=args.peer_thread_link,
                             host_surface=args.peer_host_surface,
+                            runtime_root=runtime_root,
                         )
                     ):
                         raise _same_goal_peer_refusal(

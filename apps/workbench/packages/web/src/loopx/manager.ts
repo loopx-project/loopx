@@ -1,6 +1,8 @@
+import type { ModelChoice } from './executor-model';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { STEWARD_NOISE_STATUS_LABELS, stripStewardStatusActorPrefix } from '../i18n/steward-status-noise';
 import { loopxApiPath } from './host-url';
+import { parseContextUsage, type ContextUsageSnapshot } from './context-usage';
 
 /**
  * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
@@ -14,11 +16,25 @@ export interface ChatImage {
   data_url: string;
 }
 
+// Mirror Core's chat attachment envelope for local feedback and history validation.
+export const MAX_STEWARD_IMAGES = 4;
+export const MAX_STEWARD_UPLOADS = 10;
+export const MAX_STEWARD_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+export interface ChatUpload {
+  id: string;
+  name: string;
+  mime_type: string;
+  size: number;
+  download_url: string;
+}
+
 /** One stored message of the manager conversation, as the session snapshot serves it. */
 export interface ManagerMessage {
   origin?: 'native_loopx' | 'manager_followup';
   delegations?: ManagerDelegation[];
   images?: ChatImage[];
+  uploads?: ChatUpload[];
   id: string;
   role: 'user' | 'agent' | 'error';
   text: string;
@@ -114,10 +130,20 @@ export interface ManagerHistoryPage {
 }
 
 export interface ManagerSessionSnapshot {
+  modelSettings?: {
+    selection: ModelChoice;
+    observed: ModelChoice;
+    supported: boolean;
+    original: boolean;
+    runtimeProfile?: StewardRuntimeProfile;
+    steering?: { images: boolean };
+  };
   managerTail?: string;
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
+  /** Latest provider-reported context/cache reading, when Core reported one. */
+  contextUsage?: ContextUsageSnapshot | null;
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -169,7 +195,9 @@ export interface ManagerAdapter {
   unavailableReason: string | null;
   executable: string | null;
   environmentVariable?: string | null;
-  /** OAR runtimes: installed, but ordinary Chat stays fail-closed; managed Goal sessions only. */
+  /** Missing on older Cores. Absence never justifies a machine profile change. */
+  trustedOwnerStewardSupported?: boolean;
+  restrictedStewardSupported?: boolean;
   managedGoalOnly?: boolean;
 }
 
@@ -177,15 +205,17 @@ export interface ManagerAdapter {
 export function managerAdapterBlock(adapter: ManagerAdapter):
   { kind: 'managedGoalOnly' } | { kind: 'notInstalled'; executable: string } | { kind: 'needEnv'; variable: string } | { kind: 'unavailable' } | null {
   if (adapter.available) return null;
-  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
   if (adapter.unavailableReason === 'executable_not_found') return { kind: 'notInstalled', executable: adapter.executable ?? '' };
   if (adapter.unavailableReason === 'api_key_not_set') return { kind: 'needEnv', variable: adapter.environmentVariable ?? '' };
+  if (adapter.managedGoalOnly) return { kind: 'managedGoalOnly' };
   return { kind: 'unavailable' };
 }
 
+export type StewardRuntimeProfile = 'trusted_owner' | 'restricted';
+
 export interface ManagerCapabilities {
   selectedAgentId: string | null;
-  runtimeProfile: 'trusted_owner' | 'restricted' | null;
+  runtimeProfile: StewardRuntimeProfile | null;
   selectionPolicy: 'preferred' | 'pinned' | 'flexible' | null;
   endpointSource?: string | null;
   configuredEndpoint?: string | null;
@@ -195,7 +225,42 @@ export interface ManagerCapabilities {
   availableAlternatives: ManagerAdapter[];
 }
 
-export const TRUSTED_OWNER_ENDPOINTS = new Set(['codex', 'antigravity']);
+export function requiresRestrictedProfile(profile: ManagerCapabilities['runtimeProfile'], adapter?: ManagerAdapter): boolean {
+  return profile === 'trusted_owner' && adapter?.available === true && adapter.trustedOwnerStewardSupported === false;
+}
+
+export function managerRuntimeProfile(manager: unknown): ManagerCapabilities['runtimeProfile'] {
+  const runtime = objectRow(objectRow(manager).runtime);
+  if (runtime.status !== undefined && runtime.status !== 'ready') return null;
+  const profile = runtime.runtime_profile;
+  return profile === 'trusted_owner' || profile === 'restricted' ? profile : null;
+}
+
+/** Ordinary Chat readiness and Steward readiness have different audiences. */
+export function parseChatAdapters(rows: unknown, profile: ManagerCapabilities['runtimeProfile']): ManagerAdapter[] {
+  const adapters: ManagerAdapter[] = [];
+  for (const item of Array.isArray(rows) ? rows : []) {
+    if (typeof item !== 'object' || item === null) continue;
+    const row = item as Record<string, unknown>;
+    const agentId = typeof row.agent_id === 'string' ? row.agent_id : '';
+    if (!agentId) continue;
+    const supported = row.trusted_owner_steward_supported;
+    const stewardReady = profile === 'trusted_owner' && row.source === 'builtin_oar'
+      && supported === true && row.steward_available === true;
+    adapters.push({
+      agentId,
+      displayName: typeof row.display_name === 'string' && row.display_name ? row.display_name : agentId,
+      available: row.available === true || stewardReady,
+      restrictedStewardSupported: row.available === true && row.read_only_enforced !== false,
+      trustedOwnerStewardSupported: typeof supported === 'boolean' ? supported : undefined,
+      unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
+      executable: typeof row.executable === 'string' ? row.executable : null,
+      environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
+      managedGoalOnly: row.source === 'builtin_oar' && !stewardReady,
+    });
+  }
+  return adapters;
+}
 
 export interface StewardHostContainerEnv {
   search?: string;
@@ -266,20 +331,28 @@ async function call<T>(token: string | undefined, path: string, init: RequestIni
   return json as T;
 }
 
+function modelFields(choice?: ModelChoice) {
+  return choice ? {
+    agent_id: choice.endpoint, agent_model_id: choice.model,
+    ...(choice.effort && { agent_reasoning_effort: choice.effort }),
+  } : {};
+}
+
 /** Resume (or create) the person's manager session. Idempotent on the core. */
 export async function openManagerSession(
   token: string | undefined,
   signal?: AbortSignal,
   agentId?: string,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+  choice?: ModelChoice,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
   const created = await call<{ session_id: string; session?: unknown; history?: unknown }>(token, '/api/loopx/api/chat/sessions', {
     method: 'POST',
-    headers: agentId ? undefined : {
+    headers: agentId || choice ? undefined : {
       'X-LoopX-Manager-Tail': String(DEFAULT_MANAGER_HISTORY_LIMIT),
       ...(hostContainer && { 'X-LoopX-Host-Container': hostContainer }),
     },
-    body: JSON.stringify({ context_kind: 'manager', ...(agentId ? { agent_id: agentId } : {}) }),
+    body: JSON.stringify({ context_kind: 'manager', ...(agentId && { agent_id: agentId }), ...modelFields(choice) }),
     signal,
   });
   if (!created.session_id) throw new ManagerError(502, 'bad_session_answer', 'the core did not name the manager session');
@@ -292,7 +365,7 @@ export async function openManagerSession(
         || objectRow(page.session).channel_id !== openingChannel) {
       throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
     }
-    return { sessionId: created.session_id, ...parseSessionPage(page, active) };
+    return { sessionId: created.session_id, ...parseSessionPage(created.session_id, page, active) };
   }
   const snapshot = await readManagerSessionSnapshot(token, created.session_id, signal, { openingChannel });
   return {
@@ -321,10 +394,10 @@ function requireGoalCoordinator(raw: unknown, sessionId: string, goalId: string)
 }
 
 /** A Goal steward coordinates registered members. No worker selection, portfolio fallback or host override. */
-export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal) {
+export async function openGoalStewardSession(token: string | undefined, goalId: string, signal?: AbortSignal, choice?: ModelChoice) {
   if (!goalId.trim()) throw new ManagerError(400, 'missing_goal', 'Select a Goal.');
   const opened = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/sessions', {
-    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId }), signal,
+    method: 'POST', body: JSON.stringify({ context_kind: 'goal', goal_id: goalId, ...modelFields(choice) }), signal,
   });
   const sessionId = opened.session_id;
   if (typeof sessionId !== 'string' || !sessionId || opened.goal_id !== goalId || opened.context_kind !== 'goal') {
@@ -335,36 +408,37 @@ export async function openGoalStewardSession(token: string | undefined, goalId: 
   return {sessionId, ...snapshot, historyPage: snapshot.historyPage ?? null};
 }
 
-function readAppSteward(token: string | undefined, signal?: AbortSignal) {
-  return call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' });
+function readAppSteward(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
+  return call<Record<string, unknown>>(token, '/api/loopx/api/chat/app-steward', { signal, cache: 'no-store' }, hostId);
 }
 
 // Local recovery can edit the machine runtime. An original conversation has its
 // own executor, and a failed source lookup does not establish local ownership.
-async function requireLocalSteward(token: string | undefined, signal?: AbortSignal) {
-  const target = await readAppSteward(token, signal);
+export async function requireLocalSteward(token: string | undefined, signal?: AbortSignal, hostId?: string | null) {
+  const target = await readAppSteward(token, signal, hostId);
   if (target.ok !== true || target.binding_id !== null || target.session_id !== null) {
     throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
   }
 }
 
-/** Read the core's adapter readiness and steward channel policy when opening the steward fails. */
+/** Read local Steward policy and adapter readiness for recovery and permission changes. */
 export async function readManagerCapabilities(
   token: string | undefined,
   failedAgentId?: string | null,
   signal?: AbortSignal,
   hostContainer: 'antigravity' | null = detectStewardHostContainer(),
+  hostId?: string | null,
 ): Promise<ManagerCapabilities | null> {
   try {
-    await requireLocalSteward(token, signal);
+    await requireLocalSteward(token, signal, hostId);
     const raw = await call<Record<string, unknown>>(token, '/api/loopx/api/chat/capabilities', {
       headers: hostContainer ? { 'X-LoopX-Host-Container': hostContainer } : undefined,
-      signal,
-    });
-    const manager = typeof raw.manager === 'object' && raw.manager !== null ? raw.manager as Record<string, unknown> : {};
-    const runtime = typeof manager.runtime === 'object' && manager.runtime !== null ? manager.runtime as Record<string, unknown> : {};
-    const binding = typeof manager.channel_binding === 'object' && manager.channel_binding !== null ? manager.channel_binding as Record<string, unknown> : {};
-    const runtimeProfile = runtime.runtime_profile === 'trusted_owner' || runtime.runtime_profile === 'restricted' ? runtime.runtime_profile : null;
+      signal, cache: 'no-store',
+    }, hostId);
+    if (raw.ok === false) return null;
+    const manager = objectRow(raw.manager);
+    const binding = objectRow(manager.channel_binding);
+    const runtimeProfile = managerRuntimeProfile(manager);
     const selectionPolicy = binding.selection_policy === 'preferred' || binding.selection_policy === 'pinned' || binding.selection_policy === 'flexible'
       ? binding.selection_policy : null;
     const endpointSource = typeof binding.executor_endpoint_source === 'string' && binding.executor_endpoint_source
@@ -374,22 +448,7 @@ export async function readManagerCapabilities(
     const selectedAgentId = typeof binding.executor_endpoint === 'string' && binding.executor_endpoint ? binding.executor_endpoint : (failedAgentId ?? null);
     const eligibleEndpoints = Array.isArray(binding.eligible_endpoints)
       ? binding.eligible_endpoints.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
-    const adapters: ManagerAdapter[] = [];
-    for (const item of Array.isArray(raw.adapters) ? raw.adapters : []) {
-      if (typeof item !== 'object' || item === null) continue;
-      const row = item as Record<string, unknown>;
-      const agentId = typeof row.agent_id === 'string' ? row.agent_id : '';
-      if (!agentId) continue;
-      adapters.push({
-        agentId,
-        displayName: typeof row.display_name === 'string' && row.display_name ? row.display_name : agentId,
-        available: row.available === true,
-        unavailableReason: typeof row.unavailable_reason === 'string' ? row.unavailable_reason : null,
-        executable: typeof row.executable === 'string' ? row.executable : null,
-        environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
-        managedGoalOnly: row.source === 'builtin_oar',
-      });
-    }
+    const adapters = parseChatAdapters(raw.adapters, runtimeProfile);
     const excluded = failedAgentId ?? selectedAgentId;
     const availableAlternatives = selectionPolicy === 'pinned'
       ? []
@@ -400,24 +459,39 @@ export async function readManagerCapabilities(
   }
 }
 
+// Capture the whole document revision before checking eligibility. The runtime's own
+// configuration_revision omits concurrent changes to the executor namespace.
+export async function readStewardPermissionSource(token: string | undefined, hostId: string | null, signal: AbortSignal) {
+  const { revision, status, ok } = await call<{ revision?: unknown; status?: string; ok?: boolean }>(
+    token, '/api/loopx/api/chat/machine-configuration', { signal, cache: 'no-store' }, hostId);
+  if (ok === false || typeof revision !== 'string' || !revision.trim() || status === 'invalid') return null;
+  const caps = await readManagerCapabilities(token, null, signal, undefined, hostId);
+  return caps?.runtimeProfile ? { revision, hostId, caps } : null;
+}
+
 export async function applyMachineNamespace(token: string | undefined, namespace: string, namespaceConfiguration: Record<string, unknown>, signal?: AbortSignal,
-  source?: { revision: string; hostId: string | null }): Promise<string | null> {
-  const preview = await call<{ plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
+  source?: { revision: string; hostId: string | null }): Promise<{ transactionId: string | null } | null> {
+  const preview = await call<{ ok?: boolean; plan_revision?: unknown; current_revision?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/preview', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration }),
     signal,
   }, source?.hostId);
-  if (source && preview.current_revision !== source.revision) return null;
+  if (preview.ok === false || (source && preview.current_revision !== source.revision)) return null;
   const revision = typeof preview.plan_revision === 'string' ? preview.plan_revision : '';
-  if (!revision) return null;
-  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
+  if (!revision.trim()) return null;
+  signal?.throwIfAborted();
+  const applied = await call<{ transaction_id?: unknown; rollback_id?: unknown; ok?: boolean; status?: string; action?: string }>(token, '/api/loopx/api/chat/machine-configuration/apply', {
     method: 'POST',
     body: JSON.stringify({ namespace, operation: 'upsert', namespace_configuration: namespaceConfiguration, expected_plan_revision: revision }),
     signal,
   }, source?.hostId);
-  if (typeof applied.transaction_id === 'string' && applied.transaction_id) return applied.transaction_id;
-  if (typeof applied.rollback_id === 'string' && applied.rollback_id) return applied.rollback_id;
-  return null;
+  if (applied.ok === false) return null;
+  for (const transactionId of [applied.transaction_id, applied.rollback_id]) {
+    if (typeof transactionId === 'string' && transactionId.trim()) return { transactionId };
+  }
+  // An idempotent save still needs the caller's verified readback. It has no rollback id.
+  return source && namespace === 'steward_executor' && applied.ok === true
+    && applied.status === 'unchanged' && applied.action === 'unchanged' ? { transactionId: null } : null;
 }
 
 async function rollbackMachineTransaction(token: string | undefined, transactionId: string): Promise<void> {
@@ -437,13 +511,19 @@ async function rollbackMachineTransaction(token: string | undefined, transaction
   }
 }
 
-/** Restore the steward machine runtime profile to trusted_owner. */
-export async function restoreTrustedOwnerProfile(token: string | undefined, signal?: AbortSignal): Promise<void> {
-  await requireLocalSteward(token, signal);
-  await applyMachineNamespace(token, 'manager_runtime', {
-    schema_version: 'manager_runtime_profile_v0',
-    runtime_profile: 'trusted_owner',
-  }, signal);
+export async function setStewardRuntimeProfile(token: string | undefined, profile: StewardRuntimeProfile, signal?: AbortSignal,
+  source?: { revision: string; hostId: string | null }): Promise<string> {
+  await requireLocalSteward(token, signal, source?.hostId);
+  signal?.throwIfAborted();
+  const result = await applyMachineNamespace(token, 'manager_runtime', {
+    schema_version: 'manager_runtime_profile_v0', runtime_profile: profile,
+  }, signal, source);
+  if (!result?.transactionId) throw new ManagerError(409, 'manager_runtime_unconfirmed', 'Unconfirmed Steward profile change.');
+  return result.transactionId;
+}
+
+export async function restoreTrustedOwnerProfile(token: string | undefined, signal?: AbortSignal) {
+  await setStewardRuntimeProfile(token, 'trusted_owner', signal);
 }
 
 /** Switch the steward to an available Agent and open its session; roll back runtime profile if opening fails. */
@@ -453,16 +533,12 @@ export async function switchManagerAgent(
   capabilities?: ManagerCapabilities | null,
   signal?: AbortSignal,
 ): Promise<ManagerSessionSnapshot & { sessionId: string }> {
-  await requireLocalSteward(token, signal);
-  const priorProfile = capabilities?.runtimeProfile;
   let runtimeTransactionId: string | null = null;
-
-  // Read-only adapters (Claude Code, Kiro CLI, DSH, API endpoints) require the restricted manager runtime profile.
-  if (!TRUSTED_OWNER_ENDPOINTS.has(agentId) && priorProfile === 'trusted_owner') {
-    runtimeTransactionId = await applyMachineNamespace(token, 'manager_runtime', {
-      schema_version: 'manager_runtime_profile_v0',
-      runtime_profile: 'restricted',
-    }, signal);
+  const selected = capabilities?.availableAlternatives.find(row => row.agentId === agentId);
+  if (requiresRestrictedProfile(capabilities?.runtimeProfile ?? null, selected)) {
+    runtimeTransactionId = await setStewardRuntimeProfile(token, 'restricted', signal);
+  } else {
+    await requireLocalSteward(token, signal);
   }
 
   try {
@@ -866,7 +942,7 @@ export async function readManagerSessionSnapshot(
   token: string | undefined,
   sessionId: string,
   signal?: AbortSignal,
-  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string; openingChannel?: string } = {},
+  options: { limit?: number; cursor?: string | null; goalId?: string; afterTurnId?: string | null; openingChannel?: string } = {},
 ): Promise<ManagerSessionSnapshot> {
   const basePath = `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}`;
   const params = managerHistoryQuery(options);
@@ -897,11 +973,12 @@ export async function readManagerSessionSnapshot(
       }
     }
   }
-  if (options.afterTurnId && !options.goalId && active && active.turnId !== options.afterTurnId
-    && !isManagerTail(sessionId, snapshot, active)) {
+  if (options.afterTurnId !== undefined && active && active.turnId !== options.afterTurnId
+    && (options.goalId ? active.eventsPath !== buildManagerTurnEventsPath(sessionId, active.turnId)
+      : !isManagerTail(sessionId, snapshot, active))) {
     throw new ManagerError(409, 'wrong_manager_session', 'The original manager conversation is unavailable.');
   }
-  return parseSessionPage(snapshot, active, options.goalId);
+  return parseSessionPage(sessionId, snapshot, active, options.goalId);
 }
 
 /** Passive reads must never negotiate an older Core down to unbounded history. */
@@ -914,7 +991,7 @@ export async function refreshManagerTail(
   });
   if (known && snapshot.ok === true && snapshot.session_id === sessionId && snapshot.unchanged_manager_tail === known) return null;
   const active = parseManagerActiveTurn(sessionId, snapshot);
-  return isManagerTail(sessionId, snapshot, active) ? parseSessionPage(snapshot, active) : null;
+  return isManagerTail(sessionId, snapshot, active) ? parseSessionPage(sessionId, snapshot, active) : null;
 }
 
 function isManagerTail(sessionId: string, snapshot: Record<string, unknown>, active: ManagerActiveTurn | null): boolean {
@@ -934,13 +1011,67 @@ function tailMarker(snapshot: Record<string, unknown>): string | undefined {
   return typeof marker === 'string' && /^[a-f0-9]{64}$/.test(marker) ? marker : undefined;
 }
 
-function parseSessionPage(snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
-  const marker = tailMarker(snapshot);
+export function sessionSteering(session: Record<string, unknown>) {
+  return session.steering === true ? { images: session.steering_images === true } : undefined;
+}
+
+/** A persisted request for the next turn can differ from the previous adapter observation. */
+function managerModelSettings(session: Record<string, unknown>) {
+  const text = (value: unknown) => typeof value === 'string' ? value.trim() : '';
+  const endpoint = text(session.executor_endpoint_id) || text(session.agent_id);
+  const steering = sessionSteering(session);
+  const observed = { endpoint, model: text(session.agent_model_id), effort: text(session.agent_reasoning_effort) };
+  const runtime = objectRow(session.manager_runtime);
+  const runtimeProfile = session.goal_id === 'loopx-manager' && session.channel_id === 'manager' && runtime.status === 'ready'
+    ? managerRuntimeProfile({ runtime }) : null;
+  const model = text(session.requested_agent_model_id) || observed.model;
+  const effort = text(session.requested_agent_reasoning_effort) || (model === observed.model ? observed.effort : '');
   return {
+    selection: { endpoint, model, effort }, observed,
+    ...(runtimeProfile && { runtimeProfile }),
+    ...(steering && { steering }),
+    supported: session.model_settings_supported === true,
+    original: session.goal_id === 'loopx-manager' && session.channel_id !== 'manager',
+  };
+}
+
+/** Confirm a request for this exact session. A machine transaction cannot prove this. */
+export async function requestManagerModel(
+  token: string | undefined, hostId: string | null, id: string, next: ModelChoice, signal: AbortSignal,
+): Promise<{ applied: boolean; observedOnFailure?: string }> {
+  const path = '/api/loopx/api/chat/sessions/' + encodeURIComponent(id);
+  type Reply = { ok?: boolean; session?: Record<string, unknown> };
+  try {
+    const reply = await call<Reply>(token, path + '/model-settings', {
+      method: 'POST', signal,
+      body: JSON.stringify({ agent_model_id: next.model, agent_reasoning_effort: next.effort || null }),
+    }, hostId);
+    const saved = reply.session && managerModelSettings(reply.session).selection;
+    if (reply.ok === true && reply.session?.session_id === id && saved?.model === next.model
+        && (!saved.endpoint || saved.endpoint === next.endpoint) && (!next.effort || saved.effort === next.effort)) {
+      return { applied: true };
+    }
+  } catch (error) {
+    if (error instanceof ManagerError && (error.status === 404 || error.status === 405
+        || (error.status === 424 && error.code === 'unsupported_configuration'))) return { applied: false };
+  }
+  signal.throwIfAborted();
+  const actual = await call<Reply>(token, path, { method: 'GET', signal }, hostId).catch(() => null);
+  const session = actual?.session;
+  return { applied: false, observedOnFailure: session?.session_id === id ? managerModelSettings(session).observed.model : '' };
+}
+
+function parseSessionPage(sessionId: string, snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
+  const marker = tailMarker(snapshot);
+  const session = objectRow(snapshot.session);
+  const contextUsage = parseContextUsage(session.context_usage);
+  return {
+    ...(session.session_id === sessionId && { modelSettings: managerModelSettings(session) }),
     ...(marker && { managerTail: marker }),
-    messages: parseManagerHistory(snapshot.messages, { goalId }),
+    messages: parseManagerHistory(snapshot.messages, { goalId, includeImages: true, uploadSessionId: sessionId }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 
@@ -959,11 +1090,26 @@ export async function loadOlderManagerHistory(
 
 function chatImages(raw: unknown): ChatImage[] {
   if (!Array.isArray(raw)) return [];
-  return raw.slice(0, 4).flatMap(row => {
+  return raw.slice(0, MAX_STEWARD_IMAGES).flatMap(row => {
     const data = row?.data_url;
     if (typeof data !== 'string' || data.length > 7_000_000
       || !/^data:image\/(?:png|jpeg|gif|webp);base64,[a-zA-Z0-9+/=]+$/.test(data)) return [];
     return [{ data_url: data, name: typeof row.name === 'string' ? row.name.slice(0, 180) : '' }];
+  });
+}
+
+function chatUploads(raw: unknown, sessionId: string): ChatUpload[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, MAX_STEWARD_UPLOADS).flatMap(row => {
+    const value = objectRow(row);
+    if (typeof value.id !== 'string' || !/^[a-f0-9]{24,32}$/.test(value.id)
+      || typeof value.name !== 'string' || !value.name || Array.from(value.name).length > 180
+      || typeof value.mime_type !== 'string' || !/^[\w!#$&^.+-]{1,64}\/[\w!#$&^.+-]{1,128}$/.test(value.mime_type)
+      || typeof value.size !== 'number' || !Number.isSafeInteger(value.size) || value.size <= 0
+      || value.size > MAX_STEWARD_UPLOAD_BYTES
+      || value.download_url !== `/api/chat/sessions/${encodeURIComponent(sessionId)}/uploads/${value.id}`) return [];
+    return [{ id: value.id, name: value.name, mime_type: value.mime_type, size: value.size,
+      download_url: value.download_url }];
   });
 }
 
@@ -986,7 +1132,9 @@ export function managerCardMessages(messages: ManagerMessage[]): ManagerMessage[
   });
 }
 
-export function parseManagerHistory(raw: unknown, { goalId, includeImages = false }: { goalId?: string; includeImages?: boolean } = {}): ManagerMessage[] {
+export function parseManagerHistory(raw: unknown, {
+  goalId, includeImages = false, uploadSessionId,
+}: { goalId?: string; includeImages?: boolean; uploadSessionId?: string } = {}): ManagerMessage[] {
   if (!Array.isArray(raw)) return [];
   const out: ManagerMessage[] = [];
   for (const item of raw) {
@@ -995,15 +1143,17 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
     const role = record.role === 'user' || record.role === 'agent' || record.role === 'error' ? record.role : null;
     const text = typeof record.text === 'string' ? record.text : '';
     const images = includeImages && role === 'user' ? chatImages(record.attachments) : [];
+    const uploads = uploadSessionId && role === 'user' ? chatUploads(record.uploads, uploadSessionId) : [];
     const delivery = objectRow(record.return_delivery);
     const followup = record.origin === 'manager_followup' && delivery.schema_version === 'manager_return_delivery_status_v0';
     const delegations = readDelegations(followup ? delivery : record, goalId);
-    if (!role || (!text.trim() && !delegations.length && !images.length)) continue;
+    if (!role || (!text.trim() && !delegations.length && !images.length && !uploads.length)) continue;
     out.push({
       id: String(record.message_id ?? ''),
       role, text,
       ...(delegations.length ? {delegations} : {}),
       ...(images.length ? { images } : {}),
+      ...(uploads.length ? { uploads } : {}),
       ...(followup && delegations.length ? { origin: 'manager_followup' as const } : {}),
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
@@ -1013,16 +1163,69 @@ export function parseManagerHistory(raw: unknown, { goalId, includeImages = fals
   return out;
 }
 
+/** Upload one arbitrary file as raw bytes; the Core never receives a browser path. */
+export async function uploadStewardFile(
+  token: string | undefined,
+  sessionId: string,
+  file: File,
+  signal?: AbortSignal,
+): Promise<ChatUpload> {
+  const result = await call<{ upload?: ChatUpload }>(
+    token,
+    `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/uploads`,
+    {
+      method: 'POST',
+      signal,
+      headers: {
+        'X-Filename': encodeURIComponent(file.name || 'upload.bin'),
+        'Content-Type': file.type || 'application/octet-stream',
+      },
+      body: file,
+    },
+  );
+  const [upload] = chatUploads([result.upload], sessionId);
+  if (!upload) {
+    throw new ManagerError(502, 'bad_upload_answer', 'the Core did not return valid upload metadata');
+  }
+  return upload;
+}
+
+/** Core can echo a prompt in history before it starts. Only the session queue knows what is waiting. */
+export async function readManagerQueue(token: string | undefined, sessionId: string, signal: AbortSignal) {
+  const page = await call<Record<string, unknown>>(token,
+    `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/queue`, { signal });
+  if (page.ok !== true || page.session_id !== sessionId || !Array.isArray(page.turns)) {
+    throw new ManagerError(502, 'bad_queue_answer', 'Invalid session queue');
+  }
+  return page.turns.map(value => {
+    const row = objectRow(value);
+    if (typeof row.turn_id !== 'string' || !row.turn_id.trim() || typeof row.preview !== 'string') {
+      throw new ManagerError(502, 'bad_queue_answer', 'Invalid queued turn');
+    }
+    return { turnId: row.turn_id, preview: Array.from(row.preview).slice(0, 240).join('') };
+  });
+}
+
 /** Submit a turn; the core answers 202 with the turn and its event stream. */
 export async function sendManagerTurn(
   token: string | undefined, sessionId: string, text: string, clientTurnId: string,
-  signal?: AbortSignal,
+  signal?: AbortSignal, options: { attachments?: ChatImage[]; uploads?: string[]; queue?: boolean } = {},
 ): Promise<{ turnId: string; eventsPath: string; status?: string }> {
-  const accepted = await call<{ turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
+  const accepted = await call<{ ok?: boolean; session_id?: string; turn_id?: string; events_url?: string; status?: string }>(token, `/api/loopx/api/chat/sessions/${encodeURIComponent(sessionId)}/turns`, {
     method: 'POST', signal,
-    body: JSON.stringify({ message: text, client_turn_id: clientTurnId }),
+    body: JSON.stringify({
+      message: text, client_turn_id: clientTurnId,
+      ...(options.queue && { delivery: 'queue' }),
+      ...(options.attachments?.length ? { attachments: options.attachments.map((image, i) => ({ ...image, id: clientTurnId + '-' + i })) } : {}),
+      ...(options.uploads?.length ? { uploads: options.uploads } : {}),
+    }),
   });
-  if (!accepted.turn_id || !accepted.events_url) throw new ManagerError(502, 'bad_turn_answer', 'the core did not name the turn');
+  if (typeof accepted.turn_id !== 'string' || !accepted.turn_id.trim() || typeof accepted.events_url !== 'string'
+    || !accepted.events_url || accepted.ok === false || (accepted.session_id != null && accepted.session_id !== sessionId)
+    || (options.queue && (accepted.ok !== true || accepted.session_id !== sessionId
+      || accepted.events_url !== `/api/chat/sessions/${encodeURIComponent(sessionId)}/turns/${encodeURIComponent(accepted.turn_id)}/events`))) {
+    throw new ManagerError(502, 'bad_turn_answer', 'The Core did not confirm this turn');
+  }
   return {
     turnId: accepted.turn_id,
     eventsPath: proxyPathOfCorePath(accepted.events_url),

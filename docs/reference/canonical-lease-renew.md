@@ -388,6 +388,14 @@ loopx --registry registry.json todo update \
   --task-lease-idempotency-key execution-b --task-lease-expected-version 4
 ```
 
+For a handover based on a preview, add `--expected-revision "$revision"` to
+`transfer --transfer-claim`. Use the exact `provider_revision` from the reviewed
+`handoff inspect` response. A note edit can leave the lease version unchanged.
+Any change to the Goal's coordination revision before the write requires a fresh
+review. After a lost response, retry with the **original** revision and arguments.
+Changing or dropping that revision cannot replay the receipt. Omitting the option
+on the initial call keeps the existing transfer behavior.
+
 The sender must hold the exact active owner/key/version tuple and the open active
 Agent Todo claim. Both agents must satisfy the existing registration, exclusion
 and binding rules. A fixed `bound_agent` is preserved; this command cannot change
@@ -435,6 +443,83 @@ lease state, timestamps and domain events remain unchanged. A wrong version or
 wrong proof never becomes successful cleanup. Acquire/renew/transfer reject archived
 Todos and safe-integer generation exhaustion before writing. The generation
 check also protects the legacy path; release at that generation remains legal.
+
+### Review an ordinary note before preparing a handoff
+
+As the current owner, run `handoff inspect --draft` for one task. The draft
+contains local note text. Keep it private. Inspect does not write or acquire
+execution. For a hard lease, use the current proof in its original worktree.
+If execution has ended, obtain a new authorized execution first. Review again
+with that proof. Never borrow a running session's lease.
+
+```bash
+task=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
+      --workspace . --task-lease-idempotency-key "$key" --task-lease-expected-version "$version")
+loopx --registry registry.json handoff inspect --format json "${task[@]}" --draft
+# Set revision and draft_id from provider_revision and draft.id after reviewing draft.context.
+loopx --registry registry.json handoff prepare --format json "${task[@]}" \
+  --draft-id "$draft_id" --expected-revision "$revision" --operation-id prepare-report
+```
+
+To include attempts, next steps or files, supply the same `--from-context`
+JSON file on both calls. The plain note becomes `work_summary` verbatim.
+For a missing note, supply that field explicitly. Conflicting summaries,
+whitespace-only or oversized notes (over 2,000 UTF-16 units), and records
+starting with an opening brace require manual review. Omitting attempts
+keeps the failure count unknown. An explicit empty list reports zero.
+Recorded created or edited outputs must be present at both checks.
+File checks establish availability only. The draft ID is a comparison
+value and grants no authority.
+
+Cancel by discarding the draft. Retry a lost response with the identical
+request while still authorized. For a changed revision or execution, inspect
+again. Verify the saved note before releasing execution. Review the new
+revision separately before transfer. Ordinary `prepare` without a draft ID
+keeps its explicit replacement behavior.
+
+原负责人先用 `handoff inspect --draft` 私下核对一项任务的原文、失败记录、
+下一步和产物。草稿只读，取消时直接丢弃。普通备注逐字保留，缺失时需明确提供
+`work_summary`。空白、超长、以左花括号开头或与输入冲突的备注需人工复核。
+两步使用同一份补充文件，未提供尝试记录时失败次数未知。确认准备只保存记录。
+硬租约已释放时须另获执行权并重新预览。保存后查验，转交前另行复核和确认。
+省略草稿编号的原有准备命令仍可替换备注。
+
+### Transfer one prepared task between turns
+
+A managed Turn can release execution while leaving an open Todo assigned.
+For a canonical `hard_lease` task with a current `handoff prepare` note,
+review the proposed receiver from the original session. Use the returned
+`provider_revision` as `$revision` only after checking the task and inputs.
+
+```bash
+loopx --registry registry.json handoff inspect --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md
+loopx --registry registry.json handoff transfer --format json \
+  --goal-id example-goal --todo-id todo_work --agent-id agent-a \
+  --session-id source --target-agent-id agent-b --workspace . --artifact report.md \
+  --expected-revision "$revision" --operation-id send-report
+```
+
+The targeted preview returns a summary. Session identity records provenance.
+Transfer rejects active execution (even the sender's), caller-supplied proof,
+ineligible peers and absent, plain or stale notes. It first prepares a fresh
+execution for the existing claimant at the reviewed revision. A second commit
+moves the claim, note and lease together at exactly that preparation revision.
+File checks cover local availability of the listed inputs, without locking them.
+
+An interruption can leave the sender with a new lease. Inspect current ownership
+and retry the same request with the original arguments, workspace and registry.
+After a competing edit, resolve the outstanding lease and review again.
+A replay reports the historical transfer. The receiver must independently
+inspect and adopt in a different session with its own current execution proof.
+
+托管 Turn 结束时可能释放租约，同时保留任务认领。仅在原会话已明确准备好交接记录、
+任务无人执行时，先用上面的命令核对单项任务、接收人和列出的产物，再明确转交。
+普通备注、失效记录和活动租约都会阻止操作。第一步为原负责人取得新租约，第二步在
+该版本上一起转交认领、记录和租约。中断可能留下原负责人的租约。先检查归属，
+环境和登记未变时用原参数重试。若有并发修改，先处理剩余租约并重新复核。
+回放只证明曾转交，接收人仍需在另一会话用自己的当前执行证明检查并明确接收。
 
 ## Commit, retry and readback
 
@@ -738,8 +823,13 @@ claim；两种转交都不覆盖 exclusion 或扩大 scope。释放只凭匹配 
 和绑定规则。固定 `bound_agent` 不会被偷偷改写。未认领任务继续使用原 lease-only
 操作，旧 writer 拒绝联合交接，不模拟两次独立写入。
 
-联合提交保留 Todo ID、依赖、要求、证据和 scope；旧 continuation note 保留原文，
-但 claim 改变后其 facts 校验失效。相同 Agent 换新 execution key 只推进租约，不伪造
+从预览发起交接时，给 `transfer --transfer-claim` 加上 `--expected-revision "$revision"`，
+传入已复核的 `handoff inspect` 结果中的 `provider_revision`。修改备注可能不改变租约版本。
+写入前若 Goal 协调版本已变化，须重新复核。响应丢失时按原版本和原参数重试，删除或更换
+版本无法重放该回执。首次调用省略该选项时保留原有行为。
+
+联合提交保留 Todo ID、依赖、要求、证据和 scope。有效的 continuation note 随 claim
+一起更新事实绑定，已失效及普通备注保留原文。相同 Agent 换新 execution key 只推进租约，不伪造
 claim 修改。旧执行者不能继续更新/完成，新执行者沿用普通 proof-bearing 命令。
 回执中的 `claimed_by` 是历史交接结果；重放不会恢复旧归属。开始新操作前 inspect，
 丢响应重试则沿用原参数及原 version。digest 绑定显式选项、接收者/key 和 TTL，不能

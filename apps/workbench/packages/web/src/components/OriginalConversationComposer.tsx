@@ -4,6 +4,8 @@ import { randomUuid } from '../random-id';
 import { coerceImageFile, prepareImage } from '../images';
 import { Lightbox } from './Lightbox';
 import { IconClose, IconImage } from './icons';
+import { ContextUsageMeter } from './ContextUsageMeter';
+import { usageMeterData } from '../loopx/context-usage';
 import {
   originalHistory,
   readOriginalHistory,
@@ -19,11 +21,8 @@ import {
   type ManagerMessage,
 } from '../loopx/manager';
 import { loopxApiPath } from '../loopx/host-url';
+import { SplitSendButton, useTurnSendMode, type ComposerSubmitMode } from './SplitSendButton';
 
-export const SWAP_QUEUE_STEER_KEY = 'loopx.original.swapQueueSteer';
-export const SWAP_QUEUE_STEER_EVENT = 'loopx:original-swap-queue-steer';
-
-export type ComposerSubmitMode = 'send' | 'queue' | 'steer';
 type Attempt = {
   message: string;
   id: string;
@@ -75,28 +74,6 @@ export function clipboardImageFiles(
   }
 }
 
-export function readSwapQueueSteer(): boolean {
-  try {
-    return typeof localStorage !== 'undefined' && localStorage.getItem(SWAP_QUEUE_STEER_KEY) === '1';
-  } catch {
-    return false;
-  }
-}
-
-export function writeSwapQueueSteer(swapped: boolean): void {
-  try {
-    if (typeof localStorage !== 'undefined') {
-      if (swapped) localStorage.setItem(SWAP_QUEUE_STEER_KEY, '1');
-      else localStorage.removeItem(SWAP_QUEUE_STEER_KEY);
-    }
-    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
-      window.dispatchEvent(new CustomEvent(SWAP_QUEUE_STEER_EVENT));
-    }
-  } catch {
-    // Ephemeral in-memory toggle still applies when browser storage is restricted.
-  }
-}
-
 export function ConversationImages({ images, remove }: {
   images?: ChatImage[]; remove?: (index: number) => void;
 }) {
@@ -119,8 +96,12 @@ export function ConversationImages({ images, remove }: {
 // Session storage keeps only a digest for retry, never a multi-megabyte image.
 async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(images)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  const bytes = new TextEncoder().encode(JSON.stringify(images));
+  // Plain HTTP on a LAN lacks SubtleCrypto. Keep the same key for saved retries.
+  const digest = globalThis.crypto?.subtle
+    ? new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+    : (await import('fast-sha256')).default(bytes);
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function prepareChatImage(file: File): Promise<ChatImage> {
@@ -136,7 +117,7 @@ export function OriginalConversationComposer({
   activeTurn = null,
   permissionControl,
   imagesEnabled = false,
-  steeringImages = imagesEnabled,
+  steering,
   onHistory,
   onTurnStarted,
   onTurnQueued,
@@ -148,7 +129,7 @@ export function OriginalConversationComposer({
   activeTurn?: ManagerActiveTurn | null;
   permissionControl?: React.ReactNode;
   imagesEnabled?: boolean;
-  steeringImages?: boolean;
+  steering?: { images: boolean };
   onHistory: (history: ManagerMessage[]) => void;
   onTurnStarted?: (turn: ManagerActiveTurn, input: ManagerMessage) => void;
   onTurnQueued?: (turnId: string, input: ManagerMessage) => void;
@@ -164,7 +145,6 @@ export function OriginalConversationComposer({
   const [steeredNotice, setSteeredNotice] = useState<string | null>(null);
   const [queuedNotice, setQueuedNotice] = useState(false);
   const [dragOver, setDragOver] = useState(false);
-  const [swapQueueSteer, setSwapQueueSteer] = useState<boolean>(readSwapQueueSteer);
   const controller = useRef<AbortController | null>(null);
   const [retry, setRetry] = useState<Attempt | null>(null);
   const [images, setImages] = useState<ChatImage[]>([]);
@@ -173,21 +153,6 @@ export function OriginalConversationComposer({
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const [storageFailed, setStorageFailed] = useState(false);
-
-  useEffect(() => {
-    setSwapQueueSteer(readSwapQueueSteer());
-    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return;
-    const sync = () => setSwapQueueSteer(readSwapQueueSteer());
-    const onStorage = (event: StorageEvent) => {
-      if (event.key === null || event.key === SWAP_QUEUE_STEER_KEY) sync();
-    };
-    window.addEventListener('storage', onStorage);
-    window.addEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    return () => {
-      window.removeEventListener('storage', onStorage);
-      window.removeEventListener(SWAP_QUEUE_STEER_EVENT, sync);
-    };
-  }, []);
 
   useEffect(() => {
     try {
@@ -212,44 +177,19 @@ export function OriginalConversationComposer({
   }, [activeTurn]);
 
   const accepted = Boolean(retry?.turnId);
-  const hasActiveTurn = Boolean(activeTurn);
+  const steerImageBlocked = images.length > 0 && !steering?.images && !accepted;
+  const split = useTurnSendMode(activeTurn && steering && !steerImageBlocked ? activeTurn.turnId : undefined);
   const primaryMode: ComposerSubmitMode = retry
     ? (retry.steerTarget ? 'steer' : retry.queued ? 'queue' : 'send')
-    : hasActiveTurn
-      ? (swapQueueSteer ? 'steer' : 'queue')
-      : 'send';
-  const secondaryMode: ComposerSubmitMode | null = !retry && hasActiveTurn
-    ? (swapQueueSteer ? 'queue' : 'steer')
-    : null;
+    : activeTurn ? split.mode : 'send';
   const canEditImages = (!retry || !!retry.imageKey) && !busy && !accepted && !storageFailed && !preparing;
   const canPick = imagesEnabled && canEditImages;
   const missingImages = Boolean(retry?.imageKey && !images.length && !accepted);
-  const steerImageBlocked = !steeringImages && images.length > 0 && !accepted;
-  // A fresh or queued image turn works without a live image-steering channel.
-  // Block only mid-turn steering when the runtime lacks live image steering.
-  const unsupportedPrimarySteer = primaryMode === 'steer' && steerImageBlocked;
-  const waitForImages = imagesEnabled && unsupportedPrimarySteer && !retry;
   const needsPermission = target.requiredMode === 'read_only';
   const baseDisabled = needsPermission || busy || storageFailed || preparing || missingImages
     || (!accepted && !draft.trim() && !images.length) || (images.length > 0 && !imagesEnabled);
-  const canSubmitMode = (mode: ComposerSubmitMode): boolean => {
-    if (baseDisabled) return false;
-    if (mode === 'steer') {
-      return !steerImageBlocked && Boolean(retry?.steerTarget ?? activeTurn?.turnId);
-    }
-    return true;
-  };
-  const disabled = !canSubmitMode(primaryMode);
-  const secondaryDisabled = secondaryMode ? !canSubmitMode(secondaryMode) : true;
-  const composerModeAttr: ComposerSubmitMode = primaryMode === 'steer'
-    ? (unsupportedPrimarySteer ? 'send' : 'steer')
-    : primaryMode;
-
-  function toggleSwapQueueSteer() {
-    const next = !swapQueueSteer;
-    setSwapQueueSteer(next);
-    writeSwapQueueSteer(next);
-  }
+  // An unconfirmed steer must retry its original receipt, never become a new queued message.
+  const disabled = baseDisabled || (primaryMode === 'steer' && steerImageBlocked);
 
   async function pick(files: File[]) {
     if (!canPick || !files.length) return;
@@ -284,7 +224,7 @@ export function OriginalConversationComposer({
   async function submit(requestedMode?: ComposerSubmitMode) {
     const mode: ComposerSubmitMode = retry ? primaryMode : (requestedMode ?? primaryMode);
     const message = draft.trim();
-    if (!canSubmitMode(mode) || controller.current) return;
+    if (disabled || controller.current || (mode === 'steer' && !retry?.steerTarget && !split.canSteer)) return;
     setPasteBlocked(false);
     const action = new AbortController();
     controller.current = action;
@@ -383,39 +323,20 @@ export function OriginalConversationComposer({
     }
   }
 
-  const placeholderText = !hasActiveTurn && !retry?.steerTarget && !retry?.queued
-    ? t('loopx.original.message')
-    : primaryMode === 'queue'
-      ? t('loopx.original.queuePlaceholder')
-      : !unsupportedPrimarySteer
-        ? t('loopx.original.steerPrimaryPlaceholder')
-        : t('loopx.original.message');
+  const placeholderText = primaryMode === 'steer' ? t(retry ? 'loopx.original.steerPlaceholder' : 'loopx.original.steerPrimaryPlaceholder')
+    : primaryMode === 'queue' ? t(split.canSteer && !retry ? 'loopx.original.queuePlaceholder' : 'sideChat.queuePlaceholder')
+      : t('loopx.original.message');
 
-  const primaryLabel = busy
-    ? t('composer.sendingEllipsis')
-    : accepted
-      ? t('loopx.goal.refresh')
-      : retry
-        ? t('common.retry')
-        : primaryMode === 'queue'
-          ? t('loopx.original.queue')
-          : primaryMode === 'steer' && !unsupportedPrimarySteer
-            ? t('loopx.original.steer')
-            : t('common.send');
+  // The ring only mounts when the mapper yields a ring or a sample; mirror that
+  // visibility for the narrow-screen wrap class. The active-turn SplitSendButton
+  // or a retry/discard row adds enough width that the pill needs the same two-row
+  // layout as has-permission. Under the split-send refactor the old secondary
+  // controls existed exactly when an active turn was present without a retry.
+  const ringData = usageMeterData(target.contextUsage);
+  const hasUsageRing = Boolean(ringData.usage || ringData.sample);
+  const hasCrowdedActions = Boolean(activeTurn || retry);
 
-  const primaryTitle = !retry && hasActiveTurn
-    ? (primaryMode === 'queue' ? t('loopx.original.queueShortcutHint', true) : t('loopx.original.steerShortcutHint', true))
-    : undefined;
-
-  const secondaryLabel = secondaryMode === 'steer' ? t('loopx.original.steerShort') : t('loopx.original.queue');
-  const secondaryTitle = secondaryMode === 'steer'
-    ? (steerImageBlocked && imagesEnabled ? t('loopx.original.waitForImages') : t('loopx.original.steerShortcutHint', false))
-    : secondaryMode === 'queue'
-      ? t('loopx.original.queueShortcutHint', false)
-      : undefined;
-
-  return <form className="original-composer" data-original-composer-mode={composerModeAttr}
-    data-original-composer-swapped={swapQueueSteer ? 'true' : 'false'}
+  return <form className="original-composer" data-original-composer-mode={primaryMode}
     onSubmit={e => { e.preventDefault(); return submit(); }}>
     <ConversationImages images={images} remove={index => {
       if (canEditImages) {
@@ -423,14 +344,14 @@ export function OriginalConversationComposer({
         setError(null);
       }
     }} />
-    {(!imagesEnabled || (unsupportedPrimarySteer && retry)) && images.length > 0 &&
+    {(!imagesEnabled || (retry?.steerTarget && steerImageBlocked)) && images.length > 0 &&
       <p role="status" className="original-steer-notice">{t('loopx.original.imagesUnavailable')}</p>}
     {imagesEnabled && <>
       <input ref={picker} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple
         onChange={event => { void pick(Array.from(event.target.files ?? [])); event.target.value = ''; }} />
     </>}
     <div
-      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${dragOver ? ' is-drag-over' : ''}`}
+      className={`original-composer-pill${permissionControl ? ' has-permission' : ''}${hasUsageRing ? ' has-usage-ring' : ''}${hasCrowdedActions ? ' has-actions' : ''}${dragOver ? ' is-drag-over' : ''}`}
       onDragOver={event => {
         if (!Array.from(event.dataTransfer?.types ?? []).includes('Files')) return;
         event.preventDefault();
@@ -474,7 +395,7 @@ export function OriginalConversationComposer({
           if (event.shiftKey) return;
           if (event.metaKey || event.ctrlKey) {
             event.preventDefault();
-            return submit(retry ? undefined : (secondaryMode ?? primaryMode));
+            return submit(activeTurn && !retry ? split.alternate : undefined);
           }
           const fine = typeof window === 'undefined' || typeof window.matchMedia !== 'function'
             || window.matchMedia('(pointer: fine)').matches;
@@ -504,43 +425,22 @@ export function OriginalConversationComposer({
         onChange={e => { setDraft(e.target.value); setPasteBlocked(false); setSteeredNotice(null); setQueuedNotice(false); }}
       />
       <div className="original-composer-actions">
-        {secondaryMode && !accepted && <>
-          <button
-            type="button"
-            className="icon-btn original-composer-swap"
-            data-original-composer-swap="true"
-            aria-pressed={swapQueueSteer}
-            aria-label={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            title={t(swapQueueSteer ? 'loopx.original.swapToDefault' : 'loopx.original.swapToSteerFirst')}
-            disabled={busy || storageFailed}
-            onClick={toggleSwapQueueSteer}
-          >
-            ⇄
-          </button>
-          <button
-            type="button"
-            className="ghost original-composer-secondary"
-            {...(secondaryMode === 'steer'
-              ? { 'data-original-composer-steer': 'true' }
-              : { 'data-original-composer-queue': 'true' })}
-            title={secondaryTitle}
-            disabled={secondaryDisabled}
-            onClick={() => submit(secondaryMode)}
-          >
-            {secondaryLabel}
-          </button>
-        </>}
-        <button type="submit" className="primary original-composer-submit"
-          title={primaryTitle} disabled={disabled}>
-          {primaryLabel}
-        </button>
+        <ContextUsageMeter
+          contextUsage={target.contextUsage}
+          threadId={target.sessionId}
+          running={Boolean(activeTurn)}
+        />
+        {activeTurn && !retry
+          ? <SplitSendButton key={activeTurn.turnId} {...split} disabled={disabled} />
+          : <button type="submit" className="primary original-composer-submit" disabled={disabled}>
+              {busy ? t('composer.sendingEllipsis') : accepted ? t('loopx.goal.refresh') : retry ? t('common.retry') : t('common.send')}
+            </button>}
         {retry && !busy && !accepted && <button type="button" className="ghost original-composer-discard" onClick={forgetAttempt}>
           {t('loopx.original.discardAttempt')}
         </button>}
       </div>
     </div>
     {needsPermission && <p role="status" className="original-steer-notice">{t('loopx.original.selectAccess')}</p>}
-    {waitForImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.waitForImages')}</p>}
     {pasteBlocked && !imagesEnabled && <p role="alert" className="goal-failure">{t('loopx.original.pasteUnavailable')}</p>}
     {pasteBlocked && imagesEnabled && <p role="status" className="original-steer-notice">{t('loopx.original.pasteAgain')}</p>}
     {missingImages && !error && <p role="status" className="original-steer-notice">{t('loopx.original.reselectImages')}</p>}

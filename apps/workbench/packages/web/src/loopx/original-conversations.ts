@@ -5,12 +5,14 @@ import {
   parseManagerActiveTurn,
   parseManagerHistory,
   parseManagerHistoryPage,
+  sessionSteering,
   managerHistoryQuery,
   type ChatImage,
   type ManagerActiveTurn,
 } from './manager';
 import { getLoopxHostId, loopxApiPath } from './host-url';
 import { fetchGoalCapabilities } from './launch';
+import { parseContextUsage, type ContextUsageSnapshot } from './context-usage';
 import type { HostTurnObservation } from './status';
 import type { AgentMarkInfo } from '../thread-cache';
 import { t } from '../i18n';
@@ -32,6 +34,8 @@ export interface OriginalConversation {
   unrestricted?: { confirmed: boolean };
   requiredMode?: PermissionMode | null;
   continueGoal?: boolean;
+  /** Latest provider-reported context/cache reading; null until Core reports one. */
+  contextUsage?: ContextUsageSnapshot | null;
 }
 
 const GENERIC_MANAGED_AGENTS = new Set([
@@ -175,6 +179,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
   if (row.executor_endpoint_id != null && row.agent_id != null && row.executor_endpoint_id !== row.agent_id) {
     throw new OriginalSessionUnavailableError('Conflicting conversation executor');
   }
+  const contextUsage = parseContextUsage(row.context_usage);
   return {
     goalId,
     agentId,
@@ -195,6 +200,7 @@ function parseOriginalRow(row: Row, goalId: string, agentId: string, instance: s
       : typeof row.agent_id === 'string' && row.agent_id.trim()
         ? row.agent_id.trim()
         : null,
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 
@@ -242,7 +248,7 @@ export async function readManagedDirectory(
   const rows = result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
     const parsed = parseOriginalRow(row, goalId, agentId, instance);
-    if (sessionId && sessionId === parsed.sessionId && row.continue_goal === true) parsed.continueGoal = true;
+    if (row.continue_goal === true) parsed.continueGoal = true;
     const permission = row.managed_permission;
     if (sessionId && sessionId === parsed.sessionId && object(permission)
       && permission.required_mode === 'unrestricted_explicit') {
@@ -268,7 +274,7 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
 
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
-  goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+  goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
 ) {
   // A member can exhaust its own request, never the time budget of a sibling.
@@ -281,7 +287,7 @@ export async function managedSidebarSessions(
   for (const item of index.sessions) {
     if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
         || (members && !members.includes(item.managed_agent_id))
-        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);
@@ -391,12 +397,11 @@ export async function readOriginalHistory(
   }
   if (!signal.aborted) onSession?.(observed);
   const activeTurn: ManagerActiveTurn | null = parseManagerActiveTurn(target.sessionId, snapshot);
-  // Older Cores advertise only live steering, which also supports ordinary image turns.
-  const steeringImages = snapshot.session.steering_images === true;
-  const imagesEnabled = snapshot.session.input_images === true || steeringImages;
+  // Legacy image support allows an ordinary image turn, never a live steer by itself.
+  const imagesEnabled = snapshot.session.input_images === true || snapshot.session.steering_images === true;
   return {
     historyPage: parseManagerHistoryPage(snapshot.message_page),
-    imagesEnabled, steeringImages,
+    imagesEnabled, steering: sessionSteering(snapshot.session),
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
     transcriptRevision: snapshotRevision ?? rowRevision,
     updatedAt: row.updatedAt,
@@ -1061,7 +1066,7 @@ export class OriginalSteerRefused extends Error {}
 
 /** Steer an active Core turn in place via `POST /api/chat/sessions/:sid/turns/:tid/steer`. */
 export async function steerOriginalTurn(
-  target: OriginalConversation,
+  target: Pick<OriginalConversation, 'sessionId'>,
   token: string | undefined,
   turnId: string,
   message: string,

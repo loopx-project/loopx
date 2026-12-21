@@ -526,7 +526,7 @@ def source_https(monkeypatch):
     return serve
 
 
-@pytest.mark.parametrize("fault", ["foreign_source"])
+@pytest.mark.parametrize("fault", ["foreign_source", "none", "corrupt_readback"])
 def test_private_completed_answer_returns_image_bytes_instead_of_a_remote_placeholder(fast_ordinary, source_https, monkeypatch, fault):
     from test_chat_image_attachments import PNG_BYTES
     from test_lark_app_image_projection import ImageIO
@@ -770,7 +770,7 @@ def assert_recovered_reply_waits_for_original_source(transport, provider, path, 
     assert len(provider.writes) == len(writes) + 1
 
 
-@pytest.mark.parametrize("case", ["source-changed"])
+@pytest.mark.parametrize("case", ["source-changed", "lost-ack"])
 def test_original_worker_recovers_native_result_without_replay(tmp_path, language_server, monkeypatch, case):  # noqa: F811
     from test_native_steward_private import steward
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
@@ -1255,7 +1255,13 @@ def _drain_app_projection(transport, predicate):
         time.sleep(.02)
 
 
-@pytest.mark.parametrize("fault", ["truncated_json"])
+@pytest.mark.parametrize("fault", [
+    "truncated_json", "vanished_during_scan", "invalid_utf8",
+    {"deliveries": ["invalid"]}, {"deliveries": {"terminal": "invalid"}},
+    {"context_recovery": {"version": 1, "presentation_key": "new"},
+     "deliveries": {"terminal": {"verified": True}, "terminal.recovery.new": []}},
+    {"triage": False}, {"context_recovery": "invalid"}, {"answer_images": []},
+])
 def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_ordinary, monkeypatch, fault):
     from loopx.extensions.lark import private_delivery_discovery
 
@@ -1284,9 +1290,17 @@ def test_unreadable_private_delivery_does_not_hold_other_original_replies(fast_o
                     return fingerprint(path)
 
                 damage.setattr(private_delivery_discovery, "file_change_fingerprint", vanished)
+            elif isinstance(fault, dict):
+                held.write_text(json.dumps({**json.loads(saved), **fault}), encoding="utf-8")
             else:
                 held.write_bytes(b'{"status":' if fault == "truncated_json" else b"\xff")
             unchanged = held.read_bytes()
+            if isinstance(fault, dict):
+                # A worker may have retained this path before corruption.
+                for claim in (transport.is_recovery_path, transport.reconcile_request):
+                    with pytest.raises(ValueError, match="invalid private"):
+                        claim(held)
+                assert held.read_bytes() == unchanged
             for discover in (transport.pending_body_paths, transport.pending_delivery_paths):
                 assert discover() == [healthy]
 

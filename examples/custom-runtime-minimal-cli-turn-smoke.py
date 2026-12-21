@@ -217,6 +217,8 @@ def assert_mainstream_cli_turn(provider: str) -> None:
         refreshed = run_cli(
             registry_path,
             "refresh-state",
+            "--delivery-workspace-path",
+            str(project),
             "--goal-id",
             GOAL_ID,
             "--agent-id", AGENT_ID,

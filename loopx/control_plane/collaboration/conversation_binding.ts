@@ -1505,7 +1505,10 @@ function planResultReview(recovery: JsonObject, row: JsonObject, current: JsonOb
     return admittedRecoveryResult(recovery, row, current, failed.turn_id, client,
       {...NO_RECOVERY, ...review, read_only_review: true}, "admitted result review");
   }
-  if (!cooldownNotBefore(recovery, current, failed.completed_at, {requireQueueEmpty: false})) return NO_RECOVERY;
+  // A fresh Steward input takes priority. Never publish a stale read-only
+  // answer after a retry already delivered the result in the original lane.
+  if (!cooldownNotBefore(recovery, current, failed.completed_at,
+    steward ? {laterInput: "not_true"} : {requireQueueEmpty: false})) return NO_RECOVERY;
   const native = sessionIdentity(current.upstream_thread_id, "original native thread");
   const candidate = reviewCandidate(current, failed, client, [native], review);
   if (recovery.native_observation == null) return candidate;
