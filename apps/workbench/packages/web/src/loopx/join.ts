@@ -8,7 +8,7 @@ import { randomUuid } from '../random-id';
 import type { JoinCoreBindingResult } from '../../../daemon/src/adapters/loopx/core';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
-import type { GoalPermission } from './launch';
+import { LoopxError, type GoalPermission } from './launch';
 import { goalConversation } from './goal-navigation';
 import { loopxApiPath } from './host-url';
 
@@ -63,7 +63,10 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
   });
   const json = (await res.json().catch(() => null) ?? {}) as Record<string, unknown>;
   if (!res.ok || typeof json.threadId !== 'string' || !json.threadId.trim()) {
-    throw new Error(typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`);
+    const msg = typeof json.error === 'string' && json.error.trim() ? json.error : `HTTP ${res.status}`;
+    const code = typeof json.code === 'string' && json.code.trim() ? json.code : undefined;
+    const workspace = typeof json.workspace === 'string' && json.workspace.trim() ? json.workspace : undefined;
+    throw new LoopxError(msg, res.status, code, undefined, workspace);
   }
   // Older daemons omit goalId. An explicit mismatch must not become a saved receipt.
   if ('goalId' in json && json.goalId !== input.goalId) throw new Error(t('loopx.goal.stateUnavailable'));

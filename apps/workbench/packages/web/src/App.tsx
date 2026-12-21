@@ -890,9 +890,33 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [appearance, setAppearance, theme] = useAppearance(showcase ? 'calli.showcase.appearance' : undefined, showcase ? { mode: showcase.theme, palette: DEFAULT_APPEARANCE.palette } : undefined);
   // An error belongs to the thread (or new-thread page) it happened in, so other threads stay clean.
   // The closure keeps the thread that was open when the failing request started.
-  const [errorState, setErrorState] = useState<{ text: string; thread: string | null } | null>(null);
+  type BannerAction = { label: string; busyLabel?: string; testId?: string; run: () => Promise<void> };
+  type ErrorBannerState = { text: string; thread: string | null; goalId?: string | null; hostId?: string | null; action?: BannerAction };
+  const [errorState, setErrorState] = useState<ErrorBannerState | null>(null);
+  const [bannerActionBusy, setBannerActionBusy] = useState(false);
+  const bannerActionRef = useRef<object | null>(null);
   const setError = (text: string | null) => setErrorState(text ? { text, thread: selectedId } : null);
-  const error = errorState && errorState.thread === selectedId ? errorState.text : null;
+  const runBannerAction = async (target: ErrorBannerState) => {
+    if (!target.action || bannerActionRef.current) return;
+    const op = {};
+    bannerActionRef.current = op;
+    setBannerActionBusy(true);
+    try {
+      await target.action.run();
+    } catch (cause) {
+      if (bannerActionRef.current === op) {
+        setErrorState({
+          ...target,
+          text: t('loopx.overview.openFailed', message(cause)),
+        });
+      }
+    } finally {
+      if (bannerActionRef.current === op) {
+        bannerActionRef.current = null;
+        setBannerActionBusy(false);
+      }
+    }
+  };
   // What a thread is busy with that has no trace of its own yet (naming it, copying it): a quiet
   // line by its title until the result lands. Confirmations that the screen already shows are not said.
   const [busyLine, setBusyLine] = useState<{ threadId: string; message: string } | null>(null);
@@ -3310,15 +3334,65 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const joinAgent = readerGoal && !readerGoalBoundThread && readerGoal.activationState === 'active' && canNewChat
     ? offeredAgent(agents, draftAgent, goalAgent) : '';
   const readerJoin = useGoalJoin(api, token, readerGoalId, !canNewChat || readerGoal?.activationState !== 'active');
+  const activeError = errorState && errorState.thread === selectedId
+    && (errorState.goalId === undefined || errorState.goalId === readerGoalId)
+    && (errorState.hostId === undefined || errorState.hostId === hostId)
+    ? errorState : null;
+  const error = activeError ? activeError.text : null;
+  useEffect(() => {
+    bannerActionRef.current = null;
+    setBannerActionBusy(false);
+    setErrorState(current => {
+      if (!current) return null;
+      if (current.goalId !== undefined && current.goalId !== readerGoalId) return null;
+      if (current.hostId !== undefined && current.hostId !== hostId) return null;
+      return current;
+    });
+    return () => { bannerActionRef.current = null; };
+  }, [api, hostId, selectedId, readerGoalId]);
+  const openReaderChatRef = useRef<(prefix?: string) => Promise<unknown>>(async () => {});
+  const reloadAgentsRef = useRef<() => Promise<unknown>>(async () => {});
+  const liveBannerContextRef = useRef({ api, hostId, selectedId, readerGoalId, readOnlySession, applyWorkdirs });
+  liveBannerContextRef.current = { api, hostId, selectedId, readerGoalId, readOnlySession, applyWorkdirs };
   const openReaderChat = async (prefix?: string) => {
     if (!readerGoalId || readerJoin.busy) return;
     if (readerGoalBoundThread && !readerJoin.receipt) return openGoalBoundThread(readerGoalId, readerGoalBoundThread, prefix);
     try {
       await readerJoin.open({ agent: joinAgent }, (thread, joined) => showJoinedChat(thread, joined, prefix));
     } catch (cause) {
-      setError(t('loopx.overview.openFailed', message(cause)));
+      if (cause instanceof LoopxError && cause.code === 'workspace_not_allowed' && cause.workspace && !api.demo && !readOnlySession) {
+        const blockedDir = cause.workspace;
+        const expectedApi = api;
+        const expectedHost = hostId;
+        const expectedGoal = readerGoalId;
+        const targetThread = selectedId;
+        setErrorState({
+          thread: targetThread,
+          goalId: expectedGoal,
+          hostId: expectedHost,
+          text: t('loopx.overview.workspaceNotAllowed', blockedDir),
+          action: {
+            label: t('loopx.overview.allowWorkspaceAndOpen'),
+            busyLabel: t('loopx.overview.allowingWorkspace'),
+            testId: 'banner-allow-workdir-open',
+            run: async () => {
+              const updated = await expectedApi.addWorkdir(blockedDir);
+              const live = liveBannerContextRef.current;
+              if (live.api !== expectedApi || live.hostId !== expectedHost || live.readerGoalId !== expectedGoal
+                  || live.selectedId !== targetThread || live.readOnlySession) return;
+              live.applyWorkdirs(updated);
+              void reloadAgentsRef.current().catch(() => undefined);
+              setErrorState(current => current?.thread === targetThread && current.goalId === expectedGoal && current.hostId === expectedHost ? null : current);
+              await openReaderChatRef.current(prefix);
+            },
+          },
+        });
+        return;
+      }
+      setErrorState({ thread: selectedId, goalId: readerGoalId, hostId, text: t('loopx.overview.openFailed', message(cause)) });
     }
   };
+  openReaderChatRef.current = openReaderChat;
   const leaveGoals = () => navigate(() => {
     if (view !== 'goals' && !readerGoalId) return;
     setGoalOrigin(null);
@@ -3443,6 +3517,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   };
 
   const openAgents = () => { openSettings('agents'); void reloadAgents().catch(handleError); };
+  reloadAgentsRef.current = reloadAgents;
 
   const openTerminal = () => {
     setPreview(null);
@@ -4641,7 +4716,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       <main className={`main${!newChatGoal && (selected || threadPending) && !onPage && hostUp && !compact ? ' lean' : ''}${overviewRoom || (activeOverviewDetail && overviewDock && overviewOpen && !dockOpen) ? ' overview-room' : ''}`} ref={mainRef}>
         {newChatGoal ? <GoalChatCanvas key={newChatGoal.goalId} api={api} token={token} goal={newChatGoal}
           recent={goalConversation(newChatGoal.goalId, threads)} agents={agents} capabilities={goalCaps}
-          modelsByAgent={modelsByAgent} onNeedModels={needModels}
+          modelsByAgent={modelsByAgent} onNeedModels={needModels} onWorkdirAdded={applyWorkdirs}
           directoryError={directoryError} onCreated={showJoinedChat} onClose={closeGoalDialog} /> : <>
         {compact && selected && !listOpen && !onPage && hostUp && (
           <ThreadQuickSwitch threads={topLevelThreads} selectedId={selected.id} agents={agents} onSelect={pick} hostId={hostId} draftKeys={draftKeys} />
@@ -4961,12 +5036,26 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             void reloadAgents().catch(handleError);
           }} />}
 
-        {error && (
+        {activeError && (
           <div className="banner" role="alert">
-            <span>{error}</span>
-            <button className="icon-btn" aria-label={t('app.dismiss')} onClick={() => setError(null)}>
-              ×
-            </button>
+            <span>{activeError.text}</span>
+            <div className="banner-actions">
+              {activeError.action && (
+                <button
+                  type="button"
+                  className="ghost banner-action"
+                  data-testid={activeError.action.testId}
+                  disabled={bannerActionBusy}
+                  aria-busy={bannerActionBusy}
+                  onClick={() => void runBannerAction(activeError)}
+                >
+                  {bannerActionBusy && activeError.action.busyLabel ? activeError.action.busyLabel : activeError.action.label}
+                </button>
+              )}
+              <button className="icon-btn" aria-label={t('app.dismiss')} disabled={bannerActionBusy} onClick={() => setError(null)}>
+                ×
+              </button>
+            </div>
           </div>
         )}
 

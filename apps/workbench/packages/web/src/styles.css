@@ -1130,6 +1130,7 @@ html.list-open body {
 
 .banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -1140,6 +1141,28 @@ html.list-open body {
   background: var(--danger-bg);
   color: var(--danger);
   font-size: 14px;
+}
+
+.banner > span {
+  min-width: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  flex-shrink: 0;
+}
+
+.banner-actions .banner-action {
+  color: inherit;
+  border: 1px solid currentColor;
+  padding: 4px 10px;
+  font-size: 13px;
+  white-space: nowrap;
 }
 
 /* ---------- Buttons ---------- */

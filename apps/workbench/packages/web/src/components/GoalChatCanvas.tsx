@@ -1,9 +1,9 @@
-import { useId, useState } from 'react';
-import type { AgentInfo, Api, MemberDefault, ModelOption, Thread } from '../api';
+import { useEffect, useId, useRef, useState } from 'react';
+import type { AgentInfo, Api, MemberDefault, ModelOption, Thread, WorkdirsConfig } from '../api';
 import { useGoalCapabilities, type GoalDirectoryError } from '../loopx/use-status';
 import { t } from '../i18n';
 import { useGoalJoin, type JoinGoalResult } from '../loopx/join';
-import { permissionCopy, type GoalAgentCapability, type GoalPermission } from '../loopx/launch';
+import { LoopxError, permissionCopy, type GoalAgentCapability, type GoalPermission } from '../loopx/launch';
 import { failureLabel, type LoopxGoal } from '../loopx/status';
 import { Composer } from './Composer';
 import { SendCancelled } from '../drafts';
@@ -12,8 +12,8 @@ import { AgentMark, IconCheck } from './icons';
 import { GoalPermissionPicker } from './LoopxGoal';
 import { MemberModel, offeredAgents, imagesBlocked } from './Pickers';
 
-export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities, modelsByAgent, onNeedModels, directoryError, onCreated, onClose }: {
-  api: Pick<Api, 'thread'> & Partial<Pick<Api, 'host' | 'uploadVideo' | 'startTurn'>>;
+export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities, modelsByAgent, onNeedModels, directoryError, onWorkdirAdded, onCreated, onClose }: {
+  api: Pick<Api, 'thread'> & Partial<Pick<Api, 'host' | 'demo' | 'uploadVideo' | 'startTurn' | 'addWorkdir'>>;
   modelsByAgent?: Record<string, ModelOption[]>;
   onNeedModels?: (agent: string, refresh?: boolean) => void;
   token?: string;
@@ -22,6 +22,7 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
   recent: Thread | null;
   agents: AgentInfo[];
   capabilities: GoalAgentCapability[];
+  onWorkdirAdded?: (config: WorkdirsConfig) => void;
   onCreated: (thread: Thread, joined: JoinGoalResult) => void;
   onClose: () => void;
 }) {
@@ -37,14 +38,49 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
   const { busy, receipt, open } = useGoalJoin(api, token, goalId, !!directoryError);
   const release = usePageDraft(false, busy);
   const [error, setError] = useState('');
+  const [submitBlockedWorkspace, setSubmitBlockedWorkspace] = useState<string | null>(null);
+  const [allowingWorkspace, setAllowingWorkspace] = useState(false);
+  const allowOpRef = useRef<object | null>(null);
   const [submitted, setSubmitted] = useState<{ label: string; capability?: GoalAgentCapability }>();
   const options = useGoalCapabilities(token, api.host ?? null, goalId);
+  useEffect(() => {
+    allowOpRef.current = null;
+    setAllowingWorkspace(false);
+    setSubmitBlockedWorkspace(null);
+    return () => { allowOpRef.current = null; };
+  }, [api, token, goalId]);
+  useEffect(() => {
+    if (options.workspace && !options.workspaceNotAllowed) setSubmitBlockedWorkspace(null);
+  }, [options.workspace, options.workspaceNotAllowed]);
+  const blockedWorkspace = !receipt && !directoryError ? (options.workspaceNotAllowed ?? submitBlockedWorkspace ?? undefined) : undefined;
+  const canAllowWorkspace = Boolean(api.addWorkdir) && !api.demo;
+  const allowBlockedWorkspace = async (dir: string) => {
+    if (!canAllowWorkspace || !api.addWorkdir || allowOpRef.current) return;
+    const op = {};
+    allowOpRef.current = op;
+    setAllowingWorkspace(true);
+    setError('');
+    try {
+      const updated = await api.addWorkdir(dir);
+      if (allowOpRef.current !== op) return;
+      onWorkdirAdded?.(updated);
+      setSubmitBlockedWorkspace(null);
+      options.retry();
+    } catch (cause) {
+      if (allowOpRef.current === op) setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (allowOpRef.current === op) {
+        allowOpRef.current = null;
+        setAllowingWorkspace(false);
+      }
+    }
+  };
   const capability = options.agents.find(cap => cap.agent === agent?.id && cap.available);
   const requested = access ?? capability?.permissions.find(p => p.isDefault)?.id;
   const allowed = capability?.permissions.some(p => p.id === requested && p.available);
   const workspace = receipt ? receipt.workspace : options.workspace ?? (recent?.loopx?.workspace || recent?.cwd);
   const permission = receipt?.permission;
-  const canSubmit = !busy && !directoryError && (!!receipt || (!!agent && !options.failed && !options.pending
+  const canSubmit = !busy && !allowingWorkspace && !blockedWorkspace && !directoryError && (!!receipt || (!!agent && !options.failed && !options.pending
     && (!options.workspace || allowed)));
   const action = receipt
     ? busy ? 'loopx.newChat.opening' : 'loopx.newChat.retryOpen'
@@ -71,7 +107,14 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
       } : undefined);
       if (!opened) throw new SendCancelled();
     } catch (cause) {
-      if (!(cause instanceof SendCancelled)) setError(cause instanceof Error ? cause.message : String(cause));
+      if (!(cause instanceof SendCancelled)) {
+        if (cause instanceof LoopxError && cause.code === 'workspace_not_allowed' && cause.workspace) {
+          setSubmitBlockedWorkspace(cause.workspace);
+          setError('');
+        } else {
+          setError(cause instanceof Error ? cause.message : String(cause));
+        }
+      }
       throw cause;
     }
   };
@@ -110,8 +153,23 @@ export function GoalChatCanvas({ api, token, goal, recent, agents, capabilities,
     </fieldset>}
     {!receipt && agent && !directoryError && <>
       {options.pending && <span role="status">{t('common.loading')}</span>}
-      {options.failed && <p className="goal-failure" role="alert">{t('loopx.goal.stateUnavailable')}{' '}
+      {options.failed && !blockedWorkspace && <p className="goal-failure" role="alert">{t('loopx.goal.stateUnavailable')}{' '}
         <button type="button" className="ghost" onClick={options.retry}>{t('common.retry')}</button>
+      </p>}
+      {blockedWorkspace && <p className="goal-failure" role="alert">
+        <span>{t('loopx.overview.workspaceNotAllowed', blockedWorkspace)}</span>{' '}
+        {canAllowWorkspace && (
+          <button
+            type="button"
+            className="ghost"
+            data-testid="goal-chat-allow-workdir"
+            disabled={allowingWorkspace}
+            aria-busy={allowingWorkspace}
+            onClick={() => void allowBlockedWorkspace(blockedWorkspace)}
+          >
+            {t(allowingWorkspace ? 'loopx.overview.allowingWorkspace' : 'loopx.overview.allowWorkspaceAndContinue')}
+          </button>
+        )}
       </p>}
       {options.workspace && !allowed && <p role="alert">{t(requested === 'read_only'
         ? 'loopx.goal.perm.read_only.unavailable' : 'loopx.newChat.agentChanged')}</p>}

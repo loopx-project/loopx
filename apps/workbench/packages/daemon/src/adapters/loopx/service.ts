@@ -1353,7 +1353,7 @@ export class LoopxService implements LoopxHooks {
       throw new HttpError(409, `这个 Goal 的工作目录不存在：${root}`, { code: 'goal_root_unknown' });
     }
     if (!isWithinWorkdirs(workspace, this.deps.dirs.all())) {
-      throw new HttpError(400, 'Goal 的工作目录不在允许的目录内', { code: 'workspace_not_allowed' });
+      throw new HttpError(400, `Goal 的工作目录不在允许的目录内：${workspace}`, { code: 'workspace_not_allowed', workspace });
     }
     for (const dir of checkedCwds) {
       if (dir !== workspace) {

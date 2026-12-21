@@ -8,6 +8,7 @@ import { GoalDetails } from '../src/components/GoalDetails';
 import { registerHooks } from 'node:module';
 import { t } from '../src/i18n';
 import { joinGoalConversation } from '../src/loopx/join';
+import { LoopxError } from '../src/loopx/launch';
 import { RenameGoalDialog } from '../src/components/RenameGoalDialog';
 import { useGoalDialogs, useLoopxStatus } from '../src/loopx/use-status';
 import type { LoopxGoal, LoopxStatus } from '../src/loopx/status';
@@ -607,4 +608,90 @@ test('a media draft sends only after reading the correct joined thread and does 
   assert.equal(posts.length, 1);
   assert.deepEqual(sends, [{ id: 'media', text: 'caption', images: [{ data: 'AA==', mimeType: 'image/png' }] }]);
   assert.deepEqual(opened, ['media']);
+});
+
+test('joinGoalConversation preserves workspace_not_allowed code and concrete workspace path on LoopxError', async context => {
+  context.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: 'Goal 的工作目录不在允许的目录内：/outside/goal-repo', code: 'workspace_not_allowed', workspace: '/outside/goal-repo' },
+    { status: 400 },
+  ));
+  await assert.rejects(
+    joinGoalConversation('owner', { goalId: 'g', agent: 'codex' }),
+    (err: unknown) => err instanceof LoopxError
+      && err.status === 400
+      && err.code === 'workspace_not_allowed'
+      && err.workspace === '/outside/goal-repo',
+  );
+});
+
+test('GoalChatCanvas shows blocked workspace path and offers one-click allow folder recovery with failure unlock', async context => {
+  let allowed = false;
+  let capReads = 0;
+  const added: string[] = [];
+  let failAdd = true;
+  const permissions = ['read_only', 'workspace_auto'].map(id => ({ id, available: true, isDefault: id === 'workspace_auto' }));
+  context.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (!init?.method || init.method === 'GET') {
+      capReads++;
+      if (!allowed) {
+        return Response.json(
+          { error: 'Goal 的工作目录不在允许的目录内：/outside/goal-repo', code: 'workspace_not_allowed', workspace: '/outside/goal-repo' },
+          { status: 400 },
+        );
+      }
+      return Response.json({ joinGoalId: 'g', workspace: '/outside/goal-repo', agents: [{ ...capabilities[0], permissions }] });
+    }
+    return Response.json({ goalId: 'g', threadId: 't-allowed', workspace: '/outside/goal-repo' });
+  });
+  const api = {
+    thread: async () => recent,
+    addWorkdir: async (path: string) => {
+      added.push(path);
+      if (failAdd) {
+        failAdd = false;
+        throw new Error('workdir write denied');
+      }
+      allowed = true;
+      return { workdirs: [path], removable: [path] };
+    },
+  };
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(h(GoalChatCanvas, {
+      api, token: 'owner', goal, recent: null, agents, capabilities, onCreated() {}, onClose() {},
+    }));
+  });
+  context.after(() => act(() => ui.unmount()));
+
+  const textOf = (node: unknown): string => {
+    if (typeof node === 'string' || typeof node === 'number') return String(node);
+    if (Array.isArray(node)) return node.map(textOf).join('');
+    if (node && typeof node === 'object' && 'children' in node) return textOf((node as { children: unknown }).children);
+    return '';
+  };
+
+  // Shows the concrete blocked path and one-click allow button; submit stays disabled while blocked.
+  const alertText = ui.root.findAllByProps({ role: 'alert' }).map(textOf).join(' ');
+  assert.match(alertText, /\/outside\/goal-repo/);
+  assert.equal(ui.root.findByProps({ className: 'send-btn' }).props.disabled, true);
+  const allowBtn = ui.root.findByProps({ 'data-testid': 'goal-chat-allow-workdir' });
+  assert.equal(allowBtn.props.disabled, false);
+
+  // First click fails addWorkdir (and concurrent second click is ignored while in flight): releases lock and stays retryable.
+  await act(async () => {
+    const first = allowBtn.props.onClick();
+    const second = allowBtn.props.onClick();
+    await Promise.all([first, second]);
+  });
+  assert.deepEqual(added, ['/outside/goal-repo']);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'goal-chat-allow-workdir' }).props.disabled, false);
+  const afterFailText = ui.root.findAllByProps({ role: 'alert' }).map(textOf).join(' ');
+  assert.match(afterFailText, /workdir write denied/);
+
+  // Second click succeeds: adds workdir, reloads capabilities, clears block, and enables submission.
+  await act(async () => { await ui.root.findByProps({ 'data-testid': 'goal-chat-allow-workdir' }).props.onClick(); });
+  assert.deepEqual(added, ['/outside/goal-repo', '/outside/goal-repo']);
+  assert.ok(capReads >= 2);
+  assert.equal(ui.root.findAllByProps({ 'data-testid': 'goal-chat-allow-workdir' }).length, 0);
+  assert.equal(ui.root.findByProps({ className: 'send-btn' }).props.disabled, false);
 });
