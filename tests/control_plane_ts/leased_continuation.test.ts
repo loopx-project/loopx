@@ -67,6 +67,94 @@ async function patch(store: AuthorityStore, todoId: string, extra: JsonObject) {
 }
 
 for (const provider of ["file", "sqlite"] as const) {
+  test(`${provider}: a required file gates prepare before it can replace the selected note`, async t => {
+    const f = await fixture(t, provider);
+    const original = "Keep the first attempt for review.";
+    await patch(f.store, f.base.todo_id, {note: original});
+    const before = await loaded(f.store);
+    const request = {...f.prepare, expected_provider_revision: before.provider_revision, artifacts: ["report.md"],
+      context: {work_summary: original, approaches_tried: [
+        {approach: "First export", outcome: "failed", reason: "Input changed"}]}};
+    const missing = await executeTodoContinuation(f.store, request);
+    assert.equal(missing.ok, false);
+    assert.equal(missing.reason_code, "continuation_not_ready");
+    const absent = await executeTodoContinuation(f.store, {...request, workspace: join(f.root, "absent"), artifacts: []});
+    assert.equal(absent.reason_code, "continuation_not_ready");
+    const unproven = await executeTodoContinuation(f.store, {...request, lease_proof: null});
+    assert.equal(unproven.reason_code, "lease_fence_required");
+    assert.equal((await f.store.readReceipt(request.operation_id)).status, "missing");
+    assert.deepEqual(await loaded(f.store), before);
+    await writeFile(join(f.root, "report.md"), "ready");
+    assert.equal((await executeTodoContinuation(f.store, request)).ok, true);
+    const committed = await loaded(f.store);
+    await rm(join(f.root, "report.md"));
+    assert.equal((await executeTodoContinuation(f.store, request)).ok, false);
+    assert.deepEqual(await loaded(f.store), committed);
+    assert.equal((await f.store.readReceipt(request.operation_id)).status, "found");
+    await writeFile(join(f.root, "report.md"), "ready");
+    assert.equal(((await executeTodoContinuation(f.store, request)).result as JsonObject).status, "replayed");
+    assert.equal((await f.transfer()).status, "applied");
+    const inspection = await f.inspect();
+    assert.equal((inspection.digest as JsonObject).work_summary, original);
+    assert.equal((inspection.preview as JsonObject).failed_attempt_count, 1);
+    assert.ok(!JSON.stringify(inspection.preview).includes(original));
+    const adopt = {...await f.adopt(), artifacts: request.artifacts};
+    assert.equal((await executeTodoContinuation(f.store, adopt)).ok, true);
+    const after = await loaded(f.store);
+    for (const key of ["todos", "leases"]) {
+      const others = (head: JsonObject) => (head[key] as JsonObject[]).filter(row => row.todo_id !== f.base.todo_id);
+      assert.deepEqual(others(after.head), others(before.head));
+    }
+  });
+
+  for (const change of ["requirements", "lease"]) test(`${provider}: a change to ${change} invalidates preparation despite unchanged note`, async t => {
+    const f = await fixture(t, provider);
+    const commit = f.store.commitAuthority.bind(f.store);
+    f.store.commitAuthority = async request => {
+      f.store.commitAuthority = commit;
+      const result = await commit(request);
+      if (change === "requirements") await patch(f.store, f.base.todo_id, {text: "Review the revised deliverable"});
+      else {
+        const released = await executeCanonicalTaskLeaseLifecycle(f.store, {operation: "release", goal_id: f.base.goal_id,
+          todo_id: f.base.todo_id, owner: f.base.agent_id, idempotency_key: f.sourceProof.idempotency_key,
+          expected_version: f.sourceProof.expected_version, ttl_seconds: null,
+          registered_agents: f.base.registered_agents, now: new Date()});
+        assert.equal(released.status, "applied");
+      }
+      return result;
+    };
+    const raced = await executeTodoContinuation(f.store, f.prepare);
+    const after = await loaded(f.store);
+    assert.equal(raced.ok, false);
+    assert.equal(raced.note_readback_verified, false);
+    assert.equal(raced.provider_revision, after.provider_revision);
+    assert.notEqual((raced.result as JsonObject).provider_revision, raced.provider_revision);
+    assert.equal(raced.reason_code, "continuation_not_ready");
+    assert.equal((raced.result as JsonObject).status, "applied");
+    assert.equal((await f.inspect()).note_state, change === "requirements" ? "stale" : "current");
+    assert.equal((await executeTodoContinuation(f.store, f.prepare)).ok, false);
+    assert.deepEqual(await loaded(f.store), after);
+  });
+
+  test(`${provider}: only an explicit action can adopt after preparation`, async t => {
+    const f = await fixture(t, provider);
+    const first = await executeTodoContinuation(f.store, f.prepare);
+    assert.equal(first.ok, true);
+    const adopt = {...f.base, action: "adopt", session_id: "second-session", operation_id: "accept", lease_proof: f.sourceProof,
+      expected_provider_revision: first.provider_revision};
+    for (const action of [["inspect"], ["prepare"], ["adopt"]]) {
+      await assert.rejects(executeTodoContinuation(f.store, {...adopt, action}), /invalid continuation action/);
+    }
+    assert.equal((await f.store.readReceipt(adopt.operation_id)).status, "missing");
+    assert.equal((await executeTodoContinuation(f.store, adopt)).ok, true);
+    // A checkpoint restore retries both operations after losing the adopt response.
+    const replay = await executeTodoContinuation(f.store, f.prepare);
+    assert.equal(replay.ok, true);
+    assert.notEqual(replay.provider_revision, first.provider_revision);
+    assert.equal((replay.result as JsonObject).provider_revision, first.provider_revision);
+    assert.equal(((await executeTodoContinuation(f.store, adopt)).adoption as JsonObject).status, "replayed");
+  });
+
   test(`${provider}: inspection distinguishes owner proof, context, environment and source session`, async t => {
     const f = await fixture(t, provider);
     const source = {...f.base, action: "inspect"};
@@ -299,6 +387,13 @@ for (const provider of ["file", "sqlite"] as const) test(`${provider}: public CL
     const failure = error as Error & {code: number; stdout: string};
     assert.equal(failure.code, 1);
     assert.equal(JSON.parse(failure.stdout).ok, false);
+    return true;
+  });
+  assert.deepEqual(await loaded(f.store), beforePrepare);
+  await assert.rejects(handoff("prepare", "agent-a", "source", [...prepareArgs, "--artifact", "absent.md"]), error => {
+    const result = JSON.parse((error as Error & {stdout: string}).stdout);
+    assert.equal(result.reason_code, "continuation_not_ready");
+    assert.equal(result.ok, false);
     return true;
   });
   assert.deepEqual(await loaded(f.store), beforePrepare);
