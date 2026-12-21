@@ -540,3 +540,60 @@ test("recent progress reserves a cross-priority choice only within a complete ex
     assert.equal(choice([other("unavailable", fields), ...siblings]), "first");
   }
 });
+
+test("non-preemptive private monitors do not block urgent polls, overdue catch-up, auxiliary head or sibling choice", () => {
+  const now = 2_000_000;
+  const work = row("work", {claim: "agent-a", priority: 1, due_at: null, expires_at: null});
+  const sibling = row("sibling", {claim: "agent-a", priority: 2, index: 2, due_at: null, expires_at: null});
+  const mon = (id: string, priority: number, dueAt: number, extraPayload: JsonObject = {}, extraRow: JsonObject = {}) =>
+    row(id, {
+      claim: "agent-a", task_class: "continuous_monitor", priority, due: true, due_at: dueAt, expires_at: null,
+      payload: {todo_id: id, priority: `P${priority}`, ...extraPayload}, ...extraRow,
+    });
+  const history = {previous_delivery_todo_id: "work", delivered_at: "1970-01-20T00:00:00Z", checks: []};
+
+  for (const boundary of [
+    {action_kind: "private_material"},
+    {action_kind: "local_department_doc"},
+    {result_hash: "private_boundary_no_authorized_read"},
+  ]) {
+    const restrictedP0 = mon("restricted_p0", 0, 100, boundary, {index: 3});
+    const overdueP2 = mon("overdue_p2", 2, 200, {action_kind: "monitor"}, {index: 4});
+    const catchUp = projectQuotaSelection(request([work, sibling, restrictedP0, overdueP2], {monitor_history: history}), now);
+    assert.deepEqual((catchUp.claim_visibility as JsonObject).overdue_monitor_turn, {
+      todo_id: "overdue_p2", after_todo_id: "work",
+    });
+    assert.equal(ids((catchUp.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "overdue_p2");
+    assert.equal(ids((catchUp.lanes as JsonObject).monitor_due_items)[0], "overdue_p2");
+
+    // Without prior delivery, restricted P0 must neither block sibling choice nor hide auxiliary public/watch heads.
+    const fresh = projectQuotaSelection(request([work, sibling, restrictedP0, overdueP2],
+      {progress_todo_ids: ["work", "work", "work"]}), now);
+    assert.equal(((fresh.claim_visibility as JsonObject).advancement_choice as JsonObject)?.todo_id, "sibling");
+    assert.equal(ids((fresh.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "overdue_p2");
+    assert.equal(ids((fresh.lanes as JsonObject).monitor_due_items)[0], "overdue_p2");
+
+    const watchP1 = mon("watch_p1", 1, 150, {}, {watch_only: true, index: 5});
+    const withWatch = projectQuotaSelection(request([work, restrictedP0, watchP1, overdueP2]), now);
+    assert.equal(ids((withWatch.lanes as JsonObject).monitor_due_items)[0], "watch_p1");
+    assert.equal(ids((withWatch.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "overdue_p2");
+
+    // Executable urgent P0 still preempts ahead of overdue P2 and suppresses sibling choice.
+    const urgentP0 = mon("urgent_p0", 0, 180, {action_kind: "monitor"}, {index: 6});
+    const urgent = projectQuotaSelection(request([work, sibling, restrictedP0, urgentP0, overdueP2],
+      {monitor_history: history, progress_todo_ids: ["work", "work", "work"]}), now);
+    assert.equal((urgent.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+    assert.equal((urgent.claim_visibility as JsonObject).advancement_choice, undefined);
+    assert.equal(ids((urgent.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "urgent_p0");
+    assert.equal(ids((urgent.lanes as JsonObject).monitor_due_items)[0], "urgent_p0");
+
+    // Leading claimed group cannot cross into unclaimed bucket to borrow catch-up work.
+    const unclaimedP2 = mon("unclaimed_p2", 2, 200, {action_kind: "monitor"}, {claim: null, raw_claimed: false, index: 7});
+    const crossBucket = projectQuotaSelection(request([work, restrictedP0, unclaimedP2], {monitor_history: history}), now);
+    assert.equal((crossBucket.claim_visibility as JsonObject).overdue_monitor_turn, undefined);
+
+    // Monitor-only schedules keep their raw admitted order untouched.
+    const monitorOnly = projectQuotaSelection(request([restrictedP0, overdueP2]), now);
+    assert.equal(ids((monitorOnly.lanes as JsonObject).monitor_due_items)[0], "restricted_p0");
+  }
+});
