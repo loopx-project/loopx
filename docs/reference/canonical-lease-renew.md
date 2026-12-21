@@ -444,6 +444,46 @@ wrong proof never becomes successful cleanup. Acquire/renew/transfer reject arch
 Todos and safe-integer generation exhaustion before writing. The generation
 check also protects the legacy path; release at that generation remains legal.
 
+### Review an ordinary note before preparing a handoff
+
+As the current owner, run `handoff inspect --draft` for one task. The draft
+contains local note text. Keep it private. Inspect does not write or acquire
+execution. For a hard lease, use the current proof in its original worktree.
+If execution has ended, obtain a new authorized execution first. Review again
+with that proof. Never borrow a running session's lease.
+
+```bash
+task=(--goal-id example-goal --todo-id todo_work --agent-id agent-a --session-id source
+      --workspace . --task-lease-idempotency-key "$key" --task-lease-expected-version "$version")
+loopx --registry registry.json handoff inspect --format json "${task[@]}" --draft
+# Set revision and draft_id from provider_revision and draft.id after reviewing draft.context.
+loopx --registry registry.json handoff prepare --format json "${task[@]}" \
+  --draft-id "$draft_id" --expected-revision "$revision" --operation-id prepare-report
+```
+
+To include attempts, next steps or files, supply the same `--from-context`
+JSON file on both calls. The plain note becomes `work_summary` verbatim.
+For a missing note, supply that field explicitly. Conflicting summaries,
+whitespace-only or oversized notes (over 2,000 UTF-16 units), and records
+starting with an opening brace require manual review. Omitting attempts
+keeps the failure count unknown. An explicit empty list reports zero.
+Recorded created or edited outputs must be present at both checks.
+File checks establish availability only. The draft ID is a comparison
+value and grants no authority.
+
+Cancel by discarding the draft. Retry a lost response with the identical
+request while still authorized. For a changed revision or execution, inspect
+again. Verify the saved note before releasing execution. Review the new
+revision separately before transfer. Ordinary `prepare` without a draft ID
+keeps its explicit replacement behavior.
+
+原负责人先用 `handoff inspect --draft` 私下核对一项任务的原文、失败记录、
+下一步和产物。草稿只读，取消时直接丢弃。普通备注逐字保留，缺失时需明确提供
+`work_summary`。空白、超长、以左花括号开头或与输入冲突的备注需人工复核。
+两步使用同一份补充文件，未提供尝试记录时失败次数未知。确认准备只保存记录。
+硬租约已释放时须另获执行权并重新预览。保存后查验，转交前另行复核和确认。
+省略草稿编号的原有准备命令仍可替换备注。
+
 ### Transfer one prepared task between turns
 
 A managed Turn can release execution while leaving an open Todo assigned.

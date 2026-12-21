@@ -32,6 +32,7 @@ export interface CoordinationTodoUpdateInput {
   readonly operation_id: string;
   readonly expected_provider_revision?: string;
   readonly expected_registry_sha256?: string;
+  readonly continuation_draft_id?: string;
   readonly active_goal_registry_path?: string;
   readonly lifecycle_grants?: readonly JsonObject[];
   readonly authority_reason?: string | null;
