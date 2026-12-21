@@ -22,6 +22,7 @@ async function setup(ctx: TestContext, profile = 'restricted', scope = 'manager'
     profile, observed: '', supported: true as boolean | undefined, oar: false, selected: false,
     revision: 'a', plan: 'plan', transaction: 'receipt', readable: true, opens: 0,
     writes: [] as Record<string, unknown>[], previews: [] as Record<string, unknown>[],
+    active: false, uploads: [] as { name: string; signal: AbortSignal }[], turns: 0,
     preview: undefined as ((signal: AbortSignal) => Promise<Response>) | undefined,
   };
   const old = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -34,6 +35,14 @@ async function setup(ctx: TestContext, profile = 'restricted', scope = 'manager'
   });
   ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
     const path = new URL(url, 'http://localhost').pathname.split('/').pop();
+    if (path === 'events') return new Response(new ReadableStream());
+    if (path === 'uploads') {
+      const name = (init!.body as File).name;
+      state.uploads.push({ name, signal: init!.signal! });
+      if (name === 'refused.txt') return new Response('', { status: 403 });
+      return new Promise<Response>(resolve => init!.signal!.addEventListener('abort', () => resolve(json({}))));
+    }
+    if (path === 'turns') { state.turns++; return new Response('', { status: 409 }); }
     const body = JSON.parse(String(init?.body ?? '{}'));
     const session = { session_id: 'chat', channel_id: goal ? 'goal.g' : scope, goal_id: goal ? 'g' : 'loopx-manager',
       agent_id: 'example', manager_runtime: { status: 'ready', runtime_profile: state.observed || state.profile } };
@@ -41,7 +50,7 @@ async function setup(ctx: TestContext, profile = 'restricted', scope = 'manager'
       state.opens++;
       return json({ session_id: 'chat', session, ...(goal && { context_kind: 'goal', goal_id: 'g' }) });
     }
-    if (path === 'chat') return json({ session, messages: [] });
+    if (path === 'chat') return json({ session, messages: [], active_turn: state.active ? { turn_id: 'live' } : null });
     if (path === 'app-steward') return json({ ok: true, binding_id: state.selected ? 'external' : null, session_id: null });
     if (path === 'machine-configuration') return json({ revision: 'a' });
     if (path === 'capabilities') return json(state.readable ? {
@@ -137,6 +146,72 @@ for (const fault of ['binding', 'revision', 'plan', 'transaction', 'capabilities
     assert.ok(find(trigger).props.title.includes(t('loopx.permissionShield.trusted')));
   });
 }
+
+for (const observed of ['trusted_owner', 'unknown', 'restricted']) {
+  test('a stale or missing session profile blocks submit until a verified reopen from ' + observed, async ctx => {
+    const upgrade = observed === 'restricted';
+    const { state, ui, find, click, tier } = await setup(ctx, upgrade ? 'restricted' : 'trusted_owner');
+    await click(trigger);
+    state.observed = observed;
+    await click(tier(upgrade ? 'trusted_owner' : 'restricted'));
+    if (upgrade) await click({ className: 'primary' });
+    const submit = () => act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+    await submit();
+    assert.equal(state.turns, 0);
+    // Empty history hides the message list. Recovery must remain available in the composer.
+    const form = ui.root.findByType('form');
+    assert.equal(form.findByProps({ role: 'alert' }).children.join(''), t('loopx.permissionShield.mismatch'));
+    assert.ok(find({ type: 'submit' }).props.disabled);
+    const retry = () => click({ children: t('loopx.permissionShield.reopen') });
+    await retry();
+    assert.ok(find({ type: 'submit' }).props.disabled);
+    state.observed = '';
+    await retry();
+    assert.equal(state.writes.length, 1);
+    assert.equal(ui.root.findByType('textarea').props.value, 'retain');
+    assert.ok(!find({ type: 'submit' }).props.disabled);
+    await submit();
+    assert.equal(state.turns, 1);
+  });
+}
+
+test('an active turn on a stale session keeps Stop and the warning without accepting a follow-up', async ctx => {
+  const { state, ui, find, click, tier } = await setup(ctx, 'trusted_owner');
+  await click(trigger);
+  state.observed = 'trusted_owner';
+  state.active = true;
+  await click(tier('restricted'));
+  assert.ok(!find({ className: 'send-btn stop' }).props.disabled);
+  assert.ok(find({ children: t('loopx.permissionShield.reopen') }).props.disabled);
+  assert.equal(ui.root.findAllByProps({ type: 'submit' }).length, 0);
+  assert.equal(find({ role: 'alert' }).children.join(''), t('loopx.permissionShield.mismatch'));
+  await act(async () => { ui.root.findByType('form').props.onSubmit({ preventDefault() {} }); await tick(); });
+  assert.equal(state.turns, 0);
+});
+
+test('a permission reopen resumes interrupted files only after verification and keeps rejected files manual', async ctx => {
+  const { state, ui, find, click, tier } = await setup(ctx, 'trusted_owner');
+  const add = (...names: string[]) => act(async () => {
+    const input = ui.root.findAllByProps({ type: 'file' }).find(node => !node.props.accept)!;
+    input.props.onChange({ target: { files: names.map(name => new File(['test'], name)), value: '' } });
+    await tick();
+  });
+  const names = () => state.uploads.map(row => row.name);
+  await add('waiting.txt', 'refused.txt');
+  await click(trigger);
+  state.observed = 'trusted_owner';
+  await click(tier('restricted'));
+  assert.ok(state.uploads[0]!.signal.aborted);
+  await add('new.txt');
+  assert.deepEqual(names(), ['waiting.txt', 'refused.txt']);
+  assert.ok(find({ className: 'steward-file-retry' }).props.disabled);
+  state.observed = '';
+  await click({ children: t('loopx.permissionShield.reopen') });
+  assert.deepEqual(names(), ['waiting.txt', 'refused.txt', 'waiting.txt', 'new.txt']);
+  await click({ className: 'steward-file-retry' });
+  assert.equal(names().at(-1), 'refused.txt');
+  assert.equal(state.writes.length, 1);
+});
 
 test('changing identity during preview cancels before apply and releases the composer', async ctx => {
   const { ui, state, find, click, tier, render } = await setup(ctx, 'trusted_owner');

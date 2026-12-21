@@ -291,7 +291,6 @@ export function StewardConversation({
   const [menuOpen, setMenuOpen] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const { images, uploads, addImages, bind } = files;
-  const addUploadFiles = (items: File[]) => files.addFiles(items, sessionRef.current);
   const [resolvingUploads, setResolvingUploads] = useState(false);
   const imagePickerRef = useRef<HTMLInputElement | null>(null);
   const filePickerRef = useRef<HTMLInputElement | null>(null);
@@ -387,7 +386,7 @@ export function StewardConversation({
   const [modelSaving, setModelSaving] = useState(false);
   const [modelSettings, setModelSettings] = useState<ManagerSessionSnapshot['modelSettings']>();
   const pendingModel = useRef<StewardModelChoice>();
-  const pendingProfile = useRef<StewardRuntimeProfile>();
+  const [expectedProfile, setExpectedProfile] = useState<StewardRuntimeProfile>();
   const [profileSaving, setProfileSaving] = useState(false);
   const reopenRequested = useRef(false);
   const turnBusy = modelSaving || sessionOpening || turn?.state === 'sending' || turn?.state === 'streaming' || turn?.state === 'stopping';
@@ -399,15 +398,19 @@ export function StewardConversation({
   const [queuePage, setQueuePage] = useState<{
     sessionId: string; active: string; rows: Awaited<ReturnType<typeof readManagerQueue>> | null;
   }>();
-  const busy = profileSaving || turnBusy || followUpSending;
-  const canQueue = turn?.state === 'streaming' && !modelSaving && !profileSaving && !sessionOpening;
+  // A mismatched session is still observable (including Stop), but cannot receive drafts.
+  const writableSession = expectedProfile ? null : sessionId;
+  const addUploadFiles = (items: File[]) => files.addFiles(items, writableSession);
+  const switchingBlocked = profileSaving || turnBusy || followUpSending;
+  const busy = !!expectedProfile || switchingBlocked;
+  const canQueue = turn?.state === 'streaming' && !expectedProfile && !modelSaving && !profileSaving && !sessionOpening;
   const inputDisabled = profileSaving || modelSaving || sessionOpening || turn?.state === 'sending' || messages === null;
   const stoppable = turn?.state === 'streaming' || turn?.state === 'stopping';
   const activeId = stoppable ? turn?.turnId : undefined;
   const [steerTurn, setSteerTurn] = useState<string>();
   const [steered, setSteered] = useState<string>();
   const pending = unconfirmedPost.current;
-  const retryPost = !followUpSending && pending && pending.sessionId === sessionId && !uploads.length
+  const retryPost = !followUpSending && pending && pending.sessionId === writableSession && !uploads.length
     && pending.message === messageBody(draft, notes) && pending.attachmentKey === attachmentIds(images, []) ? pending : null;
   const retryTarget = retryPost?.steerTarget;
   const canSteer = Boolean(activeId && canQueue && !retryPost && !uploads.length && modelSettings?.steering
@@ -482,7 +485,7 @@ export function StewardConversation({
     updateNotes(notesRef.current.filter(item => item.id !== id));
   }, [updateNotes]);
 
-  useLayoutEffect(() => bind(sessionId), [bind, sessionId]);
+  useLayoutEffect(() => bind(writableSession), [bind, writableSession]);
 
   useEffect(() => () => onNotesChangeRef.current?.([]), []);
 
@@ -521,12 +524,8 @@ export function StewardConversation({
     const requested = pendingModel.current;
     pendingModel.current = undefined;
     reopenRequested.current = false;
-    const expected = pendingProfile.current;
-    pendingProfile.current = undefined;
-    if (expected && opened.modelSettings?.runtimeProfile !== expected) {
-      setError(t('loopx.permissionShield.mismatch'));
-      return false;
-    }
+    if (expectedProfile && opened.modelSettings?.runtimeProfile !== expectedProfile) return false;
+    setExpectedProfile(undefined);
     const actual = opened.modelSettings?.observed;
     if (requested && actual && ((actual.endpoint && requested.endpoint !== actual.endpoint)
         || (actual.model && requested.model !== actual.model)
@@ -621,7 +620,7 @@ export function StewardConversation({
   };
 
   const reopenSession = (expected?: StewardRuntimeProfile) => {
-    pendingProfile.current = expected;
+    setExpectedProfile(expected);
     clearSession();
     reopenRequested.current = true;
     setMessages(null);
@@ -651,7 +650,7 @@ export function StewardConversation({
       sessionOwner.current = token;
       clearSession();
       pendingModel.current = undefined;
-      pendingProfile.current = undefined;
+      setExpectedProfile(undefined);
       reopenRequested.current = false;
       selectedAgentRef.current = undefined;
       autoRecoveredRef.current = false;
@@ -1260,7 +1259,7 @@ export function StewardConversation({
 
   /** Goal-reader entry does not create a chat session until the person actually sends. */
   const send = async (text: string, includeAttachments = false, alternate = false) => {
-    if (followUpPost.current || resolvingUploads || (includeAttachments && files.blocked)) return;
+    if (expectedProfile || followUpPost.current || resolvingUploads || (includeAttachments && files.blocked)) return;
     const preparedAttachments = includeAttachments ? files.snapshot() : undefined;
     const hasAttachments = Boolean(preparedAttachments?.images.length || preparedAttachments?.uploads.length);
     const active = turnRef.current;
@@ -1632,6 +1631,11 @@ export function StewardConversation({
           </div>
         ) : null}
         <form className="composer steward-composer" onSubmit={event => { event.preventDefault(); void send(draft, true); }}>
+          {expectedProfile && sessionId ? <div className="steward-chat-failure-actions">
+            <span role="alert">{t('loopx.permissionShield.mismatch')}</span>
+            <button type="button" className="ghost" disabled={switchingBlocked}
+              onClick={() => reopenSession(expectedProfile)}>{t('loopx.permissionShield.reopen')}</button>
+          </div> : null}
           <div className="composer-anchor" ref={composerAnchorRef}>
             <input ref={imagePickerRef} type="file" accept="image/*" multiple hidden
               onChange={event => {
@@ -1803,7 +1807,7 @@ export function StewardConversation({
                   ))}
                 </div>
               ) : null}
-              <AttachmentDraft files={files} session={sessionId} />
+              <AttachmentDraft files={files} session={writableSession} />
               <textarea
                 ref={textareaRef}
                 rows={1}
