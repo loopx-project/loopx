@@ -6,6 +6,7 @@ Receipts describe transport/consumption, never a second mutable work status.
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from typing import Any
 
 from . import _read, _root, evidence_goal_scope
@@ -26,6 +27,7 @@ from ...control_plane.collaboration.goal_instance_scope import (
     CollaborationLifecycleRejected,
     collaboration_goal_scope,
     decide_collaboration_lifecycle,
+    observe_collaboration_goal,
     scope_for_caller_goal_ref,
 )
 from ...control_plane.collaboration.links import read_linked_work
@@ -178,10 +180,19 @@ def query(
     source_store=None,
     request_id=None,
     agent_id=None,
+    related_todo_id=None,
     offset=0,
     limit=8,
 ):
     """External callers see only requests from their exact audience, never raw text."""
+    observation = nullcontext()
+    if related_todo_id is not None:
+        from ...control_plane.todos.contract import TODO_ID_PATTERN
+
+        if (owner_scope is not True or len(goal_ids) != 1 or not isinstance(related_todo_id, str)
+                or not TODO_ID_PATTERN.fullmatch(related_todo_id)):
+            raise ValueError("Task lookup requires owner access, one Goal and one valid Todo id")
+        observation = observe_collaboration_goal(registry_path, goal_id=next(iter(goal_ids)), agents=())
     if request_id is not None and not BARE_SHA256_PATTERN.fullmatch(request_id):
         raise ValueError("invalid context request id")
     if not owner_scope and not channel_id:
@@ -248,7 +259,7 @@ def query(
 
     matched_rows: list[tuple[int, dict[str, Any]]] = []
     lifecycle_cache: _LifecycleDecisionCache = {}
-    with effect_runtime_request_scope():
+    with effect_runtime_request_scope(), observation as current:
         # Hold each Goal's lifetime fence once per matched Goal and reuse pure
         # history_inspect decisions so lock-hold time stays bounded to O(unique refs).
         for gid, group_rows in candidates_by_goal.items():
@@ -264,6 +275,20 @@ def query(
         )
         projected, todos_cache = [], {}
         core_read_goals = set(evidence_goal_scope(root, channel_id, registry_path=registry_path) or []) if not owner_scope else set()
+        if current is not None:
+            # Only send identities to the bounded link reader. The full receipt
+            # and Core work projections below still run for just one page.
+            selected = []
+            for start in range(0, len(rows), 128):
+                batch = rows[start:start + 128]
+                links = read_inbox_transaction(root, {
+                    "operation": "receipt_states", "goal_id": current.goal_id, "related_todo_id": related_todo_id,
+                    "rows": [{k: row[k] for k in ("request_id", "goal_id", "agent_id", "goal_ref") if k in row}
+                             for row in batch],
+                }, scope=current)
+                unreadable += links["unreadable"]
+                selected.extend(row for row, matches in zip(batch, links["matches"], strict=True) if matches)
+            rows = selected
         page = rows[offset : offset + limit]
         # One bounded read supplies the current revision, result deliveries and
         # agenda to every surface. Joining separate snapshots mixes revisions.
@@ -278,6 +303,10 @@ def query(
             decision, decision_error = _receipt(root, "decisions", row)
             work = read_linked_work(root, registry_path, row, todos_cache,
                                     include_core_details=owner_scope or row["goal_id"] in core_read_goals)
+            if related_todo_id is not None and not any(
+                todo["todo_id"] == related_todo_id for todo in work["linked_todos"]
+            ):
+                raise ValueError("Task links changed during the read. Retry the lookup.")
             warnings = [x for x in (read_error, decision_error) if x] + work["warnings"]
             item = {
                 key: row[key]
@@ -346,6 +375,7 @@ def query(
         "observed_at": _now(),
         "rows": projected,
         "matched": len(rows),
+        **({"related_todo_id": related_todo_id} if related_todo_id is not None else {}),
         "coverage": {
             "scan_complete": len(paths) <= 2000,
             "legacy_audience_scan_complete": owner_scope or len(ingress_paths) <= 2000,
@@ -355,6 +385,8 @@ def query(
             "Missing historical timestamps remain unknown; file mtime is not an event time.",
             "Read receipt proves CLI provision, not model comprehension.",
             "Adoption and linked Todo completion do not establish the overall request outcome.",
+            *(["Links apply to requests. A requester decision applies to a result, not to each linked Todo."]
+              if related_todo_id is not None else []),
         ],
     }
 

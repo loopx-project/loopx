@@ -1156,6 +1156,21 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
   if (operation === "receipt_states") {
     if (!Array.isArray(params.rows) || params.rows.length > 128) fail("bounded inbox requests are required");
     const rows = params.rows.map(row => requireJsonObject(row, "inbox request"));
+    if (params.related_todo_id !== undefined) {
+      const todo = requireNonEmptyString(params.related_todo_id, "related Todo");
+      if (!isCanonicalTodoId(todo)) fail("invalid related Todo");
+      // History may include an older Goal with the same id. Task links are
+      // interpreted only in the lifetime being inspected, before pagination.
+      let unreadable = 0;
+      const matches = rows.map(row => {
+        const source = inboxSource(root, {...params, agent_id: row.agent_id});
+        if (row.goal_id !== source.goal || !lifecycle(source, "inbox_observe", row)) return false;
+        const links = linksReceipt(root, row);
+        if (links.unavailable) unreadable++;
+        return Array.isArray(links.value.todo_ids) && links.value.todo_ids.includes(todo);
+      });
+      return {matches, unreadable};
+    }
     if (params.return_statuses_only === true) {
       return {return_items: rows.map(row => replyStatuses(root, row))};
     }

@@ -1442,6 +1442,15 @@ round uses a new operation id. Repeating an operation recovers the same request;
 changing its content or recipient is rejected. Peer replies use the conclusion
 phase for results, later updates and explicit blockers.
 
+To find the requests behind a Task, use `manager-inbox status` with
+`--goal-id`, the receiving `--agent-id` and one `--related-todo-id`. In a private
+owner conversation use `view=handoffs` with `goal_id` and `todo_id` to search
+across receivers. Explicit links in the current Goal are matched before paging.
+Check `related_todo_id` in the source readback before relying on the filter.
+Incomplete coverage or unreadable receipts leave missing matches unknown.
+Several requests can share a Task, and one request can link several Tasks,
+even after a result was returned. A decision applies only to that result.
+
 In owner-only `manager-inbox status` and `view=handoffs` reads, check each
 peer conclusion in `return_replies` for `requester_disposition`. The values
 `accepted` and `rejected` describe the requester's decision on that result.
