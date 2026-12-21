@@ -40,6 +40,72 @@ def _as_dict(value: object) -> Payload:
     return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
 
 
+_TODO_GROUP_LIST_KEYS = (
+    "items",
+    "active_next_action_items",
+    "active_next_action_executable_items",
+    "first_open_items",
+    "backlog_items",
+    "unclaimed_priority_open_items",
+    "claimed_open_items",
+    "claimed_advancement_open_items",
+    "claimed_monitor_open_items",
+    "monitor_open_items",
+    "current_agent_claimed_open_items",
+    "current_agent_claimed_advancement_items",
+    "current_agent_claimed_monitor_items",
+    "blocker_items",
+    "resume_blocked_items",
+    "monitor_blocked_resume_candidates",
+    "current_agent_monitor_blocked_resume_candidates",
+    "unclaimed_monitor_blocked_resume_candidates",
+    "executable_backlog_items",
+    "deferred_items",
+    "deferred_resume_candidates",
+)
+
+
+def _slice_todo_group(group: object) -> Payload:
+    if not isinstance(group, Mapping):
+        return {}
+    return {
+        key: group[key]
+        for key in _TODO_GROUP_LIST_KEYS
+        if key in group
+    }
+
+
+def _slice_attention_container(container: Mapping[str, object]) -> Payload:
+    out: Payload = {}
+    if "agent_lane_next_action" in container:
+        out["agent_lane_next_action"] = container["agent_lane_next_action"]
+    if isinstance(container.get("agent_todos"), Mapping):
+        out["agent_todos"] = _slice_todo_group(container["agent_todos"])
+    return out
+
+
+def _slice_attention_queue_items(raw_items: object) -> object:
+    if not isinstance(raw_items, list):
+        return raw_items
+    sliced_items: list[object] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            sliced_items.append(item)
+            continue
+        projected = _slice_attention_container(item)
+        if "goal_id" in item:
+            projected["goal_id"] = item["goal_id"]
+        if "todo_source" in item:
+            projected["todo_source"] = item["todo_source"]
+        raw_asset = item.get("project_asset")
+        if isinstance(raw_asset, Mapping):
+            projected_asset = _slice_attention_container(raw_asset)
+            if projected_asset:
+                projected["project_asset"] = projected_asset
+        sliced_items.append(projected)
+    return sliced_items
+
+
 def _status_projection_input(
     status_payload: PayloadView,
     *,
@@ -64,7 +130,9 @@ def _status_projection_input(
     if include_todos:
         queue = _as_dict(status_payload.get("attention_queue"))
         if "items" in queue:
-            sliced["attention_queue"] = {"items": queue.get("items")}
+            sliced["attention_queue"] = {
+                "items": _slice_attention_queue_items(queue.get("items"))
+            }
         todo_index = _as_dict(status_payload.get("todo_index"))
         if todo_index:
             sliced["todo_index"] = {

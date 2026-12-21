@@ -64,6 +64,13 @@ def long_todo_chain_successor_checkpoints(
     return result
 
 
+_LONG_TODO_CHAIN_SUMMARY_KEYS = (
+    "current_agent_claimed_open_count",
+    "unclaimed_open_count",
+    "advancement_frontier_revision_index",
+)
+
+
 def evaluate_long_todo_chain(
     *, agent_todo_summary: dict[str, Any] | None,
     agent_counts: dict[str, int], frontier_counts: dict[str, int],
@@ -71,9 +78,18 @@ def evaluate_long_todo_chain(
     latest_replan_ack: dict[str, Any] | None = None,
 ) -> tuple[LongTodoChainObservation | None, LongTodoChainAckDecision | None]:
     """One typed observation + checkpoint qualification, not two rule RPCs."""
+    projected_summary = (
+        {
+            key: agent_todo_summary[key]
+            for key in _LONG_TODO_CHAIN_SUMMARY_KEYS
+            if key in agent_todo_summary
+        }
+        if isinstance(agent_todo_summary, dict)
+        else agent_todo_summary
+    )
     result = effect_runtime_result("goal.long_todo_chain.evaluate", {
         "schema_version": "long_todo_chain_request_v0", "operation": "observe",
-        "summary": agent_todo_summary, "agent_counts": agent_counts,
+        "summary": projected_summary, "agent_counts": agent_counts,
         "frontier_counts": frontier_counts, "agent_id": agent_id,
         "rows": (
             None if isinstance((agent_todo_summary or {}).get("advancement_frontier_revision_index"), dict)

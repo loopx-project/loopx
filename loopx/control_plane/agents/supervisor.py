@@ -49,8 +49,46 @@ def _call_policy(operation: str, **params: object) -> dict[str, Any]:
     return dict(result)
 
 
-def _status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
+def _slice_user_todos_counts(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
     return {
+        key: raw[key]
+        for key in ("open", "open_count")
+        if key in raw
+    }
+
+
+def _slice_supervisor_attention_queue(raw: object) -> object:
+    if not isinstance(raw, Mapping):
+        return raw
+    raw_items = raw.get("items")
+    if not isinstance(raw_items, list):
+        return dict(raw)
+    projected_items: list[object] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            projected_items.append(item)
+            continue
+        projected: dict[str, Any] = {
+            key: item[key]
+            for key in ("goal_id", "status", "waiting_on", "severity", "recommended_action")
+            if key in item
+        }
+        user_todos = _slice_user_todos_counts(item.get("user_todos"))
+        if user_todos is not None:
+            projected["user_todos"] = user_todos
+        raw_asset = item.get("project_asset")
+        if isinstance(raw_asset, Mapping):
+            asset_user_todos = _slice_user_todos_counts(raw_asset.get("user_todos"))
+            if asset_user_todos is not None:
+                projected["project_asset"] = {"user_todos": asset_user_todos}
+        projected_items.append(projected)
+    return {"items": projected_items}
+
+
+def _status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
+    sliced = {
         key: status_payload[key]
         for key in (
             "ok",
@@ -63,6 +101,9 @@ def _status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
         )
         if key in status_payload
     }
+    if "attention_queue" in sliced:
+        sliced["attention_queue"] = _slice_supervisor_attention_queue(sliced["attention_queue"])
+    return sliced
 
 
 def normalize_peer_supervisor(
@@ -80,7 +121,22 @@ def normalize_peer_supervisor(
 
 
 def peer_supervisor_for_goal(goal: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    goal_value = dict(goal) if isinstance(goal, Mapping) else goal
+    if isinstance(goal, Mapping):
+        coordination = goal.get("coordination")
+        if isinstance(coordination, Mapping):
+            goal_value: Any = {
+                "coordination": {
+                    key: coordination[key]
+                    for key in ("supervisor", "registered_agents")
+                    if key in coordination
+                }
+            }
+        elif "coordination" in goal:
+            goal_value = {"coordination": coordination}
+        else:
+            goal_value = {}
+    else:
+        goal_value = goal
     result = _call_policy("peer_supervisor_for_goal", goal=goal_value).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 
