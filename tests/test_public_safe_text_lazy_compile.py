@@ -56,6 +56,44 @@ print(json.dumps({
     assert probe["in_dir"] is True
 
 
+def test_reexporter_modules_preserve_lazy_regex_compilation() -> None:
+    probe = _run_probe(
+        """
+import json
+import loopx.authority as authority
+import loopx.boundary_authority as boundary_authority
+import loopx.capabilities.periodic_report.core as pr_core
+import loopx.capabilities.periodic_report.field_shapes as pr_field_shapes
+import loopx.control_plane.runtime.public_safety as public_safety
+import loopx.feedback as feedback
+import loopx.public_safe_text as pst
+
+heavy_names = (
+    "SECRET_LIKE_SURFACE_PATTERN",
+    "PRESENTATION_PUBLIC_BOUNDARY_PATTERNS",
+    "PRESENTATION_LOCAL_PATH_PATTERNS",
+    "LOCAL_PATH_SURFACE_PATTERN",
+    "PRIVATE_TEXT_PATTERNS",
+)
+eager_after_reexporters = [name for name in heavy_names if name in pst.__dict__]
+identity_ok = (
+    authority.PRIVATE_TEXT_PATTERNS is pst.PRIVATE_TEXT_PATTERNS
+    and feedback.PRIVATE_TEXT_PATTERNS is pst.PRIVATE_TEXT_PATTERNS
+    and boundary_authority.PRIVATE_TEXT_PATTERNS is pst.PRIVATE_TEXT_PATTERNS
+    and public_safety.SECRET_LIKE_SURFACE_PATTERN is pst.SECRET_LIKE_SURFACE_PATTERN
+)
+print(json.dumps({
+    "eager_after_reexporters": eager_after_reexporters,
+    "identity_ok": identity_ok,
+    "loaded_core": bool(pr_core and pr_field_shapes),
+}))
+"""
+    )
+    assert probe["eager_after_reexporters"] == []
+    assert probe["identity_ok"] is True
+    assert probe["loaded_core"] is True
+
+
 def test_mask_http_url_paths_fast_path_matches_url_free_and_url_bearing_inputs() -> None:
     from loopx.public_safe_text import mask_http_url_paths
 

@@ -7,7 +7,6 @@ from typing import Any
 from .control_plane.runtime.time import parse_timestamp as _parse_timestamp
 from .control_plane.todos.contract import normalize_required_write_scopes
 from .public_safe_text import (
-    PRIVATE_TEXT_PATTERNS as SHARED_PRIVATE_TEXT_PATTERNS,
     TEXT_OWNER_CATEGORIES,
     classify_private_text,
 )
@@ -16,9 +15,15 @@ from .public_safe_text import (
 CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION = "checkpointed_boundary_authority_v0"
 ACTIVE_BOUNDARY_AUTHORITY_STATUSES = {"active", "approved"}
 BOUNDARY_AUTHORITY_DECISIONS = {"approve", "reject", "defer"}
-# Owned by loopx.public_safe_text so every real validator owner shares one
-# contract; re-exported here because callers already import this name.
-PRIVATE_TEXT_PATTERNS = SHARED_PRIVATE_TEXT_PATTERNS
+
+
+def __getattr__(name: str) -> object:
+    if name == "PRIVATE_TEXT_PATTERNS":
+        from .public_safe_text import PRIVATE_TEXT_PATTERNS as shared_patterns
+
+        globals()[name] = shared_patterns
+        return shared_patterns
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _now() -> datetime:

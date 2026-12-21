@@ -15,7 +15,6 @@ from .control_plane.projects.registry_codec import (
 )
 from .control_plane.runtime.time import now_local_iso
 from .public_safe_text import (
-    PRIVATE_TEXT_PATTERNS as SHARED_PRIVATE_TEXT_PATTERNS,
     TEXT_OWNER_CATEGORIES,
     classify_private_text,
 )
@@ -27,9 +26,15 @@ AUTHORITY_SOURCE_REGISTRATION_VERSION = "authority_source_registration_v0"
 DOC_REGISTRY_AUTHORITY_IMPORT_VERSION = "doc_registry_authority_import_v0"
 AUTHORITY_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 AUTHORITY_SOURCE_BOUNDARIES = {"public", "local_private", "private_redacted"}
-# Owned by loopx.public_safe_text so every real validator owner shares one
-# contract; re-exported here because callers already import this name.
-PRIVATE_TEXT_PATTERNS = SHARED_PRIVATE_TEXT_PATTERNS
+
+
+def __getattr__(name: str) -> object:
+    if name == "PRIVATE_TEXT_PATTERNS":
+        from .public_safe_text import PRIVATE_TEXT_PATTERNS as shared_patterns
+
+        globals()[name] = shared_patterns
+        return shared_patterns
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 _INT_SUMMARY_FIELDS = (
     "default_entry_count",
