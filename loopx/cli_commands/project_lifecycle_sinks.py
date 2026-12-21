@@ -3,19 +3,49 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-from ..extensions.lark.goal_channel_lifecycle import (
-    blocked_notice_sync_failure,
-    goal_channel_gate_sync_failure,
-    sync_blocked_notice_after_refresh,
-    sync_human_gate_after_refresh,
-)
-from ..extensions.runtime import (
-    default_extension_state_file,
-    resolve_extension_activation,
-)
-from ..history import load_registry
-from ..paths import resolve_runtime_root
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "blocked_notice_sync_failure": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "blocked_notice_sync_failure",
+    ),
+    "goal_channel_gate_sync_failure": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "goal_channel_gate_sync_failure",
+    ),
+    "sync_blocked_notice_after_refresh": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "sync_blocked_notice_after_refresh",
+    ),
+    "sync_human_gate_after_refresh": (
+        "..extensions.lark.goal_channel_lifecycle",
+        "sync_human_gate_after_refresh",
+    ),
+    "default_extension_state_file": (
+        "..extensions.runtime",
+        "default_extension_state_file",
+    ),
+    "resolve_extension_activation": (
+        "..extensions.runtime",
+        "resolve_extension_activation",
+    ),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def lark_explore_graph_syncer(
@@ -23,8 +53,8 @@ def lark_explore_graph_syncer(
     *,
     registry_path: Path,
 ) -> Callable[..., Mapping[str, object]]:
-    extension_runtime_root = resolve_runtime_root(
-        load_registry(registry_path), runtime_root_arg
+    extension_runtime_root = _resolve("resolve_runtime_root")(
+        _resolve("load_registry")(registry_path), runtime_root_arg
     )
 
     def sync(**kwargs: object) -> Mapping[str, object]:
@@ -42,9 +72,11 @@ def lark_explore_graph_syncer(
             return preview
 
         provider = import_module("loopx.extensions.lark")
-        activation = resolve_extension_activation(
+        activation = _resolve("resolve_extension_activation")(
             str(provider.LARK_EXTENSION_ID),
-            state_file=default_extension_state_file(extension_runtime_root),
+            state_file=_resolve("default_extension_state_file")(
+                extension_runtime_root
+            ),
             required_permissions=(str(provider.LARK_PROJECTION_SINK_PERMISSION),),
         )
         result = (
@@ -87,7 +119,7 @@ def sync_goal_channel_notifications_after_refresh(
     agent_id: str | None,
 ) -> None:
     try:
-        gate_sync = sync_human_gate_after_refresh(
+        gate_sync = _resolve("sync_human_gate_after_refresh")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             goal_id=goal_id,
@@ -95,13 +127,13 @@ def sync_goal_channel_notifications_after_refresh(
             external_sink_delivery_authorized=payload["external_sink_delivery_authorized"] is True,
         )
     except Exception as error:
-        gate_sync = goal_channel_gate_sync_failure(
+        gate_sync = _resolve("goal_channel_gate_sync_failure")(
             registry_path=registry_path,
             goal_id=goal_id,
             exception=error,
         )
     try:
-        blocked_sync = sync_blocked_notice_after_refresh(
+        blocked_sync = _resolve("sync_blocked_notice_after_refresh")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             goal_id=goal_id,
@@ -112,7 +144,7 @@ def sync_goal_channel_notifications_after_refresh(
             is True,
         )
     except Exception as error:
-        blocked_sync = blocked_notice_sync_failure(
+        blocked_sync = _resolve("blocked_notice_sync_failure")(
             registry_path=registry_path,
             goal_id=goal_id,
             exception=error,

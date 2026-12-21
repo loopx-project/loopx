@@ -2,24 +2,57 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable
+from importlib import import_module
 from pathlib import Path
+from typing import Any
 
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-)
-from ..control_plane.effect_runtime import effect_runtime_request_scope
-from ..control_plane.handoff.handoff_fragments import render_handoff_transport
-from ..control_plane.handoff.project_agent_context import (
-    build_project_agent_handoff,
-)
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
-from ..diagnose import collect_diagnosis, render_diagnosis_markdown
-from ..handoff_budget import build_handoff_interface_budget
-from ..review_packet import (
-    build_review_packet,
-    render_review_packet_markdown,
-)
-from ..status import collect_status
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "LocalCoordinationAuthorityUnavailable": (
+        "..control_plane.coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "effect_runtime_request_scope": (
+        "..control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "render_handoff_transport": (
+        "..control_plane.handoff.handoff_fragments",
+        "render_handoff_transport",
+    ),
+    "build_project_agent_handoff": (
+        "..control_plane.handoff.project_agent_context",
+        "build_project_agent_handoff",
+    ),
+    "StaleCanonicalQuotaSourceError": (
+        "..control_plane.todos.quota_selection",
+        "StaleCanonicalQuotaSourceError",
+    ),
+    "collect_diagnosis": ("..diagnose", "collect_diagnosis"),
+    "render_diagnosis_markdown": ("..diagnose", "render_diagnosis_markdown"),
+    "build_handoff_interface_budget": (
+        "..handoff_budget",
+        "build_handoff_interface_budget",
+    ),
+    "build_review_packet": ("..review_packet", "build_review_packet"),
+    "render_review_packet_markdown": (
+        "..review_packet",
+        "render_review_packet_markdown",
+    ),
+    "collect_status": ("..status", "collect_status"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -46,7 +79,7 @@ def _attach_agent_lane_for_attempt(
             agent_id=agent_id,
             propagate_stale_canonical_source=True,
         )
-    except StaleCanonicalQuotaSourceError:
+    except _resolve("StaleCanonicalQuotaSourceError"):
         if attempt + 1 < max_attempts:
             return False
         raise
@@ -57,10 +90,10 @@ def _annotate_status_collection_error(
     payload: dict[str, object], exc: BaseException
 ) -> None:
     """Attach typed error fields for known status-collection failures."""
-    if isinstance(exc, LocalCoordinationAuthorityUnavailable):
+    if isinstance(exc, _resolve("LocalCoordinationAuthorityUnavailable")):
         payload["error_code"] = exc.code
         payload["authority_read"] = exc.payload
-    elif isinstance(exc, StaleCanonicalQuotaSourceError):
+    elif isinstance(exc, _resolve("StaleCanonicalQuotaSourceError")):
         payload["code"] = exc.code
         payload["error_code"] = exc.code
         payload["retry_attempts"] = _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS
@@ -91,7 +124,7 @@ def review_packet_handoff_only_payload(
         }
     handoff_budget = payload.get("handoff_interface_budget")
     if not isinstance(handoff_budget, dict):
-        handoff_budget = build_handoff_interface_budget(handoff_text)
+        handoff_budget = _resolve("build_handoff_interface_budget")(handoff_text)
     result.update(
         {
             "kind": payload.get("kind"),
@@ -130,7 +163,7 @@ def handle_diagnose_command(
 ) -> int:
     """Execute the `loopx diagnose` CLI command."""
     try:
-        payload = collect_diagnosis(
+        payload = _resolve("collect_diagnosis")(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             limit=max(1, args.limit),
@@ -161,7 +194,7 @@ def handle_diagnose_command(
                 ],
             },
         }
-    print_payload(payload, output_format(args), render_diagnosis_markdown)
+    print_payload(payload, output_format(args), _resolve("render_diagnosis_markdown"))
     return 0 if payload.get("ok") else 1
 
 
@@ -176,7 +209,8 @@ def handle_review_packet_command(
     """Execute the `loopx review-packet` CLI command."""
     selected_format = output_format(args, "review_packet_format")
     try:
-        with effect_runtime_request_scope():
+        collect_status = _resolve("collect_status")
+        with _resolve("effect_runtime_request_scope")():
             for attempt in range(_STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS):
                 status_payload = collect_status(
                     registry_path=registry_path,
@@ -196,11 +230,11 @@ def handle_review_packet_command(
                         continue
                 break
         if args.handoff_only:
-            payload = build_project_agent_handoff(
+            payload = _resolve("build_project_agent_handoff")(
                 status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
             )
         else:
-            payload = build_review_packet(
+            payload = _resolve("build_review_packet")(
                 status_payload, goal_id=args.goal_id, action_kind=args.action_kind,
                 review_url=args.review_url,
             )
@@ -218,10 +252,12 @@ def handle_review_packet_command(
         if not isinstance(fragment_texts, list):
             fragment_texts = []
         print(
-            render_handoff_transport(
+            _resolve("render_handoff_transport")(
                 str(payload.get("handoff_text") or ""), fragment_texts
             )
         )
     else:
-        print_payload(payload, selected_format, render_review_packet_markdown)
+        print_payload(
+            payload, selected_format, _resolve("render_review_packet_markdown")
+        )
     return 0 if payload.get("ok") else 1
