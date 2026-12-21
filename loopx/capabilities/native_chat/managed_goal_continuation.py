@@ -759,6 +759,17 @@ def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, An
     return {**result, "independent_worktree": bool(row.get("managed_worktree"))}
 
 
+def _unbound_advancement_choice(guard: Mapping[str, Any]) -> bool:
+    portfolio = guard.get("action_portfolio")
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+    return (
+        not guard.get("selected_todo")
+        and action_portfolio_requires_explicit_selection(guard)
+        and isinstance(policy, Mapping)
+        and policy.get("recommendation_role") == "none"
+    )
+
+
 def _alternative_workspace_repair(
     service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
     routes: Sequence[str],
@@ -768,8 +779,12 @@ def _alternative_workspace_repair(
 
     peers = (guard.get("agent_identity") or {}).get("registered_agents")
     selected = guard.get("selected_todo") or {}
+    unbound_choice = _unbound_advancement_choice(guard)
     if (session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
-            or selected.get("task_class") != "advancement_task" or selected.get("claimed_by") != actor["agent_id"]):
+            or (not unbound_choice and (
+                selected.get("task_class") != "advancement_task"
+                or selected.get("claimed_by") != actor["agent_id"]
+            ))):
         return None
     rows = native_agent_todos(service.controller, actor)
     for candidate in _candidates(rows, actor["agent_id"], guard).values():
@@ -928,7 +943,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return None
     selected = guard.get("selected_todo") or {}
     selected_todo_id = selected.get("todo_id")
-    if (
+    unbound_choice = action == "normal_run" and _unbound_advancement_choice(guard)
+    if not unbound_choice and (
         not isinstance(selected_todo_id, str)
         or not selected_todo_id
         or selected.get("task_class") not in ("advancement_task", "continuous_monitor")
