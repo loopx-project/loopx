@@ -45,6 +45,16 @@ _PUBLIC_DETAIL_FIELDS = (
 )
 
 
+def _review_basis(source, authority):
+    from .todo_action_contracts import CANONICAL_UPDATE_BASIS_SCHEMA_VERSION
+
+    return {"schema_version": CANONICAL_UPDATE_BASIS_SCHEMA_VERSION,
+            "provider_revision": authority["provider_revision"],
+            "source_authority": authority["source_authority"],
+            "source_identity": source.source_identity,
+            "registry_sha256": source.registry_sha256}
+
+
 class TodoDetailRequestMixin:
     def _todo_handoff(self) -> None:
         """Expose only the continuation owner's compact read for the original Agent."""
@@ -59,7 +69,16 @@ class TodoDetailRequestMixin:
             return
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         identity = {"goal_id", "agent_id", "goal_instance_id", "session_id"}
-        if (set(query) - identity not in ({"host_surface"}, {"if_session_updated_at"})
+        # Keep the session summary unselectable. A separate, explicit pair
+        # must include the entire review basis from Task detail. Never accept
+        # execution credentials, artifacts or a workspace in either query.
+        basis = {"schema_version", "provider_revision", "source_authority", "source_identity", "registry_sha256"}
+        selection = {"todo_id", "target_agent_id"} | basis
+        selected = selection <= set(query)
+        extra = set(query) - identity
+        if selected:
+            extra -= selection
+        if (extra not in ({"host_surface"}, {"if_session_updated_at"})
                 or not identity <= set(query)
                 or any(len(v) != 1 or (not v[0] and k != "goal_instance_id") for k, v in query.items())):
             return self._send_error("Select one original Agent session.", status=400)
@@ -88,8 +107,15 @@ class TodoDetailRequestMixin:
 
         try:
             source = original_source()
+            scope: dict[str, object] = {"inspect_claims": True}
+            if selected:
+                source.require_review({"source_identity": query["source_identity"][0]})
+                if query["registry_sha256"][0] != source.registry_sha256:
+                    raise ValueError("Task registration changed")
+                scope = {"todo_id": query["todo_id"][0], "target_agent_id": query["target_agent_id"][0],
+                         "expected_provider_revision": query["provider_revision"][0]}
             result = effect_runtime_result("coordination.local_authority.todo_continuation", {
-                "action": "inspect", "inspect_claims": True, "runtime_root": str(source.runtime_root),
+                "action": "inspect", **scope, "runtime_root": str(source.runtime_root),
                 "goal_id": goal, "agent_id": agent, "session_id": session_id,
                 "registered_agents": registered_agent_ids_for_goal(source.goal),
                 "workspace": str(Path(source.goal["repo"]).resolve()),
@@ -98,8 +124,17 @@ class TodoDetailRequestMixin:
                     or result.get("legacy_fallback_used") is not False or result.get("goal_id") != goal
                     or result.get("agent_id") != agent or original_source() != source):
                 raise ValueError("Task source changed")
+            if selected:
+                preview = result["preview"]
+                if (_review_basis(source, result) != {key: query[key][0] for key in basis}
+                        or result.get("target_agent_id") != scope["target_agent_id"]
+                        or not isinstance(preview, dict) or preview.get("todo_id") != scope["todo_id"]
+                        or preview.get("claimed_by") != agent or preview.get("agent_id") != agent
+                        or preview.get("goal_id") != goal or preview.get("provider_revision") != result["provider_revision"]):
+                    raise ValueError("Selected task changed")
+            field = "target_agent_id" if selected else "claimed_count"
             return self._send_json({"ok": True, "goal_instance_id": instance,
-                **{k: result[k] for k in ("goal_id", "agent_id", "provider_revision", "claimed_count", "preview")}})
+                **{k: result[k] for k in ("goal_id", "agent_id", "provider_revision", field, "preview")}})
         except (KeyError, ValueError, RuntimeError, OSError):
             return self._send_error("Refresh the original Agent session to check its tasks.", status=409)
 
@@ -146,12 +181,7 @@ class TodoDetailRequestMixin:
             authority = payload.get("authority_read") or {}
             # Echo the same canonical CAS used by the existing Chat edit owner.
             # Legacy display reads deliberately cannot authorize inline edits.
-            basis = ({"schema_version": "loopx_chat_canonical_update_basis_v0",
-                "provider_revision": authority["provider_revision"],
-                "source_authority": authority["source_authority"],
-                "source_identity": source.source_identity,
-                "registry_sha256": source.registry_sha256}
-                if authority.get("decision_read_from_provider") is True else None)
+            basis = _review_basis(source, authority) if authority.get("decision_read_from_provider") is True else None
             extra = {
                 field: item[field]
                 for field in _PUBLIC_DETAIL_FIELDS

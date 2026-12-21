@@ -23,6 +23,7 @@ import {executeCoordinationTodoUpdate} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
 import {executeCoordinationTodoClaim} from "./todo_claim.ts";
+import {planLeaseClaimTransfer} from "./lease_claim_transfer.ts";
 import {
   CONTINUATION_NOTE_MARKER,
   buildContinuationNote,
@@ -153,6 +154,12 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const proof = decodeTaskLeaseProof(input.lease_proof);
   const head = await store.loadAuthority();
   if (head.status !== "loaded") return {ok: false, ...head};
+  // A read pinned to a reviewed task must not silently inspect a newer
+  // version. Writes have their own receipt recovery before checking CAS.
+  if (input.action === "inspect" && input.expected_provider_revision != null &&
+      input.expected_provider_revision !== head.provider_revision) {
+    return reject("provider_revision_mismatch", "Refresh the selected task before inspecting the handoff");
+  }
   validateCoordinationTodoReadModel(head.head, goalId);
   const projection = indexCoordinationProjection(head.head, goalId);
   let todoId = selected;
@@ -169,6 +176,15 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const todo = projection.todos.get(todoId);
   if (!todo) return reject("todo_not_found", "The stable Todo ID no longer exists; do not recreate it from text");
   if (todo.status !== "open" || todo.archive_state !== "active") return reject("todo_not_open", "Todo is no longer open and active");
+  if (input.action === "inspect" && targetAgentId !== null) {
+    // Reuse the exact claim planner without applying its proposed mutation.
+    // This checks the pairing only. It neither supplies nor grants a lease.
+    const plan = planLeaseClaimTransfer({requested: true,
+      handoff_mode: typeof head.head.handoff_mode === "string" ? head.head.handoff_mode : "legacy",
+      todo, owner: agentId, new_owner: targetAgentId, registered_agents: registered, updated_at: new Date().toISOString()});
+    if (plan.status === "rejected") return reject(plan.code, "Review the selected task and its proposed receiver");
+    if (plan.status !== "transfer") return reject("invalid_continuation_request", "Select a different receiver");
+  }
   const leased = ![undefined, "legacy", "soft_claim"].includes(head.head.handoff_mode as string | undefined)
     || projection.leases.has(todoId);
   const authorityInput = {goal_id: goalId, todo_id: todoId, agent_id: agentId,
@@ -254,9 +270,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       }
       return ["resolve_execution", "Resolve execution_authority first. Changing owners requires an authorized task-lease transfer --transfer-claim."];
     }
+    if (!environment.ready) return ["restore_inputs", "Restore the missing workspace or artifacts and repeat handoff inspect."];
     if (leased && otherTarget) return ["review_transfer",
       "An owner change requires authorized task-lease transfer --transfer-claim. The receiver inspects with its own proof."];
-    if (!environment.ready) return ["restore_inputs", "Restore the missing workspace or artifacts and repeat handoff inspect."];
     if (sameSession) return ["inspect_from_receiver",
       "The source session cannot adopt its own note. Have the receiving session run handoff inspect."];
     return owner
@@ -284,8 +300,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       missing_artifact_count: environment.artifacts.filter(row => !row.available).length,
       failed_attempt_count: digest?.approaches_tried?.filter(row => row.outcome === "failed").length ?? null,
       next_action: nextAction};
-    return claims ? {ok: true, goal_id: goalId, agent_id: agentId,
-      provider_revision: head.provider_revision, claimed_count: 1, preview} : {...packet, preview};
+    if (claims || targetAgentId !== null) return {ok: true, goal_id: goalId, agent_id: agentId,
+      provider_revision: head.provider_revision, ...(claims ? {claimed_count: 1} : {target_agent_id: targetAgentId}), preview};
+    return {...packet, preview};
   }
   if (leased && (!owner || otherTarget)) {
     return {...packet, ...reject("continuation_transfer_required",
