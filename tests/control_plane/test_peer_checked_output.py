@@ -62,6 +62,35 @@ def test_peer_checked_output_tracks_only_the_selected_reply(acceptance_goal):
     inbox("report", "agent-a", *update, *claim[:-1], "a" * 64, expected=1)
     inbox("report", "agent-a", *update, *claim)
     inbox("report", "agent-a", *update, expected=1)
+
+    # Task history is a separate, local owner read. Never copy the entire reply.
+    from types import SimpleNamespace
+    from loopx.chat.todo_detail import _return_summary, _task_output_checks
+    from loopx.capabilities.manager_context.tracking import query
+
+    origin = SimpleNamespace(registry_path=registry, runtime_root=registry.parent / "runtime")
+
+    def task_history():
+        page = query(origin.runtime_root, registry, goal_ids=["goal-acceptance"],
+                     owner_scope=True, related_todo_id="todo_export", include_checked_outputs=True)
+        rows = [_return_summary(row) for row in page["rows"]]
+        _task_output_checks(origin, "goal-acceptance", "todo_export", rows)
+        assert len(rows) == 1
+        earlier, checked = rows[0]["return_replies"]
+        assert "checked_output" not in earlier
+        assert checked["result_key"] == "conclusion-00000001"
+        assert "Export available" not in json.dumps(rows)
+        return checked["checked_output"]
+
+    live = task_history()
+    assert live == {"criterion_id": "export", "ref": "artifact.txt", "sha256": digest,
+                    "checked_at": live["checked_at"], "state": "current"}
+    artifact.write_text("second edition")
+    assert task_history() == {**live, "state": "stale"}
+    artifact.unlink()
+    assert task_history() == {**live, "state": "unavailable"}
+    artifact.write_text("first edition")
+    assert task_history() == live
     artifact.write_text("second edition")
     inbox("report", "agent-a", *message, "--update-id", "later", *claim, expected=1)
     inbox("report", "agent-a", *update, *claim)  # retry the immutable observation
