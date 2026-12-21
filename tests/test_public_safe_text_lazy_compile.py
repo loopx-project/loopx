@@ -76,6 +76,10 @@ heavy_names = (
     "PRIVATE_TEXT_PATTERNS",
 )
 eager_after_reexporters = [name for name in heavy_names if name in pst.__dict__]
+cold_dir_ok = (
+    "PRIVATE_TEXT_PATTERNS" in dir(authority)
+    and "PRIVATE_TEXT_PATTERNS" in dir(boundary_authority)
+)
 identity_ok = (
     authority.PRIVATE_TEXT_PATTERNS is pst.PRIVATE_TEXT_PATTERNS
     and feedback.PRIVATE_TEXT_PATTERNS is pst.PRIVATE_TEXT_PATTERNS
@@ -84,14 +88,54 @@ identity_ok = (
 )
 print(json.dumps({
     "eager_after_reexporters": eager_after_reexporters,
+    "cold_dir_ok": cold_dir_ok,
     "identity_ok": identity_ok,
     "loaded_core": bool(pr_core and pr_field_shapes),
 }))
 """
     )
     assert probe["eager_after_reexporters"] == []
+    assert probe["cold_dir_ok"] is True
     assert probe["identity_ok"] is True
     assert probe["loaded_core"] is True
+
+
+def test_concurrent_first_access_publishes_one_pattern_tuple() -> None:
+    probe = _run_probe(
+        """
+import json
+import sys
+import threading
+
+sys.setswitchinterval(0.000001)
+import loopx.authority as authority
+import loopx.boundary_authority as boundary_authority
+import loopx.public_safe_text as pst
+
+modules = (pst, authority, boundary_authority, pst)
+barrier = threading.Barrier(len(modules))
+values = [None] * len(modules)
+
+def read_patterns(index):
+    barrier.wait()
+    values[index] = modules[index].PRIVATE_TEXT_PATTERNS
+
+threads = [
+    threading.Thread(target=read_patterns, args=(index,))
+    for index in range(len(modules))
+]
+for thread in threads:
+    thread.start()
+for thread in threads:
+    thread.join()
+print(json.dumps({
+    "same_object": all(value is values[0] for value in values),
+    "all_loaded": all(value is not None for value in values),
+}))
+"""
+    )
+    assert probe["same_object"] is True
+    assert probe["all_loaded"] is True
 
 
 def test_mask_http_url_paths_fast_path_matches_url_free_and_url_bearing_inputs() -> None:

@@ -14,10 +14,7 @@ from .control_plane.projects.registry_codec import (
     require_runtime_compatible_project_registry,
 )
 from .control_plane.runtime.time import now_local_iso
-from .public_safe_text import (
-    TEXT_OWNER_CATEGORIES,
-    classify_private_text,
-)
+from .public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, lazy_patterns_export
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -27,14 +24,12 @@ DOC_REGISTRY_AUTHORITY_IMPORT_VERSION = "doc_registry_authority_import_v0"
 AUTHORITY_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 AUTHORITY_SOURCE_BOUNDARIES = {"public", "local_private", "private_redacted"}
 
-
 def __getattr__(name: str) -> object:
-    if name == "PRIVATE_TEXT_PATTERNS":
-        from .public_safe_text import PRIVATE_TEXT_PATTERNS as shared_patterns
+    return lazy_patterns_export(globals(), name)
 
-        globals()[name] = shared_patterns
-        return shared_patterns
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "PRIVATE_TEXT_PATTERNS"})
 
 _INT_SUMMARY_FIELDS = (
     "default_entry_count",

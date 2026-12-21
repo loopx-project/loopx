@@ -6,10 +6,7 @@ from typing import Any
 
 from .control_plane.runtime.time import parse_timestamp as _parse_timestamp
 from .control_plane.todos.contract import normalize_required_write_scopes
-from .public_safe_text import (
-    TEXT_OWNER_CATEGORIES,
-    classify_private_text,
-)
+from .public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, lazy_patterns_export
 
 
 CHECKPOINTED_BOUNDARY_AUTHORITY_SCHEMA_VERSION = "checkpointed_boundary_authority_v0"
@@ -18,12 +15,11 @@ BOUNDARY_AUTHORITY_DECISIONS = {"approve", "reject", "defer"}
 
 
 def __getattr__(name: str) -> object:
-    if name == "PRIVATE_TEXT_PATTERNS":
-        from .public_safe_text import PRIVATE_TEXT_PATTERNS as shared_patterns
+    return lazy_patterns_export(globals(), name)
 
-        globals()[name] = shared_patterns
-        return shared_patterns
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), "PRIVATE_TEXT_PATTERNS"})
 
 
 def _now() -> datetime:

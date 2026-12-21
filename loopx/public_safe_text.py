@@ -42,6 +42,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from threading import RLock
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -929,6 +930,7 @@ _LAZY_BUILDERS: dict[str, Callable[[], Any]] = {
     "PRIVATE_TEXT_PATTERNS": _build_private_text_patterns,
     "_SHAPE_DETECTORS": _build_shape_detectors,
 }
+_LAZY_LOCK = RLock()
 
 
 def _lazy(name: str) -> Any:
@@ -938,8 +940,19 @@ def _lazy(name: str) -> Any:
     builder = _LAZY_BUILDERS.get(name)
     if builder is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = builder()
-    module_globals[name] = value
+    with _LAZY_LOCK:
+        if name in module_globals:
+            return module_globals[name]
+        value = builder()
+        module_globals[name] = value
+        return value
+
+
+def lazy_patterns_export(namespace: dict[str, object], name: str) -> tuple[re.Pattern[str], ...]:
+    if name != "PRIVATE_TEXT_PATTERNS":
+        raise AttributeError(f"module {namespace.get('__name__')!r} has no attribute {name!r}")
+    value = _lazy(name)
+    namespace[name] = value
     return value
 
 
