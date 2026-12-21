@@ -2069,7 +2069,7 @@ button.goal-task-session { padding-inline: 7px; }
 .original-live-turn .work-active {
   min-width: 0; overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;
 }
-.original-live-turn .steward-work-steps-panel { max-height: min(42dvh, 320px); }
+.original-live-turn .core-work-timeline .run-body { max-height: min(42dvh, 320px); }
 .original-live-turn .steward-work-step-row { align-items: flex-start; }
 .original-live-turn .steward-work-step-title {
   overflow: visible; text-overflow: clip; white-space: normal; overflow-wrap: anywhere;
@@ -3630,7 +3630,7 @@ button.goal-distance-chip:hover {
 }
 
 /* ThreadView hairline expanded tool body: borderless rows beside a light vertical rule */
-.steward-work-steps .steward-work-steps-panel {
+.steward-work-steps .core-work-timeline .run-body {
   margin: 2px 0 4px 4px;
   padding: 2px 0 2px 12px;
   border: 0;

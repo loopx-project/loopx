@@ -518,6 +518,8 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
     const prev = groups[groups.length - 1];
     const canMerge =
       Boolean(prev) &&
+      // Timed rows must show each call's elapsed time on the first group click.
+      step.duration_ms === undefined && prev!.items[0]!.step.duration_ms === undefined &&
       formatted.mergeable &&
       prev!.items[0]!.mergeable &&
       prev!.groupKey === formatted.groupKey &&
@@ -544,24 +546,4 @@ export function groupStewardWorkSteps(steps: readonly ManagerWorkStep[], live: b
     }
   }
   return groups;
-}
-
-/** Resolves the active step summary for ThreadView-style collapsed live progress lines. */
-export function resolveActiveWorkSummary(
-  groups: readonly StewardWorkStepGroup[],
-  statusSteps: readonly string[],
-  live: boolean,
-): { activeCount: number; activeTitle: string } {
-  if (!live) return { activeCount: 0, activeTitle: '' };
-  const activeGroups = groups.filter(group => group.state === 'running');
-  if (activeGroups.length > 0) {
-    const activeCount = activeGroups.reduce(
-      (sum, group) => sum + group.items.filter(item => item.step.state === 'running').length,
-      0,
-    );
-    const latest = activeGroups[activeGroups.length - 1]!;
-    return { activeCount: Math.max(1, activeCount), activeTitle: latest.title };
-  }
-  const latestStatus = pickLatestStatusLabel(statusSteps);
-  return { activeCount: 0, activeTitle: latestStatus ?? '' };
 }
