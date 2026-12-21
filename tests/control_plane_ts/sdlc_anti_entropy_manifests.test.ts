@@ -629,6 +629,104 @@ test("JS declaration bodies close as blocks while member-access names remain pla
   }
 });
 
+test("JS generic return type literals do not consume the function body", () => {
+  const cases: Array<[readonly string[], readonly string[]]> = [
+    [
+      [
+        "function f(): Promise<{ x: number }> {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): Promise<{ x: number }> {}",
+        '/"/.test(x); legacy_render_card();',
+      ],
+      ['/"/.test(x); legacy_render_card();'],
+    ],
+    [
+      [
+        "function f(): { x: number } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): () => { x: number } {}",
+        '/"/.test(x); legacy_render_card();',
+      ],
+      ['/"/.test(x); legacy_render_card();'],
+    ],
+  ];
+  for (const [lines, expectedLines] of cases) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: lines },
+    );
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      expectedLines,
+      lines.join("\n"),
+    );
+  }
+});
+
+test("JS object and class methods named function or class keep method bodies executable", () => {
+  const cases: Array<[string, readonly string[]]> = [
+    [
+      "object method named function",
+      [
+        "const o = { function() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} };",
+      ],
+    ],
+    [
+      "class method named function",
+      [
+        "class A { function() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} }",
+      ],
+    ],
+    [
+      "class method named class",
+      [
+        "class A { class() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} }",
+      ],
+    ],
+  ];
+  for (const [label, lines] of cases) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: lines },
+    );
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      ['/"/.test(x); legacy_render_card();'],
+      label,
+    );
+    const regexLiteralLines = lines.map((line) =>
+      line.replace(
+        '/"/.test(x); legacy_render_card();',
+        "/legacy_render_card/.test(x);",
+      )
+    );
+    const ignoredRegex = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: regexLiteralLines },
+    );
+    assert.deepEqual(ignoredRegex.symbol_resurrections, [], label);
+  }
+});
+
 test("unified diff lexical streaming keeps head-side context and added lines in order", () => {
   const fnPatch = [
     "@@ -1,3 +1,4 @@",
