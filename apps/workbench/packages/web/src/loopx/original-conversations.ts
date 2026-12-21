@@ -248,7 +248,7 @@ export async function readManagedDirectory(
   const rows = result.sessions.map((row: unknown): OriginalConversation => {
     if (!matches(row, goalId, agentId, instance)) throw new Error('Invalid session identity');
     const parsed = parseOriginalRow(row, goalId, agentId, instance);
-    if (sessionId && sessionId === parsed.sessionId && row.continue_goal === true) parsed.continueGoal = true;
+    if (row.continue_goal === true) parsed.continueGoal = true;
     const permission = row.managed_permission;
     if (sessionId && sessionId === parsed.sessionId && object(permission)
       && permission.required_mode === 'unrestricted_explicit') {
@@ -274,7 +274,7 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
 
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
-  goalId: string, members: readonly string[] | undefined, bound: ReadonlySet<string>, token: string, signal: AbortSignal,
+  goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
   onVerified?: (sessions: OriginalConversation[]) => void,
 ) {
   // A member can exhaust its own request, never the time budget of a sibling.
@@ -287,7 +287,7 @@ export async function managedSidebarSessions(
   for (const item of index.sessions) {
     if (!object(item) || typeof item.managed_agent_id !== 'string' || !item.managed_agent_id.trim()
         || (members && !members.includes(item.managed_agent_id))
-        || typeof item.session_id !== 'string' || !item.session_id || bound.has(item.session_id)
+        || typeof item.session_id !== 'string' || !item.session_id
         || item.goal_id !== goalId || item.session_mode !== 'managed_runtime' || item.status === 'closed') continue;
     const ids = candidates.get(item.managed_agent_id) ?? new Set<string>();
     ids.add(item.session_id);

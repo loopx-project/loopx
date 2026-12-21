@@ -188,6 +188,117 @@ test('managed Goal rows stay quiet beside local threads and show friendly, selec
   }
 });
 
+test('managed Goal leaves expose running, automatic continuation, and neutral idle states for original and thread rows', async () => {
+  const priorStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem(key: string) { return key.endsWith('.kindFilter') ? 'all' : null; },
+    setItem() {},
+  } });
+  try {
+    const originalGoal = 'g-original-states';
+    const threadGoal = 'g-thread-states';
+    const collapsedGoal = 'g-collapsed-auto';
+    const at = '2026-12-20T09:00:00Z';
+    const original = (goalId: string, sessionId: string, activeTurnId: string | null, continueGoal?: boolean) => ({
+      goalId, agentId: 'writer', executorId: 'codex', sessionId, instance: 'current', updatedAt: at,
+      activeTurnId, status: activeTurnId ? 'active' : 'ready', ...(continueGoal === undefined ? {} : { continueGoal }),
+    });
+    const originals = [
+      original(originalGoal, 'original-running', 'turn-running', true),
+      original(originalGoal, 'original-auto', null, true),
+      original(originalGoal, 'original-paused', null, false),
+    ];
+    const thread = (id: string, sessionId: string, status: Thread['status'] = 'idle') => ({
+      id, title: id, agent: 'codex', cwd: '/workspace', cwdReal: '/workspace', status,
+      queued: [], createdAt: at, updatedAt: at,
+      loopxInfo: { goalId: threadGoal, goalTitle: 'Thread states', missing: false },
+      loopx: { goalId: threadGoal, managedAgentId: 'writer', goalInstanceId: 'current', managedLaunch: { sessionId, confirmed: true } },
+    }) as unknown as Thread;
+    const threads = [
+      thread('thread-running', 'thread-running-session'),
+      thread('thread-auto', 'thread-auto-session'),
+      thread('thread-paused', 'thread-paused-session'),
+    ];
+    const managedSessions = new Map([
+      ['thread-running-session', original(threadGoal, 'thread-running-session', 'turn-thread-running', true)],
+      ['thread-auto-session', original(threadGoal, 'thread-auto-session', null, true)],
+      ['thread-paused-session', original(threadGoal, 'thread-paused-session', null, false)],
+    ]);
+    const coreDirectory = {
+      active: true, selectedGoalId: threadGoal, selectedOriginal: 'original-auto',
+      goals: [
+        { goalId: originalGoal, title: 'Original states', activationState: 'active' as const, registeredAgents: ['writer'] },
+        { goalId: threadGoal, title: 'Thread states', activationState: 'active' as const, registeredAgents: ['writer'] },
+        { goalId: collapsedGoal, title: 'Collapsed auto Goal', activationState: 'active' as const, registeredAgents: ['writer'] },
+      ],
+      originals: new Map([
+        [originalGoal, originals],
+        [collapsedGoal, [original(collapsedGoal, 'collapsed-auto', null, true)]],
+      ]),
+      managedSessions,
+      pending: false, failure: null, retry() {}, open() {},
+    };
+    const props = {
+      threads, agents: [], sections: [], selectedId: 'thread-auto', compact: false, coreDirectory,
+      onSelect() {}, onNew() {}, onNewIn() {}, onThreadMenu() {}, onSectionMenu() {}, onNewSection() {}, onOpenSettings() {},
+    };
+    let renderer!: ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(Sidebar, props)); });
+    try {
+      const group = (id: string) => renderer.root.findByProps({ 'data-loop-goal': id });
+      const leaf = (id: string) => renderer.root.findByProps({ 'data-thread-id': id });
+      const auto = (item: typeof renderer.root) => item.findAllByProps({ className: 'thread-note is-autocontinue' });
+      const badge = (id: string) => group(id).findAllByProps({ className: 'loop-goal-autocontinue' });
+      const rows = group(originalGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' });
+      assert.equal(rows.length, 3);
+      assert.equal(rows[0]!.findByProps({ className: 'wb-dispatch-state is-live' }).children.join(''), t('status.running'));
+      assert.equal(rows[1]!.findByProps({ className: 'wb-dispatch-state is-autocontinue' }).children.join(''), t('loopx.original.autoContinue'));
+      assert.equal(rows[2]!.findByProps({ className: 'wb-dispatch-state' }).children.join(''), t('loopx.handoff.managed'));
+      assert.equal(badge(originalGoal).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 1);
+      assert.equal(auto(leaf('thread-auto'))[0]!.children.join(''), t('loopx.original.autoContinue'));
+      assert.equal(auto(leaf('thread-paused')).length, 0);
+      assert.equal(badge(threadGoal).length, 0, 'live receiver outranks the idle continuation');
+      const toggle = group(collapsedGoal).findByProps({ className: 'loop-goal-toggle' });
+      if (toggle.props['aria-expanded']) await act(async () => toggle.props.onClick());
+      assert.equal(group(collapsedGoal).findAllByProps({ 'data-testid': 'sidebar-original-row' }).length, 0);
+      assert.equal(badge(collapsedGoal)[0]!.props['aria-label'], t('loopx.original.autoContinueOn'));
+      await act(async () => renderer.update(createElement(Sidebar, { ...props, needsYouGoals: new Set([collapsedGoal]) })));
+      assert.equal(badge(collapsedGoal).length, 0, 'attention takes priority');
+      const handedOff = { ...threads[1]!, loopx: { ...threads[1]!.loopx, managedLaunch: undefined,
+        handoff: { phase: 'completed', sessionId: 'thread-auto-session',
+          source: { goalId: threadGoal, goalInstanceId: 'current', agentId: 'writer' } } } } as unknown as Thread;
+      const handoffProps = { ...props, threads: [handedOff] };
+      await act(async () => renderer.update(createElement(Sidebar, handoffProps)));
+      assert.equal(badge(threadGoal).length, 1);
+      assert.equal(auto(leaf('thread-auto')).length, 1);
+      await act(async () => renderer.update(createElement(Sidebar, { ...handoffProps, coreDirectory: {
+        ...coreDirectory, goals: coreDirectory.goals.map(goal => ({ ...goal, status: 'stopped' })),
+      } })));
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(badge(threadGoal).length, 0);
+      const wrong = structuredClone(handedOff);
+      wrong.loopx!.handoff!.source.goalId = 'other';
+      await act(async () => renderer.update(createElement(Sidebar, { ...props, threads: [wrong] })));
+      assert.equal(badge(threadGoal).length, 0);
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      const mismatch = new Map(managedSessions);
+      mismatch.set('thread-auto-session', { ...mismatch.get('thread-auto-session')!, instance: 'other' });
+      mismatch.set('thread-running-session', { ...mismatch.get('thread-running-session')!, agentId: 'other' });
+      await act(async () => renderer.update(createElement(Sidebar, {
+        ...props, coreDirectory: { ...coreDirectory, managedSessions: mismatch },
+      })));
+      assert.equal(auto(leaf('thread-auto')).length, 0);
+      assert.equal(leaf('thread-running').findAllByProps({ className: 'thread-row-loop is-running' }).length, 0);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
+  } finally {
+    if (priorStorage) Object.defineProperty(globalThis, 'localStorage', priorStorage);
+    else Reflect.deleteProperty(globalThis, 'localStorage');
+  }
+});
+
 test('Codex Goal subagent appears under its Sidebar Goal group and clears on terminal observation', async () => {
   const storage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
   Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: { getItem(key: string) {
