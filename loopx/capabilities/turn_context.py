@@ -19,11 +19,7 @@ from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
 from .anti_entropy.turn_context import anti_entropy_context_registration
-from .context_strategy.turn_hooks import (
-    context_strategy_settlement_registration,
-    context_strategy_turn_registration,
-    resolve_context_strategy_config,
-)
+from .context_strategy import resolve_context_strategy_config
 from .reward_memory.turn_hooks import (
     memory_context_registration,
     memory_settlement_registration,
@@ -105,6 +101,8 @@ def attach_turn_context(
             )
         )
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
+        from .context_strategy import context_strategy_turn_registration
+
         context_strategy = context_strategy_turn_registration(
             payload,
             runtime_root=resolved_runtime_root,
@@ -175,6 +173,8 @@ def configured_post_settlement(
             )
         )
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
+        from .context_strategy import context_strategy_settlement_registration
+
         strategy_reg = context_strategy_settlement_registration(
             payload,
             runtime_root=resolved_runtime_root,
