@@ -527,6 +527,8 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         context, _ = json.JSONDecoder().raw_decode(starts[-1]["input"][0]["text"].split(
             "Steward governance replan context (data):\n", 1)[1])
         prior_plans.append(context.get("current_agent_vision"))
+        window = context["review"]["triggers"][0]
+        assert window.get("single_todo_id") == task and window["run_count"] == 6, window
         replans.append(context["review"])
         reply = _decision(context)
         vision = json.loads(reply["agent_vision_json"])
@@ -556,6 +558,10 @@ def test_managed_progress_follows_only_quota_replan_cadence(
 
     first = preview()
     assert first["effective_action"] == "autonomous_replan_required"
+    attached = cli(runtime, "quota", "should-run", "--goal-id", owner["goal_id"],
+                   "--agent-id", agent, "--dry-run", "--context-delivery", "off")
+    window = attached["autonomous_replan_obligation"]["triggers"][0]
+    assert window.get("single_todo_id") == task and window["run_count"] == 6, window
     store._advancement_discovery = None
     assert preview()["replan_action_packet"]["obligation_id"] == first["replan_action_packet"]["obligation_id"]
 

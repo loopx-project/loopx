@@ -47,7 +47,7 @@ test("work-shape decisions never silently change the configured review count", (
           const rows = [...many(count), ack];
           return projectReplanHistory(request(rows, {operation: "periodic",
             periodic_threshold: threshold, stride_strategy: strategy}),
-          new Set(rows.map(row => JSON.stringify([row.agent_id, row.turn_id])))).trigger as JsonObject | null;
+          new Map(rows.map(row => [JSON.stringify([row.agent_id, row.turn_id]), null]))).trigger as JsonObject | null;
         };
         assert.equal(project(threshold - 1), null);
         assert.equal(project(threshold)?.threshold, threshold);
@@ -58,7 +58,7 @@ test("work-shape decisions never silently change the configured review count", (
 });
 
 test("effective cadence uses qualified lane identities, independent of Todo completion", () => {
-  const qualified = new Set([1, 2].map(n => JSON.stringify(["worker-a", `turn-${n}`])));
+  const qualified = new Map([1, 2].map(n => [JSON.stringify(["worker-a", `turn-${n}`]), null]));
   const project = (runs: JsonObject[]) => projectReplanHistory(request(runs, {
     operation: "periodic", periodic_threshold: 2,
   }), qualified).trigger as JsonObject | null;
@@ -69,6 +69,45 @@ test("effective cadence uses qualified lane identities, independent of Todo comp
   assert.equal(project([run(2, { agent_id: "peer" }), run(1)]), null);
   // Verified negative work remains eligible; progress-repeat is a separate rule.
   assert.equal(project([run(2, { progress: observation }), run(1, { progress: observation })])?.run_count, 2);
+});
+
+test("only a complete same-Agent settlement window identifies one Todo without changing cadence", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  for (const size of [1, 2, 6]) {
+    const rows = many(size, n => run(n, {todo_id: "todo_untrusted"}));
+    const requestWindow = request([run(99, {agent_id: "peer"}), ...rows, ...rows, run(0, {accepted_ack: true})],
+      {operation: "periodic", periodic_threshold: size});
+    const bindings = new Map(rows.map(row => [JSON.stringify([row.agent_id, row.turn_id]), "todo_original"]));
+    const inspect = (map: ReadonlyMap<string, string | null>) =>
+      projectReplanHistory(requestWindow, map).trigger as JsonObject | null;
+    assert.equal(inspect(bindings)?.single_todo_id, size > 1 ? "todo_original" : undefined);
+    assert.equal((projectReplanHistory(requestWindow).trigger as JsonObject).single_todo_id, undefined);
+    for (let i = 1; i <= size; i++) {
+      for (const changed of [null, "todo_other", "invalid"]) {
+        const mixed = new Map<string, string | null>(bindings).set(key(i), changed);
+        assert.equal(inspect(mixed)?.run_count, size);
+        assert.equal(inspect(mixed)?.single_todo_id, undefined);
+      }
+      const missing = new Map(bindings);
+      missing.delete(key(i));
+      assert.equal(inspect(missing), null);
+    }
+  }
+});
+
+test("legacy periodic review requires matching recorded bindings on every counted Turn", () => {
+  const binding = (n: number) => ({agent_id: "worker-a", turn_instance_id: `turn-${n}`, todo_id: "todo_original"});
+  const inspect = (patch: JsonObject) => trigger([
+    run(2, {todo_id: "todo_original", settlement_identity: binding(2)}),
+    run(1, {todo_id: "todo_original", settlement_identity: binding(1), ...patch}),
+  ], {operation: "periodic", periodic_threshold: 2});
+  assert.equal(inspect({})?.single_todo_id, "todo_original");
+  for (const patch of [{todo_id: "todo_other"}, {settlement_identity: null},
+    {settlement_identity: binding(2)}, {settlement_identity: {...binding(1), agent_id: "peer"}},
+    {settlement_identity: {...binding(1), todo_id: "todo_other"}}]) {
+    assert.equal(inspect(patch)?.run_count, 2);
+    assert.equal(inspect(patch)?.single_todo_id, undefined);
+  }
 });
 
 test("periodic work counts distinct logical turns and keeps the existing public trigger", () => {
@@ -133,7 +172,7 @@ test("unsuccessful replan records cannot create or rotate a periodic work obliga
     // A no-op sharing a real work Turn must not hide that Turn's work row.
     assert.deepEqual(project(many(20).flatMap(row => [{...row, classification}, row])), original);
     // Settlement alone does not turn a no-op into eligible review work.
-    const qualified = new Set(noops.map(row => JSON.stringify([row.agent_id, row.turn_id])));
+    const qualified = new Map(noops.map(row => [JSON.stringify([row.agent_id, row.turn_id]), null]));
     assert.equal(projectReplanHistory(request(noops, {operation: "periodic"}), qualified).trigger, null);
   }
   const negative = many(20, n => run(n, {classification: "validated_negative_result",
