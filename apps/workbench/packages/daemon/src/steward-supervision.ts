@@ -1829,20 +1829,19 @@ export class StewardSupervisionService {
   }
 
   /** Compare owner revisions without enumerating bindings, interactions or workdirs. */
-  private tickVersions() {
+  private tickVersions(dataVersion: number) {
     const { manager, store } = this.opts;
     const roots = manager.dirs.rootsRevision;
     const bindings = manager.loopx?.bindings?.revision;
     // A hook without versioned bindings cannot prove its thread ownership is unchanged.
     if (!roots || (manager.loopx && !bindings)) return null;
     const { changes } = store.db.prepare('SELECT total_changes() AS changes').get() as { changes: number };
-    const { data_version } = store.db.prepare('PRAGMA data_version').get() as { data_version: number };
-    return [changes, data_version, manager.pendingApprovalRevision, manager.inputs.pendingRevision,
+    return [changes, dataVersion, manager.pendingApprovalRevision, manager.inputs.pendingRevision,
       roots, manager.personal.directory(), bindings];
   }
 
   /** A deadline can wake the ledger without another write. Read the index only when settling. */
-  private idleSnapshot(versions = this.tickVersions()) {
+  private idleSnapshot(versions: ReturnType<StewardSupervisionService['tickVersions']>) {
     if (!versions) return null;
     const row = this.opts.store.db.prepare(
       'SELECT next_retry_at FROM steward_supervision_state WHERE next_retry_at IS NOT NULL ORDER BY next_retry_at LIMIT 1',
@@ -1926,9 +1925,12 @@ export class StewardSupervisionService {
       escalations: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
+    // Keep the external commit version from before the scan. Local writes can settle
+    // below, but another connection may change a thread we have already read.
+    const { data_version: dataVersion } = this.opts.store.db.prepare('PRAGMA data_version').get() as { data_version: number };
     if (!this.reconcileGrants && !this.runningReviews.size && !this.sendingRework.size) {
       const previous = this.quiescentTickStamp;
-      const versions = this.tickVersions();
+      const versions = this.tickVersions(dataVersion);
       if (previous && versions && versions.every((v, i) => v === previous.versions[i]) &&
           (previous.nextRetry === null || previous.nextRetry > checkedAt)) {
         return result;
@@ -2348,7 +2350,7 @@ export class StewardSupervisionService {
         this.runningReviews.size === 0 &&
         this.sendingRework.size === 0 &&
         !hasRunningNonGoalThread
-          ? this.idleSnapshot()
+          ? this.idleSnapshot(this.tickVersions(dataVersion))
           : null;
 
       return result;

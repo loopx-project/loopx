@@ -2254,3 +2254,42 @@ test('quiescent local supervision tick short-circuits in O(1) until DB state or 
     await h.cleanup();
   }
 });
+
+test('an external reopen during a scan is processed on the next tick exactly once', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  const writer = new DatabaseSync(join(h.dataDir, 'hub.db'));
+  try {
+    await h.manager.createThread({ agent: 'codex', cwd: h.workdir, title: 'Local' });
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '<closeout status="done">\ndid: Fixed bug\nverified: unit tests pass\n</closeout>' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Worker', objective: 'fix bug', cwd: h.workdir, readonly: true }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+    const setDone = writer.prepare('UPDATE threads SET done_at = ? WHERE id = ?');
+    setDone.run(new Date(h.now()).toISOString(), task.threadId!);
+    const list = h.manager.listThreads.bind(h.manager);
+    let scans = 0;
+    h.manager.listThreads = (...args) => {
+      const rows = list(...args);
+      // The scan already captured the closed thread. No further writes will wake the ledger.
+      if (++scans === 1) setDone.run(null, task.threadId!);
+      return rows;
+    };
+
+    const tick = () => h.ledger.supervision.tick(h.now());
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal((await tick()).closeoutsParsed, 1);
+    assert.equal((await tick()).closeoutsParsed, 0);
+    assert.equal(scans, 2);
+  } finally {
+    writer.close();
+    await h.cleanup();
+  }
+});
