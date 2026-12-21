@@ -13,11 +13,11 @@ import urllib.request
 import pytest
 
 from loopx.chat import CHAT_RESPONSE_EXAMPLE_SUFFIX
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
-from loopx.chat_runtime import ChatRuntimeController, CodexAppServerAdapter
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController, CodexAppServerAdapter
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark.goal_topic_runtime import (
     LarkGoalTopicTurnFailed, answer_lark_goal_topic,
 )
@@ -43,7 +43,7 @@ def session_runtime(tmp_path, *, channel="goal.public-research"):
 def test_restarted_queue_delivers_original_material_to_native_turn(tmp_path, monkeypatch, document):
     import queue
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     store, sid, _ = session_runtime(tmp_path)
     material = "Explain this exact source:\n```python\nif ready:\n    print('a  b')\n```\n\n原文：a\u00a0b"
@@ -85,7 +85,7 @@ def test_live_queue_recovers_reserved_answer_then_runs_followup(tmp_path, monkey
     import errno
     import queue
     from types import SimpleNamespace
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
 
     store, sid, runtime = session_runtime(tmp_path)
     original, _ = store.create_queued_turn(sid, client_turn_id="first", message="First request.")
@@ -176,7 +176,7 @@ def test_queue_replay_leaves_prepared_managed_input_with_its_owner(tmp_path, mon
 
 def test_queue_claim_cannot_dispatch_prepared_managed_acceptance(tmp_path, monkeypatch):
     """A crash before activation still requires the original acceptance owner."""
-    import loopx.chat_store as chat_store
+    import loopx.chat.store as chat_store
 
     store, sid, _ = session_runtime(tmp_path)
     write = chat_store._atomic_write_json
@@ -352,7 +352,7 @@ def test_queue_claim_cannot_overtake_input_publication(tmp_path, monkeypatch):
             # A second process has no shared Python locks or event cache.
             script = '''import json,sys
 from pathlib import Path
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 store=ChatSessionStore(Path(sys.argv[1])); sid=sys.argv[2]
 print("claiming",flush=True)
 turn=store.claim_next_queued_turn(sid,host_claim_id="original-host")
@@ -691,10 +691,10 @@ def test_http_stop_retains_fence_until_late_worker_acknowledges(tmp_path, monkey
 
 
 def test_removed_manager_release_fails_before_starting_provider(tmp_path, monkeypatch):
-    import loopx.chat_manager as manager
+    import loopx.chat.manager as manager
 
     store, sid, runtime = session_runtime(tmp_path, channel="manager")
-    monkeypatch.setattr(manager, "__file__", str(tmp_path / "removed-release" / "chat_manager.py"))
+    monkeypatch.setattr(manager, "__file__", str(tmp_path / "removed-release" / "chat" / "manager.py"))
     starts = []
     monkeypatch.setattr(runtime, "_start_adapter", lambda **kw: starts.append(kw))
     turn, _ = runtime.enqueue_turn(
@@ -858,7 +858,7 @@ def test_reconcile_steering_delivery_shares_single_effect_runtime_request_scope(
     import queue
     from types import SimpleNamespace
     from loopx.capabilities.native_chat.queued_admission import reconcile_steering_delivery
-    from loopx.chat_agent import CodexChatAgentSession
+    from loopx.chat.agent import CodexChatAgentSession
     from loopx.control_plane import effect_runtime
 
     store, sid, controller = session_runtime(tmp_path)

@@ -1081,7 +1081,14 @@ test('StewardOverview bridge strip links to notifications and shows only the nex
       });
       return textOf(renderer!.root.findByProps({ 'data-testid': 'steward-bridge-strip' }));
     };
-    const legacyPaused = await render(await fetchLarkBridgeSnapshot('tok'));
+    const paused = await fetchLarkBridgeSnapshot('tok');
+    for (const invalid of [42, '  ', false]) {
+      assert.throws(() => parsePrivateConnections({ revision: 1, connections: [], app_steward_binding_id: invalid }));
+    }
+    const stale = await render({ ...paused, appStewardBindingId: 'missing' });
+    assert.equal(stale.includes(t('loopx.bridge.stripOwnerNotifyOn')), false);
+    assert.equal(byTestId(renderer!.root, 'steward-bridge-owner-notify').length, 0);
+    const legacyPaused = await render(paused);
     const notifyChip = renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-owner-notify');
     assert.ok(textOf(notifyChip).includes(t('loopx.bridge.stripOwnerNotifyOn')));
     notifyChip.props.onClick();

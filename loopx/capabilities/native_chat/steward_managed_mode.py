@@ -7,7 +7,7 @@ existing worker and sandbox; private steward preparation remains distinct.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 import hashlib
 from pathlib import Path
 import re
@@ -16,11 +16,15 @@ from typing import Any
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ...chat_store import _atomic_write_json, public_chat_turn
+from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
+from ...control_plane.turn_driver.command_validation import (
+    CanonicalTaskValidationUnavailable as ManagedTaskValidationUnavailable,  # noqa: F401
+    CanonicalTurnTaskValidation,
+)
 from ...file_lock import exclusive_file_lock
 from ...turn_identity import MANAGED_OPERATION_ID_RE
-from .managed_worktree import observed_worktree, renew_binding, verified_worktree
+from .managed_worktree import missing_checkout, observed_worktree, renew_binding, verified_worktree
 
 
 def _registered_goal_identity(goal: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -436,10 +440,6 @@ class StewardManagedMode:
             return {"available": False, "error_code": "managed_steward_identity_unavailable"}
 
 
-class ManagedTaskValidationUnavailable(ValueError):
-    """A native selection has no usable owner-declared independent validator."""
-
-
 def managed_session_identity(controller: Any, *, goal_id: str, agent_id: str, workspace: Path,
                              session: dict[str, Any] | None = None) -> dict[str, Any]:
     if session and "managed_worktree" in session:
@@ -470,6 +470,7 @@ def registered_managed_session_identity(*, registry_path: Path, goal_id: str, ag
 
 MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
     "codex": "codex-app-server",
+    "claude-code": "oar",
     "agy-cli": "oar",
     "pi": "oar",
     "opencode": "oar",
@@ -478,13 +479,13 @@ MANAGED_SESSION_EXECUTOR_HOSTS: dict[str, str] = {
 
 def managed_session_host_for_session(session: Mapping[str, Any]) -> str:
     """Resolve the managed Turn host for a local managed Agent session."""
-    from ...chat.endpoint_catalog import OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+    from ...chat.endpoint_catalog import MANAGED_UNRESTRICTED_OAR_AGENT_IDS
 
     agent_id = str(session.get("agent_id") or "")
     executor_id = str(session.get("executor_endpoint_id") or "")
     adapter_kind = str(session.get("adapter_kind") or "")
     if (
-        agent_id in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+        agent_id in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
         and executor_id == agent_id
         and adapter_kind == "oar_runtime"
     ):
@@ -496,13 +497,13 @@ def prepare_managed_session_route(controller: Any, *, goal_id: str | None, execu
         channel_id: str, goal_instance_id: str | None, managed_agent_id: str | None,
         project_context: Any, steward_context: Any) -> dict[str, Any]:
     """Compose the existing Core route; unbound channels retain their old path."""
-    from ...chat_manager import is_manager_channel
+    from ...chat.manager import is_manager_channel
     route = {"goal_id": goal_id, "goal_instance_id": goal_instance_id, "channel_id": channel_id}
     if managed_agent_id is None:
         return route
     if (controller.closed.is_set() or project_context is not None or steward_context is not None
             or is_manager_channel(channel_id) or executor not in MANAGED_SESSION_EXECUTOR_HOSTS or goal_id is None):
-        raise ValueError("registered managed Agents require a supported Goal managed host (codex, agy-cli, pi, or opencode)")
+        raise ValueError("registered managed Agents require a supported Goal managed host (codex, claude-code, agy-cli, pi, or opencode)")
     identity = managed_session_identity(controller, goal_id=goal_id, agent_id=managed_agent_id, workspace=workspace)
     if channel_id not in (f"goal.{goal_id}", identity["channel_id"]):
         raise ValueError("the managed Agent channel cannot be substituted")
@@ -517,8 +518,8 @@ def require_managed_agent_session(controller: Any, session: dict[str, Any], work
         return
     from ...control_plane.collaboration import conversation_scope
     registered = session.get("managed_workspace_path")
-    checkout = observed_worktree(controller.store, session) if "managed_worktree" in session else None
-    if not registered or (registered != str(workspace.resolve()) and workspace.resolve() != checkout):
+    if not registered or (registered != str(workspace.resolve())
+                          and workspace.resolve() != observed_worktree(controller.store, session)):
         raise ValueError("the original managed Agent workspace changed")
     identity = managed_session_identity(controller, goal_id=session["goal_id"], agent_id=session["managed_agent_id"], workspace=Path(registered))
     if (identity["goal_instance_id"] != session.get("goal_instance_id")
@@ -535,10 +536,41 @@ class ManagedSessionTurn:
     """
     def __init__(self, controller: Any) -> None:
         self.controller, self.store = controller, controller.store
-        self.validation_basis: dict[str, Any] | None = None
-        self.task_validator = None
+        self._core_validation: CanonicalTurnTaskValidation | None = None
+        self._manual_basis: dict[str, Any] | None = None
+        self._wake_id: str | None = None
         self.validation_unavailable = False
-        self.allow_undeclared_progress = False
+        self._allow_undeclared_progress = False
+
+    @property
+    def allow_undeclared_progress(self) -> bool:
+        return bool(getattr(self, "_allow_undeclared_progress", False))
+
+    @allow_undeclared_progress.setter
+    def allow_undeclared_progress(self, value: bool) -> None:
+        self._allow_undeclared_progress = bool(value)
+        core = getattr(self, "_core_validation", None)
+        if core is not None:
+            core.allow_undeclared_progress = self._allow_undeclared_progress
+
+    @property
+    def validation_basis(self) -> dict[str, Any] | None:
+        core = getattr(self, "_core_validation", None)
+        if core is not None:
+            return core.validation_basis
+        return getattr(self, "_manual_basis", None)
+
+    @validation_basis.setter
+    def validation_basis(self, value: dict[str, Any] | None) -> None:
+        self._manual_basis = value
+        core = getattr(self, "_core_validation", None)
+        if core is not None:
+            core.validation_basis = value
+
+    @property
+    def task_validator(self) -> Any:
+        core = getattr(self, "_core_validation", None)
+        return core.task_validator if core is not None else None
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -552,7 +584,8 @@ class ManagedSessionTurn:
             raise ValueError("the original registered Goal is unavailable")
         actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": session["goal_id"],
             "goal_instance_id": session.get("goal_instance_id"), "session_id": session_id,
-            "agent_id": agent_id, "workspace_path": session.get("managed_worktree", goal["workspace_path"])}
+            "agent_id": agent_id, "workspace_path": (goal["workspace_path"] if missing_checkout(self.store, session)
+                else session.get("managed_worktree", goal["workspace_path"]))}
         return {"operation": "native_turn", "host": managed_session_host_for_session(session), "actor": actor,
             "turn_instance_id": "managed-session." + operation_id, "todo_id": todo_id,
             "work_kind": "native_turn", "validation_command": None}
@@ -608,9 +641,19 @@ class ManagedSessionTurn:
                 raise ValueError("the original creation request source is unavailable")
             creation = {"creation_proposal": facts["proposal"],
                 "current_original_task": facts["current_original_task"]}
-        # A missing checkout permits only the typed restore preview, never normal delivery.
-        restoring = repair is not None and "missing_worktree" in repair
-        (checkout, renewal) = (None, None) if restoring else verified_worktree(self.store, session or {})
+        checkout = renewal = None
+        if not (repair and "missing_worktree" in repair):
+            if missing_checkout(self.store, session or {}):
+                from ...control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
+                from ...control_plane.todos.list_readback import list_goal_todos
+
+                report["absent_checkout"] = session["managed_worktree"]
+                if request.get("todo_id"):
+                    task = list_goal_todos(registry_path=registry_path, runtime_root_arg=str(runtime_root),
+                        goal_id=actor["goal_id"], todo_id=request["todo_id"], role="agent").get("todo")
+                    report["workspace_contract"] = build_delivery_workspace_causality(task)
+            else:
+                checkout, renewal = verified_worktree(self.store, session or {})
         result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
             "session": session, "request": request, "turn": turn,
             **({"observed_worktree": str(checkout)} if checkout else {}),
@@ -631,6 +674,81 @@ class ManagedSessionTurn:
         if maintain_worktree and renewal and checkout and session and session.get("continue_goal") is True:
             renew_binding(self.store, session, checkout, renewal)
         return result
+
+    @guard_submission
+    def instruct(self, session_id: str, *, agent_id: str, operation_id: str, if_executor_id: str,
+                 if_permission_mode: str, goal_instance_id: str | None, message: str,
+                 attachments: list[dict[str, Any]], work_dir: Path, objective: str) -> tuple[dict[str, Any], bool]:
+        """Send local owner input to this exact Loop without selecting or creating work."""
+        request = self._request(session_id, agent_id, operation_id)
+        request.update(work_kind="owner_instruction", executor_id=if_executor_id, permission_mode=if_permission_mode)
+        if request["actor"]["goal_instance_id"] != goal_instance_id:
+            raise ValueError("the Goal lifetime changed before sending the instruction")
+        client_id = "managed.input." + operation_id
+        original = self.store.load_session(session_id) or {}
+
+        def validate(current: Mapping[str, object]) -> None:
+            if (current.get("managed_agent_id") != agent_id or current.get("agent_id") != if_executor_id
+                    or current.get("goal_instance_id") != goal_instance_id
+                    or current.get("session_mode") != "managed_runtime"
+                    or current.get("steward_context") is not None or current.get("project_context") is not None
+                    or any(current.get(key) != original.get(key) for key in (
+                        "goal_id", "managed_worktree", "managed_permission_mode", "executor_endpoint_id", "adapter_kind"))):
+                raise ValueError("managed Session or permission changed before sending")
+        if self.store.turn_for_client(session_id, client_id) is None:
+            self.admit(request)
+        turn, created = self.store.create_queued_turn(
+            session_id, client_turn_id=client_id, origin="web", message=message, attachments=attachments,
+            goal_instance_id=goal_instance_id, managed_instruction=request, validate_session=validate)
+        if turn.get("status") == "queued":
+            self.controller.resume_session_queue(session_id=session_id, work_dir=work_dir, objective=objective)
+        return turn, created
+
+    def execute_instruction(self, turn: dict[str, Any], session: dict[str, Any], adapter: Any,
+                            event_sink: Any, policy: dict[str, Any]) -> dict[str, Any]:
+        """Use the bound native executor, without starting the automatic work selector."""
+        from contextlib import contextmanager, nullcontext
+        from ...chat.oar_chat_adapter import OarChatAdapter
+        from ...usage_goal import observe_goal_execution
+        from .codex_adapter import CodexAppServerAdapter, CodexNetworkTaskGuard
+        from .managed_handoff import delivered_context, previous_context
+
+        sid, request = session["session_id"], turn["loopx_request"]
+        codex = isinstance(adapter, CodexAppServerAdapter)
+        if (not (codex or isinstance(adapter, OarChatAdapter))
+                or request["host"] != ("codex-app-server" if codex else "oar")):
+            raise ValueError("the original managed executor is unavailable")
+        if not codex:
+            from ...chat.oar_observation import managed_oar_binding_matches
+            if not managed_oar_binding_matches(self.controller, session):
+                raise ValueError("the original managed executor binding is unavailable")
+        owner = adapter.session if codex else adapter
+        prior = owner._launch_guard
+        message = previous_context(self.store, session, adapter, turn["message"],
+            lane="native_loopx", runtime_root=self.controller.coordination_runtime_root)
+
+        @contextmanager
+        def launch() -> Iterator[None]:
+            with prior() if prior else nullcontext():
+                current = self.store.load_turn(sid, turn["turn_id"])
+                if (not current or current.get("message") != turn["message"]
+                        or current.get("attachments") != turn.get("attachments")
+                        or self.admit(request, turn=current).get("instruction_policy") != policy
+                        or Path(owner.work_dir).resolve() != Path(request["actor"]["workspace_path"]).resolve()
+                        or (codex and (not owner._managed_goal_read_default or owner.uses_oar_backend
+                            or owner.thread_id != (self.store.load_session(sid) or {}).get("upstream_thread_id")))):
+                    raise ValueError("the original Loop changed before dispatch")
+                yield
+
+        owner._launch_guard = (CodexNetworkTaskGuard(launch, owner, full_access=True)
+                               if codex and policy["type"] == "dangerFullAccess" else launch)
+        try:
+            with observe_goal_execution(self.store.root.parent, session["goal_id"], host=session["agent_id"]):
+                result = adapter.start_native_task_turn(message, event_sink, policy, attachments=turn.get("attachments"))
+            delivered_context(adapter, lane="native_loopx")
+            return result
+        finally:
+            owner._launch_guard = prior
 
     def prepare_continuation(self, session_id: str, *, agent_id: str) -> dict[str, Any]:
         """Check the receiver before the owner retires an old wake source."""
@@ -743,12 +861,6 @@ class ManagedSessionTurn:
             "managed_agent_id": session.get("managed_agent_id"), "available": False, "turn": None}
         if session.get("managed_agent_id") and agent_id == session.get("managed_agent_id"):
             from .managed_goal_continuation import continuation_status
-            # Codex starts ordinary managed messages with the read-only default.
-            # Leased native tasks and steering have their own admission policy.
-            if (session.get("adapter_kind") == "codex_app_server"
-                    and session.get("session_mode") == "managed_runtime" and session.get("upstream_mode") == "chat"
-                    and not session.get("loopx_tools") and not (session.get("loopx_mode") or {}).get("enabled")):
-                result["message_read_only"] = True
             result["can_prepare_continuation"] = True
             result["continue_goal"] = session.get("continue_goal") is True
             # Unlike a newly opened receiver, an explicit pause survives preparation and resume.
@@ -761,7 +873,9 @@ class ManagedSessionTurn:
             if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
                 raise ValueError("invalid operation identity")
             # Readback of an accepted/unknown request is not another execution.
-            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id))
+            from .managed_history import wake_turn
+            result["turn"] = public_chat_turn(self.store.turn_for_client(session_id, "managed." + operation_id)
+                                              or wake_turn(self.store, session_id, operation_id))
         try:
             self.admit(self._request(session_id, agent_id or session.get("managed_agent_id") or "", "preview"))
             result["available"] = True
@@ -858,6 +972,35 @@ class ManagedSessionTurn:
         return turn
 
     @guard_submission
+    def advance(self, session_id: str, *, agent_id: str, operation_id: str) -> tuple[dict[str, Any], bool]:
+        """An enrolled Loop receives a wake, with the same plan and slot as a timer tick."""
+        from .managed_goal_continuation import advance_idle_session
+        from .managed_history import wake_turn
+        from .managed_worktree import admit_idle_request
+
+        if not MANAGED_OPERATION_ID_RE.fullmatch(operation_id):
+            raise ValueError("invalid operation identity")
+        prior = wake_turn(self.store, session_id, operation_id)
+        if prior:
+            if prior["loopx_request"]["actor"]["agent_id"] != agent_id:
+                raise ValueError("select the original managed Agent")
+            return prior, False
+        row = self.store.load_session(session_id) or {}
+        if (row.get("continue_goal") is not True
+                or self.store.turn_for_client(session_id, "managed." + operation_id)):
+            return self.submit(session_id, agent_id=agent_id, operation_id=operation_id)
+        request = admit_idle_request(self, session_id, agent_id)
+        worker = ManagedSessionTurn(self.controller)
+        worker._wake_id = operation_id
+        turn = advance_idle_session(worker, request["actor"])
+        if not turn:
+            existing = wake_turn(self.store, session_id, operation_id)
+            if existing:
+                return existing, False
+            raise ValueError("no eligible work for this managed Session")
+        return turn, True
+
+    @guard_submission
     def submit(self, session_id: str, *, agent_id: str, operation_id: str,
                if_session_updated_at: str | None = None,
                todo_id: str | None = None, monitor_deadline: str | None = None,
@@ -867,12 +1010,18 @@ class ManagedSessionTurn:
                _registered_watch: dict[str, Any] | None = None,
                _observed_activity_at: str | None = None,
                _idle_delegation: dict[str, str] | None = None,
+               _material_review_page_ref: str | None = None,
                _advancement_choices: dict[str, str] | None = None) -> tuple[dict[str, Any], bool]:
         from ...attached_session import managed_session_goal_commit
         from .steward_commands import native_goal_source
         controller = self.controller
         with session_owner(controller, session_id), controller._session_adapter_lock(session_id):
             request = self._request(session_id, agent_id, operation_id, todo_id)
+            if self._wake_id:
+                from .managed_history import wake_turn
+                existing = wake_turn(self.store, session_id, self._wake_id)
+                if existing:
+                    return existing, False
             if _automatic:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
@@ -887,6 +1036,10 @@ class ManagedSessionTurn:
                     request["registered_watch"] = _registered_watch
                 if _advancement_choices is not None:
                     request["advancement_choices"] = _advancement_choices
+            if _material_review_page_ref is not None:
+                if not _automatic:
+                    raise ValueError("only automatic continuation can submit an inbox review")
+                request["material_review_page_ref"] = _material_review_page_ref
             if _creation_request is not None:
                 request["creation_request"] = _creation_request
             if scheduled_window is not None:
@@ -977,7 +1130,7 @@ class ManagedSessionTurn:
                     if not self._creation_allowance(request):
                         raise ValueError("the original creation task has no current preparation admission")
                 accepted = self.store.accept_managed_turn(session_id, client_turn_id=client_id,
-                    expected_updated_at=if_session_updated_at,
+                    expected_updated_at=if_session_updated_at, managed_wake_id=self._wake_id,
                     message="Advance the currently admitted native LoopX work.",
                     display_message="生成本期定时报告。" if report_window is not None else
                         "执行本期定时任务。" if scheduled_window is not None else
@@ -1057,197 +1210,85 @@ class ManagedSessionTurn:
             return True
 
     def _creation_allowance(self, request: dict[str, Any]) -> bool:
-        """Read the existing typed selected-work admission, without binding or effects.
-
-        Preparation may require the native owner to claim a lease. Its final
-        admission and launch guards still own execution after this observation.
-        """
-        from ...cli_commands.quota_context import live_admission_inputs
-        from ...status import collect_status, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
-        from ...control_plane.quota.live_decision import build_live_quota_should_run_decision
-        from ...control_plane.scheduler.execution_context import scheduler_execution_context_for_turn
+        """Read the existing typed selected-work admission, without binding or effects."""
         from ...control_plane.work_items.action_selection_contract import decision_selection_admission
-        from ...control_plane.goals.first_party_host_admission import capture_first_party_host_goal_ref
-        from .steward_commands import native_goal_source
-        actor = request["actor"]
-        registry_path, root = native_goal_source(self.controller, actor["goal_id"])
-        status = collect_status(registry_path=registry_path,
-            runtime_root_override=str(root), limit=AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
-            goal_id=actor["goal_id"], agent_lane_id=actor["agent_id"],
-            available_capabilities=None, include_presentation_projections=False)
-        decision = build_live_quota_should_run_decision(status,
-            available_capabilities=None,
-            include_scheduler_detail=False, codex_app_current_rrule=None,
-            requested_action_todo_id=request["todo_id"], turn_instance_id=request["turn_instance_id"],
-            workspace_path=Path(actor["workspace_path"]),
-            goal_ref=capture_first_party_host_goal_ref(registry_path=registry_path,
-                goal_id=actor["goal_id"]),
-            scheduler_execution_context=scheduler_execution_context_for_turn(
-                host=str(request.get("host") or "codex-app-server"), execution_mode="isolated-headless"),
-            **live_admission_inputs(
-                registry_path=registry_path, runtime_root=root, goal_id=actor["goal_id"], agent_id=actor["agent_id"],
-            ),
-        )
-        return decision_selection_admission(decision, requested_todo_id=request["todo_id"]).admitted
+        from .managed_goal_continuation import _bound_continuation_decision
 
-    def _validation_source(
-        self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False,
-    ) -> dict[str, Any]:
-        from ...control_plane.goals.acceptance import TaskValidationUnavailable, read_task_validation_source
+        actor = request["actor"]
+        session = self.store.load_session(actor["session_id"]) or {}
+        decision = _bound_continuation_decision(
+            self.controller, actor=actor, session=session, todo_id=str(request["todo_id"]),
+            turn_instance_id=str(request["turn_instance_id"]), allowed_reply_routes=(),
+            include_goal_ref=True, host_override=str(request.get("host") or "codex-app-server"),
+        )
+        return bool(decision and decision_selection_admission(decision, requested_todo_id=request["todo_id"]).admitted)
+
+    def _core_task_validation(self, request: dict[str, Any]) -> CanonicalTurnTaskValidation:
         from .steward_commands import native_goal_source
 
         actor = request["actor"]
         registry_path, runtime_root = native_goal_source(self.controller, actor["goal_id"])
-        try:
-            return read_task_validation_source(registry_path=registry_path, runtime_root=runtime_root,
-                goal_id=actor["goal_id"], agent_id=actor["agent_id"], todo_id=todo_id,
-                workspace=Path(actor["workspace_path"]), allow_observation=allow_observation)
-        except TaskValidationUnavailable as exc:
-            raise ManagedTaskValidationUnavailable(str(exc)) from exc
+        workspace = Path(actor["workspace_path"]).resolve()
+        if (
+            self._core_validation is None
+            or self._core_validation.goal_id != actor["goal_id"]
+            or self._core_validation.agent_id != actor["agent_id"]
+            or self._core_validation.workspace != workspace
+        ):
+            self._core_validation = CanonicalTurnTaskValidation(
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                goal_id=actor["goal_id"],
+                agent_id=actor["agent_id"],
+                workspace=workspace,
+            )
+            self._core_validation.allow_undeclared_progress = self._allow_undeclared_progress
+        return self._core_validation
+
+    def _validation_source(
+        self, request: dict[str, Any], todo_id: str, *, allow_observation: bool = False,
+    ) -> dict[str, Any]:
+        return self._core_task_validation(request).read_source(todo_id, allow_observation=allow_observation)
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
                            _checked_work_identity: dict[str, str] | None = None) -> None:
-        from ...control_plane.turn_driver.driver import selected_turn_todo, turn_host_lineage
-        from ...control_plane.turn_driver.command_validation import build_loopx_turn_command_validator
-        from ...control_plane.goals.acceptance import run_goal_acceptance_validation_effect
-        # Dispatch can reuse its just-checked identity within this invocation;
-        # direct callers still check the complete source through the same owner.
-        if "work_contract" in native_request:
-            selected = _checked_work_identity
-            if selected is None:
-                selected = turn_host_lineage(native_request)
-        else:
-            selected = selected_turn_todo(native_request.get("turn_envelope") or {})
-        if not selected.get("todo_id"):
-            raise ManagedTaskValidationUnavailable("select an existing native task with independent validation")
-        self.validation_basis = self._validation_source(request, selected["todo_id"],
-            allow_observation=request.get("work_kind") == "native_turn" and not request.get("creation_request"))
-        if re.fullmatch(r"cadence_[a-f0-9]{64}", self.validation_basis.get("target_key") or "") and request.get("work_kind") != "scheduled_task":
-            raise ValueError("the original calendar Task must execute through its scheduled Session admission")
-        actor = request["actor"]
-        workspace = Path(actor["workspace_path"])
-        if self.validation_basis["plan"]["state"] == "unbound":
-            # A read-only observation cannot authorize a material result.
-            self.task_validator = None
-            return
-        validators = []
-        for effect in self.validation_basis["plan"]["effects"]:
-            if "criterion_id" not in effect:
-                if not effect.get("validation_argv"):
-                    raise ManagedTaskValidationUnavailable("the selected task requires its existing argv validation declaration")
-                # Preserve raw typed model-result JSON on the command's stdin,
-                # plus its existing receipt and optional reflection attestation.
-                validators.append(build_loopx_turn_command_validator(effect["validation_argv"],
-                    project=workspace, timeout_seconds=effect["validation_timeout_seconds"] or 20))
-            else:
-                def goal_check(_plan, _result, effect=effect):
-                    receipt = run_goal_acceptance_validation_effect(effect=effect,
-                        registry_path=self.controller.registry_path, goal_id=actor["goal_id"],
-                        validation_workspace_path=workspace)
-                    return {"status": "passed" if receipt["passed"] else "failed",
-                        "validator_kind": "command", "summary": receipt.get("summary") or
-                            ("independent Goal acceptance check passed" if receipt["passed"] else
-                             "independent Goal acceptance check failed"),
-                        "exit_code": receipt["exit_code"],
-                        **({"recovery_kind": "repair_required"} if not receipt["passed"] else {})}
-                validators.append(goal_check)
-
-        def validate_checks(plan, result):
-            receipts = [check(plan, result) for check in validators]
-            if len(receipts) == 1:
-                return receipts[0]
-            failed = next((row for row in receipts if row["status"] != "passed"), None)
-            # Keep the existing receipt contract and the caller's optional
-            # reflection attestation. Every required check has executed.
-            return failed or {**receipts[-1], "summary": f"{len(receipts)} independent task checks passed"}
-
-        self.task_validator = validate_checks
+        core = self._core_task_validation(request)
+        core.prepare(
+            native_request,
+            allow_observation=request.get("work_kind") == "native_turn" and not request.get("creation_request"),
+            checked_work_identity=_checked_work_identity,
+            disallow_unscheduled_cadence=request.get("work_kind") != "scheduled_task",
+        )
 
     @property
     def observing_undeclared_task(self) -> bool:
-        return bool(self.validation_basis and self.validation_basis["plan"].get("reason") == "no_declaration")
+        basis = self.validation_basis
+        return bool(basis and basis["plan"].get("reason") == "no_declaration")
 
     def recheck_observation(self, request: dict[str, Any]) -> None:
         basis = self.validation_basis
         if basis is None:
             raise ValueError("the observed original task or its acceptance changed")
         fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
-        if not self.allow_undeclared_progress:
-            if fresh != basis:
-                raise ValueError("the observed original task or its acceptance changed")
-            return
-        # Write-authorized undeclared turns may update Todo lifecycle state directly
-        # via LoopX CLI (aligned with `loopx quota`); still guard immutable task
-        # identity and acceptance declaration fields against drift or tampering.
-        immutable_keys = (
-            "todo_id",
-            "role",
-            "text",
-            "plan",
-            "completion_validation_required",
-            "completion_validation_sha256",
-            "task_repository",
-        )
-        if any(fresh.get(key) != basis.get(key) for key in immutable_keys):
-            raise ValueError("the observed original task or its acceptance changed")
-
-    def validator(self, request: dict[str, Any], *, turn_id: str):
-        """Execute the current owner-resolved Goal and required Todo checks.
-
-        No browser or model argument may install a host validation command.
-        Definition, work, claim and lifecycle must agree before and after the
-        existing validators read the task's real artifact.
-        """
-        from ...control_plane.turn_driver.driver import (
-            COMPLETE_TURN_PLAN_SCHEMA_VERSION, selected_turn_todo, turn_host_lineage,
+        CanonicalTurnTaskValidation.verify_observation_basis(
+            basis,
+            fresh,
+            allow_undeclared_progress=self.allow_undeclared_progress,
         )
 
-        def validate(plan, result):
-            actor = request["actor"]
-            # Model work is a reentry boundary. Recheck the complete source;
-            # only an absent contract retains historical envelope decoding.
-            selected = (turn_host_lineage(plan) if "work_contract" in plan or plan.get("schema_version") == COMPLETE_TURN_PLAN_SCHEMA_VERSION
-                        else selected_turn_todo(plan.get("turn_envelope") or {}))
-            basis = self.validation_basis
-            if not basis or basis["plan"]["todo_id"] != selected["todo_id"]:
-                raise ValueError("the original task validation source was not captured before model work")
-            if not self.task_validator:
-                if not (self.observing_undeclared_task and self.allow_undeclared_progress):
-                    raise ValueError("the original task validation source was not captured before model work")
-                self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))
-                self.recheck_observation(request)
-                result_kind = str(result.get("result_kind") or "")
-                if result_kind == "validated_completion":
-                    return {
-                        "status": "failed",
-                        "validator_kind": "undeclared_progress_boundary",
-                        "summary": "undeclared task cannot settle validated_completion without independent completion validation",
-                    }
-                if result_kind in {"validated_progress", "replan_required", "repair_required"}:
-                    return {
-                        "status": "passed",
-                        "validator_kind": "undeclared_progress_boundary",
-                        "summary": "write-authorized undeclared task settled non-completion progress within approved Goal write scope",
-                    }
-                return {
-                    "status": "failed",
-                    "validator_kind": "undeclared_progress_boundary",
-                    "summary": f"unsupported result_kind for undeclared task settlement: {result_kind}",
-                }
+    def validator(
+        self, request: dict[str, Any], *, turn_id: str,
+        captured_material_page_state: Mapping[str, Any] | None = None,
+    ):
+        """Delegate postcondition, undeclared-progress, and work-lane checks to Core `turn_driver`."""
+        from ...cli_commands.lark_inbox import verify_material_review_work_lane
 
-            def current():
-                self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id))
-                fresh = self._validation_source(request, selected["todo_id"])
-                if (fresh["plan"]["task_basis_sha256"] != basis["plan"]["task_basis_sha256"]
-                        or fresh["plan"]["observation"]["basis_sha256"] != basis["plan"]["observation"]["basis_sha256"]):
-                    raise ValueError("the selected task's validation source or work changed")
-
-            current()
-            receipt = self.task_validator(plan, result)
-            current()
-            return receipt
-
-        return validate
+        actor = request["actor"]
+        return self._core_task_validation(request).build_validator(
+            recheck_admission=lambda: self.admit(request, turn=self.store.load_turn(actor["session_id"], turn_id)),
+            captured_material_page_state=captured_material_page_state,
+            verify_work_lane=verify_material_review_work_lane if captured_material_page_state is not None else None,
+        )
 
 
 def _compact_managed_monitor_entry(

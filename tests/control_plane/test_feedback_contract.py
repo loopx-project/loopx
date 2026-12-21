@@ -314,3 +314,61 @@ def test_append_human_reward_error_boundaries_and_patched_loader(
             actor_kind="owner",
             write_active_state_summary=True,
         )
+
+
+def test_reward_rendering_ts_bridge_preserves_enum_and_set_containers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from enum import Enum
+
+    class RewardEnum(str, Enum):
+        POSITIVE = "positive"
+
+    class KindEnum(str, Enum):
+        ROUTE = "route"
+
+    calls: list[str] = []
+    real_rpc = reward_rendering.effect_runtime_projection_result
+
+    def spy_rpc(method: str, params: dict[str, object]) -> object:
+        calls.append(f"{method}:{params.get('operation')}")
+        return real_rpc(method, params)
+
+    monkeypatch.setattr(reward_rendering, "effect_runtime_projection_result", spy_rpc)
+
+    compacted = reward_rendering.compact_reward(
+        recorded_at="2026-10-01T00:00:00Z",
+        decision="continue",
+        reward=RewardEnum.POSITIVE,
+        reason_summary="Verified route",
+        follow_up=None,
+        lesson={"kind": KindEnum.ROUTE, "summary": "Keep narrow checks", "avoid": {"broad-run"}},
+    )
+    assert compacted["reward"] == "positive"
+    assert calls == ["runtime.reward_rendering.project:compact_reward"]
+
+    calls.clear()
+    markdown = reward_rendering.render_reward_markdown(
+        MappingProxyType(
+            {
+                "ok": True,
+                "goal_id": "g-1",
+                "index_path": "index.jsonl",
+                "appended": True,
+                "dry_run": False,
+                "selected_run": {"generated_at": "2026-10-01T00:00:00Z", "json_exists": True, "markdown_exists": False},
+                "human_reward": compacted,
+            }
+        )
+    )
+    assert calls == ["runtime.reward_rendering.project:render_reward_markdown"]
+    assert "- ok: `True`" in markdown
+    assert "- artifacts: `True/False`" in markdown
+
+    scoped = reward_rendering._compact_reward_lesson_scope_value(
+        "target_surface", MappingProxyType({1: "skip", "lanes": ("cli", "cli", "status")})
+    )
+    assert scoped == {"lanes": ["cli", "status"]}
+    secret = "Bear" + "er " + "x" * 24
+    with pytest.raises(ValueError, match="private-looking value"):
+        reward_rendering._compact_reward_lesson_scope_value("target_surface", (secret,))

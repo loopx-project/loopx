@@ -443,7 +443,7 @@
         "autonomous_replan_required": "An autonomous replan is required and its scope applies to this agent. It is one of REPLAN_ACTIONS, so the route is replan_required.",
         "blocked_health": "Existing result of quotaEffectiveAction; previously missed because the literal scan did not inspect declared return functions.",
         "blocked_wait": "Existing result of quotaEffectiveAction; previously missed because the literal scan did not inspect declared return functions.",
-        "boundary_projection_repair": "A required write scope is missing from the projected goal boundary; trigger required_write_scope_missing_from_goal_boundary.",
+        "boundary_projection_repair": "Historical directory mismatch repair. Retained for original Turn recovery only.",
         "capability_bridge_repair": "Capability repair is allowed once workspace repair and self-repair are not; the capability bridge is repaired before delivery.",
         "control_plane_health_repair": "Control-plane health repair for an unavailable closeout query or a stall health blocker; recommended_mode repair_control_plane_health. One of the five self-repair spend actions that stand in for the generic control_plane_repair.",
         "control_plane_projection_repair": "Stall repair for a lane left waiting with no owner projection; trigger waiting_without_owner_projection.",
@@ -481,7 +481,6 @@
         "loopx/control_plane/quota/heartbeat_receipt.py::fail_heartbeat_receipt",
         "loopx/control_plane/quota/live_decision.py::_apply_pending_capability_intent_precedence",
         "loopx/control_plane/work_items/action_portfolio.ts::reconcileRetainedActionSelection",
-        "loopx/control_plane/quota/projection_repair.py::build_boundary_projection_repair_hint",
         "loopx/control_plane/quota/projection_repair.py::build_state_projection_gap_repair_hint",
         "loopx/control_plane/quota/settlement_precedence.py::settled_replay_fields",
         "loopx/control_plane/quota/should_run.py::build_quota_paused_should_run_payload",
@@ -494,7 +493,12 @@
         "loopx/control_plane/todos/decision_scope.py::build_required_decision_scope_repair_hint",
         "loopx/control_plane/todos/user_gate.py::apply_scoped_user_gate_fallback_projection"
       ],
-      "compatibility_only": {},
+      "compatibility_only": {
+        "boundary_projection_repair": {
+          "reason": "Signed Turn envelopes can retain a prior scope repair. Preserve their original non-delivery route during recovery.",
+          "retirement": "Remove with the last supported envelope reader that accepts these historical repair receipts."
+        }
+      },
       "return_producers": [
         "loopx/control_plane/quota/run_decision.ts::quotaEffectiveAction",
         "loopx/control_plane/quota/run_decision.ts::taskOrchestrationEffectiveAction"
@@ -1016,7 +1020,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/chat_store.py::CHAT_SESSION_MODES",
+        "python": "loopx/chat/store.py::CHAT_SESSION_MODES",
         "typescript": "loopx/control_plane/collaboration/session_quota_fabric_contract.ts::SESSION_MODES"
       },
       "values": [
@@ -1024,8 +1028,8 @@
         "attached_host"
       ],
       "value_notes": {
-        "managed_runtime": "Default execution mode in loopx/chat_store.py when creating a LoopX-owned runtime session; preserved across governed session handover without implicit mode switching.",
-        "attached_host": "Explicitly bound execution mode when attaching an external host session with a non-empty host_surface in loopx/chat_store.py; preserved across governed session handover without implicit mode switching."
+        "managed_runtime": "Default execution mode in loopx/chat/store.py when creating a LoopX-owned runtime session; preserved across governed session handover without implicit mode switching.",
+        "attached_host": "Explicitly bound execution mode when attaching an external host session with a non-empty host_surface in loopx/chat/store.py; preserved across governed session handover without implicit mode switching."
       }
     },
     "session_fabric_ssh_connection_state": {

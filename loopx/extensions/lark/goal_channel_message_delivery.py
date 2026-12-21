@@ -1,16 +1,16 @@
 from __future__ import annotations
 
 import hashlib
-import html
 import json
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from ...file_lock import exclusive_file_lock
+from ..ts_runtime import invoke_ts_module_export
 from .goal_channel_contracts import binding_for_goal, read_goal_channel_binding
-from .goal_channel_delivery_contract import goal_channel_delivery_route
+from .ts_bridge import goal_channel_delivery_route
 from .goal_channel_targets import (
     goal_channel_target_for_name,
     read_goal_channel_targets,
@@ -204,159 +204,30 @@ def _message_card(value: Mapping[str, Any]) -> Mapping[str, Any] | None:
     return parsed if isinstance(parsed, Mapping) else None
 
 
+_TS_CARD_CALLBACK_MODULE = "packages/loopx-lark/src/card-callback.ts"
+
+
 def normalized_card_text(card: Mapping[str, Any]) -> str | None:
-    if card.get("schema") == "2.0":
-        return _normalized_card_v2_text(card)
-    header = card.get("header")
-    elements = card.get("elements")
-    if not isinstance(header, Mapping) or not isinstance(elements, list):
-        return None
-    title = header.get("title")
-    title = title.get("content") if isinstance(title, Mapping) else None
-    if not isinstance(title, str) or not elements:
-        return None
-    paragraphs = elements
-    footer = None
-    if len(elements) >= 3 and elements[-2] == {"tag": "hr"}:
-        note = elements[-1]
-        match note:
-            case {
-                "tag": "note",
-                "elements": [{"tag": "plain_text", "content": str(footer)}],
-            }:
-                paragraphs = elements[:-2]
-            case _:
-                return None
-
-    lines = [f'<card title="{title}">']
-    for paragraph in paragraphs:
-        match paragraph:
-            case {
-                "tag": "div",
-                "text": {"tag": "lark_md" | "plain_text", "content": str(text)},
-            } if len(paragraph) == 2:
-                lines.append(text)
-            case _:
-                return None
-    if footer:
-        lines.extend(["---", f"📝 {footer}"])
-    lines.append("</card>")
-    return "\n".join(lines)
-
-
-def _text_content(value: object) -> str | None:
-    if not isinstance(value, Mapping):
-        return None
-    content = value.get("content")
-    return content if isinstance(content, str) and content else None
-
-
-def _card_v2_element_lines(value: object) -> list[str] | None:
-    if not isinstance(value, Mapping):
-        return None
-    tag = value.get("tag")
-    if tag == "markdown":
-        content = value.get("content")
-        # The provider's userDSL describes rendered Markdown, including entity
-        # decoding. Plain-text elements below retain their literal content.
-        return (
-            [html.unescape(content)] if isinstance(content, str) and content else None
-        )
-    if tag in {"plain_text", "text"}:
-        content = value.get("content") or value.get("text")
-        return [content] if isinstance(content, str) and content else None
-    if tag == "button":
-        label = _text_content(value.get("text"))
-        if not label:
-            return None
-        text = f"[{label}]"
-        if "confirm" in value:
-            confirm = value["confirm"]
-            if not isinstance(confirm, Mapping):
-                return None
-            title = _text_content(confirm.get("title"))
-            body = _text_content(confirm.get("text"))
-            if not title or not body:
-                return None
-            text += f"(confirm:{json.dumps(f'{title}: {body}', ensure_ascii=False)})"
-        return [text]
-    children: object = None
-    if tag == "column_set":
-        children = value.get("columns")
-    elif tag == "column":
-        children = value.get("elements")
-    if not isinstance(children, list):
-        return None
-    lines: list[str] = []
-    button_labels: list[str] = []
-    for child in children:
-        child_lines = _card_v2_element_lines(child)
-        if child_lines is None:
-            return None
-        if (
-            isinstance(child, Mapping)
-            and child.get("tag") == "column"
-            and isinstance(child.get("elements"), list)
-            and all(
-                isinstance(item, Mapping) and item.get("tag") == "button"
-                for item in child["elements"]
-            )
-        ):
-            button_labels.extend(child_lines)
-        else:
-            lines.extend(child_lines)
-    if button_labels:
-        lines.append(" ".join(button_labels))
-    return lines
-
-
-def _normalized_card_v2_text(card: Mapping[str, Any]) -> str | None:
-    header = card.get("header")
-    body = card.get("body")
-    if not isinstance(header, Mapping) or not isinstance(body, Mapping):
-        return None
-    title = _text_content(header.get("title"))
-    subtitle = _text_content(header.get("subtitle"))
-    elements = body.get("elements")
-    tags = header.get("text_tag_list")
-    if not title or not isinstance(elements, list) or not elements:
-        return None
-    attributes = f'title="{title}"'
-    if subtitle:
-        attributes += f' subtitle="{subtitle}"'
-    lines = [f"<card {attributes}>"]
-    if tags is not None:
-        if not isinstance(tags, list):
-            return None
-        for item in tags:
-            if not isinstance(item, Mapping):
-                return None
-            text = _text_content(item.get("text"))
-            if not text:
-                return None
-            lines.append(f"「{text}」")
-    for element in elements:
-        element_lines = _card_v2_element_lines(element)
-        if element_lines is None:
-            return None
-        lines.extend(element_lines)
-    lines.append("</card>")
-    return "\n".join(lines)
+    return cast(
+        str | None,
+        invoke_ts_module_export(
+            _TS_CARD_CALLBACK_MODULE,
+            "cardCallbackRpcDispatch",
+            {"op": "normalized_card_text", "card": dict(card)},
+        ),
+    )
 
 
 def card_projection_matches(
     observed: Mapping[str, Any], expected: Mapping[str, Any]
 ) -> bool:
     """Compare an exact card or its provider-normalized visible projection."""
-
-    if observed == expected:
-        return True
-    observed_text = normalized_card_text(observed)
-    expected_text = normalized_card_text(expected)
-    return (
-        observed_text is not None
-        and expected_text is not None
-        and observed_text == expected_text
+    return bool(
+        invoke_ts_module_export(
+            _TS_CARD_CALLBACK_MODULE,
+            "cardCallbackRpcDispatch",
+            {"op": "card_projection_matches", "observed": dict(observed), "expected": dict(expected)},
+        )
     )
 
 
@@ -378,15 +249,18 @@ def message_card_matches(
 ) -> bool:
     if expected is None:
         return False
-    observed = _message_card(value)
-    if isinstance(observed, Mapping) and observed == expected:
-        return True
-    if not allow_normalized:
-        return False
-    if isinstance(observed, Mapping) and card_projection_matches(observed, expected):
-        return True
-    content = value.get("content")
-    return isinstance(content, str) and content == normalized_card_text(expected)
+    return bool(
+        invoke_ts_module_export(
+            _TS_CARD_CALLBACK_MODULE,
+            "cardCallbackRpcDispatch",
+            {
+                "op": "message_card_matches",
+                "value": dict(value),
+                "expected": dict(expected),
+                "allowNormalized": allow_normalized,
+            },
+        )
+    )
 
 
 def _message_sender(value: Mapping[str, Any]) -> tuple[str, str]:

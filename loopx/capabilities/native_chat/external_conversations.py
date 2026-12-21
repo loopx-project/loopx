@@ -25,7 +25,7 @@ from ...chat.ingress import (
     resolve_external_admission_source,
 )
 from ...chat.ingress_common import as_mapping as _as_mapping, session_live_steering_supported
-from ...chat_store import (
+from ...chat.store import (
     CHAT_SESSION_MODE_ATTACHED, ChatSessionStore, RESUMABLE_SESSION_STATES,
     _atomic_write_json as _atomic_write_json, _read_json as _read_json, public_chat_turn,
 )
@@ -43,7 +43,8 @@ from .file_discovery import (
     _same_store_method, cached_external_conversations, external_source_route_path, file_change_fingerprint,
     later_equivalent_source_input, latest_selection_target_from_discovery, observe_quota_backlog_batch,
     observed_turn_event_summary, recovery_journal_fields, resolve_fresh_steward_flexible_allocation,
-    selection_rows_from_discovery, source_control_fields, strip_turn_attachment_bytes,
+    selection_rows_from_discovery, source_control_fields, steward_session_retains_flexible_channel,
+    strip_turn_attachment_bytes,
 )
 from .steward_commands import ExternalStewardCommissionMixin
 
@@ -120,7 +121,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                                metadata_capacity: dict[str, Any] | None = None,
                                failure_notice_receipt_unknown: bool = False,
                                discovery_reads: _RecoveryDiscoveryReads | None = None) -> dict[str, Any]:
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if discovery_reads is not None and not discovery_only:
             raise ValueError("discovery observations cannot authorize recovery")
@@ -208,8 +209,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         elif turn.get("status") == "failed" and session.get("agent_id") == "codex":
             # Native history cannot see a newer request that is still in the FIFO.
             # Read the Core receipt when the source journal has not settled yet.
-            later_equivalent = later_equivalent_source_input(row, read_source_controls, store.turn_for_client)
-        from ...chat_manager import steward_machine_defaults
+            later_equivalent = later_equivalent_source_input(
+                row, read_source_controls, store.turn_for_client,
+                delivered_match=(result_review_evidence.delivered_reply_matcher(store, session, turn)
+                    if turn.get("error_code") == "server_restarted" and session.get("steward_context") else None),
+            )
+        from ...chat.manager import steward_machine_defaults
         recovery_row = {key: value for key, value in row.items() if key != "attachments"}
         review_preparation = None
         if reservation.get("legacy_result_review"):
@@ -339,7 +344,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         return rows
 
     def _codex_quota_route_capacity(self, session: dict[str, Any]) -> dict[str, Any] | None:
-        from ...chat_manager import manager_session_quota_route
+        from ...chat.manager import manager_session_quota_route
         route = manager_session_quota_route(self.controller, session)
         return route if route and route["allocation"]["executor_endpoint"] == "codex" else None
 
@@ -505,7 +510,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         failed Turn or fabricates successful execution.
         """
         from .codex_adapter import CodexAppServerAdapter, completed_result_review_readback
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         path = self.root / f"{request_ref}.json"
         with exclusive_file_lock(path, operation="admit_external_chat_request"):
@@ -736,13 +741,13 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 model = session.get("requested_agent_model_id") or session.get("agent_model_id")
                 route = None
                 if session.get("steward_context") is not None:
-                    from ...chat_manager import manager_session_quota_route
+                    from ...chat.manager import manager_session_quota_route
                     route = manager_session_quota_route(self.controller, session)
                     if route:
                         endpoint = route["allocation"]["executor_endpoint"]
                         model = route["allocation"]["model"]
                 if endpoint == "antigravity":
-                    from ...chat_manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
+                    from ...chat.manager import MANAGER_AGENT_GOAL_ID, manager_session_model_allocation
                     from ..steward_executor import allocation as alloc
                     from .antigravity_adapter import (
                         discover_antigravity_language_server,
@@ -934,7 +939,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         The provider retains history provenance; Core retains the answer-only
         reservation before the same canonical queue can dispatch it.
         """
-        from ...chat_manager import MANAGER_CONTEXT_VERSION
+        from ...chat.manager import MANAGER_CONTEXT_VERSION
 
         if (not all(_REQUEST_JOURNAL_STEM.fullmatch(v) for v in (request_ref, binding_id, str(source.get("source_ref"))))
                 or not callable(source_preflight)):
@@ -1064,7 +1069,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
         error_message: str, historical: bool = False, allowed_row_turns: set[str | None] | None = None,
         require_project_context: bool = False, require_empty_queue: bool = False,
     ) -> tuple[dict[str, Any], dict[str, Any] | None, dict[str, Any], dict[str, Any], list[dict[str, Any]]]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         store = self.controller.store
         sid = session["session_id"]
@@ -1095,7 +1100,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_metadata_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                  observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self.recovery_context(session, turn)
         if not continuation or continuation.get("metadata_review") is not True:
@@ -1141,7 +1146,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 "context_handoff": continuation["metadata_handoffs"]}, ensure_ascii=False))
 
     def _checked_answer_review(self, session: dict[str, Any], turn: dict[str, Any], *, observe_native: bool = False) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .antigravity_adapter import AntigravityAdapter
 
         continuation = self.recovery_context(session, turn)
@@ -1309,7 +1314,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def validate_metadata_review_response(self, session: dict[str, Any], turn: dict[str, Any],
                                          response: dict[str, Any]) -> dict[str, Any]:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
 
         continuation = self._checked_metadata_review(session, turn)
         if continuation is None:
@@ -1340,7 +1345,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
 
     def _checked_completed_result_review(self, session: dict[str, Any], turn: dict[str, Any], *,
                                          native: Any = None) -> dict[str, Any] | None:
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_result_review_readback
 
         review = self.recovery_context(session, turn)
@@ -1372,7 +1377,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
     def prepare_continuation_input(self, session: dict[str, Any], turn: dict[str, Any],
                                    native: Any, message: str) -> str:
         """Recheck reserved unfinished work at dispatch; keep the stored input intact."""
-        from ...chat_agent import CodexChatAgentError
+        from ...hosts.errors import CodexChatAgentError
         from .codex_adapter import completed_work_readback
 
         result_review = self._checked_completed_result_review(session, turn, native=native)
@@ -1485,8 +1490,7 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
                 if candidates:
                     latest = max(candidates, key=lambda item: str(item.get("created_at") or ""))
                     steward_candidate = controller.store.load_session(latest["session_id"])
-                    allocation = (steward_candidate or {}).get("manager_executor_allocation")
-                    if isinstance(allocation, dict) and allocation.get("selection_policy") == "flexible":
+                    if steward_candidate and steward_session_retains_flexible_channel(steward_candidate):
                         self.bindings.session_context(steward_candidate["steward_context"], session=steward_candidate)
                         current = steward_candidate
         return current, steward_candidate, authority
@@ -1503,13 +1507,12 @@ class ChatExternalConversations(ExternalStewardCommissionMixin):
             candidates = []
             for _, session in self.controller.store.iter_session_metadata():
                 saved = session.get("steward_context") or session.get("project_context") or {}
-                allocation = session.get("manager_executor_allocation") or {}
                 if (saved.get("binding_id") == binding["binding_id"]
                         and saved.get("source_ref") == source["source_ref"]
                         and (saved.get("topic_ref") or None) == (source.get("topic_ref") or None)
                         and session.get("status") in RESUMABLE_SESSION_STATES
                         and (session.get("agent_id") == binding["executor_endpoint_id"]
-                            or binding["context_kind"] == "steward" and allocation.get("selection_policy") == "flexible")):
+                            or binding["context_kind"] == "steward" and steward_session_retains_flexible_channel(session))):
                     candidates.append(session)
             current = max(candidates, key=lambda item: str(item.get("created_at") or ""), default=None)
         steerable = session_live_steering_supported(current, controller=self.controller)

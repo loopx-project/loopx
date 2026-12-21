@@ -35,7 +35,7 @@ from loopx.capabilities.manager_context.roundtrip import (
     project_chat_session_snapshot,
 )
 from loopx.capabilities.manager_context.tracking import query
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.mark.parametrize("raw_path", [
@@ -1252,6 +1252,42 @@ def test_peer_updates_have_independent_read_and_consumption_receipts(scenario):
     assert returns(root, "delivery", "builder")["items"] == []
     assert return_result(root, "delivery", "reviewer", rid, "Evidence checked; review complete.", update_id="evidence-ready")["result_key"] == update["result_key"]
     assert returns(root, "delivery", "builder")["items"] == []
+
+
+def test_owner_status_distinguishes_request_assessment_from_each_result(scenario):
+    from loopx.capabilities.manager_context import acknowledge
+    from loopx.control_plane.collaboration.peers import return_result
+
+    root, registry, brief, _, _, _, parent = scenario
+    rid = request(root, registry, "delivery", "builder", "reviewer", "revisions", brief, parent)["request_id"]
+    acknowledge(root, "delivery", "reviewer", rid, "adopt", "Will review")
+    return_result(root, "delivery", "reviewer", rid, "Original review")
+    update = return_result(root, "delivery", "reviewer", rid, "Second review", update_id="second")
+
+    def status():
+        [row] = cli(root, registry, "reviewer", "status", "--request-id", rid)["rows"]
+        assert row["decision"]["status"] == "adopt"
+        assert "read_token" not in json.dumps(row)
+        assert "private-turn" not in json.dumps(row)
+        first, second = row["return_replies"]
+        assert second["result_key"] == update["result_key"]
+        return [reply.get("requester_disposition") for reply in (first, second)]
+
+    assert status() == [None, None]
+    read_inbox(root, registry, "delivery", "builder", turn_instance_id="private-turn")
+    consume_return(root, "delivery", "builder", rid, turn_instance_id="private-turn", disposition="deferred")
+    assert status() == [None, None]
+    consume_return(root, "delivery", "builder", rid, result_key=update["result_key"],
+                   turn_instance_id="private-turn", disposition="rejected")
+    assert status() == [None, "rejected"]
+    [pending] = returns(root, "delivery", "builder")["items"]
+    assert pending["text"] == "Original review"
+    read_inbox(root, registry, "delivery", "builder", turn_instance_id="private-turn-next")
+    consume_return(root, "delivery", "builder", rid, turn_instance_id="private-turn-next", disposition="accepted")
+    assert status() == ["accepted", "rejected"]
+    assert returns(root, "delivery", "builder")["items"] == []
+    assert query(root, registry, goal_ids=["delivery"], owner_scope=False,
+                 channel_id="manager.external.other", request_id=rid)["rows"] == []
 
 
 def test_peer_update_rejects_another_results_read_and_consumption_receipts(scenario):

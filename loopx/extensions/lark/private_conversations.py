@@ -22,7 +22,7 @@ from ...capabilities.native_chat.external_conversations import (
     ChatExternalConversations, QUOTA_BACKLOG_BATCH_SIZE, STEWARD_BINDING_ADOPTION_PENDING,
 )
 from ...capabilities.native_chat.file_discovery import FileChatDiscovery
-from ...chat_store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
+from ...chat.store import TERMINAL_TURN_STATES, ChatSessionStore, _atomic_write_json, _read_json
 from ...control_plane.effect_runtime import effect_runtime_request_scope
 from ...file_lock import exclusive_file_lock
 from . import private_mention_topics, private_steward_triage as triage
@@ -44,9 +44,9 @@ from .private_answer_images import (
     PrivateAnswerImageMixin,
 )
 from .private_delivery_discovery import (
-    PrivateDeliveryDiscovery, answer_image_retry_waits, answer_image_source_matches, answer_media_dispatch,
-    context_recovery_backoff_valid, context_recovery_fingerprints, failure_notice_receipt_unknown,
-    is_answer_image_followup, prepared_steward_binding_waits, record_context_recovery_noop_backoff,
+    PrivateDeliveryDiscovery, PrivateDeliveryHint, answer_image_source_matches, answer_media_dispatch,
+    context_recovery_backoff_valid, context_recovery_fingerprints, pending_terminal, private_delivery_hint,
+    prepared_steward_binding_waits, record_context_recovery_noop_backoff,
     resumable_answer_image_session as resumable_answer_image_session,
 )
 from .private_images import private_message_caption, private_message_images
@@ -1112,7 +1112,7 @@ class LarkPrivateConversations(
                 project=self.runtime_root, config_path=config, attempt=phase_state["attempt"], text=text,
             )
             verified = cast(Callable[..., Payload], verify_chat_images)(
-                profile=profile, message_id=_str_field(image_attempt, "message_ref"),
+                profile=profile, chat_id=chat_id, message_id=_str_field(image_attempt, "message_ref"),
                 text=image_text, attachments=list(image_attachments), keys=image_keys,
                 private_transport=self, before_read=image_authorized,
             )
@@ -1130,7 +1130,7 @@ class LarkPrivateConversations(
         paths = [
             path for path, row, _ in self._body_discovery.rows()
             if row["status"] != "delivered" and triage.pending(row)
-            and not is_answer_image_followup(row) and not failure_notice_receipt_unknown(row)
+            and not private_delivery_hint(row).recovery
         ]
         return [*paths, *self._pending_web_projection_paths()]
 
@@ -1183,10 +1183,10 @@ class LarkPrivateConversations(
         )
         for path, row, repairs, path_fp in entries:
             scanned_rows.append((path, row, repairs))
-            receipt_unknown = failure_notice_receipt_unknown(row)
+            hint = private_delivery_hint(row, now)
             due_at = row.get("historical_images_due_at")
-            if row["status"] != "delivered" and not receipt_unknown:
-                if triage.pending(row) and not answer_image_retry_waits(row, now):
+            if row["status"] != "delivered" and not hint.receipt_unknown:
+                if triage.pending(row) and not hint.wait:
                     paths.append(path)
             elif isinstance(due_at, (int, float)) and due_at <= now:
                 paths.append(path)
@@ -1210,10 +1210,7 @@ class LarkPrivateConversations(
                     now_mono = time.monotonic()
                     stagger = zlib.crc32(path.name.encode("utf-8")) % 60
                     self._context_recovery_probe_at[path] = now_mono + 60 + stagger
-                    candidate = (
-                        recovery_candidate(request_ref, failure_notice_receipt_unknown=True)
-                        if receipt_unknown else recovery_candidate(request_ref)
-                    )
+                    candidate = recovery_candidate(request_ref, **hint.recovery_options)
                     if repairs or candidate:
                         self._context_recovery_probe_at[path] = now_mono + 60
                         ts_ms = _recovery_timestamp_ms(row)
@@ -1251,8 +1248,7 @@ class LarkPrivateConversations(
         row = _read_json(path)
         card = _mapping(row.get("triage"))
         return (
-            row.get("status") == "delivered" or is_answer_image_followup(row)
-            or failure_notice_receipt_unknown(row)
+            row.get("status") == "delivered" or private_delivery_hint(row).recovery
             or bool(card.get("send_started_at") or card.get("message_id"))
         )
 
@@ -1341,26 +1337,26 @@ class LarkPrivateConversations(
         self.core.recover(request_ref=_str_field(row, "request_ref"))
         record_event_timing(profile, message_id, "core_recovery_returned")
 
-    def _reconcile_context_recovery(self, path: Path, row: Payload) -> tuple[Payload, int | None]:
-        receipt_unknown = failure_notice_receipt_unknown(row)
+    def _reconcile_context_recovery(
+        self, path: Path, row: Payload, hint: PrivateDeliveryHint,
+    ) -> tuple[Payload, int | None]:
         request_ref = _str_field(row, "request_ref")
+        options = hint.recovery_options
         eligible = (
             row.get("session_id") and row.get("turn_id")
-            and (row["status"] == "delivered" or (row["status"] == "accepted" and (
-                self.core.context_recovery_candidate(request_ref, failure_notice_receipt_unknown=True)
-                if receipt_unknown else self.core.context_recovery_candidate(request_ref))))
+            and (row["status"] == "delivered" or (row["status"] == "accepted"
+                 and self.core.context_recovery_candidate(request_ref, **options)))
         )
         if not eligible:
-            if receipt_unknown:
+            if hint.receipt_unknown:
                 self._record_context_recovery_noop_backoff(path, row)
                 return row, 0
             return row, None
+
         def obs(selected: Payload) -> Payload | None:
             return self._recovery_source_observation(row, selected)
-        recovered = (
-            self.core.recover_failed_request(request_ref, source_observation=obs, failure_notice_receipt_unknown=True)
-            if receipt_unknown else self.core.recover_failed_request(request_ref, source_observation=obs)
-        )
+
+        recovered = self.core.recover_failed_request(request_ref, source_observation=obs, **options)
         native_rec = _mapping(recovered.get("native_result_recovery"))
         if row["status"] == "delivered" and native_rec and native_rec.get("turn_id") == recovered.get("turn_id"):
             delivered_native = self._reconcile_native_result(path, recovered)
@@ -1378,7 +1374,7 @@ class LarkPrivateConversations(
                 row.update(status="accepted", turn_id=recovered["turn_id"], context_recovery=recovered["context_recovery"])
                 _atomic_write_json(path, row)
             return row, None
-        if receipt_unknown:
+        if hint.receipt_unknown:
             self._record_context_recovery_noop_backoff(path, row)
             return row, 0
         if row["status"] == "delivered":
@@ -1532,6 +1528,7 @@ class LarkPrivateConversations(
         if path.parent == self.root / "web-projections":
             return self._reconcile_web_projection(path)
         row = _read_json(path)
+        hint = private_delivery_hint(row, datetime.now(timezone.utc).timestamp())
         if "triage" in row:
             return triage.reconcile(self, path)
         if private_mention_topics.reconcile_rejection(self, path, row):
@@ -1543,7 +1540,7 @@ class LarkPrivateConversations(
             if row.get("historical_answer_images") is None:
                 self._historical_image_probe_at[path] = time.monotonic() + 60
             return self._reconcile_historical_answer_images(path)
-        if answer_image_retry_waits(row, datetime.now(timezone.utc).timestamp()):
+        if hint.wait:
             return 0
         record_event_timing(_str_field(row, "profile"), _str_field(_mapping(row["event"]), "message_id"), "reconciliation_started")
         if row["status"] == "delivered" and row.get("session_id") and row.get("turn_id"):
@@ -1552,7 +1549,7 @@ class LarkPrivateConversations(
             self._repair_recovery_presentation(path)
             if not self.core.context_recovery_candidate(_str_field(row, "request_ref")):
                 return 0
-        row, early = self._reconcile_context_recovery(path, row)
+        row, early = self._reconcile_context_recovery(path, row, hint)
         if early is not None:
             return early
         if row["status"] == "captured":
@@ -1566,6 +1563,7 @@ class LarkPrivateConversations(
             record = _read_json(path)
             if record["status"] in {"captured", "delivered"}:
                 return 0
+            pending_terminal(record)
             config: Path | None = None
             selected: Payload | None = None
             control_receipt_first = False

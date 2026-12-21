@@ -84,7 +84,7 @@ def requester_agenda(f, agent="builder"):
 
 
 def test_original_conversation_cli_keeps_the_source_goal_instance(project_peer, tmp_path):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     f = project_peer
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
@@ -377,7 +377,7 @@ def test_saved_model_output_recovers_a_lost_return_without_reexecution(project_p
 
 
 def test_completed_request_correction_survives_queue_loss_restart_and_retry(project_peer, monkeypatch):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     from loopx.control_plane.collaboration import inbox
     from loopx.control_plane.collaboration.inbox import _root, result_paths
     f = project_peer
@@ -573,7 +573,7 @@ def test_loopback_http_requires_exact_runtime_and_explicit_source_selection(proj
 
 
 def test_existing_thread_resumes_without_new_tools_or_goal_mode(project_peer):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
     f = project_peer
     sid = f["session"]["session_id"]
     human, _ = f["runtime"].enqueue_turn(session_id=sid, client_turn_id="prior-human", message="A prior human question",

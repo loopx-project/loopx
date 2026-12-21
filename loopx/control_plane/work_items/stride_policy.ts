@@ -365,8 +365,13 @@ export function projectStrideExploreBasis(value: unknown, goal: string, agent: s
       selection_status: branch.selection_status, actionable_open: branch.actionable_open})),
     omitted_finding_refs: Math.max(0, byId.size - 6),
     result_page: graph?.result_page ?? null,
-    rule: "Use the existing Explore view for scope/applicability, counterevidence and omitted-result reads. " +
-      "For considered findings outside this list, copy revision/offset/limit from up to three global result pages you read into explore_review.result_pages; writeback replays them against the source. Keep explore_review.revision unchanged. " +
+    rule: "Check applicability and counterevidence in explore turn-context. " +
+      (source.graph_enabled === true
+        ? "Use --todo-id <todo-id> to prioritize an open task's linked questions. " +
+          "For findings outside this list, cite up to three pages you read without --result-node. " +
+          "Copy revision/offset/limit and todo_id when present into explore_review.result_pages for source replay. "
+        : "") +
+      "Keep explore_review.revision unchanged. " +
       "A planner selection or recorded finding does not certify execution, utility, refutation of other inputs, or spawn authority."};
 }
 

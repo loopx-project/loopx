@@ -5,8 +5,6 @@ import pytest
 from loopx.extensions.lark.outbound import (
     normalize_lark_outbound_text,
     safe_lark_plain_text_fallback,
-)
-from loopx.extensions.lark.presentation.markdown_post import (
     lark_markdown_post_content, lark_markdown_preview_matches,
     lark_markdown_readback_matches, normalize_lark_markdown_emphasis,
 )
@@ -34,6 +32,28 @@ def test_historical_raw_markdown_text_receipt_still_recovers_without_resending(t
         message_id="om_reaction_fixture", text=text, attempt=attempts[0], runner=recovery)
     assert verified["reply_verified"] is True
     assert not any("+messages-send" in call or "+messages-reply" in call for call in recovery.calls)
+
+
+def test_recalled_reply_with_matching_text_cannot_confirm_send_or_recovery(tmp_path):
+    config, _, project = _fixture(tmp_path, lifecycle=False)
+    provider = ReplyRunner(readback_text="Matching reply")
+    attempts = []
+
+    def recalled(args):
+        result = provider(args)
+        if "+messages-mget" in args:
+            payload = json.loads(result["stdout"])
+            payload["items"][0]["deleted"] = True
+            result["stdout"] = json.dumps(payload)
+        return result
+
+    request = dict(project=project, config_path=config, message_id="om_reaction_fixture", text="Matching reply")
+    first = reply_lark_event_inbox(**request, execute=True, runner=recalled, delivery_attempt_recorder=attempts.append)
+    assert first["status"] == "sent_unverified"
+    retry = verify_lark_inbox_reply(**request, attempt=attempts[0], runner=recalled)
+    assert not retry["reply_verified"] and retry["blocker"] == "provider_delivery_mismatch"
+    assert verify_lark_inbox_reply(**request, attempt=attempts[0], runner=provider)["reply_verified"]
+    assert sum(("+messages-reply" in a or "+messages-send" in a) and "--dry-run" not in a for a in provider.calls) == 1
 
 
 def test_rich_parts_recheck_native_source_authority_instead_of_using_legacy_membership(tmp_path):
@@ -77,7 +97,7 @@ def test_result_attachment_zone_matches_raw_post_and_flattened_cli_readback():
 
 @pytest.mark.parametrize("flattened", [False, True])
 def test_result_readback_allows_provider_resource_keys_only_for_exact_file_names(flattened):
-    from loopx.extensions.lark.presentation.markdown_post import lark_markdown_readback_attachment_keys
+    from loopx.extensions.ts_runtime import invoke_ts_module_export
 
     uploaded = ("file_upload_first", "file_upload_second")
     names = ("first.pdf", "second.csv")
@@ -87,8 +107,10 @@ def test_result_readback_allows_provider_resource_keys_only_for_exact_file_names
     message = {"msg_type": "post", **({"content": TEXT + '\n\n' + '\n'.join(
         f'<file key="{key}" name="{name}"/>' for key, name in zip(resources, names))}
         if flattened else {"body": {"content": content}})}
-    assert lark_markdown_readback_attachment_keys(text=TEXT, message=message,
-        attachment_keys=uploaded, attachment_names=names) == resources
+    assert invoke_ts_module_export("packages/loopx-lark/src/markdown-post.ts", "postResourceKeys", {
+        "kind": "file", "chatId": "oc_here", "sourceId": "om_source", "parents": [], "text": TEXT,
+        "message": dict(message, chat_id="oc_here"), "keys": uploaded, "names": names,
+    }) == list(resources)
     assert lark_markdown_readback_matches(text=TEXT, message=message,
         attachment_keys=uploaded, attachment_names=names)
     assert not lark_markdown_readback_matches(text=TEXT, message=message, attachment_keys=uploaded)

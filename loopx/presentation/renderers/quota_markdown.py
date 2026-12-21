@@ -1071,9 +1071,6 @@ def render_quota_should_run_markdown(payload: dict[str, Any]) -> str:
         write_scope = as_list(goal_boundary.get("write_scope"))
         if write_scope:
             lines.append(f"- goal_boundary_write_scope: {', '.join(str(value) for value in write_scope)}")
-        approvals = as_list(goal_boundary.get("requires_parent_approval"))
-        if approvals:
-            lines.append(f"- goal_boundary_requires_approval: {', '.join(str(value) for value in approvals)}")
         guards = as_list(goal_boundary.get("guards"))
         for guard in guards[:5]:
             lines.append(f"- goal_boundary_guard: {guard}")

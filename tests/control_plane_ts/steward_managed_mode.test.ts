@@ -435,6 +435,36 @@ test("observeStewardNativeExecutor admits qualified codex-to-antigravity fallbac
     },
   };
   assert.equal(observeStewardNativeExecutor(flexiblePrimaryMigrated).execution_available, true);
+  const reconciledFlexiblePrimary = {
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...flexiblePrimaryMigrated.session,
+      upstream_context_history: [],
+      manager_executor_allocation: {
+        ...flexiblePrimaryMigrated.session.manager_executor_allocation,
+        available: true,
+        executor_endpoint_source: "flexible_pool",
+      },
+    },
+  };
+  assert.equal(observeStewardNativeExecutor(reconciledFlexiblePrimary).execution_available, true);
+  assert.equal(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: flexiblePrimaryMigrated.session,
+  }).execution_available, true);
+  assert.deepEqual(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...reconciledFlexiblePrimary.session,
+      manager_executor_allocation: {
+        ...reconciledFlexiblePrimary.session.manager_executor_allocation,
+        selection_policy: "preferred",
+      },
+    },
+  }), {
+    execution_available: false,
+    execution_error_code: "unsupported_executor",
+  });
 });
 
 test("zero-effect worker exit, storage I/O, and runtime unavailability monitors admit one bounded recovery", () => {

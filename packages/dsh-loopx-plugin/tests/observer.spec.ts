@@ -5,7 +5,9 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session'
+import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionStore } from '@deepseek-ai/dsh-session-store'
+import { createLiveSession, MemorySessionDataService } from '@deepseek-ai/dsh-agent-loop-testkit'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
 import {
   ledgerPath,
@@ -544,19 +546,28 @@ describe('Cordis and DSH session publication integration', () => {
 
     try {
       const observer = registerShadowObserver(ctx, integrationConfig)
-      const sessionStoreFiber = await ctx.plugin(SessionStore)
-      const session = sessionStoreFiber.ctx.sessions.create(sessionId, {
-        meta: { cwd: ledgerDir },
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(MemorySessionDataService)
+      let session: Session | undefined
+      const sessionFiber = await ctx.plugin({
+        name: 'observer-integration-session-fixture',
+        inject: ['sessions', 'sessionData'],
+        apply: async (scope: Context) => {
+          session = await createLiveSession(scope, {
+            id: sessionId,
+            meta: { cwd: ledgerDir },
+          })
+        },
       })
 
-      session.append('user/message', {
+      session!.append('user/message', {
         id: 'message-cordis-integration' as UserMessage['id'],
         role: 'user',
         content: [{ type: 'text', text: 'synthetic observer integration event' }],
         source: { kind: 'user' },
       }, { surfaceOp: 'append' })
 
-      await sessionStoreFiber.dispose()
+      await sessionFiber.dispose()
       await ctx.fiber.dispose()
 
       const records = (await readFile(ledgerPath(integrationConfig), 'utf8'))

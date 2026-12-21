@@ -6,7 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from loopx.chat_runtime import ChatRuntimeController
+from loopx.chat.runtime import ChatRuntimeController
 
 
 def _runtime() -> ChatRuntimeController:
@@ -36,7 +36,7 @@ def test_wait_for_turn_performs_final_fallback_read_at_deadline(monkeypatch) -> 
     # The first read is before the deadline; the fallback read is exactly at it.
     clock = Mock(side_effect=[0.0, 0.0, 0.001])
     sleep = Mock()
-    monkeypatch.setattr("loopx.chat_runtime.time", SimpleNamespace(monotonic=clock, sleep=sleep))
+    monkeypatch.setattr("loopx.chat.runtime.time", SimpleNamespace(monotonic=clock, sleep=sleep))
 
     turn = runtime.wait_for_turn(session_id="session", turn_id="turn", timeout_sec=0.001)
 
@@ -49,7 +49,7 @@ def test_wait_for_turn_refuses_unfinished_initial_read_at_deadline(monkeypatch) 
     runtime = _runtime()
     runtime.store.load_turn.return_value = {"status": "running"}
     sleep = Mock()
-    monkeypatch.setattr("loopx.chat_runtime.time", SimpleNamespace(
+    monkeypatch.setattr("loopx.chat.runtime.time", SimpleNamespace(
         monotonic=Mock(side_effect=[0.0, 0.001]), sleep=sleep,
     ))
 
@@ -71,7 +71,7 @@ def test_wait_for_turn_defaults_to_unbounded_wait_until_terminal(monkeypatch) ->
     completion.is_set.return_value = True
     runtime.turn_done_events[("session", "turn")] = completion  # type: ignore[assignment]
     monkeypatch.setattr(
-        "loopx.chat_runtime.time",
+        "loopx.chat.runtime.time",
         SimpleNamespace(monotonic=Mock(side_effect=[0.0, 3600.0, 7200.0]), sleep=Mock()),
     )
 

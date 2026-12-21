@@ -119,7 +119,7 @@ def _apply_queued_input_message_patch(
     lock_fn: LockFileFn,
     allow_missing_transcript: bool = False,
 ) -> None:
-    from ..chat_store import _read_jsonl
+    from .store import _read_jsonl
     from ..file_lock import write_bytes_atomic
 
     with lock_fn(messages_path, agent_id="loopx-chat", operation="update_queued_input"):
@@ -166,7 +166,7 @@ def mutate_queued_input(
     lock_fn: LockFileFn,
 ) -> dict[str, object]:
     """Execute the TS owner's recoverable input plan under the consumer fences."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
     from ..control_plane.chat_turn_acceptance import plan_queued_chat_mutation
 
     with host.queue_steering_lock(session_id, turn_id):
@@ -251,7 +251,7 @@ def write_queue_steering(
     plan: Mapping[str, object],
 ) -> dict[str, object]:
     """Persist the typed plan while the caller holds both queue fences."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
 
     if plan["action"] not in {"dispatch", "complete", "release"}:
         return turn
@@ -319,7 +319,7 @@ def complete_recovered_terminalization(
     finish only its missing writes under the caller's execution fence (or
     under the Turn write lock for pre-execution queued-attachment quarantine).
     """
-    from ..chat_store import CHAT_SESSION_MODE_MANAGED, utc_now
+    from .store import CHAT_SESSION_MODE_MANAGED, utc_now
 
     if session is None or turn is None or turn.get("status") != "failed":
         return
@@ -369,6 +369,7 @@ def _build_queued_turn_payload(
     client_id: str,
     message: str,
     normalized_attachments: list[dict[str, object]],
+    normalized_uploads: list[dict[str, object]] | None,
     origin_id: str,
     now: datetime,
     now_text: str,
@@ -393,6 +394,7 @@ def _build_queued_turn_payload(
         **({"collaboration_request": collaboration_request} if collaboration_request is not None else {}),
         "message": str(message),
         **({"attachments": normalized_attachments} if normalized_attachments else {}),
+        **({"uploads": normalized_uploads} if normalized_uploads else {}),
         "origin": origin_id,
         "upstream_turn_id": None,
         "response": None,
@@ -416,11 +418,13 @@ def create_queued_turn(
     client_turn_id: str,
     message: str,
     attachments: Sequence[Mapping[str, object]] | None = None,
+    uploads: Sequence[Mapping[str, object]] | None = None,
     goal_instance_id: str | None = None,
     ttl_seconds: int | None = None,
     origin: str = "external",
     external_agent_target: Mapping[str, object] | None = None,
     collaboration_request: Mapping[str, object] | None = None,
+    managed_instruction: Mapping[str, object] | None = None,
     validate_session: Callable[[Mapping[str, object]], None] | None = None,
     max_pending: int,
     lock_fn: LockFileFn,
@@ -432,13 +436,15 @@ def create_queued_turn(
     source revalidation and Stop remain independent bounds.
     """
     from ..chat import require_matching_replay
-    from ..chat_store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, utc_now
+    from .store import CHAT_TURN_SCHEMA_VERSION, _atomic_write_json, utc_now
     from ..control_plane.chat_turn_acceptance import queued_chat_turn_ids
     from ..control_plane.collaboration.source_chat_observation import (
         _opaque_id,
     )
 
     client_id = _opaque_id(client_turn_id, field="client_turn_id")
+    from .steward_uploads import normalize_turn_uploads
+    normalized_uploads = normalize_turn_uploads(uploads, session_id)
     normalized_attachments = cast(list[dict[str, object]], normalize_chat_attachments(attachments))
     attachments_payload = normalized_attachments or None
     if attachments_payload:
@@ -468,12 +474,16 @@ def create_queued_turn(
                         if observation.get("status") == "queued":
                             queued_candidates.append(observation)
             if existing is not None:
+                if (managed_instruction is not None or (existing.get("loopx_request") or {}).get("work_kind") == "owner_instruction"):
+                    if existing.get("loopx_request") != managed_instruction:
+                        raise ValueError("managed instruction identity changed")
                 require_matching_replay(
                     {**existing, "message": existing.get("_queue_original_message", existing.get("message"))},
                     identity="client_turn_id",
                     request={
                         "message": str(message),
                         "attachments": attachments_payload,
+                        "uploads": normalized_uploads,
                         "origin": _opaque_id(origin, field="origin"),
                         "external_agent_target": external_agent_target,
                         **(
@@ -532,6 +542,7 @@ def create_queued_turn(
                 client_id=client_id,
                 message=message,
                 normalized_attachments=normalized_attachments,
+                normalized_uploads=normalized_uploads,
                 origin_id=origin_id,
                 now=now,
                 now_text=now_text,
@@ -540,6 +551,10 @@ def create_queued_turn(
                 external_agent_target=external_agent_target,
                 collaboration_request=collaboration_request,
             )
+            if managed_instruction is not None:
+                # Keep the Web source for editing and steering. Bind the execution
+                # route to the same durable FIFO item before publishing it.
+                payload.update(loopx_execution=True, loopx_request=managed_instruction)
             path = host._turn_path(session_id, turn_id)
             _atomic_write_json(path, payload)
             os.chmod(path, 0o600)
@@ -560,6 +575,7 @@ def create_queued_turn(
                 turn_id=turn_id,
                 origin=origin,
                 attachments=attachments_payload,
+                uploads=normalized_uploads,
             )
             host.append_event(
                 session_id,
@@ -582,7 +598,7 @@ def recover_queued_turn_input(
     Recovery uses the saved request, never a retry's replacement text.
     """
     from ..chat import require_matching_message_replay
-    from ..chat_store import _read_jsonl
+    from .store import _read_jsonl
 
     if "_acceptance" in turn:
         raise ValueError("managed Turn acceptance must finish before queue dispatch")
@@ -614,6 +630,7 @@ def recover_queued_turn_input(
         "text": str(turn["message"]),
         "origin": str(turn["origin"]),
         "attachments": expected_attachments,
+        **({"uploads": turn.get("uploads")} if "uploads" in turn else {}),
     }
     if inputs:
         if len(inputs) != 1:
@@ -621,6 +638,7 @@ def recover_queued_turn_input(
         require_matching_message_replay(inputs[0], expected)
     else:
         attachments = validate_recoverable_attachments(expected_attachments)
+        stored_uploads = turn.get("uploads")
         host.append_message(
             session_id,
             message_id="queue." + turn_id,
@@ -629,8 +647,47 @@ def recover_queued_turn_input(
             text=str(turn["message"]),
             origin=str(turn["origin"]),
             attachments=attachments,
+            **({"uploads": stored_uploads} if isinstance(stored_uploads, list) and stored_uploads else {}),
         )
     host.append_event(session_id, turn_id, kind="turn.queued", payload={"delivery_mode": "session_queue"})
+
+
+def settle_expired_queued_turns(
+    host: IngressStoreHostProtocol,
+    session_id: str,
+    *,
+    now: datetime,
+) -> list[dict[str, object]]:
+    """Persist queue expiry and return the queued Turns still eligible to run."""
+    from .store import _atomic_write_json, _instant, utc_now
+
+    live_turns: list[dict[str, object]] = []
+    for turn in host.queued_turns(session_id):
+        turn_id = str(turn["turn_id"])
+        with host._locked_turn_path(session_id, turn_id, "expire_queued_chat_turn") as path:
+            # Queue enumeration is only a candidate; a stop or claim may
+            # already own the Turn by the time its write lock is acquired.
+            current = host.load_turn(session_id, turn_id)
+            if current is None or current.get("status") != "queued":
+                continue
+            expires_at = _instant(current.get("expires_at"))
+            if expires_at is None or expires_at > now:
+                live_turns.append(current)
+                continue
+            completed = utc_now()
+            current.update({
+                "status": "timed_out",
+                "error_code": "session_queue_expired",
+                "error": "Queued Agent ingress expired before dispatch.",
+                "completed_at": completed,
+                "last_activity_at": completed,
+            })
+            _atomic_write_json(path, current, preserve_mode=True)
+            host.append_event(
+                session_id, turn_id, kind="turn.failed",
+                payload={"error_code": "session_queue_expired"},
+            )
+    return live_turns
 
 
 def fail_unrecoverable_queued_turn(
@@ -643,7 +700,7 @@ def fail_unrecoverable_queued_turn(
     lock_fn: LockFileFn,
 ) -> dict[str, object] | None:
     """Quarantine one unrecoverable queued Turn while preserving its raw payload."""
-    from ..chat_store import _atomic_write_json, utc_now
+    from .store import _atomic_write_json, utc_now
 
     path = host._turn_path(session_id, turn_id)
     with lock_fn(path, agent_id="loopx-chat", operation="fail_unrecoverable_queued_chat_turn"):

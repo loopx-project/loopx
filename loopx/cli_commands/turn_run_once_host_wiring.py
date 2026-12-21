@@ -4,7 +4,7 @@ import argparse
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -13,6 +13,7 @@ from ..capabilities.context_strategy import (
     resolve_context_strategy_config,
     restore_session_binding_on_unsettled_epoch_reset,
 )
+from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
@@ -24,11 +25,13 @@ from ..control_plane.quota.settlement import (
     read_heartbeat_settlement,
 )
 from ..control_plane.quota.live_decision import read_live_quota_snapshot
+from ..control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
+from ..file_lock import LockAcquireTimeoutError
 from ..hosts.capabilities import builtin_native_session_file
 from ..usage_ping import capture_failure
 from .turn_cadence import managed_start_requests, uses_effect_bound_start_identity
@@ -44,6 +47,55 @@ from .turn_rendering import (
     build_turn_error_payload,
     read_turn_journal_readback,
 )
+
+
+@dataclass(frozen=True)
+class TurnCompletionWorkspace:
+    delivery_path: Path | None
+    validation_path: Path | None
+    delivery_exempt: bool
+    capture: Callable[[], dict[str, Any] | None]
+
+
+def bind_turn_completion_workspace(
+    *, project: Path, registry_path: Path, goal_id: str, selected_todo: Mapping[str, Any],
+    writeback: Mapping[str, Any], settlement_identity: SettlementIdentity, native_validation: bool,
+) -> TurnCompletionWorkspace:
+    causality = (
+        build_delivery_workspace_causality(selected_todo, source="selected_todo_contract")
+        if isinstance(selected_todo, Mapping) and selected_todo.get("todo_id")
+        else None
+    )
+    delivery_exempt = causality is not None and causality.get("requirement") == "not_required"
+    delivery_path = (
+        project
+        if isinstance(writeback.get("delivery_workspace_causality"), dict)
+        and not (settlement_identity.replan_obligation_id and not selected_todo)
+        and not delivery_exempt
+        else None
+    )
+    # Non-delivery tasks can still require validation in the native checkout.
+    validation_only = native_validation and delivery_exempt
+
+    @cache
+    def capture() -> dict[str, Any] | None:
+        # Inspect the delivered revision lazily, once, before independent validation.
+        if validation_only:
+            from ..control_plane.todos.completion_validation import native_validation_checkout
+
+            return native_validation_checkout(registry_path, goal_id, project)
+        if delivery_path is None:
+            return None
+        snapshot = capture_delivery_workspace(
+            delivery_path,
+            peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
+            repository_source="turn.delivery_workspace",
+        )
+        if selected_todo.get("task_repository") and not snapshot:
+            raise ValueError("the selected delivery workspace could not be verified")
+        return snapshot
+
+    return TurnCompletionWorkspace(delivery_path, project if validation_only else delivery_path, delivery_exempt, capture)
 
 
 @dataclass(frozen=True)
@@ -407,6 +459,7 @@ def resolve_turn_execution_wiring(
             or uses_effect_bound_start_identity(
                 args.host, getattr(args, "host_adapter_request_schema", None),
                 getattr(args, "validation_command_json", None),
+                native_in_process=native_host_runner is not None,
             )
         ) else {}),
     )
@@ -595,7 +648,7 @@ def build_turn_settlement_callbacks(
     runtime_root: Path,
     runtime_root_arg: str | None,
     goal_ref: Any,
-    delivery_workspace_path: Path | None,
+    workspace: TurnCompletionWorkspace,
     settlement_identity: SettlementIdentity,
     native_task: bool,
     replan_guard_scoped: bool,
@@ -616,7 +669,9 @@ def build_turn_settlement_callbacks(
     # Bind the admission and debit to the original work even on an explicit retry.
     work = settlement_identity
     obligation = work.replan_obligation_id or work.work_lane_obligation_id or work.request_subject is not None
-    todo = work.todo_id if native_task and work.todo_id and not obligation else None
+    # A report can finish in a shared checkout even when the next task needs
+    # a worktree. Bind the debit to the admitted task and its own evidence.
+    todo = work.todo_id if (native_task or workspace.delivery_exempt) and not obligation else None
     source = (quota_spend_source_for_execution_context(payload.get("scheduler_execution_context"))
               if todo or obligation else None)
 
@@ -639,7 +694,7 @@ def build_turn_settlement_callbacks(
             execute=True,
             source=source or "adapter",
             agent_id=args.agent_id,
-            workspace_path=delivery_workspace_path,
+            workspace_path=workspace.delivery_path,
             todo_id=todo,
             replan_obligation_id=work.replan_obligation_id,
             turn_instance_id=work.turn_instance_id if source else None,
@@ -659,20 +714,35 @@ def build_turn_settlement_callbacks(
     def spend(*, effect_ref: str) -> dict[str, object]:
         try:
             spent = spend_once(effect_ref)
-        except QuotaRunIndexConflict as conflict:
-            # As in refresh --settle-turn, this CAS rejection proves no debit.
-            # Re-read status and run the full admission once for the same effect.
-            if conflict.settlement_identity is not None and conflict.settlement_identity != settlement_identity:
+        except LockAcquireTimeoutError as timeout:
+            # The index/source lock is taken before the debit writer. A
+            # timeout alone says nothing about another writer or a lost reply.
+            if (not todo or not timeout.waited_for("quota_spend_commit")
+                    or effect_ref != work.effect_id + "#quota_spend"):
                 raise
-            spent = spend_once(effect_ref)
+            from .turn_settlement_probes import read_original_settlement
+
+            original = read_original_settlement(
+                runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
+            )
+            if not original.pending_spend_for(work):
+                raise
+            retry = True
+        except QuotaRunIndexConflict as conflict:
+            if conflict.settlement_identity is not None and conflict.settlement_identity != work:
+                raise
+            retry = True
         else:
             # Quota can also reject the snapshot before entering the debit
             # writer. Require its exact typed refusal for this original effect.
-            if (native_task and spent.get("ok") is False and spent.get("appended") is False
-                    and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
-                    and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
-                    and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict()):
-                spent = spend_once(effect_ref)
+            retry = (native_task and spent.get("ok") is False and spent.get("appended") is False
+                     and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
+                     and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
+                     and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict())
+        if retry:
+            # One shared budget across refusal kinds. Rebuild status and
+            # repeat full admission for the original effect, outside all locks.
+            spent = spend_once(effect_ref)
         if spent.get("ok") and (
             spent.get("appended")
             or spent.get("idempotent_replay")

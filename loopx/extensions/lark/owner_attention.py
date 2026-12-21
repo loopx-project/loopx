@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ...chat_store import _read_json
+from ...chat.store import _read_json
 from ...control_plane.coordination.local_authority import CanonicalAuthorityRequired
 from ...control_plane.effect_runtime import effect_runtime_result
 from ...control_plane.todos.list_readback import list_goal_todos

@@ -87,8 +87,8 @@ def test_registration_and_a_managed_session_do_not_implicitly_enable_a_watch(ste
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
 
     service, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch, provider)
     store, runtime, _, transport, *_ = steward
@@ -156,8 +156,8 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
 
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
     _, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch)
     store, runtime, *_ = steward
     runtime.project_contexts.conversation_bindings = None
@@ -400,7 +400,7 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
         else:
             import http.client
             import json
-            from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+            from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
             server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
@@ -1104,6 +1104,7 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
     assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
     assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
     assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert "requires_parent_approval" not in healed_goal["coordination"]
     assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
     assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
     health = managed.health(binding["binding_id"])

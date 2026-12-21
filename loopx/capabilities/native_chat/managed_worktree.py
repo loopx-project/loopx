@@ -21,7 +21,7 @@ def bind_initial_worktree(store: Any, row: dict[str, Any], reserved_session: str
                           checkout: tuple[Path, str, str]) -> None:
     """Bind the verified directory to its reserved member before the first record is published."""
     from ...chat.endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_MANAGED_UNRESTRICTED_AGENT_IDS
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
 
     if (not reserved_session or row["session_id"] != reserved_session or not row.get("managed_agent_id")
             or row["session_mode"] != CHAT_SESSION_MODE_MANAGED
@@ -87,6 +87,17 @@ def _digest(keys: tuple[str, ...]) -> str:
 
 def _registration(project: Path, target: Path, branch: str) -> str:
     return _registrations(project, target, branch)[0]
+
+
+def missing_checkout(store: Any, row: Mapping[str, Any]) -> bool:
+    """An absent delivery directory cannot invalidate a Goal or authorize a replacement."""
+    saved = row.get("managed_worktree")
+    if not saved or os.path.lexists(saved):
+        return False
+    _, target, _ = _location(store, row)
+    if str(target) != saved or target.resolve() != target:
+        raise ValueError("the managed worktree binding changed")
+    return True
 
 
 def verified_worktree(store: Any, row: Mapping[str, Any]) -> tuple[Path | None, str | None]:
@@ -195,13 +206,8 @@ def _legacy_branch_matches(service: Any, request: Mapping[str, Any], project: Pa
 
 
 def admit_idle_request(service: Any, session_id: str, agent_id: str) -> dict[str, Any]:
-    """Recheck admission after any checkout repair, before processing any work."""
+    """Preview the registered Agent. Only task admission can require checkout repair."""
     request = service._request(session_id, agent_id, "preview")
-    path = request["actor"].get("workspace_path")
-    if isinstance(path, str) and path and not os.path.lexists(path):
-        row = service.store.load_session(session_id) or {}
-        if row.get("managed_agent_id") == agent_id:
-            restore_missing_worktree(service, row)
     service.admit(request, maintain_worktree=True)
     return request
 
@@ -220,6 +226,7 @@ def restore_missing_worktree(service: Any, session: Mapping[str, Any]) -> None:
                 or _git_worktree_root(project) != project):
             raise ValueError("the managed worktree recovery source changed")
         request = service._request(sid, row["managed_agent_id"], "preview")
+        request["actor"]["workspace_path"] = str(target)
         evidence = {"missing_worktree": str(target)}
         if service.admit(request, repair=evidence).get("restore_worktree") is not True:
             raise ValueError("the managed Session cannot restore its worktree")

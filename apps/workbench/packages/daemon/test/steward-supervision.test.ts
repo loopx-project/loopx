@@ -240,6 +240,20 @@ verified: pytest tests/test_csv.py (12/12 passed)
   assert.equal(closeoutWaitsOnNobody(mdCloseout), false);
 
   // 2. Error classification & backoff (permanent wins over transient; 429 starts at 60s)
+  for (const ms of [400, 401, 403, 413, 429]) {
+    const reason = `HTTP 503 timeout after ${ms} ms`;
+    assert.deepEqual(classifyTurnError(reason), { kind: 'transient', throttled: false, reason });
+  }
+  assert.equal(classifyTurnError('upstream returned 401.5 ms (HTTP 503)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 ms (request id: abc)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 Payload Too Larger').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed: 413 request ID').kind, 'transient');
+  assert.equal(classifyTurnError('upstream failed (413 request ID)').kind, 'transient');
+  assert.equal(classifyTurnError('upstream returned 403').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream Forbidden').kind, 'permanent');
+  assert.equal(classifyTurnError('upstream returned 403 ms, request ID 401').kind, 'transient');
+  assert.equal(classifyTurnError('timeout after 401 ms').kind, 'transient');
+  assert.equal(classifyTurnError('upstream response status=403: timeout').kind, 'permanent');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').kind, 'transient');
   assert.equal(classifyTurnError('API Error: 429 rate_limit_exceeded').throttled, true);
   assert.equal(computeTransientRetryDelayMs(0, true), 60_000);
@@ -519,22 +533,55 @@ test('30s rule-first tick: 429 exponential auto-retry applies only to Steward ta
       false,
     );
 
-    // Case C: Steward task hitting permanent auth error never schedules automatic retry; surfaces permanent_error alert card immediately.
-    h.adapter.enqueue(async () => { throw new Error('401 Unauthorized: Invalid API key'); });
-    const planAuth = await h.ledger.dispatch.taskPlan({
-      tasks: [{ title: 'Auth Error', objective: 'run auth task', cwd: h.workdir, readonly: true }],
-    });
-    const thAuthId = planAuth.tasks[0]!.threadId!;
-    h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
-    await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+    for (const message of [
+      'Error code: 503 - {"error":{"message":"Service Unavailable"}}',
+      'Error code: 500 - {"error":{"message":"Internal Server Error"}}',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const [task] = (await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'retry service', cwd: h.workdir, readonly: true }],
+      })).tasks;
+      h.ledger.supervision.grantTaskSupervision(task!.id);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'error');
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesScheduled, 1);
+      h.advanceMs(61_000);
+      assert.equal((await h.ledger.supervision.tick(h.now())).retriesTriggered, 1);
+      await waitFor(() => h.store.getThread(task!.threadId!)?.status === 'idle');
+      assert.equal(h.adapter.prompts.length, before + 2);
+    }
 
-    const t3 = await h.ledger.supervision.tick(h.now());
-    assert.equal(t3.retriesScheduled, 0);
-    const surfAuth = await h.ledger.inbox.surface(h.now());
-    assert.equal(
-      surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
-      true,
-    );
+    // Case C: Steward task hitting permanent error never schedules automatic retry; surfaces permanent_error alert card immediately.
+    for (const message of [
+      '401 Unauthorized: Invalid API key',
+      'upstream returned 403 Forbidden',
+      'upstream request failed (413 Payload Too Large)',
+      'upstream request failed: 413 Payload Too Large',
+      'upstream request failed: 413 Payload Too Large: request body exceeds limit',
+      'upstream request failed: 413 Payload Too Large (request id: abc)',
+      'upstream request failed: 413 Request Entity Too Large (request id: abc)',
+      'upstream request failed: 413 Content Too Large (request id: abc)',
+    ]) {
+      const before = h.adapter.prompts.length;
+      h.adapter.enqueue(async () => { throw new Error(message); });
+      const planAuth = await h.ledger.dispatch.taskPlan({
+        tasks: [{ title: message, objective: 'run auth task', cwd: h.workdir, readonly: true }],
+      });
+      const thAuthId = planAuth.tasks[0]!.threadId!;
+      h.ledger.supervision.grantTaskSupervision(planAuth.tasks[0]!.id);
+      await waitFor(() => h.store.getThread(thAuthId)?.status === 'error');
+
+      const t3 = await h.ledger.supervision.tick(h.now());
+      assert.equal(t3.retriesScheduled, 0);
+      const surfAuth = await h.ledger.inbox.surface(h.now());
+      assert.equal(
+        surfAuth.inlineCards.some((c) => c.kind === 'supervision_alert' && c.alertKind === 'permanent_error' && c.threadId === thAuthId),
+        true,
+      );
+      h.advanceMs(61_000);
+      await h.ledger.supervision.tick(h.now());
+      assert.equal(h.adapter.prompts.length, before + 1);
+    }
   } finally {
     await h.cleanup();
   }
@@ -1781,7 +1828,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     await waitFor(() => h.store.getThread(plan.tasks[0]!.threadId!)?.status === 'idle');
     assert.ok(h.ledger.supervision.getTaskGrant(taskId)?.revokedAt === null);
 
-    h.ledger.dispatch.setSupervisionWakePolicy(null);
+    h.ledger.dispatch.setSupervisionHooks(null);
     h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
     const gap = await h.ledger.dispatch.taskPlan({
       returnRoute: { channel: 'main_conversation', goalId: 'goal-server-standing', parentThreadId: mainThread.id, originId: mainThread.id },
@@ -1790,7 +1837,7 @@ test('server-side standing supervision persists across 0-subtask window, HTTP re
     const gapId = gap.tasks[0]!.id;
     await waitFor(() => h.store.getThread(gap.tasks[0]!.threadId!)?.status === 'idle');
     assert.equal(h.ledger.supervision.getTaskGrant(gapId), null);
-    h.ledger.dispatch.setSupervisionWakePolicy(h.ledger.supervision);
+    h.ledger.dispatch.setSupervisionHooks(h.ledger.supervision);
 
     // Explicitly revoke this task AFTER armedAt -> tick() must respect the revocation and NOT re-grant it.
     h.advanceMs(5_000);
@@ -2043,6 +2090,89 @@ test('pre-scan ignores non-admitted Goal-bound thread failures so admitted non-G
     const tick2 = await h.ledger.supervision.tick(h.now());
     assert.equal(tick2.retriesTriggered, 1, 'excluded Goal thread failure must not cancel admitted non-Goal sibling retry');
     assert.equal(h.ledger.supervision.getActiveAlerts().length, 0);
+  } finally {
+    await h.cleanup();
+  }
+});
+
+test('quiescent local supervision tick short-circuits in O(1) until DB state or due retry changes', async () => {
+  const h = await createSupervisionHarness({ autoReviewOnIdle: false });
+  try {
+    let listThreadsCalls = 0;
+    let listTurnEventsCalls = 0;
+    const origListThreads = h.manager.listThreads.bind(h.manager);
+    h.manager.listThreads = (opts?: any) => {
+      listThreadsCalls += 1;
+      return origListThreads(opts);
+    };
+    const origListTurnEvents = h.store.listTurnEvents.bind(h.store);
+    h.store.listTurnEvents = (...args: Parameters<typeof origListTurnEvents>) => {
+      listTurnEventsCalls += 1;
+      return origListTurnEvents(...args);
+    };
+
+    // 1. Initial tick reconciles grants once; subsequent idle ticks on empty store do 0 thread/event scans.
+    await h.ledger.supervision.tick(h.now());
+    listThreadsCalls = 0;
+    listTurnEventsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 30_000);
+    await h.ledger.supervision.tick(h.now() + 60_000);
+    assert.equal(listThreadsCalls, 0, 'empty store quiescent ticks must not scan threads');
+    assert.equal(listTurnEventsCalls, 0, 'empty store quiescent ticks must not scan turn events');
+
+    // 2. Settled open thread: first tick scans once, repeated quiescent ticks do 0 thread/event scans.
+    h.adapter.enqueue(async (_input, hooks) => {
+      hooks.emit({
+        type: 'message.delta',
+        data: { text: '<closeout status="done">\ndid: Fixed bug\nverified: unit tests pass\n</closeout>' },
+      });
+      return { stopReason: 'end_turn' };
+    });
+    const plan = await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Idle Worker', objective: 'fix bug', cwd: h.workdir, readonly: true }],
+    });
+    const task = plan.tasks[0]!;
+    await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+
+    const firstScan = await h.ledger.supervision.tick(h.now() + 90_000);
+    assert.equal(firstScan.closeoutsParsed, 1);
+    assert.ok(listThreadsCalls >= 1);
+
+    listThreadsCalls = 0;
+    listTurnEventsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 120_000);
+    await h.ledger.supervision.tick(h.now() + 150_000);
+    assert.equal(listThreadsCalls, 0, 'settled open-thread quiescent ticks must short-circuit in O(1)');
+    assert.equal(listTurnEventsCalls, 0, 'settled open-thread quiescent ticks must not re-read turn events');
+
+    // 3. Transient failure schedules a retry; advancing clock past next_retry_at wakes tick without new DB writes.
+    h.adapter.enqueue(async () => {
+      throw new Error('HTTP 503 Service Unavailable');
+    });
+    const { task: second } = await h.ledger.dispatch.sessionHandoff({
+      mode: 'continue',
+      targetKind: 'workbench_thread',
+      targetId: task.threadId!,
+      message: 'verify retry',
+      readonly: true,
+    });
+    await waitFor(() => h.ledger.dispatch.getTask(second.id)?.status === 'failed');
+    h.ledger.supervision.grantTaskSupervision(second.id);
+
+    const scheduled = await h.ledger.supervision.tick(h.now());
+    assert.equal(scheduled.retriesScheduled, 1);
+
+    // Before retry deadline, idle tick still short-circuits.
+    listThreadsCalls = 0;
+    await h.ledger.supervision.tick(h.now() + 5_000);
+    assert.equal(listThreadsCalls, 0, 'tick before next_retry_at deadline must remain quiescent');
+
+    // Once deadline passes, tick wakes up and triggers the due retry.
+    h.adapter.enqueue(async () => ({ stopReason: 'end_turn' }));
+    h.advanceMs(20_000);
+    const triggered = await h.ledger.supervision.tick(h.now());
+    assert.equal(triggered.retriesTriggered, 1);
+    assert.ok(listThreadsCalls >= 1);
   } finally {
     await h.cleanup();
   }

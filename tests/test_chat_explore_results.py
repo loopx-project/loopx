@@ -13,7 +13,7 @@ from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
     explore_result_log_path,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
     encode_metadata_value,
     format_todo_metadata_line,
@@ -396,7 +396,7 @@ def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_pa
     """Recorded method deviations remain visible without certifying benefit."""
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from loopx.extensions.lark.presentation.explore_record_values import _finding_record_values
+    from loopx.extensions.lark.ts_bridge import _finding_record_values
 
     state = tmp_path / "active.md"
     state.write_text("# Read-only feedback\n")

@@ -2,6 +2,7 @@ import {executionHolds} from "../work_items/execution_preparation.ts";
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
 import {decodeTodoReadSource, readAgent, readExcludedAgents, readCapabilities, readResume,
   pythonFieldText, pythonFieldIsInteger, pythonFieldIsList, pythonFieldInteger, writeScopes, readScope, readScopes, taskClass} from "./read_codec.ts";
+import {nativeProfilePreference, quotaProfilePreference} from "./profile_ranking.ts";
 import {readTodoPriority, todoPriorityRank} from "./priority.ts";
 import {removedTodoContinuationPolicy} from "./legacy_continuation_policy_migration.ts";
 import {stripPythonWhitespace} from "../coordination/todo_agents.ts";
@@ -438,7 +439,7 @@ function quotaPlanningWire(planning: JsonObject): JsonObject {
 export function projectTodoQuotaPlanning(value: unknown, snapshot?: JsonObject): JsonObject {
   let request = requireJsonObject(value, "quota planning");
   if (request.schema_version === "todo_profile_rank_request_v0") {
-    return {rank: quotaProfileRank(requireJsonObject(request.facts, "profile rank facts"))};
+    return {rank: quotaProfilePreference(requireJsonObject(request.facts, "profile rank facts")).rank};
   }
   if (request.summary_request !== undefined) request = prepareQuotaSummary(request);
   if (!["todo_quota_planning_request_v0", "todo_quota_planning_request_v1", "todo_quota_planning_request_v2",
@@ -600,30 +601,6 @@ const truth = (v: unknown): boolean => Array.isArray(v) ? !!v.length : summaryOb
 const get = (v: JsonObject, k: string, fallback: unknown = null): unknown => Object.hasOwn(v, k) ? v[k] : fallback;
 const summaryRows = (v: unknown): JsonObject[] => Array.isArray(v) ? v.filter(summaryObject) : [];
 
-/** One advisory ranking owner, used by native materialization and the legacy codec. */
-function quotaProfileRank(facts: JsonObject): number {
-  const avoid = requireBoolean(facts.avoid, "avoid"), prefer = requireBoolean(facts.prefer, "prefer");
-  const defaultClass = requireBoolean(facts.default_class, "default_class");
-  return avoid ? 2 : prefer || defaultClass ? 0 : 1;
-}
-
-function nativeProfileRank(item: JsonObject, profile: JsonObject | null): number {
-  if (profile === null) return 1;
-  const action = stripPythonWhitespace(pythonFieldText(item, "action_kind")).toLowerCase();
-  const valid = /^[a-z][a-z0-9_-]{0,63}$/.test(action);
-  // Native profiles have already passed the registered profile grammar: only
-  // literal action characters and '*' are allowed. Legacy fnmatch stays a codec.
-  const matches = (value: unknown) => valid && Array.isArray(value) && value.some(pattern => {
-    if (typeof pattern !== "string" || !/^[a-z0-9][a-z0-9_*-]{0,79}$/.test(pattern)) {
-      throw new EffectRuntimeRequestError("native quota profile requires normalized action patterns");
-    }
-    return new RegExp("^" + pattern.split("*").join(".*") + "$", "u").test(action);
-  });
-  const explicit = stripPythonWhitespace(pythonFieldText(item, "task_class")).toLowerCase();
-  return quotaProfileRank({avoid: matches(profile.avoid_action_kinds), prefer: matches(profile.preferred_action_kinds),
-    default_class: !!explicit && Array.isArray(profile.default_task_classes) && profile.default_task_classes.includes(explicit)});
-}
-
 /** Materialize facts from the complete source, preserving lane/ordinal lineage.
  * This is the same quota owner, not another Todo eligibility or authority rule. */
 export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null): JsonObject {
@@ -664,7 +641,7 @@ export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null
       !(summaryObject(item.goal_acceptance_guard) && item.goal_acceptance_guard.allowed === false),
     due_at: instant("next_due_at"), expires_at: instant("expires_at"),
     watch_only: classification === "continuous_monitor" && (item.watch_only === true || text("watch_only").toLowerCase() === "true"),
-    task_class: classification, priority, index, profile_rank: nativeProfileRank(item, profile),
+    task_class: classification, priority, index, profile_rank: nativeProfilePreference(item, profile).rank,
     required: readCapabilities(item.required_capabilities), targets: readCapabilities(item.target_capabilities), raw_claimed: truth(item.claimed_by)};
 }
 

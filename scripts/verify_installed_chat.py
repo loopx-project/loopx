@@ -14,7 +14,7 @@ from pathlib import Path
 import threading
 from urllib.request import urlopen
 import loopx
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 from loopx.presentation.chat_bundle import validate_bundle
 
 bundle = default_chat_assets_dir()

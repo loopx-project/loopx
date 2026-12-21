@@ -62,7 +62,7 @@ def snapshot(*, registry: Path, home: Path, runtime_root: str | None = None,
              cli_bin: str = "loopx") -> dict:
     if not codex_automation_database(home).is_file():
         return {"ok": True, "status": "not_installed", "entries": []}
-    plan = build_plan(registry=registry, home=home, runtime_root=runtime_root, cli_bin=cli_bin)
+    plan = build_plan(registry=registry, home=home, runtime_root=runtime_root, cli_bin=cli_bin, for_install=True)
     for entry in plan["entries"]:
         entry["automatic_eligible"] = (entry["status"] in {"current", "adoption_required"}
             and _owned(entry, registry, runtime_root, cli_bin))
@@ -78,7 +78,7 @@ def reconcile(*, before: dict, registry: Path, home: Path,
         raise ValueError("update snapshot belongs to another host home")
     if before.get("schema_version") != SCHEMA:
         raise ValueError("unsupported update snapshot schema")
-    plan = build_plan(registry=registry, home=home, runtime_root=runtime_root, cli_bin=cli_bin)
+    plan = build_plan(registry=registry, home=home, runtime_root=runtime_root, cli_bin=cli_bin, for_install=True)
     current = {entry["automation_id"]: entry for entry in plan["entries"]}
     preview_database = before.get("database_name", "codex-dev.db")
     results = []
@@ -89,7 +89,7 @@ def reconcile(*, before: dict, registry: Path, home: Path,
         result = {"automation_id": identifier, "status": "review_required"}
         if now is None:
             result["status"] = "missing"
-        elif now["status"] in {"current", "unmanaged", "blocked"}:
+        elif now["status"] != "adoption_required":
             result["status"] = now["status"]
             if now.get("reason"):
                 result["reason"] = now["reason"]
@@ -129,7 +129,7 @@ def reconcile(*, before: dict, registry: Path, home: Path,
     from .prompt_upgrade_hook import record_deferred_upgrades
     record_deferred_upgrades(registry=registry, home=home, runtime_root=runtime_root,
         cli_bin=cli_bin, entries=current, results=results)
-    pending = any(result["status"] not in {"current", "updated", "unmanaged", "missing"} for result in results)
+    pending = any(result["status"] not in {"current", "updated", "unmanaged", "missing", "paused"} for result in results)
     return {"ok": not pending, "status": "attention_required" if pending else "current", "results": results,
             "api_updates": api_updates,
             "next_action": "Use automation-prompts plan and the App automation API for pending entries; never rewrite scheduling or thread bindings." if pending else None}

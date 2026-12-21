@@ -4,7 +4,7 @@ from functools import partial
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from ...chat_store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
+from ...chat.store import CHAT_STORE_SCHEMA_VERSION, public_chat_turn
 from ...status_server import is_loopback_host
 from .queued_admission import unbound_input_source_denial
 
@@ -22,7 +22,29 @@ class ChatQueueRequestMixin:
         service = ManagedSessionTurn(self.server.runtime_controller)
         try:
             if execute:
-                body = self._read_json()
+                from ...chat.attachments import CHAT_TURN_MAX_BODY_BYTES, validate_chat_turn_envelope
+                from ...chat.ingress_common import local_turn_input
+
+                body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
+                validate_chat_turn_envelope(body)
+                if "message" in body:
+                    owner = self._local_image_controller()
+                    fields = {"agent_id", "operation_id", "if_executor_id", "if_permission_mode", "goal_instance_id"}
+                    if (owner is None or set(body) - {"message", "attachments"} != fields
+                            or not isinstance(body["message"], str)):
+                        raise ValueError("select the original local Loop and its current permission")
+                    session = self.server.chat_store.load_session(session_id)
+                    if not session or session.get("status") == "closed":
+                        raise KeyError(session_id)
+                    message, _, images = local_turn_input(session, {
+                        k: body[k] for k in ("message", "attachments") if k in body}, local_controller=owner)
+                    context = self._session_context(session)
+                    turn, created = service.instruct(session_id, **{k: body[k] for k in fields},
+                        message=message, attachments=images, work_dir=context["project"],
+                        objective=str(context["objective"] or context["title"]))
+                    self._send_json({"ok": True, "session_id": session_id, "turn_id": turn["turn_id"],
+                        "client_turn_id": turn["client_turn_id"], "status": turn["status"], "created": created}, status=202)
+                    return
                 if set(body) == {"agent_id", "prepare_continuation"} and body["prepare_continuation"] is True:
                     result = service.prepare_continuation(session_id, agent_id=body["agent_id"])
                 elif set(body) == {"agent_id", "continue_goal", "if_session_updated_at"}:
@@ -44,7 +66,10 @@ class ChatQueueRequestMixin:
                             raise ValueError("invalid initial managed Turn request")
                     elif set(body) - {"agent_id", "operation_id", "todo_id"}:
                         raise ValueError("unsupported managed Turn arguments")
-                    turn, created = service.submit(session_id, **body)
+                    if "todo_id" in body and body["todo_id"] is None:
+                        del body["todo_id"]
+                    submit = service.advance if set(body) == {"agent_id", "operation_id"} else service.submit
+                    turn, created = submit(session_id, **body)
                     self._send_json({"ok": True, "session_id": session_id,
                         "turn": public_chat_turn(turn), "created": created}, status=202)
                     return

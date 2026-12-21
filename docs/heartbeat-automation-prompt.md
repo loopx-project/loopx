@@ -265,6 +265,12 @@ setting, and read back the result. The offline adapter requires the App closed;
 while running, its cached scheduler can overwrite direct database/file changes.
 Installing a binary or changing a TOML file alone does not prove migration.
 
+Runtime updates leave paused heartbeats untouched when the App database and
+manifest agree. The update reports them as `paused` and skips their prompts
+and reminders. Active prompts and conflicting records still need reconciliation.
+To inspect a paused prompt before resuming, use `loopx automation-prompts plan`.
+The next update checks resumed heartbeats against their current settings.
+
 When multiple agents share the same project control plane, first register the
 public-safe agent ids on the goal, then give each automation an explicit
 identity and natural-language scope:

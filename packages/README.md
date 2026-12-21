@@ -60,6 +60,12 @@ Current co-located distributions, in directory order:
 - [`loopx-jev`](loopx-jev/DESIGN_DECISIONS.md): optional scoped
   progress-shadow observations (distribution `loopx-jev-pilot`, no
   `extension.toml`);
+- [`loopx-lark`](loopx-lark/README.md): unified TypeScript Feishu/Lark
+  foundation (`@loopx/lark`) supplying explicit-profile `lark-cli` transport,
+  bounded identity caching, cross-stack `bot_app_id` event-bus lease and
+  consume supervision, Card 2.0 budgeting and interactive approval/question
+  protocols, outbound readback, and capability hook/presentation adapters
+  shared across Core and Workbench;
 - [`loopx-media`](loopx-media/README.md): optional content-ops media provider
   that renders admitted compositions and executes bounded cloud video or image
   intents while keeping shared admission and transitions in Core;
@@ -78,7 +84,9 @@ Current co-located distributions, in directory order:
   package and contract tests. It is a teaching distribution, not a default
   capability or catalog entry;
 - [`loopx-workspace`](loopx-workspace/README.md) adds local Chat and Dashboard
-  to the matching Core environment.
+  to the matching Core environment;
+- [`openviking-turn-memory`](openviking-turn-memory/README.md) provides optional
+  turn recall and capture through the `loopx-openviking-turn-memory` distribution.
 
 Not every distribution is an extension: a package without `extension.toml`
 installs through its own Python or npm lifecycle and never enters

@@ -7,6 +7,7 @@ from decimal import Decimal
 import re
 from typing import Any
 
+from ...hosts.errors import CodexChatAgentError, UNSUPPORTED_MODEL_ERROR_CODE
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
 
 
@@ -43,24 +44,6 @@ def extract_quota_reset_seconds(
     return max(min_seconds, min(max_seconds, parsed))
 
 
-def chat_agent_error_host_observation(exc: BaseException, error_code: str) -> dict[str, Any]:
-    """Build a bounded, public-safe host observation from a typed CodexChatAgentError."""
-    failure_kind = classify_host_runner_exception(exc)[1]
-    reset_seconds: int | None = None
-    if error_code == "quota_exhausted" or failure_kind == "quota_exhausted":
-        reset_seconds = extract_quota_reset_seconds(str(exc))
-        if reset_seconds is None and exc.__cause__ is not None:
-            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
-    return {
-        "ok": False,
-        "reason": "CodexChatAgentError:" + error_code,
-        "returncode": None,
-        "error_code": error_code,
-        "failure_kind": failure_kind,
-        **({"quota_reset_seconds": reset_seconds} if reset_seconds is not None else {}),
-    }
-
-
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
     {"goal_launch_not_allowed", "current_turn_selection_changed"}
 )
@@ -82,6 +65,7 @@ HOST_FAILURE_KINDS = frozenset(
 )
 _NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
     {
+        UNSUPPORTED_MODEL_ERROR_CODE,
         "interrupted",
         "oar_abort_unconfirmed",
         "oar_session_busy",
@@ -104,6 +88,7 @@ _KNOWN_CHAT_ERROR_CODES = frozenset(
     | frozenset(
         {
             "host_gate",
+            "input_too_large",
             "runtime_error",
         }
     )
@@ -317,33 +302,47 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
-def classify_host_runner_exception(exc: BaseException) -> tuple[str, str]:
-    """Classify a host-runner exception into a public-safe (reason, failure_kind) pair."""
-    if isinstance(exc, BuiltInHostError):
-        return exc.reason, exc.failure_kind
-    exc_name = type(exc).__name__
+def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
+    """Project a runner failure without copying provider messages or unlisted codes."""
     raw_code = getattr(exc, "error_code", None)
     normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
     safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
-    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
+    exc_name = type(exc).__name__
+    observation = {
+        "ok": False,
+        "reason": f"{exc_name}:{safe_code}" if safe_code is not None else exc_name,
+        "returncode": None,
+        "failure_kind": _host_runner_failure_kind(exc, safe_code),
+    }
+    if isinstance(exc, CodexChatAgentError) and safe_code is not None:
+        observation["error_code"] = safe_code
+    if isinstance(exc, CodexChatAgentError) and observation["failure_kind"] == "quota_exhausted":
+        reset_seconds = extract_quota_reset_seconds(str(exc))
+        if reset_seconds is None and exc.__cause__ is not None:
+            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
+        if reset_seconds is not None:
+            observation["quota_reset_seconds"] = reset_seconds
+    return observation
 
+
+def _host_runner_failure_kind(exc: Exception, safe_code: str | None) -> str:
     if safe_code in _NON_RETRYABLE_OUTER_ERROR_CODES:
-        return reason, "unknown"
+        return "unknown"
 
     if safe_code is not None and safe_code in HOST_FAILURE_KINDS:
-        return reason, safe_code
+        return safe_code
 
     direct_kind = getattr(exc, "failure_kind", None)
     if isinstance(direct_kind, str) and direct_kind in HOST_FAILURE_KINDS and direct_kind != "unknown":
-        return reason, direct_kind
+        return direct_kind
 
     is_timeout = (
         isinstance(exc, TimeoutError)
-        or exc_name == "CodexChatTimeoutError"
+        or type(exc).__name__ == "CodexChatTimeoutError"
         or getattr(exc, "native_routing_timeout", False) is True
     )
     if is_timeout:
-        return reason, "executor_timeout"
+        return "executor_timeout"
     if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
-        return reason, _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
-    return reason, "unknown"
+        return _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    return "unknown"

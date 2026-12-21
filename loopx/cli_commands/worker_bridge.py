@@ -13,7 +13,7 @@ from ..attached_session import (
     load_attached_session_registry,
     render_attached_session_broker_markdown,
 )
-from ..chat_store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
+from ..chat.store import CHAT_SESSION_MODE_ATTACHED, ChatSessionStore
 from ..paths import resolve_runtime_root
 from ..worker_bridge import (
     ATTACHED_SESSION_BRIDGE_COMMANDS,

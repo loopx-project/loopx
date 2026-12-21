@@ -107,7 +107,7 @@ def ensure_external_admission_scope(
             raise ValueError("the original steward Session changed during admission")
         # Preserve the original Session across provider IO, service interruption
         # or Close. The existing prepared-request path owns subsequent admission.
-        from ..chat_store import _atomic_write_json
+        from .store import _atomic_write_json
 
         request.update(session_id=session_id, response_code=adoption_pending_code)
         _atomic_write_json(path, request)
@@ -144,7 +144,7 @@ def chat_runtime_activation_state(
     When requested, collect Sessions with active pointers during this same scan.
     Their pointers only select recovery candidates. Turn records decide admission.
     """
-    from ..chat_store import TERMINAL_TURN_STATES
+    from .store import TERMINAL_TURN_STATES
     from ..control_plane.collaboration.source_chat_observation import (
         CHAT_SESSION_SCHEMA_VERSION,
         CHAT_TURN_SCHEMA_VERSION,

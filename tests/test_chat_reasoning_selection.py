@@ -9,11 +9,11 @@ from types import SimpleNamespace
 import pytest
 
 from loopx.chat.acp import ACPStdioAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.providers import codex_model_options
 from loopx.chat.endpoints import AgentEndpointRegistry
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from test_chat_ordinary_project import ordinary  # noqa: F401
 
 
@@ -297,20 +297,22 @@ def test_setting_validation_preserves_the_real_endpoint_readiness_error(tmp_path
 def test_managed_catalog_separates_host_support_from_chat_readiness(tmp_path, monkeypatch):
     catalog = [
         {"agent_id": "codex", "available": False},
-        {"agent_id": "claude-code", "available": True},
+        {"agent_id": "antigravity", "available": True},
+        {"agent_id": "claude-code", "available": True, "managed_unrestricted_available": True},
         {"agent_id": "agy-cli", "source": "builtin_oar", "available": False, "managed_unrestricted_available": True},
         {"agent_id": "pi", "source": "builtin_oar", "available": False, "managed_unrestricted_available": True},
     ]
-    monkeypatch.setattr("loopx.chat_runtime.builtin_chat_endpoints", lambda **_: catalog)
+    monkeypatch.setattr("loopx.chat.runtime.builtin_chat_endpoints", lambda **_: catalog)
     shadow = SimpleNamespace(agent_id="pi", public_summary=lambda: {"agent_id": "pi", "available": True})
     with closing(ChatRuntimeController(store=ChatSessionStore(tmp_path / "runtime"), codex_bin="missing")) as controller:
         monkeypatch.setattr(controller.endpoint_registry, "list", lambda: [shadow])
         rows = controller.capabilities()
-        assert len(rows) == 4
+        assert len(rows) == 5
         endpoints = {row["agent_id"]: row for row in rows}
         assert endpoints["codex"]["managed_session_supported"] and not endpoints["codex"]["available"]
         assert endpoints["agy-cli"]["managed_session_supported"] and not endpoints["agy-cli"]["available"]
-        assert endpoints["claude-code"]["available"] and not endpoints["claude-code"]["managed_session_supported"]
+        assert endpoints["claude-code"]["available"] and endpoints["claude-code"]["managed_session_supported"]
+        assert endpoints["antigravity"]["available"] and not endpoints["antigravity"]["managed_session_supported"]
         assert endpoints["pi"]["available"] and not endpoints["pi"]["managed_session_supported"]
         assert "managed_unrestricted_available" not in endpoints["pi"]
         assert [row["agent_id"] for row in rows if row.get("managed_subscription_supported")] == ["codex"]

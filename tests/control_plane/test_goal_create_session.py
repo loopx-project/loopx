@@ -13,8 +13,8 @@ import pytest
 
 from test_new_goal_storage_defaults import environment as environment, app as app
 from test_goal_create_completion import preview_goal, inspect
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
@@ -327,8 +327,12 @@ def test_recovery_refuses_a_changed_original_session_route(environment, host, mo
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-@pytest.mark.parametrize("checks", ["valid", "missing", "failed"])
-def test_created_session_adopts_original_task_only_with_independent_owner_check(environment, host, provider, checks):
+@pytest.mark.parametrize(("checks", "read_only"), [
+    ("valid", False), ("missing", True), ("missing", False), ("failed", False),
+])
+def test_created_session_adopts_original_task_only_with_independent_owner_check(
+    environment, host, provider, checks, read_only,
+):
     from loopx.control_plane.goals.acceptance import configure_goal_acceptance
 
     configure, *_ = environment
@@ -336,6 +340,12 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     _, _, controller, capture, project, runtime = host
     _, ids, _ = create(host)
     sid, todo = ids["session_id"], ids["todo_ids"][0]
+    # Missing validation prevents adoption under either session permission.
+    if read_only:
+        controller.store.handoff_managed_session(
+            controller.store.load_session(sid), {"managed_permission_mode": "read_only"},
+            before_publish=lambda: None,
+        )
     original = controller.store.load_session(sid)
     history = controller.store.messages(sid)
     artifact, checker = project / "report.txt", project / "check-report.py"
@@ -377,9 +387,12 @@ def test_created_session_adopts_original_task_only_with_independent_owner_check(
     calls = [json.loads(line) for line in capture.read_bytes()[len(before):].splitlines()]
     native_calls = [row["params"] for row in calls if row["method"] == "turn/start"]
     assert len(native_calls) == 1 and result["effects"]["host_invoked"] is True
-    if checks == "missing":
+    if read_only:
         assert native_calls[0]["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
         assert "runtimeWorkspaceRoots" not in native_calls[0]
+    else:
+        assert native_calls[0]["sandboxPolicy"]["type"] == "workspaceWrite"
+    if checks == "missing":
         assert result["result_kind"] == "wait" and not artifact.exists()
     assert not [row for row in calls if row["method"] == "thread/start"]
     assert controller.store.messages(sid)[:len(history)] == history

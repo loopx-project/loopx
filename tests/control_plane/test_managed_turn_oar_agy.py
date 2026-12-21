@@ -19,9 +19,9 @@ from loopx.capabilities.native_chat.steward_managed_mode import (
 )
 from loopx.chat.endpoint_catalog import oar_chat_endpoints
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from loopx.hosts.oar_client import OarHostError
 
@@ -384,7 +384,7 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     assert opened["cwd"] == str(checkout) and not opened.get("resume")
     assert managed_oar_permission(runtime, session)["adapter_mode"] == "unrestricted_explicit"
     # A transient discovery error cannot prove that the member has no receiver.
-    from loopx import chat_store
+    from loopx.chat import store as chat_store
     from loopx.chat.session_open import ManagedSessionConflict
 
     read = chat_store._read_json
@@ -493,7 +493,7 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     from types import SimpleNamespace
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatRequestHandler
+    from loopx.chat.server import ChatRequestHandler
 
     def permission():
         replies = []
@@ -1045,7 +1045,7 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 
     # Exercise the same history and submission routes as the Workbench composer.
     from http.client import HTTPConnection
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     with ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler) as server:
         server.chat_store, server.runtime_controller = store, runtime
@@ -1641,13 +1641,15 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("redact_validation", [False, True], ids=["public", "mixed"])
 def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_masking_private_paths(
     steward,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     provider: str,
+    redact_validation: bool,
 ) -> None:
-    """Managed OAR turns split >240-char evidence, capture >1,200-char overflow by SHA-256, and reject private tails."""
+    """Reject unsafe work evidence and retain sanitized optional checks beyond the inline budget."""
     import hashlib
 
     from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
@@ -1716,7 +1718,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     ]
     private_tail = "sk" + "-" + ("a" * 24)
 
-    def _reply_json(validation_items: list[str]) -> str:
+    def _reply_json(work: list[str], validation: list[str]) -> str:
         return json.dumps(
             {
                 "result_kind": "validated_completion",
@@ -1725,16 +1727,30 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
                 "next_action": "Proceed to next Goal item.",
                 "delivery_batch_scale": "implementation",
                 "delivery_outcome": "primary_goal_outcome",
-                "work_evidence": work_items,
-                "validation_evidence": validation_items,
+                "work_evidence": work,
+                "validation_evidence": validation,
                 "vision_unchanged_reason": "Validation scope matched the active Goal baseline.",
             }
         )
 
+    checks = overlong_validation.copy()
+    expected = [" ".join(s.split()) for s in checks]
+    if redact_validation:
+        # Detectors may match only a prefix. Neither output may retain a suffix.
+        sample = "/".join(("", "Users", "fixture-owner", "private-marker", "result.txt"))
+        checks[:0] = [
+            "Public check passed. " * 15 + f"file:{sample}",
+            "file:" + sample.replace("Users", "home"),
+            f'Logged "{sample.replace("fixture-owner", "Example Name")}"',
+        ]
+        expected[:0] = ["<local-path-redacted>"] * 3
+        checks.extend([f"Diagnostic {private_tail}", "Final check passed"])
+        expected.extend(["private diagnostic omitted", "Final check passed"])
+
     fake_client = _FakeOarClient(
         responses=[
-            _reply_json([*overlong_validation[:-1], f"Leaked local path {private_tail} in tail."]),
-            _reply_json(overlong_validation),
+            _reply_json([*overlong_validation, f"Diagnostic {private_tail}"], []),
+            _reply_json(work_items, checks),
         ]
     )
     monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: fake_client)
@@ -1750,7 +1766,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     )
     service = ManagedSessionTurn(runtime)
 
-    # 1. Negative test first: a private path hidden in the >1,200-char tail MUST NOT be clipped away.
+    # Required work evidence remains strict even beyond the inline limit.
     leaked_turn, created = service.submit(
         session["session_id"], agent_id=actor["agent_id"], operation_id="oar-leak-check", todo_id=todo_id,
     )
@@ -1762,7 +1778,7 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert leaked_result["validation_stage"] == "host_result_contract"
     assert leaked_result["effects"]["quota_spent"] is False
 
-    # 2. Positive test: public-safe >240-char items and >1,200-char total split cleanly and pin full overflow by SHA-256.
+    # Optional validation evidence can be redacted without blocking completion.
     accepted, created = service.submit(
         session["session_id"], agent_id=actor["agent_id"], operation_id="oar-bounded-ok", todo_id=todo_id,
     )
@@ -1789,7 +1805,10 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     assert len(captures) == 1
     recovered = json.loads(captures[0].read_text())
     assert recovered["turn_key"] == result["receipt"]["turn_key"]
-    assert recovered["evidence"]["validation_evidence"] == [" ".join(s.split()) for s in overlong_validation]
+    assert recovered["evidence"]["validation_evidence"] == expected
+    assert private_tail not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(host_ev)
+    assert "private-marker" not in json.dumps(recovered)
 
 
 def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steering(tmp_path: Path) -> None:

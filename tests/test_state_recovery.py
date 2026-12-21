@@ -919,7 +919,7 @@ def test_symlink_parent_and_occupied_directory_are_not_recovery_targets(tmp_path
 
 @pytest.mark.parametrize("provider", [None, "file", "sqlite"], ids=["empty", "file", "sqlite"])
 def test_real_http_upload_verify_reload_and_corrupt_input_keep_live_state_unchanged(tmp_path, provider):
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     archive, manifest = _backup(tmp_path, provider)
     if provider:

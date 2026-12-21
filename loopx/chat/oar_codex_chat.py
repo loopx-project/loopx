@@ -2,7 +2,7 @@
 
 Separates ordinary OAR-backed Codex Chat (:class:`OarCodexChatBackend`) from
 LoopX's dedicated high-isolation direct ``codex app-server`` security shell in
-:mod:`loopx.chat_agent` through :class:`CodexChatSecurityShellRequirements` and
+:mod:`loopx.chat.agent` through :class:`CodexChatSecurityShellRequirements` and
 :func:`select_codex_chat_backend`.
 
 High-isolation Codex Chat sessions — workspace-only ``permissions_profile`` with
@@ -60,6 +60,7 @@ from ..hosts.oar_client import (
     run_guarded_oar_turn,
 )
 from .oar_turn import oar_session_is_live
+from .context_usage import context_usage_from_oar_result
 
 OAR_CODEX_CHAT_ENV = "LOOPX_OAR_CODEX_CHAT"
 _OAR_PERMISSION_MODES = {"read-only": "read_only", "workspace-write": "workspace_write"}
@@ -478,7 +479,13 @@ def send_oar_codex_chat_turn(
             if isinstance(delta, str) and delta:
                 parts.append(delta)
                 emit_visible(display_filter.feed(delta))
-        elif kind in {"reasoning", "tool_call_started", "tool_call_input", "tool_call_ended"}:
+        elif kind in {
+            "reasoning",
+            "tool_call_started",
+            "tool_call_input",
+            "tool_call_progress",
+            "tool_call_ended",
+        }:
             steps = activity_steps.consume(dict(event))
             if steps:
                 emit_activity(steps)
@@ -620,6 +627,13 @@ def send_oar_codex_chat_turn(
             gate=gate_fn("Codex Chat returned an unconfirmed turn result.", "Check the session before retrying."),
         )
     emit_activity(activity_steps.finish_turn(completed=True))
+
+    # The completed OAR run carries live context fullness plus session-cumulative
+    # token totals. Project truthfully (scope="session", cache write preserved) so
+    # the ring persists and renders the same reading as the other OAR paths.
+    context_usage = context_usage_from_oar_result(prompt_result)
+    if context_usage is not None and on_event is not None:
+        on_event("context_usage.updated", {"context_usage": context_usage})
 
     native_id = str(prompt_result.get("native_session_id") or "")
     if native_id:

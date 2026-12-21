@@ -83,16 +83,37 @@ def test_workspace_wheel_owns_the_complete_bundle_without_core_files(wheels):
         assert assets == manifest["files"].keys() | {"bundle-manifest.json"}
         assert all(sha256(workspace_zip.read(prefix + name)).hexdigest() == digest
                    for name, digest in manifest["files"].items())
-        assert "loopx/chat_server.py" in workspace_zip.namelist()
+        for path in ("loopx/chat_server.py", "loopx/chat/server.py"):
+            assert path in workspace_zip.namelist()
+            assert path not in core_zip.namelist()
+        assert "loopx/chat/actions.py" in workspace_zip.namelist()
+        assert "loopx/chat_actions.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
         assert "loopx/chat/manager_context.py" in workspace_zip.namelist()
         assert "loopx/chat/loopx_mode.py" in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in workspace_zip.namelist()
         assert "loopx/chat_loopx_mode.py" not in core_zip.namelist()
+        assert "loopx/chat/agent.py" in workspace_zip.namelist()
+        assert "loopx/chat/agent.py" not in core_zip.namelist()
+        assert "loopx/chat_agent.py" not in set(workspace_zip.namelist()) | set(core_zip.namelist())
+        assert "loopx/chat/manager.py" in workspace_zip.namelist()
+        assert "loopx/chat/manager.py" not in core_zip.namelist()
+        assert "loopx/chat_manager.py" not in workspace_zip.namelist()
+        assert "loopx/chat_manager.py" not in core_zip.namelist()
         assert "loopx/chat_manager_context.py" not in workspace_zip.namelist()
         assert "loopx/chat_manager_context.py" not in core_zip.namelist()
-        assert "loopx/chat_store.py" not in core_zip.namelist()
-        assert "loopx/chat_action_store.py" in core_zip.namelist()
+        assert "loopx/chat/runtime.py" in workspace_zip.namelist()
+        assert "loopx/chat/runtime.py" not in core_zip.namelist()
+        assert "loopx/chat_runtime.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
+        assert "loopx/chat/store.py" in workspace_zip.namelist()
+        assert "loopx/chat/store.py" not in core_zip.namelist()
+        assert "loopx/chat_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
+        receipt_store = "loopx/control_plane/collaboration/action_store.py"
+        assert receipt_store in core_zip.namelist()
+        assert receipt_store not in workspace_zip.namelist()
+        assert "loopx/chat_action_store.py" not in set(core_zip.namelist()) | set(workspace_zip.namelist())
         assert "loopx/dashboard_launcher.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/support_control.py" in workspace_zip.namelist()
+        assert "loopx/cli_commands/registry_inspection.py" in core_zip.namelist()
         assert {
             "loopx/capabilities/native_chat/codex_task_fold.py",
             "loopx/capabilities/native_chat/managed_goal_continuation.py",
@@ -144,7 +165,7 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
     route = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
     source = "source-fixture"
     # Core must still read the typed store left by a previously installed Workspace.
-    from loopx.chat_action_store import ChatActionStore
+    from loopx.control_plane.collaboration.action_store import ChatActionStore
 
     actions = ChatActionStore(runtime / "chat" / "actions").path
     original_actions = actions.read_bytes()
@@ -168,13 +189,16 @@ def test_core_requests_and_returns_peer_work_without_workspace(core_python, task
 
     request_id = inbox("request", source, "--peer-agent-id", AGENT, "--operation-id", "core-peer-review",
                        "--brief-file", str(brief))["request_id"]
+    row, = inbox("status", AGENT, "--request-id", request_id)["rows"]
+    assert row["request_id"] == request_id and row["decision"]["status"] == "not_recorded"
+    assert "followthrough" in row
     probe = '''
 import json, sys
 from loopx.entrypoint import main
 
 assert main(json.loads(sys.argv[1])) == 0
 assert "loopx.capabilities.manager_context" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 '''
     for agent in (AGENT, source):
         arguments = [*route, "quota", "should-run", "--goal-id", GOAL, "--agent-id", agent, "--dry-run"]
@@ -230,7 +254,7 @@ def test_core_forwards_source_backed_peer_context_without_workspace(core_python,
     before = source_records()
     assert not _python_json(core_python, tmp_path, """
 import importlib.util, json
-print(json.dumps(importlib.util.find_spec("loopx.chat_store") is not None))
+print(json.dumps(importlib.util.find_spec("loopx.chat") is not None and importlib.util.find_spec("loopx.chat.store") is not None))
 """)
     assert inbox("read", "agent-a")["items"][0]["request_id"] == receipt["request_id"]
     # The third agent is registered to the same Goal but outside the original audience grant.
@@ -325,7 +349,7 @@ def test_workspace_attached_session_broker_uses_core_entrypoint(core_python, tas
 import json
 from pathlib import Path
 from loopx.attached_session import enqueue_attached_agent_turn
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 assert importlib.util.find_spec("loopx.cli") is None
 turn, created = enqueue_attached_agent_turn(
     store=ChatSessionStore(Path({str(runtime)!r})), registry_path=Path({str(registry)!r}),
@@ -358,7 +382,7 @@ print(json.dumps(turn["turn_id"]))
     assert [session["session_id"] for session in sessions["sessions"]] == [session_id]
     status = _python_json(core_python, workspace, f"""import json
 from pathlib import Path
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 turn = ChatSessionStore(Path({str(runtime)!r})).load_turn({session_id!r}, {queued!r})
 print(json.dumps(turn["status"]))
 """)
@@ -379,6 +403,14 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
             "goal-portfolio", "--goal-id", GOAL, "--manager-view", view,
         ], workspace, expected=expected).stdout)
 
+    def registry_goals():
+        report = json.loads(_run(core_python, [
+            "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
+            "registry", "--goal-id", GOAL,
+        ], workspace).stdout)
+        return [row["id"] for row in report["goals"]]
+
+    assert registry_goals() == [GOAL]
     agents = manager_view("agents")
     assert [(row["goal_id"], row["agent_id"]) for row in agents["rows"]] == [(GOAL, AGENT)]
     workspace_views = ("portfolio", "todos", "deliveries")
@@ -402,6 +434,7 @@ def test_workspace_reads_the_original_task_and_core_replays_after_removal(core_p
 
     subprocess.run(["uv", "pip", "install", "--offline", "--python", core_python, str(wheels[1])],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view)["ok"]
@@ -432,8 +465,9 @@ finally:
 assert inspect_workspace_distribution(builtin_cli_present=False)["ready"]
 assert "loopx.presentation.configuration_api" not in sys.modules
 assert "loopx.chat" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.chat_server" not in sys.modules
-assert "loopx.chat_store" not in sys.modules
+assert "loopx.chat.store" not in sys.modules
 assert "loopx.dashboard_launcher" not in sys.modules
 # A stale Core file must not mask an incomplete Workspace RECORD.
 from loopx.cli_runtime import inspect_workspace_distribution
@@ -453,12 +487,33 @@ assert module not in sys.modules
 analysis = "loopx/capabilities/benchmark_toolkit/trajectory_assessment_store.py"
 print(json.dumps({
     "module": str(Path(owner.locate_file("loopx/dashboard_launcher.py"))),
-    "chat_store": str(Path(owner.locate_file("loopx/chat_store.py"))),
+    "chat_store": str(Path(owner.locate_file("loopx/chat/store.py"))),
+    "record": str(next(item.locate() for item in owner.files if item.name == "RECORD")),
     "loopx_mode": str(Path(owner.locate_file("loopx/chat/loopx_mode.py"))),
     "bundle_manifest": str(Path(owner.locate_file("loopx/web/chat/bundle-manifest.json"))),
+    "support_control": str(Path(owner.locate_file("loopx/cli_commands/support_control.py"))),
     "has_analysis": any(p.as_posix() == analysis for p in core.files),
 }))
 """)
+    record = Path(installed["record"])
+    original_record = record.read_bytes()
+    try:
+        for resource in (
+            b"loopx/chat/actions.py,",
+            b"loopx/chat/agent.py,",
+            b"loopx/chat/manager.py,",
+            b"loopx/chat/runtime.py,",
+            b"loopx/chat/server.py,",
+            b"loopx/chat/session_open.py,",
+            b"loopx/chat/store.py,",
+        ):
+            reduced = b"".join(row for row in original_record.splitlines(keepends=True)
+                               if not row.startswith(resource))
+            assert reduced != original_record
+            record.write_bytes(reduced)
+            assert "loopx dashboard" not in _run(core_python, ["--help"], workspace).stdout
+    finally:
+        record.write_bytes(original_record)
     combined = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
     assert combined["package_fingerprint"] != before["package_fingerprint"]
     help_text = _run(core_python, ["--help"], workspace).stdout
@@ -467,6 +522,7 @@ print(json.dumps({
     assert "chat-endpoint" in endpoint_help
 
     for label, suffix in (
+        ("support_control", ".py.missing"),
         ("chat_store", ".py.missing"),
         ("loopx_mode", ".py.missing"),
         ("bundle_manifest", ".json.missing"),
@@ -486,6 +542,7 @@ print(json.dumps({
             assert not (listed_names & {"chat", "chat-endpoint", "dashboard", "serve-status"})
             partial_identity = _python_json(core_python, workspace, "import json; " + _RUNTIME_IDENTITY)
             assert "package_fingerprint" not in partial_identity
+            assert registry_goals() == [GOAL]
             assert manager_view("agents") == agents
             assert manager_view("portfolio", expected=1)["reason"] == "missing_files"
             for blocked in (
@@ -595,6 +652,7 @@ print(json.dumps([row["quota"]["spent_slots"] for group in status["groups"].valu
 
     subprocess.run(["uv", "pip", "uninstall", "--python", core_python, "loopx-workspace"],
                    check=True, timeout=45)
+    assert registry_goals() == [GOAL]
     assert manager_view("agents") == agents
     for view in workspace_views:
         assert manager_view(view, expected=1)["error"] == "workspace_unavailable"

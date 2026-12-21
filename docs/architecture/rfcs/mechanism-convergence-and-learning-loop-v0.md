@@ -320,7 +320,7 @@ needs follow-up. Workbench checks Host grants and acts.** This inventory reflect
 | Shipped responsibility | Boundary to retain or verify |
 | --- | --- |
 | Scope changes, dispatch and startup reconciliation share `applyStandingGrant`. The [web client](../../../apps/workbench/packages/web/src/loopx/supervision.ts) no longer issues bulk grants or infers authority from browser storage. | Keep per-task grants and skip reasons. Re-enabling a scope can restore a grant revoked by disabling that scope. It must respect an individual owner revocation. |
-| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `queueRecovery`. [Main conversation wake](../../../apps/workbench/packages/daemon/src/steward-main-wake.ts) checks pending work by task and Turn. The retry and review predictors are gone. | Pending recovery is in memory. Recheck authority before acting and reconsider the original notice on revocation or exhaustion. Preserve restart deduplication and stale checks. The in-memory record cannot prove durable delivery. |
+| [Dispatch](../../../apps/workbench/packages/daemon/src/steward-dispatch.ts) calls `StewardDispatchSupervisionHooks` (`onTaskDispatched`, `isTransientRetryEligible`) for standing-grant binding and transient-retry plan stop-loss protection. Automatic `MainConversationWakeRelay` (`steward-main-wake.ts`) parent wake turns have retired; child task progress stays quiet in SQLite, `StewardInbox`, and `loopx-context main-tasks` (retaining read-only timeline rendering for historical `child-task-report` entries). | Recheck live Host grant and parent Goal instance before any automatic retry, review, or rework. Idle 30s local supervision ticks short-circuit in O(1) when SQLite state and due retry deadlines are unchanged. |
 | Periodic summaries per parent conversation have retired. Ordinary sessions still use `inspectTurn`, `detectNoProgressLoop` and `parseWorkerCloseout`. | Compare both steward triggers on the same verified delegations against [delegation observation](../../../loopx/control_plane/collaboration/steward_monitor_presets.ts) via `evaluateDelegationObservation`. Measure missed follow-ups, duplicate reminders and extra calls. |
 | Goal-managed threads are excluded from outer automatic retry and rework. For ordinary tasks, `reviewTask` can still read evidence and dispatch rework. The [inbox](../../../apps/workbench/packages/daemon/src/steward-inbox.ts) presents questions, alerts and review results. | Separate evidence reads from rework dispatch and reuse the same review verdict across triggers. Preserve bounded retry and manual acceptance. Worker claims remain pending verification. |
 
@@ -386,8 +386,9 @@ and reopen the page.
 Expect one effective grant. Revoke it and verify that neither reopening the page
 nor daemon reconciliation restores it. On a separate task with a retry grant,
 simulate a transient failure, a successful retry and a result awaiting
-verification. The main conversation
-should receive one pending-verification notice. If supervision is disabled
+verification. `StewardInbox` and `loopx-context main-tasks` should record one
+`pending_verification` state without injecting an unsolicited wake Turn into the
+main conversation. If supervision is disabled
 before retry, suppress the old retry and keep the original failure visible.
 
 Compare both decisions read-only on the same authorized records, checking
@@ -398,9 +399,9 @@ without a verified delegation link. Remove a timer, storage access or
 compatibility branch only after its last consumer migrates. Extend the
 [web conversation](../../../apps/workbench/packages/web/test/main-conversations.test.ts),
 [daemon supervision](../../../apps/workbench/packages/daemon/test/steward-supervision.test.ts)
-and [wake](../../../apps/workbench/packages/daemon/test/steward-main-wake.test.ts)
+and [handoff instance isolation](../../../apps/workbench/packages/daemon/test/steward-handoff-instance-isolation.test.ts)
 tests to cover these cases and reject unauthorized reads, rework on read-only
-tasks and notifications outside the authorized scope.
+tasks and cross-instance operations outside the authorized scope.
 
 ## 6. Alternatives, references and principal costs
 

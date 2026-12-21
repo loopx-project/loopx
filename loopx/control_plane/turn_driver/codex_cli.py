@@ -62,7 +62,7 @@ from .executor import (
     REQUIRED_HOST_RESULT_EVIDENCE_FIELDS,
 )
 from ..quota.execution_prompt_rules import (
-    CHECKPOINTED_WRITE_APPROVAL_RULE,
+    ADMITTED_TASK_SCOPE_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE,
     TURN_EXECUTION_BOUNDARY_RULE,
     WORKFLOW_SKILLS_ROUTING_RULE as WORKFLOW_SKILLS_ROUTING_RULE,
@@ -473,7 +473,7 @@ def _render_prompt(
          if controller_dispatch else "Execute exactly one bounded LoopX Turn in the current workspace."),
         ("Use task_context.interaction_contract.agent_channel. The adapter keeps the original source and Core effects. " if complete else ("Use turn_authority as the verified authority for this Turn. " if staged else "Use the TurnEnvelope as the source of truth. "))
         + "Before primary_action read work_context and pending required_reads once. Work only as authorized. Todo summaries are partial; Todo completion does not prove Goal completion.",
-        outer_executor_effect_boundary_rule("the adapter"),
+        ADMITTED_TASK_SCOPE_RULE, outer_executor_effect_boundary_rule("the adapter"),
         WORKFLOW_SKILLS_ROUTING_RULE,
     ]
     if complete and local_kernel and not controller_dispatch:
@@ -513,10 +513,6 @@ def _render_prompt(
             _mapping(model_request.get("detail_ref")), packet_path="detail_ref.replan_action_packet"))
     instructions.append(HOST_RESULT_VISION_DELTA_GUIDANCE)
     instructions.extend(request.get("capability_instructions") or ())
-    checkpointed_approval = (checked["checkpointed_write_approval"] if checked is not None
-        else _mapping(envelope.get("boundary")).get("checkpointed_boundary_authority"))
-    if checkpointed_approval:
-        instructions.append(CHECKPOINTED_WRITE_APPROVAL_RULE)
     if not controller_dispatch and _has_subagent_topology(request):
         instructions.extend([
             "When subagent_execution_topology is present, return one compact child_execution_receipts item for each observed child, including the actual context_mode. Never copy prompts, transcripts, tool output, credentials, private links, or local absolute paths into a receipt. If no child was observed, return an empty list.",
@@ -779,6 +775,18 @@ def _prepare_local_codex_launch(
         prepare_codex_workflow_skills(Path(os.environ.get("CODEX_HOME") or "~/.codex"))
 
 
+def _checkpoint_codex_dispatch(
+    native_id: str, store_session: Callable[[str], str | None],
+    verify_opened_profile: Callable[[], None] | None, checkpoint: Callable[[str], None],
+) -> None:
+    # Publish under result admission before the non-reentrant launch guard.
+    if verify_opened_profile is not None:
+        verify_opened_profile()
+    if not store_session(native_id):
+        raise ValueError("Codex dispatch requires a durable session")
+    checkpoint(hashlib.sha256(native_id.encode()).hexdigest())
+
+
 def _run_codex_via_oar(
     request: Mapping[str, Any],
     *,
@@ -812,6 +820,7 @@ def _run_codex_via_oar(
     verify_oar_binary: bool = False,
     verify_opened_profile: Callable[[], None] | None = None,
     parse_result: Callable[[str], dict[str, Any]] | None = None,
+    checkpoint: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     """Execute one bounded Codex Turn through LoopX's persistent ``OarSessionHost``."""
     from ..quota.turn_envelope import original_host_context_reader
@@ -926,6 +935,8 @@ def _run_codex_via_oar(
                 _record_native_child(event["item"])
 
         try:
+            if checkpoint is not None:
+                _checkpoint_codex_dispatch(native_id, store_session, verify_opened_profile, checkpoint)
             prompt_result = run_guarded_oar_turn(
                 oar_client,
                 session_key,
@@ -1219,6 +1230,7 @@ def run_codex_cli_host(
     finalize_request: HostRequestFinalizer | None = None,
     epoch_binding_backup: Mapping[str, Any] | None = None,
     agent_choice: CodexAgentChoice | None = None,
+    checkpoint: Callable[[str], None] | None = None,
 ) -> dict[str, Any]:
     deadline = OarTurnDeadline(timeout_seconds)
     assert_turn_host_request_version(request)
@@ -1247,6 +1259,9 @@ def run_codex_cli_host(
     if context_policy.get("mode") is not None and context_policy["mode"] not in SUPPORTED_ITERATION_CONTEXT_POLICIES:
         raise ValueError("iteration context policy must be fresh or resume")
     fresh_iteration = context_policy.get("mode") == "fresh"
+    if checkpoint is not None and (fresh_iteration or agent_choice or finalize_request or mcp_server
+                                   or oar_runtime_id != "codex" or oar_scripted_turns):
+        raise ValueError("Codex dispatch recovery requires a direct resumable session")
     session_scope = str(context_policy.get("binding_scope") or "todo")
     launch = _prepare_codex_launch(
         runtime_root, lineage=lineage, session_scope=session_scope, fresh=fresh_iteration,
@@ -1328,7 +1343,7 @@ def run_codex_cli_host(
                 lineage=lineage,
                 session_id=observed_session_id,
                 session_scope=session_scope,
-                expected_document=selected_document,
+                expected_document=written_doc if checkpoint is not None and written_doc else selected_document,
                 session_profile_digest=launch.profile_digest,
                 goal_ref=exact_goal_ref,
             )
@@ -1342,7 +1357,7 @@ def run_codex_cli_host(
         return observed_session_id
 
     def discard_session() -> None:
-        if binding is None:
+        if binding is None and not (checkpoint is not None and written_doc):
             return
 
         def commit() -> None:
@@ -1350,7 +1365,7 @@ def run_codex_cli_host(
                 runtime_root,
                 lineage=lineage,
                 session_scope=session_scope,
-                expected_document=selected_document,
+                expected_document=written_doc if checkpoint is not None and written_doc else selected_document,
             )
 
         if goal_admission is None:
@@ -1418,6 +1433,7 @@ def run_codex_cli_host(
             write_context=write_context,
             result_schema=oar_result_schema,
             store_session=store_session,
+            checkpoint=checkpoint,
             finish_result=finish_result,
             discard_session=discard_session,
             scripted_turns=oar_scripted_turns,

@@ -100,19 +100,15 @@ def source_control_fields(path: Path, row: Mapping[str, object]) -> dict[str, ob
     digest = _ordinary_request_text_digest(row)
     if digest is None:
         return result
+    same_request = row.get("request_ref") == path.stem
     if row["status"] == "accepted" and row.get("turn_id"):
-        result.update(text_sha256=digest, session_id=row["session_id"])
-    elif (
-        row["status"] == "prepared"
-        and row.get("turn_id") is None
-        and row.get("request_ref") == path.stem
-    ):
-        result.update(
-            text_sha256=digest,
-            session_id=row["session_id"],
-            prepared_client_turn_id=f"external-{path.stem}",
-            origin=row.get("origin", "lark"),
-        )
+        if same_request and row.get("delivery_verified") is True:
+            result.update(delivered_turn_id=row["turn_id"], request_ref=path.stem)
+    elif same_request and row["status"] == "prepared" and row.get("turn_id") is None:
+        result.update(prepared_client_turn_id=f"external-{path.stem}", origin=row.get("origin", "lark"))
+    else:
+        return result
+    result.update(text_sha256=digest, session_id=row["session_id"])
     return result
 
 
@@ -120,8 +116,10 @@ def later_equivalent_source_input(
     row: Mapping[str, object],
     read_controls: Callable[[], Sequence[Mapping[str, object]]],
     read_turn_for_client: Callable[[str, str], Mapping[str, object] | None],
+    *,
+    delivered_match: Callable[[str, str], bool] | None = None,
 ) -> bool | None:
-    """Check canonical acceptance in the same source and Session, even before dispatch."""
+    """Match the same source and session, optionally requiring a verified answer."""
     if row.get("status") != "accepted" or not row.get("turn_id"):
         return None
     digest = _ordinary_request_text_digest(row)
@@ -130,12 +128,19 @@ def later_equivalent_source_input(
     created: datetime = _iso_datetime(row["created_at"])
     for item in read_controls():
         if (
-            item.get("text_sha256") != digest
+            not item.get("text_sha256")
+            or (delivered_match is None and item["text_sha256"] != digest)
             or item["binding_id"] != row["binding_id"]
             or item["source"] != row["source"]
             or item["session_id"] != row["session_id"]
             or _iso_datetime(item["created_at"]) <= created
         ):
+            continue
+        if delivered_match is not None:
+            # A later admission alone is not evidence that an answer reached the user.
+            turn_id, request_ref = item.get("delivered_turn_id"), item.get("request_ref")
+            if isinstance(turn_id, str) and isinstance(request_ref, str) and delivered_match(turn_id, request_ref):
+                return True
             continue
         client_turn_id = item.get("prepared_client_turn_id")
         if client_turn_id is None:
@@ -493,7 +498,7 @@ def resolve_fresh_steward_flexible_allocation(
         or fallback not in {"antigravity", "codex"}
     ):
         return fallback, None
-    from ...chat_manager import (
+    from ...chat.manager import (
         manager_executor_allocation,
         operator_credential_resolution,
         steward_machine_defaults,
@@ -508,7 +513,6 @@ def resolve_fresh_steward_flexible_allocation(
         or defaults.get("source") != "machine_configuration"
         or defaults.get("selection_policy") != "flexible"
         or primary not in {"antigravity", "codex"}
-        or primary == fallback
         or not isinstance(eligible, list)
         or set(eligible) != {"antigravity", "codex"}
     ):
@@ -528,3 +532,16 @@ def resolve_fresh_steward_flexible_allocation(
     ):
         return primary, {str(key): value for key, value in allocation.items()}
     return fallback, None
+
+
+def steward_session_retains_flexible_channel(session: Mapping[str, object] | None) -> bool:
+    """Return True when a steward Session retains flexible-pool or pre-allocation topic continuity."""
+    if not isinstance(session, Mapping):
+        return False
+    allocation = session.get("manager_executor_allocation")
+    if isinstance(allocation, Mapping):
+        return allocation.get("selection_policy") == "flexible"
+    if allocation is not None:
+        return False
+    saved = session.get("steward_context")
+    return isinstance(saved, Mapping) and bool(saved.get("topic_ref"))

@@ -11,8 +11,8 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, ClassVar, Self
 
-from ..chat_action_store import ActionConflictError, ChatActionStore
-from ..chat_actions import ChatActionService
+from ..control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
+from ..chat.actions import ChatActionService
 from ..control_plane.collaboration.operation_delivery_journal import (
     OperationDeliveryJournal, OperationDeliveryJournalRouteConflict, OperationDeliveryJournalUnavailable,
 )

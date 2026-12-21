@@ -395,8 +395,10 @@ Paired diffs do not certify translation accuracy.
 
 - [Goal-scoped Capability Portfolio and Connector Lifecycle v0](goal-scoped-capability-portfolio-v0.md)
   ([中文版](goal-scoped-capability-portfolio-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal; catalog, Agent-context hooks and connector
-    inventory are prerequisites rather than a shipped portfolio.
+  - **Delivery on `main`:** Read-only inspection and bounded advice are available.
+    The [proposed journey](goal-scoped-capability-portfolio-v0.md#how-an-agent-finds-another-way-to-meet-a-requirement)
+    covers method discovery and changing responsibilities across managed Turn
+    and attached quota.
   - **Current boundary:** Existing Goal enablement activates supported capability
     behavior without a second Portfolio opt-in. Direct work needs no DAG or
     adoption record; material dependencies use bounded composition. Policy stays
@@ -615,13 +617,13 @@ Paired diffs do not certify translation accuracy.
     qualification, and default promotion remain open.
 - [Provider-Neutral Worker Session Retrieval v0](worker-session-retrieval-v0.md)
   ([中文版](worker-session-retrieval-v0.zh-CN.md))
-  - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Defines the caller-agnostic, provider-neutral,
-    read-only, default-off `worker-session-retrieval` capability contract and
-    SPI (`locate` / `timeline` / `search` / `read-slice`) aligned with
-    `controller-executor-unified-contract-v0.md#worker-session-discovery`; no
-    runtime CLI, provider implementation, or default behavior change has
-    shipped.
+  - **Delivery on `main`:** Opt-in Workbench manual slice implemented (`#10814`).
+  - **Current boundary:** TypeScript `workbench-session-store` and preview-first
+    `loopx-context session` (`locate` / `timeline` / `search` / `read-slice`)
+    ship default-off across `workers`, `handover`, and same-Goal `peers` with
+    zero new Python Core modules; prompt-trigger gating (`off | gated | passive`)
+    and out-of-process cross-host adapters remain deferred behind paired benchmark
+    qualification.
 
 ## Operator Experience And Observability
 
@@ -702,11 +704,13 @@ Paired diffs do not certify translation accuracy.
 - [Bounded Session Retrieval Mechanism Study and Evaluation Plan v0](session-retrieval-benchmark-study-v0.md)
   ([中文版](session-retrieval-benchmark-study-v0.zh-CN.md))
   - **Delivery on `main`:** Proposal only.
-  - **Current boundary:** Preregisters a paired Lane-2 mechanism study across
-    control-state only, LoopX bounded SQLite retrieval, out-of-process Obelisk
-    CLI (`raw` vs. LoopX SPI-bounded), and full-history ceilings, gating Stage 2
-    `EdgeBench` checkpoint/full-budget runs on Stage 1 dual-model `microbench`
-    uplift and clean `M1–M3` sentinels without changing any default-off setting.
+  - **Current boundary:** Preregisters a self-contained Stage 1 paired study of
+    shipped Workbench bounded retrieval (`#10814`, `A1`) against control-state
+    only (`A0`), a minimal-evidence discovery/utilization diagnostic (`D_oracle`),
+    and cache-stratified full-history ceilings (`A3`) over trajectory-derived
+    frozen decision points after decoupling prompt-trigger mode from backend
+    enablement; external Obelisk CLI arms and `EdgeBench` runs are optional /
+    post-`v0` gates.
 - [Long-Horizon Harness Benchmark and Research Program v0](long-horizon-harness-benchmark-research-program-v0.md)
   ([中文版](long-horizon-harness-benchmark-research-program-v0.zh-CN.md))
   - **Delivery on `main`:** Active research and engineering program.

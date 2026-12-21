@@ -403,7 +403,7 @@ def test_earlier_source_session_survives_reopen_and_other_audiences_are_excluded
 
 
 def test_paging_and_unreadable_source_do_not_report_empty_or_mutate_receipts(api, monkeypatch):
-    import loopx.chat_store as chat_store
+    import loopx.chat.store as chat_store
     from loopx.control_plane.collaboration import source_chat_observation
     from loopx.presentation.request_control_api import RequestControlMixin
     from loopx.control_plane.collaboration import conversation_inventory

@@ -48,19 +48,30 @@ test('live and replay count failed commands with non-BMP text while rejecting ov
   assert.deepEqual(replay.steps, live.workSteps);
 });
 
-test('a folded run is a single command count between the messages, with live work still visible', async () => {
+test('each live note precedes its collapsed group, including a single running command', async () => {
   setLocale('zh');
   const turn = [delta('First summary'), work('one'), work('two'), delta('Next check'), work('three', 'running')].reduce(applyManagerEvent, idle);
   let ui: ReactTestRenderer | undefined;
   try {
-    await act(async () => { ui = create(React.createElement(StewardWorkSteps, { live: true, steps: turn.workSteps!, initiallyOpen: true })); });
+    await act(async () => { ui = create(React.createElement(StewardWorkSteps, { live: true, steps: turn.workSteps! })); });
     const snapshot = () => JSON.stringify(ui!.toJSON());
-    assert.match(snapshot(), /First summary.*已运行 2 条命令.*Next check.*Check three/);
-    assert.doesNotMatch(snapshot(), /display-one/);
-    await act(async () => ui!.root.findByProps({ className: 'step-head run-head' }).props.onClick());
+    assert.match(snapshot(), /First summary.*已运行 2 条命令.*Next check.*1 步 · 运行中/);
+    assert.doesNotMatch(snapshot(), /display-one|Check three/);
+    const runs = () => ui!.root.findAllByProps({ className: 'step-head run-head' });
+    assert.equal(runs().length, 2);
+    await press(runs()[0]);
+    assert.doesNotMatch(snapshot(), /Check three/);
     const first = ui!.root.findByProps({ 'data-work-step': 'one' });
     await act(async () => first.findByType('button').props.onClick());
     assert.match(snapshot(), /display-one/);
+    await act(async () => ui!.update(React.createElement(StewardWorkSteps, { live: false, steps: turn.workSteps! })));
+    assert.doesNotMatch(snapshot(), /First summary|display-one/);
+    await press(ui!.root.findByType('button'));
+    assert.deepEqual(runs().map(r => r.props['aria-expanded']), [false, false]);
+    assert.match(snapshot(), /First summary.*Next check.*结果未确认/);
+    await press(runs()[1]);
+    assert.match(snapshot(), /Check three/);
+    assert.doesNotMatch(snapshot(), /Check one|display-one/);
   } finally { await act(async () => ui?.unmount()); }
 });
 
@@ -135,7 +146,8 @@ test('managed link keeps active work visible and loads only the chosen reply, ex
   t.after(async () => { await act(async () => ui.unmount()); live?.close(); });
   const text = () => JSON.stringify(ui.toJSON());
   const control = () => ui.root.findByProps({ 'data-stored-turn-work': 'checked' });
-  assert.match(text(), /2 分.*Comparing draft.*Check probe/);
+  assert.match(text(), /2 分.*Comparing draft.*1 步 · 运行中/);
+  assert.doesNotMatch(text(), /Check probe/);
   const liveBubble = ui.root.findByProps({ 'data-live-turn': 'working' });
   assert.equal(liveBubble.props.role, undefined, 'the whole conversation is not an announcement');
   assert.equal(liveBubble.findAllByProps({ role: 'status' }).some(node => node.findAllByType('button').length), false);
@@ -145,7 +157,10 @@ test('managed link keeps active work visible and loads only the chosen reply, ex
   assert.deepEqual(requests.filter(r => r.endsWith('/events')), ['GET ' + base + '/book-review/turns/working/events']);
   await press(control());
   assert.equal(requests.at(-1), 'GET ' + base + '/book-review/turns/checked/events');
-  assert.match(text(), /用时 7 秒.*3 步.*1 步失败.*Read revision.*已运行 2 条命令.*Check output.*Check save.*Authoritative reply/);
+  assert.match(text(), /用时 7 秒.*3 步.*1 步失败.*Read revision.*已运行 2 条命令.*Check output.*已运行 1 条命令.*Authoritative reply/);
+  assert.doesNotMatch(text(), /Check save/);
+  await press(ui.root.findByProps({ className: 'row work steward-work-steps stored-turn-work' }).findAllByProps({ className: 'step-head run-head' })[1]);
+  assert.match(text(), /Check save.*Authoritative reply/);
   assert.doesNotMatch(text(), /Transient answer|display-one|hidden-step|display-hidden/);
   assert.equal(requests.every(request => request.startsWith('GET ')), true);
   await press(control());
@@ -225,6 +240,7 @@ test('collapsing or changing host and session aborts the read and late responses
     for (const read of pending.slice(0, 3)) read.resolve(new Response(frame(work('stale')) + terminal()));
     await tick();
   });
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
   assert.match(JSON.stringify(ui.toJSON()), /Check current/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Check stale/);
 });
@@ -251,6 +267,8 @@ test('a long replay keeps a bounded live preview separate from progressively ren
   assert.match(text(), /Next batch/);
   assert.doesNotMatch(text(), /Last batch/);
   for (let i = 0; i < 3; i++) await press(more());
+  assert.match(text(), /Last batch.*已运行 1 条命令/);
+  await press(ui.root.findAllByProps({ className: 'step-head run-head' }).at(-1)!);
   assert.match(text(), /Last batch.*Check 390/);
   assert.doesNotMatch(text(), /继续加载/);
   assert.equal(reads, 1);
@@ -263,14 +281,17 @@ test('a long replay keeps a bounded live preview separate from progressively ren
   assert.doesNotMatch(text(), /Next batch|Last batch/);
 });
 
-test('failure and active rows stay visible in order between adjacent command summaries', async t => {
+test('one mixed run preserves arrival order and does not claim active calls succeeded', async t => {
   setLocale('zh');
   const turn = [work('one'), work('two'), work('broken', 'failed'), work('three'), work('four'),
     work('last', 'running')].reduce(applyManagerEvent, idle);
   let ui!: ReactTestRenderer;
-  await act(async () => { ui = create(React.createElement(StewardWorkSteps, { live: true, steps: turn.workSteps!, initiallyOpen: true })); });
+  await act(async () => { ui = create(React.createElement(StewardWorkSteps, { live: true, steps: turn.workSteps! })); });
   t.after(() => act(async () => ui.unmount()));
-  assert.match(JSON.stringify(ui.toJSON()), /已运行 2 条命令.*Check broken.*已运行 2 条命令.*Check last/);
+  assert.match(JSON.stringify(ui.toJSON()), /1 步失败.*6 步 · 运行中/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Check broken|Check last/);
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
+  assert.match(JSON.stringify(ui.toJSON()), /Check one.*Check two.*Check broken.*Check three.*Check four.*Check last/);
 });
 
 test('bounded replay labels omitted work and never exposes unconfirmed steps as completed', async t => {
@@ -281,6 +302,8 @@ test('bounded replay labels omitted work and never exposes unconfirmed steps as 
   await act(async () => { ui = create(stored()); });
   t.after(() => act(async () => ui.unmount()));
   await press(ui.root.findByType('button'));
+  assert.match(JSON.stringify(ui.toJSON()), /80 步 · 结果未确认/);
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
   assert.match(JSON.stringify(ui.toJSON()), /最近 2048 步.*部分步骤或进度说明未完整保留.*Check 1.*结果未确认/);
   assert.doesNotMatch(JSON.stringify(ui.toJSON()), /Check 0/);
 });
@@ -432,7 +455,7 @@ test('only explicitly public summaries split command runs in live work and read-
   for (const isLive of [true, false]) {
     let ui!: ReactTestRenderer;
     await act(async () => { ui = create(isLive
-      ? React.createElement(StewardWorkSteps, { live: true, steps: live.workSteps!, initiallyOpen: true })
+      ? React.createElement(StewardWorkSteps, { live: true, steps: live.workSteps! })
       : stored()); });
     try {
       if (!isLive) await press(ui.root.findByProps({ 'data-stored-turn-work': 'correction' }));
@@ -492,4 +515,19 @@ test('phase-only historical OAR and evidence-read turns synthesize readable step
   const rendered = JSON.stringify(ui.toJSON());
   assert.doesNotMatch(rendered, /没有可查看的步骤|已收到消息/);
   assert.match(rendered, /用时 5 秒.*4 步/);
+});
+
+test('repeated reads with durations expose both times on the group click, never the raw payload', async t => {
+  setLocale('zh');
+  const steps = [1200, 3300].map((duration_ms, i) => ({
+    id: String(i), duration_ms, kind: 'tool' as const, state: 'completed' as const,
+    title: 'loopx · loopx_manager_read', detail: 'rawPayload-' + i,
+  }));
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(React.createElement(CoreWorkTimeline, { live: false, steps })); });
+  t.after(() => act(async () => ui.unmount()));
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /读取管家状态|rawPayload-0/);
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
+  assert.match(JSON.stringify(ui.toJSON()), /读取管家状态.*1\.2 秒.*读取管家状态.*3\.3 秒/);
+  assert.doesNotMatch(JSON.stringify(ui.toJSON()), /rawPayload-0|rawPayload-1/);
 });

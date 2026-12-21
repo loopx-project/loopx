@@ -925,19 +925,10 @@ function spendResult(
   )]);
 }
 
-/** Historical completions recorded under a non-delivery successor_replan_required
- * Turn (closeout_required=false) never owed writeback or quota spend receipts.
- * Fail closed for any delivery-admitted, closeout-required, dispatched,
- * partially accounted, or unverified Turn so normal spend gates stay strict. */
-export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+function isLifecycleOnlySuccessorReplanAdmission(
   turnEvents: readonly JsonObject[],
   identity: SettlementIdentity,
   heartbeatReceipt: JsonObject | null,
-  completionEvent: JsonObject | null,
-  writebackEvent: JsonObject | null,
-  spendEvent: JsonObject | null,
-  writebackRun: JsonObject | null,
-  spendRun: JsonObject | null,
 ): boolean {
   if (identity.binding_kind !== "todo" || identity.todo_id === null) return false;
   const hbDetails = jsonObject(heartbeatReceipt?.details);
@@ -972,6 +963,24 @@ export function isHistoricalNonCloseoutSuccessorReplanCompletion(
       return false;
     }
   }
+  return true;
+}
+
+/** Historical completions recorded under a non-delivery successor_replan_required
+ * Turn (closeout_required=false) never owed writeback or quota spend receipts.
+ * Fail closed for any delivery-admitted, closeout-required, dispatched,
+ * partially accounted, or unverified Turn so normal spend gates stay strict. */
+export function isHistoricalNonCloseoutSuccessorReplanCompletion(
+  turnEvents: readonly JsonObject[],
+  identity: SettlementIdentity,
+  heartbeatReceipt: JsonObject | null,
+  completionEvent: JsonObject | null,
+  writebackEvent: JsonObject | null,
+  spendEvent: JsonObject | null,
+  writebackRun: JsonObject | null,
+  spendRun: JsonObject | null,
+): boolean {
+  if (!isLifecycleOnlySuccessorReplanAdmission(turnEvents, identity, heartbeatReceipt)) return false;
   if (
     writebackEvent !== null ||
     spendEvent !== null ||
@@ -1660,6 +1669,16 @@ function readQuotaSettlementFromRequest(
     throw new EffectRuntimeRequestError("completed lease takeover completion receipt mismatch", "malformed_settlement_state");
   }
   const supersedeEvent = findStepEvent(events, identity, "todo_supersede");
+  // This admission could retire the deferred Todo but could not execute it.
+  // Qualify only the exact committed lifecycle result, with no execution preparation.
+  const successorSupersedeWriteback = supersedeEvent?.status === "done" &&
+    optionalString(supersedeEvent.todo_id) === identity.todo_id &&
+    completionEvent === null &&
+    receiptDetails.should_run === true &&
+    receiptDetails.closeout_required === false &&
+    preparedLease === null &&
+    receiptDetails.prepared_lease_required !== true &&
+    isLifecycleOnlySuccessorReplanAdmission(events, identity, heartbeatReceipt);
   const executionLoss = writebackRun !== null && (
     writebackRun.classification === "execution_loss_closeout" ||
     writebackRun.execution_loss_closeout !== undefined || writebackRun.execution_loss_commit !== undefined ||
@@ -1930,6 +1949,7 @@ function readQuotaSettlementFromRequest(
     spend_event: includeRecords ? spendEvent : null,
     completion_event: includeRecords ? completionEvent : null,
     ...(includeRecords && supersedeEvent ? {supersede_event: supersedeEvent} : {}),
+    ...(successorSupersedeWriteback ? {successor_supersede_writeback: true} : {}),
     monitor_phase: monitorPhase,
     replay_phase: replayPhase,
     replan_execution_pending: replayPhase === "open" &&

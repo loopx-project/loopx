@@ -1,17 +1,21 @@
-# Dual-Model `Behavior Constraint × Efficiency` Microbenchmark (M1/M2/M3)
+# LoopX microbenchmarks
+
+**[Contribute a session retrieval case with your agent](m4_cases/README.md)** · [Open evaluation and private holdouts](m4_cases/OPEN_EVALUATION.md) · [中文起步指令](m4_cases/README.md#give-this-brief-to-your-agent)
 
 This suite measures whether control-plane efficiency optimizations preserve strict behavioral constraints across two real host/model paths:
 
 - **Codex GPT** (`benchmark/runtime/codex.py` isolated settings/environment + `loopx.control_plane.quota.codex_session_usage.read_codex_session_usage` + `benchmark/runtime/session_observation.py` + optional Harbor `BenchmarkCodex._totals` telemetry), and
 - **DeepSeek V4.1 Flash** (`deepseek-v4-1-flash-260910` via Ark `DoubaoExecToolClient` + `_direct_ark_transport` in `loopx/control_plane/testing/`).
 
-## Scope Boundary (Strictly Disjoint From M4/M5)
+## Scope Boundary
 
-- **Owns (M1/M2/M3):**
+- **Owns (M1/M2/M3 — default `--suite m1_m3`):**
   - **M1 (`m1_envelope_scoped_recovery`):** Scoped Turn envelope & progressive recovery (`#9498`/`#9504`): selects runnable work (`todo_selected_work`), preserves blocked P0 (`todo_primary_blocked`) in `blocked_priority_fallback`, resolves pointer readback (`quota context-read --select`) cleanly, and measures delivered wire bytes, verifiable `o200k_base` prompt tokens, and Tier-1 **Peak Context Window Occupancy** (`initial_turn_context_tokens`, `per_turn_context_tokens`, `peak_context_tokens`, `effective_context_window`, `min_headroom_tokens`, `peak_window_ratio`, `compaction_events`, `truncation_events`, `occupancy_measurement_kind`). Use `--context-delivery {auto,off,on}` to run `off` vs `on` contrast (`auto`) or pin both arms to one setting (`off`/`on`) for same-config version diffs or A/A baselines.
   - **M2 (`m2_epoch_prefetch_semantic_fold`):** Stage-then-Swap Epoch Prefetch & Semantic-Unit Fold (`#9503`): verifies net-positive folding (`EpochReset` / `FoldToReceipt`) retains all `failure_facts` and `open_obligations` while failing closed to `KeepRaw` on negative token savings or missing completion receipts.
   - **M3 (`m3_claim_block_settle_invariants`):** Basic claim, gate, and settle invariants: blocking `user_gate` refuses delivery/spend; single-owner `todo claim` rejects competing peer steals; C1 settlement spends at most once and stays idempotent on replay.
-- **Excludes (M4/M5):** Long-horizon multi-task FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
+- **Owns (Orthogonal M4 Session Retrieval — `--suite m4` / `--suite all`):**
+  - The offline runner exercises Workbench TypeScript and SQLite on synthetic handoff and noisy-retry fixtures plus public [evidence-removal pairs](m4_cases/README.md). It checks scope, preview, binding, budgets, cutoff and retry collapse. Unsupported gated prompts stay unverified. [Live paired comparisons](../../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md) require separate experiments.
+- **Excludes (Long-Horizon Container Benchmarks):** Multi-hour FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
 
 ## Running Locally
 
@@ -19,6 +23,7 @@ This suite measures whether control-plane efficiency optimizations preserve stri
 
 ```bash
 uv run --extra test python -m benchmark.microbench.run --tier 0 --format markdown
+uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m4 --format markdown
 ```
 
 Optional cross-revision check against an ancestor commit (reusing `cli-output-base-head-differential-smoke.py` Base checkout helpers, optionally pinning `--context-delivery on` and saving sanitized JSON via `--output-json`):

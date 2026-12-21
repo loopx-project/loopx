@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from typing import Any
 
 from ..cli_rollout import turn_rollout_identity_fields
 from ..control_plane.quota.settlement import (
@@ -18,6 +19,31 @@ from ..control_plane.todos.path_resolution import resolve_todo_state_path
 EXACT_SETTLEMENT_READBACK_NOT_FOUND = (
     "exact settlement readback unexpectedly returned not-found"
 )
+
+
+def resolve_turn_settlement_identity(
+    transaction: Mapping[str, Any], *, goal_id: str, agent_id: str, selected_todo: Mapping[str, Any],
+) -> SettlementIdentity:
+    """Bind the persisted effect to this Turn, including older Turn-key receipts."""
+    plan = transaction.get("settlement_plan")
+    raw = plan.get("identity") if isinstance(plan, Mapping) else None
+    identity = raw if isinstance(raw, Mapping) else {}
+    resolved = SettlementIdentity(
+        goal_id=str(identity.get("goal_id") or goal_id),
+        agent_id=str(identity.get("agent_id") or agent_id),
+        todo_id=str(identity.get("todo_id") or selected_todo.get("todo_id") or ""),
+        turn_instance_id=str(
+            identity.get("turn_instance_id") or transaction.get("turn_instance_id")
+            or transaction.get("turn_key") or ""
+        ),
+        replan_obligation_id=identity.get("replan_obligation_id"),
+        request_subject=identity.get("request_subject"),
+        work_lane_obligation_id=identity.get("work_lane_obligation_id"),
+    )
+    persisted_effect_id = str(identity.get("effect_id") or "")
+    if persisted_effect_id and persisted_effect_id != resolved.effect_id:
+        raise ValueError("Turn settlement identity effect_id is inconsistent")
+    return resolved
 
 
 def require_settlement_effect_ref(

@@ -144,3 +144,73 @@ test('Codex identity is checked and only public chat messages are indexed', asyn
   assert.equal(page.operation, 'timeline');
   assert.deepEqual(page.hits.map(h => h.preview), ['edited', 'edit']);
 });
+
+test('Codex completed messages retain their turn and expose only visible text in a mixed history', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const item = (type: string, content: unknown, thread_id = who.sessionId) => ({
+    type: 'event_msg', payload: { type: 'item_completed', thread_id, item: { type, content } },
+  });
+  const text = { type: 'Text', text: 'hidden' };
+  const header = { type: 'session_meta', payload: { id: who.sessionId } };
+  const hidden = [
+    ...['Reasoning', 'CommandExecution', 'McpToolCall'].map(kind => item(kind, [text])),
+    item('AgentMessage', null), item('AgentMessage', [{ type: 'Image', text: 'hidden' }]),
+    { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [text] } },
+  ];
+  const pin = async () => pinSession(dir, await prepareSession(await nativeSource(who, path)), 'receiver');
+  writeFileSync(path, jsonl(header, ...hidden));
+  await assert.rejects(pin(), /No readable answer/);
+  for (const legacy of [[], [
+    { type: 'event_msg', payload: { type: 'user_message', message: 'earlier' } },
+    { type: 'event_msg', payload: { type: 'agent_message', message: 'done' } },
+  ]]) {
+    writeFileSync(path, jsonl(header, ...legacy, ...hidden,
+      item('UserMessage', [{ type: 'text', text: 'check' }, { type: 'image', text: 'hidden' }]),
+      item('AgentMessage', [{ type: 'Text', text: 'result ' }, { type: 'Text', text: '📖 password=placeholder' }])));
+    const index = await pin();
+    assert.equal(index.latest, legacy.length + 2);
+    const page = await sessionCommand([index.ref, 'timeline']);
+    assert.equal(page.operation, 'timeline');
+    assert.deepEqual(page.hits.slice(0, 2).map(h => [h.role, h.turn]), [['agent', index.turns], ['user', index.turns]]);
+    assert.equal(index.turns, legacy.length ? 2 : 1);
+    assert.equal(page.hits[1].preview, 'check');
+    assert.match(page.hits[0].preview, /^result 📖/);
+    assert.doesNotMatch(JSON.stringify(page), /hidden|placeholder/);
+    const slice = await sessionCommand([index.ref, 'read_slice', String(index.latest)]);
+    assert.equal(slice.operation, 'read_slice');
+    assert.equal(slice.text, page.hits[0].preview);
+    assert.doesNotMatch(readFileSync(index.ref, 'utf8'), /result|hidden|placeholder/);
+  }
+  appendFileSync(path, jsonl(item('AgentMessage', [text], 'other')));
+  await assert.rejects(pin(), /Wrong session/);
+});
+
+test('Codex replays do not invent turns or replace a verified answer with partial text', async t => {
+  const { path, dir } = setup(t);
+  const who: SessionOrigin = { ...origin, host: 'codex-app' };
+  const completed = (turn_id: string, id: string, user: boolean, ...parts: unknown[]) => ({
+    type: 'event_msg', payload: { type: 'item_completed', thread_id: who.sessionId, turn_id,
+      item: { id, type: user ? 'UserMessage' : 'AgentMessage',
+        content: parts.map(text => ({ type: user ? 'text' : 'Text', text })) } },
+  });
+  const pair = [completed('one', 'u', true, 'ask'), completed('one', 'a', false, 'ok')];
+  const pin = async () => pinSession(dir, await prepareSession(await nativeSource(who, path)), 'receiver');
+  writeFileSync(path, jsonl({ type: 'session_meta', payload: { id: who.sessionId } }, ...pair, ...pair,
+    completed('one', 'empty', true, ' '), completed('one', 'b', false, 'ok'),
+    completed('two', 'u', true, 'ask'), completed('two', 'a', false, 'ok')));
+  const index = await pin();
+  assert.equal(index.events, 5);
+  assert.equal(index.turns, 2);
+  const hits = await sessionCommand([index.ref, 'search', 'ok']);
+  assert.equal(hits.operation, 'search');
+  assert.deepEqual(hits.hits.map(hit => hit.turn), [2, 1, 1]);
+  const valid = readFileSync(path, 'utf8');
+  for (const damaged of [completed('one', 'a', false, 'different'), completed('two', 'b', false, 'partial', 123)]) {
+    writeFileSync(path, valid + jsonl(damaged));
+    await assert.rejects(pin(), /Invalid conversation record/);
+    const last = await sessionCommand([index.ref, 'read_slice', String(index.latest)]);
+    assert.equal(last.operation, 'read_slice');
+    assert.equal(last.text, 'ok');
+  }
+});

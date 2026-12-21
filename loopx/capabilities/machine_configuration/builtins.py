@@ -22,6 +22,11 @@ _BUILTIN_NAMESPACES = (
         "explore_machine_configuration_namespace",
     ),
     (
+        "managed_loop",
+        "loopx.capabilities.native_chat.machine_defaults",
+        "managed_loop_defaults_namespace",
+    ),
+    (
         "codex_chat",
         "loopx.capabilities.native_chat.machine_defaults",
         "codex_chat_machine_configuration_namespace",

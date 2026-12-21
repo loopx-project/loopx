@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering_mod
 from loopx.extensions.lark.event_inbox import (
     external_event_ref,

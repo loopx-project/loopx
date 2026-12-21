@@ -36,6 +36,7 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "first-run-report",
         "usage-ping",
         "performance-diagnosis",
+        "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
@@ -153,7 +154,9 @@ class LoopXArgumentParser(argparse.ArgumentParser):
 
         names = [str(choice) for choice in choices]
         close = difflib.get_close_matches(str(value), names, n=3)
-        if len(names) > _INLINE_CHOICE_LIMIT:
+        if not names:
+            detail = f"see: {self._hint_prog()} --help"
+        elif len(names) > _INLINE_CHOICE_LIMIT:
             if getattr(action, "_loopx_root_commands", False):
                 detail = f"{len(names)} choices; see: {self._hint_prog()} commands --registered"
             else:
@@ -423,22 +426,22 @@ def enforce_native_controller_guard(args: argparse.Namespace) -> int | None:
     return 2
 
 
-def _command_argv(argv: list[str]) -> list[str]:
+def _global_prefix_length(argv: list[str]) -> int:
     index = 0
     while index < len(argv):
         value = argv[index]
         if value in GLOBAL_OPTIONS_WITH_VALUE:
-            if index + 1 >= len(argv):
-                return []
             index += 2
-            continue
-        if value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
+        elif value.startswith(GLOBAL_OPTIONS_WITH_EQUALS):
             index += 1
-            continue
-        if value.startswith("-"):
-            return []
-        return argv[index:]
-    return []
+        else:
+            break
+    return min(index, len(argv))
+
+
+def _command_argv(argv: list[str]) -> list[str]:
+    index = _global_prefix_length(argv)
+    return [] if index == len(argv) or argv[index].startswith("-") else argv[index:]
 
 
 def _top_level_command(argv: list[str]) -> str | None:
@@ -1269,6 +1272,7 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
         # Keep the explicit full CLI's handler and protected operations unchanged.
         result = handle_capability_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            registry_was_configured=registry_was_configured,
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command in _CORE_UPDATE_COMMANDS:
@@ -1464,11 +1468,9 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         WORKSPACE_DISTRIBUTION,
         (
             "loopx.chat",
-            "loopx.chat_manager",
-            "loopx.chat_runtime",
             "loopx.chat_server",
-            "loopx.chat_store",
             "loopx.dashboard_launcher",
+            "loopx.cli_commands.support_control",
             "loopx.cli_commands.support_control_chat",
             "loopx.cli_commands.support_control_chat_endpoint",
             "loopx.attached_session",
@@ -1487,9 +1489,16 @@ def inspect_workspace_distribution(*, builtin_cli_present: bool | None = None) -
         ),
         builtin_cli_present=builtin_cli_present,
         resources=(
+            "loopx/chat/actions.py",
+            "loopx/chat/agent.py",
             "loopx/chat/endpoints.py",
             "loopx/chat/lark_api.py",
             "loopx/chat/loopx_mode.py",
+            "loopx/chat/manager.py",
+            "loopx/chat/runtime.py",
+            "loopx/chat/server.py",
+            "loopx/chat/session_open.py",
+            "loopx/chat/store.py",
             "loopx/control_plane/collaboration/steward_reports.ts",
         ),
     )
@@ -1577,8 +1586,13 @@ def main(argv: list[str] | None = None) -> int:
         # Keep version local. Only a complete installation can render the full command list.
         parser, commands = build_cli_parser(parser_class=_SelectedArgumentParser)
         commands.metavar = "COMMAND"
+        # Stop at the first unbound option. Otherwise the empty registrar
+        # rejects the following command before argparse reports the option.
+        prefix = _global_prefix_length(raw_argv)
+        if prefix < len(raw_argv):
+            commands.required = False
         try:
-            parser.parse_args(raw_argv)
+            parser.parse_args(raw_argv[:prefix + 1])
         except _SelectedParseRejected as exc:
             return _run_full_cli(raw_argv, rejection=exc)
         return 0
