@@ -406,6 +406,7 @@ export interface OptimisticMainSendArgs {
   refreshThreads: () => void;
   onCreated?: (threadId: string) => void;
   onRollback?: () => void;
+  onSteerError?: (error: unknown, threadId: string) => void;
 }
 
 /**
@@ -426,6 +427,17 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
 
   const outgoingImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
   let id = args.selectedId;
+
+  // Enqueue has its own receipt. Promotion failure must not put the message
+  // back in the editor: the queue or the active turn already owns it.
+  const promote = async (threadId: string, queuedId: string) => {
+    try {
+      await api.sendQueuedNow?.(threadId, queuedId);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return;
+      args.onSteerError?.(error, threadId);
+    }
+  };
 
   // Demo mode throws DemoError from API write calls; avoid flashing an optimistic thread first.
   if (api.demo) {
@@ -453,12 +465,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       queue: true, mentions, references,
       videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)),
     });
-    if ('queued' in result && args.mode === 'steer' && api.sendQueuedNow) {
-      await api.sendQueuedNow(id, result.id).catch(err => {
-        if (err instanceof ApiError && err.status === 404) return;
-        throw err;
-      });
-    }
+    if ('queued' in result && args.mode === 'steer') await promote(id, result.id);
     refreshThreads();
     return;
   }
@@ -642,10 +649,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     } else if ('queued' in result) {
       if (optTurn) optimistic.remove(optTurn.localId);
       if (args.mode === 'steer' && api.sendQueuedNow) {
-        await api.sendQueuedNow(id!, result.id).catch(err => {
-          if (err instanceof ApiError && err.status === 404) return;
-          throw err;
-        });
+        await promote(id, result.id);
       } else {
         setThreads(prev => appendQueuedToThreads(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
       }

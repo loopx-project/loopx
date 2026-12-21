@@ -2,6 +2,7 @@ import type { ModelChoice } from './executor-model';
 import { LIVE_WORK_LIMIT, WORK_NOTE_LIMIT, WorkStepWindow, compactWorkSummary, recordManagerWorkStep, workActions, type ManagerWorkStep } from './manager-steps';
 import { STEWARD_NOISE_STATUS_LABELS, stripStewardStatusActorPrefix } from '../i18n/steward-status-noise';
 import { loopxApiPath } from './host-url';
+import { parseContextUsage, type ContextUsageSnapshot } from './context-usage';
 
 /**
  * The LoopX steward conversation, on the Python manager service, read through the workbench proxy
@@ -39,6 +40,10 @@ export interface ManagerMessage {
   text: string;
   createdAt: string | null;
   turnId: string | null;
+  /** Present when Core records ingress provenance on a steered user row. */
+  clientIngressId?: string;
+  /** Cancelled queued input remains in Core's journal but is not delivered chat. */
+  queueInputCancelled?: boolean;
 }
 
 // Core supplies the audience-checked replies on the original message. Display
@@ -141,6 +146,8 @@ export interface ManagerSessionSnapshot {
   messages: ManagerMessage[];
   activeTurn: ManagerActiveTurn | null;
   historyPage: ManagerHistoryPage | null;
+  /** Latest provider-reported context/cache reading, when Core reported one. */
+  contextUsage?: ContextUsageSnapshot | null;
 }
 
 /** Number of recent messages loaded on initial Steward open and refresh. */
@@ -1061,12 +1068,14 @@ export async function requestManagerModel(
 function parseSessionPage(sessionId: string, snapshot: Record<string, unknown>, activeTurn: ManagerActiveTurn | null, goalId?: string): ManagerSessionSnapshot {
   const marker = tailMarker(snapshot);
   const session = objectRow(snapshot.session);
+  const contextUsage = parseContextUsage(session.context_usage);
   return {
     ...(session.session_id === sessionId && { modelSettings: managerModelSettings(session) }),
     ...(marker && { managerTail: marker }),
     messages: parseManagerHistory(snapshot.messages, { goalId, includeImages: true, uploadSessionId: sessionId }),
     activeTurn,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
+    ...(contextUsage ? { contextUsage } : {}),
   };
 }
 
@@ -1153,6 +1162,9 @@ export function parseManagerHistory(raw: unknown, {
       ...(record.origin === 'native_loopx' ? { origin: 'native_loopx' as const } : {}),
       createdAt: typeof record.created_at === 'string' ? record.created_at : null,
       turnId: typeof record.turn_id === 'string' ? record.turn_id : null,
+      ...(typeof record.client_ingress_id === 'string' && record.client_ingress_id
+        ? { clientIngressId: record.client_ingress_id } : {}),
+      ...(record.queue_input_cancelled === true ? { queueInputCancelled: true as const } : {}),
     });
   }
   return out;

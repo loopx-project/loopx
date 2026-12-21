@@ -270,6 +270,7 @@ def execute_native_task_lease_lifecycle(
     new_owner: str | None = None,
     new_idempotency_key: str | None = None,
     transfer_claim: bool = False,
+    expected_provider_revision: str | None = None,
     _now: datetime | None = None,
 ) -> dict[str, Any]:
     """Forward renew, transfer and release through the native lifecycle owner.
@@ -338,6 +339,8 @@ def execute_native_task_lease_lifecycle(
             if transfer_claim:
                 request.update(schema_version=TASK_LEASE_CANONICAL_CLAIM_TRANSFER_REQUEST_SCHEMA,
                                transfer_claim=True)
+            if expected_provider_revision is not None:
+                request["expected_provider_revision"] = expected_provider_revision
 
             payload = effect_runtime_result(
                 "task_lease.lifecycle.native",
@@ -359,7 +362,9 @@ def execute_native_task_lease_lifecycle(
             if payload.get("error_code") == "authority_source_changed" and attempt + 1 < TASK_LEASE_AUTHORITY_SNAPSHOT_ATTEMPTS:
                 continue
             if payload.get("ok") is not True:
-                _native_lifecycle_failure(payload, authority=authority)
+                # The registration snapshot carries a transport placeholder. Only
+                # the provider can report the mode of a canonical rejection.
+                _native_lifecycle_failure(payload, authority=None if canonical_lifecycle else authority)
             result = dict(payload)
             if canonical_lifecycle and "source_authority" not in result:
                 raise RuntimeError("canonical lease lifecycle omitted provider evidence")

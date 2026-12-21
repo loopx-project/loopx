@@ -145,6 +145,8 @@ def register_task_lease_command(
     parser.add_argument("--new-idempotency-key", help="For transfer, target idempotency key.")
     parser.add_argument("--transfer-claim", action="store_true",
         help="For transfer on canonical hard_lease authority, atomically move the source owner's Todo claim with its lease.")
+    parser.add_argument("--expected-revision",
+        help="With --transfer-claim, require the provider_revision reviewed in handoff inspect. Reuse it on retry.")
     parser.add_argument(
         "--ttl-seconds",
         type=int,
@@ -221,6 +223,7 @@ def handle_task_lease_command(
                 new_owner=args.new_owner,
                 new_idempotency_key=args.new_idempotency_key,
                 transfer_claim=args.transfer_claim,
+                expected_provider_revision=args.expected_revision,
                 ttl_seconds=args.ttl_seconds,
                 expected_version=args.expected_version,
             )

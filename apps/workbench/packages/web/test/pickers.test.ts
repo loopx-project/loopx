@@ -474,7 +474,9 @@ test('UsageMeter expands to show window percentage, 3-column request breakdown, 
         onCompact: async () => { compacted += 1; },
       }));
     });
-    const trigger = renderer.root.findByProps({ className: 'usage' });
+    const trigger = renderer.root.findAll((node) => node.type === 'button'
+      && typeof node.props.className === 'string'
+      && node.props.className.split(/\s+/).includes('usage-trigger'))[0]!;
     assert.match(trigger.props['aria-label'], /46%/);
     await act(async () => { trigger.props.onClick(); });
     const percentEl = renderer.root.findByProps({ className: 'context-percent' });

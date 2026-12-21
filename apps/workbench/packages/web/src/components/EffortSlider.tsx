@@ -9,6 +9,7 @@ interface Props {
   onPreview: (value: string | null | undefined) => void;
   /** Steward saves only explicit provider levels; Calli keeps its implicit default first stop. */
   includeDefault?: boolean;
+  /** Lock all pointer/keyboard changes while a handoff request is in flight. */
   disabled?: boolean;
 }
 
@@ -37,7 +38,7 @@ export function EffortSlider({ levels, value, onChange, onPreview, includeDefaul
   const clear = () => { setDragAt(null); onPreview(undefined); };
   return (
     <div
-      className={`effort-slider${options[index] === null ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}`}
+      className={`effort-slider${options[index] === null ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}${disabled ? ' is-disabled' : ''}`}
       role="slider"
       aria-disabled={disabled || undefined}
       tabIndex={disabled ? -1 : 0}

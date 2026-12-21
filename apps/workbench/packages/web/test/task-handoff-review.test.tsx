@@ -9,6 +9,7 @@ import { t } from '../src/i18n';
 import { setLoopxHostId } from '../src/loopx/host-url';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+const fixtureToken = 'test';
 const basis = { schema_version: 'loopx_chat_canonical_update_basis_v0', source_identity: 'one+two',
   source_authority: 'sqlite_v0', provider_revision: 'r1', registry_sha256: 'registered' };
 const task = { ok: true, goal_id: 'book', todo_id: 'chapter', role: 'agent', claimed_by: 'writer',
@@ -24,11 +25,11 @@ const preview = { ...source, todo_id: 'chapter', claimed_by: 'writer', note_stat
   next_action: 'inspect_with_proof', source_session_matches: true };
 const reply = { ok: true, ...source, goal_instance_id: 'first', target_agent_id: 'editor', preview };
 function view({ owner = true, registered = true, agents = ['writer', 'editor', 'reviewer'],
-  todoId = 'chapter', readOnly = false, refreshKey = 0 } = {}) {
+  todoId = 'chapter', onMutated = assert.fail as () => void, readOnly = false, refreshKey = 0 } = {}) {
   return <ManagedHandoffOwner.Provider value={owner}>
-    <GoalTodoInspector token="fixture" goalId="book" todoId={todoId} availableAgents={agents}
+    <GoalTodoInspector token={fixtureToken} goalId="book" todoId={todoId} availableAgents={agents}
       role="agent" readOnly={readOnly} refreshKey={refreshKey} hasExplicitRegisteredAgents={registered}
-      knownTaskIds={['chapter', 'appendix']} onClose={assert.fail} onMutated={assert.fail} />
+      knownTaskIds={['chapter', 'appendix']} onClose={assert.fail} onMutated={onMutated} />
   </ManagedHandoffOwner.Provider>;
 }
 function controls(ui: ReactTestRenderer) {
@@ -44,11 +45,13 @@ function controls(ui: ReactTestRenderer) {
 
 test('only explicit, local owner review selects one task and recipient, then drops late answers', async ctx => {
   const paths: URL[] = [];
+  const authorizations: (string | null)[] = [];
   const pending: { respond: (value: Response) => void; signal: AbortSignal }[] = [];
   ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     const url = new URL(path, 'https://example.invalid');
     assert.equal(init.method ?? 'GET', 'GET');
     if (url.pathname.endsWith('/detail')) return Response.json({ ...task, todo_id: url.searchParams.get('todo_id') });
+    authorizations.push(new Headers(init.headers).get('Authorization'));
     paths.push(url);
     if (url.pathname.endsWith('/sessions')) return Response.json(directory);
     return new Promise<Response>(respond => pending.push({ respond, signal: init.signal! }));
@@ -97,6 +100,7 @@ test('only explicit, local owner review selects one task and recipient, then dro
   await act(async () => pending[4].respond(Response.json(reply)));
   assert.ok(!has(t('loopx.handoff.proofNeeded')) && has('Prior work'));
   assert.equal(pending.length, 5);
+  assert.deepEqual(authorizations, paths.map(() => `Bearer ${fixtureToken}`));
 });
 
 test('multiple originals need a choice, changing it clears the recipient and stale reads require new detail', async ctx => {
@@ -162,4 +166,108 @@ test('inconsistent snapshots and execution grants never appear as a reviewed han
   await open();
   await choose('editor');
   assert.ok(has(t('loopx.handoff.differentSession')));
+});
+
+test('a reviewed idle transfer binds one receiver and retries the exact request until ownership is verified', async ctx => {
+  const id = 'a'.repeat(64);
+  let owner = 'writer', changes = 0;
+  const posts: string[] = [];
+  let release!: (value: Response) => void;
+  let reviewed = '';
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('/detail?')) return Response.json({ ...task, claimed_by: owner,
+      note: JSON.stringify({ kind: 'loopx-explicit-continuation', work_summary: 'Check the print edition' }) });
+    if (path.includes('/sessions?')) return Response.json(directory);
+    if (init.method === 'POST') {
+      assert.equal(path, reviewed);
+      assert.deepEqual(JSON.parse(String(init.body)), { confirm_transfer: true, review_id: id });
+      posts.push(path);
+      if (posts.length === 1) return new Promise<Response>(resolve => { release = resolve; });
+      owner = 'editor';
+      return Response.json({ ok: true, goal_id: 'book', todo_id: 'chapter', claimed_by: owner, review_id: id });
+    }
+    reviewed = path;
+    return Response.json({ ...reply, review_id: id, preview: { ...preview, next_action: 'resolve_execution',
+      recorded_outputs: { ready: true, count: 1 } } });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view({ onMutated: () => { changes++; } })); });
+  ctx.after(() => act(() => ui.unmount()));
+  const { has, choose, click, open } = controls(ui);
+  await open();
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.checkedFiles', 1)));
+  assert.ok(ui.root.findAllByType('summary').some(item => item.children.includes('Check the print edition')));
+  await click(t('common.cancel'));
+  assert.equal(posts.length, 0);
+  await open();
+  await choose('editor');
+  await click(t('loopx.handoff.transferTask', 'editor'));
+  assert.equal(ui.root.findByType(HandoffChoice).props.locked, true);
+  await act(async () => release(Response.json({ ok: true, goal_id: 'book', todo_id: 'other', claimed_by: owner, review_id: id })));
+  assert.equal(changes, 0);
+  assert.ok(has(t('loopx.handoff.verifyOwner')));
+  await click(t('loopx.handoff.retryTransfer', 'editor'));
+  assert.equal(posts.length, 2);
+  assert.equal(changes, 1);
+  assert.ok(has(t('loopx.handoff.sentTask', 'editor')));
+  assert.ok(!has(t('loopx.handoff.retryTransfer', 'editor')));
+});
+
+test('prepare one idle note without a receiver, then reload before a separate transfer', async ctx => {
+  const review_id = 'b'.repeat(64), draft_id = 'a'.repeat(64);
+  const posts: unknown[] = [];
+  let revision = 'r1', changes = 0, note: string | null = task.note;
+  let wrongSummary = true;
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('/detail?')) return Response.json({ ...task, note,
+      review_basis: { ...basis, provider_revision: revision } });
+    if (path.includes('/sessions?')) return Response.json(directory);
+    if (init.method !== 'POST') return Response.json({ ...reply, provider_revision: revision, preview: {
+      ...preview, provider_revision: revision, failed_attempt_count: null, note_state: 'missing', source_session_matches: null,
+    } });
+    const body = JSON.parse(String(init.body));
+    posts.push({ query: Object.fromEntries(new URL(path, 'https://example.invalid').searchParams), body });
+    if (body.preview_draft) return Response.json({
+      ok: true, ...source, goal_instance_id: 'first', todo_id: 'chapter', draft_id, review_id, failed_attempt_count: null,
+      work_summary: wrongSummary ? 'Replacement' : task.note, recorded_outputs: { ready: true, count: 0 },
+    });
+    revision = 'r2';
+    note = null;
+    if (posts.length === 4) throw new Error('Lost response');
+    return Response.json({ ok: true, goal_id: 'book', todo_id: 'chapter', prepared: true, claimed_by: 'writer', review_id });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view({ onMutated: () => { changes++; } })); });
+  ctx.after(() => act(() => ui.unmount()));
+  const { has, choose, click, open } = controls(ui);
+  const review = () => click(t('loopx.handoff.previewNote'));
+  await open();
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.keepOriginal')) && !has(t('loopx.handoff.saveNote')));
+  assert.equal(posts.length, 0);
+  await review();
+  assert.ok(has(t('loopx.handoff.checkDraft')) && !has(t('loopx.handoff.saveNote')));
+  wrongSummary = false;
+  await review();
+  assert.ok(has(t('loopx.handoff.unrecorded')));
+  await click(t('common.cancel'));
+  assert.equal(changes, 0);
+  await open();
+  await choose('editor');
+  await review();
+  const query = { ...basis, goal_id: 'book', agent_id: 'writer', session_id: original.session_id,
+    if_session_updated_at: original.updated_at, goal_instance_id: 'first', todo_id: 'chapter' };
+  assert.deepEqual(posts, Array(3).fill({ query, body: { preview_draft: true, context: {} } }));
+  await click(t('loopx.handoff.saveNote'));
+  assert.ok(has(t('loopx.handoff.saveUnknown')) && changes === 0);
+  await click(t('common.retry'));
+  assert.deepEqual(posts.slice(3), Array(2).fill({ query, body: { confirm_prepare: true, context: {}, draft_id, review_id } }));
+  assert.equal(changes, 1);
+  assert.ok(has(t('loopx.handoff.noteSaved', 'writer')) && !has(t('loopx.handoff.sentTask', 'editor')));
+  await open();
+  assert.equal(ui.root.findByType(HandoffChoice).props.value, '');
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.workSummary')));
+  assert.ok(ui.root.findAllByType('button').find(item => item.children.includes(t('loopx.handoff.previewNote')))?.props.disabled);
 });

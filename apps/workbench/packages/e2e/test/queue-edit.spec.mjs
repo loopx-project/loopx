@@ -220,7 +220,9 @@ for (const { destination, sending, addFile, dropReply } of [
           await page.locator('.queue-item', { hasText: 'another message', has: page.locator('.queue-remove') }).waitFor();
           assert.deepEqual(sends, []);
           const before = await box.inputValue();
-          await box.press('Control+End');
+          // The end-of-document shortcut differs on macOS. Type at an explicit caret.
+          await box.focus();
+          await box.evaluate(el => el.setSelectionRange(el.value.length, el.value.length));
           await box.pressSequentially(' revised');
           const next = page.waitForResponse(r => r.url().endsWith(`${path}/turns`) && r.request().method() === 'POST');
           await page.getByRole('button', { name: '排队发送', exact: true }).click();

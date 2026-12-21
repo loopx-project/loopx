@@ -251,7 +251,8 @@ export function proxyToCore(
     let uploadBodyBytes = 0;
     let uploadBodyRejected = false;
     const headers = forwardable(req.headers, DROP_REQUEST);
-    if (canUseStewardUploads && attachmentRequest) headers['x-loopx-local-owner'] = '1';
+    if ((canUseStewardUploads && attachmentRequest) ||
+        (options?.localOwner === true && path === '/api/chat/todo/handoff')) headers['x-loopx-local-owner'] = '1';
     // Core needs an explicit length, including for raw file bytes sent chunked.
     const chunks: Buffer[] = [];
     req.on('data', (c: Buffer) => {

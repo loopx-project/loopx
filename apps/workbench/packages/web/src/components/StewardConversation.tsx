@@ -33,6 +33,8 @@ import { useStewardSurface } from '../loopx/steward-board';
 import { formatScopeFolderTail, redactRawPathsInText } from '../loopx/scope-paths';
 import { StewardWorkSteps } from './StewardWorkSteps';
 import { storedTurnWork } from './StoredTurnWork';
+import { ContextUsageMeter } from './ContextUsageMeter';
+import type { ContextUsageSnapshot } from '../loopx/context-usage';
 import {
   applyManagerEvent, applyOlderManagerHistoryPage, buildManagerTurnEventsPath,
   hasPendingGoalReturns, interruptManagerTurn, loadOlderManagerHistory, managerCardMessages, openGoalStewardSession, openManagerSession,
@@ -253,6 +255,7 @@ export function StewardConversation({
   const narrow = useIsNarrow();
   const isTouch = useIsTouch();
   const [sessionId, setSessionId] = useState<string | null>(null);
+  const [contextUsage, setContextUsage] = useState<ContextUsageSnapshot | null>(null);
   const [messages, setMessages] = useState<ManagerMessage[] | null>(() => deferSessionOpen ? [] : null);
   const relay = useRef(onDelegationsObserved);
   relay.current = onDelegationsObserved;
@@ -517,6 +520,7 @@ export function StewardConversation({
     expandedOlderRef.current = false;
     historyGapRef.current = null;
     setSessionId(opened.sessionId);
+    setContextUsage(opened.contextUsage ?? null);
     setMessages(opened.messages);
     updateHistoryPage(opened.historyPage);
     setLoadOlderError(null);
@@ -612,6 +616,7 @@ export function StewardConversation({
     tail.current = undefined;
     openedFor.current = null;
     setSessionId(null);
+    setContextUsage(null);
     updateHistoryPage(null);
     setLoadingOlder(false);
     setLoadOlderError(null);
@@ -754,6 +759,7 @@ export function StewardConversation({
   const adoptTail = React.useCallback((id: string, snapshot: ManagerSessionSnapshot, settled = false) => {
     rememberTail(id, snapshot.managerTail);
     if (snapshot.modelSettings) setModelSettings(snapshot.modelSettings);
+    setContextUsage(snapshot.contextUsage ?? null);
     const reconciled = reconcileManagerSnapshot({
       existing: messagesStateRef.current,
       currentHistoryPage: historyPageRef.current,
@@ -1762,8 +1768,15 @@ export function StewardConversation({
                 if (boxPress.current !== null) globalThis.setTimeout(endBoxPress, 0);
               }}
               onFocus={event => {
-                // Focus in either portaled settings panel also bubbles through this composer.
-                if (event?.target.closest?.('.steward-permission-trigger, .steward-permission-panel, .steward-model-trigger, .steward-model-panel')) return;
+                // Focus in a portaled panel (permission/model/context ring) bubbles through this composer.
+                // Check each selector separately so narrow test doubles and real elements both match,
+                // and the collapsed phone pill never expands (no height jump) for any of them.
+                const target = event?.target as { closest?: (selector: string) => unknown } | null | undefined;
+                const closest = target?.closest;
+                if (typeof closest === 'function' && [
+                  '.steward-permission-trigger', '.steward-permission-panel',
+                  '.steward-model-trigger', '.steward-model-panel', '.usage-trigger',
+                ].some(selector => closest(selector))) return;
                 leaving.current?.();
                 leaving.current = null;
                 setFocused(true);
@@ -1954,6 +1967,11 @@ export function StewardConversation({
                   sessionSelection={modelSettings?.selection} modelSettingsSupported={modelSettings?.supported}
                   onSavingChange={setModelSaving} onModelChanged={modelChanged}
                 />}
+                <ContextUsageMeter
+                  contextUsage={contextUsage}
+                  threadId={sessionId ?? ''}
+                  running={stoppable}
+                />
                 {stoppable ? <button type="button" className="send-btn stop" onClick={stop} disabled={turn?.state === 'stopping'} aria-label={t('composer.stop')} title={t('composer.stopTurn')}><IconStop size={16} /></button> : null}
                 {retryTarget ? <button type="submit" className="send-btn retry-steer"
                   disabled={inputDisabled || followUpSending || files.blocked || resolvingUploads}

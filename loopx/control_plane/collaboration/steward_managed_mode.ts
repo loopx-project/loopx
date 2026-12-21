@@ -609,27 +609,32 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
     && (receiverStart === undefined || cutover <= receiverStart);
 }
 
-/** The read-only selector reserves cadence before proposing a Todo.
- * Preserve that start. Quota, leases and cadence are checked afresh. */
+/** Selection may reserve cadence or save an observation even if admission
+ * changes before dispatch. Neither binds a task. Always recheck the offer. */
 function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
   const effects = jsonObject(event?.effects);
-  const validEffects = effects !== null && Object.keys(effects).length === 4
-    && effects.host_invoked === true && typeof effects.state_written === "boolean"
-    && effects.scheduler_acknowledged === false && effects.quota_spent === false;
-  return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
-    && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
-    && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
-    && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
+  if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
+      || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
+      || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
+      || event.effects_scope !== "current_invocation" || choice?.todo_id !== null
+      || !effects || Object.keys(effects).length !== 4 || typeof effects.state_written !== "boolean"
+      || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
+      || effects.host_invoked !== choice.host_invoked || (event.replayed != null && event.replayed !== false)
+      || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
+        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed"].includes(k)))
+    return false;
+  const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
+  if (choice.host_invoked === false) {
+    return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
+      && (event.error_code === "quota_canonical_source_changed" || event.error_code === "goal_authority_unavailable");
+  }
+  return choice.host_invoked === true
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && validEffects && (event.replayed == null || event.replayed === false)
-    && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-      "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed"].includes(k))
-    && ((event.error_code === undefined || event.error_code === "quota_exhausted"
+    && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
         || (interrupted && event.error_code === "interrupted"))
-        && event.selection_required === undefined && event.turn_instance_id === undefined
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);
 }

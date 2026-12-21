@@ -236,6 +236,10 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
     )
     updated = {**row, **binding, **settings, "upstream_context_history": [*history, previous],
                "last_error_code": None, "last_activity_at": now, "updated_at": now}
+    # A new executor/thread starts with no observed context usage. The previous
+    # reading (often a 92% ring from the retired model/window) must not leak onto
+    # the replacement session before the new executor reports its own.
+    updated.pop("latest_context_usage", None)
     if binding["agent_id"] != "codex":
         updated.pop("managed_permission_mode", None)
     for key in ("managed_subscription", "codex_chat_configuration"):
