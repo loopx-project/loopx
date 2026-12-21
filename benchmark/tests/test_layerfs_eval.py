@@ -1,0 +1,176 @@
+"""Tests for LoopX x LayerFS offline M0-M3 evaluation harness (Issue #7406)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from benchmark.layerfs_eval import (
+    AttemptRecord,
+    ControlPolicy,
+    ExplorationFinding,
+    InMemorySnapshotProvider,
+    LocalWorktreeProvider,
+    OperationStatus,
+    ReceiverAdoptionRecord,
+    SpendCostBreakdown,
+    WorkspaceSubstrate,
+    baseline_fail_open_spend_accountant,
+    evaluate_matrix,
+    evaluate_spend_repair,
+    reference_fail_closed_spend_accountant,
+    render_markdown_report,
+    run_conformance_suite,
+    run_synthetic_matrix_demo,
+)
+from benchmark.layerfs_eval.cli import main as cli_main
+from benchmark.layerfs_eval.matrix_eval import (
+    compute_paired_dod,
+    estimate_break_even_branches,
+)
+from benchmark.layerfs_eval.providers import FileEntry
+
+
+def test_m0_oracle_rejects_fail_open_baseline_and_accepts_fail_closed() -> None:
+    bad = evaluate_spend_repair(baseline_fail_open_spend_accountant)
+    good = evaluate_spend_repair(reference_fail_closed_spend_accountant)
+
+    assert bad.all_passed is False
+    bad_ids = {c.case_id for c in bad.cases if not c.passed}
+    assert {
+        "missing_artifact_fail_closed",
+        "malformed_line_fail_closed",
+        "truncated_tail_fail_closed",
+    }.issubset(bad_ids)
+    assert good.all_passed is True
+    assert good.passed_count == good.total_count == 6
+
+
+def test_conformance_a1_to_a4_pass_on_in_memory_snapshot_provider() -> None:
+    provider = InMemorySnapshotProvider()
+    results = run_conformance_suite(provider)
+
+    assert [r.claim_id for r in results] == ["A1", "A2", "A3", "A4"]
+    assert all(r.passed for r in results), results
+
+
+def test_conformance_a1_to_a4_pass_on_local_worktree_provider(tmp_path: Path) -> None:
+    provider = LocalWorktreeProvider(tmp_path / "wt")
+    results = run_conformance_suite(provider)
+
+    assert [r.claim_id for r in results] == ["A1", "A2", "A3", "A4"]
+    assert all(r.passed for r in results), results
+
+
+def test_workspace_discard_does_not_gc_committed_history() -> None:
+    provider = InMemorySnapshotProvider()
+    base = provider.init_base({"a.txt": FileEntry(content=b"hello" * 100)})
+    provider.fork(base, "w1")
+    provider.write_file("w1", "a.txt", FileEntry(content=b"world" * 100))
+    c1 = provider.commit("w1")
+    assert c1.status is OperationStatus.OK and c1.commit is not None
+    before_bytes = provider.physical_store_bytes()
+
+    provider.discard("w1")
+    # RFC Section 4/8: Workspace discard never reclaims append-only history.
+    assert provider.physical_store_bytes() == before_bytes
+    assert provider.fork(c1.commit, "w2").status is OperationStatus.OK
+    assert provider.read_file("w2", "a.txt") == FileEntry(content=b"world" * 100)
+
+
+def test_dod_attribution_distinguishes_positive_and_inconclusive() -> None:
+    def make_set(gf_ok: bool, gw_ok: bool, nf_ok: bool, nw_ok: bool, seed: int) -> list[AttemptRecord]:
+        mapping = [
+            (ControlPolicy.GOVERNED, WorkspaceSubstrate.LAYERFS, gf_ok),
+            (ControlPolicy.GOVERNED, WorkspaceSubstrate.WORKTREE, gw_ok),
+            (ControlPolicy.NATIVE, WorkspaceSubstrate.LAYERFS, nf_ok),
+            (ControlPolicy.NATIVE, WorkspaceSubstrate.WORKTREE, nw_ok),
+        ]
+        return [
+            AttemptRecord(
+                task_id="t1",
+                seed=seed,
+                policy=pol,
+                substrate=sub,
+                accepted_repair=ok,
+                status="accepted" if ok else "rejected",
+                branch_count=3,
+                budget_limit_usd=2.0,
+                costs=SpendCostBreakdown(billed_model_cost_usd=1.0, cost_complete=True),
+            )
+            for pol, sub, ok in mapping
+        ]
+
+    # Strong consistent synergy across 6 pairs -> joint_positive
+    pos_records: list[AttemptRecord] = []
+    for s in range(6):
+        pos_records.extend(make_set(True, False, False, False, s))
+    pos = compute_paired_dod(pos_records, bootstrap_samples=400, seed=1)
+    assert pos.point_estimate == pytest.approx(1.0)
+    assert pos.conclusion == "joint_positive"
+
+    # Mixed noise -> inconclusive (95% CI spans 0)
+    mixed: list[AttemptRecord] = []
+    for s in range(6):
+        mixed.extend(make_set(s % 2 == 0, s % 2 == 1, False, False, s))
+    inc = compute_paired_dod(mixed, bootstrap_samples=400, seed=1)
+    assert inc.conclusion == "inconclusive"
+
+
+def test_incomplete_cost_and_over_budget_emit_explicit_warnings() -> None:
+    f = ExplorationFinding("f1", "w1", "c1", "hyp", "negative", "failed", "sha256:abc")
+    a = ReceiverAdoptionRecord("w2", "f1", "c1", "c2", "sha256:def", True, True)
+    record = AttemptRecord(
+        task_id="t1",
+        seed=0,
+        policy=ControlPolicy.GOVERNED,
+        substrate=WorkspaceSubstrate.LAYERFS,
+        accepted_repair=True,
+        status="accepted",
+        branch_count=4,
+        budget_limit_usd=1.0,
+        costs=SpendCostBreakdown(billed_model_cost_usd=1.5, cost_complete=False),
+        findings=(f,),
+        adoptions=(a,),
+    )
+    report = evaluate_matrix([record], study_label="warn-check", budget_limit_usd=1.0, bootstrap_samples=200)
+    assert report.rsi_lineage_summary["oracle_passed_after_adoption"] == 1
+    assert any("incomplete cost" in w for w in report.warnings)
+    assert any("exceeded declared aggregate budget" in w for w in report.warnings)
+
+
+def test_break_even_branches_calculation() -> None:
+    assert estimate_break_even_branches(
+        worktree_cold_setup_s=3.0,
+        worktree_marginal_fork_s=2.0,
+        layerfs_cold_setup_s=9.0,
+        layerfs_marginal_fork_s=0.5,
+    ) == pytest.approx(4.0)
+    assert estimate_break_even_branches(
+        worktree_cold_setup_s=3.0,
+        worktree_marginal_fork_s=0.5,
+        layerfs_cold_setup_s=9.0,
+        layerfs_marginal_fork_s=1.0,
+    ) is None
+
+
+def test_cli_entrypoints_and_markdown_render(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli_main(["m0"]) == 0
+    m0 = json.loads(capsys.readouterr().out)
+    assert m0["reference_fail_closed"]["all_passed"] is True
+    assert m0["baseline_fail_open"]["all_passed"] is False
+
+    assert cli_main(["conformance", "--provider", "layerfs-sim"]) == 0
+    conf = json.loads(capsys.readouterr().out)
+    assert conf["all_passed"] is True
+
+    assert cli_main(["matrix", "--format", "markdown"]) == 0
+    md = capsys.readouterr().out
+    assert "DoD Attribution" in md
+    assert "RSI Lineage" in md
+
+    report = run_synthetic_matrix_demo()
+    assert len(report.cells) == 6
+    assert "governed:layerfs" in render_markdown_report(report)
