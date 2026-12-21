@@ -2466,8 +2466,10 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         assert set(payload) == {"rows", "limit"}
         assert all(
             type(rank) is int and (route is None or type(route) is int) and type(allowed) is bool
-            for rank, route, allowed in payload["rows"]
+            and (facts is None or (len(facts) == 3 and all(type(flag) is bool for flag in facts)))
+            for rank, route, allowed, facts in payload["rows"]
         )
+        assert len(json.dumps(payload).encode()) < 1_000_000
         sizes.append(len(payload["rows"]))
         return invoke(module, export, payload)
 
@@ -2481,6 +2483,13 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         for i in range(201) for j in range(100)
     ]
     observed[-1]["outbound_reply_allowed"] = True
-    selected = select(primary, observed, limit=4)
+    for item in observed:
+        item["joined_chat_speak_policy"] = "observe_only"
+    selected = select(primary, [
+        (item, None if item.get("outbound_reply_allowed") else (False, False, False))
+        for item in observed
+    ], limit=4)
+    assert selected[0]["reply_guidance"]["speak_request_allowed"] is False
+    assert "reply_guidance" not in observed[1]
     assert selected == [observed[0], observed[100], observed[-1], primary[0]]
     assert len(sizes) == 2

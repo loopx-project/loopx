@@ -30,6 +30,7 @@ from loopx.extensions.lark.joined_chat_speak_policy import (
     request_speak_grant,
 )
 from loopx.extensions.lark.routed_inbox import (
+    inspect_routed_lark_event_inbox,
     project_routed_lark_event_inbox_urgency,
     resolve_routed_lark_inbox_route,
 )
@@ -264,6 +265,28 @@ def test_joined_wildcard_route_matching_and_routed_inbox_hot_wakeup(tmp_path: Pa
     )
     assert resolved_ambient.endswith(f"{ambient_route}/inbox.json")
 
+    # A broken ACK must not turn a previously handled message into a new wakeup.
+    ack = project / ".loopx/inbox/joined-chats" / ambient_route / "processed.json"
+    ack.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_processed_v0", "message_ids": "om_hot_ambient01",
+    }), encoding="utf-8")
+    scoped = dict(project=project, config_path=cfg, allowed_reply_routes=[ambient_route])
+    broken = project_routed_lark_event_inbox_urgency(**scoped)
+    assert broken["reply_due"] is False
+    assert broken["enabled"] is True and broken["thread_complete"] is False
+    assert broken["joined_route_count"] == 3 and broken["joined_pending_count"] == 2
+    page = inspect_routed_lark_event_inbox(project=project, config_path=cfg)
+    assert page["thread_complete"] is False and page["pending_count"] == 2
+    assert all(item["route_key"] != ambient_route for item in page["items"])
+    ack.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_processed_v0", "message_ids": ["om_hot_ambient01"],
+    }), encoding="utf-8")
+    settled = project_routed_lark_event_inbox_urgency(**scoped)
+    assert settled["thread_complete"] is True and settled["reply_due"] is False
+    ack.unlink()
+    assert project_routed_lark_event_inbox_urgency(**scoped)["reply_due"] is True
+    assert project_routed_lark_event_inbox_urgency(project=project, config_path=cfg)["reply_due"] is False
+
     # Owner grants reply_on_mention on stranger chat -> immediately discoverable and resolvable!
     pending_id = inspect_joined_chat_speak_status(store_path)["pending_requests"][0]["request_id"]
     decide_speak_grant(
@@ -279,6 +302,19 @@ def test_joined_wildcard_route_matching_and_routed_inbox_hot_wakeup(tmp_path: Pa
         project=project, config_path=cfg, route_key=stranger_route
     )
     assert resolved_stranger.endswith(f"{stranger_route}/inbox.json")
+
+    # A misbound config cannot use a scoped grant to wake another joined inbox.
+    assert project_routed_lark_event_inbox_urgency(
+        project=project, config_path=cfg, allowed_reply_routes=[stranger_route],
+    )["reply_due"] is True
+    (project / resolved_ambient).write_bytes((project / resolved_stranger).read_bytes())
+    misbound = project_routed_lark_event_inbox_urgency(**scoped)
+    assert misbound["reply_due"] is False and misbound["thread_complete"] is False
+    assert misbound["joined_pending_count"] == 2
+    page = inspect_routed_lark_event_inbox(project=project, config_path=cfg)
+    assert page["thread_complete"] is False and page["pending_count"] == 2
+    with pytest.raises(ValueError):
+        resolve_routed_lark_inbox_route(project=project, config_path=cfg, route_key=ambient_route)
 
 
 def test_speak_cards_cli_renders_owner_approval_cards_and_deduplicates_notifications(
@@ -601,6 +637,13 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
     svc = _StubService()
     # Concrete unauthorized joined route must fail closed even when session has joined:*
     assert steering._enrolled(svc, actor, owner_route)["session_id"] == sid
+    ack = project / ".loopx/inbox/joined-chats" / owner_route / "processed.json"
+    ack.write_text(json.dumps({
+        "schema_version": "lark_event_inbox_processed_v0", "message_ids": "om_steer_hit0001",
+    }), encoding="utf-8")
+    assert steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE) is None
+    assert not submitted
+    ack.unlink()
     delivered = steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE)
     assert delivered is not None and delivered["turn_id"] == "turn-joined-1"
     assert len(submitted) == 1
@@ -826,7 +869,6 @@ def test_approved_context_only_joined_message_never_wakes_or_enqueues(
     from loopx.extensions.lark import managed_inbox_steering as steering
     from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
     from loopx.extensions.lark.joined_chat_speak_policy import (
-        has_authorized_pending_joined_message,
         is_joined_inbox_message_idle_eligible,
         joined_chat_route_key,
     )
@@ -902,7 +944,9 @@ def test_approved_context_only_joined_message_never_wakes_or_enqueues(
 
     inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_cfg_path)
     assert is_joined_inbox_message_idle_eligible(inbox_cfg, row) is False
-    assert has_authorized_pending_joined_message(project=project, inbox_config_path=inbox_cfg_path) is False
+    assert project_routed_lark_event_inbox_urgency(
+        project=project, config_path=cfg, allowed_reply_routes=[JOINED_CHAT_WILDCARD_ROUTE],
+    )["reply_due"] is False
 
     sid = "b" * 32
     actor = {"session_id": sid, "goal_id": "g-ctx", "agent_id": "worker-ctx", "workspace_path": str(project)}

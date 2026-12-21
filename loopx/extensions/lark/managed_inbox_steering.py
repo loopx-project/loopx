@@ -42,7 +42,7 @@ from .conversation_interaction import (
 )
 from .event_inbox import (
     acknowledge_lark_event_inbox,
-    inspect_lark_event_inbox,
+    inspect_loaded_inbox,
     is_lark_event_inbox_processed,
     load_lark_event_inbox_config,
     read_captured_material_review_event,
@@ -777,12 +777,18 @@ def steer_running_inbox(
     now = datetime.now(timezone.utc)
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=route_targets[0][2])
 
+    complete = True
     for route, registry, runtime, goal, project, ref, _directory, _mtime_ns in route_targets:
         # Use the enrolled route's private pending projection. Old material in any
         # collector page must not crowd a new mention out of the public drain limit.
         _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
-        source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
-        rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
+        try:
+            source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
+            rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
+        except (OSError, ValueError):
+            # Repairing an ACK in place need not change the directory mtime.
+            complete = False
+            continue
         agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
         for item in rows:
             if not _live_mention(item, route, started, now):
@@ -996,7 +1002,7 @@ def steer_running_inbox(
                 fallback_session=current,
                 runner=runner,
             )
-    observations[sid] = (tid, tick + 5, snapshot)
+    observations[sid] = (tid, tick + 5, snapshot if complete else None)
 
 
 def deliver_idle_mention(
@@ -1025,14 +1031,22 @@ def deliver_idle_mention(
         pass
     if current.get("active_turn_id") or service.store.queued_turns(sid):
         return None
-    resolved = _resolve_route_inbox(service, actor, route)
+    try:
+        resolved = _resolve_route_inbox(service, actor, route)
+    except (OSError, ValueError):
+        if not is_joined_chat_route_key(route):
+            raise
+        return None
     if resolved is None:
         return None
     registry, runtime, goal, project, ref = resolved
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
-    source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
     is_dynamic = is_joined_chat_route_key(route)
-    rows = inspect_lark_event_inbox(project=project, config_path=ref, limit=0)["items"]
+    try:
+        source_cfg = load_lark_event_inbox_config(project=project, config_path=ref)
+        rows = inspect_loaded_inbox(source_cfg, limit=0)["items"]
+    except (OSError, ValueError):
+        return None
     agent_scoped = _agent_scoped_inbox(goal, str(actor["agent_id"]))
     delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
     for item in rows:

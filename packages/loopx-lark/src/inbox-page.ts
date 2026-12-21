@@ -1,6 +1,8 @@
 // Route numbers and chronological ranks are local to a drain. The selector
 // receives neither provider identities nor message bodies and grants no rights.
-type Candidate = readonly [rank: number, joinedRoute: number | null, replyAllowed: boolean];
+type Candidate = readonly [
+  rank: number, joinedRoute: number | null, replyAllowed: boolean, request?: RequestFacts | null,
+];
 
 export function selectRoutedInboxPage(
   { rows, limit }: { rows: readonly Candidate[]; limit: number },
@@ -32,6 +34,37 @@ export function selectRoutedInboxPage(
     queues = queues.filter(q => q.length > round + 1);
   }
   return selected.sort(chronological);
+}
+
+// Guidance describes how to request permission. Only the live provider can
+// authorize a reply. Format just the selected items in the same host call.
+type RequestFacts = readonly [readOnly: boolean, proactive: boolean, mentioned: boolean];
+
+function requestGuidance([readOnly, proactive, mentioned]: RequestFacts) {
+  const canRequest = !readOnly && (proactive || mentioned);
+  const instruction = readOnly
+    ? "Read-only alert group: observe for context and settle silently "
+      + "via `loopx lark-inbox material-review` or `ack`; never reply or request speak grant."
+    : canRequest
+      ? "Observe-only joined group: review on turn start and settle silently via `loopx lark-inbox material-review` "
+        + "or `ack`; outbound reply requires Owner speak-grant approval."
+      : "Observe-only joined group (proactive speak requests disabled): review on turn start and settle silently via "
+        + "`loopx lark-inbox material-review` or `ack`; speak-grant requests require an explicit bot mention.";
+  return {
+    enabled: false,
+    outbound_reply_allowed: false,
+    speak_request_allowed: canRequest,
+    proactive_speak_request_allowed: !readOnly && proactive,
+    mention_speak_request_allowed: !readOnly && mentioned,
+    instruction,
+  };
+}
+
+export function projectRoutedInboxPage({ rows, limit }: { rows: readonly Candidate[]; limit: number }) {
+  return selectRoutedInboxPage({ rows, limit }).map(index => {
+    const facts = rows[index]![3];
+    return [index, facts ? requestGuidance(facts) : null] as const;
+  });
 }
 
 type RouteUrgency = {
@@ -68,6 +101,44 @@ export function routedInboxCounts({ configured, joinedPending, deferMaterial }: 
     material_review_drain_limit: due.length
       ? Math.min(...due.map(route => route.material_review_drain_limit))
       : 20,
+  };
+}
+
+type Coverage = {
+  enabled: boolean;
+  thread_complete?: boolean;
+  oldest_pending_at?: string | null;
+  oldest_pending_age_seconds?: number | null;
+};
+
+export function projectRoutedInboxUrgency({ configured, joined, deferMaterial }: {
+  configured: readonly (RouteUrgency & Coverage & { reply_allowed: boolean; reply_due: boolean })[];
+  joined: Coverage & {
+    count: number; observed: number; pending: number; withPending: number; authorizedPending: boolean;
+  };
+  deferMaterial: boolean;
+}) {
+  const observations = [...configured, joined];
+  const times = observations.flatMap(row => row.oldest_pending_at ?? []);
+  const ages = observations.flatMap(row => row.oldest_pending_age_seconds ?? []);
+  return {
+    schema_version: "lark_event_inbox_urgency_v1",
+    // A failed read limits coverage. Keep healthy inboxes visible to turn-start sync.
+    enabled: observations.every(row => row.enabled === true),
+    thread_complete: joined.observed === joined.count && observations.every(row => row.thread_complete === true),
+    route_count: configured.length,
+    joined_route_count: joined.count,
+    joined_routes_with_pending_count: joined.withPending,
+    joined_pending_count: joined.pending,
+    routes_with_pending_count: joined.withPending + configured.filter(route => route.pending_count > 0).length,
+    oldest_pending_at: times.sort()[0] ?? null,
+    oldest_pending_age_seconds: ages.length ? Math.max(...ages) : null,
+    reply_due: configured.some(route => route.reply_allowed === true && route.reply_due === true)
+      || (joined.authorizedPending === true && joined.pending > 0),
+    ...routedInboxCounts({ configured, joinedPending: joined.pending, deferMaterial }),
+    local_private_content_returned: false,
+    chat_ids_returned: false,
+    profiles_returned: false,
   };
 }
 

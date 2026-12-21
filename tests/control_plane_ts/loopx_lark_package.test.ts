@@ -12,7 +12,7 @@ import {
   maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -568,6 +568,48 @@ test("routed inbox reserves replies and shares the remaining places by route", (
   assert.deepEqual(selectRoutedInboxPage({ rows: [
     [0, 1, false], [0, 1, false], [0, 2, false], [0, 3, true],
   ], limit: 4 }), [3, 0, 2, 1]);
+});
+
+test("joined guidance cannot lift a read-only veto or invent a speak grant", () => {
+  const page = projectRoutedInboxPage({ rows: [
+    [0, 1, false, [true, true, true]], [1, 2, false, [false, false, true]],
+    [2, 3, false, [false, true, false]], [3, null, true, null],
+  ], limit: 4 });
+  assert.deepEqual(page.map(([index, guidance]) => [index, guidance?.outbound_reply_allowed,
+    guidance?.speak_request_allowed, guidance?.proactive_speak_request_allowed,
+    guidance?.mention_speak_request_allowed]), [
+    [0, false, false, false, false], [1, false, true, false, true],
+    [2, false, true, true, false], [3, undefined, undefined, undefined, undefined],
+  ]);
+});
+
+test("routed urgency keeps healthy observations visible without granting a wakeup for unreadable chats", () => {
+  const route = {
+    enabled: true, thread_complete: true, pending_count: 1, reply_allowed: false, reply_due: true,
+    oldest_pending_at: "2026-01-02T00:00:00+00:00", oldest_pending_age_seconds: 0,
+    direct_question_count: 0, direct_mention_count: 1, reply_to_bot_count: 0, attention_required_count: 1,
+    material_review_count: 0, material_attachment_count: 0, material_review_due: false, material_review_drain_limit: 1,
+  };
+  const joined = { count: 3, observed: 2, pending: 0, withPending: 0, authorizedPending: true,
+    enabled: true, thread_complete: true };
+  const args = { configured: [route], joined, deferMaterial: false };
+  const partial = projectRoutedInboxUrgency(args);
+  assert.equal(partial.enabled, true);
+  assert.equal(partial.thread_complete, false);
+  assert.equal(partial.reply_due, false);
+  assert.equal(partial.oldest_pending_age_seconds, 0);
+  assert.equal(projectRoutedInboxUrgency({ ...args, configured: [{ ...route, reply_allowed: true }] }).reply_due, true);
+  const older = "2026-01-01T00:00:00+00:00";
+  const recovered = projectRoutedInboxUrgency({ ...args, joined: {
+    ...joined, observed: 3, pending: 4, withPending: 2, oldest_pending_at: older, oldest_pending_age_seconds: 86400,
+  } });
+  assert.equal(recovered.thread_complete, true);
+  assert.equal(recovered.reply_due, true);
+  assert.equal(recovered.pending_count, 5);
+  assert.equal(recovered.routes_with_pending_count, 3);
+  assert.equal(recovered.oldest_pending_at, older);
+  assert.equal(recovered.oldest_pending_age_seconds, 86400);
+  assert.equal(recovered.material_review_due, false);
 });
 
 test("joined activity never schedules material review or changes the configured page limit", () => {

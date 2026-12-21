@@ -31,7 +31,6 @@ from typing import Any
 from ...file_lock import exclusive_file_lock
 from ..managed_delivery import JOINED_CHAT_WILDCARD_ROUTE as JOINED_CHAT_WILDCARD_ROUTE
 from .event_inbox import (
-    inspect_lark_event_inbox,
     lark_event_mentions_bot,
     load_lark_event_inbox_config,
 )
@@ -1026,6 +1025,11 @@ def list_joined_chat_routes(
     from .event_collector import load_lark_event_collector_config
 
     config = load_lark_event_collector_config(project=project, config_path=config_path)
+    return joined_routes_for_collector(config)
+
+
+def joined_routes_for_collector(config: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Read live grants and directories against the caller's validated collector."""
     joined = config.get("joined_chats_policy") or {}
     if joined.get("enabled") is not True or joined.get("mode") != JOINED_CHAT_MODE_OBSERVE_ALL:
         return []
@@ -1144,21 +1148,19 @@ def list_authorized_joined_chat_routes(
     include_ack_pending: bool = False,
 ) -> list[dict[str, Any]]:
     """Discover dynamically materialized joined chats with active speak authorization."""
-    authorized_routes: list[dict[str, Any]] = []
-    for route in list_joined_chat_routes(project=project, config_path=config_path):
-        policy = str(route.get("speak_policy") or SPEAK_POLICY_OBSERVE_ONLY)
-        approved_ids = list(route.get("approved_message_ids") or [])
-        ack_pending_ids = list(route.get("ack_pending_message_ids") or [])
-        if policy == SPEAK_POLICY_READ_ONLY_ALERT:
-            continue
-        if (
-            policy not in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT}
-            and not approved_ids
-            and not (include_ack_pending and ack_pending_ids)
-        ):
-            continue
-        authorized_routes.append(route)
-    return authorized_routes
+    return [
+        route for route in list_joined_chat_routes(project=project, config_path=config_path)
+        if joined_route_has_grant(route, include_ack_pending=include_ack_pending)
+    ]
+
+
+def joined_route_has_grant(route: Mapping[str, Any], *, include_ack_pending: bool = False) -> bool:
+    policy = route.get("speak_policy")
+    return policy != SPEAK_POLICY_READ_ONLY_ALERT and (
+        policy in {SPEAK_POLICY_REPLY_ON_MENTION, SPEAK_POLICY_FULL_PARTICIPANT}
+        or bool(route.get("approved_message_ids"))
+        or (include_ack_pending and bool(route.get("ack_pending_message_ids")))
+    )
 
 
 def is_joined_inbox_message_idle_eligible(
@@ -1208,21 +1210,6 @@ def is_joined_inbox_message_idle_eligible(
         return False
     return is_dynamic_joined_inbox_outbound_allowed(
         inbox_cfg, source_event=item, source_message_id=mid
-    )
-
-
-def has_authorized_pending_joined_message(
-    *, project: str | Path, inbox_config_path: str | Path
-) -> bool:
-    """Return True iff a dynamic joined inbox has an authorized pending mention or one-shot replay."""
-    inbox_cfg = load_lark_event_inbox_config(project=project, config_path=inbox_config_path)
-    if not inbox_cfg.get("enabled"):
-        return False
-    items = inspect_lark_event_inbox(project=project, config_path=inbox_config_path, limit=0).get("items") or []
-    return any(
-        is_joined_inbox_message_idle_eligible(inbox_cfg, item)
-        for item in items
-        if isinstance(item, Mapping)
     )
 
 

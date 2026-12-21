@@ -6,7 +6,7 @@ import json
 import os
 import re
 import stat
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from functools import lru_cache
@@ -571,7 +571,9 @@ def _captured_files(files: CaptureFiles) -> tuple[dict[str, tuple[str, Path]], i
     return events, invalid
 
 
-def _pending_urgency_events(config: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+def _pending_urgency_events(
+    config: Mapping[str, Any], *, approved_message_ids: Collection[str],
+) -> Iterator[Mapping[str, Any]]:
     inbox = config["inbox_path"]
     processed = _load_processed(inbox / "processed.json")
     files = CaptureFiles(inbox, config["config_file_path"])
@@ -584,6 +586,8 @@ def _pending_urgency_events(config: Mapping[str, Any]) -> Iterator[Mapping[str, 
         indexed = files.entries.get(mid)
         if (
             config["capture_scope"] == "configured_chat_all"
+            # One-shot approvals can make an otherwise ambient event actionable.
+            and mid not in approved_message_ids
             and indexed is not None and indexed.ambient_attachments is not None
         ):
             yield {"create_time": created, "attachment_count": indexed.ambient_attachments}
@@ -603,15 +607,36 @@ def project_lark_event_inbox_urgency(
     config_path: str | Path,
     now: datetime | None = None,
 ) -> dict[str, Any]:
-    """Bind the generic urgency projector to the extension-owned Lark contract."""
-
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return project_loaded_inbox_urgency(config, now=now)
+
+
+def project_loaded_inbox_urgency(
+    config: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    reply_eligible: Callable[[Mapping[str, Any], Mapping[str, Any]], bool] | None = None,
+    approved_message_ids: Collection[str] = (),
+) -> dict[str, Any]:
+    """Check joined-chat eligibility against the same strict ACK snapshot as the count."""
+
+    eligible = False
+
+    def pending() -> Iterator[Mapping[str, Any]]:
+        nonlocal eligible
+        for event in _pending_urgency_events(config, approved_message_ids=approved_message_ids):
+            if reply_eligible is not None and not eligible and "message_id" in event:
+                eligible = reply_eligible(config, event)
+            yield event
+
     urgency = project_operator_inbox_urgency(
         config=config,
-        pending=_pending_urgency_events(config),
+        pending=pending(),
         source_contract=LARK_OPERATOR_INBOX_SOURCE_CONTRACT,
         now=now,
     )
+    if reply_eligible is not None:
+        urgency["reply_due"] = eligible
     urgency["schema_version"] = "lark_event_inbox_urgency_v0"
     urgency["reply_to_bot_count"] = urgency.pop("reply_to_operator_count")
     return urgency
@@ -1413,6 +1438,12 @@ def inspect_lark_event_inbox(
     *, project: str | Path, config_path: str | Path, limit: int = 20, material_only: bool = False
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return inspect_loaded_inbox(config, limit=limit, material_only=material_only)
+
+
+def inspect_loaded_inbox(
+    config: Mapping[str, Any], *, limit: int, material_only: bool = False,
+) -> dict[str, Any]:
     if not config["enabled"]:
         return {
             "ok": True,
