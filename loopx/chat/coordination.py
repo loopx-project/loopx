@@ -390,6 +390,7 @@ def apply_context_handoff(
 def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
                          session: dict[str, Any], turn_id: str, event_sink: EventSink, *,
                          scope: dict[str, Any], preserve_original_thread: bool = False,
+                         defer_manager_status: bool = False,
                          ) -> tuple[ChatRuntimeAdapter, dict[str, Any]]:
     """Prepare the same evidence/handoff path for each supported conversation."""
     from .runtime import CodexAppServerAdapter, CodexChatAgentError
@@ -415,19 +416,20 @@ def prepare_turn_context(controller: Any, adapter: ChatRuntimeAdapter,
         (isinstance(adapter, CodexAppServerAdapter) and not observation_only)
         or native_shell_reader
     )
-    # The bound steward advertises the scoped portfolio tool (or permitted
-    # trusted-owner host shell for Antigravity). Its ordinary questions can
-    # start once the current directory and grant are resolved.
+    # Only the host admission result can opt managed work into directory-only
+    # preparation. Keep scope resolution, delegation and live readers below.
     status_on_demand = (
+        defer_manager_status and not observation_only and scope["kind"] == "owner_goal"
+    ) or (
         interactive_reader and scope.get("bound_steward") is True
         and not (turn.get("loopx_request") or turn.get("loopx_execution")
                  or turn.get("origin") == "peer" or "collaboration_request" in turn)
     )
     label = "正在读取授权范围内的 Goal 状态"
-    if scope["kind"] == "owner_goal":
-        label = "正在读取当前 Goal 的工作与协作"
-    elif status_on_demand:
+    if status_on_demand:
         label = "正在读取授权范围内的 Goal 目录"
+    elif scope["kind"] == "owner_goal":
+        label = "正在读取当前 Goal 的工作与协作"
     event_sink("agent.phase", {"phase": "manager_context", "label": label})
     context = collect_manager_turn_context(
         controller.registry_path, session, runtime_root, controller.manager_scope_resolver,
