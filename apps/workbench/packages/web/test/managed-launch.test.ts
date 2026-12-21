@@ -245,6 +245,14 @@ test('a manual turn does not repair a rejected continuation request', async ctx 
   assert.ok(h.turn(2));
   h.refused();
   assert.equal(h.posts.filter(p => 'continue_goal' in p.body).length, 1);
+  // Core rejects new enrollment while the second manual turn is running.
+  assert.equal(h.ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, true);
+  await h.click('continue');
+  assert.equal(h.posts.length, 4);
+  h.refused();
+  await h.complete();
+  h.refused();
+  assert.equal(h.ui.root.findByProps({ 'data-managed-continue': 'true' }).props.disabled, false);
   await h.click('continue');
   h.confirmed(true);
   assert.equal(h.posts.length, 5);
@@ -582,7 +590,7 @@ for (const options of [{ denied: true }, { wrongReceipt: true }, { lostReply: tr
     assert.deepEqual(h.posts.map(p => p.path), [h.prefix, h.native]);
     assert.equal(h.lookups.length, options.lostReply ? 1 : 0);
     const alerts = h.ui.root.findAllByProps({ role: 'alert' }).map(text);
-    assert.ok(alerts.includes(t('loopx.original.launchChanged')));
+    assert.equal(alerts.filter(message => message === t('loopx.original.launchChanged')).length, 1);
     assert.ok(!alerts.some(message => message.includes('private denial')));
   });
 }

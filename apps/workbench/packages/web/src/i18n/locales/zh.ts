@@ -4036,6 +4036,7 @@ export const zh = {
   'loopx.goal.activateNotRegistered': '该成员尚未在 Core 中登记到此 Goal。',
   'loopx.original.autoContinue': '自动续跑',
   'loopx.original.autoContinueOn': '自动续跑已开启',
+  'loopx.original.enableAfterTurn': '本轮结束后可开启自动续跑。',
   'loopx.original.autoContinueOff': '自动续跑已关闭',
   'loopx.original.steer': '插入本轮',
   'loopx.original.steerShort': '插入',

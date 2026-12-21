@@ -4034,6 +4034,7 @@ export const ja: Messages = {
   'loopx.goal.activateNotRegistered': 'このエージェントは Core の対象 Goal に未登録です。',
   'loopx.original.autoContinue': '自動継続',
   'loopx.original.autoContinueOn': '自動継続オン',
+  'loopx.original.enableAfterTurn': 'このターンが終了すると自動継続をオンにできます。',
   'loopx.original.autoContinueOff': '自動継続オフ',
   'loopx.original.steer': '実行中に指示',
   'loopx.original.steerShort': '割り込み',
