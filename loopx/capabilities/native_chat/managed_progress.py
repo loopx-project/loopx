@@ -275,11 +275,13 @@ def _settlement_facts(
     }
     basis["failure"].update(selection_facts(failure))
     basis["journal"]["task_validation"] = _fields(journal.get("task_validation") or {}, "ok", "status", "validator_kind")
-    if failure.get("error_code") != "refresh_task_lease_unavailable":
+    basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
+    lease_failure = failure.get("error_code") == "refresh_task_lease_unavailable"
+    repair_readback = lease_failure and basis["journal"]["host_result_kind"] == "repair_required"
+    if not lease_failure or repair_readback:
         basis["failure"]["journal_observation"] = failure.get("journal_observation")
     if later is not None:
         basis["later"] = [_intervening(service.store, row, actor) for row in later]
-    basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
     if journal["status"] == "committed":
         # Public progress can be reconstructed after lost Chat publication.
         # A paid repair or replan stays in the original journal.
@@ -295,7 +297,7 @@ def _settlement_facts(
         basis["original_receipt"] = receipt == journal.get("receipt")
         basis["receipt"] = _fields(receipt, "turn_key", "failed_phase", "settlement_effect_id", "lineage")
         basis["failure"].update(_fields(failure, "effects", "replayed", "quota_slot_spend_count"))
-    if spend or scheduler or later is not None or failure.get("error_code") in (
+    if spend or scheduler or repair_readback or later is not None or failure.get("error_code") in (
         LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
     ):
         # Observe only the original bound Quota execution. The Turn rechecks

@@ -58,6 +58,10 @@ def _managed_progress(steward, tmp_path, monkeypatch, provider, *, checkpoint=Fa
 def _expired_turn(steward, tmp_path, monkeypatch, provider, *, automatic=False):
     service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
     _, runtime, *_ = steward
+    return _expire_writeback(runtime, monkeypatch, service, sid, actor, tid, capture, automatic=automatic)
+
+
+def _expire_writeback(runtime, monkeypatch, service, sid, actor, tid, capture, *, automatic):
     native = commands.native_command
     guard = execution_preparation._hard_lease_execution_bound
 
@@ -254,6 +258,66 @@ def _check_recovered_view(store, runtime, turn, *, independent=False):
             thread.join()
     assert store.messages(sid) == saved and store.events_after(sid, tid, None) == events
     assert store.load_turn(sid, tid)["response"] == turn["response"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("interrupt,checkpoint", [(False, False), (True, True), (True, False)])
+def test_expired_automatic_repair_keeps_original_effects(steward, tmp_path, monkeypatch, provider, interrupt, checkpoint):
+    store, runtime, *_ = steward
+    managed = _managed_progress(steward, tmp_path, monkeypatch, provider, kind="repair_required", checkpoint=checkpoint)
+    service, turn, failure, capture = _expire_writeback(runtime, monkeypatch, *managed, automatic=True)
+    req, sid = turn["loopx_request"], turn["session_id"]
+    actor, saved = req["actor"], capture.read_bytes()
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    facts = progress._settlement_facts(service, turn, failure, root)
+    effect = SettlementIdentity(actor["goal_id"], actor["agent_id"], req["todo_id"], req["turn_instance_id"]).effect_id
+    assert facts["journal"]["host_result_kind"] == "repair_required"
+    assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    for group, field, invalid in (
+        ("prior", "_automatic_continuation", False), ("failure", "journal_observation", {}),
+        ("writeback_attempt", "effect_ref", "unrelated"), ("observed_effects", "recorded", True),
+        ("inspection", "recovery_decision", {"action": "continue", "reinvoke_host": True}),
+        ("lease", "idempotency_key", "different"), ("todo", "content_revision", "sha256:" + "1" * 64),
+        ("lease", "lease_epoch", facts["lease"]["lease_epoch"] + 1), ("lease", "owner", "another"),
+        ("lease", "expires_at", "2099-01-01T00:00:00Z"), ("todo", "claimed_by", "other"),
+        ("journal", "host_attempt_count", 2), ("journal", "result_kind", "validated_completion"),
+    ):
+        changed = deepcopy(facts)
+        changed[group][field] = invalid
+        assert not service.admit(req, progress_settlement=changed)["resume_progress"], (group, field)
+    with monkeypatch.context() as patch:
+        read = probes.read_original_settlement
+        patch.setattr(probes, "read_original_settlement",
+                      lambda **kw: replace(read(**kw), writeback_event={"effect_ref": "partial"}))
+        assert not progress.settle_idle_progress(service, actor)
+    assert progress._settlement_facts(service, turn, failure, root)["lease"] == facts["lease"]
+    if interrupt:
+        _interrupt_scheduler(service, actor, monkeypatch)
+        retry = progress._settlement_facts(service, turn, failure, root)
+        assert retry["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+        assert retry["settled"] is checkpoint
+    pump_managed_session_monitors(runtime)
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    snapshot = index.read_bytes()
+    assert not progress.settle_idle_progress(service, actor)
+    assert index.read_bytes() == snapshot and capture.read_bytes() == saved
+    work, spend = [row for row in map(json.loads, snapshot.splitlines())
+                   if (row.get("settlement_identity") or {}).get("effect_id") == effect]
+    assert work["classification"] == "implementation" and spend["effect_ref"] == effect + "#quota_spend"
+    todo = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == req["todo_id"])
+    assert todo["status"] == "open" and todo["claimed_by"] == actor["agent_id"]
+    assert store.previous_reply_turn(sid)["response"]["native_loopx"] == failure
+    committed = [e["payload"] for e in store.events_after(sid, turn["turn_id"], None)
+                 if e["kind"] == "native_loopx.result" and e["payload"].get("status") == "committed"]
+    if interrupt and not checkpoint:
+        # A paid repair cannot fill in a missing semantic checkpoint on restart.
+        assert not committed and work["vision_checkpoint"]["satisfied"] is False
+        return
+    result, = committed
+    assert result["resume_turn_key"] == failure["resume_turn_key"]
+    assert result["result_kind"] == result["receipt"]["result_kind"] == "repair_required"
+    assert result["receipt"]["settlement_effect_id"] == effect
+    assert result["effects"]["host_invoked"] is False and result["quota_slot_spend_count"] == 1
 
 
 def _interrupt_scheduler(service, actor, monkeypatch):
