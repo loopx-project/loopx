@@ -1,3 +1,4 @@
+import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
 import { knownPermission, permissionRequest, permissions, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
@@ -56,10 +57,6 @@ interface ChatView {
 function codexPermission(session: ManagedSession) {
   // Earlier Core releases had a fixed workspace permission and no projection.
   return session.managed_permission === undefined ? 'workspace_write' : session.managed_permission?.required_mode;
-}
-
-export function localCore(core: URL) {
-  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
 }
 
 /** Core owns the receiver, admission and wake for both new Goals and transfers. */

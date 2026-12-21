@@ -1,5 +1,6 @@
 """Loopback Task detail and reviewed handoff through the existing Todo owner."""
 
+from collections.abc import Callable
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
@@ -7,6 +8,8 @@ from .todo_source import resolve_chat_todo_source
 from ..status_server import is_loopback_host
 from ..control_plane.todos.list_readback import list_goal_todos
 
+
+_REVIEW_FIELDS = {"schema_version", "provider_revision", "source_authority", "source_identity", "registry_sha256"}
 
 _PUBLIC_DETAIL_FIELDS = (
     "role",
@@ -55,7 +58,33 @@ def _review_basis(source, authority):
             "registry_sha256": source.registry_sha256}
 
 
+def _return_summary(row):
+    # The inbox owns the result order and decisions. Keep private messages,
+    # other linked tasks, diagnostic text and evidence bodies out of this read.
+    replies = row["return_replies"]
+    return {
+        **{key: row[key] for key in ("request_id", "agent_id", "source_agent_id", "request_revision") if key in row},
+        **{key: {field: row[key].get(field) for field in ("status", "at")}
+           for key in ("delivery", "read", "decision")},
+        "evidence_count": len(row["evidence_refs"]),
+        "has_warnings": bool(row["warnings"]) or row.get("evidence_unavailable") is True,
+        "return_count": len(replies),
+        "return_replies": [
+            {key: reply[key] for key in ("phase", "result_key", "request_revision", "status", "created_at",
+                                         "delivered_at", "requester_disposition") if key in reply}
+            for reply in replies[-16:]
+        ],
+    }
+
+
 class TodoDetailRequestMixin:
+    def _todo_get_routes(self) -> dict[str, Callable[[], None]]:
+        return {
+            "/api/chat/todo/handoff": self._todo_handoff,
+            "/api/chat/todo/detail": self._todo_detail,
+            "/api/chat/todo/returns": self._todo_returns,
+        }
+
     def _todo_handoff(self, *, post: bool = False) -> None:
         """Share the original session and source checks across preview and explicit confirmation."""
         from ..chat import _stable_digest
@@ -73,7 +102,7 @@ class TodoDetailRequestMixin:
         identity = {"goal_id", "agent_id", "goal_instance_id", "session_id"}
         # A draft has no recipient. Keep the session summary unselectable
         # and require the full task basis for either owner action.
-        basis = {"schema_version", "provider_revision", "source_authority", "source_identity", "registry_sha256"}
+        basis = _REVIEW_FIELDS
         drafting = post and "target_agent_id" not in query
         selection = {"todo_id"} | basis
         if not drafting:
@@ -262,6 +291,53 @@ class TodoDetailRequestMixin:
             raise ValueError("Refresh the current task owner")
         return {**scope, "claimed_by": todo["claimed_by"], **({"prepared": True} if preparing else {}),
                 "review_id": review_id, "projection_delivery": delivery.get("projection_delivery")}
+
+    def _todo_returns(self) -> None:
+        """Read one page only for the original Task detail and the local owner."""
+        if (not is_loopback_host(str(self.server.server_address[0]))
+                or self.headers.get_all("X-LoopX-Local-Owner", []) != ["1"]):
+            return self._send_error("Task returns require the local owner.", status=403)
+        if not self._require_loopback_origin():
+            return
+        params = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+        required = _REVIEW_FIELDS | {"goal_id", "todo_id"}
+        offset = params.get("offset", ["0"])[0]
+        if (set(params) - {"offset"} != required or any(len(v) != 1 or not v[0] for v in params.values())
+                or not offset.isascii() or not offset.isdecimal() or len(offset) > 8):
+            return self._send_error("Select one Task from its current detail.", status=400)
+        goal, todo = params["goal_id"][0], params["todo_id"][0]
+        basis = {key: params[key][0] for key in _REVIEW_FIELDS}
+
+        def verify(source):
+            page = list_goal_todos(**source.writer_scope(), goal_id=goal, role="agent", todo_id=todo,
+                                   include_acceptance=False)
+            authority = page.get("authority_read") or {}
+            item = page.get("todo") or {}
+            if (page.get("ambiguous") or item.get("todo_id") != todo or item.get("role") != "agent"
+                    or authority.get("decision_read_from_provider") is not True
+                    or authority.get("legacy_fallback_used") is not False or _review_basis(source, authority) != basis):
+                raise ValueError("Task detail changed")
+
+        try:
+            from ..capabilities.manager_context.tracking import query
+
+            source = resolve_chat_todo_source(self.server, goal)
+            verify(source)
+            history = query(source.runtime_root, source.registry_path, goal_ids=[goal], owner_scope=True,
+                            related_todo_id=todo, offset=int(offset), limit=8)
+            rows = [_return_summary(row) for row in history["rows"]]
+            verify(source)
+            if history.get("related_todo_id") != todo or resolve_chat_todo_source(self.server, goal) != source:
+                raise ValueError("Task source changed")
+            self._send_json({
+                "ok": True, "goal_id": goal, "todo_id": todo, "review_basis": basis, "offset": int(offset),
+                "observed_at": history["observed_at"], "coverage": history["coverage"],
+                "matched": history["matched"], "rows": rows,
+            })
+        except ValueError:
+            self._send_error("Refresh the Task detail before reading returns.", status=409)
+        except (KeyError, TypeError, RuntimeError, OSError):
+            self._send_error("Task returns are unavailable. Retry when the source is available.", status=503)
 
     def _todo_detail(self) -> None:
         if not is_loopback_host(str(self.server.server_address[0])):
