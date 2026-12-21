@@ -262,6 +262,20 @@ export async function probeLoopxQuota(binding, { directory, execFileImpl = execF
 }
 
 
+function acceptedQuotaDenialStdout(error) {
+  if (error?.code !== 1 || error?.signal || error?.killed === true) return null
+  if (typeof error?.stdout !== "string" || !error.stdout.trim()) return null
+  try {
+    const decision = JSON.parse(error.stdout)
+    if (
+      decision && typeof decision === "object" && !Array.isArray(decision) &&
+      decision.ok === false
+    ) return error.stdout
+  } catch {}
+  return null
+}
+
+
 async function runQuotaProbe(binding, directory, execFileImpl) {
   const args = [
     ...(binding.registryPath ? ["--registry", binding.registryPath] : []),
@@ -289,11 +303,10 @@ async function runQuotaProbe(binding, directory, execFileImpl) {
     })
   } catch (error) {
     // A denied or gated decision exits non-zero but still carries the
-    // authoritative JSON payload on stdout. Only fail closed when the
-    // payload itself is unavailable.
-    if (typeof error?.stdout === "string" && error.stdout.trim()) {
-      return { stdout: error.stdout }
-    }
+    // authoritative JSON payload on stdout. Treat only an explicit exit 1
+    // with ok=false as that decision; interrupted probes fail closed.
+    const deniedStdout = acceptedQuotaDenialStdout(error)
+    if (deniedStdout !== null) return { stdout: deniedStdout }
     throw error
   }
 }

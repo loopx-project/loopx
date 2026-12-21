@@ -11,6 +11,7 @@ import { isTerminalNoFollowup as piTerminal } from "../loopx/hosts/pi/pi-goal-lo
 import {
   continuationPrompt,
   createApiTransport,
+  createQuotaProbe,
   createStateStore,
   isTerminalNoFollowup,
   leaseIsLive,
@@ -839,7 +840,6 @@ test("parseWorkerArgs maps repeated capabilities and rejects unknown flags", () 
 
 
 test("createQuotaProbe reads a denied decision that exits non-zero", async () => {
-  const { createQuotaProbe } = await import("../loopx/hosts/opencode2/opencode2-goal-worker.mjs")
   const denied = JSON.stringify({
     ok: false,
     should_run: false,
@@ -848,6 +848,7 @@ test("createQuotaProbe reads a denied decision that exits non-zero", async () =>
   })
   const execFileImpl = async () => {
     const error = new Error("Command failed")
+    error.code = 1
     error.stdout = denied
     throw error
   }
@@ -857,6 +858,114 @@ test("createQuotaProbe reads a denied decision that exits non-zero", async () =>
     { directory: "/workspace" },
   )
   assert.equal(decision.should_run, false)
+})
+
+
+test("quota probe accepts normal output and rejects interrupted or contradictory exits", async () => {
+  const grant = JSON.stringify({ ok: true, should_run: true, scheduler_hint: { action: "run_now" } })
+  const state = {
+    goalId: "goal-normal",
+    directory: "/workspace",
+    registryPath: "",
+    agentId: "",
+    availableCapabilities: [],
+  }
+  const normal = await createQuotaProbe({
+    execFileImpl: async () => ({ stdout: grant }),
+  })(state, { directory: "/workspace" })
+  assert.equal(normal.should_run, true)
+
+  for (const [label, errorShape] of [
+    ["signal", { code: null, signal: "SIGTERM", killed: false }],
+    ["timeout", { code: null, signal: "SIGTERM", killed: true }],
+    ["max-buffer", { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }],
+    ["exit-2", { code: 2 }],
+    ["exit-1-with-grant", { code: 1 }],
+  ]) {
+    const probe = createQuotaProbe({
+      execFileImpl: async () => {
+        const error = new Error(`probe ${label}`)
+        error.stdout = grant
+        Object.assign(error, errorShape)
+        throw error
+      },
+    })
+    await assert.rejects(
+      probe({ ...state, goalId: `goal-${label}` }, { directory: "/workspace" }),
+      new RegExp(`probe ${label}`),
+    )
+  }
+})
+
+
+test("an interrupted final grant backs off while a normal final grant dispatches once", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+
+  let probes = 0
+  const interruptedState = memoryStateStore()
+  const interruptedTransport = fakeTransport()
+  const interruptedSleeps = []
+  await assert.rejects(
+    runWorker({
+      goalId: "g",
+      directory: "/workspace",
+      taskBody: "Task",
+      maxTurns: 1,
+      stateStore: interruptedState,
+      transport: interruptedTransport,
+      quotaProbe: createQuotaProbe({
+        execFileImpl: async () => {
+          probes += 1
+          if (probes <= 3) return { stdout: JSON.stringify(quiet) }
+          if (probes === 4) {
+            const error = new Error("probe terminated after writing a grant")
+            error.code = null
+            error.signal = "SIGTERM"
+            error.killed = true
+            error.stdout = JSON.stringify(run)
+            throw error
+          }
+          return { stdout: JSON.stringify(terminalDecision()) }
+        },
+      }),
+      sleepImpl: async ms => {
+        interruptedSleeps.push(ms)
+        if (interruptedSleeps.length === 3) throw new Error("stop-after-backoff")
+      },
+    }),
+    /stop-after-backoff/,
+  )
+  assert.deepEqual(interruptedSleeps, [30, 60, 3].map(minutes => minutes * 60_000))
+  assert.deepEqual(interruptedTransport.calls.prompts, [])
+  const interruptedBinding = await interruptedState.read("g")
+  assert.equal(interruptedBinding.phase, "quota_probe_retry")
+  assert.equal(interruptedBinding.probeRetryCount, 1)
+
+  probes = 0
+  const normalState = memoryStateStore()
+  const normalTransport = fakeTransport()
+  const normalSleeps = []
+  const result = await runWorker({
+    goalId: "g",
+    directory: "/workspace",
+    taskBody: "Task",
+    maxTurns: 1,
+    stateStore: normalState,
+    transport: normalTransport,
+    quotaProbe: createQuotaProbe({
+      execFileImpl: async () => {
+        probes += 1
+        if (probes <= 3) return { stdout: JSON.stringify(quiet) }
+        if (probes === 4) return { stdout: JSON.stringify(run) }
+        return { stdout: JSON.stringify(terminalDecision()) }
+      },
+    }),
+    sleepImpl: async ms => normalSleeps.push(ms),
+  })
+  assert.equal(result.kind, "turn_limit")
+  assert.deepEqual(normalSleeps, [30, 60].map(minutes => minutes * 60_000))
+  assert.deepEqual(normalTransport.calls.prompts, ["Task"])
 })
 
 

@@ -83,7 +83,13 @@ function terminalDecision() {
 }
 
 
-function harness(initialDecision, { lockStore = memoryLockStore(), store = memoryBindingStore(), resumeResult = null, beforeHostStop = async () => {} } = {}) {
+function harness(initialDecision, {
+  lockStore = memoryLockStore(),
+  store = memoryBindingStore(),
+  resumeResult = null,
+  beforeHostStop = async () => {},
+  execFileImpl = null,
+} = {}) {
   const calls = { chat: 0, event: 0, complete: 0, dispose: 0, quota: 0, resume: 0, pause: 0 }
   const scheduled = []
   let decision = initialDecision
@@ -163,11 +169,17 @@ function harness(initialDecision, { lockStore = memoryLockStore(), store = memor
     tool: fakeTool,
     bindingStore: store,
     lockStore,
-    quotaProbe: async () => {
-      calls.quota += 1
-      if (decision instanceof Error) throw decision
-      return typeof decision === "function" ? decision(calls.quota) : decision
-    },
+    quotaProbe: execFileImpl
+      ? async (binding, options) => {
+          calls.quota += 1
+          const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
+          return probeLoopxQuota(binding, { ...options, execFileImpl })
+        }
+      : async () => {
+          calls.quota += 1
+          if (decision instanceof Error) throw decision
+          return typeof decision === "function" ? decision(calls.quota) : decision
+        },
     setTimer: (callback, delay) => {
       const timer = { callback, cleared: false, delay, unref() {} }
       scheduled.push(timer)
@@ -817,6 +829,7 @@ test("probeLoopxQuota reads a denied decision that exits non-zero", async () => 
   })
   const execFileImpl = async () => {
     const error = new Error("Command failed: loopx ...")
+    error.code = 1
     error.stdout = denied
     throw error
   }
@@ -833,6 +846,7 @@ test("probeLoopxQuota fails closed when a non-zero exit carries no payload", asy
   const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
   const execFileImpl = async () => {
     const error = new Error("Command failed: loopx ...")
+    error.code = 1
     error.stdout = ""
     throw error
   }
@@ -844,6 +858,89 @@ test("probeLoopxQuota fails closed when a non-zero exit carries no payload", asy
     /Command failed/,
   )
 })
+
+
+test("quota probe accepts normal output and rejects interrupted or contradictory exits", async () => {
+  const { probeLoopxQuota } = await import("../loopx/hosts/opencode/goal-bridge-runtime.mjs")
+  const grant = JSON.stringify({ ok: true, should_run: true, scheduler_hint: { action: "run_now" } })
+  const normal = await probeLoopxQuota(
+    { goalId: "goal-normal", directory: "/workspace" },
+    { directory: "/workspace", execFileImpl: async () => ({ stdout: grant }) },
+  )
+  assert.equal(normal.should_run, true)
+
+  for (const [label, errorShape] of [
+    ["signal", { code: null, signal: "SIGTERM", killed: false }],
+    ["timeout", { code: null, signal: "SIGTERM", killed: true }],
+    ["max-buffer", { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true }],
+    ["exit-2", { code: 2 }],
+    ["exit-1-with-grant", { code: 1 }],
+  ]) {
+    await assert.rejects(
+      probeLoopxQuota(
+        { goalId: `goal-${label}`, directory: "/workspace" },
+        {
+          directory: "/workspace",
+          execFileImpl: async () => {
+            const error = new Error(`probe ${label}`)
+            error.stdout = grant
+            Object.assign(error, errorShape)
+            throw error
+          },
+        },
+      ),
+      new RegExp(`probe ${label}`),
+    )
+  }
+})
+
+
+test("an interrupted final grant backs off while a normal final grant dispatches once", async () => {
+  const quiet = quietDecision()
+  const run = { ok: true, should_run: true, scheduler_hint: { action: "run_now" } }
+  for (const interrupted of [true, false]) {
+    let probes = 0
+    const fixture = harness(null, {
+      execFileImpl: async () => {
+        probes += 1
+        if (probes <= 3) return { stdout: JSON.stringify(quiet) }
+        if (probes === 4 && !interrupted) return { stdout: JSON.stringify(run) }
+        if (probes === 4) {
+          const error = new Error("probe terminated after writing a grant")
+          error.code = null
+          error.signal = "SIGTERM"
+          error.killed = true
+          error.stdout = JSON.stringify(run)
+          throw error
+        }
+        return {
+          stdout: JSON.stringify({
+            ok: true,
+            should_run: false,
+            scheduler_hint: { action: "stop_until_explicit_resume" },
+          }),
+        }
+      },
+    })
+    const hooks = await fixture.plugin({ directory: "/workspace", client: {} })
+    const sessionID = interrupted ? "final-grant-interrupted" : "final-grant-normal"
+    await hooks.tool.loopx_goal_activate.execute({ goalId: "g", objective: "Task" }, { sessionID })
+    await hooks.event({ event: { type: "session.idle", properties: { sessionID } } })
+    for (let index = 0; index < 2; index += 1) {
+      await fixture.scheduled.at(-1).callback()
+    }
+    assert.equal(fixture.calls.quota, 4)
+    if (interrupted) {
+      assert.equal(fixture.calls.event, 0)
+      assert.equal(fixture.scheduled.at(-1).delay, 3 * 60_000)
+      const binding = await fixture.store.read(sessionID)
+      assert.equal(binding.probeRetryCount, 1)
+    } else {
+      assert.equal(fixture.calls.event, 1)
+    }
+  }
+})
+
 
 test("ordinary user input cannot resume a host before Core admission", async () => {
   const fixture = harness({ should_run: false, scheduler_hint: { action: "stop_until_explicit_resume" } })
