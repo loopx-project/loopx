@@ -494,6 +494,8 @@ function AgentConversations({
   );
   const matchedLaunch = initialLaunch && initialLaunch.agentId === agentId ? initialLaunch : null;
   const [selected, select] = useState<OriginalConversation | null>(() => initial ?? matchedLaunch?.session ?? null);
+  const selectedRef = useRef<OriginalConversation | null>(selected);
+  selectedRef.current = selected;
   const handedOff = useRef<OriginalConversation | null>(null);
   const [handoffPending, setHandoffPending] = useState(false);
   const [receipt, setReceipt] = useState<OriginalConversation>();
@@ -929,6 +931,7 @@ function AgentConversations({
   const executor = choice.launcher;
 
   function choose(row: OriginalConversation | null) {
+    selectedRef.current = row;
     actionGenRef.current += 1;
     actionControllerRef.current?.abort();
     actionControllerRef.current = null;
@@ -1389,19 +1392,20 @@ function AgentConversations({
         onNotesChange={access?.onNotesChange}
         imagesEnabled={view.imagesEnabled}
         steering={view.steering}
-        modelHandoff={{
+        modelHandoff={canManage && active && token && currentRoute?.executorId ? {
           running: Boolean(activeTurn),
           blocked: controlBusy || refreshError,
           onPending: setHandoffPending,
+          onConflict: () => manualRefreshRef.current?.(),
           onRead: row => {
+            if (selectedRef.current?.sessionId !== row.sessionId) return;
+            // Same-executor model/effort updates retain the live composer and capabilities
+            // without flashing the loading state or raising a cross-executor handoff receipt.
             handedOff.current = row;
-            setReceipt(row);
-            setView(prev => prev.kind === 'history' ? { ...prev, imagesEnabled: false, steering: undefined } : prev);
-            select(row);
             setObserved(row);
-            setControl(undefined);
+            select(row);
           },
-        }}
+        } : undefined}
         permissionControl={canManage && active && token && currentRoute?.requiredMode &&
           <ManagedPermissionShield key={currentRoute.sessionId} token={token} source={currentRoute}
             onPending={setHandoffPending} running={!!activeTurn}
