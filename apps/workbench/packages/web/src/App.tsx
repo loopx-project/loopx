@@ -140,7 +140,7 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, useManagedSidebar } from './loopx/use-managed-sidebar';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
@@ -1554,7 +1554,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [localRecord, setLocalRecord] = useState<string | null>(null);
   const ownerView = localView && authKind?.kind === 'permanent';
   const linkView = localView && authKind?.kind === 'link';
-  const originals = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
+  const { originals, managedSessions, observe } = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
     loopxStatus?.goals, listedThreads);
   const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
     ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
@@ -4305,6 +4305,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   );
 
   return (
+    <ObserveManagedActivity.Provider value={observe}>
     <ManagedHandoffOwner.Provider value={ownerView}>
     <GoalItemActions.Provider value={readerGoalId ? (joinAgent ? { discuss: openReaderChat } : goalItemActions(readerGoalId, readerGoalBoundThread))
       : goalItemActions(conversationGoalId, selected)}>
@@ -4407,7 +4408,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             pending: loopxRead.loading && !loopxStatus,
             failure: loopxRead.failure ? failureLabel(loopxRead.failure) : null,
             retry: loopxRead.reload,
-            selectedGoalId: readerGoalId, originals,
+            selectedGoalId: readerGoalId, originals, managedSessions,
             selectedOriginal: goalRequest?.section === 'conversations' ? goalRequest.original?.sessionId : undefined,
             openOriginal: original => openGoalDetailReader(original.goalId, 'conversations', { original }),
             openPage: openGoalsPage,
@@ -5926,5 +5927,6 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>
     </ManagedHandoffOwner.Provider>
+    </ObserveManagedActivity.Provider>
   );
 }

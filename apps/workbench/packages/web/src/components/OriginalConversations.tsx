@@ -1,5 +1,6 @@
 import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
+import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
 import { useContext, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
@@ -528,6 +529,13 @@ function AgentConversations({
     && initial && selected?.sessionId === initial.sessionId);
   const stoppedDirectory = goalStopped && !selected;
   const canInspect = canManage || Boolean(linked && initial && view.kind === 'history');
+  const observe = useContext(ObserveManagedActivity);
+  useEffect(() => {
+    if (!observe || !active || !canManage || !selected || view.kind !== 'history') return;
+    const { sessionId, goalId, agentId, instance } = selected;
+    observe({ sessionId, goalId, agentId, instance, activeTurnId: activeTurn?.turnId ?? null, continueGoal: control?.continueGoal });
+  }, [observe, active, canManage, selected, view.kind, activeTurn?.turnId, control?.continueGoal]);
+
   useLayoutEffect(() => {
     setLaunching(false);
     setControlBusyOp(null);
