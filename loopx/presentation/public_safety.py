@@ -4,11 +4,25 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
-from ..public_safe_text import (
-    PRESENTATION_LOCAL_PATH_PATTERNS as LOCAL_PATH_PATTERNS,
-    PRESENTATION_PUBLIC_BOUNDARY_PATTERNS as PUBLIC_BOUNDARY_PATTERNS,
-)
+_LAZY_PATTERN_EXPORTS = {
+    "LOCAL_PATH_PATTERNS": "PRESENTATION_LOCAL_PATH_PATTERNS",
+    "PUBLIC_BOUNDARY_PATTERNS": "PRESENTATION_PUBLIC_BOUNDARY_PATTERNS",
+}
 
+
+def __getattr__(name: str) -> Any:
+    target = _LAZY_PATTERN_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from .. import public_safe_text
+
+    value = getattr(public_safe_text, target)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_PATTERN_EXPORTS))
 
 PUBLIC_SAFE_BOUNDARY_FIELDS = (
     "raw_logs_recorded",
@@ -33,7 +47,10 @@ def redact_public_text(
     text = str(value or "").strip()
     for source, target in (replacements or {}).items():
         text = text.replace(source, target)
-    for pattern in LOCAL_PATH_PATTERNS:
+    local_path_patterns = globals().get("LOCAL_PATH_PATTERNS")
+    if local_path_patterns is None:
+        local_path_patterns = __getattr__("LOCAL_PATH_PATTERNS")
+    for pattern in local_path_patterns:
         text = pattern.sub("<local-path-redacted>", text)
     text = re.sub(r"\s+", " ", text)
     if len(text) > limit:
@@ -49,9 +66,12 @@ def scan_public_boundary_text(text: str) -> dict[str, object]:
     the static-site exporter and the session dash generator share it.
     """
 
+    public_boundary_patterns = globals().get("PUBLIC_BOUNDARY_PATTERNS")
+    if public_boundary_patterns is None:
+        public_boundary_patterns = __getattr__("PUBLIC_BOUNDARY_PATTERNS")
     warnings = [
         label
-        for label, pattern in PUBLIC_BOUNDARY_PATTERNS
+        for label, pattern in public_boundary_patterns
         if pattern.search(text)
     ]
     return {"ok": not warnings, "warnings": warnings}

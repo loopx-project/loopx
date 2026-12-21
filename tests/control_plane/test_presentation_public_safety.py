@@ -19,6 +19,38 @@ def test_presentation_path_rules_are_owned_by_public_safe_text() -> None:
     )
 
 
+def test_importing_presentation_public_safety_does_not_eagerly_compile_patterns() -> None:
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    script = (
+        "import json, sys\n"
+        "import loopx.presentation.public_safety as ps\n"
+        "pst = sys.modules.get('loopx.public_safe_text')\n"
+        "compiled = [k for k in ('PRESENTATION_LOCAL_PATH_PATTERNS', 'PRESENTATION_PUBLIC_BOUNDARY_PATTERNS') "
+        "if pst is not None and k in pst.__dict__]\n"
+        "print(json.dumps({'public_safe_text_loaded': pst is not None, 'compiled': compiled, "
+        "'boundary_ok': ps.public_safe_boundary()['raw_logs_recorded'] is False}))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", script],
+        env={**os.environ, "PYTHONPATH": str(repo_root), "PYTHONSAFEPATH": "1"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(completed.stdout)
+    assert payload == {
+        "public_safe_text_loaded": False,
+        "compiled": [],
+        "boundary_ok": True,
+    }
+
+
 @pytest.mark.parametrize(
     "path",
     [
