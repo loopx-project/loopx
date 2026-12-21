@@ -9,7 +9,7 @@ import {
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
+  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, planManagedAnswers, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectIdleMentionRetries, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
@@ -667,6 +667,20 @@ test("material recovery distinguishes pending work, partial evidence and verifie
     { receipt_kind: "reply", acknowledged: true },
     null,
   ]);
+});
+
+test("managed answers recover verified posts without repeating them", () => {
+  const rows: Parameters<typeof planManagedAnswers>[0]["rows"] = [
+    ["pending", false, false], ["pending", true, false], ["sent_verified", false, true],
+    ["sent_verified", true, true], ["sent_verified", false, false], [null, null, false],
+    ["readback_unavailable", false, false], ["pending", null, false],
+  ];
+  for (const hasAnswer of [false, true]) {
+    assert.deepEqual(planManagedAnswers({rows, hasAnswer}), [
+      hasAnswer ? "send" : "answer_empty", "already_processed", "delivered", "already_processed",
+      null, null, null, null,
+    ]);
+  }
 });
 
 test("an idle timeout needs an unanswered attempt, including during reaction cleanup", () => {

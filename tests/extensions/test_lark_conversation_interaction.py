@@ -1245,3 +1245,115 @@ def test_steer_running_inbox_passes_active_inbox_turn_to_admit(
     assert len(enqueued) == 1
     assert "om_follow_up_during_inbox_turn" in enqueued[0]["message"]
     assert any("已加入当前会话队列" in r["text"] for r in runner.sent_replies)
+
+
+@pytest.mark.parametrize("failure", ["exception", "rejected", "binding_write", "both", "corrupt", "review_off"])
+def test_managed_verified_answer_survives_incomplete_ack(tmp_path, monkeypatch, failure):
+    from loopx.extensions.lark import conversation_interaction as interaction
+
+    project = tmp_path / "project"
+    project.mkdir()
+    _, inbox, _, _ = _write_multi_route_collector(project)
+    if failure == "review_off":
+        config = json.loads(inbox.read_text())
+        config["material_review"] = {"enabled": False}
+        inbox.write_text(json.dumps(config))
+    mid = "om_recover_final"
+    ingest_lark_event_inbox(project=project, config_path=inbox, execute=True, events=[{
+        "schema_version": "lark_event_inbox_event_v0", "event_id": "evt_final",
+        "message_id": mid, "route_key": "group_a", "content": "Please check",
+    }])
+    runtime = tmp_path / "runtime"
+    controller = Mock(coordination_runtime_root=runtime)
+    session = dict(session_id="s", managed_agent_id="worker", goal_id="g",
+                   continue_goal=True, continuation_reply_routes=["group_a"])
+    turn = dict(turn_id="t", status="completed", response="Checked.")
+    controller.store.load_turn.return_value = turn
+    controller.store.load_session.return_value = session
+    binding = steering._record_managed_delivery_binding(
+        runtime_root=runtime, session_id="s", turn_id="t", goal_id="g", agent_id="worker",
+        kind="idle_mention", route="group_a", message_id=mid, client_ingress_id="ingress",
+        project=project, config_path=inbox,
+    )
+    runner = _FakeLarkRunner()
+
+    if failure == "both":
+        interaction.emit_processing_feedback(project=project, config_path=inbox, message_id=mid, runner=runner)
+        assert any("OnIt" in r["reaction_id"] for r in runner.active_reactions[mid])
+
+    def unavailable(*args, **kwargs):
+        raise OSError("temporary local write failure")
+
+    def recover():
+        return steering.reconcile_pending_managed_inbox_deliveries(controller, session=session, runner=runner)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(interaction, "acknowledge_lark_event_inbox",
+                      (lambda **kwargs: {"ok": False}) if failure == "rejected" else unavailable)
+        if failure == "binding_write":
+            patch.setattr(steering, "write_private_json_atomic", unavailable)
+        runner.fail_onit_delete = failure == "both"
+        first = recover()
+    assert len(runner.sent_replies) == 1
+    assert not is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+    if failure == "both":
+        assert first[0]["reaction_cleanup_verified"] is False
+    if failure == "corrupt":
+        cfg = steering.load_lark_event_inbox_config(project=project, config_path=inbox)
+        ledger = cfg["inbox_path"] / "replies/receipts.json"
+        original = ledger.read_bytes()
+        ledger.write_text("{")
+        recover()
+        assert not is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+        assert len(runner.sent_replies) == 1
+        ledger.write_bytes(original)
+    runner.fail_onit_delete = False
+    if failure == "review_off":
+        turn["response"] = "Different answer"
+        recover()
+        assert len(runner.sent_replies) == 1
+        assert not is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+        turn["response"] = "Checked."
+    recover()
+    assert len(runner.sent_replies) == 1
+    assert is_lark_event_inbox_processed(project=project, config_path=inbox, message_id=mid)
+    assert first[0]["delivered"] is True
+    assert first[0]["status"] == ("pending" if failure == "review_off" else "cleanup_pending")
+    if failure == "review_off":
+        cfg = steering.load_lark_event_inbox_config(project=project, config_path=inbox)
+        assert not (cfg["inbox_path"] / "replies/receipts.json").exists()
+    entry = json.loads(binding.read_text())["entries"][0]
+    assert entry["source_acknowledged"] is True and entry["reaction_cleanup_verified"] is True
+    assert recover() == []
+
+
+def test_managed_answer_rechecks_ack_after_preview(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    _, inbox, _, _ = _write_multi_route_collector(project)
+    mid = "om_preview_race"
+    ingest_lark_event_inbox(project=project, config_path=inbox, execute=True, events=[{
+        "schema_version": "lark_event_inbox_event_v0", "event_id": "evt_preview",
+        "message_id": mid, "route_key": "group_a", "content": "Please check",
+    }])
+    runtime = tmp_path / "runtime"
+    steering._record_managed_delivery_binding(
+        runtime_root=runtime, session_id="s", turn_id="t", goal_id="g", agent_id="worker",
+        kind="idle_mention", route="group_a", message_id=mid, client_ingress_id="ingress",
+        project=project, config_path=inbox,
+    )
+    runner = _FakeLarkRunner()
+
+    def settle_during_preview(args, **kwargs):
+        result = runner(args, **kwargs)
+        if "--dry-run" in args:
+            acknowledge_lark_event_inbox(project=project, config_path=inbox, message_ids=[mid], execute=True)
+        return result
+
+    kwargs = dict(controller=Mock(coordination_runtime_root=runtime),
+                  session=dict(session_id="s", continue_goal=True, continuation_reply_routes=["group_a"]),
+                  turn=dict(turn_id="t"), response="Checked.", runner=settle_during_preview)
+    first = steering.finalize_managed_inbox_mention_turn(**kwargs)
+    assert first[0]["delivered"] is False
+    assert steering.finalize_managed_inbox_mention_turn(**kwargs)[0]["status"] == "already_processed"
+    assert runner.sent_replies == []

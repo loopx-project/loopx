@@ -225,10 +225,14 @@ def _session_binding_prefix(session_id: str) -> str:
     return hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:24]
 
 
-def _delivery_binding_path(runtime_root: Path, session_id: str, turn_id: str) -> Path:
+def _delivery_binding_name(session_id: str, turn_id: str) -> str:
     session_prefix = _session_binding_prefix(session_id)
     turn_digest = hashlib.sha256(f"{session_id}\0{turn_id}".encode("utf-8")).hexdigest()[:32]
-    return _delivery_bindings_dir(runtime_root) / f"{session_prefix}__{turn_digest}.json"
+    return f"{session_prefix}__{turn_digest}.json"
+
+
+def _delivery_binding_path(runtime_root: Path, session_id: str, turn_id: str) -> Path:
+    return _delivery_bindings_dir(runtime_root) / _delivery_binding_name(session_id, turn_id)
 
 
 def _delivery_binding_lock_path(path: Path) -> Path:
@@ -236,13 +240,18 @@ def _delivery_binding_lock_path(path: Path) -> Path:
 
 
 def _load_delivery_binding(path: Path) -> dict[str, Any] | None:
-    if not path.is_file():
+    if path.is_symlink() or not path.is_file():
         return None
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(payload, dict) or payload.get("schema_version") != _DELIVERY_BINDING_SCHEMA_VERSION:
+        return None
+    sid, tid = payload.get("session_id"), payload.get("turn_id")
+    if not isinstance(sid, str) or not isinstance(tid, str) or not sid or not tid:
+        return None
+    if path.name != _delivery_binding_name(sid, tid):
         return None
     entries = payload.get("entries")
     if not isinstance(entries, list):
@@ -256,6 +265,9 @@ def _load_delivery_binding(path: Path) -> dict[str, Any] | None:
             or not row["message_id"].strip()
             or not isinstance(row.get("status"), str)
             or not row["status"].strip()
+            or (row["status"] == "cleanup_pending" and row.get("settled_status") not in (
+                "delivered", "already_processed", "failed_cleaned", "answer_empty",
+            ))
         ):
             return None
     return payload
@@ -519,13 +531,17 @@ def _ack_if_verified_reply_exists(
         )
     except (OSError, ValueError, TypeError):
         return False
-    if receipt.get("ok") is True:
-        try:
-            consume_dynamic_joined_inbox_ack_pending(inbox_cfg, source_message_ids=[message_id])
-        except (OSError, ValueError, TypeError):
-            pass
-        return True
-    return False
+    if receipt.get("ok") is not True:
+        return False
+    _clear_pending_grant(inbox_cfg, message_id)
+    return True
+
+
+def _clear_pending_grant(config: Mapping[str, Any], message_id: str) -> None:
+    try:
+        consume_dynamic_joined_inbox_ack_pending(config, source_message_ids=[message_id])
+    except (OSError, ValueError, TypeError):
+        pass  # The ACK is durable even when policy cleanup is unavailable.
 
 
 def _reconcile_existing_ingress_if_settled(
@@ -1165,42 +1181,27 @@ def _retry_cleanup_pending_entry(
     message_id = str(entry.get("message_id") or "")
     project = Path(str(entry.get("project") or ""))
     config_path = Path(str(entry.get("config_path") or ""))
-    settled_status = str(entry.get("settled_status") or "failed_cleaned")
-    cleanup = finalize_feedback(
-        project=project,
-        config_path=config_path,
-        message_id=message_id,
-        runner=runner,
-        fail_open=True,
-    )
-    if _reaction_cleanup_verified(cleanup):
-        entry["status"] = settled_status
-        entry["reaction_cleanup_verified"] = True
-        return (
-            True,
-            {
-                "route": route,
-                "message_id": message_id,
-                "status": settled_status,
-                "delivered": False,
-                "reaction_cleanup_verified": True,
-                "cleanup": cleanup,
-            },
+    settled_status = entry["settled_status"]
+    before = dict(entry)
+    if settled_status == "delivered" and entry.get("source_acknowledged") is not True:
+        entry["source_acknowledged"] = _ack_if_verified_reply_exists(
+            project=project, config_path=config_path, message_id=message_id,
         )
-    entry["status"] = "cleanup_pending"
-    entry["settled_status"] = settled_status
-    entry["reaction_cleanup_verified"] = False
-    return (
-        False,
-        {
-            "route": route,
-            "message_id": message_id,
-            "status": "cleanup_pending",
-            "delivered": False,
-            "reaction_cleanup_verified": False,
-            "cleanup": cleanup,
-        },
-    )
+    # A verified reaction cleanup is independent of an outstanding ACK.
+    cleanup = None
+    cleaned = entry.get("reaction_cleanup_verified") is True
+    if not cleaned:
+        cleanup = finalize_feedback(
+            project=project, config_path=config_path, message_id=message_id, runner=runner, fail_open=True,
+        )
+        cleaned = _reaction_cleanup_verified(cleanup)
+    entry["reaction_cleanup_verified"] = cleaned
+    if cleaned and (settled_status != "delivered" or entry.get("source_acknowledged") is True):
+        entry["status"] = settled_status
+    return entry != before, {
+        "route": route, "message_id": message_id, "status": entry["status"],
+        "delivered": False, "reaction_cleanup_verified": cleaned, "cleanup": cleanup,
+    }
 
 
 def _reconcile_cleanup_pending_binding(
@@ -1228,9 +1229,8 @@ def _reconcile_cleanup_pending_binding(
                 continue
             if not str(entry.get("message_id") or ""):
                 continue
-            cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
-            if cleaned:
-                mutated = True
+            changed, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+            mutated |= changed
             results.append(outcome)
         if mutated:
             try:
@@ -1307,6 +1307,46 @@ def _capture_delivered_mentions(
             )
 
 
+def _pending_answer_plans(
+    entries: Sequence[dict[str, Any]], authorized_routes: set[str], *, has_answer: bool,
+) -> dict[int, tuple[str, Mapping[str, Any], Mapping[str, Any]]]:
+    """Read each shared ledger once for selection. Keep paths and identities local."""
+    plans = {}
+    for start in range(0, len(entries), 512):
+        reads = InboxReceiptRead()
+        candidates, facts = [], []
+        for index, entry in enumerate(entries[start:start + 512], start):
+            if entry["status"] != "pending" or not is_route_authorized_by_session(entry["route"], authorized_routes):
+                continue
+            try:
+                config = load_lark_event_inbox_config(project=entry["project"], config_path=entry["config_path"])
+                if config["reply"].get("enabled") is not True:
+                    continue
+                proof = read_verified_reply_receipt(config, entry["message_id"], _page=reads)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            candidates.append((index, config, proof))
+            facts.append((
+                proof.get("status") if proof.get("ok") is True else None,
+                proof.get("acknowledged"),
+                (proof.get("receipt") or {}).get("receipt_purpose") == REPLY_RECEIPT_PURPOSE_FINAL_ANSWER,
+            ))
+        if not facts:
+            continue
+        actions = invoke_ts_module_export(
+            "packages/loopx-lark/src/inbox-page.ts", "planManagedAnswers", {"rows": facts, "hasAnswer": has_answer},
+        )
+        if not isinstance(actions, list) or len(actions) != len(facts) or any(
+            action not in (None, "send", "answer_empty", "already_processed", "delivered") for action in actions
+        ):
+            raise ValueError("invalid managed answer plan")
+        reads.check_unchanged()
+        for (index, config, proof), action in zip(candidates, actions, strict=True):
+            if action is not None:
+                plans[index] = (action, config, proof)
+    return plans
+
+
 def finalize_managed_inbox_mention_turn(
     controller: Any,
     *,
@@ -1346,97 +1386,65 @@ def finalize_managed_inbox_mention_turn(
         mutated = False
         answer_text = _extract_turn_response_markdown(response)
         mentions: list[tuple[Path, str]] = []
-        for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            entry_status = entry.get("status")
-            if entry_status == "cleanup_pending":
-                if not str(entry.get("message_id") or ""):
-                    continue
-                cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
-                if cleaned:
-                    mutated = True
+        plans = _pending_answer_plans(entries, authorized_routes, has_answer=bool(answer_text))
+        for index, entry in enumerate(entries):
+            if entry["status"] == "cleanup_pending":
+                changed, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+                mutated |= changed
                 results.append(outcome)
                 continue
-            if entry_status != "pending":
+            if index not in plans:
                 continue
-            route = str(entry.get("route") or "")
-            message_id = str(entry.get("message_id") or "")
-            if not route or not is_route_authorized_by_session(route, authorized_routes) or not message_id:
+            action, config, proof = plans[index]
+            route, message_id = entry["route"], entry["message_id"]
+            # An earlier entry in the same batch could already have settled this source.
+            fresh = InboxReceiptRead()
+            if read_verified_reply_receipt(config, message_id, _page=fresh) != proof:
                 continue
-            project = Path(str(entry.get("project") or ""))
-            config_path = Path(str(entry.get("config_path") or ""))
-            try:
-                config = load_lark_event_inbox_config(project=project, config_path=config_path)
-            except (OSError, ValueError):
-                continue
-            reply_cfg = config.get("reply")
-            if not isinstance(reply_cfg, Mapping) or reply_cfg.get("enabled") is not True:
-                continue
-            if is_lark_event_inbox_processed(
-                project=project,
-                config_path=config_path,
-                message_id=message_id,
-            ):
-                cleanup = finalize_feedback(
-                    project=project,
-                    config_path=config_path,
-                    message_id=message_id,
-                    runner=runner,
-                    fail_open=True,
-                )
-                cleanup_ok = _reaction_cleanup_verified(cleanup)
-                entry["source_acknowledged"] = True
-                entry["reaction_cleanup_verified"] = cleanup_ok
-                if cleanup_ok:
-                    entry["status"] = "already_processed"
-                else:
-                    entry["status"] = "cleanup_pending"
-                    entry["settled_status"] = "already_processed"
+            if action != "send":
+                entry.update(status="cleanup_pending", settled_status=action)
+                if action == "already_processed":
+                    entry["source_acknowledged"] = True
+                    _clear_pending_grant(config, message_id)
+                _, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
                 mutated = True
-                results.append(
-                    {
-                        "route": route,
-                        "message_id": message_id,
-                        "status": entry["status"],
-                        "delivered": False,
-                        "reaction_cleanup_verified": cleanup_ok,
-                        "cleanup": cleanup,
-                    }
-                )
+                results.append(outcome)
                 continue
-            if not answer_text:
-                cleanup = finalize_feedback(
-                    project=project,
-                    config_path=config_path,
-                    message_id=message_id,
-                    runner=runner,
-                    fail_open=True,
-                )
-                cleanup_ok = _reaction_cleanup_verified(cleanup)
-                entry["reaction_cleanup_verified"] = cleanup_ok
-                if cleanup_ok:
-                    entry["status"] = "answer_empty"
-                else:
-                    entry["status"] = "cleanup_pending"
-                    entry["settled_status"] = "answer_empty"
-                mutated = True
-                results.append(
-                    {
-                        "route": route,
-                        "message_id": message_id,
-                        "status": entry["status"],
-                        "delivered": False,
-                        "reaction_cleanup_verified": cleanup_ok,
-                        "cleanup": cleanup,
-                    }
-                )
+            project, config_path = Path(entry["project"]), Path(entry["config_path"])
+
+            # Routes without a material ledger can still verify a prior post
+            # through the provider's existing attempt contract. Never enable
+            # material review or store answer text just to recover their ACK.
+            needs_attempt = not material_review_event_receipt_enabled(config)
+            attempt = entry.get("delivery_attempt")
+            if "delivery_attempt" in entry and not isinstance(attempt, Mapping):
                 continue
+
+            def record_attempt(value: Mapping[str, Any], row=entry) -> None:
+                if not value and "delivery_attempt" in row:
+                    return
+                row["delivery_attempt"] = dict(value)
+                try:
+                    write_private_json_atomic(path, binding)
+                except OSError:
+                    if not value:
+                        row.pop("delivery_attempt", None)
+                    raise
+
+            def before_send(_intent: str, snapshot=fresh, record=record_attempt, required=needs_attempt) -> dict[str, bool]:
+                snapshot.check_unchanged()
+                if required:
+                    record({})  # Without a provider locator, recovery must hold.
+                return {"continue_delivery": True}
+
             delivery = deliver_lark_markdown_reply(
                 project=project,
                 config_path=config_path,
                 message_id=message_id,
                 text=answer_text,
+                before_send=before_send,
+                prior_attempt=attempt,
+                delivery_attempt_recorder=record_attempt if needs_attempt else None,
                 finalize_reactions=True,
                 acknowledge=True,
                 delivery_id=f"managed-answer:{entry.get('client_ingress_id') or message_id}",
@@ -1446,22 +1454,24 @@ def finalize_managed_inbox_mention_turn(
             reply_verified = bool(delivery.get("reply_verified") is True)
             if reply_verified and isinstance(config.get("inbox_path"), Path):
                 mentions.append((config["inbox_path"], message_id))
-            cleanup_ok = bool(
-                delivery.get("ok") is True
-                and delivery.get("reaction_cleanup_verified", True) is True
-            )
-            if reply_verified and cleanup_ok:
-                entry["status"] = "delivered"
-                entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
-                entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
-                entry["reaction_cleanup_verified"] = True
-                mutated = True
-            elif reply_verified:
-                entry["status"] = "cleanup_pending"
-                entry["settled_status"] = "delivered"
-                entry["delivered_at"] = datetime.now(timezone.utc).isoformat()
-                entry["source_acknowledged"] = bool(delivery.get("source_acknowledged"))
-                entry["reaction_cleanup_verified"] = False
+            cleanup_ok = delivery.get("reaction_cleanup_verified") is True
+            if not reply_verified and delivery.get("external_write_performed") is False and not entry.get("delivery_attempt"):
+                if entry.pop("delivery_attempt", None) is not None:
+                    mutated = True
+            if reply_verified:
+                acknowledged = delivery.get("source_acknowledged") is True
+                if acknowledged:
+                    _clear_pending_grant(config, message_id)
+                entry.update(
+                    delivered_at=datetime.now(timezone.utc).isoformat(),
+                    source_acknowledged=acknowledged, reaction_cleanup_verified=cleanup_ok,
+                )
+                if acknowledged:
+                    entry.pop("delivery_attempt", None)
+                if acknowledged and cleanup_ok:
+                    entry["status"] = "delivered"
+                elif acknowledged or "delivery_attempt" not in entry:
+                    entry.update(status="cleanup_pending", settled_status="delivered")
                 mutated = True
             results.append(
                 {
@@ -1522,9 +1532,8 @@ def cleanup_failed_managed_inbox_mention_turn(
             if entry_status == "cleanup_pending":
                 if not str(entry.get("message_id") or ""):
                     continue
-                cleaned, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
-                if cleaned:
-                    mutated = True
+                changed, outcome = _retry_cleanup_pending_entry(entry, runner=runner)
+                mutated |= changed
                 results.append(outcome)
                 continue
             if entry_status != "pending":
