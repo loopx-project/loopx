@@ -16,16 +16,13 @@ from ...capabilities.native_chat.steward_triage import (
 )
 from ...chat.store import RESUMABLE_SESSION_STATES, _atomic_write_json, _read_json
 from ...file_lock import exclusive_file_lock
-from .card_callback import callback_timestamp, read_callback_card_content
+from .card_callback import callback_timestamp, verify_callback_card
 from .conversation_identity import identity_ref
 from .goal_channel_transport import call, find_first_string, json_payload, lark_args
 from .identity_shapes import LARK_MESSAGE_ID_PATTERN, require_card_callback_identity
-from .presentation.message_card import build_lark_markdown_reply_card
-from .presentation.triage_card import (
-    FOCUS_TITLES,
+from .ts_bridge import (
+    build_lark_markdown_reply_card,
     build_steward_triage_card,
-    build_steward_triage_menu,
-    build_steward_triage_projects,
     steward_triage_without_buttons,
 )
 from .private_ingress import private_source_text
@@ -151,70 +148,16 @@ def _buttons(card: Mapping[str, Any]) -> list[Mapping[str, Any]]:
             if element.get("tag") == "action" for button in element["actions"]]
 
 
-def _card_element_matches(observed: object, expected: Mapping[str, Any]) -> bool:
-    if observed == expected:
-        return True
-    if expected.get("tag") == "action":
-        if not isinstance(observed, Mapping) or set(observed) != {"tag", "actions"} or observed["tag"] != "action":
-            return False
-        actual, original = observed["actions"], expected.get("actions")
-        if not isinstance(actual, list) or not isinstance(original, list) or len(actual) != len(original):
-            return False
-        identifiers = []
-        for button, source in zip(actual, original):
-            if (not isinstance(button, Mapping)
-                    or set(button) != {"tag", "text", "type", "custom_action_id", "behaviors"}
-                    or set(source) != {"tag", "text", "type", "value"}
-                    or source.get("tag") != "button" or button["tag"] != "button"
-                    or button["type"] != source["type"]
-                    or button["text"] not in (source["text"], {**source["text"], "i18n": {}})
-                    or button["behaviors"] != [{"type": "callback"}]):
-                return False
-            identifier = button["custom_action_id"]
-            if not isinstance(identifier, str) or not identifier or len(identifier) > 200:
-                return False
-            identifiers.append(identifier)
-        return len(set(identifiers)) == len(identifiers)
-    text = expected.get("text")
-    if expected.get("tag") != "div" or not isinstance(text, Mapping) or text.get("tag") != "plain_text":
-        return False
-    return observed == {**expected, "text": {**text, "tag": "lark_md"}}
-
-
 def _read_exact_card(
     transport: LarkPrivateConversations, record: dict[str, Any], selected: dict[str, Any],
 ) -> bool:
     stamp = record["triage"]
-    observed = read_callback_card_content(
+    return verify_callback_card(
+        expected=stamp["card"], steward=True,
         runner=transport.runner, cli_bin=transport.cli_bin, profile=record["profile"],
         message_id=stamp["message_id"], chat_id=record["event"]["chat_id"],
         app_id=selected["observation"]["bot_app_id"],
-    )
-    try:
-        payload = json.loads(observed) if isinstance(observed, str) else observed
-    except ValueError:
-        return False
-    if not isinstance(payload, Mapping) or set(payload) - {"header", "elements", "config"}:
-        return False
-    config = payload.get("config", {})
-    if not isinstance(config, Mapping) or config.get("enable_forward", False) is not False:
-        return False
-    expected = stamp["card"]
-    # The provider can elide callback values, add empty i18n maps and rewrite
-    # plain text div tags. This readback checks the exact App, message, chat
-    # and visible controls. It cannot attest omitted parameters: capture_callback
-    # independently matches the complete authenticated value to the outbound
-    # record and revalidates the current binding and permitted Goal scope.
-    header = expected["header"]
-    observed_header = payload.get("header")
-    if observed_header not in (header, {**header, "title": {**header["title"], "i18n": {}}}):
-        return False
-    elements = payload.get("elements")
-    return (
-        isinstance(elements, list) and len(elements) == len(expected["elements"])
-        and all(_card_element_matches(actual, original)
-                for actual, original in zip(elements, expected["elements"]))
-    )
+    ) is True
 
 
 def capture_callback(
@@ -282,41 +225,27 @@ def _render(
     transport: LarkPrivateConversations, record: dict[str, Any], selected: dict[str, Any],
 ) -> dict[str, Any]:
     action = record["triage"]["action"]
-
-    def button(operation: str, **params: str) -> dict[str, str]:
-        return {"schema_version": TRIAGE_CARD_ACTION, "request": record["request_ref"],
-                "operation": operation, **params}
-
     operation = action["operation"]
-    if operation == "menu":
-        return build_steward_triage_menu(button)
-    if operation == "invalid":
-        card = build_steward_triage_menu(button)
-        card["elements"].insert(0, {"tag": "div", "text": {
-            "tag": "plain_text", "content": "无法识别项目参数。",
-        }})
-        return card
-    goals = tuple(action.get("goals", action.get("goal", "")).split())
-    focus = action.get("focus")
-    if focus not in FOCUS_TITLES:
-        raise ValueError("unsupported query focus")
-    if operation == "projects":
-        offset = int(action.get("offset", "0"))
-        available = sorted(selected["context"]["goal_ids"])
-        if offset >= len(available):
-            offset = 0
-        return build_steward_triage_projects(
-            button, available, focus=focus, offset=offset, selected_goal=action.get("goal", ""),
+    focus = action.get("focus", "")
+    goal = action.get("goal", "")
+    projection = None
+    projects = []
+    if operation == "query":
+        goals = tuple(action.get("goals", goal).split())
+        controller = transport.core.controller
+        projection = project_steward_triage(
+            StewardFastPathIntent("triage", focus, goals), selected, registry_path=controller.registry_path,
+            runtime_root_arg=str(controller.coordination_runtime_root),
         )
-    if operation != "query":
+        goal = goals[0] if len(goals) == 1 else "" if not goals else None
+    elif operation == "projects":
+        projects = sorted(selected["context"]["goal_ids"])
+    elif operation not in ("menu", "invalid"):
         raise ValueError("unsupported query operation")
-    controller = transport.core.controller
-    projection = project_steward_triage(
-        StewardFastPathIntent("triage", focus, goals), selected, registry_path=controller.registry_path,
-        runtime_root_arg=str(controller.coordination_runtime_root),
-    )
     return build_steward_triage_card(
-        projection, value=button, navigation_goal=goals[0] if len(goals) == 1 else "" if not goals else None,
+        projection, operation=operation, focus=focus, goal=goal, projects=projects,
+        offset=action.get("offset", "0"),
+        callback={"schema_version": TRIAGE_CARD_ACTION, "request": record["request_ref"]},
     )
 
 

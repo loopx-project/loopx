@@ -15,6 +15,7 @@ from pathlib import Path
 from runpy import run_path
 
 REPOSITORY = Path(__file__).resolve().parents[2]
+LARK_TS_SOURCE = Path("packages/loopx-lark/src")
 CORE_METER_WORKER = Path("loopx/control_plane/measure-worker.cjs")
 CORE_METER_ASSETS = Path("loopx/control_plane/meter_assets")
 CORE_ZCODE_IMAGES = "loopx/hosts/zcode_goal_mode/images/*.png"
@@ -191,7 +192,9 @@ def _cli_compat_source(path: Path) -> bool:
 
 def prepare_core_source(output: Path, *, repository: Path = REPOSITORY) -> Path:
     repository = repository.resolve()
-    sources = _tracked_loopx_sources(repository)
+    sources = _tracked_loopx_sources(repository, (LARK_TS_SOURCE / "*.ts").as_posix())
+    if LARK_TS_SOURCE / "index.ts" not in sources:
+        raise ValueError("missing shared @loopx/lark sources")
     optional = set().union(*_optional_capability_sources(sources).values())
     sources = [path for path in sources if (
                    path.suffix in SOURCE_SUFFIXES
@@ -244,7 +247,8 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
         source = repository / relative
         if source.is_symlink() or not source.resolve().is_relative_to(repository):
             raise ValueError("distribution source must stay inside the checkout")
-        target = output / relative
+        # Resolve @loopx/lark under the same package root as the full wheel.
+        target = output / "loopx" / relative if relative.is_relative_to(LARK_TS_SOURCE) else output / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)
     package = repository / "packages" / distribution
@@ -266,9 +270,9 @@ def _stage_source(output: Path, repository: Path, distribution: str, sources: li
     return output
 
 
-def _tracked_loopx_sources(repository: Path) -> list[Path]:
+def _tracked_loopx_sources(repository: Path, *extra: str) -> list[Path]:
     names = subprocess.check_output(
-        ["git", "ls-files", "--cached", "-z", "--", "loopx"], cwd=repository,
+        ["git", "ls-files", "--cached", "-z", "--", "loopx", *extra], cwd=repository,
     ).split(b"\0")
     return [Path(name.decode("utf-8")) for name in names if name]
 

@@ -11,11 +11,11 @@ from copy import deepcopy
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 from typing import Any, cast
 
+from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.execution_prompt_rules import (
-    CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
+    ADMITTED_TASK_SCOPE_RULE,
     GOAL_ACCEPTANCE_READ_RULE as GOAL_ACCEPTANCE_READ_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE as HOST_RESULT_VISION_DELTA_GUIDANCE,
     OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE as OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
@@ -496,6 +496,10 @@ def render_prompt(
         else authority.get("retry_remediation")
     )
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
+    execution_rules = (
+        "Respect workspace_guard, explicit approval requirements and stop conditions. "
+        f"{TURN_EXECUTION_BOUNDARY_RULE}{ADMITTED_TASK_SCOPE_RULE}"
+    )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -525,10 +529,7 @@ def render_prompt(
             "interaction_contract.agent_channel.work_context and remaining required_reads "
             "before primary_action; do not repeat fulfilled reads. Read only missing details "
             "by their specific pointers. Perform work only "
-            "when its contract allows it. Obey every supplied write scope, workspace "
-            "restriction, approval boundary and stop condition. Checkpointed approval "
-            "covers only active_write_scope; other approval gates remain.\n"
-            f"{TURN_EXECUTION_BOUNDARY_RULE}\n"
+            f"when its contract allows it. {execution_rules}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
             f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
@@ -594,14 +595,8 @@ def render_prompt(
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
         "primary_action only after reading work_context and any remaining required_reads. "
-        "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
-        "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
-        "Checkpointed approval covers only its active_write_scope; other approval gates remain. "
-        "Do not infer authority from other prose. "
-        "User notification policy does not grant or cancel execution authority. "
-        "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
-        "when present; alternatives and capability intents do not override admission or scope. "
-        "Obey execution_policy and task_orchestration_contract when supplied. "
+        "Do not repeat reads already fulfilled in work_context. "
+        f"Do not infer authority from other prose. {execution_rules} "
         "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
         f"{WORKFLOW_SKILLS_ROUTING_RULE} "
@@ -913,6 +908,22 @@ def append_bounded_ellipsis(text: str, limit: int) -> str:
     return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
 
 
+def redact_turn_detail(raw: object) -> str:
+    """Remove private fragments before the caller applies its own size budget."""
+    import re
+
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, find_public_safe_local_path
+
+    text = str(raw or "").strip()
+    # A path detector or an earlier Chat display mask may match only a
+    # prefix. Omit that item before splitting, preserving adjacent checks.
+    if find_public_safe_local_path(text) or "[local-path]" in text or re.search(r"\bfile:/(?!/)", text, re.I):
+        return "<local-path-redacted>"
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return text
+
+
 def _prepare_public_safe_evidence_chunks(
     raw: object, *, field: str, max_items: int, max_item_chars: int,
 ) -> tuple[list[str], list[str]] | None:
@@ -923,6 +934,10 @@ def _prepare_public_safe_evidence_chunks(
     normalized_items: list[str] = []
     for idx, item in enumerate(raw):
         cleaned = " ".join(cast(str, item).split()).strip()
+        if field == "validation_evidence":
+            # Redact before splitting so a private fragment cannot straddle
+            # chunks or cause the rest of the checks to lose their capture.
+            cleaned = redact_turn_detail(cleaned)
         try:
             validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
         except ValueError:
@@ -947,7 +962,7 @@ def _bound_evidence_chunks(
     if len(chunks) <= max_items and sum(len(c) for c in chunks[:max_items]) <= max_total_chars:
         return list(chunks)
     candidates = chunks[:max_items]
-    if recovery_sha256 and re.fullmatch(r"[a-f0-9]{64}", recovery_sha256):
+    if recovery_sha256 and BARE_SHA256_PATTERN.fullmatch(recovery_sha256):
         suffix = f"... (sha256:{recovery_sha256})"
         if len(suffix) < min(max_item_chars, max_total_chars):
             text_budget, tail_cap, bounded_d, used = max_total_chars - len(suffix), max_item_chars - len(suffix), [], 0
@@ -1025,7 +1040,7 @@ def normalize_turn_evidence_candidate(
         digest = capture_context_recovery(
             {"turn_key": turn_key, "evidence": overflow_fields}, runtime_root=runtime_root, index_and_select=False,
         ).get("sha256")
-        if isinstance(digest, str) and re.fullmatch(r"[a-f0-9]{64}", digest):
+        if isinstance(digest, str) and BARE_SHA256_PATTERN.fullmatch(digest):
             recovery_sha256 = digest
     for field, (_, chunks) in prepared_by_field.items():
         normalized[field] = _bound_evidence_chunks(

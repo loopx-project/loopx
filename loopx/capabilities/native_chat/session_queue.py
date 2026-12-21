@@ -1,7 +1,7 @@
 """The existing same-Session FIFO, preparation and recovery consumer."""
 from collections import deque
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager, nullcontext
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 import logging
 import math
@@ -597,7 +597,11 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                 existing.wait(timeout=0.25)
                 continue
             try:
-                with _acquire_steward_lane_slot(
+                local_turn: AbstractContextManager[None] = nullcontext()
+                if turn.get("origin") == "web" and current.get("steward_context"):
+                    from .conversation_binding_delivery import web_steward_turn
+                    local_turn = web_steward_turn(controller.store, session_id, turn_id)
+                with local_turn, _acquire_steward_lane_slot(
                     controller,
                     current,
                     turn,
@@ -641,6 +645,7 @@ def _drain_session_queue_events(controller: Any, *, session_id: str, work_dir: P
                         turn_id=turn_id,
                         message=str(turn.get("message") or ""),
                         attachments=turn.get("attachments") or [],
+                        loopx_execution=turn.get("loopx_execution") is True,
                         adapter=adapter,
                         done_event=done_event,
                     )

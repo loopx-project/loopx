@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "loopx"
-version = "2.4.3"
+version = "2.4.4"
 description = "Open, local-first stateful control plane for long-running AI coding agents across Codex, Claude Code, Gemini, DeepSeek, and custom runtimes (requires Node.js 24.21.0+)."
 readme = "README.md"
 requires-python = ">=3.11"

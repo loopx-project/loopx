@@ -103,35 +103,45 @@ def reconcile_steward_executor_flow(
     binding_id = str(row["binding_id"])
     endpoint = str(defaults["executor_endpoint"])
     channel_prefix = f"manager.external.native.{binding_id}."
-    all_open = [
-        session
-        for session in store.list_sessions()
-        if str(session.get("channel_id") or "").startswith(channel_prefix)
-        and session.get("status") != "closed"
-    ]
-    candidates: list[BindingPayload] = []
-    for candidate in all_open:
-        steward_context = candidate.get("steward_context")
-        if not (isinstance(steward_context, Mapping) and steward_context.get("topic_ref")):
-            candidates.append(candidate)
-    if (
-        len(candidates) != 1
-        or candidates[0].get("agent_id") != endpoint
-        or candidates[0].get("status") != "ready"
-        or any(
-            open_session.get("status") != "ready"
-            or open_session.get("active_turn_id") is not None
-            for open_session in all_open
-        )
-    ):
-        return  # Defaults alone do not retarget an existing session.
+
+    def unreadable(_path: Path, error: Exception) -> None:
+        raise ValueError("incomplete steward session inventory") from error
+
+    def inventory() -> tuple[str, list[BindingPayload]] | None:
+        # Public session summaries omit the saved topic identity. Read the
+        # binding's private metadata without projecting every transcript.
+        roots: list[str] = []
+        topics: list[BindingPayload] = []
+        for path, item in store.iter_session_metadata(on_error=unreadable):
+            context = item.get("steward_context")
+            belongs = isinstance(context, Mapping) and context.get("binding_id") == binding_id
+            if item.get("status") == "closed" or not (
+                belongs or str(item.get("channel_id") or "").startswith(channel_prefix)
+            ):
+                continue
+            sid = str(item["session_id"])
+            if path.parent.name != sid or not belongs or not isinstance(context, Mapping):
+                return None
+            if "topic_ref" not in context:
+                roots.append(sid)
+                continue
+            if store.queued_turns(sid, strict=True, include_reserved=True):
+                return None
+            topics.append({**session_observation(item), "active_turn_id": item.get("active_turn_id")})
+        if len(roots) != 1:
+            return None
+        return roots[0], sorted(topics, key=lambda topic: str(topic["session_id"]))
+
     observation = observe_fn(str(row["transport_ref"]))
-    candidate_session_id = str(candidates[0]["session_id"])
     with lock_fn(bindings_path, operation="reconcile_steward_executor"):
         current = read_fn()
         if row not in current["bindings"] or steward_machine_defaults(controller) != defaults:
             return
-        session = store.load_session(candidate_session_id)
+        snapshot = inventory()
+        if snapshot is None:
+            return
+        root_id, topics = snapshot
+        session = store.load_session(root_id)
         saved = session.get("steward_context") if session is not None else None
         stored = session.get("manager_executor_allocation") if session is not None else None
         if (
@@ -190,6 +200,7 @@ def reconcile_steward_executor_flow(
                 "available_goal_ids": goal_scope_ids_fn(row),
                 "machine_defaults": dict(defaults),
                 "session": expected,
+                "topics": topics,
                 "queue_empty": True,
             },
         )
@@ -208,6 +219,7 @@ def reconcile_steward_executor_flow(
             not fresh
             or any(fresh.get(key) != value for key, value in expected.items())
             or store.queued_turns(str(session["session_id"]), strict=True, include_reserved=True)
+            or inventory() != snapshot
             or steward_machine_defaults(controller) != defaults
         ):
             return

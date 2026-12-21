@@ -168,6 +168,7 @@ class _TurnEventBuffer:
         self.metadata_checkpoint_interval_sec = metadata_checkpoint_interval_sec
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
+        self.steering_wakeup = threading.Event()
         self.closed = False
         self.last_checkpoint_at = time.monotonic()
         turn = store.load_turn(session_id, turn_id) or {}
@@ -250,6 +251,7 @@ class _TurnEventBuffer:
             if self.closed:
                 return
             self.closed = True
+        self.steering_wakeup.set()
         self.stop_event.set()
         self.flush_thread.join(timeout=max(1.0, self.event_flush_interval_sec * 4))
         with self.lock:
@@ -444,6 +446,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         client_turn_id: str,
         message: str,
         attachments: list[AttachmentPayload] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         work_dir: Path,
         objective: str,
         loopx_execution: bool = False,
@@ -457,8 +460,9 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         if session is None:
             raise KeyError("chat session was not found")
         from .attachments import require_text_document_route
+        from .steward_uploads import local_owner_steward
         require_text_document_route(session, attachments)
-        if session.get("steward_context") is not None:
+        if session.get("steward_context") is not None and not local_owner_steward(session):
             raise ValueError("bound steward Chat requires its external source admission")
         if session.get("project_context") is not None:
             if session["project_context"].get("audience") in {"bound_owner", "bound_group"}:
@@ -505,6 +509,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                         session = self.loopx_mode.activate_tools(session, work_dir=work_dir, objective=objective)
                     accepted = self.store.accept_managed_turn(
                         session_id, client_turn_id=client_turn_id, message=message, attachments=attachments,
+                        uploads=uploads,
                         display_message=({"start": "开启 LoopX 模式，持续推进当前 Goal。",
                                           "wake": "成员结果已验收，继续推进 LoopX 模式。"}.get(
                                               str((loopx_request or {}).get("operation")), "恢复 LoopX 模式。")
@@ -555,6 +560,40 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             self._release_done_event(key, done_event, drop_before_notify=True)
             raise
         return True
+
+    def wait_for_web_steering_start(
+        self, session_id: str, turn_id: str, ingress_id: str, *, disconnected: Callable[[], bool],
+        timeout_sec: float = 600,
+    ) -> None:
+        """Wait for the local worker, before ingress admission or any delivery lock.
+
+        A managed Turn includes context preparation before the adapter starts.
+        The event is only a hint. Normal admission still rechecks the session,
+        binding, exact Turn, receipt and native identity before delivery.
+        """
+        key = (session_id, turn_id)
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            with self.lock:
+                done = self.turn_done_events.get(key)
+                buffer = self.turn_event_buffers.get(key)
+            if done is None or done.is_set() or self.store.steering_receipt(session_id, ingress_id) is not None:
+                return
+            session = self.store.load_session(session_id) or {}
+            if session.get("session_mode") != CHAT_SESSION_MODE_MANAGED or session.get("active_turn_id") != turn_id:
+                return
+            turn = self.store.load_turn(session_id, turn_id) or {}
+            if turn.get("upstream_turn_id") or turn.get("status") not in {"queued", "starting", "running"}:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or disconnected():
+                raise RuntimeError("live_steering_turn_not_started")
+            if buffer is None:
+                done.wait(min(remaining, 0.05))
+            elif buffer.steering_wakeup.wait(min(remaining, 1.0)):
+                if disconnected():
+                    raise RuntimeError("live_steering_turn_not_started")
+                return
 
     def _require_steering_session(self, session_id: str) -> dict[str, Any]:
         session = self._load_open_session(session_id)
@@ -692,6 +731,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         client_turn_id: str,
         message: str,
         attachments: list[AttachmentPayload] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         work_dir: Path | None,
         objective: str,
         origin: str = "external",
@@ -702,7 +742,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
 
         from ..capabilities.native_chat.queued_admission import enqueue_turn
         return enqueue_turn(self, session_id=session_id, client_turn_id=client_turn_id,
-            message=message, attachments=attachments, work_dir=work_dir, objective=objective,
+            message=message, attachments=attachments, uploads=uploads, work_dir=work_dir, objective=objective,
             origin=origin, external_agent_target=external_agent_target,
             validate_session=validate_session)
 
@@ -983,7 +1023,14 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 self.store.load_turn(session_id, turn_id),
             )
 
+        # The latest normalized reading emitted during this attempt. Turn 1
+        # binds its real native thread id only at turn end, and that identity
+        # write deliberately clears the ring; re-persist the reading captured
+        # here so the first binding never wipes Turn 1's freshly recorded usage.
+        turn_context_usage: dict[str, object] | None = None
+
         def event_sink(kind: str, payload: dict[str, Any]) -> None:
+            nonlocal turn_context_usage
             if kind == "turn.started" and payload.get("upstream_turn_id"):
                 # Bind even if stop won the starting race. This is identity
                 # evidence only: it must not revive an interrupting Core Turn.
@@ -992,6 +1039,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     expected_statuses={"starting", "running", "interrupting"},
                     upstream_turn_id=payload["upstream_turn_id"],
                 )
+                event_buffer.steering_wakeup.set()
             if kind == "agent.model_config":
                 self.store.update_session(session_id, agent_model_id=payload.get("model_id"),
                     **({"agent_reasoning_effort": payload["agent_reasoning_effort"]} if "agent_reasoning_effort" in payload else {}))
@@ -999,6 +1047,26 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             with self.lock:
                 if (session_id, turn_id) in self.cancelled_turns:
                     return
+            if kind == "context_usage.updated":
+                # Provider telemetry is persisted on the session record for the
+                # snapshot/read-back projections. It is not a turn event: the
+                # latest reading is all the ring needs, and write-skip keeps
+                # frequent tokenUsage notifications cheap.
+                context_usage = payload.get("context_usage")
+                if isinstance(context_usage, Mapping):
+                    try:
+                        from .context_usage import coerce_context_usage, record_context_usage
+
+                        normalized_usage = coerce_context_usage(context_usage)
+                        if normalized_usage is not None:
+                            record_context_usage(self.store, session_id, normalized_usage)
+                            turn_context_usage = normalized_usage
+                    except (KeyError, ValueError, OSError):
+                        logging.getLogger(__name__).debug(
+                            "context usage persistence skipped for session %s", session_id,
+                            exc_info=True,
+                        )
+                return
             if kind == "turn.native_result":
                 if getattr(adapter, "adapter_kind", None) != "antigravity_ls":
                     raise ValueError("native result capture is unavailable for this adapter")
@@ -1030,6 +1098,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     raise ValueError("original conversation peer tools are unavailable for this executor")
             native_request = current_turn.get("loopx_request") or {}
             native_loopx = native_request.get("operation") == "native_turn"
+            instruction = native_loopx and native_request.get("work_kind") == "owner_instruction"
             report_context_rebind = False
             if native_loopx:
                 from ..capabilities.native_chat.steward_turn import StewardTurnHost
@@ -1069,7 +1138,7 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 from ..capabilities.native_chat.antigravity_adapter import AntigravityAdapter
                 if isinstance(adapter, AntigravityAdapter):
                     adapter._steward_report_reader = None
-            native_command = None if current_turn.get("origin") == "peer" else parse_native_goal_command(message)
+            native_command = None if instruction or current_turn.get("origin") == "peer" else parse_native_goal_command(message)
             if native_command is not None:
                 validate_goal_chat(session, attachments)
                 if scope["kind"] != "owner_goal":
@@ -1094,10 +1163,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
             ):
                 adapter, context = prepare_turn_context(self, adapter, session, turn_id, event_sink, scope=scope,
                     **({"preserve_original_thread": not report_context_rebind} if native_loopx else {}))
-                # Recheck current scope above, but keep the retry's model input stable.
-                evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
-                from ..capabilities.native_chat.manager_input import manager_turn_input
-                message = manager_turn_input(adapter, message, evidence)
+                if not instruction:
+                    # Recheck current scope above, but keep the retry's model input stable.
+                    evidence = retry_binding.setdefault("context", json.dumps(context, ensure_ascii=False))
+                    from ..capabilities.native_chat.manager_input import manager_turn_input
+                    message = manager_turn_input(adapter, message, evidence)
             # A steward answer may contain a team preview. It is admitted only
             # against the facts of the Goal it names, so the segment that parses
             # that answer gets the lookup rather than a second copy of the
@@ -1118,7 +1188,11 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     execution_dispatch="committed") is None:
                 return
             handoff_allowed: Callable[[], bool] | None = None
-            if native_loopx:
+            if instruction:
+                from ..capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+                response = ManagedSessionTurn(self).execute_instruction(
+                    current_turn, session, adapter, event_sink, admitted["instruction_policy"])
+            elif native_loopx:
                 from ..capabilities.native_chat.steward_turn import StewardTurnHost
                 host = StewardTurnHost(self)
                 response = host.execute(session_id=session_id, turn_id=turn_id,
@@ -1223,6 +1297,16 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                 observed_goal = str(session.get("goal_id") or "") if scope["kind"] == "owner_goal" else ""
                 with observe_goal_execution(self.store.root.parent, observed_goal, host=str(session.get("agent_id") or "unknown")):
                     from .attachments import local_goal_reply_route
+                    if current_turn.get("uploads"):
+                        from .steward_uploads import local_owner_steward, unbound_steward_channel, upload_prompt_block
+
+                        if current_turn.get("origin") != "web" or not (
+                            local_owner_steward(session) or unbound_steward_channel(session)
+                        ):
+                            raise ValueError("uploaded files require their original local-owner Steward turn")
+                        upload_block = upload_prompt_block(self.store.root, session_id, current_turn.get("uploads"))
+                        if upload_block:
+                            message = f"{message}\n\n{upload_block}" if message else upload_block
                     if session.get("managed_agent_id") and session.get("upstream_context_history"):
                         from ..capabilities.native_chat.managed_handoff import delivered_context, previous_context
 
@@ -1293,6 +1377,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
                     )
                 else:
                     self.store.update_session(session_id, upstream_thread_id=adapter.upstream_thread_id)
+                if turn_context_usage is not None:
+                    # The identity write above intentionally invalidates the
+                    # ring for a real rotation; but Turn 1's placeholder ->
+                    # native binding is that same write, so restore this Turn's
+                    # own freshly recorded reading instead of leaving it wiped.
+                    try:
+                        from .context_usage import record_context_usage
+
+                        record_context_usage(self.store, session_id, turn_context_usage)
+                    except (KeyError, ValueError, OSError):
+                        logging.getLogger(__name__).debug(
+                            "context usage writeback skipped for session %s", session_id,
+                            exc_info=True,
+                        )
             if not native_loopx and scope.get("bound_steward") is True:
                 try:
                     from ..capabilities.steward_memory.runtime import commit_steward_memory_after_turn
@@ -1380,18 +1478,20 @@ class ChatRuntimeController(ChatSessionLifecycleMixin):
         session = self.store.load_session(session_id) or {}
         turn = self.store.load_turn(session_id, turn_id) or {}
         codex_context.checked_session_home(self.codex_home, session)
+        from .steward_uploads import local_owner_steward
         if session.get("project_context") is not None:
             self._validate_project_session(session)
-        elif session.get("steward_context") is not None:
+        elif session.get("steward_context") is not None and not local_owner_steward(session):
             self.project_contexts.session_context(session)
         manager = (self.manager_runtime_profile(
             str(session.get("channel_id") or "manager"),
-            steward_context=session.get("steward_context"),
+            steward_context=None if local_owner_steward(session) else session.get("steward_context"),
         ) if is_manager_channel(session.get("channel_id")) else None)
         native = adapter.session
         facts = {
             "session": {key: value for key, value in session.items() if key not in {
                 "status", "active_turn_id", "last_activity_at", "last_error_code", "updated_at",
+                "latest_context_usage",
             }},
             "request": {key: turn.get(key) for key in (
                 "turn_id", "client_turn_id", "host_claim_id", "message", "attachments", "origin",

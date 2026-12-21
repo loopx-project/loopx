@@ -4055,7 +4055,7 @@ def test_failed_codex_turn_resumes_only_the_original_native_session(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, replacement_stage: str | None,
 ) -> None:
     from loopx.control_plane.runtime.document_io import atomic_write_private_json
-    from tests.test_loopx_turn_codex_cli import _fake_codex
+    from tests.test_loopx_turn_codex_cli import _fake_codex, _session_files
 
     project, runtime, registry = _write_live_fixture(tmp_path)
     executable, log = _fake_codex(tmp_path)
@@ -4098,7 +4098,8 @@ def test_failed_codex_turn_resumes_only_the_original_native_session(
     journal = _turn_journal(runtime)
     witness = journal["host_recovery"]
     assert isinstance(witness, dict) and witness["native_session_sha256"]
-    [binding_path] = (runtime / "goals" / "loopx-turn-fixture" / "turn-sessions").glob("*.json")
+    [binding_path] = _session_files(runtime)
+    assert binding_path.parent.parent.name == "loopx-turn-fixture"
     original = json.loads(binding_path.read_text())
 
     def replace() -> None:

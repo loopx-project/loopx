@@ -480,7 +480,10 @@ def format_mention_steering_message(
     ])
     lines = [
         f"Group mention on bound Inbox route `{route}` (message_id=`{message_id}`).",
-        "Use it as steering input in this session. Within your authorized session and Goal write scope, execute requested deliverables (e.g., creating docs, code/tests, MR updates) directly in this turn. For multi-round engineering follow-ups that cannot finish in this single turn, register/update canonical agent Todos so autonomous continuation completes all remaining steps. Your final response will be delivered as Markdown to the source thread and acknowledged automatically if not already replied; explicit Inbox & Todo commands remain available when needed:",
+        "Use it as steering input in this session. Within session permissions and explicit restrictions, "
+        "execute requested deliverables directly in this turn. For work that needs more turns, create or update "
+        "the agent's canonical Todos so it can continue automatically. The final Markdown response goes to "
+        "the source thread and is acknowledged automatically unless already answered. Available commands:",
         f"- Reply: `{reply_cmd}`",
         f"- Acknowledge after replying: `{ack_cmd}`",
         f"- Register multi-step agent Todo: `{todo_add_cmd}`",
@@ -1272,9 +1275,21 @@ def _extract_turn_response_markdown(response: object) -> str:
     """
     from ...chat import CHAT_AGENT_RESPONSE_SCHEMA_VERSION
 
+    def _clean_response_mapping(payload: Mapping[str, Any]) -> str:
+        message = payload.get("message")
+        extracted = str(message).strip() if isinstance(message, str) else ""
+        if not extracted:
+            return ""
+        native_loopx = payload.get("native_loopx")
+        if isinstance(native_loopx, Mapping):
+            from ...capabilities.native_chat.turn_feedback import incomplete_turn_feedback
+
+            if extracted == incomplete_turn_feedback(native_loopx).strip():
+                return ""
+        return extracted
+
     if isinstance(response, Mapping):
-        message = response.get("message")
-        return str(message).strip() if isinstance(message, str) else ""
+        return _clean_response_mapping(response)
     text = str(response or "").strip()
     if text.startswith("{") and CHAT_AGENT_RESPONSE_SCHEMA_VERSION in text:
         parsed: object = None
@@ -1289,8 +1304,7 @@ def _extract_turn_response_markdown(response: object) -> str:
             isinstance(parsed, Mapping)
             and parsed.get("schema_version") == CHAT_AGENT_RESPONSE_SCHEMA_VERSION
         ):
-            message = parsed.get("message")
-            return str(message).strip() if isinstance(message, str) else ""
+            return _clean_response_mapping(parsed)
     return text
 
 

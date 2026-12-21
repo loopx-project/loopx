@@ -119,11 +119,12 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     assert managed_history(store, sid, initial).earlier_choices(store, sid, changed, []) == []
 
     # Slot reconstruction uses the last observation before that slot.
-    # A later manual stop controls only current eligibility. A request
-    # without a binding cannot supply positive evidence of manual progress.
-    def explicit(status, *, bound):
+    # A selected task locates a manual submission even without a request
+    # binding. The locator is not proof of progress, and a later unselected
+    # submission must not displace the last task-specific observation.
+    def explicit(status, *, bound, selection=task):
         result = {"status": status, "receipt": {"lineage": {"todo_id": task}},
-                  "agent_selection": {"todo_id": task, "host_invoked": True}}
+                  "agent_selection": {"todo_id": selection, "host_invoked": True}}
         turn = save(f"explicit-{len(turns)}", result, selected=task if bound else None)
         turn["_automatic_continuation"] = False
         store._turn_path(sid, turn["turn_id"]).write_text(json.dumps(turn))
@@ -132,9 +133,10 @@ def test_segment_requires_the_last_slot_then_a_linked_replan_and_survives_paging
     earlier = explicit("committed", bound=True)
     boundary = explicit("committed", bound=False)
     later = explicit("stopped", bound=False)
+    explicit("stopped", bound=False, selection=None)
     index = managed_history(store, sid, initial)
     assert index.explicit_before(task, boundary) == earlier["turn_id"]
-    assert index.explicit_before(task, later) == earlier["turn_id"]
+    assert index.explicit_before(task, later) == boundary["turn_id"]
     assert index.explicit_before(task, None) == later["turn_id"]
     assert index.explicit_before(other, None) is None
     assert index.explicit_before(task, {"created_at": "invalid"}) is None
@@ -202,6 +204,77 @@ def test_long_reopened_chain_rechecks_changed_receipts_and_only_loads_the_fronti
         missing.write_bytes(saved)
         paths[client] = missing
         assert check() == ["managed-session." + base + ".progress.32"]
+
+
+def test_reopened_quota_retry_does_not_reissue_a_missing_precommit_attempt(tmp_path):
+    from loopx.capabilities.native_chat.managed_goal_continuation import _next_advancement
+
+    sid, task, base = "original", "todo_1", "advancement." + "b" * 40
+    actor = {"schema_version": "loopx_managed_session_actor_v0", "session_id": sid, "agent_id": "worker", "goal_id": "g1"}
+    store = ChatSessionStore(tmp_path)
+
+    def save(step, suffix, result):
+        operation = base + suffix
+        request = {"operation": "native_turn", "work_kind": "native_turn", "actor": actor, "todo_id": task,
+                   "turn_instance_id": "managed-session." + operation}
+        row = {"schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": sid, "turn_id": f"t{step}",
+               "_automatic_continuation": True, "loopx_execution": True, "origin": "native_loopx",
+               "client_turn_id": "managed." + operation, "status": "completed", "created_at": f"2025-01-01T00:0{step}:00Z",
+               "completed_at": f"2025-01-01T00:0{step}:05Z", "loopx_request": request,
+               "response": {"native_loopx": result}}
+        path = store._turn_path(sid, row["turn_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(row))
+        return path
+
+    def reopen():
+        reopened = ChatSessionStore(tmp_path, startup_maintenance=False)
+        return _next_advancement(reopened, actor, base=base, todo_ids={task},
+                                 quota_recover=lambda _, op, turn: probes.append(op),
+                                 decision_for=lambda _, op: decisions.append(op))
+
+    decisions, probes = [], []
+    failed = {"ok": False, "status": "failed", "result_kind": "host_failure", "error_code": "quota_exhausted",
+              "effects": {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}}
+    save(0, "", failed)
+    assert reopen() == base + ".precommit-retry"
+    retry = save(1, ".precommit-retry", failed)
+    first_wave = save(2, ".quota-retry.1", failed)
+    save(3, ".quota-retry.2", _qualified_progress_execution())
+    assert reopen() is None
+    assert decisions == ["managed-session." + base + ".progress.1"]
+
+    retry.unlink()
+    decisions.clear()
+    assert reopen() is None
+    assert decisions == []
+    save(1, ".precommit-retry", failed)
+    assert reopen() is None
+    assert decisions == ["managed-session." + base + ".progress.1"]
+
+    first_wave.unlink()
+    decisions.clear()
+    probes.clear()
+    assert reopen() is None
+    assert decisions == []
+    assert probes == []
+
+
+@pytest.mark.parametrize("base", ["advancement.example", "advancement.choice.example"])
+def test_quota_retry_order_is_scoped_to_the_exact_progress_slot(base):
+    history = ManagedHistory()
+    slot = base + ".progress.8"
+    history.observe_attempt("managed." + slot + ".quota-retry.01", None)
+    history.observe_attempt("managed." + base + "other.progress.8.quota-retry.1", None)
+    assert not history.missing_attempt_is_gap(base, 8, slot + ".admission-retry")
+    for ordinal in ("10", "2"):
+        history.observe_attempt("managed." + slot + ".quota-retry." + ordinal, None)
+    for suffix in (".admission-retry", ".precommit-retry.admission-retry", ".quota-retry.9", ".quota-retry.10"):
+        assert history.missing_attempt_is_gap(base, 8, slot + suffix)
+    assert not history.missing_attempt_is_gap(base, 8, slot + ".quota-retry.11")
+    assert not history.missing_attempt_is_gap(base, 9, base + ".progress.9")
+    history.observe_attempt("managed." + slot + ".quota-retry." + "9" * 5000, None)
+    assert history.missing_attempt_is_gap(base, 8, slot + ".quota-retry.11")
 
 
 @pytest.mark.parametrize("base", ["advancement.example", "advancement.choice.example"])

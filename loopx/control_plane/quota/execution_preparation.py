@@ -625,7 +625,13 @@ def _hard_lease_execution_bound(
     """Check whether hard-lease execution or recovery authority binds this writeback."""
     prepared_lease = settlement.prepared_lease
     prepared_required = settlement.prepared_lease_required or prepared_lease is not None
-    todo_open = snapshot["todo"].get("status") == "open"
+    todo_status = snapshot["todo"].get("status")
+    if (
+        todo_status == "done" and settlement.successor_supersede_writeback
+        and not prepared_required and requested_proof is None
+    ):
+        return True
+    todo_open = todo_status == "open"
     facts = _execution_facts(dict(snapshot), goal_id, todo_id, agent_id)
     current = _project_execution_facts({**facts, "include_retired_lease_for_writeback": not todo_open})
     current_proof = (

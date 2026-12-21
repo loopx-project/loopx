@@ -1632,3 +1632,32 @@ test("an executor-handoff review retains its admitted frontier revision and uses
     );
   }
 });
+
+test("handoff preserves v0 identity, explicit review and bounded executor history", () => {
+  const operation = "executor_handoff";
+  const receiver = {executor_id: "codex-cli", host: "codex-cli", runtime_id: null,
+    native_session_id: "初始🌍", bound_at: "2026-01-02T03:04:05Z"};
+  const ledger = {goal_id: "demo", agent_id: "reviewer", has_prior_work: false,
+    active_executor: {executor_id: "oar:pi"}, pending_cutover: {prior_transcript_path: "history.jsonl"},
+    cutover_history: Array.from({length: 16}, (_, index) => ({index})),
+    acknowledged_revisions: Array.from({length: 16}, (_, index) => String(index).padStart(64, "0"))};
+  const transfer = projectReplanSemantics({operation, event: "cutover", ledger, receiver,
+    prior_work: false, explicit_replan: true}).changes as JsonObject;
+  const revision = "9450e837de698b9c2b361b7031c0b1adde4ec5760ea4540e51f9f40fe83efa5e";
+  assert.deepEqual(transfer.pending_cutover, {
+    from_executor: "oar:pi", to_executor: "codex-cli", frontier_revision: revision,
+    cutover_at: receiver.bound_at, native_session_id: receiver.native_session_id,
+    prior_transcript_path: "history.jsonl", replan_required: true, orientation_acknowledged: false,
+  });
+  assert.deepEqual(transfer.cutover_history, [...ledger.cutover_history.slice(1),
+    {from_executor: "oar:pi", to_executor: "codex-cli", cutover_at: receiver.bound_at}]);
+  const active = {...ledger, ...transfer};
+  assert.deepEqual(projectReplanSemantics({operation, event: "pending", ledger: active}).review,
+    {agent_id: "reviewer", frontier_revision: revision});
+  const committed = projectReplanSemantics({operation, event: "observe", receiver, ledger: active,
+    turn_committed: true, triggers: [{kind: "executor_handoff_replan_required", frontier_revision: revision}]}).changes;
+  const acks = [...ledger.acknowledged_revisions.slice(1), revision];
+  assert.deepEqual(committed, {has_prior_work: true, acknowledged_revisions: acks, pending_cutover: null});
+  assert.equal(projectReplanSemantics({operation, event: "pending",
+    ledger: {...active, acknowledged_revisions: acks}}).review, null);
+});

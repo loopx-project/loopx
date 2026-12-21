@@ -66,6 +66,9 @@
       "dict_any_count": 0,
       "lines": 1766
     },
+    "loopx/chat/agent.py": {
+      "lines": 2005
+    },
     "loopx/chat/runtime.py": {
       "any_count": 29,
       "dict_any_count": 28

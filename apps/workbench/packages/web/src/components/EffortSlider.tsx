@@ -7,65 +7,76 @@ interface Props {
   value: string | null;
   onChange: (value: string | null) => void;
   onPreview: (value: string | null | undefined) => void;
+  /** Steward saves only explicit provider levels; Calli keeps its implicit default first stop. */
+  includeDefault?: boolean;
+  /** Lock all pointer/keyboard changes while a handoff request is in flight. */
+  disabled?: boolean;
 }
 
 /**
  * A discrete, pointer- and keyboard-operated slider. Dragging previews; releasing commits once.
  * The thumb follows the finger between the levels and settles on the nearest one when let go.
  */
-export function EffortSlider({ levels, value, onChange, onPreview }: Props) {
-  const options = [null, ...levels];
+export function EffortSlider({ levels, value, onChange, onPreview, includeDefault = true, disabled = false }: Props) {
+  const options = includeDefault ? [null, ...levels] : [...levels];
+  // A single stop (e.g. includeDefault=false with one level) must clamp to index 0,
+  // never Math.max(1, ...): index 1 would read options[1] === undefined.
+  const maxIndex = Math.max(0, options.length - 1);
   // Where the finger is, in levels (fractional); null when not dragging.
   const [dragAt, setDragAt] = useState<number | null>(null);
-  const index = dragAt === null ? Math.max(0, options.indexOf(value)) : Math.round(dragAt);
+  const index = dragAt === null ? Math.max(0, Math.min(maxIndex, options.indexOf(value))) : Math.max(0, Math.min(maxIndex, Math.round(dragAt)));
   const at = dragAt ?? index;
   const label = (i: number) => options[i] === null ? t('pickers.default') : (EFFORT_LABELS[options[i]!] ?? options[i]!);
-  const position = (i: number) => `${i / levels.length * 100}%`;
+  const position = (i: number) => `${maxIndex === 0 ? 0 : i / maxIndex * 100}%`;
+  const fraction = maxIndex === 0 ? 0 : at / maxIndex;
   const levelAt = (event: PointerEvent<HTMLDivElement>) => {
     const rail = event.currentTarget.querySelector('.effort-rail')!.getBoundingClientRect();
-    return Math.max(0, Math.min(levels.length, (event.clientX - rail.left) / rail.width * levels.length));
+    if (maxIndex === 0 || rail.width <= 0) return 0;
+    return Math.max(0, Math.min(maxIndex, (event.clientX - rail.left) / rail.width * maxIndex));
   };
   const preview = (level: number) => { setDragAt(level); onPreview(options[Math.round(level)]); };
   const clear = () => { setDragAt(null); onPreview(undefined); };
   return (
     <div
-      className={`effort-slider${index === 0 ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}`}
+      className={`effort-slider${options[index] === null ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}${disabled ? ' is-disabled' : ''}`}
       role="slider"
-      tabIndex={0}
+      aria-disabled={disabled || undefined}
+      tabIndex={disabled ? -1 : 0}
       aria-label={t('effort.label')}
       aria-valuemin={0}
-      aria-valuemax={levels.length}
+      aria-valuemax={maxIndex}
       aria-valuenow={index}
       aria-valuetext={label(index)}
       aria-orientation="horizontal"
-      style={{ '--effort-position': position(at), '--effort-fraction': at / levels.length } as CSSProperties}
+      style={{ '--effort-position': position(at), '--effort-fraction': fraction } as CSSProperties}
       onPointerDown={(event) => {
-        if (!event.isPrimary || event.button !== 0) return;
+        if (disabled || !event.isPrimary || event.button !== 0) return;
         event.preventDefault();
         event.currentTarget.focus();
         event.currentTarget.setPointerCapture(event.pointerId);
         preview(levelAt(event));
       }}
       onPointerMove={(event) => {
-        if (event.currentTarget.hasPointerCapture(event.pointerId)) preview(levelAt(event));
+        if (!disabled && event.currentTarget.hasPointerCapture(event.pointerId)) preview(levelAt(event));
       }}
       onPointerUp={(event) => {
         if (!event.currentTarget.hasPointerCapture(event.pointerId)) return;
-        onChange(options[Math.round(levelAt(event))]);
+        if (!disabled) onChange(options[Math.round(levelAt(event))]);
         clear();
         event.currentTarget.releasePointerCapture(event.pointerId);
       }}
       onPointerCancel={clear}
       onLostPointerCapture={clear}
       onKeyDown={(event) => {
+        if (disabled) return;
         let next = index;
         if (event.key === 'ArrowRight' || event.key === 'ArrowUp') next++;
         else if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') next--;
         else if (event.key === 'Home') next = 0;
-        else if (event.key === 'End') next = levels.length;
+        else if (event.key === 'End') next = maxIndex;
         else return;
         event.preventDefault();
-        onChange(options[Math.max(0, Math.min(levels.length, next))]);
+        onChange(options[Math.max(0, Math.min(maxIndex, next))]);
       }}
     >
       <div className="effort-fill" />

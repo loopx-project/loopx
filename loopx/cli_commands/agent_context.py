@@ -5,6 +5,7 @@ import json
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ..control_plane.agent_context import project_goal_agent_context
+from ..control_plane.effect_runtime import EffectRuntimeRejected
 from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
@@ -19,6 +20,11 @@ def register_agent_context(subparsers, add_format):
     add_format(parser)
     parser.add_argument("--goal-id", required=True)
     parser.add_argument("--agent-id", required=True)
+    parser.add_argument(
+        "--todo-id",
+        help="Carry the selected Todo into before_plan advice and trial feedback. "
+             "Caller-supplied scope only. Does not verify ownership or claim work.",
+    )
     parser.add_argument(
         "--phase",
         required=True,
@@ -122,6 +128,12 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             output_format(args), render_agent_context,
         )
         return 1
+    if args.todo_id is not None and args.phase != "before_plan":
+        print_payload(
+            {"ok": False, "error": "--todo-id requires --phase before_plan"},
+            output_format(args), render_agent_context,
+        )
+        return 1
     observations = {}
     if args.capability_gap_ref or args.capability_candidate_json or args.capability_planning_trigger:
         if args.phase != "before_plan":
@@ -166,14 +178,18 @@ def handle_agent_context(args, registry_path, runtime_root, print_payload, outpu
             goal_ref=goal_ref,
         )
         observations["native_child_activity"] = native_activity
-    context = project_goal_agent_context(
-        phase=args.phase,
-        scope={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": None},
-        goal=goal,
-        registry_path=registry_path,
-        runtime_root=runtime_root,
-        observations=observations,
-    )
+    try:
+        context = project_goal_agent_context(
+            phase=args.phase,
+            scope={"goal_id": args.goal_id, "agent_id": args.agent_id, "todo_id": args.todo_id},
+            goal=goal,
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            observations=observations,
+        )
+    except EffectRuntimeRejected as exc:
+        print_payload({"ok": False, "error": str(exc)}, output_format(args), render_agent_context)
+        return 1
     if operation and context is None:
         print_payload(
             {

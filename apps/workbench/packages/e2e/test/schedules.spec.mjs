@@ -20,10 +20,20 @@ after(async () => {
   await daemon?.stop();
 });
 
+async function openSchedules(view) {
+  await view.getByTestId('sidebar-more-btn').click();
+  await view.getByRole('menuitem', { name: '定时任务', exact: true }).click();
+}
+
+async function choosePi(view) {
+  await view.locator('.sched-form > .personal-setting-line .context-btn').click();
+  await view.getByRole('menuitemradio', { name: 'pi', exact: true }).click();
+  await view.getByLabel('工作目录', { exact: true }).fill(daemon.workdir);
+}
+
 test('schedules: the page creates a task, runs it now, and the run shows up as a thread', async () => {
   await openUi(page, daemon);
-  if (await page.getByRole('button', { name: '定时任务', exact: true }).count()) await page.getByRole('button', { name: '定时任务', exact: true }).click();
-  else { await page.locator('.side-more').click(); await page.getByRole('menuitem', { name: '定时任务', exact: true }).click(); }
+  await openSchedules(page);
   await page.locator('.sched-page').waitFor();
   assert.equal((await page.locator('.topbar-title').innerText()).trim(), '定时任务', 'the top bar names the page');
   assert.equal(await page.locator('.composer').count(), 0, 'the page has no composer under it');
@@ -36,15 +46,20 @@ test('schedules: the page creates a task, runs it now, and the run shows up as a
   const indexBox = await page.locator('.sched-index').boundingBox();
   const detailBox = await page.locator('.sched-detail').boundingBox();
   assert.ok(detailBox.x >= indexBox.x + indexBox.width - 1 && Math.abs(detailBox.y - indexBox.y) < 2, 'desktop task details open beside the list');
+  // Older hosts silently discard a run limit. The ordinary creation form must not offer one.
+  assert.equal(await page.getByLabel('最多运行次数').count(), 0);
   await page.getByLabel('名称').fill('构建巡检');
   // The fake pi answers "hi there <prompt>", so the run is easy to recognise.
-  await page.getByRole('button', { name: 'Claude Code', exact: true }).click();
-  await page.getByRole('menuitemradio', { name: 'pi', exact: true }).click();
+  await choosePi(page);
   await page.getByLabel('提示词').fill(`早上好，看看 {{date}} 的构建`);
   await page.getByRole('button', { name: '每天', exact: true }).click();
   await page.getByRole('menuitemradio', { name: '每天', exact: true }).click();
   await page.getByLabel('运行时间').fill('09:30');
+  const creating = page.waitForRequest(r => r.url().endsWith('/api/schedules') && r.method() === 'POST');
   await page.getByRole('button', { name: '创建任务' }).click();
+  const body = (await creating).postDataJSON();
+  assert.equal(Object.hasOwn(body, 'maxRuns'), false);
+  assert.equal(Object.hasOwn(body, 'endAt'), false);
   await page.locator('.sched-card').waitFor();
 
   const card = page.locator('.sched-card', { hasText: '构建巡检' });
@@ -56,6 +71,7 @@ test('schedules: the page creates a task, runs it now, and the run shows up as a
   await page.getByRole('menuitem', { name: '立即运行' }).click();
 
   // The run lands as a thread, named for the task and its day, marked as started by a schedule.
+  await page.getByTestId('sidebar-seg-chat').click();
   const row = page.locator('.thread-row', { hasText: /\d{2}-\d{2} 构建巡检/ });
   await row.waitFor({ timeout: 15_000 });
   await row.click();
@@ -67,8 +83,7 @@ test('schedules: the page creates a task, runs it now, and the run shows up as a
   await page.getByText('hi there', { exact: false }).waitFor({ timeout: 15_000 });
 
   // The run history says how it went, and points at the thread.
-  if (await page.getByRole('button', { name: '定时任务', exact: true }).count()) await page.getByRole('button', { name: '定时任务', exact: true }).click();
-  else { await page.locator('.side-more').click(); await page.getByRole('menuitem', { name: '定时任务', exact: true }).click(); }
+  await openSchedules(page);
   await card.click();
   await page.locator('.sched-detail').waitFor();
   await page.getByRole('button', { name: '运行记录', exact: true }).click();
@@ -84,16 +99,15 @@ test('schedules: the switch stops a task without deleting it', async () => {
   ).json();
   await page.reload();
   await page.locator('.sidebar-inner').waitFor();
-  if (await page.getByRole('button', { name: '定时任务', exact: true }).count()) await page.getByRole('button', { name: '定时任务', exact: true }).click();
-  else { await page.locator('.side-more').click(); await page.getByRole('menuitem', { name: '定时任务', exact: true }).click(); }
+  await openSchedules(page);
   const card = page.locator('.sched-card', { hasText: '周报' });
   await card.locator('.sched-meta', { hasText: '下次' }).waitFor();
 
   await card.getByRole('switch', { name: '停用这个任务' }).click();
-  await page.getByRole('button', { name: '已暂停', exact: true }).click();
-  await card.locator('.sched-meta', { hasText: '已停用' }).waitFor();
+  await page.getByRole('button', { name: '已停用', exact: true }).click();
+  await card.locator('.sched-meta', { hasText: '已暂停' }).waitFor();
   await card.getByRole('switch', { name: '启用这个任务' }).click();
-  await page.getByRole('button', { name: '已开启', exact: true }).click();
+  await page.getByRole('button', { name: '已开启或运行中', exact: true }).click();
   await card.locator('.sched-meta', { hasText: '下次' }).waitFor();
 
   // Deleting asks first, and keeps the threads it made.
@@ -105,6 +119,103 @@ test('schedules: the switch stops a task without deleting it', async () => {
   await page.locator('.sched-card', { hasText: '周报' }).waitFor({ state: 'detached' });
   await page.locator('.sched-card', { hasText: '构建巡检' }).waitFor();
 });
+
+async function startHeldTask(t, maxRuns) {
+  const view = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  t.after(() => view.close());
+  const name = `巡检 · ${maxRuns}`;
+  const prompt = `slow check ${maxRuns}`; // The pi fixture holds this turn until cancellation.
+  const created = await api(daemon, '/api/schedules', { method: 'POST', body: JSON.stringify({
+    name, agent: 'pi', cwd: daemon.workdir, prompt, maxRuns, mode: 'new',
+    cron: `0 ${(new Date().getUTCHours() + 2) % 24} * * *`, timezone: 'UTC',
+  }) });
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+  const path = `/api/schedules/${id}`;
+  const fired = await api(daemon, path + '/run', { method: 'POST' });
+  assert.deepEqual(await fired.json(), { status: 'running' });
+  const history = async () => (await api(daemon, path + '/runs')).json();
+  const [running] = await history();
+  assert.equal(running.status, 'running');
+  assert.ok(running.turnId && running.threadId);
+  const cancel = () => api(daemon, `/api/threads/${running.threadId}/cancel`, { method: 'POST' });
+  t.after(async () => {
+    if ((await history()).some(r => r.status === 'running')) await cancel();
+    await api(daemon, path, { method: 'DELETE' });
+  });
+  return { view, name, prompt, path, history, running, cancel };
+}
+
+test('schedules: an older host reports exhausted counts without an activity projection', async t => {
+  const { view, name } = await startHeldTask(t, 1);
+  for (const [title, endAt] of [['旧版到期', '2000-01-01T00:00:00Z'], ['旧版停用', '2099-01-01T00:00:00Z']]) {
+    const response = await api(daemon, '/api/schedules', { method: 'POST', body: JSON.stringify({
+      name: title, agent: 'pi', cwd: daemon.workdir, prompt: title, mode: 'new', cron: '0 9 * * *', enabled: false, endAt,
+    }) });
+    assert.equal(response.status, 201);
+  }
+  await view.route('**/api/schedules', async route => {
+    const response = await route.fetch();
+    const list = await response.json();
+    await route.fulfill({ response, json: list.map(({ reachedLimit, activeRun, ...s }) => s) });
+  });
+  await openUi(view, daemon);
+  await view.goto(daemon.base + '/#/schedules');
+  await view.getByRole('button', { name: '已停用', exact: true }).click();
+  const card = view.locator('.sched-card', { hasText: name });
+  await card.getByText(/已启动 1\/1/).waitFor();
+  assert.match(await card.innerText(), /次数已用尽/);
+  assert.doesNotMatch(await card.innerText(), /暂停|进行中|运行中/);
+  assert.equal(await card.getByRole('switch').isDisabled(), true);
+  assert.equal(await card.getByRole('button', { name: '查看会话' }).count(), 0);
+  const expired = view.locator('.sched-card', { hasText: '旧版到期' });
+  assert.match(await expired.innerText(), /已于.*到期/);
+  assert.equal(await expired.getByRole('switch').isDisabled(), true);
+  const disabled = view.locator('.sched-card', { hasText: '旧版停用' });
+  assert.match(await disabled.innerText(), /截止时间.*已停用/);
+  assert.equal(await disabled.getByRole('switch').isEnabled(), true);
+});
+
+for (const maxRuns of [1, 2]) {
+  test(`schedules: open the active session after a second Run now (limit ${maxRuns})`, async t => {
+    const { view, name, prompt, path, history, running, cancel } = await startHeldTask(t, maxRuns);
+
+    await openUi(view, daemon);
+    await view.goto(daemon.base + '/#/schedules');
+    const card = view.locator('.sched-card', { hasText: name });
+    await card.locator('.sched-meta', { hasText: `已启动 1/${maxRuns}` }).waitFor({ timeout: 5000 });
+    assert.equal(await card.getByRole('switch').getAttribute('aria-checked'), String(maxRuns > 1));
+    await card.locator('.icon-btn').click();
+    const response = view.waitForResponse(r => r.url().endsWith(path + '/run'));
+    await view.getByRole('menuitem', { name: '立即运行' }).click();
+    assert.equal((await (await response).json()).status, 'skipped');
+    const runs = await history();
+    if (maxRuns === 1) {
+      assert.deepEqual(runs, [running]);
+      assert.match(await card.innerText(), /最后一轮进行中/);
+      assert.match(await card.innerText(), /没有下次运行/);
+    } else {
+      assert.equal(runs[0].status, 'skipped');
+      assert.ok(runs[0].startedAt > running.startedAt);
+      assert.deepEqual(runs.slice(1), [running]);
+      await card.getByText(/上次 跳过/).waitFor();
+      assert.match(await card.innerText(), /运行中/);
+      assert.match(await card.innerText(), /下次 .*\d{2}:\d{2}/);
+    }
+    await card.getByRole('button', { name: '查看会话' }).click();
+    await view.locator('.bubble', { hasText: prompt }).waitFor();
+    if (maxRuns > 1) {
+      await view.goto(daemon.base + '/#/schedules');
+      await card.locator('.sched-open').click();
+      await view.getByRole('button', { name: '运行记录', exact: true }).click();
+      const statuses = view.locator('.sched-run-status');
+      await statuses.filter({ hasText: '运行中' }).waitFor();
+      assert.equal((await cancel()).status, 200);
+      await view.locator('.sched-run-status', { hasText: '已取消' }).waitFor();
+      assert.deepEqual(await statuses.allTextContents(), ['跳过', '已取消']);
+    }
+  });
+}
 
 async function boundScheduleEditor(t, name, viewProblem) {
   const post = async (path, body) => {

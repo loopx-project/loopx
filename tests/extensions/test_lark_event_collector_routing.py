@@ -1997,13 +1997,13 @@ def test_collector_route_reconcile_rejects_explicit_blank_goal_id_without_mutati
     tmp_path: Path,
     blank_goal_id: str,
     execute: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An explicit empty or whitespace --goal-id must fail closed before preview or mutation."""
     import io
     from contextlib import redirect_stdout
     from loopx.cli_runtime import main as loopx_main
     from loopx.control_plane.operator_inbox_binding import local_private_config_digest
-    from loopx.extensions import runtime as ext_runtime
 
     project, collector, _, _ = _two_route_config(tmp_path)
     collector_rel = str(collector.relative_to(project))
@@ -2089,14 +2089,10 @@ def test_collector_route_reconcile_rejects_explicit_blank_goal_id_without_mutati
     ]
     if execute:
         argv.append("--execute")
-    orig_resolve = ext_runtime.resolve_extension_activation
-    ext_runtime.resolve_extension_activation = lambda *_a, **_kw: {"enabled": True}
-    try:
-        buf = io.StringIO()
-        with redirect_stdout(buf):
-            rc = loopx_main(argv)
-    finally:
-        ext_runtime.resolve_extension_activation = orig_resolve
+    monkeypatch.setattr(lark_inbox, "resolve_extension_activation", lambda *_a, **_kw: {"enabled": True})
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        rc = loopx_main(argv)
     assert rc == 1
     assert json.loads(buf.getvalue())["ok"] is False
     assert collector.read_bytes() == collector_before
@@ -2272,3 +2268,33 @@ def test_collector_route_reconcile_detects_samefile_alias_eio_and_distinct_files
                 sync_registry_binding=True,
                 goal_id="goal-alpha",
             )
+
+
+def test_routed_selection_batches_complete_routes_without_disclosing_messages(monkeypatch):
+    from loopx.extensions.lark import routed_inbox
+
+    invoke = routed_inbox.invoke_ts_module_export
+    sizes = []
+
+    def record(module, export, payload):
+        assert set(payload) == {"rows", "limit"}
+        assert all(
+            type(rank) is int and (route is None or type(route) is int) and type(allowed) is bool
+            for rank, route, allowed in payload["rows"]
+        )
+        sizes.append(len(payload["rows"]))
+        return invoke(module, export, payload)
+
+    monkeypatch.setattr(routed_inbox, "invoke_ts_module_export", record)
+    select = routed_inbox._select_bounded_routed_items
+    primary = [{"message_id": "om_primary", "create_time": "2"}]
+    assert select(primary, [], limit=0) == primary
+    assert sizes == []
+    observed = [
+        {"route_key": f"route-{i}", "create_time": "0", "message_id": f"om_{j:03}", "content": "private"}
+        for i in range(201) for j in range(100)
+    ]
+    observed[-1]["outbound_reply_allowed"] = True
+    selected = select(primary, observed, limit=4)
+    assert selected == [observed[0], observed[100], observed[-1], primary[0]]
+    assert len(sizes) == 2

@@ -21,7 +21,7 @@ from ....presentation.explore_views import (
 )
 from ..cli_transport import DEFAULT_CLI_BIN, CommandRunner, command_error, default_subprocess_runner
 from .explore_stage_document import ensure_stage_whiteboards
-from .explore_visual_integrity import (
+from ..ts_bridge import (
     cross_role_stage_token_conflict_delivery,
     finalize_visual_role_results,
 )
@@ -30,7 +30,7 @@ from .explore_visual_readback import (
     publish_visual_with_readback,
     settle_visual_stage_readbacks,
 )
-from .explore_visual_styles import (
+from ..ts_bridge import (
     BOARD_STYLE_AUTO_FLOW,
     ExploreBoardStyle,
     board_source_with_delivery_marker,

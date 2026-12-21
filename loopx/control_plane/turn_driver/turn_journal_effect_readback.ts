@@ -45,15 +45,20 @@ export function unresolvedHostStart(observation: JsonObject): boolean {
       quota_spent: false, scheduler_acknowledged: false});
 }
 
-export function preparedWriteback(observation: JsonObject): boolean {
+export function reachedWriteback(observation: JsonObject): boolean {
   const decision = object(observation.recovery_decision);
   const recorded = object(observation.recorded_effects);
-  return observation.journal_status === "in_progress" && observation.journal_consistent === true
-    && decision.action === "continue" && decision.can_continue === true && decision.reinvoke_host === false
-    && decision.resume_from === "durable_writeback" && decision.reason === "resolve_prepared_effect"
-    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"])
-    && recorded.host_invoked === true && recorded.state_written === null
-    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
+  return observation.journal_consistent === true && decision.reinvoke_host === false
+    && decision.resume_from === "durable_writeback" && recorded.host_invoked === true
+    && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
+    && isDeepStrictEqual(observation.completed_phases, ["host_execute", "typed_result", "validation"]);
+}
+
+export function preparedWriteback(observation: JsonObject): boolean {
+  const decision = object(observation.recovery_decision);
+  return observation.journal_status === "in_progress" && reachedWriteback(observation)
+    && decision.action === "continue" && decision.can_continue === true && decision.reason === "resolve_prepared_effect"
+    && object(observation.recorded_effects).state_written === null;
 }
 
 export function reachedSpend(observation: JsonObject): boolean {
