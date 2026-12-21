@@ -15,6 +15,7 @@ function failure(err: unknown) {
     case 'handoff_changed': return t('loopx.handoff.changed');
     case 'handoff_conflict': return t('loopx.handoff.conflict');
     case 'handoff_original': return t('loopx.handoff.original');
+    case 'handoff_recheck': return t('loopx.handoff.checkRead');
     case 'handoff_pending': return t('loopx.handoff.pending');
     case 'handoff_unread': return t('loopx.handoff.unread');
     case 'handoff_binding': case 'handoff_incomplete': return t('loopx.handoff.binding');
@@ -105,6 +106,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
     setRunning(true);
     try {
       const result = await applyAgentHandoff(token, thread.id, {
+        ...(preview.resumeRead && { resumeRead: preview.resumeRead }),
         model, effort, destination, revision: preview.revision, autoContinue, ...(subscription ? { subscriptionSlot: subscription } : {}),
       });
       if (visible.current) current.current(result.handoff);
@@ -117,7 +119,7 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
   };
   const reviewing = !running && !error;
   const locked = !reviewing || Boolean(preview?.handoff);
-  const showTasks = reviewing && (!preview?.handoff || preview.handoff.phase === 'reading');
+  const showTasks = !running && (!preview?.handoff || preview.handoff.phase === 'reading');
   const readerSettings = preview && <>
     {(subscription || !!preview.subscriptionSlots?.length) && <HandoffChoice label={t('loopx.handoff.subscription')}
       items={[{ id: '', label: t('loopx.handoff.accountDefault') },
@@ -126,8 +128,9 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
     <HandoffModel models={preview.models} model={model} effort={effort} locked={locked}
       onChange={(id, level) => { setModel(id); setEffort(level ?? ''); }} />
   </>;
-  return <Dialog className="agent-handoff" danger={destination?.confirmUnrestricted} title={t('loopx.handoff.title')}
-    confirmLabel={error ? t('common.retry') : running ? t('loopx.handoff.progress') : t(destination?.confirmUnrestricted ? 'loopx.switch.confirm' : preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
+  return <Dialog className="agent-handoff" danger={!error && destination?.confirmUnrestricted} title={t('loopx.handoff.title')}
+    confirmLabel={error ? t('loopx.handoff.recheck') : running ? t('loopx.handoff.progress')
+      : preview?.resumeRead ? t('loopx.handoff.resumeRead') : t(destination?.confirmUnrestricted ? 'loopx.switch.confirm' : preview?.handoff ? 'loopx.handoff.resume' : 'loopx.handoff.confirm')}
     confirmDisabled={!error && (!preview || running || !options.includes(effort) || (external && !destination))}
     hideCancel={running} onCancel={onClose} onConfirm={() => void submit()}>
     <div className="agent-handoff-content" aria-busy={!preview && !error}>
@@ -169,6 +172,6 @@ export function AgentHandoffDialog({ thread, token, onClose, onOpen, onOpenConfl
       <button type="button" className="ghost" data-open-conflict="true"
         onClick={() => onOpenConflict((preview?.goalId ?? thread.loopx?.goalId)!)}>{t('loopx.handoff.open')}</button>
     )}
-    {error ? <p role="alert">{error}</p> : <p role="status" className="agent-handoff-note">{t(preview?.handoff?.phase === 'activating' ? 'loopx.handoff.activationError' : running ? 'loopx.handoff.reading' : 'loopx.handoff.about')}</p>}
+    {error ? <p role="alert">{error}</p> : <p role="status" className="agent-handoff-note">{t(preview?.handoff?.phase === 'activating' ? 'loopx.handoff.activationError' : running ? 'loopx.handoff.reading' : preview?.resumeRead ? 'loopx.handoff.queued' : 'loopx.handoff.about')}</p>}
   </Dialog>;
 }

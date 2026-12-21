@@ -211,9 +211,11 @@ export class HandoffCore extends ManagedSessions {
     return hooks !== 'absent' || watchdog && job.exists === true;
   }
 
-  async submit({ sessionId, clientTurnId }: HandoffCheckpoint, message: string, updatedAt?: string) {
-    const sent = await this.request<{ session_id: string; turn_id: string }>(`/api/chat/sessions/${sessionId}/turns`,
-      { message, client_turn_id: clientTurnId, ...(updatedAt !== undefined && { if_session_updated_at: updatedAt }) });
+  async submit({ sessionId, clientTurnId }: HandoffCheckpoint, message: string, updatedAt?: string, resumeId?: string) {
+    const sent = await this.request<{ session_id: string; turn_id: string; created?: boolean }>(`/api/chat/sessions/${sessionId}/turns`,
+      { message, client_turn_id: clientTurnId, ...(updatedAt !== undefined && { if_session_updated_at: updatedAt }),
+        ...(resumeId && { resume_queued_turn_id: resumeId }) });
+    if (resumeId) requireHandoff(sent.created === false && sent.turn_id === resumeId, 'receiver');
     requireHandoff(sent.session_id === sessionId && /^[a-f0-9]{32}$/.test(sent.turn_id), 'receiver');
     return sent.turn_id;
   }
