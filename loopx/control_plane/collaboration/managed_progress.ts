@@ -203,7 +203,7 @@ export function recoverableProgress(
   // Recovery can itself stop after the debit. The original observation
   // identifies the interruption, the current journal owns the remaining work.
   if (awaitingScheduler(inspection)) {
-    return (schedulerRead || lockTimeout || repair || paidReview)
+    return (schedulerRead || lockTimeout || lostWriteback || repair || paidReview)
       && facts.settled === true && paid && journal.scheduler === undefined
       && journal.effect_attempts === undefined ? {} : null;
   }

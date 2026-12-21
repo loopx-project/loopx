@@ -9,16 +9,21 @@ from loopx.capabilities.native_chat import managed_goal_continuation as continua
 from loopx.capabilities.native_chat import managed_progress as progress, steward_commands as commands
 from loopx.cli_commands import turn_run_once as run, turn_settlement_probes as probes
 from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from test_managed_progress_recovery import _managed_progress
 from test_native_steward_private import steward as steward_fixture
 
 steward = steward_fixture
 
 
-@pytest.mark.parametrize("phase", ["absent", "run", "receipt"])
+@pytest.mark.parametrize("phase", ["absent", "run", "receipt", "scheduler"])
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_confirm_prepared_progress_writeback(steward, tmp_path, monkeypatch, phase, provider):
-    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    interrupted = phase == "scheduler"
+    confirmed = phase == "receipt" or interrupted
+    service, sid, actor, tid, capture = _managed_progress(
+        steward, tmp_path, monkeypatch, provider, checkpoint=interrupted,
+    )
     store, runtime, *_ = steward
     goal = actor["goal_id"]
     _, root = commands.native_goal_source(runtime, goal)
@@ -37,7 +42,7 @@ def test_confirm_prepared_progress_writeback(steward, tmp_path, monkeypatch, pha
 
     def at_receipt(*args, **kwargs):
         if kwargs.get("event_kind") == "refresh_state":
-            if phase == "receipt":
+            if confirmed:
                 append(*args, **kwargs)
             lose()
         return append(*args, **kwargs)
@@ -78,7 +83,6 @@ def test_confirm_prepared_progress_writeback(steward, tmp_path, monkeypatch, pha
     monkeypatch.setattr(run, "finish_turn_explore_delivery", forbidden)
     before = runs()
     assert [r["classification"] for r in before] == ([] if phase == "absent" else ["implementation"])
-    confirmed = phase == "receipt"
     if confirmed:
         request = turn["loopx_request"]
         facts = progress._settlement_facts(service, turn, failure, root)
@@ -117,8 +121,37 @@ def test_confirm_prepared_progress_writeback(steward, tmp_path, monkeypatch, pha
         assert len(checks) >= 2 and all(checks)
         assert runs() == before and path.read_bytes() == original
 
+    if interrupted:
+        # Confirmation reached the debit, then both scheduler reads lost their snapshot.
+        read_decision = run.build_live_quota_should_run_decision
+
+        def stale(status, **kwargs):
+            if kwargs.get("route_source") == "loopx_turn_run_once":
+                raise StaleCanonicalQuotaSourceError("scheduler snapshot invalidated")
+            return read_decision(status, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(run, "build_live_quota_should_run_decision", stale)
+            with pytest.raises(ValueError, match="no confirmed receipt"):
+                progress.settle_idle_progress(service, actor)
+        facts = progress._settlement_facts(service, turn, failure, root)
+        assert facts["inspection"]["recovery_decision"]["resume_from"] == "scheduler_apply"
+        assert facts["settled"] and runs()[-1]["classification"] == "quota_slot_spent"
+        paid = index.read_bytes()
+        for group, field, value in (
+            ("prior", "_automatic_continuation", False),
+            ("spend_run", "effect_ref", "foreign#quota_spend"),
+            ("journal", "effect_attempts", {"quota_spend": {"status": "prepared"}}),
+        ):
+            altered = deepcopy(facts)
+            altered[group][field] = value
+            assert not service.admit(request, progress_settlement=altered)["resume_progress"]
+        assert not service.admit(request, progress_settlement={**facts, "settled": False})["resume_progress"]
+
     assert progress.settle_idle_progress(service, actor) is confirmed
     assert not progress.settle_idle_progress(service, actor)
+    if interrupted:
+        assert index.read_bytes() == paid
     assert host == capture.read_bytes()
     if not confirmed:
         assert runs() == before and path.read_bytes() == original
