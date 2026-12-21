@@ -15,7 +15,7 @@ import { continuationCandidates } from "../work_items/planning_inventory.ts";
 import { reviewedPathTodos } from "../work_items/replan_context.ts";
 import { interpretTurnJournal } from "./turn_journal.ts";
 import {
-  interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask,
+  interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
@@ -482,7 +482,7 @@ function repairedInvocation(run: JsonObject, original: JsonObject, actor: JsonOb
          "dry_run", "execution_mode"].some(key => has(original, key))
     && effects.host_invoked === (selected ? true : null)
     && (effects.state_written === null || (effects.state_written === true
-      && (selected || (preparedSpend(observed) && turnStartHookExplainsStateWritten(original, true)))))
+      && (selected || (preparedSpend(observed) && turnStartHookMutation(original, true) === true))))
     && effects.quota_spent === null && effects.scheduler_acknowledged === null
     && observed.scope === "original_turn" && observed.status === "observed"
     && (preparedSpend(observed) || preparedWriteback(observed) || interruptedSchedulerRead(original));
@@ -535,18 +535,20 @@ function unspentBinding(result: JsonObject, evidence: unknown) {
     ? binding : null;
 }
 
-function turnStartHookExplainsStateWritten(result: JsonObject, localOnly = false): boolean {
+function turnStartHookMutation(result: JsonObject, localOnly = false): boolean | null {
+  // Selection can explain a write by itself, but cannot resolve an unknown hook effect.
+  if (!has(result, "turn_start_capability_hook_dispatch")) return false;
   const dispatch = object(result.turn_start_capability_hook_dispatch);
   if (dispatch.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
       || dispatch.phase !== "turn_start"
-      || dispatch.uncertain_local_effects === true) return false;
-  if (!Array.isArray(dispatch.results) || dispatch.results.length === 0) return false;
+      || dispatch.uncertain_local_effects === true) return null;
+  if (!Array.isArray(dispatch.results)) return null;
   let mutated = false;
   for (const row of dispatch.results) {
-    if (!row || typeof row !== "object" || Array.isArray(row)) return false;
-    if (localOnly && (row as JsonObject).external_writes_performed !== false) return false;
+    if (!row || typeof row !== "object" || Array.isArray(row)) return null;
+    if (localOnly && (row as JsonObject).external_writes_performed !== false) return null;
     const flag = (row as JsonObject).local_private_state_mutated;
-    if (typeof flag !== "boolean") return false;
+    if (typeof flag !== "boolean") return null;
     if (flag) mutated = true;
   }
   return mutated;
@@ -555,11 +557,11 @@ function turnStartHookExplainsStateWritten(result: JsonObject, localOnly = false
 function unspentStateWritten(result: JsonObject): boolean {
   const effects = object(result.effects);
   return effects.state_written === false
-    || (effects.state_written === true && turnStartHookExplainsStateWritten(result));
+    || (effects.state_written === true && turnStartHookMutation(result) === true);
 }
 
 function hookStoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean {
-  if (!turnStartHookExplainsStateWritten(result)) return false;
+  if (!turnStartHookMutation(result)) return false;
   const binding = unspentBinding(result, evidence);
   const lineage = object(object(result.receipt).lineage);
   if (binding?.binding_kind === "autonomous_replan") {
@@ -575,7 +577,8 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
   const binding = unspentBinding(result, evidence);
   return binding?.binding_kind === "todo" && binding.todo_id === object(object(result.receipt).lineage).todo_id
     && object(result.agent_selection).host_invoked === true
-    && object(result.agent_selection).todo_id === binding.todo_id;
+    && object(result.agent_selection).todo_id === binding.todo_id
+    && turnStartHookMutation(result) !== null;
 }
 
 function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject): number | null {
@@ -847,6 +850,30 @@ function directProgress(params: JsonObject): boolean {
     && object(receipt.lineage).todo_id === params.todo_id;
 }
 
+// A fresh, separately admitted task can reconcile its predecessor. This
+// neither retries the old invocation nor makes its receipt count as progress.
+function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
+    result: JsonObject, todo: string): JsonObject {
+  const held = {exclude_todo_id: todo};
+  const inspection = object(proof.inspection);
+  const binding = settlementIdentityFromPlan({settlement_plan: {identity: proof.identity}}).value;
+  if (proof.automatic !== true || !proof.source || proof.source !== proof.journal_host
+      || (proof.source !== proof.target && !changedExecutor(proof))
+      || inspection.schema_version !== "loopx_turn_journal_inspection_v1"
+      || inspection.journal_consistent !== true || inspection.turn_key_matches !== true
+      || inspection.goal_matches !== true || inspection.owner_matches !== true
+      || binding?.binding_kind !== "todo" || binding.goal_id !== actor.goal_id || binding.agent_id !== actor.agent_id
+      || binding.todo_id !== todo || binding.turn_instance_id !== proof.request_instance) return {};
+  if (has(result, "receipt")) {
+    const receipt = object(result.receipt);
+    if (inspection.journal_status !== "committed" || !isDeepStrictEqual(proof.receipt, receipt)
+        || receipt.turn_key !== proof.turn_key || receipt.settlement_effect_id !== binding.effect_id) return held;
+  } else if (proof.receipt !== null || !unresolvedHostStart(inspection)) return {};
+  const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
+  return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due
+    && turnStartHookMutation(result) !== null ? {resume_todo_id: todo} : held;
+}
+
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
   requestedObligation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
@@ -859,17 +886,19 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         || decision.effective_action !== EffectiveAction.NORMAL_RUN) return {};
     return exhaustedRecovery(result, params.recovered_progress, actor);
   }
-  // A selection alone does not establish whether dispatch happened. Keep the
-  // original task held across portfolio changes. This supplies no retry credit.
+  // Selection alone cannot establish whether dispatch happened. Only a
+  // matching live journal may reopen the task in a separate admission.
   const observation = object(result.journal_observation), selected = object(result.agent_selection);
   const proof = object(params.stop_observation);
   if (fresh.route !== "replan_required" && decision.effective_action === EffectiveAction.NORMAL_RUN
       && requestedObligation == null && result.ok === false && !has(result, "receipt")
-      && observation.scope === "original_turn" && observation.status === "unavailable"
-      && proof.selection_only === true && proof.journal === "absent" && changedExecutor(proof)
       && selected.host_invoked === true && typeof selected.todo_id === "string" && selected.todo_id
-      && object(result.effects).quota_spent === null && object(result.effects).scheduler_acknowledged === null) {
-    return {exclude_todo_id: selected.todo_id};
+      && object(result.effects).quota_spent === null && object(result.effects).scheduler_acknowledged === null
+      && observation.scope === "original_turn") {
+    if (observation.status === "unavailable" && proof.selection_only === true
+        && proof.journal === "absent" && changedExecutor(proof)) return {exclude_todo_id: selected.todo_id};
+    if (object(result.effects).host_invoked === true && observation.status === "observed"
+        && unresolvedHostStart(observation)) return retainedSelection(decision, actor, proof, result, selected.todo_id);
   }
   const quotaExhaustedReplan = fresh.route === "replan_required"
     && result.result_kind === "host_failure"
@@ -930,6 +959,10 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   // retried here. Only fresh, independently eligible siblings may proceed.
   const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
     || result.result_kind === "user_action_required");
+  // A committed repair retains its own obligation, never continuation credit.
+  const repair = result.status === "committed" && result.result_kind === "repair_required"
+    && selected.host_invoked === true && object(receipt.commit_eligibility).writeback === true;
+  if (repair) return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
   if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};
