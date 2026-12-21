@@ -6,6 +6,7 @@ import { setLocale } from '../src/i18n/index.js';
 import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
 import { resolveTurnTimeBounds, StoredTurnWork, storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
+import { FileLinkJump } from '../src/components/EntityMarkdown.js';
 import { CoreWorkTimeline, StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
 
 Object.assign(globalThis, { React, IS_REACT_ACT_ENVIRONMENT: true });
@@ -581,4 +582,46 @@ test('StoredTurnWork displays exact pre-open duration from paired transcript bou
   });
   t.after(() => act(async () => direct.unmount()));
   assert.match(textOf(direct), /查看过程/);
+});
+
+test('StoredTurnWork inside FileLinkJump shortens paths via roots while passing full path to openText', async t => {
+  localSession(t);
+  const root = '/repo/example-workspace';
+  const fullPath = `${root}/apps/workbench/packages/web/src/App.tsx`;
+  t.mock.method(globalThis, 'fetch', async () => new Response(
+    frame({ id: '1', kind: 'turn.started', payload: {} }, { created_at: '2026-04-01T10:00:00.000Z' })
+    + frame({
+      id: '2',
+      kind: 'agent.phase',
+      payload: { step: { id: 'r-app', kind: 'command', verb: 'read', state: 'completed', title: fullPath, detail: `read ${fullPath}` } },
+    })
+    + terminal({ created_at: '2026-04-01T10:00:05.000Z' }),
+  ));
+
+  const opened: string[] = [];
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(
+      React.createElement(
+        FileLinkJump.Provider,
+        { value: { openText: async (path: string) => { opened.push(path); } } },
+        React.createElement(StoredTurnWork, {
+          sessionId: 'sess-jump',
+          turnId: 't-jump',
+          token: 'tok',
+          roots: [root],
+        }),
+      ),
+    );
+  });
+  t.after(() => act(async () => { ui.unmount(); }));
+
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 't-jump' }));
+  await press(ui.root.findByProps({ className: 'step-head run-head' }));
+  const item = ui.root.findByProps({ 'data-work-step': 'r-app' });
+  await press(item.findByType('button'));
+  const targetBtn = item.findByProps({ className: 'file-link steward-work-step-target-btn' });
+  assert.equal(targetBtn.children.join(''), 'apps/workbench/packages/web/src/App.tsx');
+  await press(targetBtn);
+  assert.deepEqual(opened, [fullPath]);
 });

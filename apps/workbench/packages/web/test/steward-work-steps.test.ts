@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import * as React from 'react';
 import { createElement } from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
-import { setLocale } from '../src/i18n/index.js';
+import { ApiError } from '../src/api.js';
+import { setLocale, t as tr } from '../src/i18n/index.js';
 import type { ManagerWorkStep } from '../src/loopx/manager-steps.js';
 import {
   filterStewardStatusSteps,
@@ -13,6 +14,7 @@ import {
   pickLatestStatusLabel,
   resolveStewardProgressLabel,
 } from '../src/loopx/steward-work-steps.js';
+import { FileLinkJump } from '../src/components/EntityMarkdown.js';
 import { CoreWorkTimeline, StewardWorkSteps } from '../src/components/StewardWorkSteps.js';
 
 (globalThis as unknown as { React: typeof React }).React = React;
@@ -564,8 +566,115 @@ test('shortens workspace paths in step titles and targets, invokes onOpenFile wi
   });
   assert.deepEqual(opened, [fullPath, fullPath]);
   assert.deepEqual(copied, [fullPath]);
-  assert.equal(textOf(readItem.findByProps({ role: 'status' }).children), '已复制路径');
+  assert.equal(textOf(readItem.findByProps({ role: 'status' }).children), tr('view.noPreviewCopied'));
   await act(async () => { ui.unmount(); });
+});
+
+test('StewardWorkSteps FileTargetButton routes through FileLinkJump with shortened labels and copy fallback', async t => {
+  setLocale('zh');
+  const root = '/repo/example-workspace';
+  const textPath = `${root}/src/app.ts:12`;
+  const imagePath = `${root}/shots/ui.png`;
+  const htmlPath = `${root}/dist/index.html`;
+  const htmlLinePath = `${root}/dist/index.html:4`;
+  const missingPath = `${root}/src/missing.ts`;
+  const brokenPath = `${root}/src/broken.ts`;
+  const steps: ManagerWorkStep[] = [
+    { id: 's-text', kind: 'command', verb: 'read', state: 'completed', title: textPath },
+    { id: 's-img', kind: 'command', verb: 'read', state: 'completed', title: imagePath },
+    { id: 's-html', kind: 'command', verb: 'read', state: 'completed', title: htmlPath },
+    { id: 's-html-line', kind: 'command', verb: 'read', state: 'completed', title: htmlLinePath },
+    { id: 's-missing', kind: 'command', verb: 'read', state: 'completed', title: missingPath },
+    { id: 's-broken', kind: 'command', verb: 'read', state: 'completed', title: brokenPath },
+  ];
+
+  const textOpened: string[] = [];
+  const fileOpened: string[] = [];
+  const previewOpened: string[] = [];
+  const copied: string[] = [];
+  const prevDoc = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  const prevWin = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: { isSecureContext: true } });
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    value: { clipboard: { writeText: async (value: string) => { copied.push(value); } } },
+  });
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: {
+      createElement: () => ({ value: '', style: {}, setAttribute() {}, select() {}, setSelectionRange() {}, remove() {} }),
+      body: { appendChild() {} },
+      execCommand: () => false,
+    },
+  });
+  t.after(() => {
+    if (prevDoc) Object.defineProperty(globalThis, 'document', prevDoc);
+    else Reflect.deleteProperty(globalThis, 'document');
+    if (prevWin) Object.defineProperty(globalThis, 'window', prevWin);
+    else Reflect.deleteProperty(globalThis, 'window');
+    if (prevNav) Object.defineProperty(globalThis, 'navigator', prevNav);
+    else Reflect.deleteProperty(globalThis, 'navigator');
+  });
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(
+      createElement(
+        FileLinkJump.Provider,
+        {
+          value: {
+            openText: async (path: string) => {
+              if (path === missingPath) throw new ApiError('not found', {}, 404);
+              if (path === brokenPath) throw new Error('boom');
+              textOpened.push(path);
+            },
+            openFile: async (path: string) => {
+              fileOpened.push(path);
+            },
+            openPreview: (path: string) => {
+              previewOpened.push(path);
+            },
+          },
+        },
+        createElement(StewardWorkSteps, {
+          live: false,
+          roots: [root],
+          steps,
+        }),
+      ),
+    );
+  });
+  t.after(() => act(async () => { ui.unmount(); }));
+
+  await act(async () => { ui.root.findByProps({ 'data-steward-progress-bar': 'steps' }).props.onClick(); });
+  await act(async () => { ui.root.findByProps({ className: 'step-head run-head' }).props.onClick(); });
+
+  const clickTarget = async (stepId: string, expectedDisplay: string) => {
+    const item = ui.root.findByProps({ 'data-work-step': stepId });
+    await act(async () => { item.findByType('button').props.onClick(); });
+    const btn = item.findByProps({ className: 'file-link steward-work-step-target-btn' });
+    assert.equal(textOf(btn.children), expectedDisplay);
+    await act(async () => {
+      btn.props.onClick();
+      await new Promise(resolve => setImmediate(resolve));
+    });
+    return item;
+  };
+
+  await clickTarget('s-text', 'src/app.ts:12');
+  await clickTarget('s-img', 'shots/ui.png');
+  await clickTarget('s-html', 'dist/index.html');
+  await clickTarget('s-html-line', 'dist/index.html:4');
+  const missingItem = await clickTarget('s-missing', 'src/missing.ts');
+  const brokenItem = await clickTarget('s-broken', 'src/broken.ts');
+
+  assert.deepEqual(textOpened, [textPath, htmlLinePath]);
+  assert.deepEqual(fileOpened, [imagePath]);
+  assert.deepEqual(previewOpened, [htmlPath]);
+  assert.deepEqual(copied, [missingPath, brokenPath]);
+  assert.equal(textOf(missingItem.findByProps({ role: 'status' }).children), tr('view.missingCopied'));
+  assert.equal(textOf(brokenItem.findByProps({ role: 'status' }).children), tr('view.noPreviewCopied'));
 });
 
 test('CoreWorkTimeline shortens absolute path command titles via roots and preserves fullTitle tooltip', () => {

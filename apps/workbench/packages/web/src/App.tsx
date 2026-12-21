@@ -2641,6 +2641,18 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       },
     };
   }, [api, readerGoalBoundThread?.id, stewardFileLinks, openHtmlPreview, openPersonalFileLink, openThreadPicture, openPersonalPicture]);
+  const launchedRoots = useMemo(
+    () => [...new Set([...threadRoots, launched?.workspace ?? ''].filter(Boolean))],
+    [threadRoots, launched?.workspace],
+  );
+  const stewardRoots = useMemo(
+    () => [...new Set([personal?.directory ?? '', ...workdirs].filter(Boolean))],
+    [personal?.directory, workdirs],
+  );
+  const goalStewardRoots = useMemo(
+    () => [...new Set([readerGoalBoundThread?.cwd ?? '', readerGoalBoundThread?.cwdReal ?? '', ...stewardRoots].filter(Boolean))],
+    [readerGoalBoundThread?.cwd, readerGoalBoundThread?.cwdReal, stewardRoots],
+  );
 
   useEffect(() => {
     const onVisibility = () => {
@@ -5066,6 +5078,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               hostId={hostId}
               failure={null}
               goalScope={readerGoal}
+              roots={goalStewardRoots}
               unavailable={loopxRead.failure
                 ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
@@ -5117,6 +5130,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               token={token}
               hostId={hostId}
               failure={loopxRead.failure}
+              roots={stewardRoots}
               deferSessionOpen={deferStewardSession}
               onOpened={stewardOpening.finish}
               api={api}
@@ -5149,12 +5163,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             </button></div>}
           <FileLinkJump.Provider value={loopFileLinks}>
           {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
-            headerSlot={threadManagedTools}
+            headerSlot={threadManagedTools} roots={launchedRoots}
             note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
             onNoteConsumed={consumeNote} onNotesChange={onNotesChange} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
-              headerSlot={threadManagedTools}
+              headerSlot={threadManagedTools} roots={threadRoots}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined}
               note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}

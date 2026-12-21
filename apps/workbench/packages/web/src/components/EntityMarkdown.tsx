@@ -33,17 +33,17 @@ export function entityLinkLabel(kind: EntityTarget['kind']): string {
   return t('entity.openGoal');
 }
 
-function FileLinkAnchor({
-  path,
-  title,
-  children,
-}: {
-  path: string;
-  title?: string;
-  children?: ReactNode;
-}) {
-  const fileJump = useContext(FileLinkJump);
-  const linkTabIndex = useContext(LinkTabIndex);
+/**
+ * Shared file-link click routing, tooltip, and copy-on-failure status note
+ * for `FileLinkAnchor` and `FileTargetButton`. An explicit `onOpenFile` prop
+ * overrides `FileLinkJump` context (matching `EntityMarkdown`).
+ */
+export function useFileLinkAction(path: string, onOpenFile?: (path: string) => Promise<void>) {
+  const inherited = useContext(FileLinkJump);
+  const fileJump = useMemo(
+    () => (onOpenFile ? { openText: onOpenFile } : inherited),
+    [onOpenFile, inherited],
+  );
   const [note, setNote] = useState<string | null>(null);
   const mountedRef = useRef(true);
   useEffect(() => {
@@ -74,17 +74,52 @@ function FileLinkAnchor({
     else setNote(copied ? t('view.noPreviewCopied') : t('view.noPreview'));
   };
   const act = () => {
-    if (picture) fileJump.openFile!(ref.path).catch(failed);
-    else if (htmlPreview) fileJump.openPreview!(ref.path);
-    else if (fileJump?.openText) fileJump.openText(path).catch(failed);
-    else void copy();
+    if (picture) {
+      try {
+        void fileJump.openFile!(ref.path).catch(failed);
+      } catch (error) {
+        void failed(error);
+      }
+    } else if (htmlPreview) {
+      fileJump.openPreview!(ref.path);
+    } else if (fileJump?.openText) {
+      try {
+        void fileJump.openText(path).catch(failed);
+      } catch (error) {
+        void failed(error);
+      }
+    } else {
+      void copy();
+    }
   };
+  const defaultTitle = picture
+    ? t('view.viewImage', path)
+    : htmlPreview
+      ? t('view.previewPage')
+      : fileJump?.openText
+        ? t('view.openFile', path)
+        : t('view.copyPath', path);
+
+  return { note, act, defaultTitle };
+}
+
+function FileLinkAnchor({
+  path,
+  title,
+  children,
+}: {
+  path: string;
+  title?: string;
+  children?: ReactNode;
+}) {
+  const linkTabIndex = useContext(LinkTabIndex);
+  const { note, act, defaultTitle } = useFileLinkAction(path);
   return (
     <a
       className="file-link"
       role="button"
       tabIndex={linkTabIndex ?? 0}
-      title={title ?? (picture ? t('view.viewImage', path) : htmlPreview ? t('view.previewPage') : fileJump?.openText ? t('view.openFile', path) : t('view.copyPath', path))}
+      title={title ?? defaultTitle}
       onClick={(e) => {
         e.preventDefault();
         e.currentTarget.focus({ preventScroll: true });

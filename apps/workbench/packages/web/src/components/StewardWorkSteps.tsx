@@ -1,9 +1,8 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { copyText } from '../clipboard';
+import { memo, useId, useMemo, useState } from 'react';
 import { t } from '../i18n';
 import { shortenPaths } from '../paths';
 import { stepElapsedLabel, workSections, type WorkEntry } from '../timeline';
-import { EntityMarkdown } from './EntityMarkdown';
+import { EntityMarkdown, useFileLinkAction } from './EntityMarkdown';
 import { WorkRun, useWorkDisclosure, useWorkDuration } from './WorkTimeline';
 import type { ManagerTurnState } from '../loopx/manager';
 import { workActions, type ManagerWorkStep } from '../loopx/manager-steps';
@@ -222,57 +221,15 @@ function FileTargetButton({
   displayTarget: string;
   onOpenFile?: (path: string) => Promise<void>;
 }) {
-  const [note, setNote] = useState<string | null>(null);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (timerRef.current !== null) {
-        clearTimeout(timerRef.current);
-        timerRef.current = null;
-      }
-    };
-  }, []);
-
-  const showNote = (message: string) => {
-    if (!mountedRef.current) return;
-    if (timerRef.current !== null) clearTimeout(timerRef.current);
-    setNote(message);
-    timerRef.current = setTimeout(() => {
-      timerRef.current = null;
-      if (mountedRef.current) setNote(null);
-    }, 2200);
-  };
-
-  const copyFallback = async () => {
-    const ok = await copyText(fullTarget);
-    showNote(ok ? t('view.pathCopied') : t('view.copyFailedSelect'));
-  };
-
-  const handleClick = () => {
-    if (onOpenFile) {
-      try {
-        void onOpenFile(fullTarget).catch(() => {
-          void copyFallback();
-        });
-      } catch {
-        void copyFallback();
-      }
-    } else {
-      void copyFallback();
-    }
-  };
+  const { note, act, defaultTitle } = useFileLinkAction(fullTarget, onOpenFile);
 
   return (
     <div className="steward-work-step-target">
       <button
         type="button"
         className="file-link steward-work-step-target-btn"
-        title={onOpenFile ? t('view.openFile', fullTarget) : t('view.copyPath', fullTarget)}
-        onClick={handleClick}
+        title={defaultTitle}
+        onClick={act}
       >
         {displayTarget}
       </button>
