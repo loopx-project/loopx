@@ -56,7 +56,7 @@ def _review_basis(source, authority):
 
 
 class TodoDetailRequestMixin:
-    def _todo_handoff(self, *, transfer: bool = False) -> None:
+    def _todo_handoff(self, *, post: bool = False) -> None:
         """Share the original session and source checks across preview and explicit confirmation."""
         from ..chat import _stable_digest
         from ..agent_registry import registered_agent_ids_for_goal
@@ -71,11 +71,13 @@ class TodoDetailRequestMixin:
             return
         query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
         identity = {"goal_id", "agent_id", "goal_instance_id", "session_id"}
-        # Keep the session summary unselectable. A separate, explicit pair
-        # must include the entire review basis from Task detail. Never accept
-        # execution credentials, artifacts or a workspace in either query.
+        # A draft has no recipient. Keep the session summary unselectable
+        # and require the full task basis for either owner action.
         basis = {"schema_version", "provider_revision", "source_authority", "source_identity", "registry_sha256"}
-        selection = {"todo_id", "target_agent_id"} | basis
+        drafting = post and "target_agent_id" not in query
+        selection = {"todo_id"} | basis
+        if not drafting:
+            selection.add("target_agent_id")
         selected = selection <= set(query)
         extra = set(query) - identity
         if selected:
@@ -86,7 +88,7 @@ class TodoDetailRequestMixin:
             return self._send_error("Select one original Agent session.", status=400)
         managed = selected and "if_session_updated_at" in query
         owner = self.headers.get_all("X-LoopX-Local-Owner", []) == ["1"]
-        if transfer and (not managed or not owner):
+        if post and (not managed or not owner):
             return self._send_error("Select a managed session as the local owner.", status=403)
         goal, agent, session_id = (query[k][0] for k in ("goal_id", "agent_id", "session_id"))
         instance = query["goal_instance_id"][0] or None
@@ -121,8 +123,10 @@ class TodoDetailRequestMixin:
                 source.require_review({"source_identity": query["source_identity"][0]})
                 if query["registry_sha256"][0] != source.registry_sha256:
                     raise ValueError("Task registration changed")
-                scope = {"todo_id": query["todo_id"][0], "target_agent_id": query["target_agent_id"][0],
+                scope = {"todo_id": query["todo_id"][0],
                          "expected_provider_revision": query["provider_revision"][0]}
+                if not drafting:
+                    scope["target_agent_id"] = query["target_agent_id"][0]
             request = {
                 **scope, "runtime_root": str(source.runtime_root),
                 "goal_id": goal, "agent_id": agent, "session_id": session_id,
@@ -131,17 +135,36 @@ class TodoDetailRequestMixin:
             }
             review_id = None
             if managed and owner:
-                request["review_outputs"] = True
+                if not drafting:
+                    request["review_outputs"] = True
                 review_id = _stable_digest({"selection": query, "workspace": str(workspace),
                                             "routing": source.routing_registry_witness}, length=64)
-            if transfer:
-                body = self._read_json(max_bytes=1024)
-                if (body.get("confirm_transfer") is not True or set(body) != {"confirm_transfer", "review_id"}
-                        or body["review_id"] != review_id or review_id is None):
-                    raise ValueError("Review the original selection")
-                receipt = self._transfer_reviewed_task(source, workspace, request, original_source, review_id,
-                                                      {k: query[k][0] for k in basis})
-                return self._send_json(receipt)
+            if post:
+                body = self._read_json(max_bytes=32768 if drafting else 1024)
+                if drafting:
+                    context = body.get("context")
+                    if not isinstance(context, dict) or set(context) - {
+                            "work_summary", "approaches_tried", "next_steps", "files_touched"}:
+                        raise ValueError("Review the handoff fields")
+                    request.update(idle=True, context=context)
+                    if set(body) == {"preview_draft", "context"} and body["preview_draft"] is True:
+                        request.update(action="inspect", draft=True)
+                    elif (set(body) == {"confirm_prepare", "context", "draft_id", "review_id"}
+                          and body["confirm_prepare"] is True and isinstance(body["draft_id"], str)
+                          and body["review_id"] == _stable_digest({"selection": review_id, "draft": body["draft_id"]}, length=64)):
+                        review_id = body["review_id"]
+                        request.update(action="prepare", draft_id=body["draft_id"],
+                                       operation_id="chat-prepare:" + review_id)
+                    else:
+                        raise ValueError("Review the draft before saving")
+                else:
+                    if (body.get("confirm_transfer") is not True or set(body) != {"confirm_transfer", "review_id"}
+                            or body["review_id"] != review_id or review_id is None):
+                        raise ValueError("Review the original selection")
+                    request.update(action="transfer", operation_id="chat-handoff:" + review_id)
+                receipt = self._reviewed_task(source, workspace, request, original_source, review_id,
+                                              {k: query[k][0] for k in basis})
+                return self._send_json({"goal_instance_id": instance, **receipt})
             result = effect_runtime_result("coordination.local_authority.todo_continuation",
                 {"action": "inspect", **request}, timeout=CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS)
             if (result.get("ok") is not True or result.get("decision_read_from_provider") is not True
@@ -165,7 +188,8 @@ class TodoDetailRequestMixin:
         except (KeyError, TypeError, ValueError, RuntimeError, OSError):
             return self._send_error("Refresh the original Agent session to check its tasks.", status=409)
 
-    def _transfer_reviewed_task(self, source, workspace, request, original_source, review_id, basis):
+    def _reviewed_task(self, source, workspace, request, original_source, review_id, basis):
+        from ..chat import _stable_digest
         from .session_open import require_regular_session_paths
         from ..control_plane.coordination.authority_source_capture import authority_registry_source
         from ..control_plane.effect_runtime import CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS, effect_runtime_result
@@ -181,8 +205,8 @@ class TodoDetailRequestMixin:
         log.parent.mkdir(parents=True, exist_ok=True)
         # Serialize with host admission and session changes. Never reuse the
         # browser's view as proof of idle execution or rebase onto a new head.
-        with exclusive_cross_runtime_file_lock(log, operation="reviewed_task_transfer"), \
-                store._locked_session_path(sid, "reviewed_task_transfer"):
+        with exclusive_cross_runtime_file_lock(log, operation="reviewed_task_handoff"), \
+                store._locked_session_path(sid, "reviewed_task_handoff"):
             if (original_source() != (source, workspace)
                     or store.queued_turns(sid, strict=True, include_reserved=True)
                     or owed_host_turn_recovery(registry_path=source.registry_path, runtime_root=source.runtime_root,
@@ -198,15 +222,32 @@ class TodoDetailRequestMixin:
                 if witness["sha256"] != source.registry_sha256:
                     raise ValueError("Task registration changed")
                 result = effect_runtime_result("coordination.local_authority.todo_continuation", {
-                    **request, "action": "transfer", "operation_id": "chat-handoff:" + review_id,
+                    **request,
                     "expected_registry_sha256": source.registry_sha256, "registry_source": witness,
                 }, timeout=CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS)
+        if (result.get("ok") is not True or result.get("decision_read_from_provider") is not True
+                or result.get("legacy_fallback_used") is not False or result.get("source_authority") != basis["source_authority"]
+                or any(result.get(k) != request[k] for k in ("goal_id", "todo_id", "agent_id"))):
+            raise ValueError("Task source changed")
+        scope = {"ok": True, "goal_id": goal, "todo_id": request["todo_id"]}
+        if request["action"] == "inspect":
+            draft = result["draft"]
+            if (result.get("action") != "inspect" or _review_basis(source, result) != basis
+                    or original_source() != (source, workspace) or draft["recorded_outputs"]["ready"] is not True):
+                raise ValueError("Draft changed")
+            return {**scope, "agent_id": agent, "provider_revision": result["provider_revision"],
+                    "review_id": _stable_digest({"selection": review_id, "draft": draft["id"]}, length=64),
+                    "draft_id": draft["id"], "work_summary": draft["context"]["work_summary"],
+                    "failed_attempt_count": draft["failed_attempt_count"], "recorded_outputs": draft["recorded_outputs"]}
         receipt = result.get("result") or {}
-        if (result.get("ok") is not True or receipt.get("transferred") is not True
-                or result.get("decision_read_from_provider") is not True or result.get("legacy_fallback_used") is not False
-                or result.get("source_authority") != basis["source_authority"]
-                or any(result.get(k) != request[k] for k in ("goal_id", "todo_id", "agent_id", "target_agent_id"))
-                or receipt.get("claimed_by") != request["target_agent_id"]):
+        preparing = request["action"] == "prepare"
+        expected = agent if preparing else request["target_agent_id"]
+        if preparing:
+            if (result.get("action") != "prepare" or result.get("note_readback_verified") is not True
+                    or receipt.get("operation_id") != request["operation_id"]):
+                raise ValueError("The note could not be confirmed")
+        elif (receipt.get("transferred") is not True or result.get("target_agent_id") != expected
+              or receipt.get("claimed_by") != expected):
             raise ValueError("The transfer could not be confirmed")
         delivery = settle_canonical_todo_projection(result, registry_path=source.registry_path,
                                                      runtime_root=source.runtime_root, goal_id=goal)
@@ -215,10 +256,11 @@ class TodoDetailRequestMixin:
         todo = read.get("todo") or {}
         authority = read.get("authority_read") or {}
         if (original_source() != (source, workspace) or todo.get("todo_id") != request["todo_id"]
-                or todo.get("claimed_by") != request["target_agent_id"] or authority.get("decision_read_from_provider") is not True
-                or authority.get("source_authority") != basis["source_authority"]):
+                or todo.get("claimed_by") != expected or authority.get("decision_read_from_provider") is not True
+                or authority.get("source_authority") != basis["source_authority"]
+                or (preparing and authority["provider_revision"] != result["provider_revision"])):
             raise ValueError("Refresh the current task owner")
-        return {"ok": True, "goal_id": goal, "todo_id": todo["todo_id"], "claimed_by": todo["claimed_by"],
+        return {**scope, "claimed_by": todo["claimed_by"], **({"prepared": True} if preparing else {}),
                 "review_id": review_id, "projection_delivery": delivery.get("projection_delivery")}
 
     def _todo_detail(self) -> None:
