@@ -2866,6 +2866,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         pinnedThreadIds, shownThread, stickToBottom, optimistic, pendingCreations, refreshThreads: () => { void refreshThreads(); },
         onCreated: created,
         onRollback: () => onCreated?.(null),
+        onSteerError: handleError,
       });
     } catch (e) {
       // The composer keeps the draft; the dialog says it will still be there.
