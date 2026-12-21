@@ -966,8 +966,8 @@ class ChatRequestHandler(
             message, ingress_id, attachments = ingress_common.steering_turn_input(body, local=local)
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
+            from ..capabilities.native_chat.queued_admission import steer_web_turn, steering_message_id
             if local:
-                from ..capabilities.native_chat.queued_admission import steer_web_turn
                 def disconnected() -> bool:
                     readable, _, _ = select.select([self.connection], [], [], 0)
                     return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
@@ -999,9 +999,9 @@ class ChatRequestHandler(
             )
             return
         self._send_json({
-            "ok": True, "schema_version": "loopx_chat_turn_steer_v1",
-            "session_id": session_id, "turn_id": turn["turn_id"],
-            "client_ingress_id": ingress_id, "status": "delivered", "created": created,
+            "ok": True, "schema_version": "loopx_chat_turn_steer_v1", "status": "delivered",
+            "session_id": session_id, "turn_id": turn["turn_id"], "created": created,
+            "client_ingress_id": ingress_id, "message_id": steering_message_id(ingress_id),
         })
 
     def _interrupt_turn(self, session_id: str, turn_id: str) -> None:
