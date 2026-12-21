@@ -949,7 +949,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
             reference_obligation_id: obligation.obligation_id, options: [true, false]},
           rule: "Choose once in agent_vision.periodic_review. Copy both reference IDs from stride_control. " +
             "review=false: retain this active Todo with evidence-linked path_delta continue/no_change and omit stride_decision. " +
-            "After continue/no_change on this Todo, include its subsequent progress evidence_ref from " +
+            "Even with other plan entries, after continue/no_change on this Todo cite its subsequent progress evidence_ref from " +
             "decision_followthrough (ordinary_work.evidence or advanced observations) in path_delta.evidence_refs. " +
             "If uncertain, choose review=true. " +
             "review=true: review now with stride_decision even if retaining the route. Keep all gates and settle this Turn once.",

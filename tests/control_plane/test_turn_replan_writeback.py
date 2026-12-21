@@ -452,6 +452,9 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
         commit = (*refresh, "--classification", "fixture_repeat", "--delivery-boundary", "semantic_closeout",
                   "--agent-vision-json", str(path))
         if i == 2:
+            # Descriptive plan entries may coexist with a retained binding.
+            # They cannot turn the same task into new work.
+            vision["todo_delta"].append("Check subsequent inputs.")
             follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
             work, = follow["ordinary_work"]["evidence"]
             for ref in (f"artifact:renamed-{i}", *follow["previous_decision"]["path_delta"]["evidence_refs"]):

@@ -141,7 +141,9 @@ or `no_change` path. If the previous decision continued that same Todo
 under `ordinary_work.evidence` or `observations`. The record must have a
 matching Todo settlement identity and report `outcome_progress` or
 `primary_goal_outcome`. A typed observation must be `advanced`. This checks
-attribution only. If progress is uncertain, choose `true` and reassess
+attribution only. Adding a descriptive plan entry leaves the binding intact.
+Other requirements for a full review still apply.
+If progress is uncertain, choose `true` and reassess
 without having to switch tasks.
 
 At writeback the bound Todo itself must still be runnable
@@ -169,6 +171,7 @@ cannot establish the benefit of the other branch.
 从 `decision_followthrough` 的 `ordinary_work.evidence` 或 `observations` 选取原始
 `evidence_ref`。记录须匹配任务结算身份，结果为 `outcome_progress` 或
 `primary_goal_outcome`，如有类型化观察则须为 `advanced`。此检查只确认归属。
+附加计划说明不改变原任务绑定，仍须遵守其他完整复盘要求。
 进展存疑时选 `true` 复盘，仍可保留原任务。写回时当前执行者仍须能执行所保留的绑定任务，
 其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。
