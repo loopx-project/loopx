@@ -370,6 +370,21 @@ def test_terminal_fixture_rejects_foreign_routes(tmp_path: Path, option: str, sp
     assert outside.read_text() == "Owner state must remain unchanged.\n"
 
 
+def test_terminal_command_shape_keeps_only_known_operations() -> None:
+    from loopx.control_plane.testing.terminal_settlement_tool_behavior import _redacted_command_shape
+
+    for prefix, field, operation in [
+        ("git", "git_operation", "status"),
+        ("python -m", "python_module", "loopx.entrypoint"),
+        ("loopx todo", "loopx_command_action", "complete"),
+        ("loopx quota", "loopx_command_action", "context-read"),
+    ]:
+        assert _redacted_command_shape(f"{prefix} {operation}")[field] == operation
+        shape = _redacted_command_shape(f"{prefix} unrecognized_fixture_name")
+        assert shape[field] == "other"
+        assert "unrecognized_fixture_name" not in json.dumps(shape)
+
+
 def test_terminal_failure_receipt_does_not_echo_cli_or_model_text(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

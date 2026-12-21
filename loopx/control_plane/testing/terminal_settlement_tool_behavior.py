@@ -609,6 +609,10 @@ def _redacted_command_shape(command: str) -> dict[str, Any]:
         "stat",
         "test",
     }
+    # This vocabulary describes diagnostics only. It never admits a command.
+    def known(value: str | None, labels: set[str]) -> str | None:
+        return value if value is None or value in labels else "other"
+
     python_module = (
         tokens[2]
         if executable in {"python", "python3"}
@@ -626,18 +630,19 @@ def _redacted_command_shape(command: str) -> dict[str, Any]:
             if tokens and Path(tokens[0]).name in {"bash", "sh", "zsh"}
             else "workspace"
         ),
-        "workspace_operation": (
-            executable if executable in operation_allowlist else "other"
-        ),
+        "workspace_operation": known(executable, operation_allowlist),
         "git_operation": (
-            tokens[1]
+            known(tokens[1], {"status", "diff", "log", "show", "rev-parse", "ls-files"})
             if executable == "git" and len(tokens) > 1
             else None
         ),
-        "python_module": python_module,
+        "python_module": known(python_module, {"loopx.entrypoint", "loopx.cli", "json.tool"}),
         "contains_loopx": loopx_index >= 0,
         "loopx_command_path": command_path if loopx_index >= 0 else None,
-        "loopx_command_action": command_action if loopx_index >= 0 else None,
+        "loopx_command_action": known(
+            command_action,
+            {"add", "complete"} if command_path == "todo" else {"context-read", "should-run", "spend-slot"},
+        ),
         "operator_before_loopx": any(
             token in operators for token in tokens[: max(loopx_index, 0)]
         ),
