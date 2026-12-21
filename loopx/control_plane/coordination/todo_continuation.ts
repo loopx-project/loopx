@@ -138,7 +138,9 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   const selected = claims ? null : requireAuthorityStoreId(input.todo_id, "Todo id");
   const agentId = requireAuthorityStoreId(input.agent_id, "agent id");
   const sessionId = bounded(input.session_id, "session id", 160);
-  if (!["prepare", "inspect", "adopt"].includes(String(input.action))) throw new Error("invalid continuation action");
+  if (input.action !== "prepare" && input.action !== "inspect" && input.action !== "adopt") {
+    throw new Error("invalid continuation action");
+  }
   if (!Array.isArray(input.registered_agents) || !input.registered_agents.includes(agentId)) {
     return reject("actor_not_registered", "Use the registered lane bound to this host session");
   }
@@ -182,6 +184,14 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
     if (leased && !execution.allowed) return reject(execution.reason_code,
       "Preparation requires the current execution lease and admission; inspect the reported authority gap");
     const context = buildContextFromInput(input);
+    // Check required local inputs before replacing the owner's note. These
+    // paths never enter the receipt. The receiver checks its own workspace.
+    const artifacts = input.artifacts ?? [];
+    if (input.workspace !== undefined || !Array.isArray(artifacts) || artifacts.length) {
+      const inputs = await availability(input.workspace, artifacts, null);
+      if (!inputs.ready) return reject("continuation_not_ready",
+        "Restore the workspace or required artifacts and inspect the Todo before retrying the same operation.");
+    }
     const todoFacts = computeContinuationTodoFacts(todo);
     const noteObj = buildContinuationNote(context, sessionId, todoFacts);
     const note = JSON.stringify(noteObj);
@@ -191,9 +201,17 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
       patch: {note}, clear_fields: [],
       lease_idempotency_key: proof?.idempotency_key, lease_expected_version: proof?.expected_version});
     const current = await store.loadAuthority();
-    const verified = current.status === "loaded" &&
-      indexCoordinationProjection(current.head, goalId).todos.get(todoId)?.note === note;
-    return {ok: accepted.has(String(result.status)) && verified, action: "prepare", result,
+    // Adoption can advance the revision before a lost prepare reply is
+    // retried. Keep its original receipt, but verify the owner-bound facts
+    // and execution authority again even when the note bytes still match.
+    const committed = accepted.has(String(result.status));
+    const saved = current.status === "loaded" ? indexCoordinationProjection(current.head, goalId).todos.get(todoId) : undefined;
+    const verified = committed && current.status === "loaded" && saved?.note === note &&
+      computeContinuationTodoFacts(saved) === todoFacts &&
+      (!leased || continuationExecutionAuthority(current.head, authorityInput).allowed);
+    return {ok: verified, action: "prepare", result,
+      ...(committed && !verified ? {reason_code: "continuation_not_ready",
+        reason: "Preparation was recorded but current authority or context could not be verified. Inspect before transferring."} : {}),
       note_readback_verified: verified, goal_id: goalId, todo_id: todoId,
       provider_revision: current.status === "loaded" ? current.provider_revision : null};
   }
