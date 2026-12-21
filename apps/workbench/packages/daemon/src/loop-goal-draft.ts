@@ -43,6 +43,10 @@ export interface GoalDraftResult {
 }
 
 type AgentCandidate = { agent: string; model: string | null };
+type CandidateResolution =
+  | { kind: 'selected'; candidate: AgentCandidate }
+  | { kind: 'no_agent' }
+  | { kind: 'error' };
 type DraftManager = Pick<ThreadManager, 'allowedWorkdirs' | 'askOnce'> & {
   listAgents?: ThreadManager['listAgents'];
   personal?: Pick<ThreadManager['personal'], 'settings'>;
@@ -237,7 +241,7 @@ export class LoopGoalDraft {
     return agent ? { agent, model: normalizeModel(optionalString(stored.model, LIMITS.model)) } : null;
   }
 
-  private async resolveCandidate(input: Parsed): Promise<AgentCandidate | null> {
+  private async resolveCandidate(input: Parsed): Promise<CandidateResolution> {
     const discovery = object(this.store.hubSetting<unknown>('loopDiscovery', null));
     const discoveryAgent = optionalString(discovery.agent, LIMITS.agent);
     const discoveryModel = normalizeModel(optionalString(discovery.model, LIMITS.model));
@@ -250,82 +254,78 @@ export class LoopGoalDraft {
 
     if (typeof this.manager.listAgents !== 'function') {
       // Minimal mock manager without listAgents: honor explicit/configured agent directly.
-      return ordered[0] ?? null;
+      return ordered[0] ? { kind: 'selected', candidate: ordered[0] } : { kind: 'no_agent' };
     }
 
     let availableList: Array<{ id: string; available: boolean; hidden?: boolean }>;
     try {
       availableList = (await this.manager.listAgents()).filter(item => item.available && !item.hidden);
     } catch {
-      return null;
+      return { kind: 'error' };
     }
     const availableIds = new Set(availableList.map(item => item.id));
     for (const candidate of ordered) {
-      if (availableIds.has(candidate.agent)) return candidate;
+      if (availableIds.has(candidate.agent)) return { kind: 'selected', candidate };
     }
     for (const matches of PREFERRED_AGENT_MATCHERS) {
       const preferred = availableList.find(item => matches(item.id));
-      if (preferred) return { agent: preferred.id, model: null };
+      if (preferred) return { kind: 'selected', candidate: { agent: preferred.id, model: null } };
     }
     const fallback = availableList[0];
-    return fallback ? { agent: fallback.id, model: null } : null;
+    return fallback ? { kind: 'selected', candidate: { agent: fallback.id, model: null } } : { kind: 'no_agent' };
   }
 
   async draft(body: unknown, externalSignal?: AbortSignal): Promise<GoalDraftResult> {
     const input = this.parse(body);
-    if (externalSignal?.aborted) {
-      throw externalSignal.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted');
-    }
+    const abortError = () => externalSignal?.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted');
+    if (externalSignal?.aborted) throw abortError();
     const rules = (fallbackReason: GoalDraftFallbackReason): GoalDraftResult => input.source.freeform
       ? { title: input.draft.title, objective: input.draft.objective, ...freeformRules(input.draft.objective), generatedBy: 'rules', fallbackReason }
       : { ...input.draft, generatedBy: 'rules', fallbackReason };
-    const candidate = await this.resolveCandidate(input);
-    if (externalSignal?.aborted) {
-      throw externalSignal.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted');
-    }
-    if (!candidate) return rules('no_agent');
-    const { agent, model } = candidate;
-    const timeoutMs = this.options.modelTimeoutMs ?? (input.source.freeform ? FREEFORM_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+
     const controller = new AbortController();
-    const abortFromClient = () => controller.abort(externalSignal?.reason ?? new Error('goal draft aborted'));
-    if (externalSignal) {
-      if (externalSignal.aborted) abortFromClient();
-      else externalSignal.addEventListener('abort', abortFromClient, { once: true });
-    }
-    // The ask/askOnce implementation may ignore the abort signal (or hang). Race the client
-    // signal itself so a browser close rejects immediately instead of waiting for timeoutMs.
+    // listAgents() or ask/askOnce may ignore the abort signal (or hang). Race the client signal
+    // itself from the start so a browser close rejects immediately instead of waiting.
     let rejectExternal: ((reason?: unknown) => void) | undefined;
     const externalAbort = new Promise<never>((_resolve, reject) => {
       rejectExternal = reject;
-      if (externalSignal?.aborted) {
-        reject(externalSignal.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted'));
-      }
     });
+    externalAbort.catch(() => {});
     const onExternalAbort = () => {
-      rejectExternal?.(externalSignal?.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted'));
+      controller.abort(abortError());
+      rejectExternal?.(abortError());
     };
-    if (externalSignal && !externalSignal.aborted) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    if (externalSignal) externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+
     let timer: NodeJS.Timeout | undefined;
     let timedOut = false;
     try {
+      const candidatePromise = this.resolveCandidate(input);
+      candidatePromise.catch(() => {});
+      const resolution = await Promise.race([candidatePromise, externalAbort]);
+      if (externalSignal?.aborted) throw abortError();
+      if (resolution.kind === 'error') return rules('error');
+      if (resolution.kind === 'no_agent') return rules('no_agent');
+
+      const { agent, model } = resolution.candidate;
+      const timeoutMs = this.options.modelTimeoutMs ?? (input.source.freeform ? FREEFORM_DEFAULT_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
       const prompt = this.prompt(input);
-      const reply = await Promise.race([
-        (this.options.ask ? this.options.ask(agent, prompt, { model, signal: controller.signal })
-          : this.manager.askOnce(agent, prompt, { model, title: 'Loop goal draft', signal: controller.signal, recordPrompt: false, timeoutMs })),
-        new Promise<never>((_, reject) => { timer = setTimeout(() => { timedOut = true; reject(new Error('model_timeout')); controller.abort(); }, timeoutMs); }),
-        externalAbort,
-      ]);
-      const result = input.source.freeform ? this.refinedFreeform(reply, input) : this.refined(reply, input);
+      const askPromise = this.options.ask
+        ? this.options.ask(agent, prompt, { model, signal: controller.signal })
+        : this.manager.askOnce(agent, prompt, { model, title: 'Loop goal draft', signal: controller.signal, recordPrompt: false, timeoutMs });
+      askPromise.catch(() => {});
+      const timeoutPromise = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { timedOut = true; reject(new Error('model_timeout')); controller.abort(); }, timeoutMs);
+      });
+      const reply = await Promise.race([askPromise, timeoutPromise, externalAbort]);
+      const result = input.source.freeform ? this.refinedFreeform(reply) : this.refined(reply, input);
       return { ...result, agent, model };
     } catch (error) {
       // A client cancellation is not a degraded model answer: stop and let the caller unlock.
-      if (externalSignal?.aborted) {
-        throw externalSignal.reason instanceof Error ? externalSignal.reason : new Error('goal draft aborted');
-      }
+      if (externalSignal?.aborted) throw abortError();
       return rules(timedOut ? 'timeout' : 'error');
     } finally {
       clearTimeout(timer);
-      externalSignal?.removeEventListener('abort', abortFromClient);
       externalSignal?.removeEventListener('abort', onExternalAbort);
     }
   }
@@ -416,18 +416,17 @@ export class LoopGoalDraft {
     return { title: input.draft.title, objective, completion, boundary, generatedBy: 'model' };
   }
 
-  /** Freeform replies may improve the title and must still return usable completion/boundary. */
-  private refinedFreeform(reply: string, input: Parsed): GoalDraftResult {
+  /** Freeform replies must include all four non-empty fields; partial replies fall back to rules. */
+  private refinedFreeform(reply: string): GoalDraftResult {
     const parsed = object(extractJsonObject(reply));
+    const title = typeof parsed.title === 'string' ? sliceCodepoints(parsed.title.trim(), LIMITS.title).trim() : '';
     const objective = typeof parsed.objective === 'string' ? parsed.objective.trim() : '';
-    if (!objective || objective.length > LIMITS.text) throw new Error('model objective unusable');
-    const title = typeof parsed.title === 'string' && parsed.title.trim()
-      ? sliceCodepoints(parsed.title.trim(), LIMITS.title)
-      : input.draft.title;
-    const defaults = freeformRules(objective);
-    const completion = typeof parsed.completion === 'string' && parsed.completion.trim() ? parsed.completion.trim() : defaults.completion;
-    const boundary = typeof parsed.boundary === 'string' && parsed.boundary.trim() ? parsed.boundary.trim() : defaults.boundary;
-    if (completion.length > LIMITS.text || boundary.length > LIMITS.text || Array.from(title).length > LIMITS.title) throw new Error('model text too long');
+    const completion = typeof parsed.completion === 'string' ? parsed.completion.trim() : '';
+    const boundary = typeof parsed.boundary === 'string' ? parsed.boundary.trim() : '';
+    if (!title || !objective || !completion || !boundary) throw new Error('model draft incomplete');
+    if (objective.length > LIMITS.text || completion.length > LIMITS.text || boundary.length > LIMITS.text || Array.from(title).length > LIMITS.title) {
+      throw new Error('model text too long');
+    }
     return { title, objective, completion, boundary, generatedBy: 'model' };
   }
 }

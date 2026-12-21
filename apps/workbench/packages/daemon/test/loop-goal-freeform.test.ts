@@ -445,3 +445,51 @@ test('freeform: invalid agent/model fields return 400 and default timeout is 30_
     assert.deepEqual(timeouts, [30_000]);
   } finally { await f.close(); }
 });
+
+test('blind-review P2#1: partial freeform model reply missing title/completion/boundary degrades to rules error', async () => {
+  const f = fixture(['agy-cli']);
+  const draft = f.drafts({
+    ask: f.onAsk(JSON.stringify({ objective: 'Measure the real baseline and optimize repository check latency.' })),
+  });
+  try {
+    const result = await draft.draft(freeformBody('Optimize repository check latency'));
+    assert.equal(result.generatedBy, 'rules');
+    assert.equal(result.fallbackReason, 'error');
+    assert.equal(result.agent, undefined);
+    assert.equal(result.model, undefined);
+    assert.equal(result.objective, 'Optimize repository check latency');
+  } finally { await f.close(); }
+});
+
+test('blind-review P2#2: externalSignal abort rejects immediately while listAgents hangs', async () => {
+  const f = fixture();
+  let askCalls = 0;
+  f.manager.listAgents = () => new Promise(() => {});
+  const draft = f.drafts({ ask: async () => { askCalls += 1; return validReply(); } });
+  const controller = new AbortController();
+  const started = Date.now();
+  const pending = draft.draft(freeformBody(), controller.signal);
+  setTimeout(() => controller.abort(new Error('client gone')), 20);
+  try {
+    await assert.rejects(pending, /client gone/);
+    assert.ok(Date.now() - started < 1000, 'rejects promptly without waiting for listAgents');
+    assert.equal(askCalls, 0);
+  } finally { await f.close(); }
+});
+
+test('blind-review P2#3: listAgents throwing returns rules with fallbackReason error and leaks no raw text', async () => {
+  const f = fixture();
+  let askCalls = 0;
+  f.store.saveHubSetting('loopDiscovery', { agent: 'disc-agent', model: 'disc-model' });
+  f.manager.listAgents = async () => { throw new Error('SECRET_STDERR_DETAIL'); };
+  const draft = f.drafts({ ask: async () => { askCalls += 1; return validReply(); } });
+  try {
+    const result = await draft.draft(freeformBody());
+    assert.equal(askCalls, 0);
+    assert.equal(result.generatedBy, 'rules');
+    assert.equal(result.fallbackReason, 'error');
+    assert.equal(result.agent, undefined);
+    assert.equal(result.model, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /SECRET_STDERR_DETAIL/);
+  } finally { await f.close(); }
+});
