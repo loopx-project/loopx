@@ -153,15 +153,31 @@ function actionSummary(kind: TodoMutationKind, detail: TodoDetail, decision?: st
 
 type TaskSummary = Pick<Task, 'text' | 'evidence' | 'note' | 'reviewMaterials' | 'status'>;
 
+// Collapse wire metadata in the existing evidence view. This is display only.
+function continuationSummary(value: string) {
+  if (!value.trimStart().startsWith('{')) return;
+  try {
+    const entry = JSON.parse(value);
+    if (entry?.kind === 'loopx-explicit-continuation' && typeof entry.work_summary === 'string') {
+      return entry.work_summary.trim();
+    }
+  } catch { /* Free-form notes are displayed verbatim. */ }
+}
+
 function Evidence({ task }: { task: TaskSummary }) {
   const actions = useContext(GoalItemActions);
   const materials = task.reviewMaterials ?? [];
+  const summary = task.note && continuationSummary(task.note);
   return <>
-    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && <p key={value} className="goal-todo-inspector-text">
+    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && (
+      summary && value === task.note ? <details key={value} className="goal-todo-inspector-text">
+        <summary>{summary}</summary>
+        <p>{value}</p>
+      </details> : <p key={value} className="goal-todo-inspector-text">
       {splitAtRefs(value, findMessageRefs(value), ref => !!ref.url || !!actions).map((part, i) =>
         typeof part === 'string' ? part : <GoalArtifact key={i} onOpenFile={actions?.openFile}
           item={{ label: part.text, href: part.url ?? part.text, kind: part.url ? 'link' : 'file' }} />)}
-    </p>)}
+    </p>))}
     {materials.length > 0 && <div className="goal-artifacts">
       {materials.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
     </div>}
@@ -235,6 +251,7 @@ export function GoalTodoInspector({
   const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail; refreshKey: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
+  const [transfer, setTransfer] = useState<{ epoch: number; busy: boolean; owner?: string }>();
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pendingState, setPendingState] = useState<{ scopeKey: string; selectionEpoch: number; action: PendingActionState } | null>(null);
   const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; seq: number; message: string } | null>(null);
@@ -586,9 +603,17 @@ export function GoalTodoInspector({
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
 
+          {transfer?.epoch === selectionEpoch && transfer.owner && detail.owner === transfer.owner &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.sentTask', transfer.owner)}</p>}
           {!readOnly && !pending && token && hasExplicitRegisteredAgents && detail.goalId === goalId &&
             <TaskHandoffReview detail={detail} agents={availableAgents} token={token}
-              onRefresh={() => setReloadNonce(n => n + 1)} />}
+              onRefresh={() => setReloadNonce(n => n + 1)} onTransfer={(busy, target) => {
+                if (mountedRef.current && selectionEpochRef.current === selectionEpoch && scopeKeyRef.current === scopeKey) {
+                  setTransfer({ epoch: selectionEpoch, busy, owner: target });
+                  if (target) setReloadNonce(n => n + 1);
+                }
+                if (target) onMutated();
+              }} />}
 
           {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
             <section className="goal-todo-inspector-section" data-inspector-section="monitor">
@@ -708,7 +733,8 @@ export function GoalTodoInspector({
           </details>
 
           {showActions ? (
-            <section className="goal-todo-inspector-section goal-todo-inspector-actions">
+            <section className="goal-todo-inspector-section goal-todo-inspector-actions"
+              ref={node => { if (node) node.inert = transfer?.epoch === selectionEpoch && transfer.busy; }}>
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
                 {canRunMonitorNow ? (

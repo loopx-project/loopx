@@ -11,7 +11,7 @@
  * complete working context so the target agent does not need to re-explain
  * what was done, what failed, and what comes next.
  */
-import {stat} from "node:fs/promises";
+import {realpath, stat} from "node:fs/promises";
 import {isAbsolute, resolve, relative} from "node:path";
 import type {JsonObject} from "../effect_program.ts";
 import {DEFAULT_TASK_LEASE_TTL_SECONDS, LEASE_WORKSPACE_DIVERGENCE} from "../work_items/task_lease_record.ts";
@@ -23,7 +23,7 @@ import {executeCoordinationTodoUpdate} from "./todo_update.ts";
 import {decodeTaskLeaseProof} from "./task_lease_proof.ts";
 import {continuationExecutionAuthority, sealLeasedContinuationAdoption} from "./continuation_adoption.ts";
 import {COORDINATION_TODO_CLAIM_RECEIPT_SCHEMA, executeCoordinationTodoClaim, todoClaimRequestIdentity} from "./todo_claim.ts";
-import {claimExecutionKey, claimExecutionProof, type ClaimWorkspaceObserver} from "./claim_execution.ts";
+import {claimExecutionKey, claimExecutionProof, prepareClaimExecution, type ClaimWorkspaceObserver} from "./claim_execution.ts";
 import {registryAuthoritySourceCheck, requireReviewedRegistrySha256} from "./authority_source.ts";
 import {canonicalTaskLease} from "./task_lease_state.ts";
 import {leaseVersion, leaseIsActive} from "../work_items/task_lease_acquire.ts";
@@ -133,12 +133,36 @@ function buildContextFromInput(input: JsonObject): ContinuationNoteContext {
   return context;
 }
 
+/** Workbench reviews the recorded outputs in the original managed checkout.
+ * Only the count and readiness leave Core. Explicit CLI inputs stay separate. */
+async function recordedOutputs(workspace: string, note: JsonObject) {
+  const outputs = new Set<string>();
+  for (const file of (note.files_touched ?? []) as JsonObject[]) {
+    if (file.action === "deleted") outputs.delete(String(file.path));
+    if (file.action === "created" || file.action === "edited") outputs.add(String(file.path));
+  }
+  const count = outputs.size;
+  try {
+    const root = await realpath(workspace);
+    for (const name of outputs) {
+      const path = resolve(root, name);
+      const local = relative(root, path);
+      if (isAbsolute(name) || isAbsolute(local) || local.split(/[\\/]/u).includes("..") ||
+          await realpath(path) !== path || !(await stat(path)).isFile()) return {count, ready: false};
+    }
+    return {count, ready: true};
+  } catch {
+    return {count, ready: false};
+  }
+}
+
 /** A ready session owns no running execution. Obtain a new sender preparation
  * at the reviewed head, then move the claim and lease at exactly that commit.
  * An interrupted transfer can recover only its own preparation receipt. */
 async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId: string, todoId: string,
   owner: string, target: string | null, session: string, registered: string[], observeWorkspace?: ClaimWorkspaceObserver) {
   const fields = new Set([...requestFields, "registry_source", "expected_registry_sha256"]);
+  if (input.review_outputs === true) fields.add("review_outputs");
   if (!target || target === owner || Object.keys(input).some(key => !fields.has(key))) {
     return reject("invalid_continuation_request", "Select a different receiver for a prepared idle task without supplying execution proof");
   }
@@ -149,10 +173,19 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
   const workspace = requireAuthorityStoreId(input.workspace, "workspace");
   const artifacts = input.artifacts ?? [];
   const scope = {goal_id: goalId, todo_id: todoId};
-  const request = canonicalAuthoritySha256({...scope, owner, target, session, operation, revision, registry, workspace, artifacts});
+  const request = canonicalAuthoritySha256({...scope, owner, target, session, operation, revision, registry, workspace, artifacts,
+    ...(input.review_outputs === true ? {review_outputs: true} : {})});
   const preparation = "handoff-source:" + request;
   const execution = {...scope, actor_agent_id: owner, registered_agents: registered};
-  const currentInputs = async () => (await availability(workspace, artifacts, null)).ready && await sourceCurrent();
+  const currentInputs = async (head: JsonObject) => {
+    if (!(await availability(workspace, artifacts, null)).ready) return false;
+    if (input.review_outputs === true) {
+      const todo = indexCoordinationProjection(head, goalId).todos.get(todoId)!;
+      const note = validateContinuationNote(todo.note, computeContinuationTodoFacts(todo));
+      if (!note.valid || !note.note || !(await recordedOutputs(workspace, note.note)).ready) return false;
+    }
+    return sourceCurrent();
+  };
   const inspectSource = (head: JsonObject) => {
     const index = indexCoordinationProjection(head, goalId);
     const todo = index.todos.get(todoId);
@@ -178,7 +211,7 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
     if (lease && leaseIsActive(canonicalTaskLease(lease, goalId, todoId), new Date())) {
       return reject("todo_lease_conflict", "An execution still holds the task. Wait for it to finish or use its authorized transfer");
     }
-    if (!await currentInputs()) return reject("continuation_not_ready", "Restore required inputs and check the original registration");
+    if (!await currentInputs(head.head)) return reject("continuation_not_ready", "Restore required inputs and check the original registration");
     const claimed = await executeCoordinationTodoClaim(store, {...sender, required_handoff_mode: "hard_lease",
       now: new Date()}, sourceCurrent, observeWorkspace);
     receipt = await store.readReceipt(preparation);
@@ -215,7 +248,7 @@ async function transferIdleTodo(store: AuthorityStore, input: JsonObject, goalId
         throw new Error("Review the changed task before transferring");
       }
       await claimExecutionProof(store, current.head, {...execution, now: new Date()}, preparation, observeWorkspace);
-      if (!await currentInputs()) throw new Error("Restore required inputs and check the original registration");
+      if (!await currentInputs(current.head)) throw new Error("Restore required inputs and check the original registration");
     });
   if (!accepted.has(String(moved.status))) return {...reject(String(moved.reason_code ?? moved.conflict_kind ?? "continuation_not_ready"),
     "Sender preparation was recorded. Inspect current ownership and retry only the original request"), sender_prepared: true};
@@ -394,7 +427,17 @@ export async function executeTodoContinuation(store: AuthorityStore, value: unkn
   if (input.action === "inspect") {
     // Forward only the allowlisted preview to an authorized display. A missing
     // or stale account of earlier attempts cannot establish zero failures.
-    const preview = {...facts, agent_id: agentId, claimed_by: todo.claimed_by ?? null,
+    const lease = projection.leases.get(todoId);
+    let outputs;
+    if (input.review_outputs === true && targetAgentId && sameSession && note && environment.ready &&
+        observeWorkspace && (!lease || !leaseIsActive(canonicalTaskLease(lease, goalId, todoId), common.now))) {
+      // Run the existing, pure acquisition plan. A repository root can hold the
+      // recorded files but still be ineligible for an isolated code assignment.
+      const plan = await prepareClaimExecution(head.head, {...common, claimed_by: agentId,
+        operation_id: "handoff-preview"}, observeWorkspace).catch(() => null);
+      if (plan && "lease" in plan) outputs = await recordedOutputs(String(input.workspace), note);
+    }
+    const preview = {...facts, ...(outputs ? {recorded_outputs: outputs} : {}), agent_id: agentId, claimed_by: todo.claimed_by ?? null,
       source_session_matches: validNote ? sameSession : null,
       execution_authority: leased ? {allowed: execution.allowed, reason_code: execution.reason_code} : null,
       workspace_available: environment.workspace_available, artifact_count: environment.artifacts.length,

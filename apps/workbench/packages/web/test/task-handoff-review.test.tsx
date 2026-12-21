@@ -25,11 +25,11 @@ const preview = { ...source, todo_id: 'chapter', claimed_by: 'writer', note_stat
   next_action: 'inspect_with_proof', source_session_matches: true };
 const reply = { ok: true, ...source, goal_instance_id: 'first', target_agent_id: 'editor', preview };
 function view({ owner = true, registered = true, agents = ['writer', 'editor', 'reviewer'],
-  todoId = 'chapter', readOnly = false, refreshKey = 0 } = {}) {
+  todoId = 'chapter', onMutated = assert.fail as () => void, readOnly = false, refreshKey = 0 } = {}) {
   return <ManagedHandoffOwner.Provider value={owner}>
     <GoalTodoInspector token={fixtureToken} goalId="book" todoId={todoId} availableAgents={agents}
       role="agent" readOnly={readOnly} refreshKey={refreshKey} hasExplicitRegisteredAgents={registered}
-      knownTaskIds={['chapter', 'appendix']} onClose={assert.fail} onMutated={assert.fail} />
+      knownTaskIds={['chapter', 'appendix']} onClose={assert.fail} onMutated={onMutated} />
   </ManagedHandoffOwner.Provider>;
 }
 function controls(ui: ReactTestRenderer) {
@@ -166,4 +166,50 @@ test('inconsistent snapshots and execution grants never appear as a reviewed han
   await open();
   await choose('editor');
   assert.ok(has(t('loopx.handoff.differentSession')));
+});
+
+test('a reviewed idle transfer binds one receiver and retries the exact request until ownership is verified', async ctx => {
+  const id = 'a'.repeat(64);
+  let owner = 'writer', changes = 0;
+  const posts: string[] = [];
+  let release!: (value: Response) => void;
+  let reviewed = '';
+  ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
+    if (path.includes('/detail?')) return Response.json({ ...task, claimed_by: owner,
+      note: JSON.stringify({ kind: 'loopx-explicit-continuation', work_summary: 'Check the print edition' }) });
+    if (path.includes('/sessions?')) return Response.json(directory);
+    if (init.method === 'POST') {
+      assert.equal(path, reviewed);
+      assert.deepEqual(JSON.parse(String(init.body)), { confirm_transfer: true, review_id: id });
+      posts.push(path);
+      if (posts.length === 1) return new Promise<Response>(resolve => { release = resolve; });
+      owner = 'editor';
+      return Response.json({ ok: true, goal_id: 'book', todo_id: 'chapter', claimed_by: owner, review_id: id });
+    }
+    reviewed = path;
+    return Response.json({ ...reply, review_id: id, preview: { ...preview, next_action: 'resolve_execution',
+      recorded_outputs: { ready: true, count: 1 } } });
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view({ onMutated: () => { changes++; } })); });
+  ctx.after(() => act(() => ui.unmount()));
+  const { has, choose, click, open } = controls(ui);
+  await open();
+  await choose('editor');
+  assert.ok(has(t('loopx.handoff.checkedFiles', 1)));
+  assert.ok(ui.root.findAllByType('summary').some(item => item.children.includes('Check the print edition')));
+  await click(t('common.cancel'));
+  assert.equal(posts.length, 0);
+  await open();
+  await choose('editor');
+  await click(t('loopx.handoff.transferTask', 'editor'));
+  assert.equal(ui.root.findByType(HandoffChoice).props.locked, true);
+  await act(async () => release(Response.json({ ok: true, goal_id: 'book', todo_id: 'other', claimed_by: owner, review_id: id })));
+  assert.equal(changes, 0);
+  assert.ok(has(t('loopx.handoff.verifyOwner')));
+  await click(t('loopx.handoff.retryTransfer', 'editor'));
+  assert.equal(posts.length, 2);
+  assert.equal(changes, 1);
+  assert.ok(has(t('loopx.handoff.sentTask', 'editor')));
+  assert.ok(!has(t('loopx.handoff.retryTransfer', 'editor')));
 });

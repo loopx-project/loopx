@@ -149,6 +149,95 @@ def test_handoff_requires_the_selected_claim_receiver_and_reviewed_source(tmp_pa
         registry.write_text(registry.read_text() + "\n")
         denied({**managed, **selected})
         assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == before
+        # A fresh owner session can request a transfer only after explicitly
+        # preparing its own context and releasing execution between turns.
+        import contextlib
+        import io
+        from loopx.cli import main
+
+        def cli(*command):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                assert main(["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json", *command]) == 0
+            return json.loads(out.getvalue())
+
+        args = ["--goal-id", goal["id"], "--todo-id", task["todo_id"]]
+        cli("todo", "claim", *args, "--agent-id", "agent-a", "--claimed-by", "agent-a")
+        lease = cli("task-lease", "inspect", *args)["lease"]
+        proof = ["--task-lease-idempotency-key", lease["idempotency_key"],
+                 "--task-lease-expected-version", str(lease["version"])]
+        report = tmp_path / "report.txt"
+        report.write_text("First check")
+        context = tmp_path / "context.json"
+        context.write_text(json.dumps({"work_summary": detail["note"],
+            "files_touched": [{"path": report.name, "action": "created"}, {"path": "old.txt", "action": "deleted"}],
+            "approaches_tried": [{"approach": "First attempt", "outcome": "failed", "reason": "No data"}]}))
+        cli("handoff", "prepare", *args, "--agent-id", "agent-a", "--session-id", session["session_id"],
+            "--operation-id", "prepare-one", "--from-context", str(context), "--workspace", str(tmp_path),
+            "--expected-revision", read("detail", task)["review_basis"]["provider_revision"], *proof)
+        path = f"http://127.0.0.1:{server.server_port}/api/chat/todo/handoff?"
+        headers = {"X-LoopX-Local-Owner": "1", "Content-Type": "application/json"}
+
+        def request(query, body=None, *, owner=True, expected=200):
+            req = Request(path + urlencode(query), headers=headers if owner else {},
+                          data=None if body is None else json.dumps(body).encode())
+            if expected != 200:
+                with pytest.raises(HTTPError) as error:
+                    urlopen(req, timeout=30)
+                assert error.value.code == expected
+                return
+            with urlopen(req, timeout=30) as response:
+                return json.load(response)
+
+        def choice():
+            return {**managed, **task, **read("detail", task)["review_basis"], "target_agent_id": "agent-b"}
+
+        assert "review_id" not in request(choice())
+        cli("task-lease", "release", *args, "--owner", "agent-a", "--idempotency-key", lease["idempotency_key"],
+            "--expected-version", str(lease["version"]))
+        picked = choice()
+        review = request(picked)
+        assert review["preview"]["recorded_outputs"] == {"count": 1, "ready": True}
+        assert "review_id" not in request(picked, owner=False)
+        assert "review_id" not in request({**attached, **task, **read("detail", task)["review_basis"],
+                                          "target_agent_id": "agent-b"})
+        confirm = {"confirm_transfer": True, "review_id": review["review_id"]}
+        prepared = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"])
+        request(picked, confirm, owner=False, expected=403)
+        for override in [{"todo_id": "todo_other"}, {"if_session_updated_at": "stale"}, {"target_agent_id": "agent-c"},
+                         {"provider_revision": "stale"}, {"source_identity": "other"}, {"goal_instance_id": "changed"}]:
+            request({**picked, **override}, confirm, expected=409)
+        for change in [{"confirm_transfer": 1}, {"lease_proof": "other"}, {"workspace": "."}, {"review_id": "other"}]:
+            request(picked, {**confirm, **change}, expected=409)
+        from loopx.control_plane.quota import unsettled_host_turn
+
+        with monkeypatch.context() as hold:
+            hold.setattr(unsettled_host_turn, "owed_host_turn_recovery", lambda **_: {"todo_id": "todo_selected"})
+            request(picked, confirm, expected=409)
+        with monkeypatch.context() as hold:
+            hold.setattr(server.chat_store, "queued_turns", lambda *args, **kwargs: [{}])
+            request(picked, confirm, expected=409)
+        report.unlink()
+        assert "review_id" not in request(picked)
+        request(picked, confirm, expected=409)
+        report.write_text("First check")
+        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == prepared
+        sent = request(picked, confirm)
+        assert sent["claimed_by"] == "agent-b" and sent["review_id"] == confirm["review_id"]
+        assert not any(field in json.dumps(sent) for field in ("idempotency_key", detail["note"], report.name))
+        current = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"])
+        assert request(picked, confirm)["claimed_by"] == "agent-b"
+        assert read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal["id"]) == current
+        assert read("detail", {**task, "todo_id": "todo_other"})["claimed_by"] == "agent-a"
+        assert read("detail", task)["claimed_by"] == "agent-b"
+        assert server.chat_store.load_session(session["session_id"]) == session
+        receiver = cli("task-lease", "inspect", *args)["lease"]
+        assert receiver["owner"] == "agent-b"
+        inspect = cli("handoff", "inspect", *args, "--agent-id", "agent-b", "--session-id", "receiver",
+                      "--task-lease-idempotency-key", receiver["idempotency_key"],
+                      "--task-lease-expected-version", str(receiver["version"]))
+        assert inspect["can_adopt"] and inspect["digest"]["work_summary"] == detail["note"]
+        assert inspect["preview"]["failed_attempt_count"] == 1
     finally:
         server.shutdown()
         server.server_close()
