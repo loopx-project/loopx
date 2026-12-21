@@ -1339,10 +1339,14 @@ class ManagerInspection:
             if view == "agent_route":
                 from ...control_plane.collaboration.peer_host_route import resolve_peer_host_route
 
+                store_root = getattr(getattr(self, "source_store", None), "root", None)
+                chat_roots = [store_root.parent] if isinstance(store_root, Path) else None
                 result = resolve_peer_host_route(self.registry_path, goal_id=goal_id,
                                                 agent_id=arguments["agent_id"],
                                                 thread_link=arguments.get("thread_link"),
-                                                host_surface=arguments.get("host_surface"))
+                                                host_surface=arguments.get("host_surface"),
+                                                runtime_root=self.runtime_root,
+                                                chat_runtime_roots=chat_roots)
                 if not self.scope_valid():
                     return {"ok": False, "error": "authorization_changed"}
                 self.record(result)
