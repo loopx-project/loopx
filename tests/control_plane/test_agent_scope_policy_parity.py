@@ -434,21 +434,6 @@ def test_paired_origin_main_behavioral_parity() -> None:
                 excluded_agents=["peer-a"],
             ),
         ],
-        "route_continuation_replan_candidates": [
-            _todo(
-                "todo_sel_route_1",
-                "Continue route A",
-                index=1,
-                route_id="route-a",
-                route_continuation_reason="stale_handoff",
-            ),
-            _todo(
-                "todo_sel_route_skip",
-                "Not required",
-                index=2,
-                route_continuation_replan_required=False,
-            ),
-        ],
     }
     for agent_arg in ("peer-a", None):
         assert head_mod._agent_scope_deferred_resume_candidates(
@@ -466,11 +451,22 @@ def test_paired_origin_main_behavioral_parity() -> None:
         ) == baseline.agent_scope_blocking_handoff_gates(
             selector_summary, agent_id=agent_arg
         )
-    assert head_mod._agent_scope_route_continuation_replan_candidates(
-        selector_summary, agent_id="peer-a"
-    ) == baseline._agent_scope_route_continuation_replan_candidates(
-        selector_summary, agent_id="peer-a"
-    )
+
+
+def test_resume_fallback_differs_for_scoped_monitors_and_deferred_work() -> None:
+    ready = _todo("todo_ready", "Legacy ready", status="deferred", resume_ready=True)
+    blocked = _todo("todo_blocked", "Legacy blocked", status="deferred", resume_ready=False)
+    summary = {
+        "deferred_resume_candidates": [ready],
+        "current_agent_deferred_resume_candidates": [],
+        "monitor_blocked_resume_candidates": [blocked],
+        "unclaimed_monitor_blocked_resume_candidates": [None],
+    }
+    deferred = head_mod._agent_scope_deferred_resume_candidates
+    monitor = head_mod._agent_scope_monitor_blocked_resume_candidates
+    assert [row["todo_id"] for row in deferred(summary, agent_id="peer-a")] == ["todo_ready"]
+    assert monitor(summary, agent_id="peer-a") == []
+    assert [row["todo_id"] for row in monitor(summary, agent_id=None)] == ["todo_blocked"]
 
 
 def test_single_owner_ts_delegation_across_frontier_and_receipt_prepare(
@@ -480,7 +476,11 @@ def test_single_owner_ts_delegation_across_frontier_and_receipt_prepare(
 
     def _spy(method: str, params: dict[str, object]) -> object:
         if method == "agents.scope.evaluate":
-            observed_actions.append(str(params.get("action") or ""))
+            action = str(params.get("action") or "")
+            observed_actions.append(action)
+            if action in ("deferred_resume_candidates", "monitor_blocked_resume_candidates"):
+                lanes = params["agent_todo_summary"]
+                assert isinstance(lanes, dict) and set(lanes) == {f"current_agent_{action}"}
         return effect_runtime_projection_result(method, params)
 
     monkeypatch.setattr(head_mod, "effect_runtime_projection_result", _spy)
@@ -643,16 +643,10 @@ def test_single_owner_ts_delegation_across_frontier_and_receipt_prepare(
         work_lane_contract=adv_lane,
         candidate_should_run=True,
     )
-    route_candidates = head_frontier_mod._agent_scope_route_continuation_replan_candidates(
-        route_summary,
-        agent_id="peer-a",
-    )
-    assert observed_actions == [
-        "agent_scope_no_candidate_frontier",
-        "route_continuation_replan_candidates",
-    ]
+    assert observed_actions == ["agent_scope_no_candidate_frontier"]
     assert route_frontier is not None
-    assert route_frontier["route_continuation_replan_candidates"] == route_candidates
+    assert route_frontier["action"] == "successor_replan_required"
+    assert [row["route_id"] for row in route_frontier["route_continuation_replan_candidates"]] == ["route-shared"]
 
 
 def test_package_data_includes_agent_scope_policy_ts() -> None:
