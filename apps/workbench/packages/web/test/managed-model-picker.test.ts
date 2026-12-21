@@ -725,3 +725,132 @@ test('model with known efforts=[] clears stale effort from heading, aria-label, 
   assert.equal(warmUi.root.findByType(IconEffortGauge).props.level, null);
   act(() => warmUi.unmount());
 });
+
+test('commit-phase cleanup aborts pending save before post-commit microtask on unmount and session switch', async ctx => {
+  const confirmedResponse = (sessionId: string) => Response.json({
+    ok: true,
+    session: {
+      session_id: sessionId,
+      goal_id: 'goal-1',
+      goal_instance_id: 'inst-1',
+      managed_agent_id: 'builder',
+      channel_id: 'agent.builder',
+      session_mode: 'managed_runtime',
+      status: 'ready',
+      agent_id: 'agy-cli',
+      executor_endpoint_id: 'agy-cli',
+      agent_model_id: 'gemini-4-neon',
+      agent_reasoning_effort: 'medium',
+      requested_agent_model_id: 'gemini-4-helium',
+      requested_agent_reasoning_effort: 'medium',
+      model_settings_supported: true,
+      updated_at: '2026-12-21T02:05:00Z',
+    },
+  });
+
+  // 1) Unmount outside act: useLayoutEffect cleanup must abort and release synchronously on commit.
+  const unmountSave = deferred<Response>();
+  let unmountSignal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      unmountSignal = init?.signal as AbortSignal | undefined;
+      return unmountSave.promise;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const unmountReads: OriginalConversation[] = [];
+  const unmountPending: boolean[] = [];
+  const unmountUi = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+    onPending: active => unmountPending.push(active),
+    onRead: row => unmountReads.push(row),
+  }));
+  await act(async () => {
+    unmountUi.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  await act(async () => {
+    unmountUi.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const heliumBtn = unmountUi.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini 4 Helium'))!;
+    heliumBtn.props.onClick();
+  });
+  assert.equal(unmountSignal?.aborted, false);
+  assert.deepEqual(unmountPending, [true]);
+
+  // Deliberately call unmount() outside act() to capture the post-commit / pre-passive-effect window.
+  unmountUi.unmount();
+  assert.equal(unmountSignal?.aborted, true);
+  assert.deepEqual(unmountPending, [true, false]);
+
+  // Resolve in the microtask window before any passive effect flush.
+  unmountSave.resolve(confirmedResponse('sess-agy-1'));
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(unmountReads.length, 0);
+  assert.deepEqual(unmountPending, [true, false]);
+
+  // Drain any macrotask timers/passive effects and re-check.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(unmountReads.length, 0);
+  assert.deepEqual(unmountPending, [true, false]);
+
+  // 2) Session switch outside act: useLayoutEffect cleanup must abort and release synchronously on commit.
+  const switchSave = deferred<Response>();
+  let switchSignal: AbortSignal | undefined;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init?: RequestInit) => {
+    if (url.endsWith('/api/chat/agent-model-options')) return Response.json(agyCatalog);
+    if (url.endsWith('/model-settings')) {
+      switchSignal = init?.signal as AbortSignal | undefined;
+      return switchSave.promise;
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  });
+
+  const switchReads: OriginalConversation[] = [];
+  const switchPending: boolean[] = [];
+  const switchUi = create(React.createElement(ManagedModelPicker, {
+    target: agySession,
+    token: 'tok',
+    onPending: active => switchPending.push(active),
+    onRead: row => switchReads.push(row),
+  }));
+  await act(async () => {
+    switchUi.root.findByProps({ 'data-testid': 'managed-model-dial' }).props.onClick();
+  });
+  await act(async () => {
+    switchUi.root.findByProps({ 'data-testid': 'managed-model-choose' }).props.onClick();
+  });
+  await act(async () => {
+    const heliumBtn = switchUi.root.findAllByProps({ role: 'menuitemradio' })
+      .find(btn => allText(btn).includes('Gemini 4 Helium'))!;
+    heliumBtn.props.onClick();
+  });
+  assert.equal(switchSignal?.aborted, false);
+  assert.deepEqual(switchPending, [true]);
+
+  // Deliberately call update() outside act() to capture the post-commit / pre-passive-effect window.
+  switchUi.update(React.createElement(ManagedModelPicker, {
+    target: { ...agySession, sessionId: 'sess-agy-2' },
+    token: 'tok',
+    onPending: active => switchPending.push(active),
+    onRead: row => switchReads.push(row),
+  }));
+  assert.equal(switchSignal?.aborted, true);
+  assert.deepEqual(switchPending, [true, false]);
+
+  // Resolve in the microtask window before any passive effect flush.
+  switchSave.resolve(confirmedResponse('sess-agy-1'));
+  for (let i = 0; i < 6; i += 1) await Promise.resolve();
+  assert.equal(switchReads.length, 0);
+  assert.deepEqual(switchPending, [true, false]);
+
+  // Drain any macrotask timers/passive effects and re-check.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(switchReads.length, 0);
+  assert.deepEqual(switchPending, [true, false]);
+  act(() => switchUi.unmount());
+});

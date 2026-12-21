@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useIsNarrow } from '../hooks';
 import { t } from '../i18n';
 import { EFFORT_LABELS } from '../permissions';
@@ -91,6 +91,7 @@ export function ManagedModelPicker({
 
   const saveRequestRef = useRef<AbortController | null>(null);
   const leaseActiveRef = useRef(false);
+  const mounted = useRef(true);
   const onPendingRef = useRef(onPending);
   const onReadRef = useRef(onRead);
   onPendingRef.current = onPending;
@@ -103,13 +104,16 @@ export function ManagedModelPicker({
   }, []);
 
   // Only abort an in-flight save on real unmount or session/executor/auth change,
-  // never when the Popover closes.
-  useEffect(() => {
+  // never when the Popover closes. Layout cleanup runs synchronously during commit
+  // so post-commit microtasks cannot observe an un-aborted controller or live lease.
+  useLayoutEffect(() => {
+    mounted.current = true;
     setLoadedCatalog(undefined);
     setSaving(false);
     setSaveError(null);
     setOverrideSelection(null);
     return () => {
+      mounted.current = false;
       saveRequestRef.current?.abort();
       saveRequestRef.current = null;
       releaseLease();
@@ -142,7 +146,7 @@ export function ManagedModelPicker({
       signal,
     )
       .then(updated => {
-        if (controller.signal.aborted) return;
+        if (!mounted.current || controller.signal.aborted || saveRequestRef.current !== controller) return;
         const confirmed = activeSelection(updated);
         setOverrideSelection({
           model: confirmed.model,
@@ -154,14 +158,14 @@ export function ManagedModelPicker({
         onReadRef.current?.(updated);
       })
       .catch(() => {
-        if (controller.signal.aborted) return;
+        if (!mounted.current || controller.signal.aborted || saveRequestRef.current !== controller) return;
         setOverrideSelection(null);
         setSaveError(t('loopx.original.dialSaveFailed'));
       })
       .finally(() => {
         if (saveRequestRef.current === controller) {
           saveRequestRef.current = null;
-          if (!controller.signal.aborted) setSaving(false);
+          if (mounted.current && !controller.signal.aborted) setSaving(false);
           releaseLease();
         }
       });
