@@ -616,3 +616,18 @@ def test_reconciled_selection_returns_to_the_same_portfolio(steward, tmp_path, m
     assert result["quota_slot_spend_count"] == 1
     assert result["receipt"]["turn_key"] != recovered["receipt"]["turn_key"]
     assert store.load_turn(sid, first["turn_id"])["response"] == first["response"]
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_repair_uses_a_fresh_window(steward, tmp_path, monkeypatch, provider):
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, kind="repair_required")
+    _, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = first["response"]["native_loopx"]
+    assert result["result_kind"] == "repair_required" and result["quota_slot_spend_count"] == 1
+    assert continuation.advance_idle_session(service, actor) is None
+    _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch)

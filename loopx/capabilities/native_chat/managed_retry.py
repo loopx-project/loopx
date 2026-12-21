@@ -14,7 +14,7 @@ from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_leas
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.host_failure import extract_quota_reset_seconds
 from ...control_plane.turn_driver.loop_controller import (
-    ScheduledTurnCheck, direct_progress_eligible, executor_window, scheduled_turn_followups,
+    ScheduledTurnCheck, _interrupted_facts, direct_progress_eligible, executor_window, scheduled_turn_followups,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -969,6 +969,8 @@ def task_stop_observation(
     if proof:
         from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
 
+        if execution.get("result_kind") == "repair_required" and execution.get("replayed") is True:
+            proof.update(_interrupted_facts(completed_native_execution(turn)))
         proof.update(_executor_window(session, turn), observed_at_ms=time.time_ns() // 1_000_000,
                      poll_interval_ms=int(_DEFAULT_POLL_INTERVAL_SECONDS * 1000),
                      automatic=turn.get("_automatic_continuation"), bound_todo=request.get("todo_id"))

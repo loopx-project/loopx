@@ -143,6 +143,28 @@ test("progress history checks every slot and binds the latest receipt to the sam
       step_kind => ({step_kind, status, effect_id: id}))},
   });
   const first = make("start"), last = make("end");
+  // A hook can write local state while the task's own writeback is still unknown.
+  const replay = {...first, ok: true, replayed: true, dry_run: false, execution_mode: "isolated-headless",
+    quota_slot_spend_count: 1, effects: {host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false}};
+  const hook = {external_writes_performed: false, local_private_state_mutated: true};
+  const recover = (row: JsonObject, key = first.receipt.turn_key) => controllerRequest({
+    operation: "receipt", execution: replay,
+    interrupted: {schema_version: first.schema_version, mode: "run_once", ok: false,
+      effects_scope: "current_invocation", resume_turn_key: key,
+      effects: {host_invoked: null, state_written: true, quota_spent: null, scheduler_acknowledged: null},
+      turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+        phase: "turn_start", results: [row]},
+      journal_observation: {scope: "original_turn", status: "observed", journal_status: "in_progress",
+        journal_consistent: true, completed_phases: ["host_execute", "typed_result", "validation"],
+        recorded_effects: {host_invoked: true, state_written: null, quota_spent: false, scheduler_acknowledged: false},
+        recovery_decision: {action: "continue", can_continue: true, reinvoke_host: false,
+          resume_from: "durable_writeback", reason: "resolve_prepared_effect"}}},
+  }).ok;
+  assert.equal(recover(hook), true);
+  assert.equal(recover(hook, "another"), false);
+  assert.equal(recover({...hook, external_writes_performed: true}), false);
+  assert.equal(recover({...hook, local_private_state_mutated: false}), false);
+  assert.equal(recover({local_private_state_mutated: true}), false);
   const history = (older: JsonObject, maximum = "2", count = "2") => controllerRequest({
     operation: "progress_history", executions: [older, last],
     budget: {lineage: identity, max_turns: maximum, completed_turns: count},
@@ -498,6 +520,21 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     ...receipt, status: "committed", result_kind: "repair_required", commit_eligibility: {writeback: true},
   }};
   const closed = {...observed, receipt: repair.receipt, inspection: {...inspection, journal_status: "committed"}};
+  const noDebit = {...repair.receipt, commit_eligibility: {writeback: true, quota_spend: false, scheduler_ack: true}};
+  const bound = {...direct, status: "committed", result_kind: "repair_required", receipt: noDebit,
+    effects: {...zero, state_written: true}, scheduler: {completed: true}, settlement_result: {ok: true}};
+  const window = {...closed, receipt: noDebit, inspection: {...closed.inspection, recorded_effects: bound.effects}};
+  assert.deepEqual(checkWait(window, bound), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...window, observed_at_ms: due - 1}, bound), [{...held, next_eligible_at_ms: due}]);
+  for (const invalid of [{automatic: false}, {bound_todo: "another"}, {request_instance: "another"}, {receipt},
+    {inspection: {...window.inspection, recorded_effects: {...bound.effects, quota_spent: true}}}]) {
+    assert.deepEqual(checkWait({...window, ...invalid}, bound), [{}]);
+  }
+  for (const invalid of [{quota_slot_spend_count: 1}, {replayed: true}, {scheduler: {completed: false}},
+    {turn_start_capability_hook_dispatch: {...dispatch, uncertain_local_effects: true}},
+    {turn_start_capability_hook_dispatch: {...dispatch, results: [
+      {local_private_state_mutated: true, external_writes_performed: true},
+    ]}}]) assert.deepEqual(checkWait(window, {...bound, ...invalid}), [{}]);
   for (const [evidence, run] of [[live, interrupted], [closed, repair]] as const) {
     assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, run), [held]);
     assert.deepEqual(checkWait(evidence, run), [{resume_todo_id: identity.todo_id}]);
