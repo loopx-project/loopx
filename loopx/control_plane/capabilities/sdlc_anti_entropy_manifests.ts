@@ -931,6 +931,7 @@ interface JsBraceFrame {
   kind: JsBraceKind;
   parenDepth: number;
   bracketDepth: number;
+  atMemberPosition: boolean;
 }
 
 function isJsBlockBraceKind(kind: JsBraceKind): boolean {
@@ -972,11 +973,7 @@ const JS_RETURN_TYPE_BRACE_PREFIXES: ReadonlySet<string> = new Set([
   "asserts",
 ]);
 
-const JS_MEMBER_NAME_PREFIXES: ReadonlySet<string> = new Set([
-  "}",
-  ";",
-  ",",
-  "*",
+const JS_MEMBER_MODIFIER_TOKENS: ReadonlySet<string> = new Set([
   "static",
   "async",
   "get",
@@ -1030,6 +1027,26 @@ function isJsMemberNameFollowedByParenOrGeneric(
     return char === "(" || char === "<";
   }
   return false;
+}
+
+function jsMemberPositionFrame(
+  braceStack: readonly JsBraceFrame[],
+): JsBraceFrame | null {
+  if (braceStack.length === 0) return null;
+  const frame = braceStack[braceStack.length - 1]!;
+  return isJsClassBraceKind(frame.kind) || frame.kind === "expression"
+    ? frame
+    : null;
+}
+
+function clearJsMemberPosition(braceStack: readonly JsBraceFrame[]): void {
+  const frame = jsMemberPositionFrame(braceStack);
+  if (frame !== null) frame.atMemberPosition = false;
+}
+
+function setJsMemberPosition(braceStack: readonly JsBraceFrame[]): void {
+  const frame = jsMemberPositionFrame(braceStack);
+  if (frame !== null) frame.atMemberPosition = true;
 }
 
 function scanJsTemplate(context: LexerContext, startIndex: number): number {
@@ -1134,7 +1151,9 @@ function scanJsCode(
     constEnumPending = false;
     const functionReturnTypeColonPendingBefore = functionReturnTypeColonPending;
     functionReturnTypeColonPending = false;
+    const memberPositionBefore = jsMemberPositionFrame(braceStack)?.atMemberPosition ?? false;
     if (char === "'" || char === '"') {
+      clearJsMemberPosition(braceStack);
       index = scanJsString(context, index, char);
       regexAllowed = false;
       lastToken = "value";
@@ -1142,6 +1161,7 @@ function scanJsCode(
       continue;
     }
     if (char === "`") {
+      clearJsMemberPosition(braceStack);
       index = scanJsTemplate(context, index);
       regexAllowed = false;
       lastToken = "value";
@@ -1149,6 +1169,7 @@ function scanJsCode(
       continue;
     }
     if (char === "/") {
+      clearJsMemberPosition(braceStack);
       if (regexAllowed) {
         const regexEnd = findJsRegexEnd(source, index);
         if (regexEnd !== null) {
@@ -1172,6 +1193,7 @@ function scanJsCode(
       continue;
     }
     if ((char === "+" || char === "-") && next === char) {
+      clearJsMemberPosition(braceStack);
       blankLexRange(context, index, index + 2);
       index += 2;
       statementStart = false;
@@ -1182,16 +1204,36 @@ function scanJsCode(
       while (isIdentifierPartChar(source[end])) end += 1;
       const token = source.slice(index, end);
       if (lastToken === "." || lastToken === "?." || lastToken === "#") {
+        clearJsMemberPosition(braceStack);
         regexAllowed = false;
         statementStart = false;
         lastToken = "value";
         index = end;
         continue;
       }
+      const preservesMemberPosition = memberPositionBefore
+        && JS_MEMBER_MODIFIER_TOKENS.has(token);
+      if (!preservesMemberPosition) clearJsMemberPosition(braceStack);
       const wasStatementStart = statementStart;
       const enclosingFrame = braceStack.length > 0
         ? braceStack[braceStack.length - 1]!
         : null;
+      if (
+        functionReturnTypeBraceDepth > 0
+        && (
+          token === "function"
+          || token === "class"
+          || token === "interface"
+          || token === "enum"
+          || token === "namespace"
+        )
+      ) {
+        regexAllowed = false;
+        statementStart = false;
+        lastToken = token;
+        index = end;
+        continue;
+      }
       if (
         (token === "function" || token === "class")
         && !wasStatementStart
@@ -1202,11 +1244,9 @@ function scanJsCode(
         )
         && parenDepth === enclosingFrame.parenDepth
         && bracketDepth === enclosingFrame.bracketDepth
-        && (
-          lastToken === "{"
-          || JS_MEMBER_NAME_PREFIXES.has(lastToken)
-        )
+        && memberPositionBefore
       ) {
+        enclosingFrame.atMemberPosition = false;
         if (isJsMemberNameFollowedByParenOrGeneric(source, end)) {
           functionPendingKind = "block";
           functionParamsParenDepth = null;
@@ -1312,6 +1352,7 @@ function scanJsCode(
       ) {
         end += 1;
       }
+      clearJsMemberPosition(braceStack);
       regexAllowed = false;
       lastToken = "value";
       statementStart = false;
@@ -1328,6 +1369,9 @@ function scanJsCode(
       const kind = poppedFrame?.kind ?? "block";
       if (kind === "type" && functionReturnTypeBraceDepth > 0) {
         functionReturnTypeBraceDepth -= 1;
+      }
+      if (isJsBlockBraceKind(kind)) {
+        setJsMemberPosition(braceStack);
       }
       const blockLike = isJsBlockBraceKind(kind);
       regexAllowed = blockLike;
@@ -1376,7 +1420,13 @@ function scanJsCode(
           kind = "expression";
         }
       }
-      braceStack.push({ kind, parenDepth, bracketDepth });
+      clearJsMemberPosition(braceStack);
+      braceStack.push({
+        kind,
+        parenDepth,
+        bracketDepth,
+        atMemberPosition: isJsClassBraceKind(kind) || kind === "expression",
+      });
       regexAllowed = true;
       lastToken = "{";
       statementStart = isJsBlockBraceKind(kind)
@@ -1385,6 +1435,7 @@ function scanJsCode(
       continue;
     }
     if (char === "(") {
+      clearJsMemberPosition(braceStack);
       parenDepth += 1;
       if (functionPendingKind !== null && functionParamsParenDepth === null) {
         functionParamsParenDepth = parenDepth;
@@ -1400,6 +1451,7 @@ function scanJsCode(
       continue;
     }
     if (char === "[") {
+      clearJsMemberPosition(braceStack);
       bracketDepth += 1;
       regexAllowed = true;
       lastToken = "[";
@@ -1408,6 +1460,7 @@ function scanJsCode(
       continue;
     }
     if (char === ")") {
+      clearJsMemberPosition(braceStack);
       let controlClosed = false;
       if (parenDepth > 0) {
         const closingDepth = parenDepth;
@@ -1433,6 +1486,7 @@ function scanJsCode(
       continue;
     }
     if (char === "]") {
+      clearJsMemberPosition(braceStack);
       if (bracketDepth > 0) bracketDepth -= 1;
       regexAllowed = false;
       lastToken = "value";
@@ -1440,7 +1494,16 @@ function scanJsCode(
       index += 1;
       continue;
     }
+    if (char === ",") {
+      setJsMemberPosition(braceStack);
+      regexAllowed = true;
+      lastToken = ",";
+      statementStart = false;
+      index += 1;
+      continue;
+    }
     if (char === "<") {
+      clearJsMemberPosition(braceStack);
       if (functionReturnTypeActive) functionReturnTypeAngleDepth += 1;
       regexAllowed = true;
       lastToken = "<";
@@ -1449,6 +1512,7 @@ function scanJsCode(
       continue;
     }
     if (char === "=" && next === ">") {
+      clearJsMemberPosition(braceStack);
       regexAllowed = true;
       lastToken = "=>";
       statementStart = false;
@@ -1456,6 +1520,7 @@ function scanJsCode(
       continue;
     }
     if (char === ">") {
+      clearJsMemberPosition(braceStack);
       if (functionReturnTypeActive && functionReturnTypeAngleDepth > 0) {
         functionReturnTypeAngleDepth -= 1;
       }
@@ -1466,6 +1531,7 @@ function scanJsCode(
       continue;
     }
     if (char === "." || char === "#") {
+      clearJsMemberPosition(braceStack);
       regexAllowed = false;
       lastToken = char;
       statementStart = false;
@@ -1473,6 +1539,7 @@ function scanJsCode(
       continue;
     }
     if (char === "?" && next === ".") {
+      clearJsMemberPosition(braceStack);
       regexAllowed = false;
       lastToken = "?.";
       statementStart = false;
@@ -1480,7 +1547,11 @@ function scanJsCode(
       continue;
     }
     if (char === ";") {
-      if (parenDepth === 0) {
+      if (
+        parenDepth === 0
+        && functionReturnTypeBraceDepth === 0
+        && functionReturnTypeAngleDepth === 0
+      ) {
         functionPendingKind = null;
         functionParamsParenDepth = null;
         nextFunctionBodyKind = null;
@@ -1492,6 +1563,7 @@ function scanJsCode(
         functionReturnTypeAngleDepth = 0;
         functionReturnTypeBraceDepth = 0;
       }
+      setJsMemberPosition(braceStack);
       regexAllowed = true;
       lastToken = ";";
       const insideClass = braceStack.length > 0
@@ -1501,6 +1573,7 @@ function scanJsCode(
       continue;
     }
     if (char === ":") {
+      clearJsMemberPosition(braceStack);
       if (functionReturnTypeColonPendingBefore && nextFunctionBodyKind !== null) {
         functionReturnTypeActive = true;
         functionReturnTypeAngleDepth = 0;
@@ -1518,6 +1591,9 @@ function scanJsCode(
       statementStart = false;
       index += 1;
       continue;
+    }
+    if (!(char === "*" && memberPositionBefore)) {
+      clearJsMemberPosition(braceStack);
     }
     regexAllowed = true;
     lastToken = char;

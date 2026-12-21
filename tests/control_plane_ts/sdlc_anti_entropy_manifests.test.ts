@@ -727,6 +727,153 @@ test("JS object and class methods named function or class keep method bodies exe
   }
 });
 
+test("JS return-type literal semicolons and keyword members preserve the pending function body", () => {
+  const cases: Array<[readonly string[], readonly string[]]> = [
+    [
+      [
+        "function f(): { a: number; b: string } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): Promise<{ a: number; b: string }> {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): {",
+        "  a: number;",
+        "  b: string;",
+        "} {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): { m(): void; n(): string } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): { function(): void } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): { function: () => void } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): { function?: () => void } {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): Promise<{ function(): void }> {}",
+        "/legacy_render_card/.test(x);",
+      ],
+      [],
+    ],
+    [
+      [
+        "function f(): { a: number; b: string } {",
+        "  function inner() {}",
+        "  /legacy_render_card/.test(x);",
+        "  legacy_render_card();",
+        "}",
+      ],
+      ["legacy_render_card();"],
+    ],
+  ];
+  for (const [lines, expectedLines] of cases) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: lines },
+    );
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      expectedLines,
+      lines.join("\n"),
+    );
+  }
+});
+
+test("JS async and multiplication before function expressions stay value expressions", () => {
+  const expressionLines = [
+    "const o = { x: async function() { return 1; } / legacy_render_card() / 2 };",
+    "class A { x = async function() { return 1; } / legacy_render_card() / 2 }",
+    "const o = { x: 2 * function() { return 1; } / legacy_render_card() / 3 };",
+  ];
+  for (const line of expressionLines) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: [line] },
+    );
+    assert.equal(detected.symbol_resurrections.length, 1, line);
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line_index),
+      [1],
+      line,
+    );
+    assert.equal(detected.symbol_resurrections[0]?.line, line, line);
+  }
+
+  const methodCases: Array<[string, readonly string[]]> = [
+    [
+      "object async method named function",
+      [
+        "const o = { async function() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} };",
+      ],
+    ],
+    [
+      "class async method named function",
+      [
+        "class A { async function() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} }",
+      ],
+    ],
+    [
+      "class static method named class",
+      [
+        "class A { static class() {",
+        "  function inner() {}",
+        '  /"/.test(x); legacy_render_card();',
+        "} }",
+      ],
+    ],
+  ];
+  for (const [label, lines] of methodCases) {
+    const detected = detectRetiredSymbolInFile(
+      "loopx/extensions/lark/module.ts",
+      { added_lines: lines },
+    );
+    assert.deepEqual(
+      detected.symbol_resurrections.map((entry) => entry.line),
+      ['/"/.test(x); legacy_render_card();'],
+      label,
+    );
+  }
+});
+
 test("unified diff lexical streaming keeps head-side context and added lines in order", () => {
   const fnPatch = [
     "@@ -1,3 +1,4 @@",
