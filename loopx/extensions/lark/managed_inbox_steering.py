@@ -20,7 +20,7 @@ import json
 import shlex
 import shutil
 import time
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -62,11 +62,10 @@ from .joined_chat_speak_policy import (
     is_joined_inbox_message_idle_eligible,
     is_joined_chat_route_key,
     is_route_authorized_by_session,
-    list_authorized_joined_chat_routes,
 )
 from .private_images import _IMAGE as _LARK_IMAGE_PATTERN, private_message_caption, private_message_images
 from .private_json import write_private_json_atomic
-from .routed_inbox import ResolvedInbox, resolve_routed_lark_inbox_source
+from .routed_inbox import InboxRoutes, ResolvedInbox
 
 _DELIVERY_BINDING_SCHEMA_VERSION = "lark_managed_steering_delivery_v0"
 _FAILED_TURN_STATUSES = frozenset({"failed", "timed_out", "interrupted"})
@@ -495,67 +494,24 @@ def format_mention_steering_message(
     return "\n".join(lines)
 
 
-def _resolve_route_inbox(
+def _session_inboxes(
     service: Any,
     actor: Mapping[str, Any],
-    route: str,
-) -> tuple[Path, Path, Mapping[str, Any], Path, ResolvedInbox] | None:
-    registry, runtime = native_goal_source(service.controller, actor["goal_id"])
-    goal, project, _ = resolve_goal_project_route(
-        registry_path=registry, goal_id=actor["goal_id"]
-    )
-    config = goal_inbox_config(goal, agent_id=actor["agent_id"])
-    if not config:
-        return None
-    target = resolve_routed_lark_inbox_source(
-        project=project, config_path=config, route_key=route
-    )
-    source = target.config
-    if not source["enabled"] or not source["inbox_path"].is_dir():
-        return None
-    reply_cfg = source.get("reply")
-    if not isinstance(reply_cfg, Mapping) or reply_cfg.get("enabled") is not True:
-        return None
-    return registry, runtime, goal, project, target
-
-
-def _expand_session_reply_routes(
-    service: Any,
-    actor: Mapping[str, Any],
-    routes: tuple[str, ...] | list[str],
-) -> tuple[str, ...]:
-    """Expand any ``joined:*`` wildcard into currently authorized dynamic joined routes."""
-    expanded: list[str] = []
-    seen: set[str] = set()
-    dynamic_keys: list[str] | None = None
-    for route in routes:
-        if route == JOINED_CHAT_WILDCARD_ROUTE:
-            if dynamic_keys is None:
-                dynamic_keys = []
-                try:
-                    registry, _ = native_goal_source(service.controller, actor["goal_id"])
-                    goal, project, _ = resolve_goal_project_route(
-                        registry_path=registry, goal_id=actor["goal_id"]
-                    )
-                    cfg = goal_inbox_config(goal, agent_id=actor["agent_id"])
-                    if cfg:
-                        dynamic_keys = [
-                            str(dyn["route_key"])
-                            for dyn in list_authorized_joined_chat_routes(
-                                project=project, config_path=cfg
-                            )
-                        ]
-                except (OSError, ValueError):
-                    dynamic_keys = []
-            for key in dynamic_keys:
-                if key not in seen:
-                    seen.add(key)
-                    expanded.append(key)
-            continue
-        if route not in seen:
-            seen.add(route)
-            expanded.append(route)
-    return tuple(expanded)
+    routes: Sequence[str],
+    *,
+    strict: bool = False,
+) -> Iterator[tuple[str, Path, Path, Mapping[str, Any], Path, ResolvedInbox]]:
+    try:
+        registry, runtime = native_goal_source(service.controller, actor["goal_id"])
+        goal, project, _ = resolve_goal_project_route(registry_path=registry, goal_id=actor["goal_id"])
+        config = goal_inbox_config(goal, agent_id=actor["agent_id"])
+        if config:
+            for route, target in InboxRoutes(project, config).reply_inboxes(routes, strict=strict):
+                yield route, registry, runtime, goal, project, target
+    except (OSError, ValueError):
+        # Only an explicit static idle request reports missing bindings to the caller.
+        if strict:
+            raise
 
 
 def _running_turn_actor(
@@ -756,15 +712,12 @@ def steer_running_inbox(
     observations[sid] = (tid, tick + 5, prev_snapshot)
 
     route_targets = []
-    for route in _expand_session_reply_routes(service, actor, routes):
+    for resolved in _session_inboxes(service, actor, routes):
+        route, *_, target = resolved
+        directory = target.config["inbox_path"]
         try:
-            resolved = _resolve_route_inbox(service, actor, route)
-            if resolved is None:
-                continue
-            *_, target = resolved
-            directory = target.config["inbox_path"]
             stamp = (route, directory, directory.stat().st_mtime_ns, target.grant_key)
-        except (OSError, ValueError):
+        except OSError:
             continue
         route_targets.append((stamp, resolved))
 
@@ -780,7 +733,7 @@ def steer_running_inbox(
     now = datetime.now(timezone.utc)
 
     complete = True
-    for (route, *_), (registry, runtime, goal, project, target) in route_targets:
+    for _, (route, registry, runtime, goal, project, target) in route_targets:
         ref, source_cfg = target.ref, target.config
         delivery_root = _managed_delivery_root(service.controller, fallback_runtime=runtime)
         # Use the enrolled route's private pending projection. Old material in any
@@ -1016,12 +969,6 @@ def deliver_idle_mention(
     runner: CommandRunner | None = None,
 ) -> dict[str, Any] | None:
     """Convert one pending bound-route @mention into a native same-session Turn."""
-    if route == JOINED_CHAT_WILDCARD_ROUTE:
-        for concrete_route in _expand_session_reply_routes(service, actor, (route,)):
-            delivered = deliver_idle_mention(service, actor, concrete_route, runner=runner)
-            if delivered is not None:
-                return delivered
-        return None
     sid = str(actor["session_id"])
     current = _enrolled(service, actor, route)
     try:
@@ -1034,15 +981,23 @@ def deliver_idle_mention(
         pass
     if current.get("active_turn_id") or service.store.queued_turns(sid):
         return None
-    try:
-        resolved = _resolve_route_inbox(service, actor, route)
-    except (OSError, ValueError):
-        if not is_joined_chat_route_key(route):
-            raise
+    strict = route != JOINED_CHAT_WILDCARD_ROUTE and not is_joined_chat_route_key(route)
+    for resolved in _session_inboxes(service, actor, (route,), strict=strict):
+        delivered = _deliver_idle_route(service, actor, *resolved, runner=runner)
+        if delivered is not None:
+            return delivered
+    return None
+
+
+def _deliver_idle_route(
+    service: Any, actor: Mapping[str, Any], route: str, registry: Path,
+    runtime: Path, goal: Mapping[str, Any], project: Path, target: ResolvedInbox,
+    *, runner: CommandRunner | None,
+) -> dict[str, Any] | None:
+    sid = str(actor["session_id"])
+    current = _enrolled(service, actor, route)
+    if current.get("active_turn_id") or service.store.queued_turns(sid):
         return None
-    if resolved is None:
-        return None
-    registry, runtime, goal, project, target = resolved
     ref, source_cfg = target.ref, target.config
     _resolve_lark_activation("drain", runtime_root_arg=str(runtime))
     is_dynamic = is_joined_chat_route_key(route)

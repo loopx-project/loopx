@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Collection, Mapping, Sequence
-from functools import partial
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from functools import cached_property, partial
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -31,6 +31,7 @@ from .event_inbox import (
 )
 from .inbox_reply import REPLY_RECEIPT_PURPOSE_FINAL_ANSWER, read_verified_reply_receipt
 from .joined_chat_speak_policy import (
+    JOINED_CHAT_WILDCARD_ROUTE,
     SPEAK_POLICY_FULL_PARTICIPANT,
     SPEAK_POLICY_READ_ONLY_ALERT,
     SPEAK_POLICY_REPLY_ON_MENTION,
@@ -688,9 +689,7 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
             return {"ok": status == "not_captured", "schema_version": "lark_material_review_readback_v0",
                     "status": status, "write_performed": False}
         return read_material_review(next(iter(matches.values())), message)
-    selected = resolve_routed_lark_inbox_source(
-        project=project, config_path=config_path, route_key=route_key, include_observe_only=True,
-    )
+    selected = InboxRoutes(project, config_path).resolve(route_key, include_observe_only=True)
     return read_material_review(selected.config, message)
 
 
@@ -710,44 +709,64 @@ def resolve_routed_lark_inbox_route(
 ) -> str:
     """Resolve one explicit top-level route without exposing its target."""
 
-    return resolve_routed_lark_inbox_source(
-        project=project, config_path=config_path, route_key=route_key, include_observe_only=include_observe_only,
-    ).ref
+    return InboxRoutes(project, config_path).resolve(route_key, include_observe_only=include_observe_only).ref
 
 
-def resolve_routed_lark_inbox_source(
-    *,
-    project: str | Path,
-    config_path: str | Path,
-    route_key: str | None,
-    include_observe_only: bool = False,
-) -> ResolvedInbox:
-    """Keep the validated target and its reference together for a single read."""
+class InboxRoutes:
+    """Resolve one read or poll. Never share discovery across calls or use it as send authority."""
 
-    kind, source = _load_inbox_source(project, config_path)
-    requested = str(route_key or "").strip()
-    if kind == "inbox":
-        if requested not in {"", "default"}:
-            raise ValueError("single Lark inbox accepts only the default route")
-        return ResolvedInbox(str(config_path), source)
-    routes = source["routes"]
-    matches = [
-        ResolvedInbox(str(route["event_inbox_config_ref"]), route["inbox"])
-        for route in routes
-        if str(route["route_key"]) == requested
-    ]
-    if not matches and is_joined_chat_route_key(requested):
-        for dyn in joined_routes_for_collector(source):
-            if dyn["route_key"] == requested and (include_observe_only or joined_route_has_grant(dyn)):
-                matches.append(ResolvedInbox(
-                    str(dyn["event_inbox_config_ref"]), _joined_inbox_config(project, dyn),
+    def __init__(self, project: str | Path, config_path: str | Path) -> None:
+        self.kind, self.source = _load_inbox_source(project, config_path)
+        self.ref = str(config_path)
+        # The collector loader already enforces unique static routes and targets.
+        self.static = {row["route_key"]: row for row in self.source.get("routes", ())}
+
+    @cached_property
+    def joined(self) -> dict[str, list[dict[str, Any]]]:
+        by_key: dict[str, list[dict[str, Any]]] = {}
+        if self.kind == "collector":
+            for row in joined_routes_for_collector(self.source):
+                by_key.setdefault(row["route_key"], []).append(row)
+        return by_key
+
+    def resolve(self, key: str | None, *, include_observe_only: bool = False) -> ResolvedInbox:
+        requested = str(key or "").strip()
+        if self.kind == "inbox":
+            if requested not in {"", "default"}:
+                raise ValueError("single Lark inbox accepts only the default route")
+            return ResolvedInbox(self.ref, self.source)
+        if requested and (row := self.static.get(requested)) is not None:
+            return ResolvedInbox(str(row["event_inbox_config_ref"]), row["inbox"])
+        if is_joined_chat_route_key(requested):
+            matches = self.joined.get(requested, [])
+            if len(matches) == 1 and (include_observe_only or joined_route_has_grant(matches[0])):
+                dyn = matches[0]
+                return ResolvedInbox(
+                    str(dyn["event_inbox_config_ref"]), _joined_inbox_config(self.source["project"], dyn),
                     (dyn["speak_policy"], tuple(dyn["approved_message_ids"])),
-                ))
-    if not requested or len(matches) != 1:
-        raise ValueError(
-            "routed Lark inbox requires exactly one configured route_key"
-        )
-    return matches[0]
+                )
+        raise ValueError("routed Lark inbox requires exactly one configured route_key")
+
+    def reply_inboxes(self, routes: Sequence[str], *, strict: bool) -> Iterator[tuple[str, ResolvedInbox]]:
+        """Expand wildcards in session order and isolate unavailable targets."""
+        seen: set[str] = set()
+        for route in routes:
+            try:
+                keys = self.joined.keys() if route == JOINED_CHAT_WILDCARD_ROUTE else (route,)
+            except (OSError, ValueError):
+                continue
+            for key in keys:
+                if key in seen:
+                    continue
+                seen.add(key)
+                try:
+                    target = self.resolve(key)
+                    config = target.config
+                    if config["enabled"] and config["reply"]["enabled"] and config["inbox_path"].is_dir():
+                        yield key, target
+                except (OSError, ValueError):
+                    if strict:
+                        raise
 
 
 def acknowledge_routed_lark_event_inbox(

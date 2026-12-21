@@ -10,6 +10,7 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -527,8 +528,6 @@ def test_configure_continuation_accepts_joined_wildcard_and_rejects_arbitrary_wi
 
 
 def test_running_grant_change_revisits_pending_mention_without_new_inbox_file(tmp_path, monkeypatch):
-    from unittest.mock import Mock
-
     from loopx.extensions.lark import managed_inbox_steering as steering
 
     project = _init_project(tmp_path)
@@ -552,7 +551,7 @@ def test_running_grant_change_revisits_pending_mention_without_new_inbox_file(tm
 
     svc = Mock()
     session = dict(session_id="sid", managed_agent_id="worker", goal_id="demo", continue_goal=True,
-                   continuation_reply_routes=[JOINED_CHAT_WILDCARD_ROUTE], active_turn_id="turn")
+                   continuation_reply_routes=[route, JOINED_CHAT_WILDCARD_ROUTE, "primary-route"], active_turn_id="turn")
     turn = dict(turn_id="turn", status="running", upstream_turn_id="running", origin="lark",
                 client_turn_id="inbox.initial", started_at="2020-01-01T00:00:00Z")
     svc.store.load_session.return_value = session
@@ -563,11 +562,15 @@ def test_running_grant_change_revisits_pending_mention_without_new_inbox_file(tm
     monkeypatch.setattr(steering, "_resolve_lark_activation", lambda *a, **kw: None)
     monkeypatch.setattr(steering, "_reconcile_existing_ingress_if_settled", lambda *a, **kw: None)
     observations = {}
+    discovery = Mock(wraps=Path.iterdir)
+    monkeypatch.setattr(Path, "iterdir", lambda path: discovery(path))
 
     def poll():
         if observations:
             observations["sid"] = ("turn", 0, observations["sid"][2])
+        discovery.reset_mock()
         steering.steer_running_inbox(svc, session, turn, observations)
+        assert sum(call.args == (policy.parent,) for call in discovery.call_args_list) == 1
 
     poll()
     svc.admit.assert_not_called()
@@ -621,7 +624,15 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
             "mentions": [{"id": {"open_id": "ou_bot0000000002"}, "name": "SyntheticBot"}],
         },
     ]
+    # Both routes sort before the healthy owner route. Isolate a damaged
+    # configuration and a damaged ACK without repeating session recovery.
+    broken = ("oc_badconfig0001", "oc_badledger0001")
+    for i, chat_id in enumerate(broken):
+        events.append(dict(events[-1], event_id=f"evt_broken_{i}", message_id=f"om_broken_{i}", chat_id=chat_id))
     _run_collector_events(tmp_path, project, cfg, events)
+    joined = project / ".loopx/inbox/joined-chats"
+    (joined / joined_chat_route_key(broken[0]) / "inbox.json").write_text("{")
+    (joined / joined_chat_route_key(broken[1]) / "processed.json").write_text("{")
 
     sid = "d" * 32
     actor = {
@@ -717,8 +728,12 @@ def test_managed_inbox_steering_expands_joined_wildcard_and_delivers_authorized_
         assert policy.read_text() != granted
         assert not submitted
     policy.write_text(granted)
+
+    reconcile = Mock()
+    monkeypatch.setattr(steering, "reconcile_pending_managed_inbox_deliveries", reconcile)
     delivered = steering.deliver_idle_mention(svc, actor, JOINED_CHAT_WILDCARD_ROUTE)
     assert delivered is not None and delivered["turn_id"] == "turn-joined-1"
+    reconcile.assert_called_once()
     assert len(submitted) == 1
     assert "om_steer_hit0001" in submitted[0]["prompt"]
     assert "om_steer_miss001" not in submitted[0]["prompt"]
