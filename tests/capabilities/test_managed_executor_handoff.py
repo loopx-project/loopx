@@ -165,6 +165,32 @@ def _transferred_reader(steward, tmp_path, monkeypatch, provider):
     return store, runtime, sid, client, post, proof
 
 
+@pytest.mark.parametrize("native", ["other-thread", None])
+def test_resumed_reader_checks_the_native_thread_before_dispatch(steward, tmp_path, monkeypatch, native):
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, "sqlite")
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Read the new revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": native})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    thread = moved["upstream_thread_id"]
+    assert client.opens[-1]["resume"] == thread
+    assert not client.prompts and not client.live_sessions and sid not in runtime.adapters
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+    # The guarded launch cannot bypass a queued input. Explicit session
+    # recovery must retry that same accepted Turn on a confirmed connection.
+    queued = store.turn_for_client(sid, "read-again")
+    assert queued["status"] == "queued"
+    runtime.resume_session(session_id=sid, work_dir=request["work_dir"], objective=request["objective"])
+    assert finish(runtime, queued)["status"] == "completed"
+    assert client.opens[-1]["resume"] == thread and len(client.prompts) == 1
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tmp_path, monkeypatch, provider):
     store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, provider)
