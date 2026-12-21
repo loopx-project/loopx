@@ -414,6 +414,9 @@ def test_pr_head_cannot_weaken_or_bypass_base_profile_and_triggers_governance_di
         return proc.stdout.strip()
 
     git("init", "-b", "main")
+    git("remote", "add", "origin", "https://github.com/example-org/verification-repo.git")
+    git("commit", "--allow-empty", "-m", "Establish base without a review profile")
+    base_without_profile = git("rev-parse", "HEAD")
     profile_file = repo / REPOSITORY_REVIEW_PROFILE_PATH
     profile_file.parent.mkdir(parents=True, exist_ok=True)
     profile_file.write_text(json.dumps(_sample_profile(), indent=2), encoding="utf-8")
@@ -444,6 +447,34 @@ def test_pr_head_cannot_weaken_or_bypass_base_profile_and_triggers_governance_di
     assert loaded is not None
     assert loaded["profile_revision"] == 1
     assert len(loaded["required_evidence_overlays"]) == 2
+
+    # A local, repository-bound immutable base proves presence or absence
+    # without reading the PR branch, working copy or GitHub contents endpoint.
+    def unavailable_profile(args: list[str], *, cwd: Path | None = None) -> Any:
+        raise RuntimeError("TLS handshake timeout")
+
+    pinned = _sample_pr(number=1, files=[], base_oid=base_oid)
+    empty = _sample_pr(number=2, files=[], base_oid=base_without_profile)
+    git("replace", base_oid, git("rev-parse", "HEAD"))
+    attach_base_review_profiles_from_github(
+        [pinned, empty], repository="example-org/verification-repo",
+        cwd=repo, run_gh_json=unavailable_profile,
+    )
+    git("replace", "-d", base_oid)
+    assert pinned["base_review_profile"]["profile_digest"] == loaded["profile_digest"]
+    assert "base_review_profile" not in empty
+
+    for repository, ref in (
+        ("example-org/other", base_oid),
+        ("example-org/verification-repo", BASE_A),
+        ("example-org/verification-repo", "main"),
+    ):
+        unknown = _sample_pr(number=3, files=[], base_oid=ref, repository=repository)
+        with pytest.raises(ReviewProfileValidationError, match="TLS handshake timeout"):
+            attach_base_review_profiles_from_github(
+                [unknown], repository=repository, cwd=repo, run_gh_json=unavailable_profile,
+            )
+        assert "base_review_profile" not in unknown
 
     pr = _sample_pr(
         files=[
@@ -636,6 +667,16 @@ def test_github_profile_loader_pins_base_ref_deduplicates_and_handles_404() -> N
             run_gh_json=fake_gh_500_subprocess,
         )
     assert err_500.value.error_code == "review_profile_read_error"
+
+    def fake_gh_connection_failure(args: list[str], *, cwd: Path | None = None) -> Any:
+        raise subprocess.CalledProcessError(1, ["gh", *args], stderr="TLS handshake timeout")
+
+    # The numeric substring in a commit SHA is part of the command, not an HTTP response.
+    with pytest.raises(ReviewProfileValidationError, match="TLS handshake timeout"):
+        load_repository_review_profile_from_github(
+            "example-org/verification-repo", "404" + "a" * 37,
+            run_gh_json=fake_gh_connection_failure,
+        )
 
     # Direct loader raises typed ReviewProfileValidationError when remote profile is malformed.
     bad_encoded = base64.b64encode(b'{"schema_version": "wrong"}').decode("ascii")

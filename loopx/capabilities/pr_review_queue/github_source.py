@@ -222,6 +222,15 @@ def _read_git(args: list[str], *, cwd: Path) -> bytes:
     ).stdout
 
 
+def _github_origin(cwd: Path) -> str | None:
+    remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
+    match = re.fullmatch(
+        r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
+        r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
+    )
+    return match[1].casefold() if match else None
+
+
 def _recover_git_pr_files(
     *, repository: str, snapshot: dict[str, Any], observed: list[dict[str, Any]],
     cwd: Path | None,
@@ -234,12 +243,7 @@ def _recover_git_pr_files(
         return None
     head, base = cast(str, head), cast(str, base)
     try:
-        remote = _read_git(["remote", "get-url", "origin"], cwd=cwd).decode().strip()
-        match = re.fullmatch(
-            r"(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)"
-            r"([^/]+/[^/]+?)(?:\.git)?/?", remote,
-        )
-        if not match or match[1].casefold() != repository.casefold():
+        if _github_origin(cwd) != repository.casefold():
             return None
         for oid in (head, base):
             _read_git(["cat-file", "-e", f"{oid}^{{commit}}"], cwd=cwd)
