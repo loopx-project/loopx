@@ -591,6 +591,9 @@ def _next_advancement(
             result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
                 final_recovery = result
+        if result is None and controller is not None and not choices and max_turns is None:
+            from .managed_progress import recovered_bound_repair
+            result = recovered_bound_repair(controller, turn)
         slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
         substituted = False
         if choices and controller is not None and first is turn and (
@@ -628,7 +631,8 @@ def _next_advancement(
                     or actual.get("turn_key") in keys
                     or actual.get("settlement_effect_id") in effects):
                 return None
-        if controller is not None and result.get("status") == "stopped" and not substituted:
+        repair = not choices and max_turns is None and result.get("result_kind") == "repair_required"
+        if controller is not None and (result.get("status") == "stopped" or repair) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
@@ -648,12 +652,12 @@ def _next_advancement(
     due = False
 
     def observe_stop(receipt: ValidatedTurnReceipt) -> None:
-        # A manual recovery can replace a stop. Only the actual final stop
-        # can describe the current wait or narrow a retained choice.
+        # A manual recovery can replace a wait. A resolved repair may
+        # close the window through its original journal instead.
         nonlocal due
-        if receipt.status == "stopped":
+        if receipt.status == "stopped" or receipt.result_kind == "repair_required":
             last = executions[-1]
-            if last is not _completed_native_execution(attempts[-1][1]):
+            if receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
             deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
@@ -661,7 +665,9 @@ def _next_advancement(
                     wake_decision, [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
                 if followup and followup[0].get("resume_todo_id") == final_todo:
-                    if renewed is not None:
+                    # A bound repair restores eligibility. It must not jump
+                    # ahead of a choice the agent already made.
+                    if renewed is not None and receipt.status == "stopped":
                         renewed.add(final_todo)
                     due = True
                     return
