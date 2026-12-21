@@ -119,8 +119,12 @@ export function ConversationImages({ images, remove }: {
 // Session storage keeps only a digest for retry, never a multi-megabyte image.
 async function imageKey(images: ChatImage[]): Promise<string | undefined> {
   if (!images.length) return undefined;
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(images)));
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+  const bytes = new TextEncoder().encode(JSON.stringify(images));
+  // Plain HTTP on a LAN lacks SubtleCrypto. Keep the same key for saved retries.
+  const digest = globalThis.crypto?.subtle
+    ? new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+    : (await import('fast-sha256')).default(bytes);
+  return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('');
 }
 
 async function prepareChatImage(file: File): Promise<ChatImage> {
