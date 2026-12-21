@@ -1348,6 +1348,12 @@ button.goal-task-session { padding-inline: 7px; }
 .task-request + .task-request { border-top: 1px solid var(--border); padding-top: 12px; }
 .task-request header, .task-return { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; justify-content: space-between; }
 .task-return { padding-block: 4px; }
+.task-return-check { flex: 1 0 100%; min-width: 0; contain: inline-size; }
+.task-return-check .goal-discuss { margin-inline-start: -8px; white-space: normal; text-align: start; }
+.task-return-check button bdi { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.task-return-check dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 4px 0; }
+.task-return-check dt { color: var(--muted); }
+.task-return-check dd { margin: 0; overflow-wrap: anywhere; }
 .task-returns .goal-failure { color: var(--danger); }
 
 /* Minimal grayscale + single accent DeliveryWorkMap. */
