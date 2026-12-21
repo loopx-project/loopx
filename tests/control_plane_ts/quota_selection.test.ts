@@ -516,3 +516,27 @@ test("quota planning composes raw display before lane projection and keeps each 
   assert.equal((second.active_next_action_items as JsonObject[])[0]!.continuation_hint, "Read revised evidence");
   assert.equal(projected.continuation_hint, "Run validation");
 });
+
+test("recent progress reserves a cross-priority choice only within a complete executable lane", () => {
+  const primary = row("work", {claim: "agent-a"});
+  const other = (id: string, fields: JsonObject = {}) => row(id, {claim: "agent-a", priority: 2, ...fields});
+  const progress = ["work", "work", "work"];
+  const choice = (items: JsonObject[], ids = progress, fields: JsonObject = {}) => {
+    const result = projectQuotaSelection(request([primary, ...items],
+      {progress_todo_ids: ids, ...fields}));
+    return ((result.claim_visibility as JsonObject).advancement_choice as JsonObject | undefined)?.todo_id;
+  };
+  const siblings = [other("first"), other("second"), other("third")];
+  assert.equal(choice(siblings), "first");
+  assert.equal(choice(siblings, ["second", ...progress]), "third");
+  assert.equal(choice(siblings, [...progress, "third"]), "first");
+  assert.equal(choice(siblings, progress.slice(1)), undefined);
+  assert.equal(choice(siblings, ["unrelated", ...progress]), undefined);
+  assert.equal(choice(siblings, progress, {source_complete: false}), undefined);
+  assert.equal(choice([other("urgent", {priority: 0}), ...siblings]), undefined);
+  for (const fields of [{claim: "agent-b"}, {claim: null}, {profile_rank: 2},
+      {actionable: false}, {missing: ["network"]}, {removed: true}, {excluded: ["agent-a"]}]) {
+    assert.equal(choice([other("unavailable", fields)]), undefined);
+    assert.equal(choice([other("unavailable", fields), ...siblings]), "first");
+  }
+});
