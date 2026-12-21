@@ -1,27 +1,113 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import os
 import re
 from collections.abc import Callable
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..bootstrap_command_pack import (
-    START_GOAL_CAPABILITY_ROUTES,
-    START_GOAL_HOST_SURFACES,
-    BootstrapInputValidationError,
-    GoalCapabilityUnavailable,
-    build_start_goal_guided_packet,
-    build_start_goal_host_surface_selection_packet,
-    render_start_goal_guided_markdown,
+if TYPE_CHECKING:
+    from ..bootstrap_command_pack import (
+        BootstrapInputValidationError,
+        GoalCapabilityUnavailable,
+        build_start_goal_guided_packet,
+        build_start_goal_host_surface_selection_packet,
+        render_start_goal_guided_markdown,
+    )
+    from ..control_plane.effect_runtime import (
+        EffectRuntimeNodeProbeError,
+        EffectRuntimeStartupError,
+        MINIMUM_NODE_VERSION_TEXT,
+    )
+    from ..control_plane.runtime.node_probe import node_probe_remediation
+    from ._host_thread import current_host_thread_id
+
+START_GOAL_CAPABILITY_ROUTES = ("issue-fix",)
+START_GOAL_HOST_SURFACES = (
+    "codex-app",
+    "trae_app",
+    "codex-app-ssh",
+    "codex-ide-plugin",
+    "codex-cli-tui",
+    "claude-code",
+    "opencode",
+    "opencode2",
+    "traex-cli",
+    "pi",
+    "gemini-cli",
+    "cursor-agent",
+    "zcode",
+    "agy",
+    "antigravity-app",
+    "kiro-cli",
+    "deepseek-harness",
+    "deepseek-harness-native",
+    "shell",
+    "other-agent",
 )
-from ..control_plane.effect_runtime import (
-    EffectRuntimeNodeProbeError,
-    EffectRuntimeStartupError,
-    MINIMUM_NODE_VERSION_TEXT,
-)
-from ..control_plane.runtime.node_probe import node_probe_remediation
-from ._host_thread import current_host_thread_id
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BootstrapInputValidationError": (
+        "..bootstrap_command_pack",
+        "BootstrapInputValidationError",
+    ),
+    "GoalCapabilityUnavailable": (
+        "..bootstrap_command_pack",
+        "GoalCapabilityUnavailable",
+    ),
+    "build_start_goal_guided_packet": (
+        "..bootstrap_command_pack",
+        "build_start_goal_guided_packet",
+    ),
+    "build_start_goal_host_surface_selection_packet": (
+        "..bootstrap_command_pack",
+        "build_start_goal_host_surface_selection_packet",
+    ),
+    "render_start_goal_guided_markdown": (
+        "..bootstrap_command_pack",
+        "render_start_goal_guided_markdown",
+    ),
+    "EffectRuntimeNodeProbeError": (
+        "..control_plane.effect_runtime",
+        "EffectRuntimeNodeProbeError",
+    ),
+    "EffectRuntimeStartupError": (
+        "..control_plane.effect_runtime",
+        "EffectRuntimeStartupError",
+    ),
+    "MINIMUM_NODE_VERSION_TEXT": (
+        "..control_plane.effect_runtime",
+        "MINIMUM_NODE_VERSION_TEXT",
+    ),
+    "node_probe_remediation": (
+        "..control_plane.runtime.node_probe",
+        "node_probe_remediation",
+    ),
+    "current_host_thread_id": ("._host_thread", "current_host_thread_id"),
+}
+
+
+def _ensure_lazy_exports(*names: str) -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name in names:
+        if name in module_globals:
+            continue
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        _ensure_lazy_exports(name)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -75,6 +161,7 @@ def _effect_runtime_startup_recommended_action(
     *,
     guided: bool,
 ) -> str:
+    _ensure_lazy_exports("node_probe_remediation")
     node_action = node_probe_remediation(diagnostic_code)
     if not guided:
         action = node_action or "Check the Node.js launcher on PATH, then run `loopx doctor --deep`."
@@ -97,6 +184,7 @@ def _effect_runtime_startup_failure_payload(
     *,
     guided: bool = True,
 ) -> dict[str, object]:
+    _ensure_lazy_exports("MINIMUM_NODE_VERSION_TEXT", "node_probe_remediation")
     diagnostic_code = getattr(exc, "diagnostic_code", "runtime_startup_failed")
     payload: dict[str, object] = {
         "ok": False,
@@ -123,6 +211,7 @@ def _render_start_goal_markdown(payload: dict[str, object], *, guided: bool = Tr
         message = payload.get("message")
         if isinstance(message, str):
             return message
+        _ensure_lazy_exports("render_start_goal_guided_markdown")
         return render_start_goal_guided_markdown(payload)
     heading = "# Guided Start Goal" if guided else "# Start Goal"
     lines = [heading, "", f"- error: `{payload.get('error')}`"]
@@ -416,6 +505,16 @@ def handle_start_goal_command(
     runtime_root_arg: str | None = None,
     explicit_registry: Path | None = None,
 ) -> int:
+    _ensure_lazy_exports(
+        "BootstrapInputValidationError",
+        "GoalCapabilityUnavailable",
+        "build_start_goal_guided_packet",
+        "build_start_goal_host_surface_selection_packet",
+        "render_start_goal_guided_markdown",
+        "EffectRuntimeNodeProbeError",
+        "EffectRuntimeStartupError",
+        "current_host_thread_id",
+    )
     if getattr(args, "execute", False):
         from .start_goal_managed import execute_managed_start, render_managed_start_markdown
 

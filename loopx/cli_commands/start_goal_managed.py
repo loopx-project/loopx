@@ -3,44 +3,152 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 from collections.abc import Mapping
 import json
 import math
 import os
 from pathlib import Path
 import shutil
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..bootstrap import DEFAULT_DOMAIN, bootstrap_project, initialize_first_goal_storage, read_json_if_exists
-from ..cli_runtime import add_subcommand_format
-from ..control_plane.effect_runtime import _node_executable
-from ..control_plane.goals.source_session_registry_state import canonical_digest
-from ..control_plane.projects.identity import (
-    GoalCreationConflictError,
-    default_goal_id,
-    derive_goal_display_name,
-    legacy_derive_goal_display_name,
-)
-from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
-from ..control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
-from ..control_plane.turn_driver.command_validation import build_loopx_turn_command_validator, normalize_host_argv
-from ..control_plane.turn_driver.executor import inspect_loopx_turn_journal
-from ..control_plane.turn_driver.journal_store import (
-    find_loopx_turn_key_by_instance,
-    load_loopx_turn_plan_from_journal,
-)
-from ..hosts.kunluncode_goal_mode.guards import native_controller_cli_write_block
-from ..paths import resolve_runtime_root
-from ..registry import find_registry_goal
-from .turn import handle_turn_command
-from .turn_host_request import prepare_turn_host_arguments, resolve_codex_role_workspace
-from .turn_registration import register_turn_commands
-from .turn_rendering import render_loopx_turn_execution_markdown
+if TYPE_CHECKING:
+    from ..bootstrap import (
+        DEFAULT_DOMAIN,
+        bootstrap_project,
+        initialize_first_goal_storage,
+        read_json_if_exists,
+    )
+    from ..cli_runtime import add_subcommand_format
+    from ..control_plane.effect_runtime import _node_executable
+    from ..control_plane.goals.source_session_registry_state import canonical_digest
+    from ..control_plane.projects.identity import (
+        GoalCreationConflictError,
+        default_goal_id,
+        derive_goal_display_name,
+        legacy_derive_goal_display_name,
+    )
+    from ..control_plane.quota.turn_envelope import COMPLETE_TURN_HOST_REQUEST_SCHEMA
+    from ..control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
+    from ..control_plane.turn_driver.command_validation import (
+        build_loopx_turn_command_validator,
+        normalize_host_argv,
+    )
+    from ..control_plane.turn_driver.executor import inspect_loopx_turn_journal
+    from ..control_plane.turn_driver.journal_store import (
+        find_loopx_turn_key_by_instance,
+        load_loopx_turn_plan_from_journal,
+    )
+    from ..hosts.kunluncode_goal_mode.guards import native_controller_cli_write_block
+    from ..paths import resolve_runtime_root
+    from ..registry import find_registry_goal
+    from .turn import handle_turn_command
+    from .turn_host_request import (
+        prepare_turn_host_arguments,
+        resolve_codex_role_workspace,
+    )
+    from .turn_registration import register_turn_commands
+    from .turn_rendering import render_loopx_turn_execution_markdown
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "DEFAULT_DOMAIN": ("..bootstrap", "DEFAULT_DOMAIN"),
+    "bootstrap_project": ("..bootstrap", "bootstrap_project"),
+    "initialize_first_goal_storage": ("..bootstrap", "initialize_first_goal_storage"),
+    "read_json_if_exists": ("..bootstrap", "read_json_if_exists"),
+    "add_subcommand_format": ("..cli_runtime", "add_subcommand_format"),
+    "_node_executable": ("..control_plane.effect_runtime", "_node_executable"),
+    "canonical_digest": (
+        "..control_plane.goals.source_session_registry_state",
+        "canonical_digest",
+    ),
+    "GoalCreationConflictError": (
+        "..control_plane.projects.identity",
+        "GoalCreationConflictError",
+    ),
+    "default_goal_id": ("..control_plane.projects.identity", "default_goal_id"),
+    "derive_goal_display_name": (
+        "..control_plane.projects.identity",
+        "derive_goal_display_name",
+    ),
+    "legacy_derive_goal_display_name": (
+        "..control_plane.projects.identity",
+        "legacy_derive_goal_display_name",
+    ),
+    "COMPLETE_TURN_HOST_REQUEST_SCHEMA": (
+        "..control_plane.quota.turn_envelope",
+        "COMPLETE_TURN_HOST_REQUEST_SCHEMA",
+    ),
+    "add_goal_todo": ("..control_plane.todos.mutation_api", "add_goal_todo"),
+    "update_goal_todo": ("..control_plane.todos.mutation_api", "update_goal_todo"),
+    "build_loopx_turn_command_validator": (
+        "..control_plane.turn_driver.command_validation",
+        "build_loopx_turn_command_validator",
+    ),
+    "normalize_host_argv": (
+        "..control_plane.turn_driver.command_validation",
+        "normalize_host_argv",
+    ),
+    "inspect_loopx_turn_journal": (
+        "..control_plane.turn_driver.executor",
+        "inspect_loopx_turn_journal",
+    ),
+    "find_loopx_turn_key_by_instance": (
+        "..control_plane.turn_driver.journal_store",
+        "find_loopx_turn_key_by_instance",
+    ),
+    "load_loopx_turn_plan_from_journal": (
+        "..control_plane.turn_driver.journal_store",
+        "load_loopx_turn_plan_from_journal",
+    ),
+    "native_controller_cli_write_block": (
+        "..hosts.kunluncode_goal_mode.guards",
+        "native_controller_cli_write_block",
+    ),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "find_registry_goal": ("..registry", "find_registry_goal"),
+    "handle_turn_command": (".turn", "handle_turn_command"),
+    "prepare_turn_host_arguments": (
+        ".turn_host_request",
+        "prepare_turn_host_arguments",
+    ),
+    "resolve_codex_role_workspace": (
+        ".turn_host_request",
+        "resolve_codex_role_workspace",
+    ),
+    "register_turn_commands": (".turn_registration", "register_turn_commands"),
+    "render_loopx_turn_execution_markdown": (
+        ".turn_rendering",
+        "render_loopx_turn_execution_markdown",
+    ),
+}
+
+
+def _ensure_runtime_imports() -> None:
+    module_cache: dict[str, Any] = {}
+    module_globals = globals()
+    for name, (module_name, attr_name) in _LAZY_EXPORTS.items():
+        if name in module_globals:
+            continue
+        module = module_cache.get(module_name)
+        if module is None:
+            module = importlib.import_module(module_name, __package__)
+            module_cache[module_name] = module
+        module_globals[name] = getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        module_name, attr_name = _LAZY_EXPORTS[name]
+        value = getattr(importlib.import_module(module_name, __package__), attr_name)
+        globals().setdefault(name, value)
+        return globals()[name]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _first_turn_args(
     args: argparse.Namespace, project: Path, goal_id: str, agent_id: str,
 ) -> argparse.Namespace:
+    _ensure_runtime_imports()
     if (
         args.host_surface not in {None, "shell"} or args.thread_id or args.new_peer
         or args.available_capabilities or args.capability_route or args.fine_grained
@@ -112,6 +220,7 @@ def _register_first_goal(
     operation_id: str,
     write_scope: list[str],
 ) -> str | None:
+    _ensure_runtime_imports()
     if not registry_path.exists():
         # The worker bridge needs local Node even when the Effect daemon is already running.
         _node_executable()
@@ -153,6 +262,7 @@ def _register_first_goal(
 
 
 def _start_operation_id(identity_fields: Mapping[str, object], title: str | None) -> str:
+    _ensure_runtime_imports()
     digest = canonical_digest({**identity_fields, "title": title})
     return "start-" + digest.removeprefix("sha256:")[:32]
 
@@ -164,6 +274,7 @@ def _resolve_first_turn_identity(
     registered_goal: Mapping[str, Any] | None,
     identity_fields: Mapping[str, object],
 ) -> tuple[str | None, str]:
+    _ensure_runtime_imports()
     display_name = explicit_display_name or derive_goal_display_name(objective)
     operation_id = _start_operation_id(identity_fields, display_name)
     if (
@@ -188,6 +299,7 @@ def _resolve_first_turn_identity(
 def execute_managed_start(
     args: argparse.Namespace, *, runtime_root_arg: str | None, explicit_registry: Path | None,
 ) -> dict[str, Any]:
+    _ensure_runtime_imports()
     project = Path(args.project).expanduser().resolve()
     objective = (args.goal_text or "").strip()
     if not project.is_dir() or not objective:
