@@ -4778,6 +4778,7 @@ button.goal-distance-chip:hover {
 .steward-model-trigger[aria-busy='true'] { cursor: progress; opacity: 0.68; }
 .steward-model-readonly,
 .steward-model-readonly:hover { cursor: default; opacity: 0.72; }
+.steward-composer .steward-chat-failure-actions { align-items: center; margin-bottom: 8px; font-size: 13px; text-align: center; }
 .steward-permission-panel .pop-item[aria-checked='true'] { opacity: 1; color: var(--text); }
 .steward-permission-panel .pop-item-check { color: var(--positive); }
 .steward-permission-note {
