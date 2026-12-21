@@ -140,6 +140,55 @@ test("supplementary-plane Unicode characters render without surrogate corruption
   assert.ok(wake.includes(`scope: ${emojiCjk}.`));
 });
 
+test("thin diagnostics share only an exact active state in the opening line", () => {
+  const state = "project name/目标/state.md";
+  const task_body = renderThinHeartbeatTaskBody({...baseRenderParams, active_state: state});
+  const payload = {
+    ok: true, thin: true, goal_id: baseRenderParams.goal_id,
+    active_state: state, resolved_active_state: state, task_body,
+  };
+  const md = renderHeartbeatPromptMarkdown(payload);
+  assert.ok(md.includes(task_body));
+  assert.equal(md.split(state).length - 1, 1);
+  assert.ok(md.includes("active_state = resolved_active_state: in task body (first line)"));
+  for (const change of [
+    {ok: false}, {thin: false}, {goal_id: "other"}, {task_body: "note\n" + task_body},
+    {task_body: task_body.replace(state, state + ".old")}, {resolved_active_state: state + ".old"},
+  ]) {
+    const details = renderHeartbeatGeneratorInputsMarkdown({...payload, ...change});
+    assert.ok(details.includes("`" + state + "`"));
+  }
+});
+
+test("regeneration hints never hide differing routes or ambiguous substitutions", () => {
+  const route = " --registry " + "/fixture".repeat(16);
+  const payload = {
+    ...baseRenderParams, ok: true, compact: true, thin: false, brief: false,
+    compact_prompt_command: baseRenderParams.compact_prompt_command.replace("loopx ", "loopx" + route + " "),
+    thin_prompt_command: baseRenderParams.thin_prompt_command.replace("loopx ", "loopx" + route + " "),
+    interface_budget: {mode: "compact"},
+  };
+  const render = renderHeartbeatGeneratorInputsMarkdown;
+  const {thin_prompt_command: thin, compact_prompt_command: compact} = payload;
+  assert.ok(render(payload).includes("- thin_prompt_command: in `compact_prompt_command`"));
+  for (const command of [
+    thin.replace("/fixture", "/other"),
+    thin + " --decision-output-root '/another path'",
+    thin + " --context-delivery off",
+    thin + " --context-delivery auto --delta-delivery off",
+  ]) {
+    const details = render({...payload, thin_prompt_command: command});
+    assert.ok(details.includes("- thin_prompt_command: `" + command + "`"));
+  }
+  for (const change of [{ok: false}, {compact: false}, {interface_budget: {mode: "visible_goal"}}]) {
+    assert.ok(render({...payload, ...change}).includes("- thin_prompt_command: `" + thin + "`"));
+  }
+  for (const extra of [" --agent-scope 'try heartbeat-prompt --compact now'", " --agent-scope 'a\nb'"]) {
+    const details = render({...payload, compact_prompt_command: compact + extra, thin_prompt_command: thin + extra});
+    assert.ok(details.includes("- thin_prompt_command: `" + thin + extra + "`"));
+  }
+});
+
 test("observed app wake and markdown renderers match Python formatting", () => {
   const wake = renderObservedAppWake({
     goal_id: "g-wake",

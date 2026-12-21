@@ -61,6 +61,51 @@ def handle_heartbeat_prequota_command(
     return 0
 
 
+def _generator_json(payload: dict[str, object]) -> dict[str, object]:
+    """Encode redundant diagnostics on the ordinary CLI wire only."""
+    budget = payload.get("interface_budget")
+    mode = budget.get("mode") if isinstance(budget, dict) else None
+    if (payload.get("ok") is not True or payload.get("bootstrap") or payload.get("schema_version")
+            or mode not in ("brief", "compact", "full")):
+        return payload
+
+    result = payload.copy()
+    if (payload.get("active_state_source") == "explicit" and payload.get("active_state")
+            and payload["active_state"] == payload.get("resolved_active_state")):
+        result.pop("resolved_active_state")
+    if mode == "brief":
+        return result  # The builder already supplies just the brief command.
+
+    # Compare the actual emitted bytes. Never infer a route from a flag in
+    # quoted user text, or collapse capture options and explicit opt-outs.
+    keys = {"full": "expanded_prompt_command", "compact": "compact_prompt_command",
+            "brief": "brief_prompt_command", "thin": "thin_prompt_command"}
+    selected = payload.get(keys[mode])
+    marker = f"heartbeat-prompt --{mode}"
+    if (not isinstance(selected, str) or selected.count("heartbeat-prompt") != 1
+            or f" {marker} --goal-id " not in selected):
+        return result
+    variants = {}
+    for target, key in keys.items():
+        if target == mode:
+            continue
+        expected = selected.replace(marker, f"heartbeat-prompt --{target}", 1)
+        command = payload.get(key)
+        if command == expected:
+            variants[target] = ""
+        elif target == "thin" and command == expected + " --context-delivery auto":
+            variants[target] = " --context-delivery auto"
+        else:
+            continue
+        del result[key]
+    if variants:
+        result["prompt_variants"] = variants
+        for key in ("runtime_profile", "scheduler_execution_context", "pr_review_pre_quota_command"):
+            if result.get(key) is None:
+                result.pop(key, None)
+    return result
+
+
 def handle_heartbeat_prompt_command(
     args: argparse.Namespace,
     *,
@@ -375,14 +420,14 @@ def handle_heartbeat_prompt_command(
         # still reads the thin Agent input, so keep that output shape.
         SchedulerRuntimeProfile.KIRO_CLI_VISIBLE.value,
     }
-    recurring_thin_surface = bool(
+    recurring_surface = bool(
         recurring_runtime_profile and args.visible_goal_host is None
     )
     output_payload = (
         project_heartbeat_agent_input(payload)
         if selected_output_format == "json"
         and payload.get("thin") is True
-        and recurring_thin_surface
+        and recurring_surface
         else payload
     )
     if (output_payload is not payload and output_payload.get("ok") and args.codex_app
@@ -393,6 +438,8 @@ def handle_heartbeat_prompt_command(
         project_observed_app_wake(output_payload, payload, registry=agent_registry_path,
             runtime_root=args.runtime_root, directory=args.codex_context_dir,
             context_root=args.codex_context_root, generation=getattr(args, "_context_delivery_generation", None))
+    if selected_output_format == "json" and payload.get("thin") is False and recurring_surface:
+        output_payload = _generator_json(payload)
     print_payload(
         output_payload,
         selected_output_format,

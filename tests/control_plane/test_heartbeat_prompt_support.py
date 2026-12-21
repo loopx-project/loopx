@@ -315,6 +315,35 @@ def test_markdown_diagnostics_keep_complete_distinct_or_shared_state_routes(reso
         assert f"- resolved_active_state: `{resolved_path}`" in rendered
 
 
+@pytest.mark.parametrize(("mode", "source"), [("compact", "compact"), ("full", "expanded")])
+def test_markdown_regeneration_recovers_all_routes_without_repeating_long_commands(tmp_path, mode, source) -> None:
+    root = tmp_path / ("route with spaces " * 5 + "目标")
+    prompt = build_heartbeat_prompt(
+        goal_id="route-fixture", agent_id="worker-a", agent_scopes=["owner's scope --compact"],
+        registry_path=root / "registry.json", runtime_root=root / "runtime",
+        active_state=root / "state.md", turn_instance_id="turn-5", runtime_profile="generic_cli",
+        context_delivery="auto",
+        **{mode: True},
+    )
+    rendered = render_heartbeat_prompt_markdown(prompt)
+    assert prompt["task_body"] in rendered
+    details = rendered.split("## Generator Inputs")[-1]
+    base = prompt[f"{source}_prompt_command"]
+    assert f"- {source}_prompt_command: `{base}`" in details
+    for key, target in (("expanded", "full"), ("compact", "compact"), ("brief", "brief"), ("thin", "thin")):
+        if key == source:
+            continue
+        command = prompt[f"{key}_prompt_command"]
+        old, new = f"heartbeat-prompt --{mode}", f"heartbeat-prompt --{target}"
+        hint = f"- {key}_prompt_command: in `{source}_prompt_command`, replace `{old}` with `{new}`"
+        suffix = " --context-delivery auto" if key == "thin" else ""
+        if suffix:
+            hint += " and append `--context-delivery auto`"
+        assert hint in details.splitlines()
+        assert command not in details
+        assert base.replace(old, new, 1) + suffix == command
+
+
 @pytest.mark.parametrize("review_enabled", [False, True])
 def test_markdown_diagnostics_keep_available_prequota_commands(review_enabled) -> None:
     payload = build_heartbeat_prompt(
