@@ -31,7 +31,6 @@ from ..work_items.action_selection_contract import (
     action_portfolio_requires_explicit_selection,
 )
 from ..work_items.task_lease import lease_is_active
-from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
 if TYPE_CHECKING:
     from .settlement import QuotaSettlementReadback
@@ -793,6 +792,8 @@ def guard_first_writeback_execution(
             if planning_only or (snapshot is not None and snapshot.get("handoff_mode") == "hard_lease"):
                 goal = locked_goal
                 if goal is None:
+                    from ..work_items.recommendation_source_io import load_recommendation_source_goal
+
                     source, _ = load_recommendation_source_goal(registry_path, goal_id)
                     invoked = registry_path.resolve()
                     for registry in dict.fromkeys((source, invoked)):
