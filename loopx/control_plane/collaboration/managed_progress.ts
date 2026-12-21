@@ -92,7 +92,7 @@ export function recoverableProgress(
       || journal?.schema_version !== "loopx_turn_journal_v0" || journal.turn_key !== key
       || journal.goal_id !== actor.goal_id || journal.host_attempt_count !== 1
       || host?.kind !== request.host || host?.executable !== "built-in"
-      || journal.result_kind !== "validated_progress" || journal.validation_stage !== "task_postcondition"
+      || journal.validation_stage !== "task_postcondition"
       || validation?.ok !== true || validation.status !== "passed"
       || inspection?.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
       || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
@@ -110,9 +110,14 @@ export function recoverableProgress(
     && failure.result_kind === undefined && observed;
   const contended = lockTimeout && preparedWriteback(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // A definitive rejection is never authority to retry a debit here. An
-  // explicit repair can leave a committed journal behind the original reply.
-  if (!leaseFailure && !contended && !schedulerRead && !(observed
+  // Failed settlement replaces the journal result, not the validated host
+  // result. Resume only a bound index race, never a policy refusal.
+  const indexRace = observed && failure.error_code === "index_digest_conflict"
+    && prior._automatic_continuation === true && rejectedSpend(failure, original)
+    && journal.result_kind === "quota_spend_failed" && journal.host_result_kind === "validated_progress"
+    && rejectedSpend(failure, inspection) && inspection.last_recovery === null && facts.attempt === null;
+  if (!indexRace && journal.result_kind !== "validated_progress") return null;
+  if (!indexRace && !leaseFailure && !contended && !schedulerRead && !(observed
       && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
 
   const displaced = facts.later !== undefined;
@@ -132,19 +137,19 @@ export function recoverableProgress(
       && run?.classification === "quota_slot_spent" && run.effect_ref === bound.effect_id + "#quota_spend"
       && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
   }
-  if (preparedSpend(inspection)) {
+  if (indexRace || preparedSpend(inspection)) {
     // A lost reply can also interrupt the spend after lease recovery.
     const attempt = jsonObject(facts.attempt), run = jsonObject(facts.spend_run);
     const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-    if (facts.writeback_confirmed !== true || bound?.binding_kind !== "todo"
-        || attempt?.status !== "prepared" || attempt.effect_ref !== bound.effect_id + "#quota_spend") return null;
+    if (facts.writeback_confirmed !== true || bound?.binding_kind !== "todo") return null;
+    const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
+    if (indexRace) return pending ? {retry_spend: true} : null;
+    if (attempt?.status !== "prepared" || attempt.effect_ref !== bound.effect_id + "#quota_spend") return null;
     if (run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
         && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id) return {};
     // A lock timeout before the original debit differs from an ambiguous
     // provider reply. Only the journal may resolve the prepared effect again.
-    return lockTimeout && preparedSpend(original) && !displaced && isDeepStrictEqual(run, {})
-      && isDeepStrictEqual(facts.spend_observation, {failure: "receipt_missing", recorded: false})
-      ? {retry_spend: true} : null;
+    return lockTimeout && preparedSpend(original) && pending ? {retry_spend: true} : null;
   }
   if (contended || displaced) {
     // A timeout says nothing about delivery. A later attempt needs both

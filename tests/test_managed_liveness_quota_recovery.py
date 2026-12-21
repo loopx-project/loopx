@@ -5,7 +5,9 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+import pytest
 
 from loopx.capabilities.native_chat import managed_retry as mr
 from loopx.capabilities.native_chat.steward_monitor_turns import _is_precommit_retryable_advancement_turn
@@ -65,7 +67,7 @@ def test_quota_cooldown_respects_reset_window_and_blocks_early_precommit_retry()
     assert _is_precommit_retryable_advancement_turn(turn, now=now.timestamp() + 9000) is True
 
 
-def test_steward_managed_mode_admits_quota_unbound_selection_admission_retry() -> None:
+def _selection_admission() -> dict[str, Any]:
     session_id = "00000000000000000000000000000001"
     worktree = "/tmp/loopx-wt-fixture"
     workspace = "/tmp/loopx-repo-fixture"
@@ -175,6 +177,60 @@ def test_steward_managed_mode_admits_quota_unbound_selection_admission_retry() -
             "selection_quota_recovery": True,
         },
     }
+    return admit_params
+
+
+@pytest.mark.parametrize("code", ["quota_canonical_source_changed", "goal_authority_unavailable"])
+def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, monkeypatch, code):
+    params = _selection_admission()
+    retry = params.pop("continuation_retry")
+    prior = retry["prior"]
+    request = retry["selection_source"]["loopx_request"]
+    actor, choices = request["actor"], request["advancement_choices"]
+    operation = mr.choice_operation(choices)
+    prior.update(turn_id="first", _automatic_continuation=True, loopx_request=request,
+                 client_turn_id="managed." + operation)
+    native = prior["response"]["native_loopx"]
+    native["effects"].update(host_invoked=False, state_written=True)
+    native["agent_selection"]["host_invoked"] = False
+    native["error_code"] = code
+    row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
+           "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
+           "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
+    native["turn_start_capability_hook_dispatch"] = {
+        "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+        "invoked_count": 1, "registered_count": 1, "failures": [], "results": [row],
+    }
+    events = [{"kind": "turn.queued"}, {"kind": "agent.phase", "payload": {"phase": "manager_context"}},
+              {"kind": "manager.context"}, {"kind": "native_loopx.result", "payload": native},
+              {"kind": "turn.completed", "payload": {"response": prior["response"]}}]
+    service = Mock()
+    service.store.recovery_events.return_value = [
+        dict(e, sequence=i, event_id=str(i)) for i, e in enumerate(events, 1)
+    ]
+    service.store.turn_for_client.return_value = None
+    service._request.side_effect = lambda *_: dict(request)
+    service.admit.side_effect = lambda req, **kw: effect_runtime_result(
+        "collaboration.session.managed_turn.admit", {**params, "request": req, **kw})
+    monkeypatch.setattr(mr, "native_goal_source", lambda *_: (None, tmp_path))
+    inspect = Mock(return_value="absent")
+    monkeypatch.setattr(mr, "_inspect_turn_native_journals", inspect)
+    probe = mr.recovery_probe(service, actor, choices=choices)
+    assert mr.retry_candidate(service.store, actor, operation, prior, probe)[0] == operation + ".precommit-retry"
+    for obj, changed in (
+        (native, {"error_code": "unknown"}), (native["effects"], {"host_invoked": True}),
+        (native["effects"], {"quota_spent": True}), (native["agent_selection"], {"todo_id": "todo_one"}),
+        (row, {"external_writes_performed": True}), (row["readback"], {"todo_write_performed": True}),
+        (row, {"readback": {}}), (prior, {"delta_count": 1}), (prior, {"upstream_turn_id": "started"}),
+    ):
+        with patch.dict(obj, changed):
+            assert not probe(operation, prior), changed
+    inspect.return_value = "unknown"
+    assert not probe(operation, prior)
+
+
+def test_steward_managed_mode_admits_quota_unbound_selection_admission_retry() -> None:
+    admit_params = _selection_admission()
     allowed = effect_runtime_result("collaboration.session.managed_turn.admit", admit_params)
     assert allowed["retry_allowed"] is True
 
