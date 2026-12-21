@@ -8,6 +8,7 @@ import stat
 from collections.abc import Mapping
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 
 # One alphabet for repository-relative file-name segments. Callers keep their
@@ -568,3 +569,27 @@ def _is_utf8(text: str) -> bool:
     except UnicodeEncodeError:
         return False
     return True
+
+
+REPORT_IDENTITY_MEMBERS = frozenset(
+    {"goal_id", "goal_ids", "agent_id", "turn_instance_id", "goal_ref"}
+)
+
+
+def display_report_value(value: Any) -> Any:
+    """Project the display strings of a check report onto a UTF-8 spelling."""
+
+    if isinstance(value, str):
+        return display_report_text(value)
+    if isinstance(value, (list, tuple)):
+        return [display_report_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                item
+                if isinstance(key, str) and key in REPORT_IDENTITY_MEMBERS
+                else display_report_value(item)
+            )
+            for key, item in value.items()
+        }
+    return value

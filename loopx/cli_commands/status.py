@@ -5,12 +5,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..contract import (
-    check_contract,
-    display_report_value,
-    render_contract_markdown,
-)
-from ..paths import display_path_text
+from ..paths import display_path_text, display_report_value
 from ..control_plane.effect_runtime import effect_runtime_request_scope
 from ..control_plane.runtime.effect_client_errors import node_probe_diagnostic_fields
 from ..control_plane.runtime.status_projection_cache import (
@@ -35,18 +30,67 @@ from ..control_plane.todos.quota_summary import (
 from ..control_plane.todos.todo_index import (
     compact_agent_lane_todo_index_for_status_display,
 )
-from ..presentation.renderers.status_markdown import render_status_markdown
-from ..quota import build_quota_should_run
-from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
-from .status_diagnostics import (
-    _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS as _STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS,
-    _annotate_status_collection_error as _annotate_status_collection_error,
-    _attach_agent_lane_for_attempt as _attach_agent_lane_for_attempt,
-    handle_diagnose_command as handle_diagnose_command,
-    handle_review_packet_command as handle_review_packet_command,
-    review_packet_handoff_only_payload as review_packet_handoff_only_payload,
-)
 from .status_registration import register_status_commands as register_status_commands
+
+_STATUS_CANONICAL_SOURCE_MAX_ATTEMPTS = 2
+
+_LAZY_STATUS_EXPORTS = {
+    "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK": (
+        "loopx.status",
+        "AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK",
+    ),
+    "collect_status": ("loopx.status", "collect_status"),
+    "check_contract": ("loopx.contract", "check_contract"),
+    "render_contract_markdown": ("loopx.contract", "render_contract_markdown"),
+    "render_status_markdown": (
+        "loopx.presentation.renderers.status_markdown",
+        "render_status_markdown",
+    ),
+    "build_quota_should_run": ("loopx.quota", "build_quota_should_run"),
+    "_annotate_status_collection_error": (
+        "loopx.cli_commands.status_diagnostics",
+        "_annotate_status_collection_error",
+    ),
+    "_attach_agent_lane_for_attempt": (
+        "loopx.cli_commands.status_diagnostics",
+        "_attach_agent_lane_for_attempt",
+    ),
+    "handle_diagnose_command": (
+        "loopx.cli_commands.status_diagnostics",
+        "handle_diagnose_command",
+    ),
+    "handle_review_packet_command": (
+        "loopx.cli_commands.status_diagnostics",
+        "handle_review_packet_command",
+    ),
+    "review_packet_handoff_only_payload": (
+        "loopx.cli_commands.status_diagnostics",
+        "review_packet_handoff_only_payload",
+    ),
+}
+
+
+def _lazy_export(name: str) -> Any:
+    existing = globals().get(name)
+    if existing is not None:
+        return existing
+    target = _LAZY_STATUS_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from importlib import import_module
+
+    module_name, attr_name = target
+    value = getattr(import_module(module_name), attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _lazy_export(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_STATUS_EXPORTS))
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -65,7 +109,7 @@ def _status_collection_limit_for_agent_lane(
 ) -> int:
     safe_limit = max(0, int(requested_limit or 0))
     if str(agent_id or "").strip():
-        return max(safe_limit, AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK)
+        return max(safe_limit, int(_lazy_export("AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK")))
     return safe_limit
 
 
@@ -116,8 +160,11 @@ def handle_check_command(
     allow_missing_registry: bool,
     print_payload: PrintPayload,
 ) -> int:
+    check_contract_fn = _lazy_export("check_contract")
+    render_contract_markdown_fn = _lazy_export("render_contract_markdown")
+
     try:
-        payload = check_contract(
+        payload = check_contract_fn(
             registry_path=registry_path,
             runtime_root_override=runtime_root_arg,
             scan_roots=_scan_roots(args),
@@ -141,7 +188,7 @@ def handle_check_command(
             "checks": [],
         }
     print_payload(
-        display_report_value(payload), args.format, render_contract_markdown
+        display_report_value(payload), args.format, render_contract_markdown_fn
     )
     return 0 if payload.get("ok") else 1
 
@@ -188,7 +235,7 @@ def handle_status_command(
                         agent_lane_id=args.agent_id,
                     )
                 if payload is None:
-                    payload = collect_status(
+                    payload = _lazy_export("collect_status")(
                         registry_path=registry_path,
                         runtime_root_override=runtime_root_arg,
                         limit=collection_limit,
@@ -215,7 +262,8 @@ def handle_status_command(
                     elif cache_metadata:
                         payload["projection_cache"] = cache_metadata
                 if args.agent_id:
-                    if not _attach_agent_lane_for_attempt(
+                    attach_agent_lane = _lazy_export("_attach_agent_lane_for_attempt")
+                    if not attach_agent_lane(
                         payload,
                         agent_id=args.agent_id,
                         attempt=attempt,
@@ -270,11 +318,14 @@ def handle_status_command(
                 ],
             },
         }
-        _annotate_status_collection_error(payload, exc)
+        _lazy_export("_annotate_status_collection_error")(payload, exc)
+    def _render_status_markdown(report: dict[str, object]) -> str:
+        return _lazy_export("render_status_markdown")(report)
+
     print_payload(
         display_report_value(payload),
         output_format(args),
-        render_status_markdown,
+        _render_status_markdown,
     )
     return 0 if payload.get("ok") else 1
 
@@ -552,7 +603,7 @@ def attach_agent_lane_next_actions(
                 agent_id=safe_agent_id, status_payload=payload)
             decision_payload = {**payload, "bounded_research_frontier": frontier}
         try:
-            guard = build_quota_should_run(
+            guard = _lazy_export("build_quota_should_run")(
                 decision_payload,
                 goal_id=goal_id,
                 agent_id=safe_agent_id,

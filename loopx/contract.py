@@ -36,8 +36,10 @@ from .history import RunHistoryAudit, build_run_history_audit, collect_history
 from .paths import (
     DEFAULT_RUNTIME_ROOT,
     LEGACY_RUNTIME_ROOT,
+    REPORT_IDENTITY_MEMBERS as REPORT_IDENTITY_MEMBERS,
     display_path_text,
-    display_report_text,
+    display_report_text as display_report_text,
+    display_report_value as display_report_value,
     rel_or_abs,
     resolve_runtime_root,
 )
@@ -1927,42 +1929,6 @@ def check_contract(
 # Report members that name a Goal, Agent or Turn are identities, not prose.
 # Rewriting them would fold two distinct identities into one spelling - a Goal
 # whose id holds an undecodable byte and a Goal literally named like its escape
-# would share a key and one set of errors.  Identities keep their own spelling;
-# the JSON writer escapes only the code points a UTF-8 stream cannot carry.
-REPORT_IDENTITY_MEMBERS = frozenset(
-    {"goal_id", "goal_ids", "agent_id", "turn_instance_id", "goal_ref"}
-)
-
-
-def display_report_value(value: Any) -> Any:
-    """Project the display strings of a check report onto a UTF-8 spelling.
-
-    Findings name Git paths, warnings quote the registry and runtime roots, and
-    the boundary scan carries its own path strings.  One report boundary keeps
-    all of them decodable without changing ordinary text; see
-    :func:`loopx.paths.display_report_text`.
-
-    Identity members and mapping keys are left exactly as the producer wrote
-    them: a display label is not an identity, and recovering the original Goal
-    id has to stay possible from the structured report.
-    """
-
-    if isinstance(value, str):
-        return display_report_text(value)
-    if isinstance(value, (list, tuple)):
-        return [display_report_value(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            key: (
-                item
-                if isinstance(key, str) and key in REPORT_IDENTITY_MEMBERS
-                else display_report_value(item)
-            )
-            for key, item in value.items()
-        }
-    return value
-
-
 def render_contract_markdown(payload: dict[str, Any]) -> str:
     lines = [
         "# LoopX Contract Check",
