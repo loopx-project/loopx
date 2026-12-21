@@ -87,6 +87,7 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
                                        snapshot["replan_action_packet"]) == [{"recheck_after_seconds": 0}]
         assert next_replan_attempt(service, actor, snapshot, obligation, now_ms=end) == (
             pending["client_turn_id"].removeprefix("managed.") + ".review.1", None)
+        _pause_before_review_dispatch(service, actor, capture, monkeypatch)
         retry = continuation.advance_idle_session(service, actor)
         assert retry and retry["client_turn_id"] == pending["client_turn_id"] + ".review.1"
         reviewed = finish(runtime, retry)["response"]["native_loopx"]
@@ -101,6 +102,34 @@ def test_successor_excludes_only_its_own_staging_from_review(steward, tmp_path, 
         assert outcome["status"] == "committed"
         assert outcome["quota_slot_spend_count"] == 1
         assert successor["status"] == "open"
+
+
+def _pause_before_review_dispatch(service, actor, capture, monkeypatch):
+    """A pause after Quota selected the retry must preserve the review slot."""
+    from loopx.capabilities.native_chat.steward_monitor_pump import pump_managed_session_monitors
+
+    sid, agent = actor["session_id"], actor["agent_id"]
+    runtime = service.controller
+    submit = type(service).submit
+    before = capture.read_bytes()
+    attempts = []
+
+    def interleave(worker, session_id, **kwargs):
+        if session_id == sid and kwargs.get("_automatic"):
+            attempts.append(kwargs["operation_id"])
+            service.configure_continuation(sid, agent_id=agent, continue_goal=False)
+        return submit(worker, session_id, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(service), "submit", interleave)
+        assert not pump_managed_session_monitors(runtime)
+    assert len(attempts) == 1 and attempts[0].endswith(".review.1")
+    assert capture.read_bytes() == before
+    row = service.store.load_session(sid)
+    assert row["continue_goal"] is False
+    assert continuation.continuation_status(runtime, row)["state"] == "paused"
+    assert "failure.continuation.session." + sid not in runtime._steward_monitor_failure_state
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
 
 
 def _assert_rejected_writeback(runtime, actor, settled, snapshot, obligation):

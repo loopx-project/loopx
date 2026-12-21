@@ -528,6 +528,10 @@ def require_managed_agent_session(controller: Any, session: dict[str, Any], work
         raise ValueError("the original registered Agent Session identity changed")
 
 
+class ManagedContinuationPaused(ValueError):
+    """The owner paused continuation before automatic submission acquired the lock."""
+
+
 class ManagedSessionTurn:
     """Thin local-owner entry to the existing Turn worker and task validator.
 
@@ -1025,7 +1029,8 @@ class ManagedSessionTurn:
             if _automatic:
                 row = self.store.load_session(session_id)
                 if not row or row.get("continue_goal") is not True or row.get("active_turn_id") or self.store.queued_turns(session_id):
-                    raise ValueError("the original managed Session is unavailable for automatic continuation")
+                    refusal = ManagedContinuationPaused if row and row.get("continue_goal") is False else ValueError
+                    raise refusal("the original managed Session is unavailable for automatic continuation")
                 if _observed_activity_at is not None and _observed_activity_at != row.get("last_activity_at"):
                     raise ValueError("the managed conversation advanced during admission")
                 if _idle_delegation is not None:

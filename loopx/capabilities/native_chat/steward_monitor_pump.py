@@ -534,7 +534,7 @@ def _process_managed_session(
     witnesses: dict[str, _WitnessRecord],
     changed: list[dict[str, object]],
 ) -> None:
-    from .steward_managed_mode import ManagedSessionTurn
+    from .steward_managed_mode import ManagedContinuationPaused, ManagedSessionTurn
 
     session_id, managed_agent_id = str(session["session_id"]), session.get("managed_agent_id")
     key, deferred = "session." + session_id, "stagger." + session_id
@@ -604,6 +604,9 @@ def _process_managed_session(
                 return
             if continuation_status(controller, session)["state"] == "eligible":
                 record_check(controller, session_id, "no_new_work")
+        except ManagedContinuationPaused:
+            # Preserve the owner's pause or subsequent resume without adding a failure backoff.
+            pass
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             from ...hosts.errors import CodexChatAgentError
 
