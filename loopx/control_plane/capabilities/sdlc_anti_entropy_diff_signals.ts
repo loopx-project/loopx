@@ -14,7 +14,11 @@ import type {
   ArchitectureBoundaryDeclaration,
   ArchitectureBoundaryDomain,
 } from "./sdlc_anti_entropy_manifests.ts";
-import { matchesRepoPathPattern } from "./sdlc_anti_entropy_manifests.ts";
+import {
+  matchesRepoPathPattern,
+  normalizeRepoPath,
+  parseUnifiedDiffHunkLines,
+} from "./sdlc_anti_entropy_manifests.ts";
 
 export const DIFF_FILE_STATUSES = [
   "added",
@@ -103,7 +107,9 @@ function requireConcreteRepoPath(value: unknown, label: string): string {
   const raw = value.trim();
   if (!raw) fail(`${label} must be a non-empty string`);
   if (raw.length > 1024) fail(`${label} exceeds 1024 characters`);
-  const normalized = raw.replaceAll("\\", "/");
+  const normalized = normalizeRepoPath(raw);
+  if (!normalized) fail(`${label} must be a non-empty string`);
+  if (normalized.length > 1024) fail(`${label} exceeds 1024 characters`);
   if (
     normalized.startsWith("/")
     || normalized.startsWith("~")
@@ -217,7 +223,7 @@ const DOCUMENT_BASENAMES = new Set([
   "license.md",
 ]);
 
-function isTestFilePath(lowerPath: string): boolean {
+function isTestFilePath(lowerPath: string, originalPath: string): boolean {
   const segments = lowerPath.split("/");
   if (
     segments.some((segment) =>
@@ -226,13 +232,21 @@ function isTestFilePath(lowerPath: string): boolean {
       || segment === "__tests__"
       || segment === "__test__"
       || segment === "fixtures"
+      || segment === "spec"
+      || segment === "testdata"
+      || segment === "e2e"
     )
   ) {
     return true;
   }
   const base = basename(lowerPath);
+  const originalBase = basename(originalPath);
   if (base === "conftest.py") return true;
   if (/^(?:test_.*|.*_test)\.py$/u.test(base)) return true;
+  if (/_test\.go$/u.test(base) || /_spec\.rb$/u.test(base)) return true;
+  if (/(?:^|[A-Za-z0-9_$])Tests?\.(?:java|kt|cs)$/u.test(originalBase)) {
+    return true;
+  }
   if (/\.(?:test|spec)\.(?:[cm]?[jt]sx?)$/u.test(base)) return true;
   return false;
 }
@@ -250,8 +264,9 @@ function isOtherFilePath(lowerPath: string): boolean {
 }
 
 export function classifyDiffFilePath(repoPath: string): DiffFileClass {
-  const lower = repoPath.trim().replaceAll("\\", "/").toLowerCase();
-  if (isTestFilePath(lower)) return "test";
+  const normalized = normalizeRepoPath(repoPath);
+  const lower = normalized.toLowerCase();
+  if (isTestFilePath(lower, normalized)) return "test";
   if (isDocsFilePath(lower)) return "docs";
   if (isOtherFilePath(lower)) return "other";
   return "production";
@@ -298,18 +313,18 @@ function matchesAnyPattern(
 
 function deletedContentLines(file: NormalizedDiffFile): string[] {
   if (Array.isArray(file.patch_lines) && file.patch_lines.length > 0) {
-    return file.patch_lines
-      .filter((line) => line.startsWith("-") && !line.startsWith("---"))
-      .map((line) => line.slice(1));
+    return parseUnifiedDiffHunkLines(file.patch_lines).deleted.map((entry) =>
+      entry.text
+    );
   }
   return [...file.deleted_lines];
 }
 
 function addedContentLines(file: NormalizedDiffFile): string[] {
   if (Array.isArray(file.patch_lines) && file.patch_lines.length > 0) {
-    return file.patch_lines
-      .filter((line) => line.startsWith("+") && !line.startsWith("+++"))
-      .map((line) => line.slice(1));
+    return parseUnifiedDiffHunkLines(file.patch_lines).added.map((entry) =>
+      entry.text
+    );
   }
   return [...file.added_lines];
 }
@@ -352,34 +367,39 @@ export function evaluateOwnerBoundarySignals(params: {
     const helperNames: string[] = [];
     const helperSeen = new Set<string>();
     for (const file of files) {
-      const touchesCanonical = canonicalMatches(file.path)
-        || (file.previous_path !== null && canonicalMatches(file.previous_path));
-      if (touchesCanonical && !touchedSeen.has(file.path)) {
-        touchedSeen.add(file.path);
-        touchedCanonicalPaths.push(file.path);
+      const filePath = normalizeRepoPath(file.path);
+      const previousPath = file.previous_path !== null
+        && file.previous_path !== undefined
+        ? normalizeRepoPath(file.previous_path)
+        : null;
+      const touchesCanonical = canonicalMatches(filePath)
+        || (previousPath !== null && canonicalMatches(previousPath));
+      if (touchesCanonical && !touchedSeen.has(filePath)) {
+        touchedSeen.add(filePath);
+        touchedCanonicalPaths.push(filePath);
       }
       const introducedParallel =
         (file.status === "added"
           || (file.status === "renamed"
-            && file.previous_path !== null
-            && !parallelMatches(file.previous_path)))
-        && parallelMatches(file.path)
-        && !canonicalMatches(file.path);
-      if (introducedParallel) newParallelPaths.push(file.path);
+            && previousPath !== null
+            && !parallelMatches(previousPath)))
+        && parallelMatches(filePath)
+        && !canonicalMatches(filePath);
+      if (introducedParallel) newParallelPaths.push(filePath);
       if (
-        (file.status === "deleted" && canonicalMatches(file.path))
+        (file.status === "deleted" && canonicalMatches(filePath))
         || (file.status === "renamed"
-          && file.previous_path !== null
-          && canonicalMatches(file.previous_path)
-          && !canonicalMatches(file.path))
+          && previousPath !== null
+          && canonicalMatches(previousPath)
+          && !canonicalMatches(filePath))
       ) {
-        const deletedPath = file.status === "deleted" ? file.path : file.previous_path!;
+        const deletedPath = file.status === "deleted" ? filePath : previousPath!;
         if (!helperSeen.has(deletedPath)) {
           helperSeen.add(deletedPath);
           helperNames.push(deletedPath);
         }
       }
-      if (canonicalMatches(file.path) && file.status !== "deleted") {
+      if (canonicalMatches(filePath) && file.status !== "deleted") {
         for (const name of extractHelperNames(deletedContentLines(file))) {
           if (helperSeen.has(name)) continue;
           helperSeen.add(name);
@@ -469,19 +489,24 @@ export function assessAntiGamingRedLine(params: {
   const neverCutDeletions: string[] = [];
   const securityAdvisories: string[] = [];
   for (const file of files) {
-    const fileClass = classifyDiffFilePath(file.path);
+    const filePath = normalizeRepoPath(file.path);
+    const previousPath = file.previous_path !== null
+      && file.previous_path !== undefined
+      ? normalizeRepoPath(file.previous_path)
+      : null;
+    const fileClass = classifyDiffFilePath(filePath);
     if (fileClass === "test") {
       testAdditions += file.additions;
       testDeletions += file.deletions;
       if (file.status === "deleted") {
-        deletedTestFiles.push(file.path);
+        deletedTestFiles.push(filePath);
       }
     } else if (
       file.status === "renamed"
-      && file.previous_path !== null
-      && classifyDiffFilePath(file.previous_path) === "test"
+      && previousPath !== null
+      && classifyDiffFilePath(previousPath) === "test"
     ) {
-      deletedTestFiles.push(file.previous_path);
+      deletedTestFiles.push(previousPath);
     }
     const deletedLines = deletedContentLines(file);
     const addedLines = addedContentLines(file);
@@ -500,39 +525,39 @@ export function assessAntiGamingRedLine(params: {
     ).length;
 
     if (neverCutPatterns.length > 0) {
-      if (file.status === "deleted" && matchesAnyPattern(file.path, neverCutPatterns)) {
-        neverCutDeletions.push(`deleted:${file.path}`);
+      if (file.status === "deleted" && matchesAnyPattern(filePath, neverCutPatterns)) {
+        neverCutDeletions.push(`deleted:${filePath}`);
       } else if (
         file.status === "renamed"
-        && file.previous_path !== null
-        && matchesAnyPattern(file.previous_path, neverCutPatterns)
-        && !matchesAnyPattern(file.path, neverCutPatterns)
+        && previousPath !== null
+        && matchesAnyPattern(previousPath, neverCutPatterns)
+        && !matchesAnyPattern(filePath, neverCutPatterns)
       ) {
-        neverCutDeletions.push(`renamed_away:${file.previous_path}->${file.path}`);
+        neverCutDeletions.push(`renamed_away:${previousPath}->${filePath}`);
       }
     }
 
-    const securitySurface = matchesAnyPattern(file.path, SECURITY_SURFACE_PATTERNS)
-      || (file.previous_path !== null
-        && matchesAnyPattern(file.previous_path, SECURITY_SURFACE_PATTERNS));
+    const securitySurface = matchesAnyPattern(filePath, SECURITY_SURFACE_PATTERNS)
+      || (previousPath !== null
+        && matchesAnyPattern(previousPath, SECURITY_SURFACE_PATTERNS));
     if (securitySurface) {
       if (file.status === "deleted") {
-        securityAdvisories.push(`deleted_security_surface:${file.path}`);
+        securityAdvisories.push(`deleted_security_surface:${filePath}`);
       } else if (
         file.status === "renamed"
-        && file.previous_path !== null
-        && matchesAnyPattern(file.previous_path, SECURITY_SURFACE_PATTERNS)
-        && !matchesAnyPattern(file.path, SECURITY_SURFACE_PATTERNS)
+        && previousPath !== null
+        && matchesAnyPattern(previousPath, SECURITY_SURFACE_PATTERNS)
+        && !matchesAnyPattern(filePath, SECURITY_SURFACE_PATTERNS)
       ) {
         securityAdvisories.push(
-          `renamed_away_security_surface:${file.previous_path}->${file.path}`,
+          `renamed_away_security_surface:${previousPath}->${filePath}`,
         );
       } else {
         const removedGuards = countGuardLines(deletedLines);
         const addedGuards = countGuardLines(addedLines);
         if (removedGuards > addedGuards && removedGuards > 0) {
           securityAdvisories.push(
-            `removed_guard_lines:${file.path}:${removedGuards}>${addedGuards}`,
+            `removed_guard_lines:${filePath}:${removedGuards}>${addedGuards}`,
           );
         }
       }

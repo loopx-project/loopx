@@ -14,8 +14,10 @@ import {
   loadArchitectureBoundaryDeclaration,
   loadRetirementRegistryDeclaration,
   matchesRepoPathPattern,
+  normalizeRepoPath,
   parseArchitectureBoundaryDeclaration,
   parseRetirementRegistryDeclaration,
+  parseUnifiedDiffHunkLines,
   type RetirementRegistryDeclaration,
 } from "../../loopx/control_plane/capabilities/sdlc_anti_entropy_manifests.ts";
 
@@ -159,6 +161,41 @@ test("repository pattern matcher handles directory prefixes and glob segments", 
   assert.equal(matchesRepoPathPattern("apps/workbench/packages/daemon/src/nested/feishu-x.ts", "apps/workbench/packages/daemon/src/feishu-*.ts"), false);
   assert.equal(matchesRepoPathPattern("tests/a/test_permission_chain.py", "tests/**/*permission*"), true);
   assert.equal(matchesRepoPathPattern("loopx/extensions/lark/inbox_reply.py", "loopx/extensions/lark/"), true);
+
+  // Leading `./`, duplicate slashes and backslashes canonicalize consistently
+  // on both sides of matching.
+  assert.equal(
+    normalizeRepoPath(" \t././apps//workbench\\src\\\\lark//event-bus.ts\t "),
+    "apps/workbench/src/lark/event-bus.ts",
+  );
+  assert.equal(
+    matchesRepoPathPattern(
+      ".\\apps//workbench/packages/daemon/src/lark//event-bus.ts",
+      "./apps//workbench/packages/daemon/src/lark/**",
+    ),
+    true,
+  );
+  const parsedBoundaries = parseArchitectureBoundaryDeclaration({
+    ...boundaries({
+      domains: [
+        {
+          id: "lark-runtime",
+          canonical_owner_paths: ["./packages//loopx-lark/"],
+          parallel_overlap_patterns: ["./apps//workbench//packages/daemon/src/lark/**"],
+        },
+      ],
+      never_cut_paths: ["./loopx//control_plane/quota/"],
+    }),
+  });
+  assert.deepEqual(parsedBoundaries.domains[0]?.canonical_owner_paths, [
+    "packages/loopx-lark/",
+  ]);
+  assert.deepEqual(parsedBoundaries.domains[0]?.parallel_overlap_patterns, [
+    "apps/workbench/packages/daemon/src/lark/**",
+  ]);
+  assert.deepEqual(parsedBoundaries.never_cut_paths, [
+    "loopx/control_plane/quota/",
+  ]);
 });
 
 test("retirement registry parser accepts retired and migration entries and fails closed", () => {
@@ -313,6 +350,132 @@ test("retired path and symbol resurrection inspect head-side files and added lin
   );
 });
 
+test("stateful unified diff hunk parser skips file headers and treats hunk prefixes literally", () => {
+  const parsed = parseUnifiedDiffHunkLines([
+    "diff --git a/foo.py b/foo.py",
+    "index 1111111..2222222 100644",
+    "--- a/foo.py",
+    "+++ b/foo.py",
+    "@@ -1,3 +1,4 @@",
+    "---legacy_render_card();",
+    "+++legacy_render_card();",
+    "\\ No newline at end of file",
+    " context = 1",
+    "diff --git a/bar.py b/bar.py",
+    "--- a/bar.py",
+    "+++ b/bar.py",
+    "@@ -1 +1 @@",
+    "-removed",
+    "+added",
+  ]);
+  assert.deepEqual(parsed.deleted, [
+    { line_index: 6, text: "--legacy_render_card();" },
+    { line_index: 14, text: "removed" },
+  ]);
+  assert.deepEqual(parsed.added, [
+    { line_index: 7, text: "++legacy_render_card();" },
+    { line_index: 15, text: "added" },
+  ]);
+
+  const declaration = parseRetirementRegistryDeclaration(
+    registry([
+      {
+        id: "retired-symbol",
+        status: "retired",
+        target_paths: ["loopx/extensions/lark/patched.py"],
+        target_symbols: ["legacy_render_card"],
+      },
+    ]),
+  );
+  const detected = detectRetiredTargetResurrection({
+    registry: declaration,
+    files: [
+      {
+        path: "./loopx//extensions/lark/patched.py",
+        status: "modified",
+        patch_lines: [
+          "diff --git a/loopx/extensions/lark/patched.py b/loopx/extensions/lark/patched.py",
+          "--- a/loopx/extensions/lark/patched.py",
+          "+++ b/loopx/extensions/lark/patched.py",
+          "@@ -1 +1 @@",
+          "---legacy_render_card();",
+          "+++legacy_render_card();",
+        ],
+      },
+    ],
+  });
+  assert.equal(detected.path_resurrections.length, 1);
+  assert.equal(detected.path_resurrections[0]?.path, "loopx/extensions/lark/patched.py");
+  assert.deepEqual(
+    detected.symbol_resurrections.map((entry) => ({
+      path: entry.path,
+      line_index: entry.line_index,
+      line: entry.line,
+    })),
+    [
+      {
+        path: "loopx/extensions/lark/patched.py",
+        line_index: 6,
+        line: "++legacy_render_card();",
+      },
+    ],
+  );
+});
+
+test("retired symbol resurrection ignores comments and string literals but flags code", () => {
+  const declaration = parseRetirementRegistryDeclaration(
+    registry([
+      {
+        id: "retired-symbols",
+        status: "retired",
+        target_paths: ["loopx/extensions/lark/module.py"],
+        target_symbols: ["legacy_render_card"],
+      },
+    ]),
+  );
+  const ignored = detectRetiredTargetResurrection({
+    registry: declaration,
+    files: [
+      {
+        path: "loopx/extensions/lark/module.py",
+        status: "modified",
+        added_lines: [
+          "# legacy_render_card() comment",
+          "// legacy_render_card() comment",
+          "/* legacy_render_card() block comment */",
+          "value = 'legacy_render_card'",
+          'value = "legacy_render_card"',
+          "value = `legacy_render_card`",
+          'doc = """',
+          "legacy_render_card() still inside triple quoted text",
+          '"""',
+          "other = legacy_render_card_helper",
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(ignored.symbol_resurrections, []);
+
+  const flagged = detectRetiredTargetResurrection({
+    registry: declaration,
+    files: [
+      {
+        path: "loopx/extensions/lark/module.py",
+        status: "modified",
+        added_lines: [
+          "/* begin block",
+          "legacy_render_card() inside block comment",
+          'end block */ prefix = value + "string" + legacy_render_card(other)',
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(
+    flagged.symbol_resurrections.map((entry) => entry.line),
+    ['end block */ prefix = value + "string" + legacy_render_card(other)'],
+  );
+});
+
 test("manifest loaders degrade to not_measured on absent files and fail closed on invalid content", async () => {
   const root = await mkdtemp(join(tmpdir(), "sdlc-anti-entropy-manifests-"));
   try {
@@ -364,6 +527,21 @@ test("manifest loaders degrade to not_measured on absent files and fail closed o
     await assert.rejects(
       () => loadRetirementRegistryDeclaration(invalidSchemaPath),
       /schema_version is unsupported/,
+    );
+
+    // JSON `null` is present but invalid; it must fail closed, never degrade
+    // into the absent-file not_measured path.
+    const nullBoundariesPath = join(root, "null-boundaries.json");
+    await writeFile(nullBoundariesPath, " null \n", "utf8");
+    await assert.rejects(
+      () => loadArchitectureBoundaryDeclaration(nullBoundariesPath),
+      /must be an object/,
+    );
+    const nullRegistryPath = join(root, "null-registry.json");
+    await writeFile(nullRegistryPath, "null", "utf8");
+    await assert.rejects(
+      () => loadRetirementRegistryDeclaration(nullRegistryPath),
+      /must be an object/,
     );
   } finally {
     await rm(root, { recursive: true, force: true });

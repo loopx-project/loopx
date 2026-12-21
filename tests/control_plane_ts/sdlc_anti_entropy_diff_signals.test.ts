@@ -418,3 +418,143 @@ test("anti-gaming red line flags negative test delta, deleted tests, never-cut a
   });
   assert.equal(benignProdDeletion.anti_gaming_passed, true);
 });
+
+test("diff paths canonicalize leading ./, duplicate slashes and backslashes consistently", () => {
+  const parsed = parseDiffFileEntries([
+    { path: "./tests//fixtures\\test_a.py", additions: 1, deletions: 0 },
+    {
+      path: ".\\src//legacy\\old.py",
+      status: "renamed",
+      previous_path: ".\\tests//old_test.py",
+      additions: 2,
+      deletions: 1,
+    },
+  ]);
+  assert.equal(parsed[0]?.path, "tests/fixtures/test_a.py");
+  assert.equal(parsed[1]?.path, "src/legacy/old.py");
+  assert.equal(parsed[1]?.previous_path, "tests/old_test.py");
+  assert.equal(classifyDiffFilePath("./tests//test_a.py"), "test");
+  assert.equal(classifyDiffFilePath(".\\docs//README.md"), "docs");
+  assert.equal(classifyDiffFilePath("./apps//workbench/src/App.tsx"), "production");
+
+  const signals = evaluateOwnerBoundarySignals({
+    boundaries,
+    files: [
+      file("./apps//workbench\\packages\\daemon\\src\\lark//event-bus.ts", {
+        status: "added",
+        additions: 40,
+      }),
+    ],
+  });
+  assert.deepEqual(signals[0]?.new_parallel_paths, [
+    "apps/workbench/packages/daemon/src/lark/event-bus.ts",
+  ]);
+  assert.equal(signals[0]?.duplicate_stack_candidate, true);
+  assert.equal(signals[0]?.canonical_owner_touched, false);
+
+  const canonical = evaluateOwnerBoundarySignals({
+    boundaries,
+    files: [
+      file("./apps//workbench/packages/daemon/src/lark//event-bus.ts", {
+        status: "added",
+        additions: 40,
+      }),
+      file(".\\packages//loopx-lark\\src//index.ts", {
+        additions: 1,
+        deletions: 0,
+      }),
+    ],
+  });
+  assert.equal(canonical[0]?.canonical_owner_touched, true);
+  assert.deepEqual(canonical[0]?.touched_canonical_paths, [
+    "packages/loopx-lark/src/index.ts",
+  ]);
+  assert.equal(canonical[0]?.duplicate_stack_candidate, false);
+
+  const neverCut = assessAntiGamingRedLine({
+    boundaries,
+    files: [
+      file("./loopx//control_plane//quota\\budget.py", {
+        status: "deleted",
+        additions: 0,
+        deletions: 20,
+      }),
+      file("./loopx//other/renamed.py", {
+        status: "renamed",
+        previous_path: ".\\loopx//control_plane\\capabilities//helper.py",
+        additions: 3,
+        deletions: 3,
+      }),
+    ],
+  });
+  assert.equal(neverCut.anti_gaming_passed, false);
+  assert.deepEqual(neverCut.never_cut_deletions, [
+    "deleted:loopx/control_plane/quota/budget.py",
+    "renamed_away:loopx/control_plane/capabilities/helper.py->loopx/other/renamed.py",
+  ]);
+  assert.ok(neverCut.advisory_reasons.includes("never_cut_deletions"));
+});
+
+test("extended test file and directory conventions trigger deletion anti-gaming", () => {
+  const testPaths = [
+    "pkg/handler_test.go",
+    "pkg/user_spec.rb",
+    "src/main/java/com/acme/FooTest.java",
+    "src/main/java/com/acme/FooTests.java",
+    "src/main/kotlin/com/acme/FooTest.kt",
+    "src/main/dotnet/FooTest.cs",
+    "src/main/dotnet/FooTests.cs",
+    "spec/requests/users.rb",
+    "testdata/sample.json",
+    "e2e/flow.ts",
+  ];
+  assert.equal(
+    classifyDiffFilePath("src/main/java/com/acme/Contest.java"),
+    "production",
+  );
+  for (const testPath of testPaths) {
+    assert.equal(classifyDiffFilePath(testPath), "test", testPath);
+    const assessment = assessAntiGamingRedLine({
+      boundaries,
+      files: [
+        file(testPath, {
+          status: "deleted",
+          additions: 0,
+          deletions: 2,
+        }),
+      ],
+    });
+    assert.equal(assessment.anti_gaming_passed, false, testPath);
+    assert.deepEqual(assessment.deleted_test_files, [testPath], testPath);
+    assert.ok(
+      assessment.advisory_reasons.includes("deleted_test_files"),
+      testPath,
+    );
+  }
+});
+
+test("stateful patch parsing preserves ++/-- hunk content for anti-gaming consumers", () => {
+  const assessment = assessAntiGamingRedLine({
+    boundaries,
+    files: [
+      file("./loopx//control_plane//capabilities//public_boundary.py", {
+        additions: 1,
+        deletions: 1,
+        patch_lines: [
+          "diff --git a/loopx/control_plane/capabilities/public_boundary.py b/loopx/control_plane/capabilities/public_boundary.py",
+          "--- a/loopx/control_plane/capabilities/public_boundary.py",
+          "+++ b/loopx/control_plane/capabilities/public_boundary.py",
+          "@@ -1 +1 @@",
+          '---PermissionError("removed")',
+          "+++return True",
+        ],
+      }),
+    ],
+  });
+  assert.equal(assessment.anti_gaming_passed, false);
+  assert.equal(assessment.security_surface_advisories.length, 1);
+  assert.match(
+    assessment.security_surface_advisories[0] ?? "",
+    /removed_guard_lines:loopx\/control_plane\/capabilities\/public_boundary\.py:1>0/,
+  );
+});

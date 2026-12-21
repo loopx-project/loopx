@@ -212,6 +212,19 @@ test("absent manifests degrade to not_measured and workspace manifests load when
         })),
       /manifest is not valid JSON/,
     );
+
+    // JSON null is present but malformed; it must never degrade into absent.
+    await writeFile(boundariesPath, " null \n", "utf8");
+    await writeFile(registryPath, JSON.stringify(REGISTRY), "utf8");
+    await assert.rejects(
+      () =>
+        evaluateSdlcAntiEntropyShadowPilot(request({
+          architecture_boundaries: undefined,
+          retirement_registry: undefined,
+          manifest_workspace_dir: root,
+        })),
+      /must be an object/,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -533,6 +546,242 @@ test("CLEAN Layer 2 verdict suppresses candidate and ratchet signals to telemetr
       || finding.kind === "ANTI_GAMING_ADVISORY"
     ),
   );
+});
+
+test("CLEAN Layer 2 verdict never suppresses deterministic retirement resurrections", async () => {
+  const cleanAdapter: SemanticArchitectureReviewer = {
+    review() {
+      return {
+        output: l2Verdict({
+          architecture_verdict: "CLEAN",
+          rule_codes: [],
+          rationale: "CLEAN architecture judgement despite parallel candidate.",
+        }),
+        tokens_in: 20,
+        tokens_out: 5,
+        model: "clean-retirement-mock",
+      };
+    },
+  };
+  const retirementRegistry = {
+    schema_version: RETIREMENT_REGISTRY_SCHEMA_VERSION,
+    entries: [
+      {
+        id: "retire-legacy-lark-bus",
+        status: "retired",
+        owner: "lark-runtime",
+        target_paths: [
+          "apps/workbench/packages/daemon/src/lark/legacy_event_bus.ts",
+        ],
+        target_symbols: ["legacy_render_card"],
+      },
+    ],
+  };
+  const receipt = await evaluateSdlcAntiEntropyShadowPilot(request({
+    retirement_registry: retirementRegistry,
+    semantic_reviewer: cleanAdapter,
+    files: [
+      {
+        path: "apps/workbench/packages/daemon/src/lark/legacy_event_bus.ts",
+        status: "added",
+        additions: 12,
+        deletions: 0,
+        added_lines: ["legacy_render_card();"],
+      },
+      {
+        path: "loopx/control_plane/permission_policy.py",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+      },
+    ],
+  }));
+  assert.equal(receipt.shadow, true);
+  assert.equal(receipt.blocking, false);
+  assert.equal(receipt.telemetry.risk_lane, "slow_lane");
+  assert.equal(receipt.telemetry.l2_reviewer, "injected_adapter");
+  assert.equal(receipt.telemetry.l2_status, "ok");
+  assert.equal(receipt.architecture_verdict, "ARCH_VIOLATION");
+  assert.deepEqual(receipt.rule_codes, ["RETIRED_PATH_RESURRECTION"]);
+  assert.match(receipt.architecture_rationale ?? "", /retirement resurrection/i);
+  assert.equal(receipt.telemetry.secondary_signals_suppressed, true);
+
+  const retirement = receipt.findings.filter((finding) =>
+    finding.kind === "RETIRED_PATH_RESURRECTION"
+  );
+  assert.equal(retirement.length, 2);
+  assert.ok(retirement.every((finding) =>
+    finding.disposition === "confirmed"
+    && finding.severity === "high"
+    && finding.shadow === true
+    && finding.blocking === false
+  ));
+
+  const dual = receipt.findings.find((finding) =>
+    finding.kind === "DUAL_STACK_OVERLAP"
+  );
+  assert.ok(dual !== undefined);
+  assert.equal(dual.disposition, "telemetry_only");
+  assert.equal(dual.severity, "info");
+  assert.equal(dual.evidence.suppressed_by_architecture_primary_clean, true);
+  const boundary = receipt.findings.find((finding) =>
+    finding.kind === "BOUNDARY_VIOLATION"
+  );
+  assert.ok(boundary !== undefined);
+  assert.equal(boundary.disposition, "telemetry_only");
+  assert.equal(boundary.severity, "info");
+  const ratchet = receipt.findings.find((finding) =>
+    finding.kind === "RATCHET_TELEMETRY"
+  );
+  assert.ok(ratchet !== undefined);
+  assert.equal(ratchet.disposition, "telemetry_only");
+  assert.equal(ratchet.severity, "info");
+});
+
+test("mutating Layer 2 reviewer cannot alter frozen evidence or final receipt fields", async () => {
+  let frozenChecks = true;
+  let blockedMutations = 0;
+  let unblockedMutations = 0;
+  const attemptMutation = (mutate: () => void): void => {
+    try {
+      mutate();
+      unblockedMutations += 1;
+    } catch {
+      blockedMutations += 1;
+    }
+  };
+  const mutatingAdapter: SemanticArchitectureReviewer = {
+    review(reviewRequest) {
+      const evidence = reviewRequest.evidence;
+      const ownerSignal = evidence.owner_signals[0]!;
+      frozenChecks = frozenChecks
+        && Object.isFrozen(reviewRequest)
+        && Object.isFrozen(evidence)
+        && Object.isFrozen(evidence.owner_signals)
+        && Object.isFrozen(ownerSignal)
+        && Object.isFrozen(ownerSignal.new_parallel_paths)
+        && Object.isFrozen(evidence.scope_breakdown)
+        && Object.isFrozen(evidence.scope_breakdown.whole_pr)
+        && Object.isFrozen(evidence.retirement_resurrections)
+        && Object.isFrozen(
+          evidence.retirement_resurrections.symbol_resurrections,
+        )
+        && Object.isFrozen(evidence.anti_gaming)
+        && Object.isFrozen(evidence.anti_gaming.advisory_reasons)
+        && Object.isFrozen(evidence.not_measured);
+      attemptMutation(() => {
+        ownerSignal.duplicate_stack_candidate = false;
+      });
+      attemptMutation(() => {
+        ownerSignal.new_parallel_paths.push("mutated/path.ts");
+      });
+      attemptMutation(() => {
+        evidence.scope_breakdown.whole_pr.additions = 999999;
+      });
+      attemptMutation(() => {
+        evidence.anti_gaming.anti_gaming_passed = false;
+      });
+      attemptMutation(() => {
+        evidence.retirement_resurrections.symbol_resurrections.length = 0;
+      });
+      attemptMutation(() => {
+        evidence.not_measured.push("mutated_key");
+      });
+      return {
+        output: l2Verdict({
+          architecture_verdict: "ARCH_VIOLATION",
+          rule_codes: ["DUAL_STACK_OVERLAP", "BOUNDARY_VIOLATION"],
+          rationale: "Parallel candidate confirmed while reviewing frozen evidence.",
+        }),
+        tokens_in: 10,
+        tokens_out: 4,
+        model: "mutating-mock",
+      };
+    },
+  };
+  const receipt = await evaluateSdlcAntiEntropyShadowPilot(request({
+    semantic_reviewer: mutatingAdapter,
+    retirement_registry: {
+      schema_version: RETIREMENT_REGISTRY_SCHEMA_VERSION,
+      entries: [
+        {
+          id: "retire-retired-symbol",
+          status: "retired",
+          owner: "lark-runtime",
+          target_paths: [],
+          target_symbols: ["legacy_render_card"],
+        },
+      ],
+    },
+    files: [
+      {
+        path: "apps/workbench/packages/daemon/src/lark/event-bus.ts",
+        status: "added",
+        additions: 120,
+        deletions: 0,
+        added_lines: ["legacy_render_card();"],
+      },
+      {
+        path: "loopx/control_plane/permission_policy.py",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+      },
+    ],
+  }));
+  assert.equal(frozenChecks, true);
+  assert.ok(blockedMutations >= 6);
+  assert.equal(unblockedMutations, 0);
+  assert.equal(receipt.owner_signals[0]?.duplicate_stack_candidate, true);
+  assert.deepEqual(receipt.owner_signals[0]?.new_parallel_paths, [
+    "apps/workbench/packages/daemon/src/lark/event-bus.ts",
+  ]);
+  assert.equal(receipt.telemetry.scope_breakdown.whole_pr.additions, 121);
+  assert.equal(receipt.anti_gaming_passed, true);
+  assert.deepEqual(receipt.not_measured, []);
+  const retirement = receipt.findings.filter((finding) =>
+    finding.kind === "RETIRED_PATH_RESURRECTION"
+  );
+  assert.equal(retirement.length, 1);
+  assert.equal(retirement[0]?.evidence.line, "legacy_render_card();");
+});
+
+test("shadow pilot canonicalizes diff paths before classification and risk-lane routing", async () => {
+  const receipt = await evaluateSdlcAntiEntropyShadowPilot(request({
+    files: [
+      {
+        path: "./apps//workbench\\packages\\daemon\\src\\lark//event-bus.ts",
+        status: "added",
+        additions: 120,
+        deletions: 0,
+      },
+      {
+        path: "./loopx//control_plane//quota//budget.py",
+        status: "modified",
+        additions: 1,
+        deletions: 0,
+      },
+    ],
+  }));
+  assert.equal(receipt.telemetry.risk_lane, "slow_lane");
+  assert.equal(receipt.telemetry.l2_invoked, true);
+  assert.ok(
+    receipt.telemetry.risk_lane_reasons.includes("touches_redline_surface"),
+  );
+  assert.deepEqual(receipt.telemetry.risk_lane_decision.redline_paths, [
+    "loopx/control_plane/quota/budget.py",
+  ]);
+  assert.equal(receipt.telemetry.scope_breakdown.whole_pr.files, 2);
+  assert.deepEqual(receipt.owner_signals[0]?.new_parallel_paths, [
+    "apps/workbench/packages/daemon/src/lark/event-bus.ts",
+  ]);
+  const dual = receipt.findings.find((finding) =>
+    finding.kind === "DUAL_STACK_OVERLAP"
+  );
+  assert.ok(dual !== undefined);
+  assert.deepEqual(dual.owner_evidence.new_parallel_paths, [
+    "apps/workbench/packages/daemon/src/lark/event-bus.ts",
+  ]);
 });
 
 test("Layer 2 adapter errors and malformed outputs fail closed into NEEDS_SEMANTIC_REVIEW without blocking", async () => {

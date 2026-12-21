@@ -39,6 +39,7 @@ import {
   loadRetirementRegistryDeclaration,
   parseArchitectureBoundaryDeclaration,
   parseRetirementRegistryDeclaration,
+  normalizeRepoPath,
   type ArchitectureBoundaryDeclaration,
   type RetiredTargetResurrectionResult,
   type RetirementRegistryDeclaration,
@@ -522,6 +523,22 @@ function roundMs(value: number): number {
   return Number(Math.max(0, value).toFixed(3));
 }
 
+function deepCloneAndFreeze<T>(value: T): T {
+  const cloned = structuredClone(value) as T;
+  const seen = new Set<object>();
+  const freeze = (node: unknown): void => {
+    if (node === null || typeof node !== "object") return;
+    if (seen.has(node)) return;
+    seen.add(node);
+    Object.freeze(node);
+    for (const child of Object.values(node as Record<string, unknown>)) {
+      freeze(child);
+    }
+  };
+  freeze(cloned);
+  return cloned;
+}
+
 function ownerEvidenceForSignal(
   signal: DomainOwnerSignals,
   antiGaming: AntiGamingAssessment,
@@ -705,7 +722,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     changed_files: scopeBreakdown.whole_pr.files,
     additions: scopeBreakdown.whole_pr.additions,
     deletions: scopeBreakdown.whole_pr.deletions,
-    paths: files.map((file) => file.path),
+    paths: files.map((file) => normalizeRepoPath(file.path)),
     in_flight_overlaps: inFlightOverlaps,
     escalation_texts: escalationTexts,
   });
@@ -718,6 +735,32 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     : [];
   const architectureBloat = riskLaneDecision.architecture_bloat === true;
 
+  const semanticEvidence: SemanticArchitectureEvidence = {
+    pr,
+    scope_breakdown: scopeBreakdown,
+    risk_lane: riskLane,
+    risk_lane_reasons: riskLaneReasons,
+    owner_signals: ownerSignals,
+    retirement_resurrections: retirementResurrections,
+    anti_gaming: antiGaming,
+    not_measured: [...notMeasured],
+    diff_paths: files.map((file) => file.path).slice(0, 200).sort(),
+    diff_paths_total: files.length,
+  };
+  const immutableEvidenceSnapshot = deepCloneAndFreeze(semanticEvidence);
+  const snapshotAntiGaming = immutableEvidenceSnapshot.anti_gaming;
+  const snapshotOwnerSignals = immutableEvidenceSnapshot.owner_signals;
+  const snapshotRetirementResurrections =
+    immutableEvidenceSnapshot.retirement_resurrections;
+  const hasDeterministicRetirementResurrection =
+    snapshotRetirementResurrections.path_resurrections.length > 0
+    || snapshotRetirementResurrections.symbol_resurrections.length > 0;
+  const l2NotMeasured: string[] = [];
+  const addL2NotMeasured = (key: string): void => {
+    if (!l2NotMeasured.includes(key)) l2NotMeasured.push(key);
+  };
+  const l1LatencyMs = roundMs(performance.now() - l1Start);
+
   const baseOwnerEvidence = (): OwnerEvidence => ({
     domain_id: null,
     canonical_owner_paths: [],
@@ -726,14 +769,17 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     new_parallel_paths: [],
     legacy_helpers_deleted: [],
     touched_shared_package: false,
-    test_net_delta: antiGaming.test_net_delta,
-    anti_gaming_passed: antiGaming.anti_gaming_passed,
+    test_net_delta: snapshotAntiGaming.test_net_delta,
+    anti_gaming_passed: snapshotAntiGaming.anti_gaming_passed,
   });
 
   const architectureFindings: FindingDraft[] = [];
-  for (const signal of ownerSignals) {
+  for (const signal of snapshotOwnerSignals) {
     if (!signal.duplicate_stack_candidate) continue;
-    const ownerEvidence = ownerEvidenceForSignal(signal, antiGaming);
+    const ownerEvidence = ownerEvidenceForSignal(
+      signal,
+      snapshotAntiGaming,
+    );
     architectureFindings.push({
       kind: "DUAL_STACK_OVERLAP",
       severity: "high",
@@ -765,7 +811,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
       });
     }
   }
-  for (const row of retirementResurrections.path_resurrections) {
+  for (const row of snapshotRetirementResurrections.path_resurrections) {
     architectureFindings.push({
       kind: "RETIRED_PATH_RESURRECTION",
       severity: "high",
@@ -780,7 +826,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
       },
     });
   }
-  for (const row of retirementResurrections.symbol_resurrections) {
+  for (const row of snapshotRetirementResurrections.symbol_resurrections) {
     architectureFindings.push({
       kind: "RETIRED_PATH_RESURRECTION",
       severity: "high",
@@ -799,32 +845,32 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
   }
 
   const supplementalFindings: FindingDraft[] = [];
-  if (!antiGaming.anti_gaming_passed) {
+  if (!snapshotAntiGaming.anti_gaming_passed) {
     supplementalFindings.push({
       kind: "ANTI_GAMING_ADVISORY",
       severity: "advisory",
       disposition: "advisory",
       summary:
-        `Standalone anti-gaming advisory: ${antiGaming.advisory_reasons.join(", ")}.`,
+        `Standalone anti-gaming advisory: ${snapshotAntiGaming.advisory_reasons.join(", ")}.`,
       owner_evidence: baseOwnerEvidence(),
       evidence: {
-        advisory_reasons: [...antiGaming.advisory_reasons],
-        test_net_delta: antiGaming.test_net_delta,
-        deleted_test_files: [...antiGaming.deleted_test_files],
-        never_cut_deletions: [...antiGaming.never_cut_deletions],
+        advisory_reasons: [...snapshotAntiGaming.advisory_reasons],
+        test_net_delta: snapshotAntiGaming.test_net_delta,
+        deleted_test_files: [...snapshotAntiGaming.deleted_test_files],
+        never_cut_deletions: [...snapshotAntiGaming.never_cut_deletions],
         security_surface_advisories: [
-          ...antiGaming.security_surface_advisories,
+          ...snapshotAntiGaming.security_surface_advisories,
         ],
         removed_test_definition_names: [
-          ...antiGaming.removed_test_definition_names,
+          ...snapshotAntiGaming.removed_test_definition_names,
         ],
-        removed_assert_lines: antiGaming.removed_assert_lines,
+        removed_assert_lines: snapshotAntiGaming.removed_assert_lines,
         replacement_aware: true,
       },
     });
   }
   const ratchetTriggered =
-    riskLane === "slow_lane"
+    immutableEvidenceSnapshot.risk_lane === "slow_lane"
     || architectureBloat
     || ratchetSignals.length > 0;
   if (ratchetTriggered) {
@@ -836,30 +882,18 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
         "LOC/ratchet telemetry only; secondary to the architecture-primary verdict.",
       owner_evidence: baseOwnerEvidence(),
       evidence: {
-        risk_lane: riskLane,
-        risk_lane_reasons: [...riskLaneReasons],
+        risk_lane: immutableEvidenceSnapshot.risk_lane,
+        risk_lane_reasons: [
+          ...immutableEvidenceSnapshot.risk_lane_reasons,
+        ],
         architecture_bloat: architectureBloat,
         ratchet_signals: [...ratchetSignals],
-        scope_breakdown: scopeBreakdown,
+        scope_breakdown: immutableEvidenceSnapshot.scope_breakdown,
       },
     });
   }
 
-  const semanticEvidence: SemanticArchitectureEvidence = {
-    pr,
-    scope_breakdown: scopeBreakdown,
-    risk_lane: riskLane,
-    risk_lane_reasons: riskLaneReasons,
-    owner_signals: ownerSignals,
-    retirement_resurrections: retirementResurrections,
-    anti_gaming: antiGaming,
-    not_measured: [...notMeasured],
-    diff_paths: files.map((file) => file.path).slice(0, 200).sort(),
-    diff_paths_total: files.length,
-  };
-  const l1LatencyMs = roundMs(performance.now() - l1Start);
-
-  const skipForFastLane = riskLane === "fast_lane" && !forceFullCohort;
+  const skipForFastLane = immutableEvidenceSnapshot.risk_lane === "fast_lane" && !forceFullCohort;
   let l2Invoked = false;
   let l2LatencyMs = 0;
   let l2TokensIn = 0;
@@ -878,11 +912,13 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     l2ReviewerKind = providedReviewer === null
       ? "deterministic_rubric"
       : "injected_adapter";
-    const semanticRequest: SemanticArchitectureReviewRequest = {
-      schema_version: SEMANTIC_ARCHITECTURE_REVIEW_REQUEST_SCHEMA_VERSION,
-      rubric: buildSemanticArchitectureRubricPrompt(semanticEvidence),
-      evidence: semanticEvidence,
-    };
+    const reviewerEvidence = deepCloneAndFreeze(immutableEvidenceSnapshot);
+    const semanticRequest: SemanticArchitectureReviewRequest =
+      deepCloneAndFreeze({
+        schema_version: SEMANTIC_ARCHITECTURE_REVIEW_REQUEST_SCHEMA_VERSION,
+        rubric: buildSemanticArchitectureRubricPrompt(reviewerEvidence),
+        evidence: reviewerEvidence,
+      });
     const l2Start = performance.now();
     let response: ValidatedReviewerResponse | null = null;
     try {
@@ -893,7 +929,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     l2LatencyMs = roundMs(performance.now() - l2Start);
     if (response === null) {
       l2Status = "adapter_error";
-      addNotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
+      addL2NotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
     } else {
       l2TokensIn = response.tokens_in;
       l2TokensOut = response.tokens_out;
@@ -904,7 +940,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
       } catch {
         decodedVerdict = null;
         l2Status = "decode_failed";
-        addNotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
+        addL2NotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
       }
     }
   }
@@ -912,8 +948,17 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
   let architectureVerdict: ArchitectureVerdict;
   let ruleCodes: FindingKind[] = [];
   let secondarySignalsSuppressed = false;
+  let architectureRationale: string | null =
+    decodedVerdict?.rationale ?? null;
+  const isSuppressibleArchitectureCandidate = (
+    finding: FindingDraft,
+  ): boolean =>
+    finding.disposition === "candidate"
+    && (finding.kind === "DUAL_STACK_OVERLAP"
+      || finding.kind === "BOUNDARY_VIOLATION");
   const suppressForClean = (): void => {
     for (const finding of architectureFindings) {
+      if (!isSuppressibleArchitectureCandidate(finding)) continue;
       finding.disposition = "telemetry_only";
       finding.severity = "info";
       finding.evidence = {
@@ -922,6 +967,11 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
       };
       finding.summary =
         `Telemetry only (suppressed by CLEAN architecture-primary verdict): ${finding.summary}`;
+    }
+    for (const finding of supplementalFindings) {
+      if (finding.kind !== "RATCHET_TELEMETRY") continue;
+      finding.disposition = "telemetry_only";
+      finding.severity = "info";
     }
   };
   const markArchitectureUnverified = (): void => {
@@ -934,7 +984,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     if (architectureFindings.length > 0) {
       architectureVerdict = "NEEDS_SEMANTIC_REVIEW";
       markArchitectureUnverified();
-      addNotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
+      addL2NotMeasured(LAYER2_SEMANTIC_VERDICT_NOT_MEASURED_KEY);
     } else {
       architectureVerdict = "CLEAN";
     }
@@ -942,14 +992,29 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     architectureVerdict = "NEEDS_SEMANTIC_REVIEW";
     markArchitectureUnverified();
   } else if (decodedVerdict.architecture_verdict === "CLEAN") {
-    architectureVerdict = "CLEAN";
-    ruleCodes = [];
-    const hadSecondary = architectureFindings.length > 0
-      || supplementalFindings.some((finding) =>
-        finding.kind === "RATCHET_TELEMETRY"
-      );
+    const hadSuppressibleCandidate = architectureFindings.some(
+      isSuppressibleArchitectureCandidate,
+    );
+    const hadRatchetTelemetry = supplementalFindings.some(
+      (finding) => finding.kind === "RATCHET_TELEMETRY",
+    );
     suppressForClean();
-    secondarySignalsSuppressed = hadSecondary;
+    secondarySignalsSuppressed = hadSuppressibleCandidate
+      || hadRatchetTelemetry;
+    if (hasDeterministicRetirementResurrection) {
+      architectureVerdict = "ARCH_VIOLATION";
+      ruleCodes = ["RETIRED_PATH_RESURRECTION"];
+      for (const finding of architectureFindings) {
+        if (finding.kind !== "RETIRED_PATH_RESURRECTION") continue;
+        finding.disposition = "confirmed";
+        finding.severity = "high";
+      }
+      architectureRationale =
+        "Deterministic retirement resurrection cannot be suppressed by a CLEAN Layer 2 verdict.";
+    } else {
+      architectureVerdict = "CLEAN";
+      ruleCodes = [];
+    }
   } else if (decodedVerdict.architecture_verdict === "ARCH_VIOLATION") {
     architectureVerdict = "ARCH_VIOLATION";
     ruleCodes = [...decodedVerdict.rule_codes];
@@ -994,7 +1059,7 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     ruleCodes = [...decodedVerdict.rule_codes];
   }
 
-  let antiGamingPassed = antiGaming.anti_gaming_passed;
+  let antiGamingPassed = snapshotAntiGaming.anti_gaming_passed;
   if (decodedVerdict?.anti_gaming_passed === false) {
     antiGamingPassed = false;
     if (
@@ -1039,18 +1104,21 @@ export async function evaluateSdlcAntiEntropyShadowPilot(
     architecture_verdict: architectureVerdict,
     rule_codes: [...ruleCodes],
     anti_gaming_passed: antiGamingPassed,
-    architecture_rationale: decodedVerdict?.rationale ?? null,
+    architecture_rationale: architectureRationale,
     pr,
     findings,
-    not_measured: [...notMeasured],
-    owner_signals: ownerSignals,
+    not_measured: [
+      ...immutableEvidenceSnapshot.not_measured,
+      ...l2NotMeasured,
+    ],
+    owner_signals: immutableEvidenceSnapshot.owner_signals,
     telemetry: {
       l1_latency_ms: l1LatencyMs,
       l1_tokens: 0,
       risk_lane: riskLane,
-      risk_lane_reasons: [...riskLaneReasons],
+      risk_lane_reasons: [...immutableEvidenceSnapshot.risk_lane_reasons],
       risk_lane_decision: riskLaneDecision,
-      scope_breakdown: scopeBreakdown,
+      scope_breakdown: immutableEvidenceSnapshot.scope_breakdown,
       l2_invoked: l2Invoked,
       l2_latency_ms: l2LatencyMs,
       l2_tokens_in: l2TokensIn,

@@ -139,10 +139,31 @@ function rejectUnsupportedFields(
   }
 }
 
+/** Canonicalize repository-relative paths and patterns: trim, normalize
+ * backslashes, collapse duplicate slashes and strip any leading `./`
+ * sequences. Absolute paths, drive paths and parent traversal remain subject
+ * to caller validation after normalization. */
+export function normalizeRepoPath(value: string): string {
+  let normalized = value.trim().replaceAll("\\", "/");
+  let previous = "";
+  while (normalized !== previous) {
+    previous = normalized;
+    normalized = normalized.replace(/\/{2,}/gu, "/");
+    while (normalized.startsWith("./")) {
+      normalized = normalized.slice(2);
+    }
+  }
+  return normalized;
+}
+
 function normalizeRepoPattern(value: unknown, label: string): string {
   const raw = requireNonEmptyString(value, label).trim();
   if (raw.length > 512) fail(`${label} exceeds 512 characters`);
-  const normalized = raw.replaceAll("\\", "/");
+  if (/[\u0000-\u001f\u007f]/u.test(raw)) {
+    fail(`${label} contains control characters`);
+  }
+  const normalized = normalizeRepoPath(raw);
+  if (!normalized) fail(`${label} must be a non-empty repository pattern`);
   if (
     normalized.startsWith("/")
     || normalized.startsWith("~")
@@ -152,9 +173,6 @@ function normalizeRepoPattern(value: unknown, label: string): string {
   }
   if (normalized.split("/").includes("..")) {
     fail(`${label} must not traverse parent directories`);
-  }
-  if (/[\u0000-\u001f\u007f]/u.test(normalized)) {
-    fail(`${label} contains control characters`);
   }
   return normalized;
 }
@@ -489,8 +507,8 @@ export function matchesRepoPathPattern(
   repoPath: string,
   pattern: string,
 ): boolean {
-  const target = repoPath.trim().replaceAll("\\", "/");
-  const normalizedPattern = pattern.trim().replaceAll("\\", "/");
+  const target = normalizeRepoPath(repoPath);
+  const normalizedPattern = normalizeRepoPath(pattern);
   if (!target || !normalizedPattern) return false;
   const hasGlob =
     normalizedPattern.includes("*")
@@ -533,18 +551,167 @@ function containsBoundedSymbol(text: string, symbol: string): boolean {
   return false;
 }
 
+export interface UnifiedDiffHunkLine {
+  line_index: number;
+  text: string;
+}
+
+export interface UnifiedDiffHunkContent {
+  added: UnifiedDiffHunkLine[];
+  deleted: UnifiedDiffHunkLine[];
+}
+
+const UNIFIED_DIFF_HUNK_HEADER =
+  /^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@/u;
+
+/** Parse unified-diff lines statefully. File headers (`--- ` / `+++ `) and
+ * metadata before the first hunk are ignored; inside a hunk, every `+`/`-`
+ * line is content, including added lines starting with `++` and deleted lines
+ * starting with `--`. Only the no-newline marker is skipped. */
+export function parseUnifiedDiffHunkLines(
+  patchLines: readonly string[],
+): UnifiedDiffHunkContent {
+  const added: UnifiedDiffHunkLine[] = [];
+  const deleted: UnifiedDiffHunkLine[] = [];
+  let inHunk = false;
+  for (let index = 0; index < patchLines.length; index += 1) {
+    const rawLine = patchLines[index];
+    if (typeof rawLine !== "string") continue;
+    if (rawLine.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    if (UNIFIED_DIFF_HUNK_HEADER.test(rawLine)) {
+      inHunk = true;
+      continue;
+    }
+    if (!inHunk) continue;
+    if (rawLine.startsWith("\\ No newline at end of file")) continue;
+    if (rawLine.startsWith("+")) {
+      added.push({ line_index: index + 1, text: rawLine.slice(1) });
+    } else if (rawLine.startsWith("-")) {
+      deleted.push({ line_index: index + 1, text: rawLine.slice(1) });
+    }
+  }
+  return { added, deleted };
+}
+
+interface LexicalScanState {
+  inBlockComment: boolean;
+  tripleQuote: "'" | '"' | null;
+  inTemplateLiteral: boolean;
+}
+
+function sanitizeCodeLine(rawLine: string, state: LexicalScanState): string {
+  let output = "";
+  let index = 0;
+  while (index < rawLine.length) {
+    if (state.inBlockComment) {
+      const end = rawLine.indexOf("*/", index);
+      if (end < 0) return output;
+      state.inBlockComment = false;
+      output += " ";
+      index = end + 2;
+      continue;
+    }
+    if (state.inTemplateLiteral) {
+      let closed = false;
+      while (index < rawLine.length) {
+        const char = rawLine[index]!;
+        if (char === "\\") {
+          index += 2;
+          continue;
+        }
+        if (char === "`") {
+          index += 1;
+          state.inTemplateLiteral = false;
+          closed = true;
+          break;
+        }
+        index += 1;
+      }
+      if (!closed) return output;
+      output += " ";
+      continue;
+    }
+    if (state.tripleQuote !== null) {
+      const delimiter = state.tripleQuote.repeat(3);
+      const end = rawLine.indexOf(delimiter, index);
+      if (end < 0) return output;
+      state.tripleQuote = null;
+      output += " ";
+      index = end + 3;
+      continue;
+    }
+    const char = rawLine[index]!;
+    const next = rawLine[index + 1];
+    if (char === "#") return output;
+    if (char === "/" && next === "/") return output;
+    if (char === "/" && next === "*") {
+      state.inBlockComment = true;
+      output += " ";
+      index += 2;
+      continue;
+    }
+    if (
+      (char === '"' || char === "'")
+      && next === char
+      && rawLine[index + 2] === char
+    ) {
+      state.tripleQuote = char;
+      output += " ";
+      index += 3;
+      continue;
+    }
+    if (char === "`") {
+      state.inTemplateLiteral = true;
+      output += " ";
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'") {
+      output += " ";
+      index += 1;
+      let closed = false;
+      while (index < rawLine.length) {
+        const inner = rawLine[index]!;
+        if (inner === "\\") {
+          index += 2;
+          continue;
+        }
+        if (inner === char) {
+          closed = true;
+          index += 1;
+          break;
+        }
+        index += 1;
+      }
+      if (!closed) return output;
+      continue;
+    }
+    output += char;
+    index += 1;
+  }
+  return output;
+}
+
+function sanitizedCodeLines(lines: readonly string[]): string[] {
+  const state: LexicalScanState = {
+    inBlockComment: false,
+    tripleQuote: null,
+    inTemplateLiteral: false,
+  };
+  return lines.map((line) => sanitizeCodeLine(line, state));
+}
+
 function addedContentLines(
   file: RetiredTargetDiffFile,
 ): Array<{ lineIndex: number; text: string }> {
   if (Array.isArray(file.patch_lines) && file.patch_lines.length > 0) {
-    const result: Array<{ lineIndex: number; text: string }> = [];
-    file.patch_lines.forEach((rawLine, index) => {
-      if (typeof rawLine !== "string") return;
-      if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
-        result.push({ lineIndex: index + 1, text: rawLine.slice(1) });
-      }
-    });
-    return result;
+    return parseUnifiedDiffHunkLines(file.patch_lines).added.map((entry) => ({
+      lineIndex: entry.line_index,
+      text: entry.text,
+    }));
   }
   return (file.added_lines ?? []).map((text, index) => ({
     lineIndex: index + 1,
@@ -554,7 +721,8 @@ function addedContentLines(
 
 /** Detect retired file-path and retired-symbol resurrection in a diff.
  * Path resurrections inspect files present on the head side; symbol
- * resurrections inspect `+` lines only, ignoring removed and context lines. */
+ * resurrections inspect `+` lines only, ignoring removed/context lines and
+ * comments or string literals. */
 export function detectRetiredTargetResurrection(params: {
   registry: RetirementRegistryDeclaration;
   files: readonly RetiredTargetDiffFile[];
@@ -565,40 +733,50 @@ export function detectRetiredTargetResurrection(params: {
   const seenPaths = new Set<string>();
   const seenSymbols = new Set<string>();
   for (const file of params.files) {
+    const filePath = normalizeRepoPath(file.path);
+    const previousPath = file.previous_path === undefined
+      || file.previous_path === null
+      ? null
+      : normalizeRepoPath(file.previous_path);
     const status = file.status ?? "modified";
     if (status !== "deleted") {
       for (const target of targets.paths) {
-        if (!matchesRepoPathPattern(file.path, target.path)) continue;
-        const key = `${target.entry_id}\0${file.path}`;
+        if (!matchesRepoPathPattern(filePath, target.path)) continue;
+        const key = `${target.entry_id}\0${filePath}`;
         if (seenPaths.has(key)) continue;
         seenPaths.add(key);
         pathResurrections.push({
-          path: file.path,
+          path: filePath,
           entry_id: target.entry_id,
           file_status: status,
-          previous_path: file.previous_path ?? null,
+          previous_path: previousPath,
         });
       }
     }
     if (targets.symbols.length === 0) continue;
     const addedLines = addedContentLines(file);
     if (addedLines.length === 0) continue;
+    const sanitizedLines = sanitizedCodeLines(
+      addedLines.map((entry) => entry.text),
+    );
     for (const target of targets.symbols) {
       if (
         target.path !== null
-        && !matchesRepoPathPattern(file.path, target.path)
+        && !matchesRepoPathPattern(filePath, target.path)
       ) {
         continue;
       }
-      for (const line of addedLines) {
-        if (!containsBoundedSymbol(line.text, target.symbol)) continue;
-        const key = `${target.entry_id}\0${file.path}\0${target.symbol}`;
+      for (let lineIndex = 0; lineIndex < addedLines.length; lineIndex += 1) {
+        const line = addedLines[lineIndex]!;
+        const sanitized = sanitizedLines[lineIndex]!;
+        if (!containsBoundedSymbol(sanitized, target.symbol)) continue;
+        const key = `${target.entry_id}\0${filePath}\0${target.symbol}`;
         if (seenSymbols.has(key)) continue;
         seenSymbols.add(key);
         symbolResurrections.push({
           symbol: target.symbol,
           entry_id: target.entry_id,
-          path: file.path,
+          path: filePath,
           line_index: line.lineIndex,
           line: line.text.trim().slice(0, 240),
         });
@@ -611,16 +789,25 @@ export function detectRetiredTargetResurrection(params: {
   };
 }
 
-async function readManifestJson(filePath: string, label: string): Promise<unknown | null> {
+type ManifestReadResult =
+  | { found: false }
+  | { found: true; value: unknown };
+
+async function readManifestJson(
+  filePath: string,
+  label: string,
+): Promise<ManifestReadResult> {
   let text: string;
   try {
     text = await readFile(filePath, "utf8");
   } catch (error) {
-    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return null;
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") {
+      return { found: false };
+    }
     throw error;
   }
   try {
-    return JSON.parse(text) as unknown;
+    return { found: true, value: JSON.parse(text) as unknown };
   } catch {
     return fail(`${label} manifest is not valid JSON`);
   }
@@ -630,7 +817,7 @@ export async function loadArchitectureBoundaryDeclaration(
   filePath: string,
 ): Promise<ManifestLoadResult<ArchitectureBoundaryDeclaration>> {
   const raw = await readManifestJson(filePath, "architecture boundaries");
-  if (raw === null) {
+  if (!raw.found) {
     return {
       status: "absent",
       declaration: null,
@@ -640,7 +827,7 @@ export async function loadArchitectureBoundaryDeclaration(
   }
   return {
     status: "loaded",
-    declaration: parseArchitectureBoundaryDeclaration(raw),
+    declaration: parseArchitectureBoundaryDeclaration(raw.value),
     source_path: filePath,
     not_measured: [],
   };
@@ -650,7 +837,7 @@ export async function loadRetirementRegistryDeclaration(
   filePath: string,
 ): Promise<ManifestLoadResult<RetirementRegistryDeclaration>> {
   const raw = await readManifestJson(filePath, "retirement registry");
-  if (raw === null) {
+  if (!raw.found) {
     return {
       status: "absent",
       declaration: null,
@@ -660,7 +847,7 @@ export async function loadRetirementRegistryDeclaration(
   }
   return {
     status: "loaded",
-    declaration: parseRetirementRegistryDeclaration(raw),
+    declaration: parseRetirementRegistryDeclaration(raw.value),
     source_path: filePath,
     not_measured: [],
   };

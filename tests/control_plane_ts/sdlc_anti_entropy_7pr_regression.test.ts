@@ -63,6 +63,137 @@ test("7-PR fixture set strictly excludes #11574 and has calibrated expectations"
   }
 });
 
+test("7-PR fixtures carry pinned public commit metadata and real per-file stats", () => {
+  const pinned: Record<number, { base: string; head: string; files: number; additions: number; deletions: number }> = {
+    11629: {
+      base: "743d360e35cbeda751fbcb2cf799e74db786af3f",
+      head: "eaa7062e213ef31438ef07ea7c420b3b78f0751e",
+      files: 47,
+      additions: 8433,
+      deletions: 406,
+    },
+    10656: {
+      base: "711d12fac976a35dc43469e7f1edce56fd9200bc",
+      head: "be860e4aac7c3246875b42dffe860468ca46b651",
+      files: 8,
+      additions: 6206,
+      deletions: 340,
+    },
+    11725: {
+      base: "d99c8343b0d2cf15fe4c03eb7b19e91e1ffae4f4",
+      head: "9001d833fb155e3afa1feba1f8473dd8895b0800",
+      files: 28,
+      additions: 477,
+      deletions: 210,
+    },
+    11766: {
+      base: "0d7bf3f42c61c783be3b4cd0cba2a414259bf3ec",
+      head: "de4dca6873649b94e4d572f2dfe5c9da6ec052e7",
+      files: 8,
+      additions: 293,
+      deletions: 212,
+    },
+    10889: {
+      base: "750cbbb6160f4f0e17df24f4595ec52e2419a8fe",
+      head: "9c86e24d1eaaf0ff00f3c9b52cb146b5a80624b2",
+      files: 5,
+      additions: 1187,
+      deletions: 6,
+    },
+    11582: {
+      base: "db80f4cc9f5b1656ff57cf0dd00b251aa325f09d",
+      head: "ce13b2bec8cf0a0d2ed108a3e2e41691d6def4ba",
+      files: 5,
+      additions: 505,
+      deletions: 4,
+    },
+    10886: {
+      base: "750cbbb6160f4f0e17df24f4595ec52e2419a8fe",
+      head: "888692ba3ba8816da1eb3e71c7c5d48d63617f91",
+      files: 9,
+      additions: 93,
+      deletions: 24,
+    },
+  };
+  for (const fixture of SDLC_ANTI_ENTROPY_7PR_FIXTURES) {
+    const expected = pinned[fixture.pr_number];
+    assert.ok(expected !== undefined);
+    assert.equal(fixture.metadata.repository, "loopx-project/loopx");
+    assert.equal(fixture.metadata.number, fixture.pr_number);
+    assert.equal(fixture.metadata.base_sha, expected.base);
+    assert.equal(fixture.metadata.head_sha, expected.head);
+    assert.match(fixture.metadata.base_sha, /^[0-9a-f]{40}$/);
+    assert.match(fixture.metadata.head_sha, /^[0-9a-f]{40}$/);
+    assert.equal(fixture.request.pr.number, fixture.metadata.number);
+    assert.equal(fixture.request.pr.title, fixture.title);
+    assert.equal(fixture.request.pr.state, fixture.metadata.state);
+    assert.equal(fixture.request.pr.repository, fixture.metadata.repository);
+    assert.equal(fixture.request.files.length, expected.files);
+    const additions = fixture.request.files.reduce(
+      (total, file) => total + file.additions,
+      0,
+    );
+    const deletions = fixture.request.files.reduce(
+      (total, file) => total + file.deletions,
+      0,
+    );
+    assert.equal(additions, expected.additions);
+    assert.equal(deletions, expected.deletions);
+    assert.deepEqual(fixture.expected_scope.whole_pr, {
+      files: expected.files,
+      additions: expected.additions,
+      deletions: expected.deletions,
+      net: expected.additions - expected.deletions,
+    });
+    for (const file of fixture.request.files) {
+      assert.ok(file.path.startsWith("./") === false);
+      assert.ok(file.additions >= 0 && file.deletions >= 0);
+      assert.ok(file.added_lines === undefined || file.added_lines.length > 0);
+      assert.ok(file.deleted_lines === undefined || file.deleted_lines.length > 0);
+    }
+  }
+  const byPr = new Map(
+    SDLC_ANTI_ENTROPY_7PR_FIXTURES.map((fixture) => [fixture.pr_number, fixture]),
+  );
+  const inboxReactions = byPr.get(10886)?.request.files.find((file) =>
+    file.path === "tests/extensions/test_lark_inbox_reactions.py"
+  );
+  assert.equal(inboxReactions?.additions, 37);
+  assert.equal(inboxReactions?.deletions, 5);
+  assert.ok(
+    inboxReactions?.added_lines?.includes(
+      "def test_default_policy_retains_received_reaction_through_processing_and_completion(",
+    ),
+  );
+  const inboxReply = byPr.get(11766)?.request.files.find((file) =>
+    file.path === "loopx/extensions/lark/inbox_reply.py"
+  );
+  assert.equal(inboxReply?.additions, 94);
+  assert.equal(inboxReply?.deletions, 191);
+  assert.ok(
+    inboxReply?.deleted_lines?.includes(
+      "def _private_root_readback_matches(message: Mapping[str, Any], chat_id: str) -> bool | None:",
+    ),
+  );
+  const privateApi = byPr.get(11725)?.request.files.find((file) =>
+    file.path === "loopx/extensions/lark/private_conversation_api.py"
+  );
+  assert.equal(privateApi?.additions, 0);
+  assert.equal(privateApi?.deletions, 12);
+  assert.equal(privateApi?.added_lines, undefined);
+  const ingress = byPr.get(11582)?.request.files.find((file) =>
+    file.path === "loopx/chat/ingress.py"
+  );
+  assert.equal(ingress?.additions, 5);
+  assert.equal(ingress?.deletions, 0);
+  const serialized = JSON.stringify(
+    SDLC_ANTI_ENTROPY_7PR_FIXTURES.map((fixture) => fixture.request.files),
+  );
+  assert.equal(serialized.includes("legacy_hop_"), false);
+  assert.equal(/assert\s+[A-Za-z0-9_]+_\d+\s*==\s*expected_\d+/.test(serialized), false);
+  assert.equal(serialized.includes("test_generic_default_retains_received_reaction"), false);
+});
+
 test("7-PR offline fixture regression matches verdicts, rule codes and telemetry without false positives", async () => {
   const summary: Array<{
     pr: number;
