@@ -917,3 +917,54 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
         assert "PRIOR_GENERATION_MARKER_DO_NOT_REPLAY" not in json.dumps(prompt)
         assert "Runtime response." not in json.dumps(prompt)
     assert store.load_session(sid)["upstream_context_history"] == history
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_only_an_unchanged_failed_read_can_reconnect_without_an_answer(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    key = "read-attempt"
+    turn = store.accept_managed_turn(sid, client_turn_id=key, message="Read the original.").turn["turn_id"]
+    store.update_turn(sid, turn, status="failed", error_code="usage_limit_exceeded",
+                      completed_at="2026-01-02T00:00:00Z", delta_count=0)
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="error", text="No response.", turn_id=turn)
+    assert post()[0] == 200
+    runtime.adapters.pop(sid).close_session()
+    moved, transcript = store.load_session(sid), store.messages(sid)
+    standard = dict(from_executor="agy-cli", reconnect_after_turn_id=turn)
+    retry = dict(**standard, failed_read_client_turn_id=key)
+    assert post(**standard)[0] == 409
+    assert post(**retry, reconnect_evidence={"status": "failed"})[0] == 400
+    assert post(failed_read_client_turn_id=key)[0] == 400
+    for change in [{"failed_read_client_turn_id": "other"}, {"failed_read_client_turn_id": None},
+                   {"reconnect_after_turn_id": "0" * 32}, {"if_session_updated_at": "old"}]:
+        assert post(**{**retry, **change})[0] in (400, 409)
+    for change in [{"error_code": "other"}, {"delta_count": 1}, {"status": "running"}, {"response": "partial"},
+                   {"completed_at": None}]:
+        original = store.load_turn(sid, turn)
+        store.update_turn(sid, turn, **change)
+        assert post(**retry)[0] in (400, 409)
+        store.update_turn(sid, turn, **{field: original.get(field) for field in change})
+    for change in [{"message": "Different request."}, {"origin": "loopx"}]:
+        with monkeypatch.context() as local:
+            load_turn = store.load_turn
+            local.setattr(store, "load_turn", lambda *args: {**load_turn(*args), **change})
+            assert post(**retry)[0] == 409
+    assert len(client.opens) == 1 and sid not in runtime.adapters
+    assert post(**retry)[0] == 200
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"]
+    assert not client.prompts and store.load_session(sid) == moved and store.messages(sid) == transcript
+    assert post(**retry)[0] == 409
+    runtime.adapters.pop(sid).close_session()
+    opening = client.open_session
+
+    def during_open(params):
+        reply = opening(params)
+        store.append_message(sid, role="user", text="Later request.", turn_id="9" * 32)
+        return reply
+
+    monkeypatch.setattr(client, "open_session", during_open)
+    assert post(**retry)[0] == 409
+    assert sid not in runtime.adapters and not client.live_sessions and not client.prompts
+    assert len(client.opens) == 3 and store.load_session(sid) == moved

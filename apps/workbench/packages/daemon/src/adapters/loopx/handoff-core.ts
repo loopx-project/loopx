@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
@@ -7,6 +8,8 @@ import { CoreError } from './core.js';
 import { handoffDestinations, supportsTurnPrecondition, transferRequest, type TransferSelection } from './handoff-destination.js';
 import { ManagedSessions, type ManagedSession } from './managed-sessions.js';
 import type { SessionOrigin } from './session-reader.js';
+
+export const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
 export type HandoffTarget = { model: string; effort: string; subscriptionSlot?: string; destination?: TransferSelection };
 export interface HandoffCheckpoint extends HandoffTarget {
@@ -223,14 +226,14 @@ export class HandoffCore extends ManagedSessions {
       model: destination.model, effort: destination.effort ?? undefined };
   }
 
-  async reconcileReaderTransfer(checkpoint: HandoffCheckpoint): Promise<HandoffCheckpoint> {
+  async reconcileReaderTransfer(checkpoint: HandoffCheckpoint, onRetry?: () => Promise<void>): Promise<HandoffCheckpoint> {
     const { source, sessionId, destination, turnId } = checkpoint;
     requireHandoff(checkpoint.phase === 'reading' && sessionId && turnId
       && destination?.confirmUnrestricted === true && !checkpoint.transferredAt, 'receiver');
     const directory = await this.sessions(source.goalId, source.agentId, sessionId);
     requireHandoff(directory.goal_instance_id === source.goalInstanceId && directory.sessions.length === 1, 'receiver');
     const session = directory.sessions[0]!;
-    if (session.agent_id !== 'codex') return this.confirmQuotaReaderTransfer(checkpoint, session);
+    if (session.agent_id !== 'codex') return this.confirmQuotaReaderTransfer(checkpoint, session, undefined, onRetry);
     return checkpoint;
   }
 
@@ -259,7 +262,7 @@ export class HandoffCore extends ManagedSessions {
     return this.confirmQuotaReaderTransfer(checkpoint, result.session, fromStamp);
   }
 
-  private async confirmQuotaReaderTransfer(checkpoint: HandoffCheckpoint, session: ManagedSession, fromStamp?: string) {
+  private async confirmQuotaReaderTransfer(checkpoint: HandoffCheckpoint, session: ManagedSession, fromStamp?: string, onRetry?: () => Promise<void>) {
     const { sessionId, turnId } = checkpoint;
     requireHandoff(sessionId && turnId, 'receiver');
     const stamp = session?.updated_at;
@@ -268,6 +271,7 @@ export class HandoffCore extends ManagedSessions {
     const ready: HandoffCheckpoint = { ...checkpoint, guardLaunch: true, transferredAt: stamp, receiverUpdatedAt: undefined };
     const route = this.route(ready);
     requireHandoff(this.matchesReceiver(session, sessionId, route), 'receiver');
+    await this.reconnect(checkpoint, ready, session, onRetry);
     const authorized = await this.unrestrictedReceiver(route);
     const after = await this.verify(ready, false);
     requireHandoff(authorized.updated_at === stamp && after.session.updated_at === stamp
@@ -310,6 +314,41 @@ export class HandoffCore extends ManagedSessions {
     return this.confirmTransfer(checkpoint, result.session);
   }
 
+  private async reconnect(checkpoint: HandoffCheckpoint, ready: HandoffCheckpoint, session: ManagedSession,
+    onRetry?: () => Promise<void>) {
+    if (onRetry && !checkpoint.transferredAt && session.managed_permission?.required_mode === 'unrestricted_explicit'
+        && session.managed_permission.adapter_mode === null) {
+      // Only Apply on the original selection may reconnect. Never resume a queue
+      // or fall back to a second executor transfer when Core rejects the proof.
+      const { source, destination, turnId, sessionId } = checkpoint;
+      const stamp = ready.transferredAt;
+      const reading = checkpoint.phase === 'reading';
+      const before = await this.verify(ready, !reading);
+      const last = before.messages.at(-1);
+      requireHandoff(destination && stamp && sessionId && turnId && before.session.updated_at === stamp
+        && before.native.continuation_paused === false && last?.turn_id === turnId, 'receiver');
+      if (reading) {
+        const request = before.messages.at(-2);
+        requireHandoff(last.role === 'error' && request?.role === 'user' && request.turn_id === turnId
+          && checkpoint.clientTurnId && promptDigest(request.text) === checkpoint.promptDigest
+          && !before.messages.some(m => m.turn_id === turnId && m.role === 'agent'), 'receiver');
+      } else {
+        requireHandoff(last.role === 'agent', 'receiver');
+      }
+      await onRetry();
+      try {
+        await this.request(`/api/chat/sessions/${sessionId}/managed-handoff`, {
+          ...transferRequest(source.goalId, source.goalInstanceId, source.agentId, destination.executor, stamp, destination),
+          reconnect_after_turn_id: turnId,
+          ...(reading && { failed_read_client_turn_id: checkpoint.clientTurnId }),
+        }, 90_000);
+      } catch (err) {
+        if (err instanceof CoreError && (err.status === 400 || err.status === 409)) requireHandoff(false, 'receiver');
+        throw err;
+      }
+    }
+  }
+
   private async confirmTransfer(checkpoint: HandoffCheckpoint, session: ManagedSession, onRetry?: () => Promise<void>) {
     const { sessionId, transferFrom, turnId } = checkpoint;
     requireHandoff(sessionId && transferFrom && turnId, 'receiver');
@@ -319,26 +358,7 @@ export class HandoffCore extends ManagedSessions {
     const ready = { ...checkpoint, transferredAt: stamp, receiverUpdatedAt: stamp };
     const route = this.route(ready);
     requireHandoff(this.matchesReceiver(session, sessionId, route), 'receiver');
-    if (onRetry && !checkpoint.transferredAt && session.managed_permission?.required_mode === 'unrestricted_explicit'
-        && session.managed_permission.adapter_mode === null) {
-      // Only Apply on the original selection may reconnect. Never resume a queue
-      // or fall back to a second executor transfer when Core rejects the proof.
-      const { source, destination } = checkpoint;
-      const before = await this.verify(ready, true);
-      const last = before.messages.at(-1);
-      requireHandoff(destination && before.session.updated_at === stamp && before.native.continuation_paused === false
-        && last?.role === 'agent' && last.turn_id === turnId, 'receiver');
-      await onRetry();
-      try {
-        await this.request(`/api/chat/sessions/${sessionId}/managed-handoff`, {
-          ...transferRequest(source.goalId, source.goalInstanceId, source.agentId, destination.executor, stamp, destination),
-          reconnect_after_turn_id: turnId,
-        }, 90_000);
-      } catch (err) {
-        if (err instanceof CoreError && (err.status === 400 || err.status === 409)) requireHandoff(false, 'receiver');
-        throw err;
-      }
-    }
+    await this.reconnect(checkpoint, ready, session, onRetry);
     const authorized = await this.unrestrictedReceiver(route);
     const after = await this.verify(ready, true);
     const last = after.messages.at(-1);

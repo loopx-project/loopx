@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,13 +9,11 @@ import { quoteArg } from '../session-location.js';
 import { codexWakeStopped, locateSession } from './attached-sessions.js';
 import type { LoopxBindings } from './binding.js';
 import { CoreError, registeredGoalRoot } from './core.js';
-import { HandoffCore, handoffFailure, quotaBlockedReader, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
+import { HandoffCore, handoffFailure, promptDigest, quotaBlockedReader, requireHandoff, type HandoffCheckpoint, type HandoffTarget } from './handoff-core.js';
 import { modelValue, type HandoffDestination, type TransferSelection } from './handoff-destination.js';
 import { nativeSource, pinSession, prepareSession, readSession } from './session-reader.js';
 import type { LoopxDeps } from './service.js';
 import type { LoopxCli } from './status.js';
-
-const promptDigest = (text: string) => createHash('sha256').update(text).digest('hex');
 
 // Allow an omitted ok. An explicit success conflicts with a non-delivery claim.
 function preparationNotDelivered(body: unknown): boolean {
@@ -99,6 +97,12 @@ export class AgentHandoff {
       && (choice.effort === null ? !efforts.length : efforts.includes(choice.effort)), 'destination');
   }
 
+  private async verifyReviewedSource(manager: ThreadManager, id: string, source: HandoffCheckpoint['source'],
+    path: string, revision: string) {
+    if (source.host === 'pi') await this.verifyPause(manager, id, { source, revision });
+    else requireHandoff((await nativeSource(source, path)).revision === revision, 'changed');
+  }
+
   /** Optional owner read. Bind it to the reviewed transcript without advancing the checkpoint. */
   async claimedTasks(manager: ThreadManager, id: string, revision: string) {
     try {
@@ -107,8 +111,7 @@ export class AgentHandoff {
       const { origin, native } = await this.source(manager, id, binding.handoff);
       requireHandoff(native.revision === revision, 'changed');
       const result = await this.core.claimedTasks(origin);
-      if (origin.host === 'pi') await this.verifyPause(manager, id, { source: origin, revision });
-      else requireHandoff((await nativeSource(origin, native.path)).revision === revision, 'changed');
+      await this.verifyReviewedSource(manager, id, origin, native.path, revision);
       requireHandoff(this.bindings.get(id) === binding && !this.locked(id) && manager.handoffIdle(id)
         && manager.getThread(id).agentSessionId === origin.sessionId, 'changed');
       return result;
@@ -248,7 +251,12 @@ export class AgentHandoff {
         }
       }
       if (checkpoint.phase === 'reading' && destination?.confirmUnrestricted && !checkpoint.transferredAt && checkpoint.turnId) {
-        const reconciled = await this.core.reconcileReaderTransfer(checkpoint);
+        const pending = checkpoint;
+        const reconciled = await this.core.reconcileReaderTransfer(pending, async () => {
+          await this.preflight(manager, (await this.core.options(origin.goalId)).destinations, destination);
+          // The original turn proves the failed read. Apply pins the transcript for its replacement.
+          await this.verifyReviewedSource(manager, id, origin, native.path, revision);
+        });
         if (reconciled.transferredAt) {
           manager.observeActivity(id, reconciled.transferredAt);
           checkpoint = save(nextReading(reconciled));
