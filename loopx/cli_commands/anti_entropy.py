@@ -1,18 +1,36 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..capabilities.anti_entropy.cli import run_anti_entropy_verify
-from ..capabilities.anti_entropy.contract import (
-    ANTI_ENTROPY_CAPABILITY_ID,
-    RetirementBasis,
-)
-from ..paths import validate_goal_id_path_segment
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "run_anti_entropy_verify": ("..capabilities.anti_entropy.cli", "run_anti_entropy_verify"),
+    "ANTI_ENTROPY_CAPABILITY_ID": (
+        "..capabilities.anti_entropy.contract",
+        "ANTI_ENTROPY_CAPABILITY_ID",
+    ),
+    "RetirementBasis": ("..capabilities.anti_entropy.contract", "RetirementBasis"),
+    "validate_goal_id_path_segment": ("..paths", "validate_goal_id_path_segment"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, Any], str, Callable[[dict[str, Any]], str]], str | None
@@ -136,7 +154,7 @@ def _expand_path(raw_path: str, *, option_name: str) -> Path:
 def _validate_goal_id(raw_goal_id: str | None) -> str | None:
     if raw_goal_id is None:
         return None
-    return validate_goal_id_path_segment(raw_goal_id)
+    return _lazy("validate_goal_id_path_segment")(raw_goal_id)
 
 
 def _read_diff_text(args: argparse.Namespace) -> str:
@@ -217,13 +235,13 @@ def handle_anti_entropy_command(
                     "verify requires an explicit retirement basis "
                     "(--basis-json <json|path>)"
                 )
-            declared_basis = RetirementBasis.from_dict(basis_data)
+            declared_basis = _lazy("RetirementBasis").from_dict(basis_data)
             if not declared_basis.target_symbols and not declared_basis.target_paths:
                 raise ValueError(
                     "verify requires at least one declared retirement target "
                     "(target_symbols or target_paths)"
                 )
-            payload = run_anti_entropy_verify(
+            payload = _lazy("run_anti_entropy_verify")(
                 diff_text=diff_text,
                 basis_data=basis_data,
                 goal_id=goal_id,
@@ -242,7 +260,7 @@ def handle_anti_entropy_command(
         else:
             raise ValueError(f"unknown anti-entropy command `{command}`")
     except (OSError, ValueError, TypeError) as exc:
-        print(f"error: {ANTI_ENTROPY_CAPABILITY_ID}: {exc}", file=sys.stderr)
+        print(f"error: {_lazy('ANTI_ENTROPY_CAPABILITY_ID')}: {exc}", file=sys.stderr)
         return 2
 
     print_payload(payload, output_format(args), _render)

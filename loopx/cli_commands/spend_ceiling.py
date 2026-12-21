@@ -3,25 +3,55 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import math
 from pathlib import Path
 from typing import Any
 
-from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.ledger_readback import (
-    QUOTA_SLOT_SPENT_CLASSIFICATION,
-    QUOTA_SLOT_VOIDED_CLASSIFICATION,
-)
-from ..control_plane.quota.usage_collector import UsageRowError, collect_usage_for_run
-from ..control_plane.quota.usage_summary import build_usage_summary
-from ..control_plane.runtime.time import now_utc, parse_timestamp
-from ..history import load_index_snapshot, load_registry
-from ..paths import resolve_runtime_root, validate_goal_id_path_segment
-from ..registry import validated_registry_goals
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+    "QUOTA_SLOT_SPENT_CLASSIFICATION": (
+        "..control_plane.quota.ledger_readback",
+        "QUOTA_SLOT_SPENT_CLASSIFICATION",
+    ),
+    "QUOTA_SLOT_VOIDED_CLASSIFICATION": (
+        "..control_plane.quota.ledger_readback",
+        "QUOTA_SLOT_VOIDED_CLASSIFICATION",
+    ),
+    "UsageRowError": ("..control_plane.quota.usage_collector", "UsageRowError"),
+    "collect_usage_for_run": ("..control_plane.quota.usage_collector", "collect_usage_for_run"),
+    "build_usage_summary": ("..control_plane.quota.usage_summary", "build_usage_summary"),
+    "now_utc": ("..control_plane.runtime.time", "now_utc"),
+    "parse_timestamp": ("..control_plane.runtime.time", "parse_timestamp"),
+    "load_index_snapshot": ("..history", "load_index_snapshot"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "validate_goal_id_path_segment": ("..paths", "validate_goal_id_path_segment"),
+    "validated_registry_goals": ("..registry", "validated_registry_goals"),
+}
 
-_LEDGER_RECEIPT_CLASSIFICATIONS = frozenset(
-    {QUOTA_SLOT_SPENT_CLASSIFICATION, QUOTA_SLOT_VOIDED_CLASSIFICATION}
-)
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
+
+
+def _ledger_receipt_classifications() -> frozenset[str]:
+    return frozenset(
+        {
+            _lazy("QUOTA_SLOT_SPENT_CLASSIFICATION"),
+            _lazy("QUOTA_SLOT_VOIDED_CLASSIFICATION"),
+        }
+    )
 
 
 def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bool:
@@ -32,22 +62,26 @@ def _usage_coverage(records: list[dict[str, Any]], window: str, unit: str) -> bo
     """
     from datetime import timedelta
 
-    cutoff = now_utc() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    cutoff = _lazy("now_utc")() - (timedelta(hours=24) if window == "24h" else timedelta(days=7))
+    receipt_classifications = _ledger_receipt_classifications()
+    parse_ts = _lazy("parse_timestamp")
+    collect_usage = _lazy("collect_usage_for_run")
+    usage_row_error = _lazy("UsageRowError")
     for record in records:
-        if str(record.get("classification") or "") in _LEDGER_RECEIPT_CLASSIFICATIONS:
+        if str(record.get("classification") or "") in receipt_classifications:
             # Slot spend and void receipts adjust the ledger; they are not
             # measurement subjects and never carry usage. An unclassified run
             # is still a subject: if it carries no usage row the metric is
             # unmeasured and the window is partial.
             continue
-        generated_at = parse_timestamp(record.get("generated_at"))
+        generated_at = parse_ts(record.get("generated_at"))
         if generated_at is None:
             return False
         if generated_at < cutoff:
             continue
         try:
-            sample = collect_usage_for_run(record)
-        except UsageRowError:
+            sample = collect_usage(record)
+        except usage_row_error:
             return False
         if sample is None:
             return False
@@ -72,7 +106,7 @@ def _spend_snapshot(runtime_root: Path, goal_id: str) -> Any:
     if not index_path.is_file():
         return None
     try:
-        return load_index_snapshot(
+        return _lazy("load_index_snapshot")(
             index_path,
             tolerate_undecodable=True,
             runs_dir=index_path.parent,
@@ -111,11 +145,11 @@ def _observe_scope(
     ]
     partial = bool(snapshot.invalid_count)
     try:
-        summary = build_usage_summary(
-            {"runs": records}, parse_timestamp=parse_timestamp,
+        summary = _lazy("build_usage_summary")(
+            {"runs": records}, parse_timestamp=_lazy("parse_timestamp"),
             runtime_root=runtime_root, now=now,
         )
-    except (OSError, ValueError, UsageRowError):
+    except (OSError, ValueError, _lazy("UsageRowError")):
         # A present but illegal usage row is an unmeasured row, never zero.
         return {"unit": unit, "observed": 0, "coverage": "partial"}
     complete_usage = _usage_coverage(records, window, unit)
@@ -206,7 +240,7 @@ def _observe_admission(
     totals used, so a run cannot be "inside" one view and "outside" another.
     """
     snapshot = _spend_snapshot(runtime_root, goal_id)
-    current = now_utc()
+    current = _lazy("now_utc")()
     windows = {
         str(rule.get("window")) for rule in rules if rule.get("window")
     }
@@ -233,7 +267,7 @@ def _visible_from_snapshot(
         return {}
     from datetime import timedelta
 
-    current = now if now is not None else now_utc()
+    current = now if now is not None else _lazy("now_utc")()
     cutoffs = {
         window: current - (
             timedelta(hours=24) if window == "24h" else timedelta(days=7)
@@ -241,13 +275,16 @@ def _visible_from_snapshot(
         for window in windows
     }
     visible: dict[str, dict[str, Any]] = {}
+    collect_usage = _lazy("collect_usage_for_run")
+    usage_row_error = _lazy("UsageRowError")
+    parse_ts = _lazy("parse_timestamp")
     for record in snapshot.records:
         run_id = record.get("run_id")
         if not isinstance(run_id, str) or run_id not in tracked:
             continue
         try:
-            sample = collect_usage_for_run(record)
-        except UsageRowError:
+            sample = collect_usage(record)
+        except usage_row_error:
             continue
         if sample is None:
             continue
@@ -256,7 +293,7 @@ def _visible_from_snapshot(
             amounts["tokens"] = float(sample.input_tokens + sample.output_tokens)
         if "usd" in tracked[run_id] and sample.cost_usd is not None:
             amounts["usd"] = float(sample.cost_usd)
-        generated_at = parse_timestamp(record.get("generated_at"))
+        generated_at = parse_ts(record.get("generated_at"))
         if cutoffs and generated_at is not None:
             # An unparseable timestamp leaves the window unmarked; the store
             # then keeps the hold instead of assuming the run is out.
@@ -446,13 +483,13 @@ def _resolve_spend_ceiling_target(
         raise ValueError("goal id is required")
     if goal_id_arg != goal_id_arg.strip():
         raise ValueError("goal id must not include leading or trailing whitespace")
-    goal_id = validate_goal_id_path_segment(goal_id_arg)
+    goal_id = _lazy("validate_goal_id_path_segment")(goal_id_arg)
     if runtime_root_arg is not None and (
         not isinstance(runtime_root_arg, str) or not runtime_root_arg.strip()
     ):
         raise ValueError("--runtime-root must not be blank")
-    registry = load_registry(registry_path)
-    goals = validated_registry_goals(registry)
+    registry = _lazy("load_registry")(registry_path)
+    goals = _lazy("validated_registry_goals")(registry)
     registered_ids: set[str] = set()
     for goal in goals:
         if not isinstance(goal, dict):
@@ -468,7 +505,7 @@ def _resolve_spend_ceiling_target(
             not isinstance(configured_root, str) or not configured_root.strip()
         ):
             raise ValueError("registry common_runtime_root must be a non-empty string")
-    root = resolve_runtime_root(
+    root = _lazy("resolve_runtime_root")(
         registry, runtime_root_arg, registry_path=registry_path
     )
     return goal_id, root
@@ -628,7 +665,7 @@ def handle_spend_ceiling_command(
                     }
                 }
             else:
-                readback = effect_runtime_result(
+                readback = _lazy("effect_runtime_result")(
                     "quota.spend_ceiling.manage",
                     {"runtime_root": str(root), "goal_id": goal_id,
                      "agent_id": args.agent_id, "operation": "read"},
@@ -673,7 +710,7 @@ def handle_spend_ceiling_command(
             if operation == "settle":
                 payload["actual_amount"] = args.actual_amount
                 payload["run_id"] = args.run_id
-                readback = effect_runtime_result(
+                readback = _lazy("effect_runtime_result")(
                     "quota.spend_ceiling.manage",
                     {"runtime_root": str(root), "goal_id": goal_id,
                      "agent_id": args.agent_id, "operation": "read"},
@@ -695,7 +732,7 @@ def handle_spend_ceiling_command(
                     visible = _visible_run_usage(root, goal_id, tracked)
                 if visible:
                     payload["visible_run_usage"] = visible
-        result = effect_runtime_result(
+        result = _lazy("effect_runtime_result")(
             "quota.spend_ceiling.manage",
             payload,
             retry_safe=operation != "configure",

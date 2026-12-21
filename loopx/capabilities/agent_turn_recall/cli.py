@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import os
 import stat
@@ -10,30 +11,59 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from ...history import load_registry
-from ...materials import find_registry_goal, goal_repo
-from ...paths import validate_goal_id_path_segment
-from ...control_plane.quota.effect_program import SettlementIdentity
-from ...control_plane.work_items.autonomous_replan_obligation import (
-    replan_obligation_id_from_packet,
-)
-from ..reward_memory.experiment import resolve_reward_memory_experiment
-from .core import (
-    AGENT_TURN_RECALL_SCHEMA_VERSION,
-    build_agent_turn_recall_preview,
-    build_agent_turn_situation,
-    run_agent_turn_recall,
-)
-from .runtime import (
-    AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION,
-    agent_turn_recall_receipt_path,
-    deduplicated_agent_turn_recall_payload,
-    load_agent_turn_recall_receipt,
-    resolve_reward_memory_turn_session_ref,
-    reward_memory_turn_identity_scope,
-    reward_memory_turn_read_authority_checkpoints,
-    write_agent_turn_recall_receipt,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "load_registry": ("...history", "load_registry"),
+    "find_registry_goal": ("...materials", "find_registry_goal"),
+    "goal_repo": ("...materials", "goal_repo"),
+    "validate_goal_id_path_segment": ("...paths", "validate_goal_id_path_segment"),
+    "SettlementIdentity": ("...control_plane.quota.effect_program", "SettlementIdentity"),
+    "replan_obligation_id_from_packet": (
+        "...control_plane.work_items.autonomous_replan_obligation",
+        "replan_obligation_id_from_packet",
+    ),
+    "resolve_reward_memory_experiment": (
+        "..reward_memory.experiment",
+        "resolve_reward_memory_experiment",
+    ),
+    "AGENT_TURN_RECALL_SCHEMA_VERSION": (".core", "AGENT_TURN_RECALL_SCHEMA_VERSION"),
+    "build_agent_turn_recall_preview": (".core", "build_agent_turn_recall_preview"),
+    "build_agent_turn_situation": (".core", "build_agent_turn_situation"),
+    "run_agent_turn_recall": (".core", "run_agent_turn_recall"),
+    "AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION": (
+        ".runtime",
+        "AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION",
+    ),
+    "agent_turn_recall_receipt_path": (".runtime", "agent_turn_recall_receipt_path"),
+    "deduplicated_agent_turn_recall_payload": (
+        ".runtime",
+        "deduplicated_agent_turn_recall_payload",
+    ),
+    "load_agent_turn_recall_receipt": (".runtime", "load_agent_turn_recall_receipt"),
+    "resolve_reward_memory_turn_session_ref": (
+        ".runtime",
+        "resolve_reward_memory_turn_session_ref",
+    ),
+    "reward_memory_turn_identity_scope": (".runtime", "reward_memory_turn_identity_scope"),
+    "reward_memory_turn_read_authority_checkpoints": (
+        ".runtime",
+        "reward_memory_turn_read_authority_checkpoints",
+    ),
+    "write_agent_turn_recall_receipt": (".runtime", "write_agent_turn_recall_receipt"),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 MAX_QUOTA_DECISION_BYTES = 16 * 1024 * 1024
@@ -54,7 +84,7 @@ def _require_identifier(value: object, *, flag: str) -> str:
 
 
 def _validate_goal_id(value: object) -> str:
-    return validate_goal_id_path_segment(_require_identifier(value, flag="--goal-id"))
+    return _lazy("validate_goal_id_path_segment")(_require_identifier(value, flag="--goal-id"))
 
 
 def _stat_symlink_or_entry(path: Path, *, broken_message: str, access_message: str) -> os.stat_result | None:
@@ -155,7 +185,7 @@ def _render(payload: dict[str, object]) -> str:
 def _runtime_unavailable_payload(goal_id: str, agent_id: str) -> dict[str, Any]:
     return {
         "ok": False,
-        "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
+        "schema_version": _lazy("AGENT_TURN_RECALL_SCHEMA_VERSION"),
         "status": "runtime_unavailable",
         "reason_code": "automatic_recall_runtime_failed",
         "goal_id": goal_id,
@@ -200,11 +230,11 @@ def register_agent_turn_recall_commands(
 
 def _goal_repo(registry_path: Path, goal_id: str) -> Path:
     try:
-        registry = load_registry(registry_path)
+        registry = _lazy("load_registry")(registry_path)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, RuntimeError) as exc:
         raise ValueError("registry must be readable JSON") from exc
-    goal = find_registry_goal(registry, goal_id)
-    resolved = goal_repo(goal) if goal else None
+    goal = _lazy("find_registry_goal")(registry, goal_id)
+    resolved = _lazy("goal_repo")(goal) if goal else None
     if resolved is None:
         raise ValueError(f"goal `{goal_id}` repository is unavailable")
     try:
@@ -218,7 +248,7 @@ def _goal_repo(registry_path: Path, goal_id: str) -> Path:
 
 
 def _receipt_path(repo: Path, goal_id: str, agent_id: str) -> Path:
-    return agent_turn_recall_receipt_path(
+    return _lazy("agent_turn_recall_receipt_path")(
         repo,
         goal_id=goal_id,
         agent_id=agent_id,
@@ -272,8 +302,9 @@ def _validate_quota_identity(
     binding = receipt.get("settlement_identity")
     if binding is None and receipt.get("status") != "upgraded":
         return
+    settlement_identity_cls = _lazy("SettlementIdentity")
     try:
-        identity = SettlementIdentity.from_runtime_payload(binding)
+        identity = settlement_identity_cls.from_runtime_payload(binding)
     except RuntimeError:
         raise ValueError("quota decision settlement identity is invalid") from None
     if (
@@ -285,11 +316,11 @@ def _validate_quota_identity(
     if identity.todo_id:
         if identity.todo_id != _mapping(quota_decision.get("selected_todo")).get("todo_id"):
             raise ValueError("quota decision settlement identity does not match selected Todo")
-    elif identity.replan_obligation_id != replan_obligation_id_from_packet(
+    elif identity.replan_obligation_id != _lazy("replan_obligation_id_from_packet")(
         quota_decision.get("autonomous_replan_obligation")
     ):
         raise ValueError("quota decision settlement identity does not match replan obligation")
-    expected = SettlementIdentity(
+    expected = settlement_identity_cls(
         goal_id=goal_id,
         agent_id=agent_id,
         todo_id=identity.todo_id,
@@ -301,27 +332,27 @@ def _validate_quota_identity(
 
 
 def _load_receipt(path: Path) -> dict[str, Any] | None:
-    return load_agent_turn_recall_receipt(path)
+    return _lazy("load_agent_turn_recall_receipt")(path)
 
 
 def _write_receipt(path: Path, payload: Mapping[str, Any]) -> None:
-    write_agent_turn_recall_receipt(path, payload)
+    _lazy("write_agent_turn_recall_receipt")(path, payload)
 
 
 def _identity_scope(config: Mapping[str, Any]) -> dict[str, str | None]:
-    return reward_memory_turn_identity_scope(config)
+    return _lazy("reward_memory_turn_identity_scope")(config)
 
 
 def _resolve_session_ref(
     identity: Mapping[str, str | None], requested: str | None
 ) -> str | None:
-    return resolve_reward_memory_turn_session_ref(identity, requested)
+    return _lazy("resolve_reward_memory_turn_session_ref")(identity, requested)
 
 
 def _read_authority_checkpoints(
     config: Mapping[str, Any], goal_id: str
 ) -> dict[str, dict[str, Any]]:
-    return reward_memory_turn_read_authority_checkpoints(config, goal_id)
+    return _lazy("reward_memory_turn_read_authority_checkpoints")(config, goal_id)
 
 
 def _deduplicated_payload(
@@ -331,7 +362,7 @@ def _deduplicated_payload(
     agent_id: str,
     situation: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
-    return deduplicated_agent_turn_recall_payload(
+    return _lazy("deduplicated_agent_turn_recall_payload")(
         receipt,
         goal_id=goal_id,
         agent_id=agent_id,
@@ -371,7 +402,7 @@ def handle_agent_turn_recall_command(
         )
         assert validated_registry is not None
         goal_repo = _goal_repo(validated_registry, goal_id)
-        experiment_status, config = resolve_reward_memory_experiment(
+        experiment_status, config = _lazy("resolve_reward_memory_experiment")(
             registry_path=validated_registry,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -379,7 +410,7 @@ def handle_agent_turn_recall_command(
         if config is None:
             payload: dict[str, Any] = {
                 "ok": True,
-                "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
+                "schema_version": _lazy("AGENT_TURN_RECALL_SCHEMA_VERSION"),
                 "status": str(experiment_status.get("status") or "not_available"),
                 "reason_code": experiment_status.get("reason_code"),
                 "goal_id": goal_id,
@@ -405,7 +436,7 @@ def handle_agent_turn_recall_command(
                 payload = _runtime_unavailable_payload(goal_id, agent_id)
                 print_payload(payload, output_format(args), _render)
                 return 2
-            situation = build_agent_turn_situation(
+            situation = _lazy("build_agent_turn_situation")(
                 quota_decision,
                 goal_id=goal_id,
                 agent_id=agent_id,
@@ -432,7 +463,7 @@ def handle_agent_turn_recall_command(
             if deduplicated is not None:
                 payload = deduplicated
             elif not args.execute:
-                payload = build_agent_turn_recall_preview(situation) | {
+                payload = _lazy("build_agent_turn_recall_preview")(situation) | {
                     "goal_id": goal_id,
                     "agent_id": agent_id,
                     "experiment": experiment_status,
@@ -446,7 +477,7 @@ def handle_agent_turn_recall_command(
                     payload = _runtime_unavailable_payload(goal_id, agent_id)
                     print_payload(payload, output_format(args), _render)
                     return 2
-                payload = run_agent_turn_recall(
+                payload = _lazy("run_agent_turn_recall")(
                     config,
                     situation,
                     observed_at=datetime.now(timezone.utc).isoformat(),
@@ -460,7 +491,7 @@ def handle_agent_turn_recall_command(
                     _write_receipt(
                         receipt_path,
                         {
-                            "schema_version": AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION,
+                            "schema_version": _lazy("AGENT_TURN_RECALL_RECEIPT_SCHEMA_VERSION"),
                             "goal_id": goal_id,
                             "agent_id": agent_id,
                             "turn_recall_id": payload.get("turn_recall_id"),
@@ -481,7 +512,7 @@ def handle_agent_turn_recall_command(
         )
         payload = {
             "ok": False,
-            "schema_version": AGENT_TURN_RECALL_SCHEMA_VERSION,
+            "schema_version": _lazy("AGENT_TURN_RECALL_SCHEMA_VERSION"),
             "status": "invalid_request",
             "goal_id": args.goal_id,
             "agent_id": args.agent_id,

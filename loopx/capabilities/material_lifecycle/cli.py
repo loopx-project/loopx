@@ -1,25 +1,43 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import Any
 
-from loopx.capabilities.project_skill_delivery import PROJECT_SKILL_SURFACES
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "PROJECT_SKILL_SURFACES": ("..project_skill_delivery", "PROJECT_SKILL_SURFACES"),
+    "check_record_keys": ("._validation", "check_record_keys"),
+    "build_material_lifecycle_architecture_packet": (
+        ".architecture",
+        "build_material_lifecycle_architecture_packet",
+    ),
+    "install_project_material_skill": (".project_skill", "install_project_material_skill"),
+    "inspect_project_material_skill": (".project_skill", "inspect_project_material_skill"),
+    "uninstall_project_material_skill": (".project_skill", "uninstall_project_material_skill"),
+    "MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION": (
+        ".ranking",
+        "MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION",
+    ),
+    "plan_material_wave_rerank": (".ranking", "plan_material_wave_rerank"),
+}
 
-from ._validation import check_record_keys
-from .architecture import build_material_lifecycle_architecture_packet
-from .project_skill import (
-    install_project_material_skill,
-    inspect_project_material_skill,
-    uninstall_project_material_skill,
-)
-from .ranking import (
-    MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION,
-    plan_material_wave_rerank,
-)
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -54,13 +72,13 @@ def _load_wave_rerank_cli_payload(input_spec: str) -> dict[str, object]:
     decoded: Any = json.loads(raw_text)
     if not isinstance(decoded, Mapping):
         raise ValueError("wave rerank input must be a JSON object")
-    check_record_keys(
+    _lazy("check_record_keys")(
         decoded,
         field="request",
         allowed=_CLI_WAVE_RERANK_FIELDS,
         required={"ordered_material_refs"},
     )
-    reordered_refs, summary = plan_material_wave_rerank(
+    reordered_refs, summary = _lazy("plan_material_wave_rerank")(
         decoded["ordered_material_refs"],
         decoded.get("annotations"),
         top_window_size=(
@@ -113,7 +131,7 @@ def _render(payload: dict[str, object]) -> str:
         if payload.get("error"):
             lines.append(f"- error: `{payload.get('error')}`")
         return "\n".join([*lines, ""])
-    if payload.get("schema_version") == MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION:
+    if payload.get("schema_version") == _lazy("MATERIAL_WAVE_RERANK_PLAN_SCHEMA_VERSION"):
         return "\n".join(
             [
                 "# Material Wave Rerank Plan",
@@ -176,6 +194,7 @@ def register_material_lifecycle_commands(
         help="Path to a public-safe wave rerank JSON request or '-' for stdin.",
     )
     add_subcommand_format(plan_wave_rerank)
+    skill_surfaces = _lazy("PROJECT_SKILL_SURFACES")
     skill_status = commands.add_parser(
         "skill-status",
         help="Inspect the project-local managed loopx-material skill.",
@@ -184,7 +203,7 @@ def register_material_lifecycle_commands(
     skill_status.add_argument(
         "--surface",
         action="append",
-        choices=PROJECT_SKILL_SURFACES,
+        choices=skill_surfaces,
     )
     add_subcommand_format(skill_status)
     install_skill = commands.add_parser(
@@ -195,7 +214,7 @@ def register_material_lifecycle_commands(
     install_skill.add_argument(
         "--surface",
         action="append",
-        choices=PROJECT_SKILL_SURFACES,
+        choices=skill_surfaces,
     )
     install_skill.add_argument("--execute", action="store_true")
     add_subcommand_format(install_skill)
@@ -207,7 +226,7 @@ def register_material_lifecycle_commands(
     uninstall_skill.add_argument(
         "--surface",
         action="append",
-        choices=PROJECT_SKILL_SURFACES,
+        choices=skill_surfaces,
     )
     uninstall_skill.add_argument("--execute", action="store_true")
     add_subcommand_format(uninstall_skill)
@@ -223,22 +242,22 @@ def handle_material_lifecycle_command(
         return None
     try:
         if args.material_lifecycle_command == "architecture":
-            payload = build_material_lifecycle_architecture_packet()
+            payload = _lazy("build_material_lifecycle_architecture_packet")()
         elif args.material_lifecycle_command == "plan-wave-rerank":
             payload = _load_wave_rerank_cli_payload(args.input)
         elif args.material_lifecycle_command == "skill-status":
-            payload = inspect_project_material_skill(
+            payload = _lazy("inspect_project_material_skill")(
                 args.project,
                 surfaces=tuple(args.surface or ("codex",)),
             )
         elif args.material_lifecycle_command == "install-skill":
-            payload = install_project_material_skill(
+            payload = _lazy("install_project_material_skill")(
                 args.project,
                 surfaces=tuple(args.surface or ("codex",)),
                 execute=args.execute,
             )
         else:
-            payload = uninstall_project_material_skill(
+            payload = _lazy("uninstall_project_material_skill")(
                 args.project,
                 surfaces=tuple(args.surface or ("codex",)),
                 execute=args.execute,
