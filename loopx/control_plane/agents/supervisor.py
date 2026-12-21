@@ -19,6 +19,30 @@ SUPERVISOR_OBSERVATION_SCHEMA_VERSION = "supervisor_observation_v0"
 SUPERVISED_PEER_ALERTS_SCHEMA_VERSION = "supervised_peer_alerts_v0"
 MAX_SUPERVISED_PEER_ALERTS = 3
 _JOURNALS_PER_PEER = 12
+_PEER_ALERT_RUN_KEYS: tuple[str, ...] = (
+    "agent_id",
+    "classification",
+    "result_kind",
+    "delivery_outcome",
+    "status",
+    "turn_key",
+    "settlement_effect_id",
+    "_source",
+    "_recorded_at_ms",
+    "generated_at",
+    "recorded_at",
+    "updated_at",
+    "completed_at",
+    "timestamp",
+)
+_ATTENTION_GOAL_SCALAR_KEYS: tuple[str, ...] = (
+    "goal_id",
+    "status",
+    "waiting_on",
+    "severity",
+    "recommended_action",
+)
+_USER_TODO_COUNT_KEYS: tuple[str, ...] = ("open", "open_count")
 
 
 class SupervisorDecisionKind(str, Enum):
@@ -49,12 +73,54 @@ def _call_policy(operation: str, **params: object) -> dict[str, Any]:
     return dict(result)
 
 
-def _status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
-    return {
+def _slice_user_todo_counts(raw: object) -> dict[str, Any] | None:
+    if not isinstance(raw, Mapping):
+        return None
+    return {key: raw[key] for key in _USER_TODO_COUNT_KEYS if key in raw}
+
+
+def _slice_attention_queue(
+    attention_queue: object,
+    *,
+    goal_id: str | None,
+) -> dict[str, Any] | None:
+    if not isinstance(attention_queue, Mapping):
+        return None
+    raw_items = attention_queue.get("items")
+    if not isinstance(raw_items, list):
+        return {}
+    sliced_items: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, Mapping):
+            continue
+        if goal_id is not None and str(item.get("goal_id") or "") != goal_id:
+            continue
+        row: dict[str, Any] = {
+            key: item[key] for key in _ATTENTION_GOAL_SCALAR_KEYS if key in item
+        }
+        project_asset = item.get("project_asset")
+        if isinstance(project_asset, Mapping):
+            user_todos = _slice_user_todo_counts(project_asset.get("user_todos"))
+            if user_todos is not None:
+                row["project_asset"] = {"user_todos": user_todos}
+        top_user_todos = _slice_user_todo_counts(item.get("user_todos"))
+        if top_user_todos is not None:
+            row["user_todos"] = top_user_todos
+        sliced_items.append(row)
+        if goal_id is not None:
+            break
+    return {"items": sliced_items}
+
+
+def _status_slice(
+    status_payload: Mapping[str, Any],
+    *,
+    goal_id: str | None = None,
+) -> dict[str, Any]:
+    sliced: dict[str, Any] = {
         key: status_payload[key]
         for key in (
             "ok",
-            "attention_queue",
             "agent_management_projection",
             "contract_errors_total_count",
             "contract_errors",
@@ -62,6 +128,66 @@ def _status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
             "contract_warnings",
         )
         if key in status_payload
+    }
+    if "attention_queue" in status_payload:
+        attention = _slice_attention_queue(status_payload.get("attention_queue"), goal_id=goal_id)
+        if attention is not None:
+            sliced["attention_queue"] = attention
+    return sliced
+
+
+def _peer_alert_status_slice(status_payload: Mapping[str, Any]) -> dict[str, Any]:
+    projection = status_payload.get("agent_management_projection")
+    if not isinstance(projection, Mapping):
+        return {}
+    agents = projection.get("agents")
+    if not isinstance(agents, list):
+        return {"agent_management_projection": {}}
+    compact_agents = [
+        {
+            key: item[key]
+            for key in ("agent_id", "stale_claim_hint")
+            if key in item
+        }
+        for item in agents
+        if isinstance(item, Mapping)
+    ]
+    return {"agent_management_projection": {"agents": compact_agents}}
+
+
+def _peer_alert_runs_slice(
+    runs: list[dict[str, Any]] | tuple[dict[str, Any], ...],
+    supervised_agents: list[str] | tuple[str, ...],
+) -> list[dict[str, Any]]:
+    allowed = {
+        normalized
+        for agent in supervised_agents
+        if (normalized := normalize_todo_claimed_by(agent))
+    }
+    if not allowed:
+        return []
+    sliced: list[dict[str, Any]] = []
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        if normalize_todo_claimed_by(run.get("agent_id")) not in allowed:
+            continue
+        sliced.append({key: run[key] for key in _PEER_ALERT_RUN_KEYS if key in run})
+    return sliced
+
+
+def _goal_coordination_slice(goal: Mapping[str, Any] | None) -> Any:
+    if not isinstance(goal, Mapping):
+        return goal
+    coordination = goal.get("coordination")
+    if not isinstance(coordination, Mapping):
+        return {}
+    return {
+        "coordination": {
+            key: coordination[key]
+            for key in ("supervisor", "registered_agents")
+            if key in coordination
+        }
     }
 
 
@@ -80,7 +206,7 @@ def normalize_peer_supervisor(
 
 
 def peer_supervisor_for_goal(goal: Mapping[str, Any] | None) -> dict[str, Any] | None:
-    goal_value = dict(goal) if isinstance(goal, Mapping) else goal
+    goal_value = _goal_coordination_slice(goal)
     result = _call_policy("peer_supervisor_for_goal", goal=goal_value).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 
@@ -117,7 +243,7 @@ def build_supervisor_observation_packet(
             "build_supervisor_observation_packet",
             goal_id=goal_id,
             supervisor=dict(supervisor),
-            status_payload=_status_slice(status_payload),
+            status_payload=_status_slice(status_payload, goal_id=goal_id),
             evidence_logs={str(k): dict(v) for k, v in evidence_logs.items()},
             peer_offset=peer_offset,
             peer_order_digest=peer_order_digest,
@@ -180,7 +306,8 @@ def project_supervised_peer_alerts(
     ) if raw_root and goal_id else []
     result = _call_policy(
         "project_supervised_peer_alerts", supervisor=supervisor, current_agent_id=current_agent_id,
-        status_payload=_status_slice(status_payload), latest_runs=[*recent, *latest_runs],
+        status_payload=_peer_alert_status_slice(status_payload),
+        latest_runs=_peer_alert_runs_slice([*recent, *latest_runs], supervisor["supervised_agents"]),
     ).get("result")
     return dict(result) if isinstance(result, Mapping) else None
 
