@@ -383,6 +383,8 @@ export function StewardConversation({
   const pendingScrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const [sessionOpening, setSessionOpening] = useState(false);
   const openingSession = useRef<AbortController | null>(null);
+  const openEffectAbortRef = useRef<AbortController | null>(null);
+  const openEffectGenRef = useRef(0);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   useEffect(() => {
     setSessionOpening(false);
@@ -629,6 +631,9 @@ export function StewardConversation({
     foregroundSyncAbort.current = null;
     defaultsCheckAbortRef.current?.abort();
     defaultsCheckAbortRef.current = null;
+    openEffectAbortRef.current?.abort();
+    openEffectAbortRef.current = null;
+    openEffectGenRef.current++;
     olderAbortRef.current?.abort();
     olderAbortRef.current = null;
     expandedOlderRef.current = false;
@@ -667,13 +672,15 @@ export function StewardConversation({
   const applyDefaultsChoice = (choice: StewardModelChoice, forceDefer = false) => {
     if (goalScope || modelSettingsRef.current?.original) return;
     if (!sessionRef.current) {
-      if (errorRef.current && !coreDown && !deferSessionOpen && !openingSession.current) {
-        pendingExecutorSyncRef.current = undefined;
-        pendingModel.current = choice;
-        selectedAgentRef.current = choice.endpoint;
+      if (openingSession.current) {
+        pendingExecutorSyncRef.current = choice;
+        return;
+      }
+      pendingExecutorSyncRef.current = undefined;
+      pendingModel.current = choice;
+      selectedAgentRef.current = choice.endpoint;
+      if (!coreDown && (openEffectAbortRef.current || (errorRef.current && !deferSessionOpen))) {
         reopenSession();
-      } else {
-        selectedAgentRef.current = choice.endpoint;
       }
       return;
     }
@@ -706,6 +713,11 @@ export function StewardConversation({
     const allocation = opened.modelSettings?.allocation;
     const observedEndpoint = opened.modelSettings?.observed.endpoint;
     if (!allocation || !observedEndpoint) return;
+    if (allocation.allocationReason === 'user_explicit'
+        && allocation.configuredEndpoint
+        && observedEndpoint !== allocation.configuredEndpoint) {
+      return;
+    }
     defaultsCheckAbortRef.current?.abort();
     const controller = new AbortController();
     defaultsCheckAbortRef.current = controller;
@@ -766,22 +778,33 @@ export function StewardConversation({
     }
     if (openingSession.current || coreDown || (sessionRef.current && openedFor.current === token)) return;
     let alive = true;
+    openEffectAbortRef.current?.abort();
     const controller = new AbortController();
+    openEffectAbortRef.current = controller;
+    const gen = ++openEffectGenRef.current;
     setError(null);
     setCapabilities(null);
     if (!sessionRef.current) setMessages(null);
     openSession(controller.signal)
       .then(opened => {
-        if (!alive) return;
+        if (!alive || controller.signal.aborted || openEffectGenRef.current !== gen) return;
+        if (openEffectAbortRef.current === controller) openEffectAbortRef.current = null;
         acceptOpened(opened);
         if (opened.activeTurn) attachActiveTurnRef.current(opened.sessionId, opened.activeTurn);
       })
       .catch(cause => {
-        if (!alive || controller.signal.aborted) return;
+        if (!alive || controller.signal.aborted || openEffectGenRef.current !== gen) return;
         void recordOpenFailure(cause, controller.signal);
       })
-      .finally(() => { if (alive) onOpened?.(); });
-    return () => { alive = false; controller.abort(); };
+      .finally(() => {
+        if (openEffectAbortRef.current === controller) openEffectAbortRef.current = null;
+        if (alive && openEffectGenRef.current === gen) onOpened?.();
+      });
+    return () => {
+      alive = false;
+      controller.abort();
+      if (openEffectAbortRef.current === controller) openEffectAbortRef.current = null;
+    };
     // A core outage after the session opened surfaces in the send path.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [token, coreDown, deferSessionOpen, openRetry]);

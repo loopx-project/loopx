@@ -3159,3 +3159,139 @@ test('StewardConversation aligns on cross-tab storage stewardDefaultsChanged eve
     { context_kind: 'manager', agent_id: 'agy-cli', agent_model_id: 'gemini-3.1-pro', agent_reasoning_effort: 'high' },
   ]);
 });
+
+test('rapid second save while first reopen is in flight lands on the latest choice', async ctx => {
+  const bus = eventBus();
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    bus.restore();
+  });
+  const opens: Array<{ body: Record<string, unknown>; signal?: AbortSignal | null }> = [];
+  let releaseAgy!: () => void;
+  const agyOpen = new Promise<Response>(resolve => { releaseAgy = () => resolve(json({ session_id: 'sess-agy' })); });
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/api/chat/machine-configuration')) {
+      return json({ revision: 'r1', machine_configuration: { namespaces: {
+        steward_executor: {
+          schema_version: 'steward_executor_machine_defaults_v1',
+          executor_endpoint: 'codex', executor_model: 'gpt-5.4', executor_reasoning_effort: 'high',
+        },
+      } } });
+    }
+    if (path.endsWith('/api/chat/sessions') && init?.method === 'POST') {
+      opens.push({ body, signal: init.signal });
+      if (body.agent_id === 'agy-cli') return agyOpen;
+      return json({ session_id: 'sess-codex' });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-codex')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-codex', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'codex', executor_endpoint_id: 'codex',
+        agent_model_id: 'gpt-5.4', agent_reasoning_effort: 'high',
+      } });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-agy')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-agy', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli',
+        agent_model_id: 'gemini-3.1-pro', agent_reasoning_effort: 'high',
+      } });
+    }
+    return json({ adapters: [] });
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 6; i++) await tick();
+  });
+  assert.equal(opens.length, 1);
+
+  await act(async () => {
+    bus.emit('loopx:steward-defaults-changed', {
+      hostId: null,
+      choice: { endpoint: 'agy-cli', model: 'gemini-3.1-pro', effort: 'high' },
+    });
+    for (let i = 0; i < 6 && opens.length < 2; i++) await tick();
+  });
+  assert.equal(opens.length, 2);
+  assert.equal(opens[1]!.body.agent_id, 'agy-cli');
+
+  await act(async () => {
+    bus.emit('loopx:steward-defaults-changed', {
+      hostId: null,
+      choice: { endpoint: 'codex', model: 'gpt-5.4', effort: 'high' },
+    });
+    for (let i = 0; i < 6; i++) await tick();
+  });
+  assert.equal(opens[1]!.signal?.aborted, true, 'first in-flight reopen must be aborted');
+
+  await act(async () => {
+    releaseAgy();
+    for (let i = 0; i < 10; i++) await tick();
+  });
+  assert.deepEqual(opens.map(o => o.body), [
+    { context_kind: 'manager' },
+    { context_kind: 'manager', agent_id: 'agy-cli', agent_model_id: 'gemini-3.1-pro', agent_reasoning_effort: 'high' },
+    { context_kind: 'manager', agent_id: 'codex', agent_model_id: 'gpt-5.4', agent_reasoning_effort: 'high' },
+  ]);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
+});
+
+test('explicit executor override (user_explicit with observed !== configured) survives subsequent default changes on reload', async ctx => {
+  const bus = eventBus();
+  const saved = globalThis.fetch;
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    bus.restore();
+  });
+  const opens: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (url, init) => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : {};
+    if (path.endsWith('/api/chat/machine-configuration')) {
+      return json({ revision: 'r3', machine_configuration: { namespaces: {
+        steward_executor: {
+          schema_version: 'steward_executor_machine_defaults_v1',
+          executor_endpoint: 'dsh', executor_model: 'deepseek-v4-flash', executor_reasoning_effort: 'high',
+        },
+      } } });
+    }
+    if (path.endsWith('/api/chat/sessions') && init?.method === 'POST') {
+      opens.push(body);
+      return json({ session_id: body.agent_id === 'dsh' ? 'sess-dsh' : 'sess-codex' });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-codex')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-codex', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'codex', executor_endpoint_id: 'codex',
+        agent_model_id: 'gpt-5.4', agent_reasoning_effort: 'high',
+        manager_executor_allocation: {
+          schema_version: 'manager_executor_allocation_v0',
+          executor_endpoint: 'codex',
+          configured_endpoint: 'agy-cli',
+          allocation_reason: 'user_explicit',
+        },
+      } });
+    }
+    if (path.endsWith('/api/chat/sessions/sess-dsh')) {
+      return json({ messages: [], session: {
+        session_id: 'sess-dsh', channel_id: 'manager', goal_id: 'loopx-manager',
+        agent_id: 'dsh', executor_endpoint_id: 'dsh',
+        agent_model_id: 'deepseek-v4-flash', agent_reasoning_effort: 'high',
+      } });
+    }
+    return json({ adapters: [] });
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'test', failure: null, surface: null }));
+    for (let i = 0; i < 8; i++) await tick();
+  });
+  assert.deepEqual(opens, [{ context_kind: 'manager' }]);
+  assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
+});

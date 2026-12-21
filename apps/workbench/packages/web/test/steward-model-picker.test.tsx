@@ -574,3 +574,92 @@ test('stewardDefaultsChanged refreshes the picker snapshot for the matching host
   assert.equal(reads(), 2);
   assert.equal(byTestId(renderer.root, 'steward-model-trigger').props.title, 'codex · gpt-5.3-codex · medium');
 });
+
+test('out-of-order stale onOpen revision response cannot overwrite newer defaults-event snapshot and next save succeeds', async ctx => {
+  const listeners = new Map<string, Set<(event: Event) => void>>();
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: {
+      addEventListener(type: string, fn: (event: Event) => void) {
+        let set = listeners.get(type);
+        if (!set) listeners.set(type, set = new Set());
+        set.add(fn);
+      },
+      removeEventListener(type: string, fn: (event: Event) => void) {
+        listeners.get(type)?.delete(fn);
+      },
+      dispatchEvent(event: Event) {
+        for (const fn of [...(listeners.get(event.type) ?? [])]) fn(event);
+        return true;
+      },
+    },
+  });
+  ctx.after(() => {
+    if (oldWindow) Object.defineProperty(globalThis, 'window', oldWindow);
+    else Reflect.deleteProperty(globalThis, 'window');
+  });
+
+  const fx = fixture();
+  const baseFetch = globalThis.fetch;
+  const oldConfig = JSON.parse(JSON.stringify(fx.stored));
+  let readCount = 0;
+  let openReadSignal: AbortSignal | null | undefined;
+  let releaseOpenRead!: () => void;
+  const openRead = new Promise<Response>(resolve => {
+    releaseOpenRead = () => resolve(Response.json({
+      revision: 'rev-1',
+      machine_configuration: { namespaces: { steward_executor: oldConfig } },
+    }));
+  });
+  globalThis.fetch = async (input, init) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    const method = init?.method ?? 'GET';
+    if (path.endsWith('/api/chat/machine-configuration') && method === 'GET') {
+      readCount++;
+      if (readCount === 2) {
+        openReadSignal = init?.signal;
+        return openRead;
+      }
+      if (readCount === 3) {
+        fx.stored.executor_model = 'gpt-5.3-codex';
+        return Response.json({ revision: 'rev-2', machine_configuration: { namespaces: { steward_executor: fx.stored } } });
+      }
+      if (readCount >= 4) {
+        return Response.json({ revision: 'rev-2', machine_configuration: { namespaces: { steward_executor: fx.stored } } });
+      }
+    }
+    if (path.endsWith('/api/chat/machine-configuration/preview') && method === 'POST') {
+      return Response.json({ plan_revision: 'plan-2', current_revision: 'rev-2' });
+    }
+    return baseFetch(input, init);
+  };
+
+  const { renderer } = await renderPicker();
+  assert.equal(readCount, 1);
+  await act(async () => {
+    byTestId(renderer.root, 'steward-model-trigger').props.onClick();
+    for (let i = 0; i < 5; i++) await tick();
+  });
+  assert.equal(readCount, 2, 'onOpen read is pending');
+
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent('loopx:steward-defaults-changed', {
+      detail: { hostId: null, choice: { endpoint: 'codex', model: 'gpt-5.3-codex', effort: 'medium' } },
+    }));
+    await flush();
+  });
+  assert.equal(readCount, 3, 'event refresh returned rev-2');
+  assert.equal(openReadSignal?.aborted, true, 'stale onOpen read must be aborted by newer event refresh');
+
+  await act(async () => {
+    releaseOpenRead();
+    await flush();
+  });
+  assert.equal(byTestId(renderer.root, 'steward-model-trigger').props.title, 'codex · gpt-5.3-codex · high');
+
+  await click(renderer, 'steward-model-choose');
+  await click(renderer, 'steward-model-option-gpt-5.4');
+  assert.equal(fx.applies().length, 1, 'save must use rev-2 and succeed without CAS mismatch');
+  assert.equal(renderer.root.findAllByProps({ role: 'alert' }).length, 0);
+});
