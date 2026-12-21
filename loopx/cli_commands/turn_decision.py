@@ -282,6 +282,7 @@ def _build_turn_decision(
     ) -> dict[str, Any]:
         decision = build_live_quota_should_run_decision(
             status_payload,
+            reuse_fresh_canonical_snapshot=True,
             inline_goal_source=True,
             available_capabilities=args.available_capabilities,
             include_scheduler_detail=False,
@@ -502,7 +503,7 @@ def _launch_quota_decision(
     def decide(snapshot: dict[str, Any]) -> dict[str, Any]:
         return build_live_quota_should_run_decision(
             snapshot, available_capabilities=args.available_capabilities, include_scheduler_detail=False,
-            codex_app_current_rrule=None, **binding,
+            codex_app_current_rrule=None, reuse_fresh_canonical_snapshot=True, **binding,
             **live_admission_inputs(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             ),
