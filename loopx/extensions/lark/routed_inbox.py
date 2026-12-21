@@ -17,7 +17,8 @@ from .event_inbox import (
 from .event_inbox import (
     MESSAGE_ID_PATTERN,
     InboxReceiptRead,
-    acknowledge_lark_event_inbox,
+    acknowledge_configured_inbox,
+    acknowledge_inbox_batch,
     ingest_lark_event_inbox,
     inspect_lark_event_inbox,
     load_lark_event_inbox_config,
@@ -51,6 +52,10 @@ class LarkInboxConfigUnavailableError(ValueError):
 def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> str:
     """Classify one local-private inbox or routed collector config."""
 
+    return _load_inbox_source(project, config_path)[0]
+
+
+def _load_inbox_source(project: str | Path, config_path: str | Path) -> tuple[str, dict[str, Any]]:
     root = Path(project).expanduser().resolve()
     path = Path(config_path).expanduser()
     path = (path if path.is_absolute() else root / path).resolve()
@@ -66,11 +71,9 @@ def lark_inbox_config_kind(*, project: str | Path, config_path: str | Path) -> s
     )
     try:
         if schema_version == INBOX_SCHEMA_VERSION:
-            load_lark_event_inbox_config(project=root, config_path=path)
-            return "inbox"
+            return "inbox", load_lark_event_inbox_config(project=root, config_path=path)
         if schema_version in COLLECTOR_SCHEMA_VERSIONS:
-            load_lark_event_collector_config(project=root, config_path=path)
-            return "collector"
+            return "collector", load_lark_event_collector_config(project=root, config_path=path)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         raise LarkInboxConfigUnavailableError(str(exc)) from exc
     raise LarkInboxConfigUnavailableError("Lark inbox config schema is unsupported")
@@ -424,12 +427,9 @@ def _material_receipts(
     """Read private evidence afresh. Only statuses, finality and ACK flags cross the bridge."""
     if len(items) > 100:
         raise ValueError("expected a bounded original material page")
-    routed = lark_inbox_config_kind(project=project, config_path=config_path) != "inbox"
-    if routed:
-        _, routes = _collector_routes(project=project, config_path=config_path)
-        configs = {r["route_key"]: r["inbox"] for r in routes}
-    else:
-        configs = {None: load_lark_event_inbox_config(project=project, config_path=config_path)}
+    kind, source = _load_inbox_source(project=project, config_path=config_path)
+    routed = kind != "inbox"
+    configs = {r["route_key"]: r["inbox"] for r in source["routes"]} if routed else {None: source}
 
     reads = InboxReceiptRead()
     confirmed: dict[str, Mapping[str, Any]] = {}
@@ -462,7 +462,9 @@ def _material_receipts(
     # The eventual ACK carries only IDs. Even an off-page capture can make it ambiguous.
     verified = not routed
     if recovery and routed and len(confirmed) == len(items):
-        verified = bool(_ack_targets(project, config_path, list(confirmed), routes, confirmed=confirmed, reads=reads))
+        verified = bool(_ack_targets(
+            project, config_path, list(confirmed), source["routes"], confirmed=confirmed, reads=reads,
+        ))
     try:
         proof = invoke_ts_module_export("packages/loopx-lark/src/inbox-page.ts", "materialReviewReceipts", {
             "rows": rows, "ack_routes_verified": verified,
@@ -671,7 +673,7 @@ def resolve_routed_lark_inbox_config(
     )
     if unreadable or len(found[message]) != 1:
         raise ValueError("message id must resolve to exactly one configured Lark inbox route")
-    return found[message][0]
+    return next(iter(found[message]))
 
 
 def _scan_routed_inbox_matches(
@@ -684,13 +686,14 @@ def _scan_routed_inbox_matches(
     reads: InboxReceiptRead | None = None,
     include_ack_pending: bool = False,
     include_observe_only: bool = False,
-) -> tuple[dict[str, list[str]], int, int]:
+) -> tuple[dict[str, dict[str, Mapping[str, Any]]], int, int]:
     """Discover routes once per batch. Do not stop at the first readable match."""
     if routes is None:
-        if lark_inbox_config_kind(project=project, config_path=config_path) == "inbox":
-            return {mid: [str(config_path)] for mid in message_ids}, 1, 0
-        _, routes = _collector_routes(project=project, config_path=config_path)
-    matches: dict[str, list[str]] = {mid: [] for mid in message_ids}
+        kind, source = _load_inbox_source(project=project, config_path=config_path)
+        if kind == "inbox":
+            return {mid: {str(config_path): source} for mid in message_ids}, 1, 0
+        routes = source["routes"]
+    matches: dict[str, dict[str, Mapping[str, Any]]] = {mid: {} for mid in message_ids}
     available = unreadable = 0
     capture = reads.capture if reads is not None else read_captured_material_review_event
 
@@ -702,13 +705,13 @@ def _scan_routed_inbox_matches(
         available += 1
         for mid in ids:
             if confirmed is not None and confirmed.get(mid) is config:
-                matches[mid].append(ref)
+                matches[mid][ref] = config
                 continue
             state, _ = capture(inbox / f"{mid}.json", mid)
             if state == "unavailable":
                 unreadable += 1
             elif state == "readable":
-                matches[mid].append(ref)
+                matches[mid][ref] = config
 
     for route in routes:
         scan(str(route["event_inbox_config_ref"]), route["inbox"], message_ids)
@@ -747,14 +750,14 @@ def _scan_routed_inbox_matches(
 def _ack_targets(
     project: str | Path, config_path: str | Path, ids: Sequence[str], routes: Sequence[Mapping[str, Any]],
     *, confirmed: Mapping[str, Mapping[str, Any]] | None = None, reads: InboxReceiptRead | None = None,
-) -> dict[str, str]:
+) -> dict[str, Mapping[str, Any]]:
     """Recovery and execution require the same unique target, including observe-only chats."""
     found, _, unreadable = _scan_routed_inbox_matches(
         project, config_path, ids, routes=routes, confirmed=confirmed, reads=reads, include_observe_only=True,
     )
     if unreadable or any(len(refs) != 1 for refs in found.values()):
         return {}
-    return {mid: refs[0] for mid, refs in found.items()}
+    return {mid: next(iter(refs.values())) for mid, refs in found.items()}
 
 
 def read_routed_material_review(*, project: str | Path, config_path: str | Path,
@@ -778,14 +781,13 @@ def read_routed_material_review(*, project: str | Path, config_path: str | Path,
             )
             return {"ok": status == "not_captured", "schema_version": "lark_material_review_readback_v0",
                     "status": status, "write_performed": False}
-        selected = matches[0]
-    else:
-        selected = resolve_routed_lark_inbox_route(
-            project=project,
-            config_path=config_path,
-            route_key=route_key,
-            include_observe_only=True,
-        )
+        return read_material_review(next(iter(matches.values())), message)
+    selected = resolve_routed_lark_inbox_route(
+        project=project,
+        config_path=config_path,
+        route_key=route_key,
+        include_observe_only=True,
+    )
     try:
         config = load_lark_event_inbox_config(project=project, config_path=selected)
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
@@ -841,38 +843,22 @@ def acknowledge_routed_lark_event_inbox(
 ) -> dict[str, Any]:
     """ACK messages across isolated routes only after all routes resolve."""
 
-    kind = lark_inbox_config_kind(project=project, config_path=config_path)
+    kind, source = _load_inbox_source(project=project, config_path=config_path)
     if kind == "inbox":
-        return acknowledge_lark_event_inbox(
-            project=project,
-            config_path=config_path,
-            message_ids=message_ids,
-            execute=execute,
-        )
+        return acknowledge_configured_inbox(source, message_ids=message_ids, execute=execute)
     ids = validated_ack_ids(message_ids)
-    _, routes = _collector_routes(project=project, config_path=config_path)
-    targets = _ack_targets(project, config_path, ids, routes)
+    targets = _ack_targets(project, config_path, ids, source["routes"])
     if not targets:
         raise ValueError("message id must resolve to exactly one configured Lark inbox route")
-    grouped: dict[str, list[str]] = {}
-    for message_id, route_config in targets.items():
-        grouped.setdefault(route_config, []).append(message_id)
-    receipts = []
-    for route_config, values in grouped.items():
-        receipt = acknowledge_lark_event_inbox(
-            project=project,
-            config_path=route_config,
-            message_ids=values,
-            execute=execute,
-        )
-        receipts.append(receipt)
-        if execute and receipt.get("ok") is True:
-            try:
-                loaded_cfg = load_lark_event_inbox_config(project=project, config_path=route_config)
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                loaded_cfg = None
-            if loaded_cfg is not None:
-                consume_dynamic_joined_inbox_ack_pending(loaded_cfg, source_message_ids=values)
+    grouped: dict[Path, list[str]] = {}
+    for mid, config in targets.items():
+        grouped.setdefault(config["inbox_path"], []).append(mid)
+    receipts = acknowledge_inbox_batch(grouped, execute=execute)
+    if execute:
+        # Never nest policy and settlement locks. A retry also clears pending
+        # grants for ACKs persisted before an interrupted batch.
+        for values in grouped.values():
+            consume_dynamic_joined_inbox_ack_pending(targets[values[0]], source_message_ids=values)
     return {
         "ok": all(receipt.get("ok") is True for receipt in receipts),
         "schema_version": "lark_event_inbox_ack_v1",

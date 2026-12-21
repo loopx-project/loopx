@@ -529,3 +529,38 @@ def test_changed_evidence_during_page_read_cannot_be_returned_as_pending(tmp_pat
     assert routed_inbox.material_review_page_existing_receipts(**scope, page=page) == [
         {"message_id": event["message_id"], "receipt_kind": "reply", "acknowledged": False}
     ]
+
+
+@pytest.mark.parametrize("invalid", ["om_000001", ["om_000001", None], None])
+def test_broken_processed_state_cannot_replay_or_overwrite_acknowledgements(tmp_path: Path, invalid) -> None:
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    args = {"project": tmp_path, "config_path": config}
+    event_inbox.ingest_lark_event_inbox(**args, events=[_event_payload(1), _event_payload(2)], execute=True)
+    ack = tmp_path / ".loopx/inbox/demo/processed.json"
+    original = json.dumps({"schema_version": event_inbox.PROCESSED_SCHEMA_VERSION, "message_ids": invalid})
+    ack.write_text(original, encoding="utf-8")
+    with pytest.raises(ValueError, match="processed-state"):
+        event_inbox.acknowledge_lark_event_inbox(**args, message_ids=["om_000002"], execute=True)
+    assert ack.read_text(encoding="utf-8") == original
+    with pytest.raises(ValueError, match="processed-state"):
+        event_inbox.inspect_lark_event_inbox(**args)
+    with pytest.raises(ValueError, match="processed-state"):
+        event_inbox.is_lark_event_inbox_processed(**args, message_id="om_000001")
+    ack.write_text(json.dumps({
+        "schema_version": event_inbox.PROCESSED_SCHEMA_VERSION, "message_ids": ["om_000001"],
+    }), encoding="utf-8")
+    assert event_inbox.inspect_lark_event_inbox(**args)["pending_count"] == 1
+    event_inbox.acknowledge_lark_event_inbox(**args, message_ids=["om_000002"], execute=True)
+    assert json.loads(ack.read_text())["message_ids"] == ["om_000001", "om_000002"]
+
+
+def test_dangling_processed_symlink_is_not_a_fresh_inbox(tmp_path: Path) -> None:
+    config = _write_config(tmp_path, inbox_dir=".loopx/inbox/demo", config_rel=".loopx/config/demo.json")
+    ledger = tmp_path / ".loopx/inbox/demo/processed.json"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.symlink_to(tmp_path / "missing")
+    with pytest.raises(ValueError, match="processed-state"):
+        event_inbox.acknowledge_lark_event_inbox(
+            project=tmp_path, config_path=config, message_ids=["om_000001"], execute=True,
+        )
+    assert ledger.is_symlink()

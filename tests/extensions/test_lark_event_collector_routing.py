@@ -944,6 +944,105 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
     )
 
 
+@pytest.mark.parametrize("damage", ["ledger", "duplicate", "missing", "malformed"])
+def test_batch_ack_validates_every_route_before_writing(tmp_path: Path, damage: str, monkeypatch) -> None:
+    from loopx.extensions.lark import routed_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_first", "om_second"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta], ids, strict=True)
+    ], execute=True)
+    root = project / ".loopx/inbox"
+    first = root / "requirements-alpha/processed.json"
+    second = root / "requirements-beta/processed.json"
+    invalid = list(ids)
+    if damage == "ledger":
+        second.write_text('{"schema_version":"lark_event_inbox_processed_v0","message_ids":null}')
+    elif damage == "malformed":
+        second.write_text("{")
+    elif damage == "duplicate":
+        invalid.append(ids[1])
+    else:
+        invalid.append("om_unknown")
+
+    with pytest.raises(ValueError):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=invalid, execute=True)
+    assert not first.exists()
+    if damage == "ledger":
+        assert json.loads(second.read_text())["message_ids"] is None
+        second.unlink()
+    if damage == "malformed":
+        assert second.read_text() == "{"
+        second.unlink()
+    assert not second.exists()
+
+    reads = []
+    load = routed_inbox.load_lark_event_collector_config
+
+    def observe(**kwargs):
+        reads.append(kwargs["config_path"])
+        return load(**kwargs)
+
+    monkeypatch.setattr(routed_inbox, "load_lark_event_collector_config", observe)
+    preview = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids)
+    assert len(reads) == 1
+    assert preview["new_count"] == 2 and not preview["write_performed"]
+    assert not first.exists() and not second.exists()
+    done = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids[::-1], execute=True)
+    assert done["new_count"] == 2 and done["write_performed"]
+    assert done["message_ids"] == ids[::-1] and done["route_count"] == 2
+    replay = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids, execute=True)
+    assert replay["already_acknowledged_count"] == 2 and not replay["write_performed"]
+    assert len(reads) == 3  # Fresh for each operation, shared only within one batch.
+
+
+def test_batch_ack_retries_interrupted_writes_in_reverse_order(tmp_path: Path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+
+    from loopx.extensions.lark import event_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_one", "om_two", "om_three", "om_four"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta, beta, alpha], ids, strict=True)
+    ], execute=True)
+    write = event_inbox.write_private_json_atomic
+
+    def interrupt(path, payload):
+        if path.parent.name == "requirements-beta":
+            raise OSError("interrupted replacement")
+        write(path, payload)
+
+    def ack(batch):
+        return acknowledge_routed_lark_event_inbox(**scope, message_ids=batch, execute=True)
+
+    # A busy second route must not leave the first one acknowledged.
+    root = project / ".loopx/inbox"
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "exclusive_file_lock", partial(exclusive_file_lock, timeout_seconds=0))
+        with exclusive_file_lock(root / "requirements-beta/.state/settlement"), pytest.raises(LockAcquireTimeoutError):
+            ack(ids[:2])
+    assert not list(root.rglob("processed.json"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "write_private_json_atomic", interrupt)
+        with pytest.raises(OSError, match="interrupted replacement"):
+            ack(ids[:2])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(ack, ids[:2])
+        other = pool.submit(ack, ids[2:])
+        assert retry.result(timeout=10)["new_count"] == 1
+        assert other.result(timeout=10)["new_count"] == 2
+    assert ack(ids)["already_acknowledged_count"] == 4
+
+
 def test_runtime_excludes_only_verified_profile_self_messages(tmp_path: Path) -> None:
     project, collector, first_chat, _second_chat = _two_route_config(tmp_path)
     profile_app_id = "cli_public_fixture_bot"

@@ -7,7 +7,7 @@ import os
 import re
 import stat
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
@@ -251,27 +251,22 @@ def load_lark_event_inbox_config(
     }
 
 
-def _load_processed(path: Path, *, strict: bool = False) -> set[str]:
+def _load_processed(path: Path) -> set[str]:
+    """Only a missing ledger means no ACKs. Never overwrite uncertain state."""
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return set()
-    if (
-        not isinstance(payload, Mapping)
-        or payload.get("schema_version") != PROCESSED_SCHEMA_VERSION
-    ):
+        if _ledger_version(path) is None:
+            return set()
+    except ValueError as exc:
+        raise ValueError("lark inbox processed-state file is invalid") from exc
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, Mapping) or payload.get("schema_version") != PROCESSED_SCHEMA_VERSION:
         raise ValueError("lark inbox processed-state schema is invalid")
-    values = payload.get("message_ids") if isinstance(payload, Mapping) else []
-    if strict and not (
-        isinstance(values, list)
-        and all(isinstance(value, str) and MESSAGE_ID_PATTERN.fullmatch(value) for value in values)
+    values = payload.get("message_ids")
+    if not isinstance(values, list) or not all(
+        isinstance(value, str) and MESSAGE_ID_PATTERN.fullmatch(value) for value in values
     ):
         raise ValueError("lark inbox processed-state message IDs are invalid")
-    return {
-        str(value)
-        for value in (values if isinstance(values, list) else [])
-        if MESSAGE_ID_PATTERN.fullmatch(str(value))
-    }
+    return set(values)
 
 
 BOT_LOOP_GUARD_REASONS = frozenset({"bot_loop_hop_limit", "bot_loop_cooldown", "historical_context_only"})
@@ -578,7 +573,7 @@ def _captured_files(files: CaptureFiles) -> tuple[dict[str, tuple[str, Path]], i
 
 def _pending_urgency_events(config: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
     inbox = config["inbox_path"]
-    processed = _load_processed(inbox / "processed.json", strict=True)
+    processed = _load_processed(inbox / "processed.json")
     files = CaptureFiles(inbox, config["config_file_path"])
     captures, _ = _captured_files(files)
     for mid, (created, path) in captures.items():
@@ -1595,7 +1590,7 @@ class InboxReceiptRead:
         if ack not in self._processed:
             self._processed[ack] = None
             self._versions[ack] = _ledger_version(ack)
-            self._processed[ack] = _load_processed(ack, strict=True)
+            self._processed[ack] = _load_processed(ack)
         processed = self._processed[ack]
         if processed is None:
             raise ValueError("inbox acknowledgements unavailable")
@@ -1680,11 +1675,11 @@ def _write_material_review_ledger(path: Path, payload: Mapping[str, Any]) -> Non
 def _acknowledge_lark_event_inbox_state(
     *,
     inbox: Path,
+    existing: set[str],
     message_ids: Sequence[str],
     execute: bool,
 ) -> dict[str, Any]:
     processed_path = inbox / "processed.json"
-    existing = _load_processed(processed_path)
     added = [value for value in message_ids if value not in existing]
     if execute and added:
         inbox.mkdir(parents=True, exist_ok=True)
@@ -1839,6 +1834,7 @@ def settle_lark_event_inbox_material_review(
             ledger_written = True
         acknowledged = _acknowledge_lark_event_inbox_state(
             inbox=inbox,
+            existing=processed,
             message_ids=[message],
             execute=execute,
         )
@@ -1958,19 +1954,6 @@ def existing_lark_event_inbox_bot_loop_guard(
     return reason if reason in BOT_LOOP_GUARD_REASONS else "bot_loop_cooldown"
 
 
-def validated_ack_ids(message_ids: Sequence[str]) -> list[str]:
-    normalized = list(
-        dict.fromkeys(
-            str(value).strip()
-            for value in message_ids
-            if MESSAGE_ID_PATTERN.fullmatch(str(value).strip())
-        )
-    )
-    if not normalized or len(normalized) != len(message_ids):
-        raise ValueError("ack requires valid Lark message ids")
-    return normalized
-
-
 def acknowledge_lark_event_inbox(
     *,
     project: str | Path,
@@ -1979,21 +1962,43 @@ def acknowledge_lark_event_inbox(
     execute: bool = False,
 ) -> dict[str, Any]:
     config = load_lark_event_inbox_config(project=project, config_path=config_path)
+    return acknowledge_configured_inbox(config, message_ids=message_ids, execute=execute)
+
+
+def acknowledge_configured_inbox(
+    config: Mapping[str, Any], *, message_ids: Sequence[str], execute: bool,
+) -> dict[str, Any]:
     if not config["enabled"]:
         raise ValueError("lark event inbox is not enabled")
-    normalized = validated_ack_ids(message_ids)
-    inbox = config["inbox_path"]
-    lock = (
-        exclusive_file_lock(
-            inbox / ".state" / "settlement",
-            operation="acknowledge_lark_event_inbox",
-        )
-        if execute
-        else nullcontext()
-    )
-    with lock:
-        return _acknowledge_lark_event_inbox_state(
-            inbox=inbox,
-            message_ids=normalized,
-            execute=execute,
-        )
+    ids = validated_ack_ids(message_ids)
+    return acknowledge_inbox_batch({config["inbox_path"]: ids}, execute=execute)[0]
+
+
+def validated_ack_ids(message_ids: Sequence[str]) -> list[str]:
+    ids = [str(value).strip() for value in message_ids]
+    if not ids or len(set(ids)) != len(ids) or not all(MESSAGE_ID_PATTERN.fullmatch(mid) for mid in ids):
+        raise ValueError("ack requires valid Lark message ids")
+    return ids
+
+
+def acknowledge_inbox_batch(
+    groups: Mapping[Path, Sequence[str]], *, execute: bool,
+) -> list[dict[str, Any]]:
+    """Validate every ledger under ordered settlement locks before the first write.
+
+    Each replacement is atomic per inbox. A failed write can be retried with the
+    original batch, including any inboxes whose replacement already succeeded.
+    """
+    with ExitStack() as locks:
+        if execute:
+            for inbox in sorted(groups):
+                locks.enter_context(exclusive_file_lock(
+                    inbox / ".state" / "settlement", operation="acknowledge_lark_event_inbox",
+                ))
+        existing = {inbox: _load_processed(inbox / "processed.json") for inbox in groups}
+        return [
+            _acknowledge_lark_event_inbox_state(
+                inbox=inbox, existing=existing[inbox], message_ids=ids, execute=execute,
+            )
+            for inbox, ids in groups.items()
+        ]

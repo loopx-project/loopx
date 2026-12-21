@@ -560,10 +560,9 @@ def test_material_receipt_batch_keeps_missing_slots_and_does_not_mix_acknowledge
         return call(specifier, export, rows)
 
     monkeypatch.setattr(routed_inbox, "invoke_ts_module_export", record)
-    monkeypatch.setattr(routed_inbox, "lark_inbox_config_kind", lambda **_: "collector")
-    monkeypatch.setattr(routed_inbox, "_collector_routes", lambda **_: (None, [
-        {"route_key": "enabled", "inbox": {"enabled": True}},
-    ]))
+    monkeypatch.setattr(routed_inbox, "_load_inbox_source", lambda **_: ("collector", {
+        "routes": [{"route_key": "enabled", "inbox": {"enabled": True}}],
+    }))
     monkeypatch.setattr(routed_inbox, "read_material_review", lambda *_, **kw: {
         "status": "committed", "acknowledged": False,
     })
