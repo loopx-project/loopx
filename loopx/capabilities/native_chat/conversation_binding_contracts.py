@@ -269,6 +269,7 @@ class BindingSessionStoreProtocol(Protocol):
         goal_id: str | None = None,
         agent_id: str | None = None,
         channel_id: str | None = None,
+        on_error: Callable[[Path, Exception], None] | None = None,
     ) -> Iterator[tuple[Path, BindingPayload]]: ...
 
     def public_session(self, payload: BindingPayload, /) -> BindingPayload: ...
