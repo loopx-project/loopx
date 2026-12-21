@@ -213,10 +213,9 @@ def agent_scope_blocking_handoff_gates(
     summary = _mapping_for_wire(agent_todo_summary)
     if summary is None:
         return []
-    return _evaluate_policy_list(
-        "blocking_handoff_gates",
-        {"agent_todo_summary": summary, "agent_id": agent_id},
-    )
+    # Send both sources intact. TypeScript owns fallback, including an explicit empty lane.
+    gates = {key: summary[key] for key in ("current_agent_handoff_gates", "handoff_gates") if key in summary}
+    return _evaluate_policy_list("blocking_handoff_gates", {"agent_todo_summary": gates, "agent_id": agent_id})
 
 
 def _agent_scope_route_continuation_replan_candidates(

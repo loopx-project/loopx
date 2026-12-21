@@ -612,17 +612,14 @@ def test_single_owner_ts_delegation_across_frontier_and_receipt_prepare(
         work_lane_contract=adv_lane,
         candidate_should_run=True,
     )
-    gate_count = goal_frontier_mod._blocking_handoff_gate_count(
-        handoff_summary,
-        agent_id="peer-a",
-    )
+    facts = goal_frontier_mod._summary_replan_facts(None, handoff_summary, agent_id="peer-a")
     assert observed_actions == [
         "agent_scope_no_candidate_frontier",
         "blocking_handoff_gates",
     ]
     assert handoff_frontier is not None
     assert handoff_frontier["action"] == "agent_scope_wait"
-    assert gate_count == len(handoff_frontier["blocking_handoff_gates"]) == 1
+    assert facts.blocking_handoff_gate_count == len(handoff_frontier["blocking_handoff_gates"]) == 1
 
     # Route continuation replan candidates also delegate through agents.scope.evaluate
     route_summary: dict[str, object] = {
