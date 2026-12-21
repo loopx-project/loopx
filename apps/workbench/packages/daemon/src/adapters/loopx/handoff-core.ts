@@ -240,17 +240,19 @@ export class HandoffCore extends ManagedSessions {
       && destination?.confirmUnrestricted === true && !checkpoint.transferredAt, 'receiver');
     const reconciled = await this.reconcileReaderTransfer(checkpoint);
     if (reconciled.transferredAt) return reconciled;
-    const before = await this.verify(checkpoint, false);
-    requireHandoff(quotaBlockedReader(before.session.last_error_code)
-      && !before.messages.some(m => m.turn_id === turnId && m.role === 'agent')
-      && before.native.continue_goal === false && !before.native.continuation_paused, 'receiver');
+    // A second request may have failed with the same session error while preparing.
+    const verifyReader = async () => {
+      const { session, messages, native } = await this.verify(checkpoint, false);
+      requireHandoff(quotaBlockedReader(session.last_error_code) && messages.at(-1)?.turn_id === turnId
+        && !messages.some(m => m.turn_id === turnId && m.role === 'agent')
+        && native.continue_goal === false && !native.continuation_paused, 'receiver');
+      return session.updated_at;
+    };
+    await verifyReader();
     const guarded = await this.prepare(checkpoint);
     requireHandoff(guarded === true, 'launch_guard');
-    const ready = await this.verify(checkpoint, false);
-    const fromStamp = ready.session.updated_at;
-    requireHandoff(typeof fromStamp === 'string' && fromStamp.trim() && quotaBlockedReader(ready.session.last_error_code)
-      && !ready.messages.some(m => m.turn_id === turnId && m.role === 'agent')
-      && ready.native.continue_goal === false && !ready.native.continuation_paused, 'receiver');
+    const fromStamp = await verifyReader();
+    requireHandoff(typeof fromStamp === 'string' && fromStamp.trim(), 'receiver');
     await preflight();
     const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
       transferRequest(source.goalId, source.goalInstanceId, source.agentId, 'codex', fromStamp, destination), 90_000);
@@ -270,6 +272,7 @@ export class HandoffCore extends ManagedSessions {
     const after = await this.verify(ready, false);
     requireHandoff(authorized.updated_at === stamp && after.session.updated_at === stamp
       && after.native.continue_goal === false && !after.native.continuation_paused
+      && after.messages.at(-1)?.turn_id === turnId
       && !after.messages.some(m => m.turn_id === turnId && m.role === 'agent'), 'receiver');
     return ready;
   }

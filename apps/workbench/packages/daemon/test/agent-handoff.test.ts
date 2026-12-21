@@ -170,7 +170,7 @@ async function setup(t: TestContext, host: 'agy' | 'pi' = 'agy') {
         assert.deepEqual(body, { goal_id: 'book', goal_instance_id: 'edition', managed_agent_id: 'writer',
           from_executor: 'codex', executor: 'agy-cli', agent_model_id: 'carbon',
           agent_reasoning_effort: 'medium', if_permission_mode: 'unrestricted_explicit', confirm_unrestricted: true,
-          if_session_updated_at: facts.codexQuotaError ? 'quota-blocked' : (facts.reread ? 'verified-again' : 'verified') });
+          if_session_updated_at: facts.codexQuotaError ? target.updated_at : (facts.reread ? 'verified-again' : 'verified') });
         facts.transfers++;
         Object.assign(target, { agent_id: 'agy-cli', executor_endpoint_id: 'agy-cli', agent_model_id: 'carbon',
           agent_reasoning_effort: 'medium', updated_at: 'new-stamp', last_error_code: null, subscription_slot: undefined,
@@ -1386,8 +1386,27 @@ test('an edited receiver rejects the read before delivery when Core advertises t
   assert.equal(service.binding(thread.id)?.handoff?.promptDigest, undefined);
 });
 
-test('Stage-1 Codex quota exhaustion transfers early to confirmed destination, completes HANDOFF_READ on destination, and recovers across dropped transfer acks', async t => {
-  const { facts, manager, call, selection, target, registryGoal } = await setup(t);
+test('a second quota failure during preparation cannot authorize switching the reader', async t => {
+  const { facts, manager, call, selection, messages, target, registryGoal } = await setup(t);
+  Object.assign(facts, { transfer: true, guarded: true, paused: false, codexQuotaError: 'usage_limit_exceeded' });
+  t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
+  const request = { ...await selection(), destination, autoContinue: true };
+  facts.onPrepare = () => {
+    const turn_id = randomUUID().replaceAll('-', '');
+    messages.push({ role: 'user', turn_id, text: 'Check the new draft' }, { role: 'error', turn_id, text: 'Unavailable' });
+    target.updated_at = 'later-quota-failure';
+  };
+  const first = await call(request);
+  assert.equal(facts.transfers, 0);
+  assert.equal(first.code, 'handoff_receiver');
+  assert.equal((await call(request)).code, 'handoff_receiver');
+  assert.equal(target.agent_id, 'codex');
+  assert.equal(registryGoal().released, undefined);
+  assert.deepEqual([facts.opens, facts.turns, facts.prepares, facts.transfers, facts.enables], [1, 1, 1, 0, 0]);
+});
+
+test('a lost quota transfer reply can only resume the original reader on the confirmed destination', async t => {
+  const { facts, manager, call, selection, target, registryGoal, service, thread } = await setup(t);
   Object.assign(facts, { transfer: true, guarded: true, paused: false, codexQuotaError: 'usage_limit_exceeded', dropTransfer: true });
   t.mock.method(manager, 'listModels', async () => [{ id: 'carbon', efforts: ['medium'] }]);
   const request = { ...await selection(), destination, autoContinue: true };
@@ -1396,6 +1415,13 @@ test('Stage-1 Codex quota exhaustion transfers early to confirmed destination, c
   assert.equal(target.agent_id, 'agy-cli');
   assert.equal(target.continue_goal, false);
   facts.dropTransfer = false;
+  const pending = service.binding(thread.id)!.handoff!;
+  facts.laterTurn = true;
+  assert.equal((await call(request)).code, 'handoff_receiver');
+  assert.deepEqual(service.binding(thread.id)!.handoff, pending);
+  assert.equal(registryGoal().released, undefined);
+  assert.deepEqual([facts.opens, facts.turns, facts.transfers, facts.enables], [1, 1, 1, 0]);
+  facts.laterTurn = false;
   const result = await call(request);
   assert.equal(result.status, 200, JSON.stringify(result));
   assert.equal(result.handoff.phase, 'completed');
