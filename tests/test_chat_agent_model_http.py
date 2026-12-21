@@ -79,7 +79,10 @@ def test_current_session_settings_preserve_identity_active_work_and_actual_readb
 
 @pytest.mark.parametrize("changes", [
     {"agent_id": "claude-code"}, {"session_mode": "attached_host"},
-    {"managed_agent_id": "registered-worker"}, {"channel_id": "manager"},
+    {"managed_agent_id": "registered-worker", "goal_id": None},
+    {"managed_agent_id": "registered-worker", "executor_endpoint_id": "agy-cli"},
+    {"managed_agent_id": "registered-worker", "project_context": {"audience": "bound_group"}},
+    {"channel_id": "manager"},
     {"steward_context": {}}, {"upstream_mode": "chat_native_goal"},
     {"upstream_mode": "default"}, {"coordination_context_version": 0},
     {"project_context": {"audience": "bound_owner"}},
@@ -323,3 +326,344 @@ def test_http_replay_withholds_legacy_raw_reasoning_without_rewriting_history(tm
         server.shutdown()
         thread.join(timeout=5)
         server.server_close()
+
+
+def _managed_session_server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, agent_id: str,
+                            adapter_kind: str, upstream_mode: str, model: str, effort: str | None = None):
+    from loopx.chat.coordination import PROJECT_CONTEXT_VERSION
+    from loopx.chat.runtime import ChatRuntimeController
+
+    store = ChatSessionStore(tmp_path / "runtime")
+    home = tmp_path / "codex-home"
+    home.mkdir(exist_ok=True)
+    controller = ChatRuntimeController(store=store, codex_bin="codex")
+    controller.codex_home = home
+    monkeypatch.setattr(chat_server.ChatRequestHandler, "_registry_and_goal", lambda *_: ({}, {}))
+    monkeypatch.setattr(chat_server, "_goal_public_context", lambda *_: {
+        "project": tmp_path, "objective": "Keep this managed conversation.", "title": "Fixture"})
+    session = store.create_session(
+        goal_id="fixture", agent_id=agent_id, executor_endpoint_id=agent_id,
+        adapter_kind=adapter_kind, upstream_thread_id=f"{agent_id}-thread",
+        agent_model_id=model, agent_reasoning_effort=effort,
+        requested_agent_model_id=model, requested_agent_reasoning_effort=effort,
+        upstream_mode=upstream_mode, managed_agent_id="worker",
+        managed_workspace_path=str(tmp_path.resolve()), channel_id="agent.worker",
+    )
+    session = store.update_session(session["session_id"], coordination_context_version=PROJECT_CONTEXT_VERSION)
+    server = chat_server.ChatHTTPServer(("127.0.0.1", 0), chat_server.ChatRequestHandler)
+    server.verbose = False
+    server.chat_store, server.runtime_controller = store, controller
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def post(path: str, body: dict):
+        connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+        try:
+            connection.request("POST", path, body=json.dumps(body),
+                headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{server.server_port}"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+    def cleanup():
+        server.shutdown()
+        thread.join(timeout=5)
+        server.server_close()
+        controller.close()
+
+    return store, controller, session, post, cleanup
+
+
+@pytest.mark.parametrize("agent_id,runtime_id", [
+    ("agy-cli", "antigravity"), ("opencode", "opencode"), ("pi", "pi"),
+])
+def test_managed_oar_same_executor_model_settings_and_negative_cases(tmp_path, monkeypatch, agent_id, runtime_id):
+    from loopx.capabilities.native_chat.model_settings import session_model_settings_pending
+
+    store, controller, session, post, cleanup = _managed_session_server(
+        tmp_path, monkeypatch, agent_id=agent_id, adapter_kind="oar_runtime",
+        upstream_mode="default", model="first-model", effort="medium",
+    )
+    sid = session["session_id"]
+    monkeypatch.setattr(controller, "capabilities", lambda: [{
+        "agent_id": agent_id, "display_name": agent_id, "adapter_kind": "oar_runtime",
+        "oar_runtime_id": runtime_id, "source": "builtin_oar", "available": False,
+        "unavailable_reason": "oar_read_only_unavailable", "managed_unrestricted_available": True,
+    }])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=lambda rid, **_kw: {
+            "available": True,
+            "models": {"kind": "ok", "models": [
+                {"id": "first-model", "displayName": "First", "effortLevels": ["low", "medium", "high"]},
+                {"id": "second-model", "displayName": "Second", "effortLevels": ["low", "high"]},
+            ]},
+        } if rid == runtime_id else {"available": False},
+    ))
+    try:
+        assert store.public_session(session)["model_settings_supported"] is True
+
+        opt_status, opt_body = post("/api/chat/agent-model-options", {"goal_id": "fixture", "agent_id": agent_id})
+        assert opt_status == 200 and opt_body["supported"] is True
+        assert [row["value"] for row in opt_body["model"]["options"]] == ["first-model", "second-model"]
+        sess_opt_status, sess_opt_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": agent_id, "session_id": sid,
+        })
+        assert sess_opt_status == 200 and sess_opt_body["supported"] is True
+        assert [row["value"] for row in sess_opt_body["model"]["options"]] == ["first-model", "second-model"]
+
+        # Reject invalid model & effort without mutating the session.
+        before = store.load_session(sid)
+        bad_model_status, bad_model = post(f"/api/chat/sessions/{sid}/model-settings",
+            {"agent_model_id": "gpt-6-luna", "agent_reasoning_effort": "high"})
+        assert bad_model_status == 424 and bad_model["error_code"] == "unsupported_configuration"
+        bad_effort_status, bad_effort = post(f"/api/chat/sessions/{sid}/model-settings",
+            {"agent_model_id": "second-model", "agent_reasoning_effort": "ultra"})
+        assert bad_effort_status == 424 and bad_effort["error_code"] == "unsupported_configuration"
+        assert store.load_session(sid) == before
+
+        # Reject updates while a managed turn is busy.
+        store.update_session(sid, status="busy", active_turn_id="active-turn")
+        busy_snapshot = store.load_session(sid)
+        busy_status, busy_body = post(f"/api/chat/sessions/{sid}/model-settings",
+            {"agent_model_id": "second-model", "agent_reasoning_effort": "high"})
+        assert busy_status == 409 and busy_body["error_code"] == "session_busy"
+        assert store.load_session(sid) == busy_snapshot
+        store.update_session(sid, status="ready", active_turn_id=None)
+
+        # Save same-executor model & effort without replacing the thread or executor.
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings",
+            {"agent_model_id": "second-model", "agent_reasoning_effort": "high"})
+        assert status == 200, body
+        after = store.load_session(sid)
+        assert after["session_id"] == sid
+        assert after["upstream_thread_id"] == f"{agent_id}-thread"
+        assert after["agent_id"] == agent_id and after["executor_endpoint_id"] == agent_id
+        assert after["agent_model_id"] == "first-model"
+        assert body["session"]["requested_agent_model_id"] == "second-model"
+        assert body["session"]["requested_agent_reasoning_effort"] == "high"
+        assert body["session"]["managed_permission"]["required_mode"] == "unrestricted_explicit"
+        assert session_model_settings_pending(after) is True
+    finally:
+        cleanup()
+
+
+def test_managed_codex_and_claude_same_executor_model_settings(tmp_path, monkeypatch):
+    # Managed Codex
+    store, _controller, session, post, cleanup = _managed_session_server(
+        tmp_path / "codex", monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
+        upstream_mode="chat", model="first", effort="low",
+    )
+    monkeypatch.setattr("loopx.chat.providers.codex_model_options", lambda *_a, **_kw: {
+        "options": [{"value": "first", "reasoning_efforts": ["low", "high"]},
+                    {"value": "second", "reasoning_efforts": ["low", "high"]}]})
+    try:
+        sid = session["session_id"]
+        assert store.public_session(session)["model_settings_supported"] is True
+        status, body = post(f"/api/chat/sessions/{sid}/model-settings",
+            {"agent_model_id": "second", "agent_reasoning_effort": "high"})
+        assert status == 200 and body["session"]["requested_agent_model_id"] == "second"
+        assert body["session"]["requested_agent_reasoning_effort"] == "high"
+        assert store.load_session(sid)["upstream_thread_id"] == "codex-thread"
+    finally:
+        cleanup()
+
+    # Managed Claude Code OAR must use the real OAR catalog even when capabilities()
+    # still reports the built-in claude_code_cli row.
+    claude_root = tmp_path / "claude"
+    claude_root.mkdir(exist_ok=True)
+    observed_calls: list[tuple[str, str | None]] = []
+    store, controller, session, post, cleanup = _managed_session_server(
+        claude_root, monkeypatch, agent_id="claude-code", adapter_kind="oar_runtime",
+        upstream_mode="default", model="claude-sonnet-4-6", effort="high",
+    )
+    monkeypatch.setattr(controller, "capabilities", lambda: [{
+        "agent_id": "claude-code", "display_name": "Claude Code", "adapter_kind": "claude_code_cli",
+        "oar_runtime_id": "claude", "source": "builtin", "available": True,
+        "managed_unrestricted_available": True,
+    }])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=lambda rid, **kw: (
+            observed_calls.append((rid, kw.get("cwd"))) or {
+                "available": True,
+                "models": {"kind": "ok", "models": [
+                    {"id": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6",
+                     "effortLevels": ["low", "medium", "high"], "default": True},
+                    {"id": "claude-opus-4-6", "displayName": "Claude Opus 4.6", "effortLevels": []},
+                    {"id": "fable", "displayName": "Fable", "disabled": True, "effortLevels": ["low"]},
+                ]},
+            } if rid == "claude" else {"available": False}
+        ),
+    ))
+    try:
+        sid = session["session_id"]
+        assert store.public_session(session)["model_settings_supported"] is True
+
+        opt_status, opt_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "claude-code", "session_id": sid,
+        })
+        assert opt_status == 200 and opt_body["supported"] is True
+        assert [row["value"] for row in opt_body["model"]["options"]] == [
+            "claude-sonnet-4-6", "claude-opus-4-6",
+        ]
+        assert observed_calls[-1] == ("claude", str(claude_root.resolve()))
+
+        # Disabled/unavailable models (e.g. fable) and unsupported effort are rejected honestly.
+        before = store.load_session(sid)
+        for payload in (
+            {"agent_model_id": "fable"},
+            {"agent_model_id": "gpt-6-luna"},
+            {"agent_model_id": "claude-opus-4-6", "agent_reasoning_effort": "high"},
+        ):
+            bad_status, bad_body = post(f"/api/chat/sessions/{sid}/model-settings", payload)
+            assert bad_status == 424 and bad_body["error_code"] == "unsupported_configuration"
+        assert store.load_session(sid) == before
+
+        # Concrete Claude model ID with catalog effort works.
+        ok_status, ok_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "claude-sonnet-4-6", "agent_reasoning_effort": "medium",
+        })
+        assert ok_status == 200, ok_body
+        assert ok_body["session"]["requested_agent_model_id"] == "claude-sonnet-4-6"
+        assert ok_body["session"]["requested_agent_reasoning_effort"] == "medium"
+
+        # Switching to a model without effort support omits requested effort without corrupting observed effort.
+        opus_status, opus_body = post(f"/api/chat/sessions/{sid}/model-settings", {
+            "agent_model_id": "claude-opus-4-6",
+        })
+        assert opus_status == 200, opus_body
+        assert opus_body["session"]["requested_agent_model_id"] == "claude-opus-4-6"
+        assert opus_body["session"]["requested_agent_reasoning_effort"] is None
+        assert opus_body["session"]["agent_reasoning_effort"] == "high"
+        assert store.load_session(sid)["upstream_thread_id"] == "claude-code-thread"
+    finally:
+        cleanup()
+
+
+def test_agent_model_options_claude_oar_capability_uses_real_catalog(tmp_path, monkeypatch):
+    store, controller, _session, post, cleanup = _managed_session_server(
+        tmp_path / "claude-oar", monkeypatch, agent_id="claude-code", adapter_kind="oar_runtime",
+        upstream_mode="default", model="claude-sonnet-4-6", effort="low",
+    )
+    monkeypatch.setattr(controller, "capabilities", lambda: [{
+        "agent_id": "claude-code", "display_name": "Claude Code", "adapter_kind": "oar_runtime",
+        "oar_runtime_id": "claude", "source": "builtin_oar", "available": False,
+        "unavailable_reason": "oar_read_only_unavailable", "managed_unrestricted_available": True,
+    }])
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=lambda rid, **_kw: {
+            "available": True,
+            "models": {"kind": "ok", "models": [
+                {"id": "claude-sonnet-4-6", "displayName": "Claude Sonnet 4.6", "effortLevels": ["low", "high"]},
+                {"id": "fable", "displayName": "Fable", "disabled": True},
+            ]},
+        } if rid == "claude" else {"available": False},
+    ))
+    try:
+        status, body = post("/api/chat/agent-model-options", {"goal_id": "fixture", "agent_id": "claude-code"})
+        assert status == 200 and body["supported"] is True
+        assert [row["value"] for row in body["model"]["options"]] == ["claude-sonnet-4-6"]
+        assert store is not None
+    finally:
+        cleanup()
+
+
+def test_agent_model_options_session_scoped_discovery_and_guards(tmp_path, monkeypatch):
+    # 1) Codex session-scoped discovery uses checked_session_home (1:1 with save validation).
+    codex_root = tmp_path / "codex-scoped"
+    codex_root.mkdir()
+    session_home = tmp_path / "session-codex-home"
+    session_home.mkdir()
+    seen_homes: list[Path | None] = []
+    store, _controller, session, post, cleanup = _managed_session_server(
+        codex_root, monkeypatch, agent_id="codex", adapter_kind="codex_app_server",
+        upstream_mode="chat", model="first", effort="low",
+    )
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.codex_context.checked_session_home",
+        lambda _default, _session: session_home,
+    )
+    monkeypatch.setattr(
+        "loopx.chat.providers.codex_model_options",
+        lambda _bin, codex_home=None: (
+            seen_homes.append(codex_home) or {
+                "options": [{"value": "scoped-model" if codex_home == session_home else "default-model",
+                             "reasoning_efforts": ["low", "high"]}],
+            }
+        ),
+    )
+    try:
+        sid = session["session_id"]
+        # With session_id -> session-specific Codex home.
+        status, body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "codex", "session_id": sid,
+        })
+        assert status == 200 and body["supported"] is True
+        assert [row["value"] for row in body["model"]["options"]] == ["scoped-model"]
+        assert seen_homes[-1] == session_home
+
+        # Without session_id -> backward-compatible default discovery.
+        compat_status, compat_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "codex",
+        })
+        assert compat_status == 200 and compat_body["supported"] is True
+        assert [row["value"] for row in compat_body["model"]["options"]] == ["default-model"]
+
+        # Negative guards on session_id.
+        for payload, expected in (
+            ({"goal_id": "fixture", "agent_id": "codex", "session_id": "missing-session"}, 404),
+            ({"goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid}, 400),
+            ({"goal_id": "other-goal", "agent_id": "codex", "session_id": sid}, 400),
+            ({"goal_id": "fixture", "agent_id": "codex", "session_id": sid, "project_ref": "proj-1"}, 400),
+            ({"goal_id": "fixture", "agent_id": "codex", "session_id": ""}, 400),
+            ({"goal_id": "fixture", "agent_id": "codex", "session_id": 123}, 400),
+        ):
+            err_status, _ = post("/api/chat/agent-model-options", payload)
+            assert err_status == expected, (payload, err_status)
+
+        # Unsupported/host-owned session refuses session-scoped discovery.
+        original = store.load_session(sid)
+        monkeypatch.setattr(store, "load_session", lambda _sid: {**original, "project_context": {"audience": "bound_owner"}})
+        monkeypatch.setattr(chat_server.ChatRequestHandler, "_session_context", lambda *_: {})
+        denied_status, denied_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "codex", "session_id": sid,
+        })
+        assert denied_status == 424 and denied_body["error_code"] == "unsupported_configuration"
+    finally:
+        cleanup()
+
+    # 2) OAR session-scoped discovery passes verified observed_worktree rather than workspace fallback.
+    oar_root = tmp_path / "oar-scoped"
+    oar_root.mkdir()
+    verified_wt = tmp_path / "verified-worktree"
+    verified_wt.mkdir()
+    seen_cwds: list[str | None] = []
+    store, controller, session, post, cleanup = _managed_session_server(
+        oar_root, monkeypatch, agent_id="agy-cli", adapter_kind="oar_runtime",
+        upstream_mode="default", model="gemini-4-neon", effort="medium",
+    )
+    sid = session["session_id"]
+    oar_original = store.load_session(sid)
+    monkeypatch.setattr(store, "load_session", lambda _sid: {**oar_original, "managed_worktree": {"path": str(verified_wt)}})
+    monkeypatch.setattr(
+        "loopx.capabilities.native_chat.managed_worktree.observed_worktree",
+        lambda _store, _session: verified_wt,
+    )
+    monkeypatch.setattr("loopx.chat.oar_chat_adapter.default_oar_client", lambda: SimpleNamespace(
+        probe_runtime=lambda rid, **kw: (
+            seen_cwds.append(kw.get("cwd")) or {
+                "available": True,
+                "models": {"kind": "ok", "models": [
+                    {"id": "gemini-4-neon", "displayName": "Gemini 4 Neon", "effortLevels": ["low", "medium"]},
+                ]},
+            } if rid == "antigravity" else {"available": False}
+        ),
+    ))
+    try:
+        wt_status, wt_body = post("/api/chat/agent-model-options", {
+            "goal_id": "fixture", "agent_id": "agy-cli", "session_id": sid,
+        })
+        assert wt_status == 200 and wt_body["supported"] is True
+        assert seen_cwds == [str(verified_wt)]
+    finally:
+        cleanup()
