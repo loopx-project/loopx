@@ -34,6 +34,7 @@
   "progress_review.context.qualify",
   "state.recovery.archive.verify",
   "state.recovery.manifest.verify",
+  "runtime.run_compaction.project",
   "runtime.checkpoint_artifacts",
   "runtime.reward_rendering.project",
   "explore.yardstick_fidelity.evaluate",
