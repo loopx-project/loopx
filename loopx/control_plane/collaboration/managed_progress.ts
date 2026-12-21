@@ -181,7 +181,12 @@ export function recoverableProgress(
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
     const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
-    if (indexRace) return pending ? {retry_spend: true} : null;
+    if (indexRace) {
+      // A native guard can settle the same replan before the managed wake.
+      // Confirm its debit under the Turn lock without calling the provider.
+      if (replan && facts.settled === true) return paid && facts.pending_spend === false ? {} : null;
+      return pending ? {retry_spend: true} : null;
+    }
     if (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef) return null;
     if (paid) return {};
     // A lock timeout before the original debit differs from an ambiguous

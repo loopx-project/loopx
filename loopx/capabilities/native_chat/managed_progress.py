@@ -313,9 +313,10 @@ def _settlement_facts(
         )
         attempts = journal.get("effect_attempts") or {}
         if spend or scheduler:
+            if scheduler or obligation:
+                basis["settled"] = _settled(readback, bound)
             if scheduler:
                 basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
-                basis["settled"] = _settled(readback, bound)
             else:
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
