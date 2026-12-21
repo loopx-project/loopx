@@ -1405,6 +1405,27 @@ grant names the blocked recipient without recording a request. This replaces
 the previous blanket refusal of external-source peer forwarding, without
 granting execution, changing priorities or broadening the return audience.
 
+For a **local peer** that adopted the request and linked its Todo, the
+receiver can cite one checked output on the initial conclusion or a specific
+update. Use the registered runtime and the completion operation from
+`todo result-read`. Select the criterion, relative output name and bare SHA-256
+from the matching `goal-acceptance inspect` verification.
+
+```sh
+loopx manager-inbox report --goal-id allocation --agent-id reviewer \
+  --request-id "$request" --reply-text "Page order checked." \
+  --checked-output "$todo" "$operation" order result.json "$digest"
+```
+
+The receiver must be the producer. The completion report digest must match
+the selected output in a current owner-pinned check for that operation.
+The requester sees `checked_output` with that reply, including its relative
+name, digest, criterion and check time. No file or verifier command is sent.
+Retry with the same selection. Use a new update ID for another version.
+A later edit can make the current check stale while the earlier observation
+remains readable. An omitted citation leaves the version unknown. Requesters
+still decide whether to use the result.
+
 The peer independently acknowledges a request and reports a conclusion
 through the same commands as a manager request. The original requester can
 inspect it under `peer_returns` in `manager-inbox read`. In a host with the
