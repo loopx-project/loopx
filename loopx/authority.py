@@ -5,16 +5,45 @@ import copy
 import hashlib
 from pathlib import Path
 import re
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlparse
 
-from .control_plane.projects.registry_codec import (
-    load_project_registry,
-    mutate_project_registry,
-    require_runtime_compatible_project_registry,
-)
-from .control_plane.runtime.time import now_local_iso
-from .public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, lazy_patterns_export
+
+def load_project_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import (
+        load_project_registry as _load_project_registry,
+    )
+
+    return _load_project_registry(*args, **kwargs)
+
+
+def mutate_project_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import (
+        mutate_project_registry as _mutate_project_registry,
+    )
+
+    return _mutate_project_registry(*args, **kwargs)
+
+
+def require_runtime_compatible_project_registry(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.projects.registry_codec import (
+        require_runtime_compatible_project_registry as _require_runtime_compatible_project_registry,
+    )
+
+    return _require_runtime_compatible_project_registry(*args, **kwargs)
+
+
+def now_local_iso(*args: Any, **kwargs: Any) -> Any:
+    from .control_plane.runtime.time import now_local_iso as _now_local_iso
+
+    return _now_local_iso(*args, **kwargs)
+
+
+def classify_private_text(*args: Any, **kwargs: Any) -> Any:
+    from .public_safe_text import classify_private_text as _classify_private_text
+
+    return _classify_private_text(*args, **kwargs)
+
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -25,6 +54,12 @@ AUTHORITY_SOURCE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
 AUTHORITY_SOURCE_BOUNDARIES = {"public", "local_private", "private_redacted"}
 
 def __getattr__(name: str) -> object:
+    if name == "TEXT_OWNER_CATEGORIES":
+        from .public_safe_text import TEXT_OWNER_CATEGORIES
+
+        return TEXT_OWNER_CATEGORIES
+    from .public_safe_text import lazy_patterns_export
+
     return lazy_patterns_export(globals(), name)
 
 
@@ -123,6 +158,8 @@ def public_safe_optional(label: str, value: str | None) -> str | None:
 def validate_public_safe_text(label: str, value: str | None) -> None:
     # Internal-state policy: a credential *word* is recognized but not rejected
     # here; shapes that carry a value still are (Refs #5136, direction 2).
+    from .public_safe_text import TEXT_OWNER_CATEGORIES
+
     if classify_private_text(value, categories=TEXT_OWNER_CATEGORIES) is not None:
         raise ValueError(f"{label} contains a private-looking value; keep raw evidence in private payloads")
 
