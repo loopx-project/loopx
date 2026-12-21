@@ -1,24 +1,69 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ..capabilities.benchmark_toolkit import (
-    BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
-    BenchmarkExperimentBoardValidationError,
-    benchmark_experiment_board_row_key,
-    build_benchmark_experiment_board,
-    default_benchmark_experiment_board_path,
-    preview_benchmark_experiment_board_reconcile,
-    preview_benchmark_experiment_board_upsert,
-    read_benchmark_experiment_board_rows,
-    render_benchmark_experiment_board_markdown,
-    upsert_benchmark_experiment_board_row,
-)
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION": (
+        "..capabilities.benchmark_toolkit",
+        "BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION",
+    ),
+    "BenchmarkExperimentBoardValidationError": (
+        "..capabilities.benchmark_toolkit",
+        "BenchmarkExperimentBoardValidationError",
+    ),
+    "benchmark_experiment_board_row_key": (
+        "..capabilities.benchmark_toolkit",
+        "benchmark_experiment_board_row_key",
+    ),
+    "build_benchmark_experiment_board": (
+        "..capabilities.benchmark_toolkit",
+        "build_benchmark_experiment_board",
+    ),
+    "default_benchmark_experiment_board_path": (
+        "..capabilities.benchmark_toolkit",
+        "default_benchmark_experiment_board_path",
+    ),
+    "preview_benchmark_experiment_board_reconcile": (
+        "..capabilities.benchmark_toolkit",
+        "preview_benchmark_experiment_board_reconcile",
+    ),
+    "preview_benchmark_experiment_board_upsert": (
+        "..capabilities.benchmark_toolkit",
+        "preview_benchmark_experiment_board_upsert",
+    ),
+    "read_benchmark_experiment_board_rows": (
+        "..capabilities.benchmark_toolkit",
+        "read_benchmark_experiment_board_rows",
+    ),
+    "render_benchmark_experiment_board_markdown": (
+        "..capabilities.benchmark_toolkit",
+        "render_benchmark_experiment_board_markdown",
+    ),
+    "upsert_benchmark_experiment_board_row": (
+        "..capabilities.benchmark_toolkit",
+        "upsert_benchmark_experiment_board_row",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]], None
@@ -33,7 +78,7 @@ BENCHMARK_EXPERIMENT_BOARD_COMMANDS = {
 
 
 def _row_key(row: dict[str, Any]) -> tuple[str, str, str, str]:
-    key = benchmark_experiment_board_row_key(row)
+    key = _lazy("benchmark_experiment_board_row_key")(row)
     return (
         key["benchmark_id"],
         key["study_id"],
@@ -137,7 +182,7 @@ def _board_payload(
     study_id: str | None,
     four_arm_contract: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    return build_benchmark_experiment_board(
+    return _lazy("build_benchmark_experiment_board")(
         rows,
         benchmark_id=benchmark_id,
         study_id=study_id,
@@ -164,9 +209,9 @@ def _reconcile_experiment_board(
     source_rows = [
         row
         for source_path in args.source_ledger
-        for row in read_benchmark_experiment_board_rows(source_path)
+        for row in _lazy("read_benchmark_experiment_board_rows")(source_path)
     ]
-    reconciled_rows, reconciliation = preview_benchmark_experiment_board_reconcile(
+    reconciled_rows, reconciliation = _lazy("preview_benchmark_experiment_board_reconcile")(
         rows,
         source_rows,
     )
@@ -183,8 +228,8 @@ def _reconcile_experiment_board(
     existing_by_key = {_row_key(row): row for row in rows}
     for row in reconciled_rows:
         if existing_by_key.get(_row_key(row)) != row:
-            upsert_benchmark_experiment_board_row(ledger_path, row)
-    written_rows = read_benchmark_experiment_board_rows(ledger_path)
+            _lazy("upsert_benchmark_experiment_board_row")(ledger_path, row)
+    written_rows = _lazy("read_benchmark_experiment_board_rows")(ledger_path)
     return written_rows, {
         **reconciliation,
         "status": "reconciled",
@@ -210,25 +255,25 @@ def handle_benchmark_experiment_board_command(
     try:
         if project is None:
             raise ValueError("benchmark project route is required")
-        ledger_path = default_benchmark_experiment_board_path(
+        ledger_path = _lazy("default_benchmark_experiment_board_path")(
             project=project,
             goal_id=args.goal_id,
         )
-        rows = read_benchmark_experiment_board_rows(ledger_path)
+        rows = _lazy("read_benchmark_experiment_board_rows")(ledger_path)
         write: dict[str, Any] | None = None
         if args.benchmark_command == "experiment-board-upsert":
             row = _read_json_object(args.row_json)
             if args.execute:
-                receipt = upsert_benchmark_experiment_board_row(ledger_path, row)
+                receipt = _lazy("upsert_benchmark_experiment_board_row")(ledger_path, row)
                 affected_row = receipt["row"]
                 if args.include_board:
-                    rows = read_benchmark_experiment_board_rows(ledger_path)
+                    rows = _lazy("read_benchmark_experiment_board_rows")(ledger_path)
                 write = {
                     **receipt["write"],
                     "dry_run": False,
                 }
             else:
-                rows, preview_status = preview_benchmark_experiment_board_upsert(
+                rows, preview_status = _lazy("preview_benchmark_experiment_board_upsert")(
                     rows, row
                 )
                 affected_row = next(item for item in rows if _row_key(item) == _row_key(row))
@@ -242,7 +287,7 @@ def handle_benchmark_experiment_board_command(
             if not args.include_board:
                 payload = {
                     "ok": True,
-                    "schema_version": BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION,
+                    "schema_version": _lazy("BENCHMARK_EXPERIMENT_BOARD_ROW_SCHEMA_VERSION"),
                     "goal_id": args.goal_id,
                     "path_recorded": False,
                     "row": affected_row,
@@ -275,13 +320,13 @@ def handle_benchmark_experiment_board_command(
         payload["path_recorded"] = False
         if write is not None:
             payload["write"] = write
-    except BenchmarkExperimentBoardValidationError as exc:
+    except _lazy("BenchmarkExperimentBoardValidationError") as exc:
         args.benchmark_experiment_board_parser.error(str(exc))
     except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError):
         args.benchmark_experiment_board_parser.error(
             "invalid benchmark experiment board input"
         )
     print_payload(
-        payload, output_format(args), render_benchmark_experiment_board_markdown
+        payload, output_format(args), _lazy("render_benchmark_experiment_board_markdown")
     )
     return 0

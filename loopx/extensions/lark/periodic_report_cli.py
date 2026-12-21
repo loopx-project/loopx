@@ -1,28 +1,51 @@
 from __future__ import annotations
 
 import argparse
+from importlib import import_module
 import json
 import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from ...capabilities.periodic_report.cli import render_periodic_report_markdown
-from ...history import load_registry
-from ...paths import resolve_runtime_root
-from ..runtime import default_extension_state_file, resolve_extension_activation
-from . import (
-    LARK_EXTENSION_ID,
-    LARK_GOAL_CHANNEL_PERMISSION,
-    LARK_MIAODA_HTML_PERMISSION,
-)
-from .cli_resolution import (
-    LarkCliUnavailableError,
-    build_lark_command_runner,
-    resolve_lark_cli,
-)
-from .miaoda_report import deliver_periodic_report_to_miaoda
-from .periodic_report_delivery import deliver_periodic_report_to_goal_channel
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "render_periodic_report_markdown": (
+        "...capabilities.periodic_report.cli",
+        "render_periodic_report_markdown",
+    ),
+    "load_registry": ("...history", "load_registry"),
+    "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
+    "default_extension_state_file": ("..runtime", "default_extension_state_file"),
+    "resolve_extension_activation": ("..runtime", "resolve_extension_activation"),
+    "LARK_EXTENSION_ID": (".", "LARK_EXTENSION_ID"),
+    "LARK_GOAL_CHANNEL_PERMISSION": (".", "LARK_GOAL_CHANNEL_PERMISSION"),
+    "LARK_MIAODA_HTML_PERMISSION": (".", "LARK_MIAODA_HTML_PERMISSION"),
+    "LarkCliUnavailableError": (".cli_resolution", "LarkCliUnavailableError"),
+    "build_lark_command_runner": (".cli_resolution", "build_lark_command_runner"),
+    "resolve_lark_cli": (".cli_resolution", "resolve_lark_cli"),
+    "deliver_periodic_report_to_miaoda": (
+        ".miaoda_report",
+        "deliver_periodic_report_to_miaoda",
+    ),
+    "deliver_periodic_report_to_goal_channel": (
+        ".periodic_report_delivery",
+        "deliver_periodic_report_to_goal_channel",
+    ),
+}
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    value = getattr(import_module(module_name, __package__), attr_name)
+    globals()[name] = value
+    return value
+
+
+def _lazy(name: str) -> Any:
+    return globals()[name] if name in globals() else __getattr__(name)
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -91,8 +114,8 @@ def _resolved_goal_channel_runtime_root(
     runtime_root_arg: str | None,
 ) -> tuple[Path, Path]:
     resolved_registry = registry_path.expanduser().resolve()
-    runtime_root = resolve_runtime_root(
-        load_registry(resolved_registry),
+    runtime_root = _lazy("resolve_runtime_root")(
+        _lazy("load_registry")(resolved_registry),
         runtime_root_arg,
         registry_path=resolved_registry,
     )
@@ -114,13 +137,13 @@ def _goal_channel_payload(
         "execute": bool(args.execute),
     }
     if args.execute:
-        resolution = resolve_lark_cli()
+        resolution = _lazy("resolve_lark_cli")()
         if not resolution.available or not resolution.command:
-            raise LarkCliUnavailableError(
+            raise _lazy("LarkCliUnavailableError")(
                 resolution.error_code or "lark_cli_not_installed"
             )
-        call_args["runner"] = build_lark_command_runner(resolution)
-    return deliver_periodic_report_to_goal_channel(
+        call_args["runner"] = _lazy("build_lark_command_runner")(resolution)
+    return _lazy("deliver_periodic_report_to_goal_channel")(
         _load_json_object(args.request_json),
         **call_args,
     )
@@ -139,14 +162,14 @@ def _miaoda_payload(
         "lark_profile": args.lark_profile,
     }
     if args.execute:
-        resolution = resolve_lark_cli(explicit=args.lark_cli_bin)
+        resolution = _lazy("resolve_lark_cli")(explicit=args.lark_cli_bin)
         if not resolution.available or not resolution.command:
-            raise LarkCliUnavailableError(
+            raise _lazy("LarkCliUnavailableError")(
                 resolution.error_code or "lark_cli_not_installed"
             )
         call_args["cli_bin"] = resolution.command
-        call_args["runner"] = build_lark_command_runner(resolution)
-    return deliver_periodic_report_to_miaoda(
+        call_args["runner"] = _lazy("build_lark_command_runner")(resolution)
+    return _lazy("deliver_periodic_report_to_miaoda")(
         _load_json_object(args.request_json),
         **call_args,
     )
@@ -173,12 +196,12 @@ def handle_lark_periodic_report_command(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
             )
-        required_permission = LARK_GOAL_CHANNEL_PERMISSION
+        required_permission = _lazy("LARK_GOAL_CHANNEL_PERMISSION")
         if not goal_channel_command:
-            required_permission = LARK_MIAODA_HTML_PERMISSION
-        extension_activation = resolve_extension_activation(
-            LARK_EXTENSION_ID,
-            state_file=default_extension_state_file(
+            required_permission = _lazy("LARK_MIAODA_HTML_PERMISSION")
+        extension_activation = _lazy("resolve_extension_activation")(
+            _lazy("LARK_EXTENSION_ID"),
+            state_file=_lazy("default_extension_state_file")(
                 resolved_runtime_root or runtime_root_arg
             ),
             required_permissions=(required_permission,),
@@ -192,7 +215,7 @@ def handle_lark_periodic_report_command(
                 runtime_root=resolved_runtime_root,
                 extension_activation=extension_activation,
             )
-            print_payload(payload, output_format(args), render_periodic_report_markdown)
+            print_payload(payload, output_format(args), _lazy("render_periodic_report_markdown"))
             return 0 if payload.get("ok") else 1
         payload = _miaoda_payload(
             args,
@@ -205,7 +228,7 @@ def handle_lark_periodic_report_command(
             "command": args.periodic_report_command,
             "error": str(exc),
         }
-    print_payload(payload, output_format(args), render_periodic_report_markdown)
+    print_payload(payload, output_format(args), _lazy("render_periodic_report_markdown"))
     return 0 if payload.get("ok") else 1
 
 
