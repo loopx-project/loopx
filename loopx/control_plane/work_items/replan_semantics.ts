@@ -982,6 +982,9 @@ export function projectReplanSemantics(value: unknown): JsonObject {
           rule: "Choose once in agent_vision.periodic_review. Copy both reference IDs from stride_control. " +
             (priorIds.length ? "Use review=true for repeat retention. " : "") +
             "review=false: retain this active Todo with evidence-linked path_delta continue/no_change and omit stride_decision. " +
+            "Even with other plan entries, after continue/no_change on this Todo cite its subsequent progress evidence_ref from " +
+            "decision_followthrough (ordinary_work.evidence or advanced observations) in path_delta.evidence_refs. " +
+            "If uncertain, choose review=true. " +
             "review=true: review now with stride_decision even if retaining the route. Keep all gates and settle this Turn once.",
         } : {
           rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
@@ -1035,8 +1038,15 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       !strings(vision.todo_delta).includes("retain:" + retained))) {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }
+  // Missing provenance is a recoverable review decision, not malformed input.
+  const previous = object(object(context.decision_followthrough).previous_decision);
+  const replay = object(request.stride_review_evidence);
+  const unsupportedRepeat = continueWork && previous.todo_id === retained &&
+    ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
+    (replay.previous_decision_ref !== previous.evidence_ref || replay.continuation_todo_id !== retained ||
+     typeof replay.evidence_ref !== "string" || !strings(path.evidence_refs).includes(replay.evidence_ref));
   const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
-  const missingStride = !continueWork && (freshPath || requiredStrideReview) &&
+  const missingStride = unsupportedRepeat || !continueWork && (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
@@ -1083,6 +1093,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   }
   const satisfying = repeatWithoutReview || inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
+    || unsupportedRepeat
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
   const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
@@ -1109,6 +1120,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       },
     } : {}),
     reason: satisfying.length ? "writeback changes an outcome accepted by this obligation source"
+      : unsupportedRepeat ? "Repeated periodic_review=false requires a subsequent progress evidence_ref for this Todo in path_delta.evidence_refs. Use review=true with stride_decision to reassess without switching tasks."
       : missingStride ? "enabled stride review requires agent_vision.stride_decision with independent axes/reasons and minimum_evidence from the delivered control contract"
       : missingStridePath ? "due stride review requires an evidence-linked Vision path, including a supported terminal stop"
       : staleStride ? "stride decision must reference the admitted replan obligation; reassess against its evidence"
@@ -1122,7 +1134,8 @@ export function projectReplanSemantics(value: unknown): JsonObject {
         : "external progress review does not accept a typed observation already claimed in the obligation window")
       : identityRefused ? "external progress review accepts a new surface, hypothesis or probe family only with evidence ids absent from the evaluated baseline and every claim in the obligation window"
       : "writeback does not satisfy this obligation's typed outcomes",
-    ...(missingStride && !satisfying.length ? {reason_code: "stride_decision_required"}
+    ...(unsupportedRepeat ? {reason_code: "periodic_retention_requires_review"}
+      : missingStride && !satisfying.length ? {reason_code: "stride_decision_required"}
       : missingStridePath && !satisfying.length ? {reason_code: "stride_path_evidence_required"}
       : staleStride && !satisfying.length ? {reason_code: "stride_reference_obligation_mismatch"}
       : reviewMismatch && !satisfying.length ? {reason_code: "stride_review_basis_mismatch"}
