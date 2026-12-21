@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from typing import cast
 
 from ..goals.goal_vision_policy import COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD
+from ..runtime.json_clone import clone_json_value
 from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
@@ -682,5 +682,5 @@ def select_task_orchestration_authority_items(
         return selected
     if fallback_source_items is not None:
         # Preserve the independent mutable display returned by the old call.
-        return deepcopy(fallback_source_items)
+        return clone_json_value(fallback_source_items)
     return select_quota_todo_source_items(canonical_value, project_asset_value)

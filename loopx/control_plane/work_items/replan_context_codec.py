@@ -5,12 +5,12 @@ import hashlib
 import json
 import shlex
 from collections.abc import Iterable, Mapping
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
@@ -60,7 +60,7 @@ class ScopedReplanIndex:
         if snapshot.undecodable_count:
             return None  # A tolerant status cannot supply a strict evidence read.
         entries = tuple(
-            (pos, deepcopy({key: run[key] for key in _REPLAN_RUN_FIELDS if key in run}))
+            (pos, clone_json_value({key: run[key] for key in _REPLAN_RUN_FIELDS if key in run}))
             for pos, run in enumerate(snapshot.records)
             if run.get("agent_id") == agent_id and run.get("goal_id", goal_id) == goal_id
         )
@@ -75,6 +75,29 @@ class ReplanRunHistory(dict[str, Any]):
     def __init__(self, payload: Mapping[str, Any], scoped_index: ScopedReplanIndex) -> None:
         super().__init__(payload)
         self.scoped_index = scoped_index
+
+    def __deepcopy__(self, memo: dict[int, Any]) -> ReplanRunHistory:
+        existing = memo.get(id(self))
+        if existing is not None:
+            return cast(ReplanRunHistory, existing)
+        scoped = self.scoped_index
+        cloned_scoped = memo.get(id(scoped))
+        if cloned_scoped is None:
+            cloned_scoped = ScopedReplanIndex(
+                goal_id=scoped.goal_id,
+                agent_id=scoped.agent_id,
+                index_path=scoped.index_path,
+                revision=scoped.revision,
+                entries=tuple(
+                    (pos, clone_json_value(entry, memo=memo))
+                    for pos, entry in scoped.entries
+                ),
+            )
+            memo[id(scoped)] = cloned_scoped
+        cloned = ReplanRunHistory({}, cloned_scoped)
+        memo[id(self)] = cloned
+        cloned.update(clone_json_mapping(self, memo=memo))
+        return cloned
 
 
 def _current_index(status: Mapping[str, Any], goal_id: str, agent_id: str | None) -> ScopedReplanIndex | None:
