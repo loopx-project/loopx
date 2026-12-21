@@ -367,6 +367,40 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       },
     },
   });
+  // Loss of Goal authority after a governance launch has no failed receipt.
+  // An advisory OAR launch also needs the original observation scope.
+  const prior = makeReplanCheck(hostFailure).review_observation;
+  const unresolved = {journal_status: "in_progress", journal_consistent: true, completed_phases: [],
+    recorded_effects: prior.inspection.recorded_effects,
+    recovery_decision: {action: "blocked", reason: "host_outcome_unknown", resume_from: "host_execute",
+      can_continue: false, reinvoke_host: false}};
+  const {host_failure: _failure, ...facts} = prior;
+  const reviewProof = {...facts, receipt: null, source: "oar", journal_host: "oar", admitted_scope: "read_only_advisory",
+    recovery: unresolved.recovery_decision, inspection: {...prior.inspection, ...unresolved, replay_legal: false}};
+  const hook = {external_writes_performed: false, local_private_state_mutated: true};
+  const interruptedReview = {schema_version: "loopx_turn_execution_v0", ok: false, mode: "run_once",
+    effects_scope: "current_invocation", resume_turn_key: reviewProof.turn_key, error_code: "goal_authority_unavailable",
+    journal_observation: {...unresolved, scope: "original_turn", status: "observed"},
+    effects: {host_invoked: null, state_written: true, quota_spent: null, scheduler_acknowledged: null},
+    turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+      phase: "turn_start", results: [hook]}};
+  const review = (patch: JsonObject, changed: JsonObject = {}, count = 1) =>
+    (controllerRequest({operation: "scheduled_followup", decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id}, obligation: replanObligation, wait_count: count,
+      checks: [{execution: {...interruptedReview, ...changed}, review_observation: {...reviewProof, ...patch}}],
+    }).value as JsonObject).followups;
+  assert.deepEqual(review({}), [{recheck_after_seconds: 60}]);
+  assert.deepEqual(review({}, {}, 2), [{recheck_after_seconds: 120}]);
+  for (const invalid of [{automatic: false}, {admitted_scope: null}, {source: "another"}, {request_instance: "other"},
+    {obligation: "other"}, {delivered: "other"}, {attempt: 2}, {has_result: true}, {has_attempted_effect: true},
+    {settlement_matches: true}, {route: {...reviewProof.route, selected_todo: {todo_id: "task"}}},
+    {inspection: {...reviewProof.inspection, completed_phases: ["host_execute"]}}])
+    assert.deepEqual(review(invalid), [{}]);
+  for (const invalid of [{error_code: "other"}, {resume_turn_key: "wrong"}, {receipt: replanReceipt},
+    {effects: {...interruptedReview.effects, quota_spent: true}}, {turn_start_capability_hook_dispatch: null},
+    {turn_start_capability_hook_dispatch: {...interruptedReview.turn_start_capability_hook_dispatch,
+      results: [{...hook, external_writes_performed: true}]}}]) assert.deepEqual(review({}, invalid), [{}]);
+
   for (const check of [makeReplanCheck(hostFailure, "quota_exhausted"), makeReplanCheck(legacyHostFailure, "quota_exhausted")]) {
     const res = controllerRequest({
       operation: "scheduled_followup",
