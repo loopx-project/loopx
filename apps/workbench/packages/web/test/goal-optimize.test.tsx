@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestRenderer } from 'react-test-renderer';
+import { AuthError } from '../src/api';
 import {
   GoalOptimizeButton,
   GoalOptimizeFillUndo,
@@ -12,6 +13,7 @@ import {
   formatOptimizedGoal,
   useGoalOptimize,
   type GoalOptimizeApi,
+  type GoalOptimizeController,
 } from '../src/components/GoalOptimizeStrip';
 import { t } from '../src/i18n';
 import type { GoalDraftResult } from '../src/loopx/goal-draft';
@@ -312,6 +314,99 @@ test('optimize flow: an AuthError (401, no numeric status) is non-retryable and 
     assert.ok(nodeText(notice).includes(t('goalOptimize.rejected')));
     assert.equal(h.root().findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry'))).length, 0, 'AuthError hides Retry');
   } finally { await act(async () => h.renderer.unmount()); }
+});
+
+test('regression: a REAL AuthError from ../src/api (name stays "Error", no status) is non-retryable and hides Retry', async () => {
+  // The production Api client throws the genuine AuthError class for a 401. It never overrides
+  // `name` (so realErr.name === 'Error') and never assigns `.status`; the strip must classify it
+  // via `instanceof AuthError` instead of relying on the legacy name marker alone.
+  const realAuthError = new AuthError('unauthorized', 'link_expired');
+  assert.equal(realAuthError.name, 'Error', 'the real AuthError keeps the default Error name');
+  assert.equal((realAuthError as { status?: number }).status, undefined, 'the real AuthError carries no numeric status');
+
+  const api: GoalOptimizeApi = { goalDraft: async () => { throw realAuthError; } };
+  let captured!: GoalOptimizeController;
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const [text, setText] = React.useState(request);
+    const ctrl = useGoalOptimize({ api, cwd: null, text, scope: 's1', replaceText: setText, launch: () => {} });
+    captured = ctrl;
+    return (
+      <div>
+        <GoalOptimizeButton controller={ctrl} />
+        {ctrl.phase === 'error' && ctrl.error && (
+          <GoalOptimizeNotice error={ctrl.error} retryable={ctrl.errorRetryable} onRetry={ctrl.retry} onClose={ctrl.dismiss} />
+        )}
+      </div>
+    );
+  }
+  try {
+    await act(async () => { renderer = create(<Harness />); });
+    const btn = renderer.root.findAll(n => n.type === 'button' && n.props.className?.includes('goal-optimize-btn'))[0];
+    await act(async () => { btn.props.onClick(); });
+    await act(async () => { await new Promise(r => setImmediate(r)); });
+    assert.equal(captured.phase, 'error');
+    assert.equal(captured.errorRetryable, false, 'a real AuthError must set errorRetryable=false');
+    const retryButtons = renderer.root.findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry')));
+    assert.equal(retryButtons.length, 0, 'the Retry button is hidden for a real AuthError');
+    const notice = renderer.root.findByProps({ className: 'goal-optimize-notice' });
+    assert.ok(nodeText(notice).includes(t('goalOptimize.rejected')));
+  } finally {
+    await act(async () => renderer.unmount());
+  }
+});
+
+test('regression: triggering tooLong while a fill-undo snapshot is active clears canUndoFill at hook state level', async () => {
+  const api: GoalOptimizeApi = { goalDraft: async () => result };
+  let captured!: GoalOptimizeController;
+  let renderer!: ReactTestRenderer;
+  function Harness() {
+    const [text, setText] = React.useState(request);
+    const ctrl = useGoalOptimize({
+      api, cwd: null, text, scope: 's1',
+      replaceText: setText, launch: () => {},
+    });
+    captured = ctrl;
+    return (
+      <div>
+        <textarea aria-label="box" value={text} onChange={(e) => setText(e.target.value)} />
+        <GoalOptimizeButton controller={ctrl} />
+        {ctrl.phase === 'ready' && ctrl.result && (
+          <GoalOptimizeStrip result={ctrl.result} onAccept={ctrl.accept} onFill={ctrl.fill} onDismiss={ctrl.dismiss} />
+        )}
+        {ctrl.phase === 'error' && ctrl.error && (
+          <GoalOptimizeNotice error={ctrl.error} retryable={ctrl.errorRetryable} onRetry={ctrl.retry} onClose={ctrl.dismiss} />
+        )}
+        {ctrl.fillUndo && <GoalOptimizeFillUndo onUndo={ctrl.undoFill} onDismiss={ctrl.dismissFillUndo} />}
+      </div>
+    );
+  }
+  const optimizeButton = () => renderer.root.findAll(n => n.type === 'button' && n.props.className?.includes('goal-optimize-btn'))[0];
+  try {
+    await act(async () => { renderer = create(<Harness />); });
+    await act(async () => { optimizeButton().props.onClick(); });
+    await act(async () => { await new Promise(r => setImmediate(r)); });
+    assert.equal(captured.phase, 'ready');
+    await act(async () => { captured.fill(); });
+    assert.equal(captured.canUndoFill, true, 'fill activates canUndoFill');
+    assert.ok(renderer.root.findByProps({ className: 'goal-fill-undo' }), 'the undo chip is visible after fill');
+
+    // Replace the draft with an over-long text and run again: the tooLong early return must clear
+    // the fill-undo snapshot instead of leaving the chip stacked under the error notice.
+    const longText = '字'.repeat(OPTIMIZE_MAX_CHARS + 1);
+    await act(async () => { renderer.root.findByType('textarea').props.onChange({ target: { value: longText } }); });
+    assert.equal(captured.canUndoFill, true, 'the snapshot survives typing before the next run');
+    await act(async () => { optimizeButton().props.onClick(); });
+    assert.equal(captured.phase, 'error');
+    assert.equal(captured.canUndoFill, false, 'the tooLong branch clears canUndoFill');
+    assert.equal(captured.fillUndo, null, 'the tooLong branch nulls fillUndo');
+    assert.equal(renderer.root.findAll(n => n.props.className === 'goal-fill-undo').length, 0, 'the undo chip is removed');
+    const notice = renderer.root.findByProps({ className: 'goal-optimize-notice' });
+    assert.ok(nodeText(notice).includes(t('goalOptimize.tooLong')));
+    assert.equal(renderer.root.findAll(n => n.type === 'button' && nodeText(n).includes(t('goalOptimize.retry'))).length, 0, 'tooLong hides Retry');
+  } finally {
+    await act(async () => renderer.unmount());
+  }
 });
 
 test('optimize flow: the fill-undo chip clears on dismiss and on scope/cwd switch', async () => {

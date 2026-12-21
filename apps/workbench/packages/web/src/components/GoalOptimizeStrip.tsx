@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { AuthError } from '../api';
 import { locale, t } from '../i18n';
 import type { GoalDraftInput, GoalDraftResult } from '../loopx/goal-draft';
 
@@ -170,6 +171,9 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
       controllerRef.current?.abort();
       controllerRef.current = null;
       seqRef.current += 1;
+      // The tooLong notice is a new layer too: drop any fill-undo snapshot before returning so the
+      // chip cannot survive alongside the error notice (single-layer invariant at state level).
+      setFillUndo(null);
       setResult(null);
       setErrorRetryable(false);
       setError(t('goalOptimize.tooLong'));
@@ -203,9 +207,10 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
       const status = typeof (caught as { status?: unknown } | null)?.status === 'number'
         ? (caught as { status: number }).status
         : 0;
-      // AuthError (a 401) carries no `.status`, so the numeric range check alone would wrongly
-      // offer Retry for a credential failure that retrying cannot fix.
-      const authError = caught instanceof Error && caught.name === 'AuthError';
+      // AuthError (a 401) carries no `.status` and the real class never overrides `name` (so it is
+      // still `'Error'`); instanceof against the real class is authoritative, with a name fallback
+      // for test doubles / duplicated module copies.
+      const authError = caught instanceof AuthError || (caught instanceof Error && caught.name === 'AuthError');
       // 4xx is deterministic: retrying cannot help (oversized text, validation, permission).
       const retryable = !authError && !(status >= 400 && status < 500);
       setErrorRetryable(retryable);
