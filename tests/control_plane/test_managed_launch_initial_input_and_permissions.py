@@ -373,6 +373,14 @@ def test_http_managed_codex_session_uses_guarded_permission_and_delivers_initial
         goal_instance_id = ids["goal_instance_id"]
         todo_id = ids["todo_ids"][0]
 
+        # Use a narrow coordination scope for writable Loops and broad paths
+        # for read-only. Neither may override the session at launch or resume.
+        fixture = json.loads(registry.read_text())
+        goal = next(item for item in fixture["goals"] if item["id"] == goal_id)
+        goal["coordination"].pop("checkpointed_boundary_authority", None)
+        goal["coordination"]["write_scope"] = ["**"] if permission_mode == "read_only" else ["docs/**"]
+        registry.write_text(json.dumps(fixture))
+
         # Creation cannot bypass the dedicated owner permission route.
         for invalid in ({"permission_mode": "unrestricted_explicit", "managed_agent_id": "codex"},
                         {"initial_input": {"text": "Missing managed member"}}):
@@ -483,6 +491,7 @@ def test_http_managed_codex_session_uses_guarded_permission_and_delivers_initial
         turn_starts_after = [r for r in requests_after if r.get("method") == "turn/start"]
         assert len(turn_starts_after) == 2
         params2 = turn_starts_after[1]["params"]
+        assert params2["sandboxPolicy"]["type"] == expected_sandbox_type
         text_items2 = [i["text"] for i in params2["input"] if i.get("type") == "text"]
         image_items2 = [i for i in params2["input"] if i.get("type") == "image"]
         assert not any(f"CODEX_{permission_mode}_TAIL" in t for t in text_items2)

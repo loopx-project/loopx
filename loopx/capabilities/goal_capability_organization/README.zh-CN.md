@@ -47,7 +47,23 @@ loopx agent-context --goal-id example --agent-id coordinator --phase before_plan
 换掉或省略原任务 ID，原任务的反馈就会标为过期。该参数仅用于 `before_plan`，
 由调用方提供。读取不核实归属、不认领任务，也不会自动取回历史反馈。
 
-优先建议检查适用且已启用的直接能力。否则，试用提议要求明确适用性、关闭状态、
+先看 `capability show <id>` 给出的配置 ID。例如，`explore` 对应 `explore_harness`。
+需要查找时，用 `loopx capability inspect --goal-id example --setting` 列出 ID，
+再在命令末尾加上准确的配置 ID。如果单项配置能完整描述候选所依赖的配置，
+就用该项的 `effective_configuration.effective_revision` 作为 `configuration_ref`。
+无关改动也可能改变 `goal_configuration_revision`，而切换模式后目录条目可能照旧。
+其他情况向原配置负责人查询引用。未知时保留缺项，另行核实具体操作是否可用。
+例如，Explore 的 evidence 模式允许读取证据图，分支规划仍然关闭。
+
+只有核实当前步骤所需的输入后，才把候选标为 `applicable`。例如，比较依赖原始版本时，
+应先取得并核实该版本。核实失败时，暂时略过比较或将它标为不适用，独立工作可继续。
+
+适用且已启用的能力与配置组合优先于试用。同一组合重复出现时，建议不变。
+若有多个不同组合，顾问返回 `continue_current_work` 和原因
+`multiple_direct_capabilities`，由调用者判断先后，不按列表顺序挑选，也不提议试用。
+独立操作可直接按原负责方的规则执行。
+
+没有适用且已启用的组合时，才考虑试用。试用提议要求明确适用性、关闭状态、
 配置 owner 引用、效果基线与回滚引用。缺失／未知或试用预算为零时继续当前工作；
 未给候选时可在预算内进行有界发现。引用和调用者观察**不认证执行授权**；行动前
 仍读回原 owner。

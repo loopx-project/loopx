@@ -10,6 +10,11 @@ from typing import Any, Protocol, cast
 
 from ...control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
 from ...control_plane.quota.effective_action import EffectiveAction
+from ...control_plane.turn_driver.decision_capture import (
+    MAX_HOST_RESULT_CORRECTIONS,
+    RESULT_KIND_GUIDANCE,
+    InvalidCorrectionFormat,
+)
 from ...file_lock import exclusive_file_lock
 from .steward_turn_common import (
     StewardTurnHostProtocol,
@@ -154,6 +159,15 @@ def _resolve_turn_selection_recovery(
     return original, selection_recovery
 
 
+def _allows_contract_correction(
+    candidate: Mapping[str, object] | None, *, expected_turn_key: str, allow_completion: bool,
+) -> bool:
+    if candidate is None or candidate.get("turn_key", expected_turn_key) != expected_turn_key:
+        return False
+    kind = candidate.get("result_kind")
+    return allow_completion or not (isinstance(kind, str) and kind.strip() == "validated_completion")
+
+
 def _finalize_candidate_and_build_result(
     host: StewardTurnHostProtocol,
     *,
@@ -172,12 +186,18 @@ def _finalize_candidate_and_build_result(
     current_fn: Callable[[dict[str, object] | None], None],
     normalize_advancement: Callable[[Mapping[str, object]], dict[str, object]],
     normalize_report: Callable[[Mapping[str, object]], dict[str, object]],
-) -> dict[str, object]:
+) -> tuple[dict[str, object], bool]:
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...control_plane.turn_driver.host_candidate import build_result, parse_model_json
     from .antigravity_adapter import AntigravityAdapter
 
     candidate = parse_model_json(str(response.get("message") or ""))
+    # build_result supplies the request key and may normalize a forbidden kind to wait.
+    # Neither transformation may authorize an extra model call.
+    may_correct = _allows_contract_correction(
+        candidate, expected_turn_key=str(native_request.get("turn_key") or ""),
+        allow_completion=not governance_work and managed_turn_active and request.get("validation_command") is not None,
+    )
     kernel_candidate = as_dict(candidate) if isinstance(candidate, Mapping) else None
     if kernel_candidate is not None and actor.get("schema_version") == "loopx_managed_session_actor_v0":
         kernel_candidate.pop("inbox_actions", None)
@@ -249,7 +269,7 @@ def _finalize_candidate_and_build_result(
         host_name=host_name,
         allow_completion=bool((report_work or managed_turn_active or steward_advancement) and not governance_work),
     )
-    return as_dict(built)
+    return as_dict(built), may_correct
 
 
 def _remediation_raw_reply_matches_turn(
@@ -265,16 +285,17 @@ def _remediation_raw_reply_matches_turn(
 
     raw_candidate = parse_model_json(raw_message)
     if raw_candidate is None:
+        raise InvalidCorrectionFormat("The last correction was not a JSON object.")
+    if not _allows_contract_correction(
+        raw_candidate, expected_turn_key=expected_turn_key, allow_completion=allow_completion,
+    ):
         return None
-    if "turn_key" in raw_candidate and raw_candidate.get("turn_key") != expected_turn_key:
-        return None
-    accepted_kinds = ACCEPTED_RESULT_KINDS | ({"validated_completion"} if allow_completion else set())
     raw_kind = raw_candidate.get("result_kind")
-    if not isinstance(raw_kind, str):
-        return None
-    normalized_kind = raw_kind.strip()
-    if normalized_kind not in accepted_kinds:
-        return None
+    normalized_kind = raw_kind.strip() if isinstance(raw_kind, str) else ""
+    if normalized_kind == "validated_completion":
+        return normalized_kind
+    if normalized_kind not in ACCEPTED_RESULT_KINDS:
+        raise InvalidCorrectionFormat(RESULT_KIND_GUIDANCE)
     return normalized_kind
 
 
@@ -337,6 +358,7 @@ def execute_steward_turn(
     actor = as_mapping(admitted["actor"])
     local_session = actor.get("schema_version") == "loopx_managed_session_actor_v0"
     report_work = request.get("work_kind") == "report"
+    review_page = request.get("material_review_page_ref")
     managed_native = local_session and request.get("work_kind") == "native_turn"
     steward_advancement = not local_session and not report_work
     managed_turn = ManagedSessionTurn(host.controller) if local_session and not report_work else None
@@ -457,8 +479,8 @@ def execute_steward_turn(
         on_usage: Callable[[Mapping[str, object]], None],
     ) -> str:
         """One observation on the accepted native session, before any task lease exists."""
-        if intake:
-            raise ValueError("a retained intake cannot select an advancement task")
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot select an advancement task")
         if not original_thread:
             raise ValueError("Selection requires the original managed thread")
         current(None)
@@ -516,8 +538,8 @@ def execute_steward_turn(
                     or preparation.get("state") != "ready" or preparation.get("handoff_mode") != "hard_lease"
                     or decision.get("normal_delivery_allowed") is not True or preparation.get("delivery_allowed") is not True):
                 return None
-        if intake:
-            raise ValueError("a retained intake cannot acquire a task lease")
+        if intake or review_page is not None:
+            raise ValueError("inbox review or retained intake cannot acquire a task lease")
         todo_id = str(preparation["todo_id"])
         if (
             decision.get("goal_id") != actor["goal_id"]
@@ -562,6 +584,13 @@ def execute_steward_turn(
             and authority.get("effective_action") == EffectiveAction.OPERATOR_INBOX_MATERIAL_REVIEW_DUE.value
             and as_mapping(authority.get("_work_identity")).get("todo_id") == ""
         )
+        if review_page is not None or dispatch_work_lane:
+            from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
+
+            # The idle observation binds the page. Only the fresh work contract can authorize it.
+            active_page, limit = operator_inbox_material_review_lane_fields(authority)
+            if not dispatch_work_lane or not active_page or active_page != review_page:
+                raise ValueError("the original idle inbox review changed before launch")
         dispatch_governance = governance_work or bool(
             managed_native
             and not dispatch_work_lane
@@ -642,7 +671,6 @@ def execute_steward_turn(
                 "authority": authority,
                 "validation": validation_basis["plan"],
                 "task_lease": managed_lease,
-                "goal_workspace_path": admitted["goal_workspace_path"],
                 **({"creation_read_only": True} if admitted.get("creation_read_only") is True else {}),
                 **({"registered_watch": request["registered_watch"]} if "registered_watch" in request else {}),
             }
@@ -712,7 +740,7 @@ def execute_steward_turn(
                 native_session=original_thread, session_id=session_id,
                 identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
-                epoch=adapter.context_generation,
+                epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
                 prune_root=maybe_prune_for_capture_location,
             )
             if compare:
@@ -721,7 +749,6 @@ def execute_steward_turn(
                 # A proven no-start may still have staged a file the receiver never saw.
                 fresh_inbox = intake and client.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
                 prepare_inbox = partial(managed_session_inbox_delivery, **delivery_scope,
-                                        goal_instance_id=actor.get("goal_instance_id"),
                                         progressive_enabled=progressive, delta_enabled=compare and not fresh_inbox)
         prompt = build_steward_turn_prompt(
             host,
@@ -763,17 +790,17 @@ def execute_steward_turn(
             MATERIAL_REVIEW_WORK_LANE_REMINDER,
             undeclared_task_prompt_suffix,
         )
-        from ...control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
 
         if dispatch_work_lane:
-            page_ref, limit = operator_inbox_material_review_lane_fields(authority)
             captured_material_page_state.clear()
             captured_material_page_state.update(
                 capture_material_review_work_lane(
                     registry_path=registry_path, goal_id=str(actor["goal_id"]),
-                    agent_id=str(actor["agent_id"]), page_ref=page_ref, limit=limit,
+                    agent_id=str(actor["agent_id"]), page_ref=active_page, limit=limit,
                 )
             )
+            if captured_material_page_state.get("error"):
+                raise ValueError("the original idle inbox page is unavailable before launch")
             prompt += MATERIAL_REVIEW_WORK_LANE_REMINDER + str(captured_material_page_state.get("recovery_note") or "")
         prompt += undeclared_task_prompt_suffix(
             observation_only=observation_only, write_authorized=write_authorized_undeclared,
@@ -782,20 +809,16 @@ def execute_steward_turn(
         network_task = full_task
         if full_task:
             prompt += ("\nThe local owner selected Full Access for this managed Codex Task. "
-                       "The sandbox permits network and files outside the workspace. Respect the admitted Task, "
-                       "Goal scope, publication, approval and stop conditions.")
+                       "The sandbox permits network and files outside the workspace.")
         if (managed_policy and managed_policy.get("type") == "workspaceWrite"
                 and managed_policy.get("writableRoots") == [str(admitted["workspace_path"])]):
             # Project the admitted policy, never infer write access from paths in the prompt.
-            prompt += ("\nThe current Todo lease and effective Goal scope permit ordinary in-scope edits "
-                       "in this delivery checkout. Use project-relative paths here. The project grant "
-                       "maps to this checkout, including when the registered project is elsewhere. "
-                       "Checkpointed paths supplement the configured scope. For tests that need TMPDIR, "
-                       "use a private temporary directory here and clean it up. Other approval, publication, "
-                       "production and stop conditions remain in force.")
+            prompt += ("\nThis Loop permits edits in the delivery checkout. "
+                       "Use project-relative paths. For tests that need TMPDIR, "
+                       "use a private temporary directory here and clean it up.")
             network_task = managed_policy.get("networkAccess") is True
             prompt += ("\nThis Turn's Codex workspace policy requests networkAccess=true. Check actual "
-                       "connectivity and credentials separately. Publication still requires authorization."
+                       "connectivity and credentials separately."
                        if network_task else "\nThis Turn's Codex workspace policy sets networkAccess=false.")
         if steward_advancement and not dispatch_governance:
             selected_todo_id = as_mapping(authority.get("_work_identity")).get("todo_id") or request.get("todo_id")
@@ -826,8 +849,10 @@ def execute_steward_turn(
                         else exclusive_file_lock(host.bindings.path, operation="native_steward_launch")
                     )
                     current(observed)
-                    if full_task and (host.store.load_session(session_id) or {}).get("managed_permission_mode") != "unrestricted_explicit":
-                        raise ValueError("managed Codex permission changed before launch")
+                    if managed_todo_execution and "session_permission_mode" in policy_params:
+                        fresh = host.store.load_session(session_id)
+                        if not fresh or fresh.get("managed_permission_mode", "workspace_write") != policy_params["session_permission_mode"]:
+                            raise ValueError("managed Codex permission changed before launch")
                     if (observation_only or write_authorized_undeclared) and managed_turn:
                         managed_turn.recheck_observation(dict(request))
                 except FirstPartyHostRuntimeRejected as exc:
@@ -910,7 +935,7 @@ def execute_steward_turn(
         current(None, allow_settled_self_release=not report_work)
         if (observation_only or write_authorized_undeclared) and managed_turn:
             managed_turn.recheck_observation(dict(request))
-        built = _finalize_candidate_and_build_result(
+        built, may_correct = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,
             response=response,
@@ -948,10 +973,12 @@ def execute_steward_turn(
             and not report_work
             and not observation_only
             and not (receiver is not None and receiver.has_offers)
+            and may_correct
         ):
             last_run_remediation_state.update(
                 {
-                    "remediated": False,
+                    "remaining": MAX_HOST_RESULT_CORRECTIONS,
+                    "turn_key": built["turn_key"],
                     "authority": authority,
                     "dispatch_governance": dispatch_governance,
                     "write_authorized_undeclared": write_authorized_undeclared,
@@ -990,9 +1017,10 @@ def execute_steward_turn(
         nonlocal managed_answer
         if not isinstance(adapter, CodexAppServerAdapter) or not last_run_remediation_state:
             return None
-        if last_run_remediation_state.get("remediated") is True:
+        remaining = cast(int, last_run_remediation_state["remaining"])
+        if remaining <= 0 or native_request.get("turn_key") != last_run_remediation_state["turn_key"]:
             return None
-        last_run_remediation_state["remediated"] = True
+        last_run_remediation_state["remaining"] = remaining - 1
         authority = as_mapping(last_run_remediation_state.get("authority"))
         dispatch_governance = bool(last_run_remediation_state.get("dispatch_governance"))
         write_authorized_undeclared = bool(last_run_remediation_state.get("write_authorized_undeclared"))
@@ -1053,7 +1081,7 @@ def execute_steward_turn(
         )
         if raw_kind is None:
             return None
-        built = _finalize_candidate_and_build_result(
+        built, _ = _finalize_candidate_and_build_result(
             host,
             native_request=native_request,
             response=response,
@@ -1148,11 +1176,6 @@ def execute_steward_turn(
                 managed_lease_request = dict(request)
                 managed_lease = managed_leases.enter_context(host._task_execution_lease(request, turn_id))
 
-        dispatch_material_review = bool(
-            managed_native
-            and request.get("todo_id") is None
-            and str(request.get("turn_instance_id") or "").startswith("managed-session.material-review.")
-        )
         managed_inbox_urgency_projector: Callable[..., dict[str, object]] | None = None
         scheduled_work = request.get("work_kind") == "scheduled_task"
         if managed_native or report_work or scheduled_work:
@@ -1169,7 +1192,7 @@ def execute_steward_turn(
                 managed_inbox_urgency_projector = build_lark_operator_inbox_urgency_projector(
                     runtime_root_arg=runtime_root,
                     allowed_reply_routes=(),
-                    defer_material_review_preemption=not dispatch_material_review,
+                    defer_material_review_preemption=review_page is None,
                 )
 
         def invoke_turn(turn_args: object, *, primary: bool = False) -> dict[str, object]:
@@ -1263,7 +1286,7 @@ def execute_steward_turn(
         elif managed_turn is not None:
             task_validator = managed_turn.validator(
                 dict(request), turn_id=turn_id,
-                captured_material_page_state=captured_material_page_state if dispatch_material_review else None,
+                captured_material_page_state=captured_material_page_state if review_page is not None else None,
             )
             completion_lease_resolver = managed_completion_lease_proof
         elif steward_advancement:

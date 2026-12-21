@@ -1392,7 +1392,7 @@ def test_ready_opening_keeps_controls_readable_with_a_large_write_scope(
     assert opening["/heartbeat_receipt/turn_instance_id"] == "wide-ready"
     assert opening["/selected_todo/todo_id"] == TODO_ID
     assert opening["/interaction_contract/cli_channel/execution_preparation/state"] == "ready"
-    assert opening["/goal_boundary/requires_parent_approval"] == ["publish"]
+    assert "/goal_boundary/requires_parent_approval" not in opening
     assert opening["/goal_boundary/stop_condition"] == source["goal_boundary"]["stop_condition"]
     required_reads = "/interaction_contract/agent_channel/required_reads"
     assert opening[required_reads] == source["interaction_contract"]["agent_channel"]["required_reads"]

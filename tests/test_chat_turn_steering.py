@@ -417,6 +417,43 @@ def test_steering_updates_the_existing_task_without_replaying_start_prompt(
     assert len([row for row in store.messages(session_id) if row["role"] == "agent"]) == 1
 
 
+def test_http_insert_waits_outside_ingress_until_native_start(conversation, monkeypatch, tmp_path):
+    store, runtime, sid, _, post = conversation
+    started, release = threading.Event(), threading.Event()
+    update = store.update_turn
+
+    def delay_binding(session_id, turn_id, **fields):
+        if fields.get("upstream_turn_id") and not started.is_set():
+            started.set()
+            assert release.wait(12)
+        return update(session_id, turn_id, **fields)
+
+    monkeypatch.setattr(store, "update_turn", delay_binding)
+    turn, _ = runtime.submit_turn(session_id=sid, client_turn_id="preparing", message="wait for steer",
+                                  work_dir=tmp_path, objective="Inspect a bounded task.")
+    tid = turn["turn_id"]
+    assert started.wait(5)
+    for timeout, disconnected in [(0, False), (10, True)]:
+        with pytest.raises(RuntimeError, match="live_steering_turn_not_started"):
+            runtime.wait_for_web_steering_start(sid, tid, "adjust-one", disconnected=lambda: disconnected,
+                                                timeout_sec=timeout)
+        assert store.steering_receipt(sid, "adjust-one") is None
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        response = pool.submit(post, tid)
+        try:
+            # The old path durably failed after five seconds, before turn/started.
+            with pytest.raises(TimeoutError):
+                response.result(timeout=5.3)
+            assert store.steering_receipt(sid, "adjust-one") is None
+        finally:
+            release.set()
+        status, receipt = response.result(timeout=4)
+    assert status == 200 and receipt["turn_id"] == tid and receipt["created"]
+    assert runtime.wait_for_turn(session_id=sid, turn_id=tid, timeout_sec=5)["response"]["message"] == "Steered response."
+    assert post(tid)[1]["created"] is False
+    assert sum(row["text"] == "Check the dependency first." for row in store.messages(sid)) == 1
+
+
 def test_http_steering_deduplicates_and_never_retargets(conversation):
     store, runtime, session_id, start, post = conversation
     first = start("first")
@@ -432,6 +469,11 @@ def test_http_steering_deduplicates_and_never_retargets(conversation):
     status, receipt = post(first)
     assert status == 200 and receipt["created"] is False
     assert receipt["turn_id"] == first and receipt["status"] == "delivered"
+    message_id = receipt["message_id"]
+    assert all(row["message_id"] == message_id for status, row in replies if status == 200)
+    assert [row["turn_id"] for row in store.messages(session_id) if row.get("message_id") == message_id] == [first]
+    assert [event["payload"]["message_id"] for event in store.events_after(session_id, first, None)
+            if event["kind"] == "turn.steered"] == [message_id]
     assert post(second)[0] == 400, "an operation id cannot move to a different turn"
     assert post(first, identity="late-adjustment")[0] == 409
     assert post(first, text="Changed request")[0] == 400

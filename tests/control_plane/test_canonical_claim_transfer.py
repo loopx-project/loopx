@@ -57,7 +57,8 @@ def _invoke_in_process(cli_args: list[str], cwd: Path) -> subprocess.CompletedPr
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provider):
+@pytest.mark.parametrize("reviewed", [False, True])
+def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provider, reviewed):
     runtime, state, registry = tmp_path / "runtime", tmp_path / "state.md", tmp_path / "registry.json"
     goal, target = "claim-transfer", "todo_transfer"
     state.write_text("# Synthetic handover\n\nNarrative survives projection.\n\n## Agent Todo\n")
@@ -108,11 +109,37 @@ def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provi
     # The old lease-only command keeps its exact authority boundary.
     old = cli(["task-lease", "transfer"], *transfer, expected_exit=1)
     assert old["error_code"] == "owner_conflicts_with_claim"
+    handover = [*transfer, "--transfer-claim"]
+    if reviewed:
+        def inspect_revision():
+            return cli(["handoff", "inspect"], "--agent-id", "agent-a", "--session-id", "send",
+                       "--workspace", str(tmp_path))["provider_revision"]
+
+        before = inspect_revision()
+        repair = cli(["task-lease", "transfer"], *transfer, "--expected-revision", before, expected_exit=1)
+        assert repair["recovery"]["requires_flags"] == ["--transfer-claim"]
+        assert before in " ".join(repair["recovery"]["cli_args"])
+        assert cli(["task-lease", "inspect"], "--expected-revision", before, expected_exit=1)["recovery"][
+            "remove_flags"] == ["--expected-revision"]
+        for blank in ("", "   "):
+            assert not cli(["task-lease", "transfer"], *handover, "--expected-revision", blank, expected_exit=1)["ok"]
+        assert cli(["todo", "update"], "--agent-id", "agent-a", "--note", "New evidence",
+                   "--task-lease-idempotency-key", "source-a", "--task-lease-expected-version", "1")["ok"]
+        current_revision = inspect_revision()
+        assert current_revision != before
+        stale = cli(["task-lease", "transfer"], *handover, "--expected-revision", before, expected_exit=1)
+        assert stale["error_code"] == "provider_revision_mismatch"
+        assert stale["source_authority"] == provider + "_v0" and not stale["legacy_fallback_used"]
+        assert "handoff_mode" not in stale
+        assert inspect_revision() == current_revision
+        assert cli(["task-lease", "inspect"])["lease"] == acquired["lease"]
+        assert cli(["todo", "list"])["todo"]["claimed_by"] == "agent-a"
+        handover.extend(["--expected-revision", current_revision])
     # Make only the display unavailable, after canonical authority exists.
     original_text = state.read_text()
     state.unlink()
     state.mkdir()
-    result = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    result = cli(["task-lease", "transfer"], *handover)
     assert result["ok"] and result["transferred"] and result["transfer_claim"]
     assert result["claimed_by"] == "agent-b" and result["todo_changed"]
     assert result["lease"]["version"] == result["lease"]["lease_epoch"] == 2
@@ -122,8 +149,14 @@ def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provi
     assert cli(["todo", "list"])["todo"]["claimed_by"] == "agent-b"
     state.rmdir()
     state.write_text(original_text)
-    replay = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    replay = cli(["task-lease", "transfer"], *handover)
     assert replay["status"] == "replayed"
+    if reviewed:
+        assert cli(["todo", "list"])["todo"]["note"] == "New evidence"
+        for pin in ([], ["--expected-revision", before]):
+            mismatch = cli(["task-lease", "transfer"], *transfer, "--transfer-claim", *pin, expected_exit=1)
+            assert mismatch["error_code"] == "coordination_operation_identity_mismatch"
+            assert "handoff_mode" not in mismatch
     assert replay["original_receipt"] == result["original_receipt"]
     assert replay["provider_revision"] == result["provider_revision"]
     assert replay["projection_delivery"] in {"delivered", "current"}
@@ -145,7 +178,7 @@ def test_public_claim_transfer_recipient_and_projection_recovery(tmp_path, provi
     assert current["todo"]["status"] == "done"
     current_lease = cli(["task-lease", "inspect"], via_subprocess=True)
     assert current_lease["lease"]["status"] == "released" and not current_lease["active"]
-    historical = cli(["task-lease", "transfer"], *transfer, "--transfer-claim")
+    historical = cli(["task-lease", "transfer"], *handover)
     assert historical["original_receipt"] == result["original_receipt"]
     assert historical["lease"]["status"] == "active"
     assert cli(["todo", "list"])["todo"]["status"] == "done"

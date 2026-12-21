@@ -20,10 +20,9 @@ from ...control_plane.runtime.runtime_projection_route import (
     resolve_goal_source_runtime_route,
 )
 from ..ts_runtime import TsExtensionInvocationError, invoke_ts_module_export
-from .outbound import LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError
+from .outbound import LarkOutboundTextError
 
 _TS_BOT_SCOPES = "packages/loopx-lark/src/bot-scopes.ts"
-_TS_MARKDOWN_POST = "packages/loopx-lark/src/markdown-post.ts"
 _TS_CARD_TEMPLATES = "packages/loopx-lark/src/card-templates.ts"
 _TS_GOAL_CHANNEL = "packages/loopx-lark/src/goal-channel-contract.ts"
 _TS_EXPLORE = "packages/loopx-lark/src/explore-projection.ts"
@@ -85,55 +84,6 @@ def goal_channel_delivery_route(
 
 def goal_channel_binding_digest(binding: Mapping[str, Any]) -> str:
     return cast(str, _rpc(_TS_GOAL_CHANNEL, "goalChannelContractRpcDispatch", {"op": "binding_digest", "binding": dict(binding)}))
-
-
-# --- markdown-post.ts ---
-def normalize_lark_markdown_emphasis(text: str) -> str:
-    return cast(str, _rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {"op": "normalize_emphasis", "text": text}))
-
-
-def lark_markdown_post_content(text: str, *, image_keys: tuple[str, ...] = ()) -> str:
-    return cast(str, _rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {"op": "post_content", "text": text, "imageKeys": list(image_keys)}))
-
-
-def lark_markdown_preview_matches(
-    *, text: str, payload: Mapping[str, Any], attachment_keys: tuple[str, ...] = (), image_keys: tuple[str, ...] = ()
-) -> bool:
-    return bool(_rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {
-        "op": "preview_matches", "text": text, "payload": dict(payload),
-        "attachmentKeys": list(attachment_keys), "imageKeys": list(image_keys),
-    }))
-
-
-def lark_markdown_readback_attachment_keys(
-    *, text: str, message: Mapping[str, Any], attachment_keys: tuple[str, ...] = (),
-    attachment_names: tuple[str, ...] = (), image_keys: tuple[str, ...] = (),
-) -> tuple[str, ...] | None:
-    res = _rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {
-        "op": "readback_attachment_keys", "text": text, "message": dict(message),
-        "attachmentKeys": list(attachment_keys), "attachmentNames": list(attachment_names), "imageKeys": list(image_keys),
-    })
-    return tuple(res) if isinstance(res, list) else None
-
-
-def lark_markdown_readback_matches(
-    *, text: str, message: Mapping[str, Any], attachment_keys: tuple[str, ...] = (),
-    attachment_names: tuple[str, ...] = (), image_keys: tuple[str, ...] = (),
-) -> bool:
-    return bool(_rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {
-        "op": "readback_matches", "text": text, "message": dict(message),
-        "attachmentKeys": list(attachment_keys), "attachmentNames": list(attachment_names), "imageKeys": list(image_keys),
-    }))
-
-
-def post_request_bytes(text: str, template: Mapping[str, Any]) -> int:
-    return int(_rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {"op": "post_request_bytes", "text": text, "template": dict(template)}))
-
-
-def split_lark_markdown_posts(text: str, template: Mapping[str, Any]) -> list[str]:
-    return cast(list[str], _rpc(_TS_MARKDOWN_POST, "markdownPostRpcDispatch", {
-        "op": "split_posts", "text": text, "template": dict(template), "maxBytes": LARK_POST_REQUEST_MAX_BYTES,
-    }))
 
 
 # --- card-templates.ts (reply cards, preset templates, triage cards, team plan) ---

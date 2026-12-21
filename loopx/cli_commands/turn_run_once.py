@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import argparse
-from functools import cache, partial
+from functools import partial
 import sys as _sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -13,7 +13,6 @@ from ..capabilities.explore.composition_frontier import (
 )
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
-from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
 )
@@ -30,12 +29,8 @@ from ..control_plane.quota.live_decision import (
     build_live_quota_should_run_decision as build_live_quota_should_run_decision,
 )
 from ..control_plane.quota.settlement import (
-    SettlementIdentity,
     SettlementStepKind,
     read_heartbeat_settlement,
-)
-from ..control_plane.quota.settlement_workspace_causality import (
-    build_delivery_workspace_causality,
 )
 from ..control_plane.quota.spend_sources import (
     quota_spend_source_for_execution_context as quota_spend_source_for_execution_context,
@@ -67,6 +62,7 @@ from .turn_decision import (
     current_turn_host_launch_decision,
 )
 from .turn_settlement_probes import (
+    resolve_turn_settlement_identity,
     EXACT_SETTLEMENT_READBACK_NOT_FOUND as EXACT_SETTLEMENT_READBACK_NOT_FOUND,
     append_turn_settlement_event,
     build_turn_settlement_resolvers,
@@ -85,6 +81,7 @@ from .turn_todo_writeback import (
     write_turn_validated_completion,
 )
 from .turn_run_once_host_wiring import (
+    bind_turn_completion_workspace,
     build_turn_run_once_exception_payload,
     build_turn_settlement_callbacks,
     finalize_turn_run_once_result,
@@ -291,40 +288,9 @@ def execute_turn_run_once(
             if isinstance(payload.get("transaction"), Mapping)
             else {}
         )
-        settlement_plan = (
-            transaction.get("settlement_plan")
-            if isinstance(transaction.get("settlement_plan"), Mapping)
-            else {}
+        settlement_identity = resolve_turn_settlement_identity(
+            transaction, goal_id=args.goal_id, agent_id=args.agent_id, selected_todo=selected_todo,
         )
-        raw_identity = (
-            settlement_plan.get("identity")
-            if isinstance(settlement_plan.get("identity"), Mapping)
-            else {}
-        )
-        settlement_identity = SettlementIdentity(
-            goal_id=str(raw_identity.get("goal_id") or args.goal_id),
-            agent_id=str(raw_identity.get("agent_id") or args.agent_id),
-            todo_id=str(
-                raw_identity.get("todo_id") or selected_todo.get("todo_id") or ""
-            ),
-            turn_instance_id=str(
-                raw_identity.get("turn_instance_id")
-                or transaction.get("turn_instance_id")
-                or transaction.get("turn_key")
-                or ""
-            ),
-            replan_obligation_id=(raw_identity.get("replan_obligation_id")
-                                  if isinstance(raw_identity, Mapping) else None),
-            request_subject=raw_identity.get("request_subject"),
-            work_lane_obligation_id=(raw_identity.get("work_lane_obligation_id")
-                                     if isinstance(raw_identity, Mapping) else None),
-        )
-        persisted_effect_id = str(raw_identity.get("effect_id") or "")
-        if (
-            persisted_effect_id
-            and persisted_effect_id != settlement_identity.effect_id
-        ):
-            raise ValueError("Turn settlement identity effect_id is inconsistent")
         replan_guard_scoped = execution_context["replan_guard_scoped"]
         replan_obligation_id = (
             replan_obligation_id_from_packet(
@@ -347,55 +313,13 @@ def execute_turn_run_once(
             runtime_root=runtime_root, settlement_identity=settlement_identity,
         )
 
-        writeback_contract = execution_context["writeback"]
-        selected_todo_workspace_causality = (
-            build_delivery_workspace_causality(
-                selected_todo,
-                source="selected_todo_contract",
-            )
-            if isinstance(selected_todo, Mapping) and selected_todo.get("todo_id")
-            else None
+        workspace = bind_turn_completion_workspace(
+            project=project, registry_path=registry_path, goal_id=args.goal_id,
+            selected_todo=selected_todo, writeback=execution_context["writeback"],
+            settlement_identity=settlement_identity,
+            native_validation=native_host_runner is not None and task_validator is not None,
         )
-        delivery_workspace_path = (
-            project
-            if isinstance(
-                writeback_contract.get("delivery_workspace_causality"), dict
-            )
-            and not (settlement_identity.replan_obligation_id and not selected_todo)
-            and (
-                selected_todo_workspace_causality is None
-                or selected_todo_workspace_causality.get("requirement") != "not_required"
-            )
-            else None
-        )
-        # A non-delivery task has no repository spend requirement. Its
-        # declared completion check still belongs to the native checkout.
-        validation_only = (
-            native_host_runner is not None and task_validator is not None
-            and selected_todo_workspace_causality is not None
-            and selected_todo_workspace_causality.get("requirement") == "not_required"
-        )
-
-        @cache
-        def completion_workspace() -> dict[str, Any] | None:
-            # Admission guards the checkout before dispatch. The revision to
-            # validate is the one the host *delivered*, including its commits.
-            if validation_only:
-                from ..control_plane.todos.completion_validation import native_validation_checkout
-
-                return native_validation_checkout(registry_path, args.goal_id, project)
-            if delivery_workspace_path is None:
-                return None
-            snapshot = capture_delivery_workspace(
-                delivery_workspace_path,
-                peer_independent_worktree_required=bool(selected_todo.get("task_repository")),
-                repository_source="turn.delivery_workspace",
-            )
-            if selected_todo.get("task_repository") and not snapshot:
-                raise ValueError("the selected delivery workspace could not be verified")
-            return snapshot
-
-        if (delivery_workspace_path is not None or validation_only) and task_validator is not None:
+        if workspace.validation_path is not None and task_validator is not None:
             validate_delivery = task_validator
 
             def validate_delivered_revision(
@@ -404,7 +328,7 @@ def execute_turn_run_once(
                 if result.get("result_kind") == LoopXTurnResultKind.VALIDATED_COMPLETION.value:
                     # Freeze before running any independent command. Completion
                     # rechecks this snapshot, including the revision and layout.
-                    completion_workspace()
+                    workspace.capture()
                 return validate_delivery(plan, result)
 
             task_validator = validate_delivered_revision
@@ -443,7 +367,7 @@ def execute_turn_run_once(
                 agent_id=args.agent_id,
                 selected_todo=selected_todo,
                 settlement_identity=settlement_identity,
-                delivery_workspace_path=delivery_workspace_path,
+                delivery_workspace_path=workspace.delivery_path,
                 task_lease_proof=task_lease_proof,
                 rebound_lease_active=rebound_lease_active,
                 expected_writeback_source=(cached_completion_lease or {}).get("expected_writeback_source"),
@@ -662,8 +586,8 @@ def execute_turn_run_once(
                 ),
                 note=str(result["next_action"]),
                 agent_id=args.agent_id,
-                completion_delivery_workspace=completion_workspace(),
-                completion_validation_workspace_path=project if validation_only else delivery_workspace_path,
+                completion_delivery_workspace=workspace.capture(),
+                completion_validation_workspace_path=workspace.validation_path,
                 **resolve_completion_lease(),
             )
             if completion.get("ok") is not True:
@@ -795,8 +719,7 @@ def execute_turn_run_once(
                         details={"command": "turn recovery probe", "no_followup": prior["continuation"] == "no_followup"})
                 if (
                     args.execute
-                    and selected_todo_workspace_causality is not None
-                    and selected_todo_workspace_causality.get("requirement") == "not_required"
+                    and workspace.delivery_exempt
                     and retained.workspace_causality is None
                 ):
                     bind_heartbeat_settlement_receipt()
@@ -875,7 +798,7 @@ def execute_turn_run_once(
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
             goal_ref=goal_ref,
-            delivery_workspace_path=delivery_workspace_path,
+            workspace=workspace,
             settlement_identity=settlement_identity,
             native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,

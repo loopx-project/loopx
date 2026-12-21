@@ -287,10 +287,22 @@ export function planConversationBinding(params: JsonObject): JsonObject {
       && session.status === "ready" && session.active_turn_id === null && params.queue_empty === true,
       "reconciliation requires the idle original steward and its adopted machine executor");
     const saved = requireJsonObject(session.steward_context, "original steward context");
+    // A topic cannot adopt defaults on behalf of the lobby. Before
+    // publishing the new endpoint, prove all open threads will still resolve.
+    ensure(saved.topic_ref === undefined && session.managed_agent_id == null && Array.isArray(params.topics),
+      "reconciliation requires the original steward and its topics");
+    const topics = params.topics.map(value => requireJsonObject(value, "steward topic"));
+    ensure(topics.every(topic => topic.status === "ready" && topic.active_turn_id === null
+      && topic.managed_agent_id == null && jsonObject(topic.steward_context)?.topic_ref !== undefined),
+      "reconciliation requires idle steward topics");
     const rows = replaceBinding(id, {executor_endpoint_id: endpoint});
-    resolveBoundConversation({current: {...current, bindings: rows}, binding_id: id, observation: params.observation,
-      available_projects: params.available_projects, available_goal_ids: params.available_goal_ids, source_ref: saved.source_ref,
-      sender_ref: previous.operator_ref, private_human_message: false, origin: "web", session_context: saved, session});
+    const sessions = [session, ...topics];
+    const visible = listLocalBoundSessions({current: {...current, bindings: rows}, binding_id: id,
+      observation: params.observation, available_projects: params.available_projects,
+      available_goal_ids: params.available_goal_ids, sessions});
+    ensure(Array.isArray(visible.session_ids) && visible.session_ids.length === sessions.length
+      && allUnique(sessions.map(item => item.channel_id)),
+      "reconciliation would detach a steward conversation");
     return previous.executor_endpoint_id === endpoint ? unchanged : commit(rows);
   }
   if (params.operation === "configure") {
@@ -1505,7 +1517,10 @@ function planResultReview(recovery: JsonObject, row: JsonObject, current: JsonOb
     return admittedRecoveryResult(recovery, row, current, failed.turn_id, client,
       {...NO_RECOVERY, ...review, read_only_review: true}, "admitted result review");
   }
-  if (!cooldownNotBefore(recovery, current, failed.completed_at, {requireQueueEmpty: false})) return NO_RECOVERY;
+  // A fresh Steward input takes priority. Never publish a stale read-only
+  // answer after a retry already delivered the result in the original lane.
+  if (!cooldownNotBefore(recovery, current, failed.completed_at,
+    steward ? {laterInput: "not_true"} : {requireQueueEmpty: false})) return NO_RECOVERY;
   const native = sessionIdentity(current.upstream_thread_id, "original native thread");
   const candidate = reviewCandidate(current, failed, client, [native], review);
   if (recovery.native_observation == null) return candidate;

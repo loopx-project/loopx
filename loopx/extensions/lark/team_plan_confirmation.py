@@ -24,12 +24,11 @@ from ...control_plane.runtime.runtime_projection_route import (
 from ...file_lock import exclusive_file_lock
 from ...history import load_registry
 from .card_callback import (
-    callback_card_content_matches as _callback_card_content_matches,
     callback_timestamp,
     operator_membership_verified as _operator_membership_verified,
     patch_result_card as _patch_operation_result_card,
-    read_callback_card_content as _read_callback_card_content,
     update_callback_card as _update_callback_card,
+    verify_callback_card,
 )
 from .event_collector_runtime import EVENT_DIAGNOSTIC_PREFIX, EVENT_READY_PREFIX
 from .goal_channel_contracts import (
@@ -841,19 +840,18 @@ def handle_team_plan_review_callback(
             raise ValueError("team plan submitted card is unavailable")
         if _digest(expected_card) != delivery.get("card_digest"):
             raise ActionConflictError("recorded team plan card digest drifted")
-        card_content = event.get("card_content")
-        if card_content is None or card_content == "":
-            card_content = _read_callback_card_content(
-                runner=runner,
-                cli_bin=delivery_cli_bin,
-                profile=delivery_profile,
-                message_id=str(event["message_id"]),
-                chat_id=str(event["chat_id"]),
-                app_id=profile_app_id,
-            )
-        if card_content is None or card_content == "":
+        matches = verify_callback_card(
+            expected=expected_card, card_content=event.get("card_content"),
+            runner=runner,
+            cli_bin=delivery_cli_bin,
+            profile=delivery_profile,
+            message_id=str(event["message_id"]),
+            chat_id=str(event["chat_id"]),
+            app_id=profile_app_id,
+        )
+        if matches is None:
             raise ValueError("team plan callback card content is unavailable")
-        if not _callback_card_content_matches(card_content, expected_card):
+        if matches is not True:
             raise ActionConflictError("team plan callback card content drifted")
     if not _operator_membership_verified(
         runner=runner,

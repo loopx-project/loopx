@@ -60,19 +60,22 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
     return { ...base, recommendation: "bounded_discovery", reason_code: "uncovered_goal_gap" };
   }
   if (observation.candidates.length > 8) throw new Error("improvement candidates exceed the bounded input");
-  const candidates = observation.candidates.map(item => requireJsonObject(item, "improvement candidate"));
-  // Direct use stays under its original owner: this advice never enables it,
-  // replaces readiness checks, or requires a portfolio membership record.
-  const direct = candidates.find(item => identifier(item.capability_id)
-    && identifier(item.configuration_ref) && item.applicable === true && item.enabled === true);
+  const candidates = observation.candidates.map(item => requireJsonObject(item, "improvement candidate"))
+    .filter(item => item.applicable === true && identifier(item.capability_id) && identifier(item.configuration_ref));
+  // Catalog order cannot establish which operation supplies the other's inputs.
+  // Repeated observations of the same inspection target still give one choice.
+  const [direct, ...others] = candidates.filter(item => item.enabled === true);
+  if (others.some(item => item.capability_id !== direct.capability_id
+    || item.configuration_ref !== direct.configuration_ref)) {
+    return none("multiple_direct_capabilities");
+  }
   if (direct) return {
     ...base, recommendation: "inspect_direct_capability", reason_code: "existing_enabled_capability",
     capability_id: direct.capability_id, configuration_ref: direct.configuration_ref,
   };
   if (policy.max_trials === 0) return none("trial_budget_zero");
   const scope = jsonObject(scopeValue) ?? {};
-  const trials = candidates.filter(trial => identifier(trial.capability_id)
-    && trial.applicable === true && trial.enabled === false && identifier(trial.configuration_ref)
+  const trials = candidates.filter(trial => trial.enabled === false
     && identifier(trial.effect_ref) && identifier(trial.rollback_ref)).map(trial => {
     // Leave validation in selection order. A malformed later candidate must
     // not discard an earlier independent proposal.
@@ -126,16 +129,36 @@ export function planCapabilityImprovement(policyValue: unknown, observationValue
   return none("missing_applicability_or_trial_basis");
 }
 
+// Goal IDs can repeat across registries. Name the route without copying local paths.
+const turnCli = "this Turn's CLI, keeping --registry and --runtime-root when present";
+
+// Shared with read-only replanning even when improvement advice is off.
+export const CAPABILITY_DISCOVERY_GUIDANCE =
+  `reuse ${turnCli}. Try capability list --outcomes then capability show <id>. ` +
+  "Run capability inspect --goal-id <goal> --setting <setting-id> --format json (ID from show, omit to list IDs).";
+
 function planningGuidance(plan: JsonObject, replan: boolean, scope: JsonObject): string[] {
   if (replan && scope.todo_id != null && plan.reason_code === "no_goal_gap") {
     return [
-      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. Read-only advice grants no authority.",
-      "loopx agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
+      "Keep working. If evidence shows a missing method, reuse this scope and a stable public-safe ref. " +
+        `<turn-cli> means ${turnCli}. Read-only advice grants no authority.`,
+      "<turn-cli> agent-context --goal-id <goal> --agent-id <agent> --todo-id <todo> --phase before_plan --capability-planning-trigger replan --capability-gap-ref <gap-ref>",
     ];
   }
   if (plan.recommendation === "bounded_discovery") {
     return [
-      "Within budget, try capability list --outcomes, capability show <id>, capability inspect --goal-id <goal>. Recheck applicability with the owner. To compare, repeat agent-context with --capability-candidate-json per option. Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+      `Within budget, ${CAPABILITY_DISCOVERY_GUIDANCE}`,
+      "Mark applicable only for the current step with verified inputs. Check enabled state and configuration_ref " +
+        "with the owner. If one setting suffices, use its " +
+        "effective_configuration.effective_revision. Repeat agent-context with --capability-candidate-json per option. " +
+        "Trials need owner admission and current effect/rollback refs. Advice grants no authority.",
+    ];
+  }
+  if (plan.reason_code === "multiple_direct_capabilities") {
+    return [
+      "Use independent capabilities directly under their owners' rules. For dependent steps, start with the one " +
+        "that supplies the missing input. Verify its result, scope and revision before marking the next step applicable. " +
+        "If needed, repeat agent-context with only the options that have verified inputs. Advice grants no authority.",
     ];
   }
   return [plan.recommendation === "propose_reversible_trial"

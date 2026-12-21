@@ -45,7 +45,7 @@ if (stripped[0] === 'auth' && stripped[1] === 'status') {
   console.log(JSON.stringify({
     ok: true,
     data: {
-      appId:
+      app_id:
         profile === 'shared-with-core' || profile === 'bot-only-shared' || profile === 'loopx-workbench'
           ? 'cli_core_shared'
           : 'cli_dedicated_push',
@@ -119,6 +119,7 @@ if (stripped[0] === 'event' && stripped[1] === 'consume') {
 
     const clearedPush = push.putSettings({ profile: '' });
     assert.equal('profile' in clearedPush, false);
+    assert.equal(clearedPush.recipient, '');
     const pushStatus = await push.status();
     assert.equal('appId' in (pushStatus as Record<string, unknown>), false);
 
@@ -184,6 +185,13 @@ if (stripped[0] === 'event' && stripped[1] === 'consume') {
       ),
       true,
     );
+
+    channel.save({ ...channel.settings(), enabled: false, profile: 'reader' });
+    assert.equal(channel.currentAppId(), null);
+    const afterSwitch = await channel.status();
+    assert.equal(afterSwitch.profile, 'reader');
+    assert.equal(afterSwitch.botConflict, null);
+    assert.equal(channel.currentAppId(), 'cli_dedicated_push');
   } finally {
     await events.dispose();
     await channel.dispose();

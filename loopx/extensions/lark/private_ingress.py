@@ -233,6 +233,13 @@ class NativeReplyContext:
     scope: tuple[str, str, str, str, str]
     view: dict[str, Any]
 
+    def same_request(self, other: NativeReplyContext | None) -> bool:
+        """The thread excerpt changes on retry. The exact reply target must not."""
+        return (other is not None and self.scope == other.scope
+                and self.view["parent"]["complete"] is True
+                and self.view["parent"] == other.view["parent"]
+                and self.view["source_text"] == other.view["source_text"])
+
     def compact(self, message: str, previous: NativeReplyContext | None) -> str:
         if previous is None or self.scope != previous.scope:
             return message

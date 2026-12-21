@@ -326,6 +326,12 @@ export function decodeTaskLeaseLifecycleRequest(value: unknown): DecodedLifecycl
   if (claimTransfer ? operation !== "transfer" || input.transfer_claim !== true : Object.hasOwn(input, "transfer_claim")) {
     throw new TaskLeaseLifecycleError("claim transfer requires its canonical schema, operation=transfer and transfer_claim=true", "invalid_canonical_claim_transfer_request");
   }
+  const revision = input.expected_provider_revision;
+  if (Object.hasOwn(input, "expected_provider_revision") &&
+      (!claimTransfer || typeof revision !== "string" || !revision.trim())) {
+    throw new TaskLeaseLifecycleError("expected_provider_revision requires a nonblank revision and canonical claim transfer",
+      "invalid_canonical_claim_transfer_request");
+  }
   if (canonicalRenew && operation !== "renew") throw new TaskLeaseLifecycleError("canonical renewal schema only accepts renew", "invalid_operation");
   if (canonical && !["renew", "transfer", "release"].includes(operation)) {
     throw new TaskLeaseLifecycleError("canonical schema only accepts lease mutations", "invalid_operation");
@@ -334,7 +340,10 @@ export function decodeTaskLeaseLifecycleRequest(value: unknown): DecodedLifecycl
     const fields = new Set(["schema_version", "operation", "runtime_root", "goal_id", "todo_id", "owner",
       "idempotency_key", "expected_version", "ttl_seconds", "authority", "current_time"]);
     if (!canonicalRenew && operation === "transfer") {fields.add("new_owner"); fields.add("new_idempotency_key");}
-    if (claimTransfer) fields.add("transfer_claim");
+    if (claimTransfer) {
+      fields.add("transfer_claim");
+      fields.add("expected_provider_revision");
+    }
     const unsupported = Object.keys(input).find(key => !fields.has(key));
     if (unsupported) throw new TaskLeaseLifecycleError(`canonical lease mutation does not accept ${unsupported}`, canonicalRenew ? "invalid_canonical_renew_request" : "invalid_canonical_lifecycle_request");
   }
@@ -394,7 +403,8 @@ export function decodeTaskLeaseLifecycleRequest(value: unknown): DecodedLifecycl
       throw new TaskLeaseLifecycleError("canonical schema only accepts lease mutations", "invalid_operation");
     }
     return {kind: "canonical", request: {...common, operation,
-      ...(claimTransfer ? {transfer_claim: true} : {})}};
+      ...(claimTransfer ? {transfer_claim: true} : {}),
+      ...(typeof revision === "string" ? {expected_provider_revision: revision} : {})}};
   }
   const fallbackTodo = authority?.todos.get(todoId) ?? null;
   const todo = decodeTodo(input.todo, fallbackTodo, todoId);

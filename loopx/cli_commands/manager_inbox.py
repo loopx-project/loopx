@@ -53,17 +53,21 @@ def _confirms_foreign_peer_link(
     peer_agent_id: str,
     thread_link: str,
     host_surface: str | None,
+    runtime_root: Path | None = None,
 ) -> bool:
     from ..thread_agent_binding import (
         ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
+        MANAGED_RUNTIME_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
     if host_surface is not None and host_surface not in (
-        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+        CODEX_THREAD_HOST_SURFACES
+        | ANTIGRAVITY_THREAD_HOST_SURFACES
+        | MANAGED_RUNTIME_THREAD_HOST_SURFACES
     ):
         return False
     try:
@@ -71,6 +75,7 @@ def _confirms_foreign_peer_link(
             registry_path=registry_path,
             thread_link=thread_link,
             host_surface=host_surface,
+            runtime_root=runtime_root,
         )
     except ThreadBindingRequestError:
         return False
@@ -337,7 +342,8 @@ def register_manager_inbox(subparsers, add_format):
     native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
     parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
-    parser.add_argument("--related-todo-id", action="append", default=[])
+    parser.add_argument("--related-todo-id", action="append", default=[],
+                        help="For link: associate existing work. For status: filter by one explicitly linked Todo.")
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument(
@@ -581,6 +587,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     agent_id=args.peer_agent_id,
                     thread_link=args.peer_thread_link,
                     host_surface=args.peer_host_surface,
+                    runtime_root=runtime_root,
                 )
                 if route["status"] != "resolved":
                     if (
@@ -592,6 +599,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                             peer_agent_id=args.peer_agent_id,
                             thread_link=args.peer_thread_link,
                             host_surface=args.peer_host_surface,
+                            runtime_root=runtime_root,
                         )
                     ):
                         raise _same_goal_peer_refusal(
@@ -725,6 +733,10 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import followthrough_page, query
 
+            related = getattr(args, "related_todo_id", [])
+            if len(related) > 1:
+                raise ValueError("status accepts one --related-todo-id")
+
             result = {
                 "ok": True,
                 **query(
@@ -734,6 +746,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     owner_scope=True,
                     request_id=args.request_id,
                     agent_id=args.agent_id,
+                    related_todo_id=related[0] if related else None,
                     offset=args.offset,
                     limit=args.limit,
                 ),

@@ -217,6 +217,36 @@ class BoundedTurnBudget:
         return self.max_turns - self.completed_turns
 
 
+def continuation_candidates(
+    rows: Sequence[dict[str, Any]], agent: str, guard: Mapping[str, Any], *,
+    reserved_prefixes: tuple[str, ...] = (),
+) -> dict[str, dict[str, Any]]:
+    """Adapt the full snapshot without transporting Todo text or capability payloads."""
+    from ..work_items.planning_inventory import actionable_advancement
+
+    by_id = {r["todo_id"]: r for r in rows if isinstance(r.get("todo_id"), str)}
+    summary = guard.get("agent_todo_summary")
+    selected = guard.get("selected_todo")
+    facts = []
+    for row in rows:
+        deps = row.get("depends_on")
+        facts.append({
+            **{k: row.get(k) for k in ("todo_id", "status", "claimed_by", "task_class", "resume_ready",
+                                       "action_kind", "priority", "created_at")},
+            "actionable": actionable_advancement(row, agent),
+            "reserved": str(row.get("target_key") or "").startswith(reserved_prefixes),
+            "dependencies": [d.get("todo_id") if isinstance(d, Mapping) else d
+                             for d in deps if isinstance(d, (str, Mapping))] if isinstance(deps, list) else [],
+        })
+    result = _controller_result(
+        "continuation_candidates", agent=agent, rows=facts,
+        selected=selected.get("todo_id") if isinstance(selected, Mapping) else None,
+        summary={lane: [r.get("todo_id") for r in items if isinstance(r, Mapping)]
+                 for lane, items in summary.items() if isinstance(items, list)} if isinstance(summary, Mapping) else {},
+    )
+    return {key: by_id[key] for key in result["ids"]}
+
+
 def selection_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     """Omit provider output while preserving an invalid or absent choice as such."""
     if "agent_selection" not in execution:
@@ -236,6 +266,9 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
     facts.update(selection_facts(execution))
+    hook = _turn_start_hook_facts(execution)
+    if hook is not None:
+        facts["turn_start_capability_hook_dispatch"] = hook
     return facts
 
 
@@ -276,7 +309,8 @@ def _turn_start_hook_facts(execution: Mapping[str, Any]) -> dict[str, Any] | Non
     raw_results = hook_dispatch.get("results")
     results = (
         [
-            {"local_private_state_mutated": row.get("local_private_state_mutated") if isinstance(row, Mapping) else None}
+            {k: row.get(k) for k in ("local_private_state_mutated", "external_writes_performed")}
+            if isinstance(row, Mapping) else {}
             for row in raw_results
         ]
         if isinstance(raw_results, list)
@@ -303,6 +337,8 @@ class ScheduledTurnCheck(NamedTuple):
     def facts(self) -> dict[str, Any]:
         result = _execution_facts(self.execution)
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
+        if "journal_observation" in self.execution:
+            result["journal_observation"] = self.execution["journal_observation"]
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
         if self.watch_observation or self.review_observation:
@@ -310,10 +346,6 @@ class ScheduledTurnCheck(NamedTuple):
             for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
                 if optional_key in self.execution:
                     result[optional_key] = self.execution[optional_key]
-        if self.stop_observation or self.watch_observation or self.review_observation:
-            hook_facts = _turn_start_hook_facts(self.execution)
-            if hook_facts is not None:
-                result["turn_start_capability_hook_dispatch"] = hook_facts
         if "error_code" in self.execution:
             result["error_code"] = self.execution.get("error_code")
         if "quota_reset_seconds" in self.execution:
@@ -329,6 +361,35 @@ class ScheduledTurnCheck(NamedTuple):
             result.update({k: self.execution.get(k) for k in ("mode", "effects_scope", "resume_turn_key")})
             check["recovered_progress"] = _execution_facts(self.recovered_progress)
         return check
+
+
+def executor_window(
+    source: str, target: str, transitions: Sequence[tuple[str, str, object]], stop: Any, start: Any,
+) -> dict[str, Any]:
+    return dict(source=source, target=target, stop=_instant(stop), start=_instant(start),
+                transitions=[{"source": a, "target": b, "at": _instant(at)} for a, b, at in transitions])
+
+
+def _instant(value: object) -> str | None:
+    from ..runtime.time import parse_timestamp
+
+    stamp = parse_timestamp(value)
+    return stamp.isoformat(timespec="microseconds") if stamp else None
+
+
+def direct_progress_eligible(
+    progress: Mapping[str, Any], *, stop: Any, start: Any, end: Any, upper: Any, following: bool,
+    source: str, target: str, transitions: Sequence[tuple[str, str, object]], actor: Mapping[str, Any],
+    todo_id: str, prior: ScheduledTurnCheck | None, indexed: bool,
+) -> bool:
+    """Use exact, fixed-width UTC times. Millisecond rounding can reverse adjacent Turns."""
+    return _controller_result(
+        "direct_progress", progress=_progress_facts(progress), todo_id=todo_id,
+        actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
+        end=_instant(end), upper=_instant(upper), following=following, indexed=indexed,
+        **executor_window(source, target, transitions, stop, start),
+        **(prior.facts() if prior else {}),
+    )["eligible"] is True
 
 
 def scheduled_turn_followups(
@@ -405,6 +466,7 @@ def resolve_validated_progress_continuation_step(
     allow_host_execution_preparation: bool = False,
     on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
+    closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
@@ -443,6 +505,8 @@ def resolve_validated_progress_continuation_step(
         runs = [_progress_facts(execution) for execution in prior_executions]
         builders: dict[str, _DecisionBuilder | None]
         args: dict[str, Any] = {}
+        if quota_bound and closed_windows:
+            args["closed_windows"] = closed_windows
         if stop_observation is not None:
             args["stop_observation"] = stop_observation
         if isinstance(decision_builder, Mapping):

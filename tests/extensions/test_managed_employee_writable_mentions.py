@@ -310,6 +310,7 @@ def test_format_mention_steering_message_includes_direct_execution_and_todo_regi
         agent_scoped=True,
     )
     assert "execute requested deliverables" in text
+    assert "session permissions" in text and "Goal write scope" not in text
     assert "todo add --goal-id demo-goal --role agent --claimed-by worker-a" in text
     assert "lark-inbox reply" in text
     assert "lark-inbox ack" in text

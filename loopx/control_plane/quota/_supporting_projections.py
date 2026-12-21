@@ -31,7 +31,6 @@ from ..work_items.action_portfolio import build_quota_planning_packet
 from ..work_items.interaction_contract import (
     user_channel_action_required as _user_channel_action_required,
 )
-from .effective_action import EffectiveAction
 from .goal_boundary import (
     quota_execution_profile_summary as _quota_execution_profile_summary,
 )
@@ -542,9 +541,6 @@ def _planning_projections(
         route.workspace_repair_allowed
         and prepared.workspace_guard
         and prepared.normal_delivery_allowed
-    ) or bool(
-        route.effective_action == EffectiveAction.BOUNDARY_PROJECTION_REPAIR.value
-        and prepared.boundary_projection_repair
     )
     projection_enabled = bool(
         route.should_run
@@ -624,9 +620,7 @@ def _quota_payload_context(prepared: _QuotaDecisionPreparation, route: _QuotaDec
         "goal_state_file": prepared.goal_state_file,
         "quota": route.quota,
         "state": route.state,
-        "blocked_action_scope": prepared.boundary_projection_repair.get("blocked_action_scope")
-            if prepared.boundary_projection_repair
-            else stall_repair_blocked_action_scope(prepared.stall_self_repair)
+        "blocked_action_scope": stall_repair_blocked_action_scope(prepared.stall_self_repair)
             or route.quota.get("blocked_action_scope"),
         "safe_bypass_allowed": bool(route.quota.get("safe_bypass_allowed")),
         "safe_bypass_kind": route.quota.get("safe_bypass_kind"),

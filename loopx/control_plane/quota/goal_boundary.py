@@ -188,7 +188,7 @@ def _registry_boundary_projection(goal: Mapping[str, Any]) -> dict[str, Any]:
             if scope not in normalized_write_scope:
                 normalized_write_scope.append(scope)
         boundary["checkpointed_boundary_authority"] = boundary_authority
-    # Managed hosts distinguish an explicit read-only boundary from an absent legacy scope.
+    # Preserve an explicit empty coordination scope in the projection.
     if normalized_write_scope or write_scope_value == []:
         from ..coordination.configuration import fold_write_scope_subpaths
 
@@ -199,14 +199,6 @@ def _registry_boundary_projection(goal: Mapping[str, Any]) -> dict[str, Any]:
     available_capabilities = declared_available_capabilities(goal)
     if available_capabilities:
         boundary["available_capabilities"] = available_capabilities
-    requires_approval_value = coordination.get("requires_parent_approval")
-    requires_approval = (
-        requires_approval_value if isinstance(requires_approval_value, list) else []
-    )
-    if requires_approval:
-        boundary["requires_parent_approval"] = [
-            str(value) for value in requires_approval if str(value).strip()
-        ]
     peer_task_coordination = compact_peer_task_coordination_policy(coordination)
     if peer_task_coordination:
         boundary["peer_task_coordination"] = peer_task_coordination

@@ -272,13 +272,17 @@ def test_standby_app_alias_applies_a_card_another_alias_delivered(
 
     hydrated: list[tuple[str, str]] = []
 
-    def fake_read_callback_card_content(**kwargs: Any) -> object:
-        hydrated.append((str(kwargs["profile"]), str(kwargs["cli_bin"])))
-        return manager_card
+    message = {
+        "message_id": "om_manager", "chat_id": "oc_manager", "deleted": True,
+        "sender": {"sender_type": "app", "id": "cli_public_fixture"},
+        "body": {"content": json.dumps(manager_card)},
+    }
 
-    monkeypatch.setattr(
-        confirmation, "_read_callback_card_content", fake_read_callback_card_content
-    )
+    def read_card(args, cwd, timeout):
+        assert "GET" in args and "/open-apis/im/v1/messages/om_manager" in args
+        hydrated.append((args[args.index("--profile") + 1], args[0]))
+        return {"returncode": 0, "stdout": json.dumps({"data": {"items": [message]}})}
+
     monkeypatch.setattr(
         confirmation, "_operator_membership_verified", lambda **_kwargs: True
     )
@@ -325,16 +329,26 @@ def test_standby_app_alias_applies_a_card_another_alias_delivered(
     manager_event["action_value"]["proposal_id"] = proposal["proposal_id"]
     # Force the handler to hydrate the card through the delivering alias.
     manager_event["card_content"] = ""
-    first = handle_team_plan_review_callback(
-        manager_event,
-        action_service=service,
-        action_store_root=store.root,
-        profile_app_id="cli_public_fixture",
-    )
+
+    def confirm():
+        return handle_team_plan_review_callback(
+            manager_event, action_service=service, action_store_root=store.root,
+            profile_app_id="cli_public_fixture", runner=read_card,
+        )
+
+    with pytest.raises(ValueError, match="card content is unavailable"):
+        confirm()
+    message["deleted"] = False
+    message["body"]["content"] = "{}"
+    with pytest.raises(ActionConflictError, match="card content drifted"):
+        confirm()
+    assert service.calls == 0
+    message["body"]["content"] = json.dumps(manager_card)
+    first = confirm()
     assert first["ok"] is True
     assert first["proposal_status"] == "applied"
     assert service.calls == 1
-    assert hydrated == [("alias-bravo", "lark-cli-bravo")]
+    assert hydrated == [("alias-bravo", "lark-cli-bravo")] * 3
 
     goal_event = _event(
         audience_id="goal:goal-alpha",
@@ -382,11 +396,6 @@ def test_team_plan_callback_rejects_drifted_delivery_binding(
 
     monkeypatch.setattr(
         confirmation, "_operator_membership_verified", lambda **_kwargs: True
-    )
-    monkeypatch.setattr(
-        confirmation,
-        "_read_callback_card_content",
-        lambda **_kwargs: manager_card,
     )
 
     class ActionService:

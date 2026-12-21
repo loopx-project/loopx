@@ -7,15 +7,203 @@ import test from "node:test";
 import {
   FEISHU_CARD_MAX_BYTES, LARK_FORBIDDEN_CREDENTIAL_FLAGS, LARK_IDENTITY_SUCCESS_TTL_MS, LarkCliTransport, LarkEventConsumeSupervisor, LarkInteractiveCardTracker,
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
-  cardActionOf, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
-  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, makeCard,
+  cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
+  exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
   maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
-  postRequestBytes, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
-  recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
+  outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
+  resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
+
+test("private images keep code intact and number distinct targets in first-use order", () => {
+  const literal = "![code](untouched)";
+  const code = ["~~~md", literal, "~~~", "    " + literal, "\t" + literal, "\\" + literal,
+    "\x60\x60" + literal + "\x60\x60"].join("\r\n");
+  const text = code + '\r\n![](<https://example.test/a b> "figure") ![图](local.png) ![](local.png)';
+  const targets = ["https://example.test/a b", "local.png"];
+  assert.deepEqual(privateAnswerImages({ text, view: "answer" }),
+    [code + "\r\n[图片 1](<https://example.test/a b>) 图 图片 2", targets]);
+  assert.deepEqual(privateAnswerImages({ text, view: "historical" }), [text.replaceAll("\r\n", "\n"), targets]);
+});
+
+test("file downloads require a live reply in the original chat before accepting remapped keys", () => {
+  const text = "Results";
+  const content = JSON.parse(larkMarkdownPostContent(text));
+  content.files = [{ key: "file_remote", name: "report.csv" }];
+  const check = (change = {}, parents: string[] | null = ["om_source"]) => postResourceKeys({
+    kind: "file", keys: ["file_upload"], names: ["report.csv"], text, chatId: "oc_here", sourceId: "om_source", parents,
+    message: { message_id: "om_reply", chat_id: "oc_here", msg_type: "post", body: { content }, ...change },
+  });
+  assert.deepEqual(check({ sender: { sender_type: "app" }, deleted: false }), ["file_remote"]);
+  assert.deepEqual(check({}, []), ["file_remote"]);
+  for (const change of [
+    { chat_id: null }, { chat_id: "oc_other" }, { message_id: "om_source" }, { deleted: true }, { deleted: "false" },
+    { sender: null }, { sender: { sender_type: "user" } },
+  ]) assert.equal(check(change), null);
+  for (const parents of [null, ["om_other"], ["om_source", "om_other"]]) assert.equal(check({}, parents), null);
+});
+
+test("image receipts check the author and ordered original rows independently of the preview", () => {
+  const chatId = "current";
+  const text = "Figures";
+  const imageKeys = ["img_one", "img_two"];
+  const sender = { sender_type: "app", id: "bot" };
+  const rows = JSON.parse(larkMarkdownPostContent(text, imageKeys)).zh_cn.content;
+  const raw = { title: "", content_v2: rows, content: [[{ tag: "text", text: "Preview" }]] };
+  const check = (content: unknown, change = {}) => imagePostMatches({
+    chatId, text, imageKeys, botIds: ["app", "bot"],
+    message: { chat_id: chatId, sender, msg_type: "post", body: { content }, ...change },
+  });
+  for (const content of [raw, JSON.stringify(raw)]) {
+    assert.ok(check(content));
+    assert.ok(check(content, { sender: { ...sender, id: "app" } }));
+    for (const change of [{ deleted: true }, { deleted: "false" }, { chat_id: "other" },
+      { sender: { ...sender, id: "other" } }, { sender: { ...sender, sender_type: "user" } }]) {
+      assert.equal(check(content, change), false);
+    }
+  }
+  assert.equal(imagePostMatches({
+    chatId, text: "<at invalid>", imageKeys, botIds: null,
+    message: { chat_id: chatId, sender, msg_type: "post", body: { content: raw } },
+  }), false);
+  assert.equal(check({ ...raw, content: rows, content_v2: null }), false);
+  assert.equal(check({ ...raw, content_v2: [rows[0], rows[2], rows[1]] }), false);
+  assert.equal(check({ ...raw, files: [{ key: "file_extra" }] }), false);
+});
+
+test("private reply recovery keeps ambiguous sends and pending images out of the fresh body queue", () => {
+  const ordinary = { receiptUnknown: false, imageFollowup: false, wait: false };
+  const followup = { ...ordinary, imageFollowup: true };
+  assert.deepEqual(privateDeliveryHints([
+    [false, true, false, false, true, false, false, false], // No receipt
+    [true, true, false, false, true, false, false, false],  // Steward card
+    [false, true, true, false, true, false, false, false],  // Existing attempt
+    [false, true, false, false, false, true, false, true],  // Unverified body
+    [false, true, false, true, true, true, false, true],    // Verified body supersedes old error
+    [false, true, true, true, false, true, false, false],   // Due now
+    [false, true, true, true, false, true, true, true],     // Image receipt already present
+  ]), [
+    { ...ordinary, receiptUnknown: true }, ordinary, ordinary, ordinary,
+    { ...followup, wait: true }, followup, followup,
+  ]);
+});
+
+test("reply receipts distinguish missing parents, conflicts and recalled bodies in either view", () => {
+  const observed = {
+    chatId: "oc_chat", messageId: "om_reply", threadId: "omt_topic", rootId: "om_root",
+    position: "1", parents: ["om_source"],
+  };
+  const message = {
+    chat_id: "oc_chat", message_id: "om_reply", sender: { sender_type: "app" },
+    msg_type: "post", body: { content: larkMarkdownPostContent("Draft") },
+  };
+  const receipt: Parameters<typeof verifyLarkReplyReadback>[0] = {
+    message, markdown: true, text: "Final", previousText: "Draft", editing: true,
+    attachmentKeys: [], attachmentNames: [], imageKeys: [], verifiedBotAliases: null,
+    route: { mode: "source_thread", chatId: "oc_chat", sourceId: "om_source", source: { root_id: "om_root" }, observed },
+  };
+  const read = (row: typeof receipt.route.observed) => verifyLarkReplyReadback({
+    ...receipt, route: { ...receipt.route, observed: row },
+  }).placement;
+  assert.deepEqual(verifyLarkReplyReadback(receipt), { placement: true, matches: false, previous: true });
+  assert.equal(read(null), null);
+  assert.equal(read({ ...observed, parents: [] }), null);
+  assert.equal(read({ ...observed, parents: ["om_source", "om_other"] }), false);
+  assert.equal(read({ ...observed, deleted: true }), false);
+  assert.equal(read({ ...observed, deleted: "false" }), null);
+  for (const markdown of [true, false]) {
+    const body = { content: markdown ? larkMarkdownPostContent("Final") : JSON.stringify({ text: "Final" }) };
+    const recalled = { ...message, msg_type: markdown ? "post" : "text", body, deleted: true };
+    assert.deepEqual(verifyLarkReplyReadback({ ...receipt, editing: false, markdown, message: recalled }),
+      { placement: false, matches: true, previous: false });
+  }
+});
+
+test("Steward verifies opaque buttons strictly and recalled messages cannot prove delivery", () => {
+  const title = { tag: "plain_text", content: "🚀" };
+  const makeButton = (label: string) => ({ tag: "button", type: "default", text: { ...title, content: label } });
+  const buttons = [makeButton("Next"), makeButton("Previous")];
+  const expected = {
+    header: { title }, config: { enable_forward: false },
+    elements: [{ tag: "action", actions: buttons.map((b, i) => ({ ...b, value: { page: i } })) }],
+  };
+  const actions = buttons.map((b, i) => ({
+    ...b, custom_action_id: "🚀".repeat(199) + i, behaviors: [{ type: "callback" }],
+  }));
+  const observed = (edits: object) => ({
+    header: { title: { ...title, i18n: {} } },
+    elements: [{ tag: "action", actions: [actions[0], { ...actions[1], ...edits }] }],
+  });
+  const verify = (content: unknown, deleted = false, op = "verify_callback_card") => cardCallbackRpcDispatch({
+    op, steward: true, expected, card: expected, messageId: "om_1", chatId: "oc_1", appId: "app",
+    payload: { ok: true, items: [{ message_id: "om_1", chat_id: "oc_1", deleted,
+      sender: { sender_type: "app", id: "app" }, body: { content } }] },
+  });
+  assert.equal(verify(JSON.stringify(observed({}))), true);
+  for (const edit of [{ custom_action_id: actions[0].custom_action_id }, { custom_action_id: "🚀".repeat(201) },
+    { behaviors: [] }, { text: title }, { value: {} }]) assert.equal(verify(observed(edit)), false);
+  assert.equal(verify({ ...observed({}), config: { enable_forward: true } }), false);
+  assert.equal(verify(expected, true), null);
+  assert.equal(verify(expected, false, "verify_result_card_readback"), true);
+  assert.equal(verify(expected, true, "verify_result_card_readback"), false);
+});
+
+test("reply preparation keeps group roots flat except pinned topics and explicit threads", () => {
+  const group = { chat_type: "group", root_id: "om_parent", parent_id: "om_parent" };
+  const prepare = (source: unknown, options = {}) => outboundRpcDispatch({
+    op: "prepare_reply", value: "  done 🚀  ", policy: "source_context", source, limit: 1, ...options,
+  });
+  const root = { text: "done 🚀", placement: "chat_root", contentFormat: "text", mentions: {} };
+  const thread = { ...root, placement: "source_thread" };
+  assert.deepEqual(prepare(group), root);
+  assert.deepEqual(prepare(group, { topicRoot: "om_other" }), root);
+  assert.deepEqual(prepare(group, { topicRoot: "om_parent" }), thread);
+  assert.deepEqual(prepare({ ...group, chat_mode: " topic " }), thread);
+  assert.deepEqual(prepare({ ...group, thread_id: "omt_1" }), thread);
+  assert.deepEqual(prepare({ chat_type: "p2p", parent_id: "om_parent" }), thread);
+  assert.deepEqual(prepare({}, { policy: "source_thread" }), thread);
+  assert.deepEqual(prepare(null, { policy: "source_thread", limit: null }), root);
+  assert.throws(() => prepare(null), /delivery limit/);
+  assert.throws(() => prepare(group, { value: "文".repeat(50000) }), /150 KB/);
+});
+
+test("reply format, normalized text and canonical mention kinds travel together", () => {
+  const prepare = (value: string) => outboundRpcDispatch({ op: "prepare_reply", value, preserveFormat: true });
+  assert.deepEqual(prepare(" **Result**   🚀 "), {
+    text: "**Result**   🚀", placement: "chat_root", contentFormat: "markdown", mentions: {},
+  });
+  const tags = '<at user_id="ou_bot">Bot</at> <at user_id="on_user">User</at>';
+  assert.deepEqual(prepare(tags + "   🚀"), {
+    text: tags + " 🚀", placement: "chat_root", contentFormat: "text",
+    mentions: { ou_bot: "open_id", on_user: "union_id" },
+  });
+  assert.throws(() => prepare(tags + '<at union_id="ou_bot">Bot</at>'), /ambiguous/);
+});
+
+test("member responses prove the exact requested kind and unique bot aliases only", () => {
+  const bot = { member_id: "ou_bot", app_id: "cli_bot" };
+  assert.deepEqual(outboundRpcDispatch({ op: "member_identities", value: [bot] }), ["ou_bot"]);
+  const verify = (open_id: unknown, user_id: unknown = { users: [{ user_id: "user" }] }) =>
+    outboundRpcDispatch({ op: "verify_mentions", expected: { ou_bot: "open_id", user: "user_id" },
+      responses: { open_id, user_id } });
+  const data = { bots: [bot] };
+  assert.deepEqual(verify({ ok: true, code: 0, data }), { cli_bot: "ou_bot" });
+  assert.deepEqual(verify({ users: [bot] }), {});
+  assert.deepEqual(verify({ items: [{ open_id: "ou_bot" }] }), {});
+  assert.equal(verify({ bots: [bot], users: [{ member_id: "user" }] }, { users: [] }), null);
+  for (const invalid of [{ ok: false, data }, { ok: "true", data }, { code: 1, data },
+    { data: { ...data, ok: false } }, { ...data, member_id_type: "union_id" },
+    { bots: [{ union_id: "ou_bot" }] }, { users: [{ inviter: bot }] },
+    { users: [], items: [bot] }, { bots: [{ ...bot, open_id: "ou_other" }] }]) {
+    assert.equal(verify(invalid), null);
+  }
+  for (const partial of [{ bots: [bot, { ...bot, member_id: "ou_other" }] },
+    { ...data, has_more: true }, { ...data, truncations: [{ member_type: "bot" }] }]) {
+    assert.deepEqual(verify(partial), {});
+  }
+});
 
 test("@loopx/lark cli-runner blocks all 11 inline credential flags and binds explicit --profile", () => {
   assert.equal(LARK_FORBIDDEN_CREDENTIAL_FLAGS.length, 11);
@@ -292,7 +480,7 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
   assert.equal(parseCallbackTimestamp("1700000000000", "op"), "2023-11-14T22:13:20Z");
   assert.equal(parseCallbackTimestamp("1700000000123", "op"), "2023-11-14T22:13:20.123000Z");
   assert.equal(parseCallbackTimestamp("1700000000123001", "op"), "2023-11-14T22:13:20.123001Z");
-  const route = validateGoalChannelBindingRoute("goal-1", {
+  const binding = {
     goal_id: "goal-1",
     provider: "lark",
     enabled: true,
@@ -304,8 +492,17 @@ test("@loopx/lark Wave A Python-canonical modules cover scopes, markdown-post, c
       bot_app_id: "cli_123",
       bot_display_name: "Alpha",
     },
-  });
-  assert.equal(route.chat_id, "oc_123");
+  };
+  assert.equal(validateGoalChannelBindingRoute("goal-1", binding).chat_id, "oc_123");
+  for (const bot_app_id of ["cli_", "prefix_cli_123", "cli_123/path"]) {
+    assert.throws(() => recommendedBotScopeApplyUrl(bot_app_id), /app id/);
+    assert.throws(() => validateGoalChannelBindingRoute("goal-1", {
+      ...binding, identity: { ...binding.identity, bot_app_id },
+    }), /identity/);
+  }
+  assert.throws(() => validateGoalChannelBindingRoute("goal-1", {
+    ...binding, channel: { chat_id: "prefix_oc_123" },
+  }), /identity/);
   assert.equal(exploreBoardStyle("semantic_lane_columns").input_format, "svg");
   assert.equal(
     sourceProjectionCoverageGuard({ local: {}, projection: { nodes: [], edges: [], findings: [] }, goalId: "g1" }).status,
@@ -357,4 +554,41 @@ test("Kanban receipt and rendered diagnostics keep the last complete code point"
   const error = "b".repeat(218) + "🚀";
   const body = renderLarkKanbanMarkdown({ detail_level: "compact", records: [{ error: error + "extra" }] });
   assert.ok(body.endsWith(error + "..."));
+});
+
+test("routed inbox reserves replies and shares the remaining places by route", () => {
+  // Chronological rank, joined route (null for configured), existing reply grant.
+  const rows = [
+    [8, null, false], [0, 1, false], [1, 1, false], [2, 1, false],
+    [3, 1, true], [6, 2, false], [7, 3, false],
+  ] as const;
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 1 }), [4]);
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 4 }), [1, 4, 5, 0]);
+  assert.deepEqual(selectRoutedInboxPage({ rows, limit: 6 }), [1, 2, 4, 5, 6, 0]);
+  assert.deepEqual(selectRoutedInboxPage({ rows: [
+    [0, 1, false], [0, 1, false], [0, 2, false], [0, 3, true],
+  ], limit: 4 }), [3, 0, 2, 1]);
+});
+
+test("joined activity never schedules material review or changes the configured page limit", () => {
+  const quiet = {
+    pending_count: 2, direct_question_count: 1, direct_mention_count: 0, reply_to_bot_count: 1,
+    attention_required_count: 2, material_review_count: 0, material_attachment_count: 0,
+    material_review_due: false, material_review_drain_limit: 1,
+  };
+  const active = { ...quiet, pending_count: 4, material_review_count: 2, material_attachment_count: 3,
+    material_review_due: true, material_review_drain_limit: 7 };
+  const args = { configured: [quiet, active, { ...active, material_review_drain_limit: 8 }],
+    joinedPending: 50000, deferMaterial: false };
+  assert.deepEqual(routedInboxCounts(args), {
+    pending_count: 50010, direct_question_count: 3, direct_mention_count: 0, reply_to_bot_count: 3,
+    attention_required_count: 6, material_review_count: 4, material_attachment_count: 6,
+    material_review_due: true, material_review_drain_limit: 7,
+  });
+  const deferred = routedInboxCounts({ ...args, deferMaterial: true });
+  assert.equal(deferred.material_review_due, false);
+  assert.equal(deferred.material_review_drain_limit, 7);
+  const onlyQuiet = routedInboxCounts({ ...args, configured: [quiet] });
+  assert.equal(onlyQuiet.material_review_due, false);
+  assert.equal(onlyQuiet.material_review_drain_limit, 20);
 });

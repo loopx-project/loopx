@@ -1132,10 +1132,17 @@ test('an approval answer that may quote another conversation is held until its t
     // The lookup answers again: the same command reaches the approval it quotes.
     h.changeConfig({ lookupFail: false, messageParents: { om_deny_again: botMessageIdFor(cardA) } });
     h.deliver(event('om_deny_again', '/deny'));
-    await wait(() => h.replies().some(r => to(r) === 'om_a' && replyText(r).includes('approved:reject')), 'A denied');
+    // A slow turn may publish a progress card first and edit that exact reply in place.
+    const latestText = (source: string) => {
+      const reply = h.replies().filter(r => to(r) === source).at(-1)!;
+      const path = `/open-apis/im/v1/messages/${botMessageIdFor(reply)}`;
+      const edit = h.patches().filter(call => call.args[4] === path).at(-1);
+      return edit ? cardText(parsePatchCard(edit)) : replyText(reply);
+    };
+    await wait(() => latestText('om_a').includes('approved:reject'), 'A denied');
     assert.deepEqual(pending(threadA.id), [], 'A is denied');
     assert.deepEqual(pending(threadB.id), approvalsB, 'B is untouched');
-    assert.ok(replyText(h.replies().filter(r => to(r) === 'om_a').at(-1)!).includes('approved:reject'));
+    assert.doesNotMatch(latestText('om_b'), /approved:reject/);
   } finally {
     await h.close();
   }
@@ -2185,7 +2192,8 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     h.settings(); await h.live(); h.push.putSettings({ enabled: true, baseUrl: 'https://example.invalid' });
     // A turn started from Feishu: the chat answers in the conversation itself.
     h.deliver(event('om_ask', 'approve this')); await wait(() => h.replies().length === 1, 'the waiting notice');
-    assert.match(replyText(h.replies()[0]), /等你批准/); await pause(150);
+    assert.match(replyText(h.replies()[0]), /等你批准/);
+    await h.push.settle();
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['approval', 'dropped', 'covered_by_feishu_chat']);
     assert.equal((await h.push.status()).dropped, 0, 'nothing was lost, so nothing counts as dropped');
     assert.equal(h.pushes().length, 0, 'and nothing was pushed');
@@ -2202,7 +2210,8 @@ test('while the chat is live and carries a turn, the push stands back for its wa
     // A failure of a carried turn is answered in the chat too.
     h.deliver(event('om_new', '/new')); await wait(() => h.replies().length === 2, 'the new conversation hint');
     h.deliver(event('om_flaky', 'flaky')); await wait(() => h.replies().length === 3, 'the failure notice');
-    assert.match(replyText(h.replies()[2]), /这一轮没跑完/); await pause(150);
+    assert.match(replyText(h.replies()[2]), /这一轮没跑完/);
+    await h.push.settle();
     assert.deepEqual(outcome((await h.push.status()).records[0]), ['failure', 'dropped', 'covered_by_feishu_chat']);
     assert.equal(h.pushes().length, 1);
   } finally { await h.close(); }

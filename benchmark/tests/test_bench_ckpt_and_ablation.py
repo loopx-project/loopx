@@ -648,3 +648,89 @@ def test_native_codex_ordinal_rollout_prefix_extraction(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="summary_only_archive_rejected"):
         extract_visible_history_prefix(rollout, turn_id="turn-missing", seq=2)
+
+
+@pytest.mark.parametrize("payload", [
+    {"type": "task_started", "turn_id": "t"},
+    {"type": "task_complete", "root_turn_id": "t"},
+    {"type": "turn_aborted", "turn_id": "t"},
+])
+def test_native_cut_requires_completed_turn(tmp_path: Path, payload: dict) -> None:
+    source = tmp_path / "session.jsonl"
+    source.write_text(json.dumps({"type": "event_msg", "ordinal": 0, "payload": payload}))
+    with pytest.raises(ValueError, match="requires task_complete"):
+        extract_visible_history_prefix(source, turn_id="t", seq=0)
+
+
+def test_native_cut_rejects_missing_ordinal(tmp_path: Path) -> None:
+    source = tmp_path / "session.jsonl"
+    event = {"type": "event_msg", "ordinal": 1, "payload": {"type": "task_complete", "turn_id": "t"}}
+    source.write_text(json.dumps(event))
+    with pytest.raises(ValueError, match="contiguous"):
+        extract_visible_history_prefix(source, turn_id="t", seq=1)
+
+
+def test_embedded_worker_journals_and_dual_replay(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmark.runtime import bench_ckpt
+
+    fx = _build_fixture_run(tmp_path / "src")
+    authority = fx["loopx_state"] / "terminal_authority"
+    journals = authority / "goals" / "example" / "turns"
+    journals.mkdir(parents=True)
+    checkpoint = tmp_path / "bundle"
+
+    def pack():
+        return pack_bench_ckpt(
+            destination=checkpoint, task_id="grid_turing_robot", stage="mid_plateau",
+            workspace=fx["workspace"], external_state=fx["external_state"],
+            rollout_path=fx["rollout"], turn_id="turn-003", seq=3,
+            loopx_state=fx["loopx_state"], scorer_argv=fx["scorer_argv"],
+            dead_end_fingerprints=fx["dead_ends"],
+        )
+
+    marker = authority / "benchmark-pending-turn.json"
+    marker.write_text("{}")
+    with pytest.raises(ValueError, match="pending benchmark"):
+        pack()
+    marker.unlink()
+    for i in range(1, 4):
+        key = f"turn-{i}"
+        effect = f"eff-{i:03d}"
+        journal = {
+            "turn_key": key, "status": "committed", "quota_spend": {"appended": True},
+            "receipt": {"ok": True, "turn_key": key, "settlement_effect_id": effect},
+            "plan": {"transaction": {"settlement_plan": {"identity": {"effect_id": effect}}}},
+        }
+        path = journals / f"{key}.json"
+        path.write_text(json.dumps(journal))
+
+    path.write_text(json.dumps(dict(journal, status="in_progress")))
+    with pytest.raises(ValueError, match="uncommitted"):
+        pack()
+    path.write_text(json.dumps(dict(journal, turn_key="another")))
+    with pytest.raises(ValueError, match="receipt mismatch"):
+        pack()
+    path.write_text(json.dumps(journal))
+    quota = fx["loopx_state"] / "quota.json"
+    original = quota.read_bytes()
+    quota.write_text(json.dumps({"settled_effect_ids": ["eff-001", "eff-002", "placeholder"]}))
+    with pytest.raises(ValueError, match="settlement coverage"):
+        pack()
+    quota.write_bytes(original)
+    raw = fx["external_state"] / "terminal_sessions" / "worker.jsonl"
+    raw.parent.mkdir()
+    events = fx["rollout"].read_bytes().splitlines(keepends=True)
+    raw.write_bytes(b"".join(events))
+    with pytest.raises(ValueError, match="outside the visible history"):
+        pack()
+    raw.write_bytes(b"".join(events[:4]))
+    sealed = pack()
+
+    def drop_last_attached(clone_dir: Path, effect_id: str) -> None:
+        if clone_dir.name == "restore-b-attached" and effect_id == "eff-003":
+            return
+        assert_not_historical_effect_replay(clone_dir, effect_id)
+
+    monkeypatch.setattr(bench_ckpt, "assert_not_historical_effect_replay", drop_last_attached)
+    with pytest.raises(RuntimeError, match="replay was not rejected"):
+        qualify_local_bundle(checkpoint, sealed["checkpoint_sha256"], tmp_path / "qualify")

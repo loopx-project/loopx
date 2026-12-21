@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 from urllib.parse import urlsplit
 
 from .control_plane.projects.registry_codec import mutate_project_registry
@@ -45,6 +46,7 @@ CODEX_THREAD_HOST_SURFACES = frozenset(
     }
 )
 ANTIGRAVITY_THREAD_HOST_SURFACES = frozenset({"agy", "antigravity-app"})
+MANAGED_RUNTIME_THREAD_HOST_SURFACES = frozenset({"managed_runtime"})
 _CODEX_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 AGENT_BINDING_ROUTE_SCHEMA_VERSION = "loopx_agent_binding_route_v0"
@@ -159,12 +161,52 @@ def antigravity_conversation_deep_link_locator(value: Any) -> dict[str, str]:
     }
 
 
-def host_thread_deep_link_locator(value: Any) -> dict[str, str]:
-    """Parse one canonical Codex or Antigravity task deep link without granting authority."""
+def managed_runtime_session_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical LoopX managed-runtime session deep link without granting authority."""
 
     raw_link = str(value or "").strip()
-    if raw_link.lower().startswith("conversation://"):
+    try:
+        parsed = urlsplit(raw_link)
+    except ValueError as exc:
+        raise ValueError(
+            "thread_link must be a canonical LoopX managed session deep link"
+        ) from exc
+    if (
+        parsed.scheme.lower() != "loopx"
+        or parsed.netloc.lower() != "sessions"
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("thread_link must use loopx://sessions/<session-id>")
+    path_parts = parsed.path.split("/")
+    if len(path_parts) != 2 or path_parts[0] or not path_parts[1] or "%" in path_parts[1]:
+        raise ValueError("thread_link must address exactly one LoopX managed session")
+    if path_parts[1].lower() == "new":
+        raise ValueError("thread_link must address an existing LoopX managed session")
+    thread_id = normalize_thread_id(path_parts[1])
+    if thread_id is None or _CODEX_THREAD_ID_RE.fullmatch(thread_id) is None:
+        raise ValueError("thread_link must include a LoopX managed session id")
+    return {
+        "schema_version": HOST_SESSION_LOCATOR_SCHEMA_VERSION,
+        "kind": "managed_runtime_deep_link",
+        "status": "parsed",
+        "host_family": "managed_runtime",
+        "thread_id": thread_id,
+        "deep_link": f"loopx://sessions/{thread_id}",
+        "context_scope_ref": f"host-session:managed_runtime:{thread_id}",
+        "authority": "locator_only",
+    }
+
+
+def host_thread_deep_link_locator(value: Any) -> dict[str, str]:
+    """Parse one canonical Codex, Antigravity, or LoopX managed session deep link without granting authority."""
+
+    raw_link = str(value or "").strip()
+    lowered = raw_link.lower()
+    if lowered.startswith("conversation://"):
         return antigravity_conversation_deep_link_locator(raw_link)
+    if lowered.startswith("loopx://"):
+        return managed_runtime_session_deep_link_locator(raw_link)
     return codex_thread_deep_link_locator(raw_link)
 
 
@@ -280,17 +322,26 @@ def resolve_thread_agent_binding(
     return base
 
 
-def collect_accepted_bindings(goals: Iterable[Any]) -> list[dict[str, str]]:
+def collect_accepted_bindings(
+    goals: Iterable[Any],
+    *,
+    managed_bindings: Iterable[Mapping[str, Any]] | None = None,
+) -> list[dict[str, str]]:
     """Return every thread binding the owner accepts, deduplicated, first seen first.
 
-    `_bindings_for_goal` is the single normalisation rule, so an entry the owner
-    cannot name is dropped here rather than counted or published downstream.
+    `_bindings_for_goal` normalises project-registry host bindings; optional
+    `managed_bindings` merges Core `managed_runtime` sessions already classified
+    by the TypeScript peer-route owner for the supplied Goals.
     """
 
+    goal_list = [raw_goal for raw_goal in goals if isinstance(raw_goal, dict)]
+    goal_ids = {
+        str(raw_goal["id"]).strip()
+        for raw_goal in goal_list
+        if isinstance(raw_goal.get("id"), str) and str(raw_goal["id"]).strip()
+    }
     accepted: list[dict[str, str]] = []
-    for raw_goal in goals:
-        if not isinstance(raw_goal, dict):
-            continue
+    for raw_goal in goal_list:
         for binding in _bindings_for_goal(raw_goal):
             candidate = {
                 "thread_id": binding["thread_id"],
@@ -299,6 +350,27 @@ def collect_accepted_bindings(goals: Iterable[Any]) -> list[dict[str, str]]:
             }
             if candidate not in accepted:
                 accepted.append(candidate)
+    if managed_bindings is not None:
+        for item in managed_bindings:
+            if not isinstance(item, Mapping):
+                continue
+            item_goal_id = str(item.get("goal_id") or "").strip()
+            if goal_ids and item_goal_id and item_goal_id not in goal_ids:
+                continue
+            try:
+                thread_id = normalize_thread_id(item.get("thread_id"))
+                host_surface = _normalized_host_surface(item.get("host_surface"))
+                bound_agent = normalize_todo_claimed_by(item.get("agent_id"))
+            except ValueError:
+                continue
+            if thread_id and bound_agent:
+                candidate = {
+                    "thread_id": thread_id,
+                    "host_surface": host_surface,
+                    "agent_id": bound_agent,
+                }
+                if candidate not in accepted:
+                    accepted.append(candidate)
     return accepted
 
 
@@ -306,6 +378,7 @@ def summarize_agent_binding_routes(
     goals: Iterable[Any],
     *,
     agent_id: Any,
+    managed_bindings: Iterable[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Classify which published bindings address one Agent, keeping full identity.
 
@@ -325,7 +398,7 @@ def summarize_agent_binding_routes(
     """
 
     wanted = normalize_todo_claimed_by(agent_id)
-    accepted = collect_accepted_bindings(goals)
+    accepted = collect_accepted_bindings(goals, managed_bindings=managed_bindings)
     candidates = [
         {"thread_id": item["thread_id"], "host_surface": item["host_surface"]}
         for item in accepted
@@ -346,6 +419,11 @@ def summarize_agent_binding_routes(
         outcome = ROUTE_SINGLE_CANDIDATE
     else:
         outcome = ROUTE_MULTIPLE_CANDIDATES
+    provenance = (
+        "run_history.goals[].coordination.thread_agent_bindings"
+        if managed_bindings is None
+        else "run_history.goals[].coordination.thread_agent_bindings+chat.sessions.managed_runtime"
+    )
     return {
         "schema_version": AGENT_BINDING_ROUTE_SCHEMA_VERSION,
         "agent_id": wanted or "",
@@ -354,7 +432,7 @@ def summarize_agent_binding_routes(
         "candidate_count": len(candidates),
         "candidates": candidates,
         "scope": "goals_supplied",
-        "provenance": "run_history.goals[].coordination.thread_agent_bindings",
+        "provenance": provenance,
     }
 
 
@@ -375,15 +453,22 @@ def _registry_thread_binding_request(
     normalized_thread_id: str | None
     if thread_link:
         session_locator = host_thread_deep_link_locator(thread_link)
+        host_family = session_locator["host_family"]
         link_surfaces = (
             ANTIGRAVITY_THREAD_HOST_SURFACES
-            if session_locator["host_family"] == "antigravity"
+            if host_family == "antigravity"
+            else MANAGED_RUNTIME_THREAD_HOST_SURFACES
+            if host_family == "managed_runtime"
             else CODEX_THREAD_HOST_SURFACES
         )
         if normalized_surface is not None and normalized_surface not in link_surfaces:
-            if session_locator["host_family"] == "antigravity":
+            if host_family == "antigravity":
                 raise ValueError(
                     "Antigravity conversation deep links require an Antigravity host surface"
+                )
+            if host_family == "managed_runtime":
+                raise ValueError(
+                    "LoopX managed session deep links require the managed_runtime host surface"
                 )
             raise ValueError("Codex task deep links require a Codex host surface")
         normalized_thread_id = session_locator["thread_id"]
@@ -403,6 +488,9 @@ def _registry_thread_binding_request(
                 ANTIGRAVITY_THREAD_HOST_SURFACES
                 if session_locator is not None
                 and session_locator["host_family"] == "antigravity"
+                else MANAGED_RUNTIME_THREAD_HOST_SURFACES
+                if session_locator is not None
+                and session_locator["host_family"] == "managed_runtime"
                 else CODEX_THREAD_HOST_SURFACES
             )
         )
@@ -523,6 +611,8 @@ def resolve_registry_thread_agent_binding(
     host_surface: str | None = None,
     thread_id: str | None = None,
     thread_link: str | None = None,
+    runtime_root: Path | str | None = None,
+    chat_runtime_roots: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Resolve one exact host thread across every Goal in a project registry."""
 
@@ -535,15 +625,37 @@ def resolve_registry_thread_agent_binding(
     except ValueError as exc:
         raise ThreadBindingRequestError("thread binding request is invalid") from exc
     payload = load_registry(registry_path) if registry_snapshot is None else registry_snapshot
+    goals = list(registry_goals(payload))
     raw_matches = [
         match
-        for goal in registry_goals(payload)
+        for goal in goals
         for match in _goal_registry_binding_matches(
             goal,
             thread_id=request.thread_id,
             candidate_surfaces=request.candidate_surfaces,
         )
     ]
+    if "managed_runtime" in request.candidate_surfaces:
+        from .control_plane.collaboration.managed_peer_sessions import (
+            observe_managed_peer_sessions,
+        )
+
+        managed = observe_managed_peer_sessions(
+            goals=goals,
+            registry_path=registry_path,
+            registry_snapshot=payload,
+            runtime_root=runtime_root,
+            chat_runtime_roots=chat_runtime_roots,
+        )
+        for row in managed.active_bindings:
+            if row["thread_id"] == request.thread_id:
+                raw_matches.append(
+                    {
+                        "goal_id": row["goal_id"],
+                        "agent_id": row["agent_id"],
+                        "host_surface": row["host_surface"],
+                    }
+                )
     return _registry_binding_resolution(request, raw_matches)
 
 

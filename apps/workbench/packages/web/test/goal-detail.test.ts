@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { parseGoalDetail } from '../src/loopx/goal-detail.js';
+import {
+  fetchGoalDetail,
+  parseGoalDetail,
+} from '../src/loopx/goal-detail.js';
 
 const goalId = 'goal-26a400f5-e498-4100-8e7f-292fc9dd1c88';
 
@@ -84,4 +87,112 @@ test('unknown, unrecognized, malformed and capped host rows leave coverage incom
   }
   assert.equal(withHistory([{ id: goalId, host_thread_activity: activity([]) }]), null);
   assert.equal(withHistory([{ id: goalId }]), null);
+});
+
+test('only matching hosts and credentials share a pending Goal read', async () => {
+  const saved = globalThis.fetch;
+  const urls: string[] = [];
+  globalThis.fetch = async input => {
+    urls.push(String(input));
+    return Response.json(scoped({ status: 'active' }));
+  };
+  try {
+    await Promise.all([
+      fetchGoalDetail('one', goalId, { hostId: 'alpha' }),
+      fetchGoalDetail('one', goalId, { hostId: 'alpha' }),
+      fetchGoalDetail('one', goalId, { hostId: 'beta' }),
+      fetchGoalDetail('two', goalId, { hostId: 'alpha' }),
+    ]);
+    assert.equal(urls.length, 3);
+    assert.match(urls[0], /^\/api\/hosts\/alpha\/proxy\/loopx\/status/);
+    assert.match(urls[1], /^\/api\/hosts\/beta\/proxy\/loopx\/status/);
+    await fetchGoalDetail('one', goalId, { hostId: 'alpha' });
+    assert.equal(urls.length, 4);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('fetchGoalDetail keeps shared transport alive while any caller remains, aborts and evicts on last caller abort, and lets reopen finish before a slow prior fetch settles', async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    const transportSignals: (AbortSignal | undefined)[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    let releaseSecond!: () => void;
+    const secondGate = new Promise<void>(resolve => { releaseSecond = resolve; });
+    const makeResponse = (title: string) =>
+      new Response(
+        JSON.stringify(scoped({
+          status: 'active_state_agent_todo',
+          activation_state: 'active',
+          recommended_action: title,
+          goal_channel_projection: { display_name: title },
+          user_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+          agent_todos: { open_count: 0, done_count: 0, total_count: 0, items: [] },
+        })),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+
+    let callIndex = 0;
+    globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const idx = callIndex++;
+      transportSignals.push(init?.signal ?? undefined);
+      if (idx === 0) {
+        // Deliberately wait on firstGate even after abort to prove late settlement
+        // cannot clobber the reopened request's entry.
+        await firstGate;
+        return makeResponse('Stale First Response');
+      }
+      await secondGate;
+      return makeResponse('Fresh Reopened Response');
+    }) as typeof fetch;
+
+    // 1. Pre-aborted caller never starts a transport.
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(() => fetchGoalDetail('tok', goalId, { signal: preAborted.signal }), { name: 'AbortError' });
+    assert.equal(callIndex, 0);
+
+    // 2. Two callers share one transport; aborting the first keeps the shared transport alive.
+    const c1 = new AbortController();
+    const c2 = new AbortController();
+    const p1 = fetchGoalDetail('tok', goalId, { signal: c1.signal });
+    const p2 = fetchGoalDetail('tok', goalId, { signal: c2.signal });
+    assert.equal(callIndex, 1);
+    assert.equal(transportSignals[0]?.aborted, false);
+
+    c1.abort();
+    await assert.rejects(() => p1, { name: 'AbortError' });
+    assert.equal(transportSignals[0]?.aborted, false, 'shared transport must stay alive while caller 2 remains');
+
+    // A third caller joining while caller 2 is still alive still shares transport 0.
+    const c3 = new AbortController();
+    const p3 = fetchGoalDetail('tok', goalId, { signal: c3.signal });
+    assert.equal(callIndex, 1);
+
+    // 3. Aborting the remaining callers cancels transport 0 and evicts it immediately.
+    c2.abort();
+    await assert.rejects(() => p2, { name: 'AbortError' });
+    assert.equal(transportSignals[0]?.aborted, false, 'shared transport must stay alive while caller 3 remains');
+
+    c3.abort();
+    await assert.rejects(() => p3, { name: 'AbortError' });
+    assert.equal(transportSignals[0]?.aborted, true, 'last caller abort must cancel shared transport');
+
+    // 4. Reopening the same Goal opens a fresh second GET and resolves BEFORE transport 0 settles.
+    const c4 = new AbortController();
+    const p4 = fetchGoalDetail('tok', goalId, { signal: c4.signal });
+    assert.equal(callIndex, 2);
+    assert.equal(transportSignals[1]?.aborted, false);
+
+    releaseSecond();
+    const reopened = await p4;
+    assert.equal(reopened.title, 'Fresh Reopened Response');
+
+    releaseFirst();
+    await new Promise(resolve => setTimeout(resolve, 10));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

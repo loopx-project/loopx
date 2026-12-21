@@ -5,7 +5,10 @@
  * and `markdown_parts.py` as the single cross-stack source of truth.
  */
 
-import { LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError } from "./outbound-readback.ts";
+import {
+  LARK_POST_REQUEST_MAX_BYTES, LarkOutboundTextError, larkReadbackMatchesOutbound, replyParentsMatch, replyPlacementMatches,
+  larkPreviewBody, normalizeLarkOutboundText, presentLarkConversationText, textPreviewBodyMatches, validateLarkTextRequestSize,
+} from "./outbound-readback.ts";
 
 const FENCE_OPEN_RE = /^ {0,3}(`{3,}|~{3,})/;
 const FENCE_OPEN_LINE_RE = /^ {0,3}(`{3,}|~{3,})[^\n]*\n/;
@@ -132,11 +135,10 @@ function normalizeStrongLine(line: string): string {
   return chunks.join("");
 }
 
-/** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
-export function normalizeLarkMarkdownEmphasis(text: string): string {
+function mapProse(lines: string[], rewrite: (line: string) => string): string {
   const out: string[] = [];
   let fence: [string, number] | null = null;
-  for (const line of splitLinesKeepEnds(text)) {
+  for (const line of lines) {
     const match = FENCE_OPEN_RE.exec(line);
     if (fence !== null) {
       out.push(line);
@@ -155,14 +157,52 @@ export function normalizeLarkMarkdownEmphasis(text: string): string {
       out.push(line);
       continue;
     }
-    out.push(normalizeStrongLine(line));
+    out.push(rewrite(line));
   }
   return out.join("");
 }
 
+/** Repair paired strong spans at Feishu post renderer punctuation boundaries. */
+export function normalizeLarkMarkdownEmphasis(text: string): string {
+  return mapProse(splitLinesKeepEnds(text), normalizeStrongLine);
+}
+
+const ANSWER_IMAGE = /(?<!\\)!\[([^\]\n]*)\]\(\s*(?:<([^<>\n]+)>|([^\s<>()]+))(?:[ \t]+(?:"[^"\n]*"|'[^'\n]*'))?\s*\)/g;
+const CODE_SPAN = /(?<!\x60)(\x60+)(?!\x60).*?(?<!\x60)\1(?!\x60)/g;
+
+/** Extract once per answer. Source and download permissions stay with the original worker. */
+export function privateAnswerImages({ text, view }: {
+  text: string; view: "answer" | "progress" | "historical";
+}): [string, string[]] {
+  const targets = new Map<string, number>();
+  const rewrite = (part: string) => part.replace(ANSWER_IMAGE, (_, alt, bracketed, plain) => {
+    const url: string = bracketed ?? plain;
+    if (!targets.has(url)) targets.set(url, targets.size + 1);
+    const caption = alt || "图片 " + targets.get(url);
+    if (!url.startsWith("https://")) return caption;
+    return "[" + caption + "](" + (url.includes(" ") ? "<" + url + ">" : url) + ")";
+  });
+  // Preserve Python splitlines(keepends=True), including CRLF and Unicode separators.
+  const lines = text.split(/(?<=\r)(?!\n)|(?<=[\n\v\f\x1c-\x1e\x85\u2028\u2029])/);
+  const body = mapProse(lines, line => {
+    if (line.startsWith("    ") || line.startsWith("\t")) return line;
+    let start = 0, result = "";
+    for (const span of line.matchAll(CODE_SPAN)) {
+      result += rewrite(line.slice(start, span.index)) + span[0];
+      start = span.index + span[0].length;
+    }
+    return result + rewrite(line.slice(start));
+  });
+  // Historical proof compares the original post, including its image markup.
+  return [view === "answer" ? body : presentLarkConversationText(view === "progress" ? body : text), [...targets.keys()]];
+}
+
+function markdownRow(text: string) {
+  return [{ tag: "md", text: normalizeLarkMarkdownEmphasis(text) }];
+}
+
 export function larkMarkdownPostContent(text: string, imageKeys: readonly string[] = []): string {
-  const normalized = normalizeLarkMarkdownEmphasis(text);
-  const contentRows: unknown[] = [[{ tag: "md", text: normalized }]];
+  const contentRows: unknown[] = [markdownRow(text)];
   for (const key of imageKeys) {
     contentRows.push([{ tag: "img", image_key: key }]);
   }
@@ -231,27 +271,50 @@ function singleMarkdownPost(
   return node.tag === "md" && typeof node.text === "string" ? node.text : null;
 }
 
-export function larkMarkdownPreviewMatches(params: {
+type PostPreview = {
   text: string;
   payload: Record<string, unknown>;
   attachmentKeys?: readonly string[];
   imageKeys?: readonly string[];
-}): boolean {
-  const { text, payload, attachmentKeys = [], imageKeys = [] } = params;
-  const data = payload.data;
-  let calls = payload.api;
-  if (calls === undefined && isPlainRecord(data)) {
-    calls = data.api;
+};
+
+function postPreviewBodyMatches(body: Record<string, unknown>, preview: PostPreview): boolean {
+  return body.msg_type === "post" &&
+    singleMarkdownPost(body.content, preview.attachmentKeys, preview.imageKeys) === normalizeLarkMarkdownEmphasis(preview.text);
+}
+
+function fitsPost(body: Record<string, unknown>): boolean {
+  return Buffer.byteLength(pythonCompactJson(body)) <= LARK_POST_REQUEST_MAX_BYTES;
+}
+
+export function prepareLarkPostEdit(value: string): { text: string; content: string } | null {
+  const text = normalizeLarkOutboundText(value, { limit: null, preserveFormat: true });
+  const content = larkMarkdownPostContent(text);
+  return fitsPost({ msg_type: "post", content }) ? { text, content } : null;
+}
+
+export function larkMarkdownPreviewMatches(preview: PostPreview): boolean {
+  const body = larkPreviewBody(preview.payload);
+  return body !== null && postPreviewBodyMatches(body, preview) && fitsPost(body);
+}
+
+/** Validate the exact wire body and plan an oversized post in the same call. */
+export function planLarkReplyPreview(preview: PostPreview & { markdown: boolean }):
+  { parts: null } | { parts: string[]; template: Record<string, unknown> } | null {
+  const body = larkPreviewBody(preview.payload);
+  if (!body) return null;
+  if (!preview.markdown) {
+    if (!textPreviewBodyMatches(body, preview.text)) return null;
+    validateLarkTextRequestSize(body);
+    return { parts: null };
   }
-  if (!Array.isArray(calls) || calls.length !== 1) return false;
-  const call = calls[0];
-  const body = isPlainRecord(call) ? call.body : null;
-  return (
-    isPlainRecord(body) &&
-    body.msg_type === "post" &&
-    singleMarkdownPost(body.content, attachmentKeys, imageKeys) ===
-      normalizeLarkMarkdownEmphasis(text)
-  );
+  if (!postPreviewBodyMatches(body, preview)) return null;
+  if (fitsPost(body)) return { parts: null };
+  const parts = splitLarkMarkdownPosts(preview.text, body);
+  if (parts.length < 2) {
+    throw new LarkOutboundTextError("provider post serialization cannot fit the rich part plan");
+  }
+  return { parts, template: body };
 }
 
 function unescapeXmlAttr(raw: string): string {
@@ -285,6 +348,7 @@ function readbackPost(
   attachmentKeys: readonly string[],
   attachmentNames: readonly string[],
   imageKeys: readonly string[],
+  authoredRows = false,
 ): [string, string[]] | null {
   const msgType = message.msg_type !== undefined ? message.msg_type : message.message_type;
   if (msgType !== "post") return null;
@@ -305,6 +369,11 @@ function readbackPost(
       } catch {
         return null;
       }
+    }
+    if (authoredRows && isPlainRecord(actual) && "content_v2" in actual) {
+      // A raw paired read carries a rendered preview alongside the authored rows.
+      if (Object.keys(actual).some(k => !["title", "content", "content_v2"].includes(k))) return null;
+      actual = { zh_cn: { title: actual.title, content: actual.content_v2 } };
     }
     if (isPlainRecord(actual) && attachmentKeys.length > 0) {
       files = actual.files;
@@ -368,6 +437,10 @@ function readbackPost(
   return [actual, resolvedKeys];
 }
 
+function postTextMatches(actual: string, text: string): boolean {
+  return actual.replace(/\r\n/g, "\n").trim() === normalizeLarkMarkdownEmphasis(text);
+}
+
 export function larkMarkdownReadbackAttachmentKeys(params: {
   text: string;
   message: Record<string, unknown>;
@@ -379,7 +452,7 @@ export function larkMarkdownReadbackAttachmentKeys(params: {
   const parsed = readbackPost(message, attachmentKeys, attachmentNames, imageKeys);
   if (!parsed) return null;
   const [actual, keys] = parsed;
-  return actual.replace(/\r\n/g, "\n").trim() === normalizeLarkMarkdownEmphasis(text) ? keys : null;
+  return postTextMatches(actual, text) ? keys : null;
 }
 
 export function larkMarkdownReadbackMatches(params: {
@@ -392,44 +465,102 @@ export function larkMarkdownReadbackMatches(params: {
   return larkMarkdownReadbackAttachmentKeys(params) !== null;
 }
 
-/** Measure exact provider post request JSON size in UTF-8 bytes. */
-export function postRequestBytes(text: string, template: Record<string, unknown>): number {
-  const content = JSON.parse(larkMarkdownPostContent(text)) as Record<string, unknown>;
-  let authored: unknown = template.content ?? {};
+/** Require fresh route and content evidence on the post that supplies download keys. */
+export function postResourceKeys(params: {
+  message: Record<string, unknown>; chatId: string; text: string; keys: string[];
+} & (
+  | { kind: "file"; names: string[]; sourceId: string; parents: string[] | null }
+  | { kind: "image"; botIds?: [string, string] | null }
+)): string[] | null {
+  const { message, chatId, text, keys } = params;
+  if (!chatId || message.chat_id !== chatId || (message.deleted !== undefined && message.deleted !== false)) return null;
+  const sender = message.sender;
+  // Formatted file replies may omit the sender. Image recovery always requires an App.
+  if (params.kind === "image" || sender !== undefined) {
+    if (!isPlainRecord(sender) || sender.sender_type !== "app") return null;
+    if (params.kind === "image" && params.botIds &&
+        (typeof sender.id !== "string" || !sender.id || !params.botIds.includes(sender.id))) return null;
+  }
+  if (params.kind === "file" && (!params.sourceId || message.message_id === params.sourceId ||
+      replyParentsMatch(params.parents, params.sourceId) !== true)) return null;
+  try {
+    const normalized = normalizeLarkOutboundText(text, { limit: null, preserveFormat: true });
+    if (params.kind === "file") {
+      return larkMarkdownReadbackAttachmentKeys({
+        text: normalized, message, attachmentKeys: keys, attachmentNames: params.names,
+      });
+    }
+    const post = readbackPost(message, [], [], keys, true);
+    return post && postTextMatches(post[0], normalized) ? keys : null;
+  } catch (error) {
+    if (error instanceof LarkOutboundTextError) return null;
+    throw error;
+  }
+}
+
+export function imagePostMatches({ message, chatId, text, imageKeys, botIds }: {
+  message: Record<string, unknown>; chatId: string; text: string; imageKeys: string[];
+  botIds: [string, string] | null;
+}): boolean {
+  return postResourceKeys({ kind: "image", message, chatId, text, keys: imageKeys, botIds }) !== null;
+}
+
+/** Verify one live observation, including both possible bodies during edit recovery. */
+export function verifyLarkReplyReadback(params: {
+  route: Parameters<typeof replyPlacementMatches>[0];
+  message: Record<string, unknown>;
+  text: string;
+  markdown: boolean;
+  previousText?: string | null;
+  editing: boolean;
+  attachmentKeys: string[];
+  attachmentNames: string[];
+  imageKeys: string[];
+  verifiedBotAliases: Record<string, string> | null;
+}): { placement: boolean | null; matches: boolean; previous: boolean } {
+  const { route, message, text, previousText } = params;
+  const placement = replyPlacementMatches(route, message, params.editing);
+  if (!params.markdown) {
+    const matches = larkReadbackMatchesOutbound({
+      outboundText: text, message, verifiedBotAliases: params.verifiedBotAliases,
+    });
+    return { placement, matches, previous: false };
+  }
+  const post = readbackPost(message, params.attachmentKeys, params.attachmentNames, params.imageKeys);
+  const matches = post !== null && postTextMatches(post[0], text);
+  const previous = !matches && previousText != null && post !== null && postTextMatches(post[0], previousText);
+  return { placement, matches, previous };
+}
+
+/** Compute fixed envelope bytes once. Each candidate only changes the escaped text literal. */
+function postByteCounter(template: Record<string, unknown>): (text: string) => number {
+  let authored: unknown = template.content;
   if (typeof authored === "string") {
-    const parsed = JSON.parse(authored) as Record<string, unknown>;
-    const zh = isPlainRecord(parsed.zh_cn) ? parsed.zh_cn : null;
-    const rows = zh && Array.isArray(zh.content) ? zh.content : null;
-    const firstRow = rows && Array.isArray(rows[0]) ? rows[0] : null;
-    const firstNode = firstRow && isPlainRecord(firstRow[0]) ? firstRow[0] : null;
-    const oldText = firstNode?.text;
+    const parsed = JSON.parse(authored);
+    const oldText = parsed?.zh_cn?.content?.[0]?.[0]?.text;
     if (typeof oldText === "string") {
-      const newText = ((content.zh_cn as Record<string, unknown>).content as Array<Array<Record<string, unknown>>>)[0][0].text as string;
-      for (const asciiOnly of [false, true]) {
-        const oldLiteral = asciiOnly ? escapeJsonAscii(oldText) : JSON.stringify(oldText);
-        const idx = authored.indexOf(oldLiteral);
-        if (idx >= 0) {
-          const replacement = asciiOnly ? escapeJsonAscii(newText) : JSON.stringify(newText);
-          const replaced = authored.slice(0, idx) + replacement + authored.slice(idx + oldLiteral.length);
-          const body = { ...template, content: replaced };
-          return Buffer.byteLength(pythonCompactJson(body), "utf8");
-        }
+      for (const encode of [(value: string) => JSON.stringify(value), escapeJsonAscii]) {
+        const literal = encode(oldText);
+        if (!authored.includes(literal)) continue;
+        // The CLI serializes content inside the outer JSON string. Subtract
+        // and add the same pair of quotes to account for this second escaping.
+        const fixed = Buffer.byteLength(pythonCompactJson(template)) - Buffer.byteLength(JSON.stringify(literal));
+        return text => fixed + Buffer.byteLength(JSON.stringify(encode(normalizeLarkMarkdownEmphasis(text))));
       }
     }
     authored = parsed;
   }
-  if (isPlainRecord(authored)) {
-    for (const [k, v] of Object.entries(authored)) {
-      if (k !== "zh_cn") content[k] = v;
-    }
-    const locale = authored.zh_cn;
-    if (isPlainRecord(locale) && Array.isArray(locale.content)) {
-      const mdRow = ((content.zh_cn as Record<string, unknown>).content as unknown[])[0];
-      content.zh_cn = { ...locale, content: [mdRow, ...locale.content.slice(1)] };
-    }
-  }
-  const body = { ...template, content: pythonCompactJson(content) };
-  return Buffer.byteLength(pythonCompactJson(body), "utf8");
+  const content = isPlainRecord(authored) ? authored : {};
+  const locale = isPlainRecord(content.zh_cn) && Array.isArray(content.zh_cn.content) ? content.zh_cn : {};
+  const tail = Array.isArray(locale.content) ? locale.content.slice(1) : [];
+  return text => {
+    const post = { ...content, zh_cn: { ...locale, content: [markdownRow(text), ...tail] } };
+    return Buffer.byteLength(pythonCompactJson({ ...template, content: pythonCompactJson(post) }));
+  };
+}
+
+export function postRequestBytes(text: string, template: Record<string, unknown>): number {
+  return postByteCounter(template)(text);
 }
 
 function splitMarkdownBlocks(text: string): string[] {
@@ -598,9 +729,11 @@ export function splitLarkMarkdownPosts(
   template: Record<string, unknown>,
   maxBytes = LARK_POST_REQUEST_MAX_BYTES,
 ): string[] {
-  if (postRequestBytes(text, template) <= maxBytes) {
+  const bytes = postByteCounter(template);
+  if (bytes(text) <= maxBytes) {
     return [text];
   }
+  const blocks = splitMarkdownBlocks(text);
   let total = 2;
   let pieces: string[] = [];
   while (true) {
@@ -608,9 +741,9 @@ export function splitLarkMarkdownPosts(
     let current = "";
     const fits = (body: string): boolean => {
       const marked = `（${total}/${total}）\n\n${body}`;
-      return postRequestBytes(marked, template) <= maxBytes;
+      return bytes(marked) <= maxBytes;
     };
-    for (const block of splitMarkdownBlocks(text)) {
+    for (const block of blocks) {
       if (fits(current + block)) {
         current += block;
         continue;
@@ -628,60 +761,23 @@ export function splitLarkMarkdownPosts(
     total = pieces.length;
   }
   const parts = pieces.map((part, idx) => `（${idx + 1}/${total}）\n\n${part}`);
-  if (parts.some((part) => postRequestBytes(part, template) > maxBytes)) {
+  if (parts.some((part) => bytes(part) > maxBytes)) {
     throw new LarkOutboundTextError("rich part exceeds the provider request bound");
   }
   return parts;
 }
 
-export function markdownPostRpcDispatch(payload: Record<string, unknown>): unknown {
-  const op = String(payload.op ?? "");
-  switch (op) {
-    case "normalize_emphasis":
-      return normalizeLarkMarkdownEmphasis(String(payload.text ?? ""));
-    case "post_content":
-      return larkMarkdownPostContent(
-        String(payload.text ?? ""),
-        Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
-      );
-    case "preview_matches":
-      return larkMarkdownPreviewMatches({
-        text: String(payload.text ?? ""),
-        payload: isPlainRecord(payload.payload) ? payload.payload : {},
-        attachmentKeys: Array.isArray(payload.attachmentKeys) ? payload.attachmentKeys.map(String) : [],
-        imageKeys: Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
-      });
-    case "readback_attachment_keys":
-      return larkMarkdownReadbackAttachmentKeys({
-        text: String(payload.text ?? ""),
-        message: isPlainRecord(payload.message) ? payload.message : {},
-        attachmentKeys: Array.isArray(payload.attachmentKeys) ? payload.attachmentKeys.map(String) : [],
-        attachmentNames: Array.isArray(payload.attachmentNames) ? payload.attachmentNames.map(String) : [],
-        imageKeys: Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
-      });
-    case "readback_matches":
-      return larkMarkdownReadbackMatches({
-        text: String(payload.text ?? ""),
-        message: isPlainRecord(payload.message) ? payload.message : {},
-        attachmentKeys: Array.isArray(payload.attachmentKeys) ? payload.attachmentKeys.map(String) : [],
-        attachmentNames: Array.isArray(payload.attachmentNames) ? payload.attachmentNames.map(String) : [],
-        imageKeys: Array.isArray(payload.imageKeys) ? payload.imageKeys.map(String) : [],
-      });
-    case "post_request_bytes":
-      return postRequestBytes(
-        String(payload.text ?? ""),
-        isPlainRecord(payload.template) ? payload.template : {},
-      );
-    case "split_posts":
-      return splitLarkMarkdownPosts(
-        String(payload.text ?? ""),
-        isPlainRecord(payload.template) ? payload.template : {},
-        typeof payload.maxBytes === "number" ? payload.maxBytes : LARK_POST_REQUEST_MAX_BYTES,
-      );
-    default: {
-      const err = new Error(`unsupported markdown_post operation: ${op}`);
-      err.name = "ValueError";
-      throw err;
-    }
-  }
+// The extension host supplies one JSON argument to each named export.
+export function renderMarkdownPost({ text, imageKeys }: { text: string; imageKeys: string[] }): string {
+  return larkMarkdownPostContent(text, imageKeys);
+}
+
+type PostRequest = { text: string; template: Record<string, unknown> };
+
+export function measureMarkdownRequest({ text, template }: PostRequest): number {
+  return postRequestBytes(text, template);
+}
+
+export function splitMarkdownRequest({ text, template, maxBytes }: PostRequest & { maxBytes?: number }): string[] {
+  return splitLarkMarkdownPosts(text, template, maxBytes);
 }
