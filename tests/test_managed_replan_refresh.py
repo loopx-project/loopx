@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -477,7 +478,34 @@ def test_automatic_review_refreshes_changed_evidence_once(
     assert sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes()[before:].splitlines()) == 1
 
 
-def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatch, *, interrupt_scheduler):
+def _native_replan_debit(runtime, actor, identity):
+    from tests.control_plane.test_quota_settlement_cli import _run_generated_cli
+
+    def projected(command):
+        code, result = _run_generated_cli(command, registry_path=runtime.registry_path)
+        assert code == 0 and result["ok"], result
+        return result
+
+    wake = cli(runtime, "quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"],
+               "--codex-app", "--context-delivery", "off", "--turn-instance-id", "probe-next-wake")
+    recovery = wake["unsettled_host_turn_recovery"]
+    assert recovery["repair"] == "resume_prior_turn" and recovery["binding_kind"] == "autonomous_replan"
+    assert recovery["missing_receipts"] == ["quota_spend_receipt"]
+    channel = wake["interaction_contract"]["cli_channel"]
+    assert not channel["spend_allowed_now"] and not channel["spend_after_validation"]
+    guard = channel["next_cli_actions"][1]
+    assert "--todo-id" not in shlex.split(guard)
+    pending = projected(guard)
+    assert pending["heartbeat_receipt"]["settlement_identity"] == identity
+    assert not pending.get("selected_todo") and not pending["normal_delivery_allowed"]
+    owed = pending["settlement_owed"]
+    assert owed["kind"] == "quota_spend" and owed["effect_id"] == identity["effect_id"]
+    assert projected(owed["command"])["appended"] is True
+    assert projected(owed["command"])["appended"] is False
+    assert projected(guard)["effective_action"] == "heartbeat_settled_skip"
+
+
+def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatch, *, interrupt_scheduler, native):
     failure = replanned["response"]["native_loopx"]
     from loopx.capabilities.native_chat import managed_progress
     assert failure["error_code"] == "index_digest_conflict"
@@ -490,6 +518,20 @@ def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatc
                     {"attempt": {"status": "prepared"}}, {"writeback_confirmed": False},
                     {"failure": {**facts["failure"], "replayed": True}}):
         assert not service.admit(req, progress_settlement={**facts, **invalid})["resume_progress"]
+    if native:
+        _native_replan_debit(service.controller, actor, facts["identity"])
+        after = managed_progress._settlement_facts(service, replanned, failure, root)
+        admission = service.admit(req, progress_settlement=after)
+        assert admission["resume_progress"] and not admission.get("retry_spend")
+        for invalid in ({"settled": False}, {"pending_spend": True}, {"original_receipt": False},
+                        {"spend_run": {**after["spend_run"], "effect_ref": "other#quota_spend"}}):
+            assert not service.admit(req, progress_settlement={**after, **invalid})["resume_progress"]
+
+        def forbid_spend(*args, **kwargs):
+            pytest.fail("confirmation must not invoke the spend provider")
+
+        from loopx.cli_commands import turn_run_once
+        monkeypatch.setattr(turn_run_once, "spend_quota_slot", forbid_spend)
     if interrupt_scheduler:
         from test_managed_progress_recovery import _interrupt_scheduler
         _interrupt_scheduler(service, actor, monkeypatch)
@@ -508,6 +550,7 @@ def _resume_index_conflict(service, actor, replanned, root, attempts, monkeypatc
 
 
 @pytest.mark.parametrize("provider,legacy,interrupt", [
+    ("file", False, "native-index"), ("sqlite", False, "native-index"),
     ("file", False, "index"), ("sqlite", False, "index"),
     ("file", True, False), ("sqlite", False, False), ("file", True, True), ("sqlite", False, True),
     ("file", False, "lost"), ("sqlite", True, "lost"),
@@ -634,7 +677,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         return record(preview, status, **kwargs)
 
     with monkeypatch.context() as patch:
-        if interrupt == "index":
+        if interrupt in ("index", "native-index"):
             from loopx.control_plane.quota import slot_accounting
             record = slot_accounting.record_quota_slot_spend_from_preview
             patch.setattr(slot_accounting, "record_quota_slot_spend_from_preview", index_conflict)
@@ -647,7 +690,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         else:
             patch.setattr(quota, "build_quota_slot_preview", conflict)
         replanned = finish(runtime, continuation.advance_idle_session(service, actor))
-    if interrupt not in ("lost", "portfolio", "index"):
+    if interrupt not in ("lost", "portfolio", "index", "native-index"):
         assert attempts == [replanned["loopx_request"]["turn_instance_id"]] * 2
     if interrupt and interrupt != "portfolio":
         failure = replanned["response"]["native_loopx"]
@@ -658,10 +701,12 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         assert not managed_route._reviewed_work(runtime, actor, replanned)
         saved = capture.read_bytes()
         registry, root = managed_route.native_goal_source(runtime, actor["goal_id"])
-        if interrupt == "index":
-            repaired = _resume_index_conflict(
-                service, actor, replanned, root, attempts, monkeypatch, interrupt_scheduler=provider == "sqlite",
-            )
+        if interrupt in ("index", "native-index"):
+            with monkeypatch.context() as patch:
+                repaired = _resume_index_conflict(
+                    service, actor, replanned, root, attempts, patch,
+                    interrupt_scheduler=provider == "sqlite", native=interrupt == "native-index",
+                )
         else:
             repaired = _repair_failed_turn(registry, root, replanned["loopx_request"], failure)
         assert repaired["status"] == "committed" and repaired["result_kind"] == "replan_required"
