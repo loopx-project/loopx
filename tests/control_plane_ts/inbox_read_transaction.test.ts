@@ -438,6 +438,43 @@ test("peer-return transport reads remain pending until a concrete model Turn rec
   assert.equal(JSON.parse(readFileSync(delivery, "utf8")).model_turn.turn_instance_id, "turn-b");
 });
 
+test("only a matching peer delivery and consumption expose the requester decision to owner status", async t => {
+  const f = fixture(t);
+  const row = f.row(101, {source_kind: "peer", source_agent_id: "reviewer"});
+  const replies = join(f.base, "replies", row.request_id);
+  for (const dir of [replies, join(f.base, "decisions"), join(f.base, "roundtrips")]) mkdirSync(dir, {recursive: true});
+  const identity = {request_id: row.request_id, goal_id: row.goal_id, agent_id: row.agent_id, source_id: row.source_id, goal_ref: ref};
+  writeFileSync(join(f.base, "decisions", row.request_id + ".json"), JSON.stringify({...identity, decision: "adopt"}));
+  writeFileSync(join(f.base, "roundtrips", row.request_id + ".json"), JSON.stringify(identity));
+  writeFileSync(join(replies, "conclusion.json"), JSON.stringify({...identity, phase: "conclusion",
+    text: "Reviewed", decision: "adopt", created_at: "2026-10-19T00:00:00Z"}));
+  const delivery = {status: "delivered", kind: "requester_cli_read", request_id: row.request_id,
+    result_key: "conclusion", goal_ref: ref, model_turn: {turn_instance_id: "turn-a"}};
+  const scope = {request_id: row.request_id, goal_id: row.goal_id, goal_ref: ref, agent_id: "reviewer"};
+  const consumed = {...scope, disposition: "accepted", turn_instance_id: "turn-a"};
+  async function observe(receipt: JsonObject, sent: JsonObject, owner = true) {
+    writeFileSync(join(replies, "conclusion.delivery.json"), JSON.stringify(sent));
+    writeFileSync(join(replies, "conclusion.consumed.json"), JSON.stringify(receipt));
+    const before = sourceBytes(replies);
+    const page = await f.call("receipt_states", {rows: [row], include_agenda: true, include_requester_disposition: owner});
+    assert.deepEqual(sourceBytes(replies), before);
+    assert.ok(!JSON.stringify(page).includes("turn-a"));
+    return (page.return_items as JsonObject[][])[0][0].requester_disposition;
+  }
+  assert.equal(await observe(consumed, delivery), "accepted");
+  assert.equal(await observe(consumed, delivery, false), undefined);
+  assert.equal(await observe(scope, delivery), undefined);
+  for (const patch of [{agent_id: "other"}, {request_id: "f".repeat(64)}, {goal_ref: {}},
+    {result_key: "conclusion-00000001"}, {turn_instance_id: "turn-b"}, {disposition: "deferred"}]) {
+    assert.equal(await observe({...consumed, ...patch}, delivery), undefined);
+  }
+  for (const patch of [{status: "queued"}, {error: "delivery_state_unreadable"}, {kind: "other"},
+    {request_id: "f".repeat(64)}, {result_key: "conclusion-00000001"},
+    {goal_ref: {}}, {model_turn: null}]) {
+    assert.equal(await observe(consumed, {...delivery, ...patch}), undefined);
+  }
+});
+
 for (const profile of ["legacy", "exact"] as const) {
   test(`${profile}: bound attention uses prior read receipts and preserves exact source reads`, async t => {
     const f = fixture(t, profile);

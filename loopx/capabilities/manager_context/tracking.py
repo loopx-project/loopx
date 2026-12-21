@@ -269,6 +269,7 @@ def query(
         # agenda to every surface. Joining separate snapshots mixes revisions.
         snapshot = read_inbox_transaction(root, {
             "operation": "receipt_states", "rows": page, "include_agenda": True,
+            "include_requester_disposition": owner_scope,
         }) if page else {"items": [], "agenda_items": [], "return_items": []}
         for row, state, agenda, return_statuses in zip(
             page, snapshot["items"], snapshot["agenda_items"], snapshot["return_items"], strict=True,
