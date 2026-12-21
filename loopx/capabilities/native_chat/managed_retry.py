@@ -284,11 +284,19 @@ def _oar_prestart_input_refusal(
     prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any],
 ) -> bool:
     """Verify OAR rejected an oversized prompt before any runtime turn started."""
+    return (
+        result.get("ok") is False and result.get("status") == "failed"
+        and result.get("result_kind") == "host_failure" and result.get("error_code") == "input_too_large"
+        and _oar_launch_events(prior, events, result)
+        and str(events[4]["payload"].get("label") or "").startswith("正在连接 ")
+    )
+
+
+def _oar_launch_events(prior: Mapping[str, Any], events: list[Any], result: Mapping[str, Any]) -> bool:
+    """Bind the launch trace. This does not establish whether the model ran."""
     request = prior.get("loopx_request")
     upstream = prior.get("upstream_turn_id")
     if (not isinstance(request, Mapping) or request.get("host") != "oar"
-            or result.get("ok") is not False or result.get("status") != "failed"
-            or result.get("result_kind") != "host_failure" or result.get("error_code") != "input_too_large"
             or prior.get("delta_count") != 0 or not isinstance(upstream, str) or not upstream):
         return False
     return (
@@ -304,7 +312,6 @@ def _oar_prestart_input_refusal(
         and set(events[3]["payload"]) <= {"upstream_turn_id", "sandbox_policy"}
         and isinstance(events[4].get("payload"), Mapping)
         and set(events[4]["payload"]) == {"label"}
-        and str(events[4]["payload"].get("label") or "").startswith("正在连接 ")
         and events[-2].get("payload") == result
     )
 
@@ -1050,6 +1057,7 @@ def _journal_observation(
             obligation, packet = admitted_replan_obligation_and_packet(plan)
             facts.update(
                 automatic=turn.get("_automatic_continuation"), route=plan["route"],
+                source=turn["loopx_request"].get("host"),
                 recovery=proof["recovery_decision"], settlement_matches=journal.get("settlement_result") is not None,
                 obligation=obligation["obligation_id"], context=obligation["replan_context"]["context_id"],
                 delivered=packet["stride_control"]["reference_context_id"],
@@ -1091,7 +1099,7 @@ def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
     evidence: dict[str, str] | None = None,
 ) -> tuple[str | None, int | None]:
-    """Recheck each stop or rejected replan under one current Quota snapshot."""
+    """Recheck each wait, rejection or interrupted review under one current Quota snapshot."""
     base = replan_operation(obligation)
     recover = recovery_probe(service, actor, obligation=obligation, evidence=evidence)
     attempt = 0
@@ -1138,8 +1146,19 @@ def next_replan_attempt(
                 return None, None
             observation = None
             stop_observation = None
-            if _review_needs_journal(execution):
+            interrupted = "status" not in execution and "journal_observation" in execution
+            if _review_needs_journal(execution) or interrupted:
                 observation = _journal_observation(service.controller, actor, previous, execution, review=True)
+                if interrupted and observation and observation["source"] == "oar" and previous.get("turn_id"):
+                    events = service.store.recovery_events(
+                        actor["session_id"], previous["turn_id"],
+                        compaction_revision=previous.get("event_compaction_revision"),
+                    )
+                    if (_oar_launch_events(previous, events, execution)
+                            and events[-1].get("payload") == {"response": previous.get("response")}):
+                        policy = events[3]["payload"].get("sandbox_policy")
+                        if isinstance(policy, Mapping):
+                            observation["admitted_scope"] = policy.get("admittedWriteScope")
             elif (
                 execution.get("status") == "stopped"
                 and isinstance(execution.get("effects"), Mapping)
