@@ -864,6 +864,15 @@ def _deliver_lark_inbox_outbound(
             provider_preview_verified=True,
         )
 
+    # The provider preview or the review hook may have outlived a one-shot
+    # grant. Recheck it for every physical write, including resumed parts.
+    def still_allowed() -> bool:
+        return is_dynamic_joined_inbox_outbound_allowed(
+            config, source_event=source_event, source_message_id=source_message_id,
+        )
+
+    if not still_allowed():
+        return reply_result(status="gate_required", ok=False, blocker="lark_inbox_reply_speak_grant_required")
     if before_provider_send is not None:
         before_provider_send()
     started = (time(), monotonic()) if recover_ambiguous_send else None
@@ -876,7 +885,7 @@ def _deliver_lark_inbox_outbound(
         try:
             authorized = (all(verify_source()) and publisher == original_publisher
                           and verify_mentions() == bot_aliases
-                          and scoped_hook(intent_digest).get("continue_delivery") is True)
+                          and scoped_hook(intent_digest).get("continue_delivery") is True and still_allowed())
             if authorized and before_provider_send is not None:
                 before_provider_send()
         except (OSError, ValueError, KeyError, RuntimeError):

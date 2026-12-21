@@ -9,7 +9,7 @@ import {
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, planManagedAnswers, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
+  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, planManagedAnswers, planMarkdownRecovery, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
   resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectIdleMentionRetries, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
@@ -723,4 +723,21 @@ test("managed mentions distinguish live steering, delayed replies and one-shot a
   const legacy = [[null, false, true, true, false, false, true, false, 101, false]] as const;
   assert.deepEqual(selectManagedMentions({rows: legacy, live: null}), [true]);
   assert.deepEqual(selectManagedMentions({rows: legacy, live: [100, 102]}), [false]);
+});
+
+test("markdown recovery validates one contiguous prefix before any provider reads", () => {
+  const text = "测".repeat(20000);
+  const count = splitLarkMarkdownPosts(text, {}).length;
+  const input = { text, template: {}, count, sent: 0, positions: ["0"], started: 0, cursor: true,
+    matches: true, completed: false, attempted: true, direct: false, resume: true };
+  assert.ok(count > 1);
+  assert.equal(planMarkdownRecovery(input)?.verify, 0);
+  assert.equal(planMarkdownRecovery(input)?.action, "resume");
+  const readOnly = planMarkdownRecovery({ ...input, resume: false });
+  assert.equal(readOnly?.verify, 1);
+  assert.equal(readOnly?.action, "pending");
+  for (const bad of [{ sent: 2 }, { count: count + 1 }, { positions: ["1"] }, { started: 1 },
+    { matches: false }, { completed: true }, { cursor: false }, { positions: ["0", "0"], sent: 1 }]) {
+    assert.equal(planMarkdownRecovery({ ...input, ...bad }), null);
+  }
 });
