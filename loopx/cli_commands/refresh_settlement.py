@@ -16,7 +16,7 @@ from typing import Any
 
 from ..command_invocation import loopx_cli_argv
 from ..control_plane.effect_program import (
-    SETTLEMENT_RECEIPT_SCHEMA_VERSION, ReceiptBoundReplayPhase, SettlementStepKind, decode_settlement_receipt_payload,
+    SETTLEMENT_RECEIPT_SCHEMA_VERSION, SettlementStepKind, decode_settlement_receipt_payload,
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
@@ -48,16 +48,13 @@ def refresh_from_current_source(
                 root, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
                 replan_obligation_id=review, registry_path=registry, goal_ref=request.get("goal_ref"),
             )
-            if not prior or prior.identity.failure or prior.replay_phase != ReceiptBoundReplayPhase.OPEN:
+            if not prior:
                 raise
             bound = prior.identity.value
             if (not bound or (original is not None and bound != original)
                     or (bound.goal_id, bound.agent_id, bound.todo_id, bound.replan_obligation_id,
                         bound.turn_instance_id) != (goal, agent, todo, review, turn)
-                    or any(item is not None for item in (
-                        prior.writeback_run, prior.writeback_event, prior.spend_run, prior.spend_event,
-                        prior.completion_event, prior.supersede_event,
-                    ))):
+                    or not prior.pending_writeback_for(bound)):
                 raise
         return refresh(**request)
 
