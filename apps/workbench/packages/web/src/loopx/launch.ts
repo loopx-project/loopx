@@ -194,7 +194,7 @@ function managedTaskPath(source: ManagedSource, selection?: Record<string, strin
     if_session_updated_at: source.updatedAt ?? '', ...selection });
 }
 
-function checkSource(data: ClaimRead, source: HandoffTaskSource) {
+function checkSource(data: Omit<ClaimRead, 'preview'>, source: HandoffTaskSource) {
   if (data.ok !== true || data.goal_id !== source.goalId || data.agent_id !== source.agentId
     || ('instance' in source && data.goal_instance_id !== source.instance)
     || typeof data.provider_revision !== 'string' || !data.provider_revision.trim()) throw new Error('Invalid claim summary');
@@ -278,6 +278,42 @@ export async function previewTaskHandoff(token: string, source: ManagedSource, t
   } : null;
   return { ...taskHistory(data, source), needsProof: preview.next_action === 'inspect_with_proof',
     otherSession: preview.source_session_matches === false, outputs, transfer };
+}
+
+/** Review context with its original owner. The receiver is a separate, later decision. */
+export async function previewHandoffNote(token: string, source: ManagedSource, todoId: string,
+  basis: NonNullable<ReturnType<typeof taskHandoffBasis>>,
+  input: { original: string | null; summary: string; next: string; file: string; attempt: string; reason: string },
+  signal: AbortSignal) {
+  const fields = taskHandoffBasis(basis);
+  if (getLoopxHostId() || !todoId || !fields || !source.updatedAt) throw new Error('Missing task source');
+  const path = managedTaskPath(source, { ...fields, todo_id: todoId });
+  const context = {
+    ...(!input.original && { work_summary: input.summary }),
+    ...(input.next && { next_steps: [input.next] }),
+    ...(input.file && { files_touched: [{ path: input.file, action: 'edited' }] }),
+    ...(input.attempt && { approaches_tried: [{ approach: input.attempt, outcome: 'failed', reason: input.reason }] }),
+  };
+  const data = await call<Omit<ClaimRead, 'preview'> & {
+    todo_id: string; work_summary: string; draft_id: string; review_id: string;
+    failed_attempt_count: number | null; recorded_outputs: { count: number; ready: boolean };
+  }>(token, path, { preview_draft: true, context }, signal, null);
+  checkSource(data, source);
+  const { draft_id, review_id, failed_attempt_count: failures, recorded_outputs: outputs } = data;
+  if (data.todo_id !== todoId || data.provider_revision !== fields.provider_revision
+    || ![draft_id, review_id].every(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value))
+    || data.work_summary !== (input.original || input.summary) || failures !== (input.attempt ? 1 : null)
+    || outputs?.ready !== true || outputs.count !== (input.file ? 1 : 0)) throw new Error('Draft changed');
+  const save = async () => {
+    if (getLoopxHostId()) throw new Error('Local owner required');
+    const result = await call<{ ok: boolean; prepared: boolean; review_id: string; goal_id: string; todo_id: string; claimed_by: string }>(
+      token, path, { confirm_prepare: true, context, draft_id, review_id }, AbortSignal.timeout(60_000), null);
+    if (result.ok !== true || result.prepared !== true || result.review_id !== review_id
+      || result.goal_id !== source.goalId || result.todo_id !== todoId || result.claimed_by !== source.agentId) {
+      throw new Error('Check the saved note');
+    }
+  };
+  return { summary: data.work_summary, failures, outputs, save };
 }
 
 export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
