@@ -8,7 +8,7 @@ import pytest
 from loopx.capabilities.native_chat.queue_api import ChatQueueRequestMixin
 from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
 from tests.test_native_steward_private import finish, steward as steward
-from tests.test_native_steward_turn_host import managed_fixture, portfolio_reads as portfolio_reads
+from tests.test_native_steward_turn_host import managed_fixture, context_reads as context_reads
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -154,7 +154,7 @@ def test_first_manual_turn_preserves_a_pause_during_admission(steward, tmp_path,
     ("read_only", None),
 ])
 def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
-    steward, tmp_path, monkeypatch, mode, expected, portfolio_reads,
+    steward, tmp_path, monkeypatch, mode, expected, context_reads,
 ):
     store, runtime, *_ = steward
     _, session, actor, _, _, capture = managed_fixture(steward, tmp_path, monkeypatch)
@@ -172,7 +172,7 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     before = native_agent_todos(runtime, actor)
     assert before
     start = capture.stat().st_size
-    portfolio_reads.clear()
+    context_reads.clear()
     if expected is None:
         assert post(**params)[0] == 409
         assert store.turn_for_client(sid, "managed.input.same-instruction") is None
@@ -195,8 +195,12 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     assert starts[0]["input"][0]["text"] == params["message"]
     assert native_agent_todos(runtime, actor) == before
     assert post(**{**params, "message": "A different request."})[0] == 409
-    assert portfolio_reads == [False]
+    assert context_reads == ["directory"]
 
+    events = store.events_after(sid, turn["turn_id"], None)
+    snapshots = [event["payload"] for event in events if event["kind"] == "manager.context"]
+    assert len(snapshots) == 1 and snapshots[0]["scope"] == "owner_goal"
+    assert snapshots[0]["goals"][0]["quality"] == "omitted"
     read = runtime.adapters[sid].session.read_tool_handler
 
     def inspect(goal_id):
@@ -205,13 +209,18 @@ def test_direct_loop_instruction_keeps_owner_authority_and_never_claims_a_todo(
     assert inspect("another-goal")["error"] == "goal_outside_available_scope"
     result = inspect(actor["goal_id"])
     assert result["ok"] and [row["goal_id"] for row in result["rows"]] == [actor["goal_id"]]
-    assert portfolio_reads == [False, True]
+    assert context_reads == ["directory", "status"]
+    # Discovery still checks the live grant after startup.
+    query = {"view": "agents", "goal_id": actor["goal_id"]}
+    assert read("loopx_context_read", query)["ok"]
+    assert context_reads == ["directory", "status", "authority"]
     store.update_session(sid, status="closed")
+    assert read("loopx_context_read", query)["error"] == "authorization_changed"
     assert inspect(actor["goal_id"])["error"] == "authorization_changed"
-    assert portfolio_reads == [False, True]
+    assert context_reads == ["directory", "status", "authority"]
 
 
-def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path, monkeypatch, portfolio_reads):
+def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path, monkeypatch, context_reads):
     from tests.capabilities.test_managed_executor_handoff import _source
     store, runtime, *_ = steward
     sid, client, transfer, _, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
@@ -222,12 +231,12 @@ def test_instruction_after_handoff_runs_on_the_actual_receiver(steward, tmp_path
     params = dict(operation_id="handoff-input", if_permission_mode="unrestricted_explicit",
                   goal_instance_id=row.get("goal_instance_id"), message="Check the workspace.")
     assert post(if_executor_id="codex", **params)[0] == 409
-    portfolio_reads.clear()
+    context_reads.clear()
     status, receipt = post(if_executor_id="agy-cli", **params)
     assert status == 202, receipt
     result = finish(runtime, store.load_turn(sid, receipt["turn_id"]))
     assert result["status"] == "completed", result.get("error")
-    assert portfolio_reads == [False]
+    assert context_reads == ["directory"]
     assert len(client.prompts) == 1 and params["message"] in client.prompts[0]["input"]
     assert store.load_session(sid)["upstream_thread_id"] == row["upstream_thread_id"]
 
