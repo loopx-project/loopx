@@ -9,12 +9,12 @@ from itertools import islice
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...control_plane.hook_runtime.contracts import TURN_START_HOOK_DISPATCH_SCHEMA_VERSION, TURN_START_HOOK_RESULT_SCHEMA_VERSION
 from ...control_plane.runtime.time import parse_timestamp, timestamp_age_at_least
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.host_failure import extract_quota_reset_seconds
 from ...control_plane.turn_driver.loop_controller import (
     ScheduledTurnCheck, _interrupted_facts, direct_progress_eligible, executor_window, scheduled_turn_followups,
+    turn_start_hook_facts,
 )
 from ...control_plane.turn_driver.recovery import inspect_loopx_turn_journal
 from ...file_lock import LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
@@ -234,32 +234,15 @@ def retry_candidate(
     return None, prior
 
 
-def _repeatable_turn_start(result: Mapping[str, Any], *, before_selection: bool = False) -> bool:
-    """A local observation is not task execution. Unknown or external writes still block."""
-    def repeatable(row: Any) -> bool:
-        if not isinstance(row, Mapping) or row.get("external_writes_performed") is not False:
-            return False
-        if row.get("local_private_state_mutated") is False:
-            return True
-        readback = row.get("readback")
-        return (before_selection and row.get("local_private_state_mutated") is True
-                and row.get("schema_version") == TURN_START_HOOK_RESULT_SCHEMA_VERSION
-                and row.get("phase") == "turn_start" and row.get("status") == "observed"
-                and row.get("error_code") is None and isinstance(readback, Mapping)
-                and readback.get("ok") is True and readback.get("state_written") is True
-                and readback.get("todo_write_performed") is False)
-
-    if "turn_start_capability_hook_dispatch" not in result:
+def _zero_write_hook_rows(native: Mapping[str, Any]) -> bool:
+    """Never submit a zero-write preflight if its event rows contradict that claim."""
+    if "turn_start_capability_hook_dispatch" not in native:
         return True
-    dispatch = result["turn_start_capability_hook_dispatch"]
-    if not isinstance(dispatch, Mapping):
-        return False
-    rows = dispatch.get("results")
-    return (
-        dispatch.get("schema_version") == TURN_START_HOOK_DISPATCH_SCHEMA_VERSION
-        and dispatch.get("phase") == "turn_start" and dispatch.get("failures") == []
-        and isinstance(rows, list) and dispatch.get("invoked_count") == len(rows) == dispatch.get("registered_count")
-        and all(map(repeatable, rows))
+    dispatch = native["turn_start_capability_hook_dispatch"]
+    rows = dispatch.get("results") if isinstance(dispatch, Mapping) else None
+    return isinstance(rows, list) and all(
+        isinstance(row, Mapping) and row.get("external_writes_performed") is False
+        and row.get("local_private_state_mutated") is False for row in rows
     )
 
 
@@ -482,9 +465,8 @@ def recovery_probe(
                     or events[-1]["payload"].get("error_code") != prior.get("error_code")):
                 return False
         elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
-              or (not selection_only and (interrupted
+              or (not selection_only and (interrupted or not _zero_write_hook_rows(native)
                   or classify_native_payload_effects(native) != ("unknown" if refused else "zero_write")))
-              or not _repeatable_turn_start(native, before_selection=selection_only and before_selection and not interrupted)
               or (not interrupted and events[-1].get("payload") != {"response": prior.get("response")})):
             return False
         registry, root = native_goal_source(service.controller, actor["goal_id"])
@@ -549,6 +531,7 @@ def recovery_probe(
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
             "selection_required", "turn_instance_id",
         ) if k in native}
+        projected.update(turn_start_hook_facts(native, retry=True))
         observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
         source = None
         selection_quota_recovery = False
@@ -636,6 +619,7 @@ def quota_recovery_probe(
             "resume_turn_key", "quota_slot_spend_count", "selection_required", "turn_instance_id",
         )
         projected = {k: native[k] for k in projected_keys if k in native}
+        projected.update(turn_start_hook_facts(native, retry=True))
         reset = _quota_reset_seconds(native)
         if reset is not None:
             projected["quota_reset_seconds"] = reset

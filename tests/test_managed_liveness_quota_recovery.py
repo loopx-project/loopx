@@ -220,7 +220,9 @@ def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, mon
     for obj, changed in (
         (native, {"error_code": "unknown"}), (native["effects"], {"host_invoked": True}),
         (native["effects"], {"quota_spent": True}), (native["agent_selection"], {"todo_id": "todo_one"}),
-        (row, {"external_writes_performed": True}), (row["readback"], {"todo_write_performed": True}),
+        (native["turn_start_capability_hook_dispatch"], {"uncertain_local_effects": True}),
+        (row, {"error_code": "unavailable"}), (row, {"external_writes_performed": True}),
+        (row["readback"], {"todo_write_performed": True}),
         (row, {"readback": {}}), (prior, {"delta_count": 1}), (prior, {"upstream_turn_id": "started"}),
     ):
         with patch.dict(obj, changed):
@@ -594,6 +596,15 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
 
     admit = "collaboration.session.managed_turn.admit"
     assert effect_runtime_result(admit, received()) == ready
+    for change in ({"uncertain_local_effects": True}, {"failures": [{}]}, {"invoked_count": 0},
+                   {"results": [{"external_writes_performed": True, "local_private_state_mutated": False}]}):
+        invalid = received()
+        invalid["continuation_retry"]["prior"]["response"]["native_loopx"]["turn_start_capability_hook_dispatch"] = {
+            "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+            "invoked_count": 1, "registered_count": 1, "failures": [],
+            "results": [{"external_writes_performed": False, "local_private_state_mutated": False}], **change,
+        }
+        assert effect_runtime_result(admit, invalid) == {"retry_allowed": False}
     assert effect_runtime_result(admit, received(failure_kind="unknown")) == ready
     delayed = received(quota_reset_seconds=7200)
     assert effect_runtime_result(admit, delayed) == {
