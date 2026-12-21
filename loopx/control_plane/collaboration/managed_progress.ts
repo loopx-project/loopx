@@ -7,7 +7,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend,
+  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -15,12 +15,14 @@ function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
 }
 
-function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
+function rejectedSettlement(failure: JsonObject, original: JsonObject): boolean {
   const decision = jsonObject(original.recovery_decision);
-  return failure.status === "failed" && failure.result_kind === "quota_spend_failed"
-    && original.journal_status === "failed" && reachedSpend(original)
+  const effects = jsonObject(original.recorded_effects);
+  return failure.status === "failed" && original.journal_status === "failed"
     && decision?.action === "return_existing" && decision.can_continue === false
-    && decision.reason === "failed_retry_not_requested" && jsonObject(original.recorded_effects)?.quota_spent === false;
+    && decision.reason === "failed_retry_not_requested" && effects?.quota_spent === false
+    && (failure.result_kind === "quota_spend_failed" && reachedSpend(original)
+      || failure.result_kind === "writeback_failed" && reachedWriteback(original) && effects.state_written === false);
 }
 
 /** A later reply is a boundary unless its receipt proves another binding.
@@ -110,15 +112,20 @@ export function recoverableProgress(
     && failure.result_kind === undefined && observed;
   const contended = lockTimeout && preparedWriteback(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // Failed settlement replaces the journal result, not the validated host
-  // result. Resume only a bound index race, never a policy refusal.
-  const indexRace = observed && failure.error_code === "index_digest_conflict"
-    && prior._automatic_continuation === true && rejectedSpend(failure, original)
-    && journal.result_kind === "quota_spend_failed" && journal.host_result_kind === "validated_progress"
-    && rejectedSpend(failure, inspection) && inspection.last_recovery === null && facts.attempt === null;
-  if (!indexRace && journal.result_kind !== "validated_progress") return null;
-  if (!indexRace && !leaseFailure && !contended && !schedulerRead && !(observed
-      && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
+  // The host succeeded. Match the failed phase in both observations before
+  // rechecking its receipt and, for a write, the original lease generation.
+  const rejected = observed && rejectedSettlement(failure, original);
+  const retry = rejected && prior._automatic_continuation === true
+    && journal.result_kind === failure.result_kind && journal.host_result_kind === "validated_progress"
+    && rejectedSettlement(failure, inspection) && inspection.last_recovery === null && inspection.replay_legal === true;
+  const indexRace = retry && failure.error_code === "index_digest_conflict"
+    && failure.result_kind === "quota_spend_failed" && facts.attempt === null;
+  const staleWrite = retry && failure.error_code === "quota_canonical_source_changed"
+    && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
+    && facts.pending_writeback === true && facts.later === undefined;
+  if (!indexRace && !staleWrite && (journal.result_kind !== "validated_progress"
+      || !(leaseFailure || contended || schedulerRead || observed && preparedSpend(original)
+        || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
   if (displaced && !independentReplies(facts.later, prior, actor, request)) return null;
@@ -151,18 +158,18 @@ export function recoverableProgress(
     // provider reply. Only the journal may resolve the prepared effect again.
     return lockTimeout && preparedSpend(original) && pending ? {retry_spend: true} : null;
   }
-  if (contended || displaced) {
+  if (contended || staleWrite || displaced) {
     // A timeout says nothing about delivery. A later attempt needs both
     // the original prepared effect and an explicit absence from Quota.
     const attempt = jsonObject(facts.writeback_attempt);
     const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-    if (bound?.binding_kind !== "todo" || attempt?.status !== "prepared"
-        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"
+    if (bound?.binding_kind !== "todo" || (!staleWrite && (attempt?.status !== "prepared"
+        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"))
         || !isDeepStrictEqual(facts.observed_effects, {
           writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
         })) return null;
   }
-  if (!(leaseFailure || contended) || !preparedWriteback(inspection)
+  if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
       || todo?.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
@@ -194,7 +201,7 @@ export function recoverableProgress(
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
     if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active || !completed || !expired) return null;
-    if (contended) {
+    if (contended || staleWrite) {
       const started = observedTime(prior.created_at), acquired = observedTime(lease.acquired_at);
       if (lease.status !== "released" || !started || !acquired || !released
           || acquired < started || released < acquired || released > completed) return null;

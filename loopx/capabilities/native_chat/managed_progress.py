@@ -38,7 +38,7 @@ def _failure(turn: Mapping[str, Any], *, read_committed: bool = False) -> dict[s
     if not isinstance(recovery, Mapping):
         return None
     if recovery.get("resume_from") == "durable_writeback" and (
-        read_committed or result.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+        read_committed or result.get("error_code") in (LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code)
     ):
         return result
     if recovery.get("resume_from") == "scheduler_apply" and result.get("error_code") == StaleCanonicalQuotaSourceError.code:
@@ -272,7 +272,9 @@ def _settlement_facts(
     decision = inspection.get("recovery_decision")
     spend = isinstance(decision, Mapping) and decision.get("resume_from") == "quota_spend"
     scheduler = isinstance(decision, Mapping) and decision.get("resume_from") == "scheduler_apply"
-    if spend or scheduler or later is not None or failure.get("error_code") == LOCK_ACQUIRE_TIMEOUT_ERROR_CODE:
+    if spend or scheduler or later is not None or failure.get("error_code") in (
+        LOCK_ACQUIRE_TIMEOUT_ERROR_CODE, StaleCanonicalQuotaSourceError.code,
+    ):
         # Observe only the original bound Quota execution. The Turn rechecks
         # its effects under the journal lock before any provider can run.
         from ...cli_commands.turn_settlement_probes import read_original_settlement
@@ -283,6 +285,7 @@ def _settlement_facts(
             settlement_identity=bound,
         )
         attempts = journal.get("effect_attempts") or {}
+        basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
         if spend or scheduler:
             if scheduler:
                 basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
@@ -291,10 +294,10 @@ def _settlement_facts(
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
                 basis["pending_spend"] = readback.pending_spend_for(bound)
-                basis["journal"]["host_result_kind"] = (journal.get("host_result") or {}).get("result_kind")
             basis["spend_run"] = _fields(readback.spend_run or {}, "goal_id", "agent_id", "classification", "effect_ref")
             return basis
         basis["writeback_attempt"] = attempts.get("durable_writeback")
+        basis["pending_writeback"] = readback.pending_writeback_for(bound)
         basis["observed_effects"] = {
             "writeback": readback.writeback.failure.kind.value if readback.writeback.failure else None,
             "spend": readback.spend.failure.kind.value if readback.spend.failure else None,
@@ -330,7 +333,7 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
         "--project", actor["workspace_path"], "--host", "generic-cli", "--resume-turn-key", key, "--execute",
     ])
     args.host, args.session_scope = req["host"], "agent"
-    args.retry_failed_turn = facts.get("retry_spend") is True and facts["journal"]["status"] == "failed"
+    args.retry_failed_turn = facts["journal"]["status"] == "failed"
     if args.host == "oar":
         from ...chat.endpoint_catalog import OAR_CHAT_RUNTIME_BY_AGENT_ID
         from .steward_managed_mode import managed_session_host_for_session
