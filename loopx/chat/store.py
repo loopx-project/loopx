@@ -41,6 +41,7 @@ from .ingress_common import (
     LIVE_STEERING_MANAGED_ADAPTER_KINDS as LIVE_STEERING_MANAGED_ADAPTER_KINDS,
     QUEUED_TURN_ATTACHMENTS_INVALID_CODE,
     ChatTurnPreconditionFailed,
+    queued_resume_facts,
     QueuedTurnAttachmentRecoveryError,
     attached_live_steering_unavailable as attached_live_steering_unavailable,
     session_live_steering_supported as session_live_steering_supported,
@@ -1155,6 +1156,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         automatic_continuation: bool | None = None,
         managed_wake_id: str | None = None,
         expected_updated_at: str | None = None,
+        resume_queued_turn_id: str | None = None,
     ) -> AcceptedManagedTurn:
         session_token = _opaque_id(session_id, field="session_id")
         client_id = _opaque_id(client_turn_id, field="client_turn_id")
@@ -1194,7 +1196,15 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             existing_turn_id = str(existing.get("turn_id")) if existing is not None else None
             if existing_turn_id is not None:
                 self.flush_events(session_token, existing_turn_id)
+            messages = self.messages(session_token, strict=resume_queued_turn_id is not None)
+            queued_events = (
+                _read_jsonl(self._event_path(session_token, existing_turn_id), strict=resume_queued_turn_id is not None)
+                if existing_turn_id is not None else []
+            )
             plan = plan_managed_turn_acceptance(
+                queued_resume=queued_resume_facts(
+                    resume_queued_turn_id, client_id, expected_updated_at, session, existing, turns, messages, queued_events,
+                ) if resume_queued_turn_id is not None else None,
                 session_id=session_token,
                 client_turn_id=client_id,
                 message=execution_message,
@@ -1211,16 +1221,16 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 active_turn=active_turn,
                 matching_turn=existing,
                 turns=turns,
-                messages=self.messages(session_token),
-                queued_events=(
-                    _read_jsonl(self._event_path(session_token, existing_turn_id))
-                    if existing_turn_id is not None
-                    else []
-                ),
+                messages=messages,
+                queued_events=queued_events,
             )
             # A pause can land during admission. Compare under the session write lock
             # before preparing a new Turn, without invalidating an existing receipt.
-            if expected_updated_at is not None and plan.dispatch_required and (
+            if resume_queued_turn_id is not None:
+                if (plan.resumed_turn_id != resume_queued_turn_id or plan.turn_id != resume_queued_turn_id
+                        or plan.disposition != "replayed" or not plan.dispatch_required):
+                    raise ChatTurnPreconditionFailed("the original queued Turn could not be verified")
+            elif expected_updated_at is not None and plan.dispatch_required and (
                 not session or session.get("updated_at") != expected_updated_at
                 or any(turn.get("status") == "queued" for turn in turns)
             ):
