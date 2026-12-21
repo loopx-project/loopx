@@ -9,6 +9,7 @@ import { t } from '../src/i18n';
 import { setLoopxHostId } from '../src/loopx/host-url';
 
 Object.assign(globalThis, { React, document: { addEventListener() {}, removeEventListener() {} } });
+const fixtureToken = 'test';
 const basis = { schema_version: 'loopx_chat_canonical_update_basis_v0', source_identity: 'one+two',
   source_authority: 'sqlite_v0', provider_revision: 'r1', registry_sha256: 'registered' };
 const task = { ok: true, goal_id: 'book', todo_id: 'chapter', role: 'agent', claimed_by: 'writer',
@@ -26,7 +27,7 @@ const reply = { ok: true, ...source, goal_instance_id: 'first', target_agent_id:
 function view({ owner = true, registered = true, agents = ['writer', 'editor', 'reviewer'],
   todoId = 'chapter', readOnly = false, refreshKey = 0 } = {}) {
   return <ManagedHandoffOwner.Provider value={owner}>
-    <GoalTodoInspector token="fixture" goalId="book" todoId={todoId} availableAgents={agents}
+    <GoalTodoInspector token={fixtureToken} goalId="book" todoId={todoId} availableAgents={agents}
       role="agent" readOnly={readOnly} refreshKey={refreshKey} hasExplicitRegisteredAgents={registered}
       knownTaskIds={['chapter', 'appendix']} onClose={assert.fail} onMutated={assert.fail} />
   </ManagedHandoffOwner.Provider>;
@@ -44,11 +45,13 @@ function controls(ui: ReactTestRenderer) {
 
 test('only explicit, local owner review selects one task and recipient, then drops late answers', async ctx => {
   const paths: URL[] = [];
+  const authorizations: (string | null)[] = [];
   const pending: { respond: (value: Response) => void; signal: AbortSignal }[] = [];
   ctx.mock.method(globalThis, 'fetch', async (path: string, init: RequestInit) => {
     const url = new URL(path, 'https://example.invalid');
     assert.equal(init.method ?? 'GET', 'GET');
     if (url.pathname.endsWith('/detail')) return Response.json({ ...task, todo_id: url.searchParams.get('todo_id') });
+    authorizations.push(new Headers(init.headers).get('Authorization'));
     paths.push(url);
     if (url.pathname.endsWith('/sessions')) return Response.json(directory);
     return new Promise<Response>(respond => pending.push({ respond, signal: init.signal! }));
@@ -97,6 +100,7 @@ test('only explicit, local owner review selects one task and recipient, then dro
   await act(async () => pending[4].respond(Response.json(reply)));
   assert.ok(!has(t('loopx.handoff.proofNeeded')) && has('Prior work'));
   assert.equal(pending.length, 5);
+  assert.deepEqual(authorizations, paths.map(() => `Bearer ${fixtureToken}`));
 });
 
 test('multiple originals need a choice, changing it clears the recipient and stale reads require new detail', async ctx => {
