@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from 'react';
-import { ApiError, type AgentMention, type Api, type MemberDefault, type QueuedMessage, type Thread, type WorkMode, type WritingStage } from './api';
+import { ApiError, AuthError, type AgentMention, type Api, type MemberDefault, type QueuedMessage, type Thread, type WorkMode, type WritingStage } from './api';
 import { referencePreview, sameReferencedMessage } from './context-references';
 import { t } from './i18n';
 import type { PreparedImage } from './images';
@@ -300,6 +300,9 @@ export interface PendingThreadCreation {
   cancelled: boolean;
 }
 
+/** Only the turn POST can leave a queued send unconfirmed. Uploads and prompts precede it. */
+export class UnconfirmedTurnError extends ApiError {}
+
 export type FailedFirstTurnOutcome =
   | { kind: 'accepted'; thread: Thread; events: StoredEvent[] }
   | { kind: 'deleted' }
@@ -403,6 +406,7 @@ export interface OptimisticMainSendArgs {
   refreshThreads: () => void;
   onCreated?: (threadId: string) => void;
   onRollback?: () => void;
+  onSteerError?: (error: unknown, threadId: string) => void;
 }
 
 /**
@@ -423,6 +427,17 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
 
   const outgoingImages = images.map(({ data, mimeType }) => ({ data, mimeType }));
   let id = args.selectedId;
+
+  // Enqueue has its own receipt. Promotion failure must not put the message
+  // back in the editor: the queue or the active turn already owns it.
+  const promote = async (threadId: string, queuedId: string) => {
+    try {
+      await api.sendQueuedNow?.(threadId, queuedId);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) return;
+      args.onSteerError?.(error, threadId);
+    }
+  };
 
   // Demo mode throws DemoError from API write calls; avoid flashing an optimistic thread first.
   if (api.demo) {
@@ -450,12 +465,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       queue: true, mentions, references,
       videos: await Promise.all(videos.map(async video => (await api.uploadVideo(id!, video.file)).id)),
     });
-    if ('queued' in result && args.mode === 'steer' && api.sendQueuedNow) {
-      await api.sendQueuedNow(id, result.id).catch(err => {
-        if (err instanceof ApiError && err.status === 404) return;
-        throw err;
-      });
-    }
+    if ('queued' in result && args.mode === 'steer') await promote(id, result.id);
     refreshThreads();
     return;
   }
@@ -624,6 +634,10 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
       : [];
     const result = await api.startTurn(id, text, outgoingImages, {
       queue: true, mentions, collaboration, references, videos: uploadedVideos,
+    }).catch((error: unknown) => {
+      if ((args.mode !== 'queue' && args.mode !== 'steer') || error instanceof AuthError || !isUnknownDeliveryError(error)) throw error;
+      if (error instanceof ApiError) throw new UnconfirmedTurnError(error.message, error.details, error.status);
+      throw new UnconfirmedTurnError(error instanceof Error ? error.message : String(error));
     });
     if ('turnId' in result) {
       if (optTurn) optimistic.bindTurnId(optTurn.localId, result.turnId);
@@ -635,10 +649,7 @@ export async function runOptimisticMainSend(args: OptimisticMainSendArgs): Promi
     } else if ('queued' in result) {
       if (optTurn) optimistic.remove(optTurn.localId);
       if (args.mode === 'steer' && api.sendQueuedNow) {
-        await api.sendQueuedNow(id!, result.id).catch(err => {
-          if (err instanceof ApiError && err.status === 404) return;
-          throw err;
-        });
+        await promote(id, result.id);
       } else {
         setThreads(prev => appendQueuedToThreads(prev, id!, createQueuedPreview(result.id, text, images, videos, mentions)));
       }
