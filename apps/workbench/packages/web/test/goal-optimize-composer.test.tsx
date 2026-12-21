@@ -543,6 +543,32 @@ test('R3-P2#3: re-optimizing while a fill-undo chip exists keeps a single layer 
   } finally { await h.unmount(); }
 });
 
+test('Composer: forwards selected agent and model into goalDraft and renders model attribution', async () => {
+  const seen: any[] = [];
+  const h = await mountOptimizedComposer(async () => {}, {
+    goalOptimize: {
+      api: {
+        goalDraft: async (input: any) => {
+          seen.push(input);
+          return { ...result, generatedBy: 'model', agent: 'agy-cli', model: 'gemini-4-neon' };
+        },
+      },
+      cwd: '/tmp/demo-project',
+      agent: 'agy-cli',
+      model: 'gemini-4-neon',
+    },
+  });
+  try {
+    await h.runOptimize();
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].agent, 'agy-cli');
+    assert.equal(seen[0].model, 'gemini-4-neon');
+    const strip = h.findByClass('goal-optimize-strip');
+    assert.ok(strip);
+    assert.ok(nodeText(strip).includes(t('goalOptimize.aiByTag', 'gemini-4-neon')));
+  } finally { await h.unmount(); }
+});
+
 function deferredLike<T>() {
   let resolve!: (value: T) => void;
   let reject!: (error: unknown) => void;

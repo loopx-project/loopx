@@ -50,6 +50,8 @@ export interface FillUndoState {
 export interface UseGoalOptimizeOptions {
   api?: GoalOptimizeApi;
   cwd?: string | null;
+  agent?: string | null;
+  model?: string | null;
   text: string;
   replaceText: (text: string) => void;
   focusTextarea?: () => void;
@@ -93,7 +95,7 @@ export interface GoalOptimizeController {
  * dismisses the preview and can never erase edits typed while it was open.
  */
 export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeController {
-  const { api, cwd, text, replaceText, focusTextarea, launch, scope, acceptEnabled = true } = options;
+  const { api, cwd, agent, model, text, replaceText, focusTextarea, launch, scope, acceptEnabled = true } = options;
   const [phase, setPhase] = useState<GoalOptimizePhase>('idle');
   const [result, setResult] = useState<GoalDraftResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -193,7 +195,15 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
     setResult(null);
     setPhase('loading');
     try {
-      const res = await api.goalDraft({ cwd: cwd ?? undefined, draft: { objective: requestText }, source: { freeform: true } }, controller.signal);
+      const selectedAgent = agent?.trim();
+      const selectedModel = model?.trim();
+      const res = await api.goalDraft({
+        cwd: cwd ?? undefined,
+        ...(selectedAgent ? { agent: selectedAgent } : {}),
+        ...(selectedModel ? { model: selectedModel } : {}),
+        draft: { objective: requestText },
+        source: { freeform: true },
+      }, controller.signal);
       if (seq !== seqRef.current || !mountedRef.current) return;
       if (!res || typeof res.objective !== 'string' || !res.objective.trim()) throw new Error('empty draft');
       setResult(res);
@@ -219,7 +229,7 @@ export function useGoalOptimize(options: UseGoalOptimizeOptions): GoalOptimizeCo
     } finally {
       if (controllerRef.current === controller) controllerRef.current = null;
     }
-  }, [api, cwd]);
+  }, [api, cwd, agent, model]);
 
   const toggle = useCallback(() => {
     if (phase === 'loading') cancel(true);
@@ -299,6 +309,17 @@ export function GoalOptimizeButton({ controller, disabled = false }: { controlle
   );
 }
 
+function goalOptimizeSourceLabel(result: GoalDraftResult): string {
+  if (result.generatedBy === 'rules') {
+    if (result.fallbackReason === 'no_agent') return t('goalOptimize.rulesNoAgent');
+    if (result.fallbackReason === 'timeout') return t('goalOptimize.rulesTimeout');
+    if (result.fallbackReason === 'error') return t('goalOptimize.rulesError');
+    return t('goalOptimize.rulesTag');
+  }
+  const sourceName = result.model?.trim() || result.agent?.trim();
+  return sourceName ? t('goalOptimize.aiByTag', sourceName) : t('goalOptimize.aiTag');
+}
+
 export function GoalOptimizeStrip({ result, acceptDisabled = false, onAccept, onFill, onDismiss }: {
   result: GoalDraftResult;
   acceptDisabled?: boolean;
@@ -306,11 +327,18 @@ export function GoalOptimizeStrip({ result, acceptDisabled = false, onAccept, on
   onFill: () => void;
   onDismiss: () => void;
 }) {
+  const sourceLabel = goalOptimizeSourceLabel(result);
   return (
-    <div className="goal-optimize-strip" role="region" aria-label={t('goalOptimize.title')} data-generated-by={result.generatedBy}>
+    <div
+      className="goal-optimize-strip"
+      role="region"
+      aria-label={t('goalOptimize.title')}
+      data-generated-by={result.generatedBy}
+      data-fallback-reason={result.generatedBy === 'rules' && result.fallbackReason ? result.fallbackReason : undefined}
+    >
       <div className="goal-optimize-head">
-        <span className={`goal-optimize-tag${result.generatedBy === 'rules' ? ' rules' : ''}`}>
-          {result.generatedBy === 'rules' ? t('goalOptimize.rulesTag') : t('goalOptimize.aiTag')}
+        <span className={`goal-optimize-tag${result.generatedBy === 'rules' ? ' rules' : ''}`} title={sourceLabel}>
+          {sourceLabel}
         </span>
       </div>
       <dl className="goal-optimize-fields">

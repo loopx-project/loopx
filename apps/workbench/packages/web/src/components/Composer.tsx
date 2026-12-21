@@ -382,7 +382,7 @@ interface Props {
   /** Controls at the right of the bottom bar, before the send button. */
   right: ReactNode;
   /** Inline ✨ freeform Goal optimization, enabled only on the fresh main loop draft canvas. */
-  goalOptimize?: { api: GoalOptimizeApi; cwd: string | null };
+  goalOptimize?: { api: GoalOptimizeApi; cwd: string | null; agent?: string | null; model?: string | null };
   /** Host-owned extension actions stay reachable when the phone composer is collapsed. */
   composerActions?: ReactNode;
   voiceControls?: ReactNode;
@@ -1480,6 +1480,8 @@ export function Composer({
   const optimize = useGoalOptimize({
     api: goalOptimize?.api,
     cwd: goalOptimize?.cwd ?? null,
+    agent: goalOptimize?.agent ?? null,
+    model: goalOptimize?.model ?? null,
     text,
     scope,
     acceptEnabled: canLaunchOptimized,

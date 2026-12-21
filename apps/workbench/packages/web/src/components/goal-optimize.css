@@ -60,6 +60,10 @@
 .goal-optimize-tag {
   display: inline-flex;
   align-items: center;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 9px;
   border-radius: 999px;
   border: 1px solid var(--border);

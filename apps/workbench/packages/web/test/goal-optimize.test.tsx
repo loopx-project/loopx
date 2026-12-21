@@ -45,6 +45,8 @@ interface HarnessProps {
   initial?: string;
   scope?: string;
   cwd?: string | null;
+  agent?: string | null;
+  model?: string | null;
   acceptEnabled?: boolean;
   onLaunch?: (text: string) => void;
   focusSpy?: () => void;
@@ -55,6 +57,8 @@ function Harness(props: HarnessProps) {
   const ctrl = useGoalOptimize({
     api: props.api,
     cwd: props.cwd ?? null,
+    agent: props.agent ?? null,
+    model: props.model ?? null,
     text,
     scope: props.scope ?? 's1',
     acceptEnabled: props.acceptEnabled ?? true,
@@ -474,6 +478,56 @@ test('GoalOptimizeStrip: rules result carries the rules meta tag; formatter keep
   } finally {
     act(() => renderer?.unmount());
   }
+});
+
+test('GoalOptimizeStrip: shows transparent model/agent attribution and honest rules fallback reasons', () => {
+  const renderStrip = (value: GoalDraftResult) => {
+    let renderer!: ReactTestRenderer;
+    act(() => { renderer = create(<GoalOptimizeStrip result={value} onAccept={() => {}} onFill={() => {}} onDismiss={() => {}} />); });
+    const strip = renderer.root.findByProps({ className: 'goal-optimize-strip' });
+    const text = nodeText(strip);
+    const reason = strip.props['data-fallback-reason'];
+    act(() => renderer.unmount());
+    return { text, reason };
+  };
+
+  const byModel = renderStrip({ ...result, generatedBy: 'model', agent: 'agy-cli', model: 'gemini-4-neon' });
+  assert.ok(byModel.text.includes(t('goalOptimize.aiByTag', 'gemini-4-neon')));
+  assert.equal(byModel.reason, undefined);
+
+  const byAgent = renderStrip({ ...result, generatedBy: 'model', agent: 'codex', model: null });
+  assert.ok(byAgent.text.includes(t('goalOptimize.aiByTag', 'codex')));
+
+  const noAgent = renderStrip({ ...result, generatedBy: 'rules', fallbackReason: 'no_agent' });
+  assert.ok(noAgent.text.includes(t('goalOptimize.rulesNoAgent')));
+  assert.equal(noAgent.reason, 'no_agent');
+
+  const timeout = renderStrip({ ...result, generatedBy: 'rules', fallbackReason: 'timeout' });
+  assert.ok(timeout.text.includes(t('goalOptimize.rulesTimeout')));
+  assert.equal(timeout.reason, 'timeout');
+
+  const err = renderStrip({ ...result, generatedBy: 'rules', fallbackReason: 'error' });
+  assert.ok(err.text.includes(t('goalOptimize.rulesError')));
+  assert.equal(err.reason, 'error');
+});
+
+test('useGoalOptimize: forwards selected composer agent and model to goalDraft', async () => {
+  const seen: any[] = [];
+  const api: GoalOptimizeApi = {
+    goalDraft: async (input) => {
+      seen.push(input);
+      return { ...result, generatedBy: 'model', agent: 'codex', model: 'gpt-5-codex' };
+    },
+  };
+  const h = mount({ api, initial: request, cwd: '/tmp/repo', agent: 'codex', model: 'gpt-5-codex' });
+  try {
+    await h.click(h.optimizeButton());
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].agent, 'codex');
+    assert.equal(seen[0].model, 'gpt-5-codex');
+    assert.equal(seen[0].cwd, '/tmp/repo');
+    assert.ok(nodeText(h.root().findByProps({ className: 'goal-optimize-strip' })).includes(t('goalOptimize.aiByTag', 'gpt-5-codex')));
+  } finally { await act(async () => h.renderer.unmount()); }
 });
 
 test('GoalOptimizeNotice: close and retry wire through', async () => {

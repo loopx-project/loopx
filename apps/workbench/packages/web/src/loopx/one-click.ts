@@ -98,7 +98,7 @@ export async function createLoopOneClick(input: {
   if (retry) {
     reviewed = { generatedBy: retry.generatedBy, launch: { ...retry.launch, continueGoal: input.continueGoal } };
   } else {
-    const draft = goalDraftInput(row, cwd, input.source.template);
+    const draft = goalDraftInput(row, cwd, input.source.template, { agent: input.agent, model: input.model });
     let generated: GoalDraftResult = {
       title: draft.draft.title ?? row.title,
       objective: draft.draft.objective,
