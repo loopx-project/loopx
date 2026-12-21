@@ -50,6 +50,24 @@ def test_excluded_unclaimed_work_does_not_rearm_this_agents_frontier():
     assert before_index["by_agent"][0]["complete"] is True
 
 
+def test_frontier_time_follows_first_visible_source_row_before_digest_sort():
+    # All three spellings denote the same instant. The first row excludes worker-a.
+    last, first = rows()
+    last["updated_at"] = "2030-01-01T01:00:00.000000Z"
+    first["updated_at"] = "2030-01-01T09:00:00+08:00"
+    middle = {**last, "todo_id": "todo_ccc", "updated_at": "2030-01-01T01:00:00Z"}
+    forward = summary_frontier_index([first, middle, last])
+    reverse = summary_frontier_index([last, middle, first])
+    for key in ("all", "unclaimed"):
+        assert forward[key]["frontier_updated_at"] == first["updated_at"]
+        assert reverse[key]["frontier_updated_at"] == last["updated_at"]
+        assert forward[key]["frontier_revision"] == reverse[key]["frontier_revision"]
+    lane, = forward["by_agent"]
+    assert lane["agent_id"] == "worker-a"
+    assert lane["frontier_updated_at"] == middle["updated_at"]
+    assert lane["frontier_revision"] == reverse["by_agent"][0]["frontier_revision"]
+
+
 def test_duplicate_identity_cannot_be_a_complete_frontier():
     source = rows()
     source[1]["todo_id"] = source[0]["todo_id"]
