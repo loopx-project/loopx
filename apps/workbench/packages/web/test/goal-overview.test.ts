@@ -8,7 +8,7 @@ import { GoalLifecycle } from '../src/components/GoalLifecycle.js';
 import { GoalDetailPanel } from '../src/components/GoalDetailPanel.js';
 import { LoopxGoalGroup } from '../src/components/LoopxGoalGroup.js';
 import { StewardOverview } from '../src/components/StewardOverview.js';
-import type { Thread } from '../src/api.js';
+import { Api, type Thread } from '../src/api.js';
 import type { GoalSection } from '../src/loopx/goal-navigation.js';
 import type { LoopxAttention, LoopxGoal } from '../src/loopx/status.js';
 import { t } from '../src/i18n/index.js';
@@ -115,11 +115,14 @@ test('Open conversation reuses an existing binding before asking for a directory
 
 test('a first conversation joins with the selected directory; cancel and duplicate clicks do not join', async () => {
   const saved = globalThis.fetch;
-  const bodies: unknown[] = [], opened: string[] = [];
+  const bodies: { clientRequestId: string }[] = [], opened: string[] = [];
   let picks = 0;
   let release!: (cwd: string | null) => void;
   globalThis.fetch = async (_input, init) => { bodies.push(JSON.parse(String(init?.body))); return Response.json({ threadId: 'joined-thread', goalId: 'new' }); };
-  const p = { ...props(), goals: [goal('new')], onOpenThread(id: string) { opened.push(id); }, pickDirectory() { picks++; return new Promise<string | null>(resolve => { release = resolve; }); } };
+  const api = Object.assign(new Api('owner'), {
+    thread: async (id: string) => ({ id, loopxInfo: { goalId: 'new' } } as Thread),
+  });
+  const p = { ...props(), api, goals: [goal('new')], onOpenThread(id: string) { opened.push(id); }, pickDirectory() { picks++; return new Promise<string | null>(resolve => { release = resolve; }); } };
   let renderer: ReactTestRenderer | undefined;
   try {
     await act(async () => { renderer = create(createElement(StewardOverview, p)); });
@@ -128,11 +131,13 @@ test('a first conversation joins with the selected directory; cancel and duplica
     assert.equal(picks, 1);
     assert.equal(button().props.disabled, true);
     await act(async () => { release(null); await tick(); });
-    assert.deepEqual(bodies, []);
+    assert.equal(bodies.length, 0);
     assert.deepEqual(opened, []);
     await act(async () => { button().props.onClick(); await tick(); });
     await act(async () => { release('/workspace/project'); await tick(); });
-    assert.deepEqual(bodies, [{ goalId: 'new', agent: 'codex', cwd: '/workspace/project' }]);
+    const clientRequestId = bodies[0]!.clientRequestId;
+    assert.match(clientRequestId, /^[a-f0-9]{32}$/);
+    assert.deepEqual(bodies, [{ goalId: 'new', agent: 'codex', cwd: '/workspace/project', clientRequestId }]);
     assert.deepEqual(opened, ['joined-thread']);
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });
@@ -141,18 +146,85 @@ test('a failed join stays visible and a retry without a directory picker can ope
   const saved = globalThis.fetch;
   let calls = 0;
   const opened: string[] = [];
-  globalThis.fetch = async () => ++calls === 1 ? Response.json({ error: 'workspace_required' }, { status: 400 }) : Response.json({ threadId: 'retry-thread' });
+  const keys: string[] = [];
+  globalThis.fetch = async (_, init) => {
+    if (init?.method !== 'POST') return Response.json({ id: 'retry-thread', loopxInfo: { goalId: 'retry' } });
+    keys.push(JSON.parse(String(init.body)).clientRequestId);
+    return ++calls === 1 ? Response.json({ error: 'workspace_required' }, { status: 400 }) : Response.json({ threadId: 'retry-thread' });
+  };
   let renderer: ReactTestRenderer | undefined;
   try {
-    await act(async () => { renderer = create(createElement(StewardOverview, { ...props(), goals: [goal('retry')], onOpenThread(id: string) { opened.push(id); } })); });
+    await act(async () => { renderer = create(createElement(StewardOverview, { ...props(), api: new Api('owner'), goals: [goal('retry')], onOpenThread(id: string) { opened.push(id); } })); });
     const button = () => openButton(renderer!.root.findByProps({ 'data-goal-id': 'retry' }));
     await act(async () => { button().props.onClick(); await tick(); });
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 1);
     assert.match(JSON.stringify(renderer!.toJSON()), /workspace_required/);
     await act(async () => { button().props.onClick(); await tick(); });
     assert.deepEqual(opened, ['retry-thread']);
+    assert.ok(keys[0]);
+    assert.deepEqual(keys, [keys[0], keys[0]]);
     assert.equal(renderer!.root.findAllByProps({ role: 'alert' }).length, 0);
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
+
+test('lost reply retries the same workspace once, then retries a mismatched thread by read alone', async context => {
+  const posts: { clientRequestId: string; cwd: string }[] = [], opened: string[] = [];
+  let reads = 0, picks = 0;
+  context.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      assert.equal(url, '/api/hosts/desk/proxy/loopx/launch/join');
+      posts.push(JSON.parse(String(init.body)));
+      if (posts.length < 3) throw new Error('reply lost');
+      return Response.json({ threadId: 'joined', goalId: 'g' });
+    }
+    assert.equal(url, '/api/hosts/desk/proxy/threads/joined');
+    return Response.json({ id: 'joined', loopxInfo: { goalId: ++reads === 1 ? 'other' : 'g' } });
+  });
+  const p = { ...props(), goals: [goal('g')], api: new Api('owner', '', 'desk'), onOpenThread(id: string) { opened.push(id); },
+    pickDirectory: async () => ++picks === 1 ? '/first' : '/second' };
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardOverview, p)); });
+  context.after(() => act(() => ui.unmount()));
+  const open = () => act(async () => { openButton(ui.root.findByProps({ 'data-goal-id': 'g' })).props.onClick(); await tick(); });
+  await open();
+  await open();
+  await open();
+  assert.deepEqual(posts.map(p => p.cwd), ['/first', '/second', '/second']);
+  assert.ok(posts.every(p => p.clientRequestId));
+  assert.notEqual(posts[0]!.clientRequestId, posts[1]!.clientRequestId);
+  assert.equal(posts[1]!.clientRequestId, posts[2]!.clientRequestId);
+  assert.equal(reads, 1);
+  assert.deepEqual(opened, []);
+  await open();
+  assert.deepEqual([picks, posts.length, reads], [3, 3, 2]);
+  assert.deepEqual(opened, ['joined']);
+  await act(async () => ui.update(createElement(StewardOverview, {
+    ...p, threads: [{ id: 'latest', loopxInfo: { goalId: 'g' } } as Thread],
+  })));
+  await open();
+  assert.deepEqual(opened, ['joined', 'latest']);
+});
+
+test('changing hosts while choosing a folder invalidates the old action even after switching back', async context => {
+  const posts: string[] = [], opened: string[] = [];
+  let finish!: (cwd: string) => void;
+  context.mock.method(globalThis, 'fetch', async (url: string) => {
+    posts.push(url);
+    return Response.json({ threadId: 'late' });
+  });
+  const render = (host: string) => createElement(StewardOverview, {
+    ...props(), api: new Api('owner', '', host), goals: [goal('g')], onOpenThread(id: string) { opened.push(id); },
+    pickDirectory: () => new Promise<string>(resolve => { finish = resolve; }),
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(render('first')); });
+  context.after(() => act(() => ui.unmount()));
+  await act(async () => openButton(ui.root.findByProps({ 'data-goal-id': 'g' })).props.onClick());
+  await act(async () => ui.update(render('other')));
+  await act(async () => ui.update(render('first')));
+  await act(async () => { finish('/first'); await tick(); });
+  assert.deepEqual(posts, []);
+  assert.deepEqual(opened, []);
 });
 
 test('unknown activation stays visible without offering lifecycle mutations, and unavailable agents do not look runnable', async () => {

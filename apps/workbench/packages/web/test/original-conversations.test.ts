@@ -52,6 +52,23 @@ test('selecting a sibling verifies its registration and requests only its histor
     '/api/loopx/api/chat/sessions/second']);
 });
 
+test('the managed directory preserves continue_goal on every row, not only the selected session', async t => {
+  const { readManagedDirectory } = await import('../src/loopx/original-conversations.js');
+  t.mock.method(globalThis, 'fetch', async () => Response.json({
+    ...directory,
+    sessions: [
+      { ...session, session_id: 'auto', continue_goal: true },
+      { ...session, session_id: 'paused', continue_goal: false },
+      { ...session, session_id: 'legacy' },
+      { ...session, session_id: 'malformed', continue_goal: 'false' },
+    ],
+  }));
+  const { rows } = await readManagedDirectory('goal', 'writer', undefined, signal);
+  assert.deepEqual(rows.map(row => [row.sessionId, row.continueGoal]), [
+    ['auto', true], ['paused', undefined], ['legacy', undefined], ['malformed', undefined],
+  ]);
+});
+
 test('an older Core can reject the selector, but access errors do not widen the directory request', async t => {
   const reads: string[] = [];
   let status = 400;
@@ -1034,10 +1051,11 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   let streamControllerRef: ReadableStreamDefaultController<Uint8Array> | null = null;
   let completedTranscript = false;
   let failNextAdvance = false;
+  let inspection: 'ok' | 'missing' | 'different' = 'ok';
   const encoder = new TextEncoder();
   const posts: { url: string; body: Record<string, unknown> }[] = [];
 
-  const liveSession = { ...session, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
+  const liveSession = { ...session, steering: true, updated_at: '2026-12-08T10:00:00Z', transcript_revision: 'rev1' };
   const doneSession = { ...session, updated_at: '2026-12-08T10:01:00Z', transcript_revision: 'rev2' };
 
   ctx.mock.method(globalThis, 'fetch', async (input: string | URL, init?: RequestInit) => {
@@ -1088,9 +1106,10 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
       return Response.json({ ok: true, session_id: 'second', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', observation: null });
     }
     if (url.includes('/native-turn?')) {
+      if (inspection === 'missing') return new Response('', { status: 503 });
       return Response.json({
         ok: true,
-        session_id: 'second',
+        session_id: inspection === 'different' ? 'other' : 'second',
         managed_agent_id: 'writer',
         available: true,
         continue_goal: continueGoal,
@@ -1156,7 +1175,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(ui.root.findByProps({ role: 'alert' })), /quota_paused/);
   assert.equal(ui.root.findAll(node => node.type === 'li').length, 1);
 
-  // 3. Advance turn succeeds -> attaches SSE stream immediately without 10s wait.
+  // 3. A live turn can be stopped even if its separate continuation read fails.
+  inspection = 'missing';
   await act(async () => {
     ui.root.findByProps({ 'data-managed-advance': 'true' }).props.onClick();
     await flush();
@@ -1167,12 +1187,40 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   assert.match(textOf(liveBox), /Running tests/);
   assert.match(textOf(liveBox), /Streaming partial output/);
 
+  const stop = () => ui.root.findByProps({ className: 'ghost original-managed-stop' });
+  const recheck = () => ui.root.findByProps({ 'data-managed-inspect': 'true' });
+  const writes = posts.length;
+  for (const next of ['different', 'ok'] as const) {
+    assert.equal(stop().props.disabled, false);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-continue': 'true' }).length, 0);
+    assert.equal(ui.root.findAllByProps({ 'data-managed-advance': 'true' }).length, 0);
+    inspection = next;
+    await act(async () => { recheck().props.onClick(); await flush(); });
+  }
+  assert.equal(posts.length, writes, 'retry reads state without starting or reconfiguring work');
+  assert.equal(ui.root.findAllByProps({ 'data-managed-inspect': 'true' }).length, 0);
+  assert.equal(toggleBtn().props['aria-checked'], true);
+  assert.ok(textOf(toggleBtn()).includes(t('loopx.original.autoContinueOn')));
+  assert.equal(toggleBtn().props.disabled, false, 'pausing is allowed during a live turn');
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(toggleBtn().props['aria-checked'], false);
+  assert.ok(textOf(toggleBtn()).includes(t('loopx.original.autoContinueOff')));
+  assert.equal(toggleBtn().props.disabled, true, 'Core cannot enroll a busy session');
+  assert.equal(toggleBtn().props.title, t('loopx.original.enableAfterTurn'));
+  await act(async () => { toggleBtn().props.onClick(); await flush(); });
+  assert.equal(posts.length, writes + 1);
+  assert.equal(stop().props.disabled, false);
+  assert.deepEqual(posts.at(-1)?.body, { agent_id: 'writer', continue_goal: false });
+
   // 4. Composer defaults to queue mode during active turn while exposing Cmd+Enter / steer button for /turns/:tid/steer.
   assert.ok(ui.root.findByProps({ 'data-original-composer-mode': 'queue' }));
-  const steerBtn = ui.root.findByProps({ 'data-original-composer-steer': 'true' });
+  assert.ok(ui.root.findByProps({ className: 'split-send-toggle' }));
   const textarea = ui.root.findByType('textarea');
   await act(async () => { textarea.props.onChange({ target: { value: 'Prioritize regression tests' } }); });
-  await act(async () => { steerBtn.props.onClick(); await flush(); });
+  await act(async () => {
+    await textarea.props.onKeyDown({ key: 'Enter', metaKey: true, preventDefault() {} });
+    await flush();
+  });
   const steerPost = posts.find(p => p.url.endsWith('/turns/turn-live-99/steer'));
   assert.ok(steerPost, 'active turn message must call /steer endpoint');
   assert.equal(steerPost.body.message, 'Prioritize regression tests');
@@ -1191,6 +1239,8 @@ test('OriginalConversations streams active turns live via SSE, steers running tu
   const items = ui.root.findAll(node => node.type === 'li');
   assert.equal(items.length, 2);
   assert.match(textOf(items[0]), /Final persisted output/);
+  assert.equal(toggleBtn().props.disabled, false);
+  assert.equal(toggleBtn().props.title, undefined);
 });
 
 test('OriginalConversations resets canceled controlBusy on session switch so the next available session stays operable', async ctx => {
@@ -1732,7 +1782,7 @@ test('an explicit executor or subscription requires a separate binding check bef
   assert.deepEqual(headers, [null, null]);
 });
 
-test('the sidebar projects only verified unrepresented receivers and reads no transcripts', async t => {
+test('the sidebar verifies each member once for bound and unbound receivers without reading transcripts', async t => {
   const requests: string[] = [];
   const index = { ...directory, sessions: [
     ...directory.sessions, { ...session, session_id: 'old', goal_instance_id: 'stale' },
@@ -1744,8 +1794,10 @@ test('the sidebar projects only verified unrepresented receivers and reads no tr
     requests.push(url);
     return Response.json(requests.length === 1 ? index : directory);
   });
-  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], new Set(['first']), 'owner', signal);
-  assert.deepEqual(rows.map(row => [row.sessionId, row.agentId, row.instance]), [['second', 'writer', 'lifetime']]);
+  const rows = await managedSidebarSessions('goal', ['reader', 'writer'], 'owner', signal);
+  assert.deepEqual(rows.map(row => [row.sessionId, row.agentId, row.instance]), [
+    ['first', 'writer', 'lifetime'], ['second', 'writer', 'lifetime'],
+  ]);
   assert.deepEqual(requests, ['/api/loopx/api/chat/sessions?goal_id=goal',
     '/api/loopx/api/chat/sessions?goal_id=goal&managed_agent_id=writer']);
 });
@@ -1805,7 +1857,7 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
   });
   const board = parseLoopxStatus({ run_history: { goals: [{ id: 'goal', coordination: { registered_agents: [] } }] } });
   function List({ token, loaded }: { token?: string; loaded?: boolean }) {
-    const originals = useManagedSidebar(token, loaded ? board.goals : undefined, []);
+    const { originals } = useManagedSidebar(token, loaded ? board.goals : undefined, []);
     return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
   }
   let ui!: ReturnType<typeof create>;
@@ -1819,6 +1871,65 @@ test('an owner sees a verified receiver before the board or an unrelated Goal se
   assert.deepEqual(ui.root.findByType('ol').children, []);
   await act(async () => ui.update(React.createElement(List)));
   assert.deepEqual(ui.root.findByType('ol').children, []);
+});
+
+test('a binding moves one verified row without refetching or reviving stale activity', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { useManagedSidebar } = await import('../src/loopx/use-managed-sidebar');
+  const { goals } = parseLoopxStatus({ run_history: { goals: [
+    { id: 'goal', coordination: { registered_agents: ['writer'] } },
+  ] } });
+  const threads = [
+    { loopx: { managedLaunch: { sessionId: 'second', confirmed: true } } },
+  ] as unknown as Parameters<typeof useManagedSidebar>[2];
+  let state!: ReturnType<typeof useManagedSidebar>;
+  let late!: () => void;
+  const reads: string[] = [];
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    reads.push(url);
+    if (!url.includes('managed_agent_id')) return Response.json({ ...directory,
+      sessions: [{ ...session, continue_goal: true, active_turn_id: 'hint' }] });
+    if (reads.length === 4) return new Promise<Response>(resolve => {
+      late = () => resolve(Response.json({ ...directory,
+        sessions: [{ ...session, continue_goal: true, active_turn_id: 'stale' }] }));
+    });
+    return Response.json({ ...directory, sessions: [session] });
+  });
+  function List({ token, bound, roster }: { token: string; bound: boolean; roster: typeof goals }) {
+    state = useManagedSidebar(token, roster, bound ? threads : []);
+    return null;
+  }
+  const render = (bound: boolean, roster = goals, token = 'owner') => React.createElement(List, { bound, roster, token });
+  const boundRow = () => state.managedSessions?.get(target.sessionId);
+  let ui!: ReturnType<typeof create>;
+  await act(async () => { ui = create(render(true)); });
+  ctx.after(() => act(() => ui.unmount()));
+  assert.equal(reads.length, 2);
+  assert.equal(state.originals?.size, 0);
+  assert.equal(boundRow()?.activeTurnId, null);
+  assert.equal(boundRow()?.continueGoal, undefined);
+  const observe = state.observe!;
+  await act(async () => observe({ ...target, activeTurnId: 'live', continueGoal: true }));
+  await act(async () => observe({ ...target, instance: 'other', activeTurnId: null, continueGoal: false }));
+  assert.equal(boundRow()?.activeTurnId, 'live');
+  assert.equal(boundRow()?.continueGoal, true);
+  await act(async () => ui.update(render(false)));
+  assert.equal(reads.length, 2);
+  assert.equal(boundRow(), undefined);
+  assert.deepEqual(state.originals?.get('goal')?.map(row => row.activeTurnId), ['live']);
+  const next = goals.slice();
+  await act(async () => ui.update(render(true, next)));
+  await act(async () => observe({ ...target, activeTurnId: null, continueGoal: false }));
+  await act(async () => late());
+  assert.equal(boundRow()?.activeTurnId, null);
+  assert.equal(boundRow()?.continueGoal, false);
+  assert.equal(reads.length, 4);
+  await act(async () => ui.update(render(true, next, 'other')));
+  await act(async () => observe({ ...target, activeTurnId: 'stale owner' }));
+  assert.equal(boundRow()?.activeTurnId, null);
+  await act(async () => ui.update(render(true, [], 'other')));
+  assert.equal(boundRow(), undefined);
 });
 
 test('a slow member cannot erase a verified sibling or publish after a change of owner', async ctx => {
@@ -1850,7 +1961,7 @@ test('a slow member cannot erase a verified sibling or publish after a change of
     return reply();
   });
   function List({ token }: { token: string }) {
-    const originals = useManagedSidebar(token, goals, []);
+    const { originals } = useManagedSidebar(token, goals, []);
     return React.createElement('ol', {}, originals?.get('goal')?.map(row => row.sessionId));
   }
   const render = (token: string) => React.createElement(List, { token });

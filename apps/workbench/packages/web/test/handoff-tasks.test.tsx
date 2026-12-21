@@ -59,6 +59,51 @@ test('attached review pins the selected transcript and abandons the read without
   assert.deepEqual(writes, [{ model: 'example', effort: 'high', autoContinue: true, revision: 'original+&' }]);
 });
 
+test('a local owner can review tasks while the original handoff choices stay locked on read retry', async ctx => {
+  const thread = { id: 'chapter', title: 'Chapter' } as Thread;
+  const choice = { model: 'example', effort: 'high', autoContinue: false };
+  const reads: string[] = [];
+  const writes: unknown[] = [];
+  let phase = 'reading';
+  let opened = false;
+  ctx.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    if (init.method === 'POST') {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ code: 'handoff_receiver' }, { status: 409 });
+    }
+    if (url.includes('?')) {
+      reads.push(url);
+      return Response.json(result);
+    }
+    return Response.json({ goalId: 'book', agentId: 'editor', revision: 'reviewed',
+      models: [{ id: 'example', efforts: ['high'] }], handoff: { phase, ...choice } });
+  });
+  const view = <ManagedHandoffOwner.Provider value>
+    <AgentHandoffDialog thread={thread} token={fixtureToken} onOpen={() => { opened = true; }} onClose={assert.fail} />
+  </ManagedHandoffOwner.Provider>;
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(view); });
+  assert.deepEqual(reads, ['/api/loopx/agent-handoff/chapter/managed-handoff?revision=reviewed']);
+  assert.ok(text(ui).includes(t('loopx.handoff.attempts', 2)));
+  const toggle = ui.root.findByProps({ role: 'switch' }).props;
+  assert.equal(toggle.disabled, true);
+  assert.equal(toggle['aria-checked'], false);
+  assert.deepEqual(writes, []);
+  await act(async () => ui.root.findByType(Dialog).props.onConfirm());
+  assert.deepEqual(writes, [{ ...choice, revision: 'reviewed' }]);
+  assert.equal(opened, false);
+  assert.ok(ui.root.findByProps({ role: 'alert' }).children.includes(t('loopx.handoff.receiver')));
+  assert.equal(ui.root.findAllByProps({ className: 'handoff-tasks' }).length, 0);
+  act(() => ui.unmount());
+
+  for (phase of ['creating', 'releasing', 'activating']) {
+    await act(async () => { ui = create(view); });
+    assert.equal(ui.root.findAllByProps({ className: 'handoff-tasks' }).length, 0);
+    act(() => ui.unmount());
+  }
+  assert.equal(reads.length, 1);
+});
+
 test('managed review ignores an old success after cancellation or a changed session and never posts a task', async ctx => {
   const requests: { url: string; init: RequestInit; reply: (response: Response) => void }[] = [];
   ctx.mock.method(globalThis, 'fetch', (url: string, init: RequestInit) =>

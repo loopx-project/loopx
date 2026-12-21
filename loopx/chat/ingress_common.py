@@ -8,11 +8,10 @@ from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
 from .attachments import (
-    _local_owner_steward,
     normalize_local_chat_attachments,
     validate_chat_turn_envelope,
 )
-from .steward_uploads import normalize_upload_ids
+from .steward_uploads import local_owner_steward, normalize_upload_ids
 
 if TYPE_CHECKING:
     from .runtime import ChatRuntimeController
@@ -108,7 +107,7 @@ def local_turn_input(
     validate_chat_turn_envelope(body)
     if set(body) - {"message", "client_turn_id", "attachments", "uploads", "delivery", "if_session_updated_at"}:
         raise ValueError("unknown turn field")
-    local_steward = _local_owner_steward(session)
+    local_steward = local_owner_steward(session)
     if "uploads" in body and not local_steward:
         raise ValueError("file uploads require a local-owner Steward conversation")
     upload_ids = normalize_upload_ids(body.get("uploads")) if local_steward else []

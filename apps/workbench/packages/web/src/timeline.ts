@@ -75,8 +75,9 @@ export interface Usage {
 
 /** One model request's token accounting, as the agent reported it (the daemon's UsageSample, mirrored). */
 export interface UsageSample {
-  /** request: one model call; update: a native counter delta that stands for the latest call. */
-  scope: 'request' | 'update';
+  /** request: one model call; update: a native counter delta that stands for the latest call;
+   *  session: a session-cumulative total projected from OAR (not one request). */
+  scope: 'request' | 'update' | 'session';
   model?: string;
   input?: number;
   output?: number;

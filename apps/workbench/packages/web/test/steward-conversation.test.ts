@@ -192,6 +192,96 @@ test('a selected or unverified original steward cannot enter local Agent recover
   }
 });
 
+const readOnlyAdapter = {
+  agentId: 'claude-code', displayName: 'Claude Code', available: true, executable: 'claude',
+  unavailableReason: null, trustedOwnerStewardSupported: false,
+};
+
+test('Steward recovery opens a trusted CLI without changing the machine profile', async ctx => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const writes: unknown[] = [];
+  const opens: unknown[] = [];
+  let profile = 'trusted_owner';
+  let policy = 'preferred';
+  let cliReady: unknown = true;
+  let support: unknown = true;
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/app-steward')) return json({ ok: true, binding_id: null, session_id: null });
+    if (path.endsWith('/capabilities')) return json({
+      ok: true,
+      manager: { runtime: { runtime_profile: profile },
+        channel_binding: { executor_endpoint: 'codex', selection_policy: policy, eligible_endpoints: ['codex'] } },
+      adapters: [{ agent_id: 'agy-cli', display_name: 'Antigravity CLI', source: 'builtin_oar',
+        available: false, unavailable_reason: 'oar_read_only_unavailable', steward_available: cliReady,
+        trusted_owner_steward_supported: support }],
+    });
+    if (path.endsWith('/sessions')) {
+      const body = JSON.parse(String(init?.body));
+      opens.push(body);
+      return body.agent_id ? json({ session_id: 'new' })
+        : Response.json({ error_code: 'agent_endpoint_unavailable', error: 'Missing' }, { status: 424 });
+    }
+    if (path.endsWith('/sessions/new')) return json({ messages: [] });
+    if (init?.method === 'POST') writes.push(path);
+    return json({});
+  });
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(createElement(StewardPage, { token: 'test', failure: null })); await tick(); });
+  ctx.after(async () => { await act(async () => ui.unmount()); });
+  const action = ui.root.findAllByType('button').find(b => b.props.children === t('loopx.stewardSwitchAgent', 'Antigravity CLI'));
+  assert.ok(action);
+  await act(async () => { action.props.onClick(); await tick(); });
+  assert.deepEqual(opens, [{ context_kind: 'manager' }, { context_kind: 'manager', agent_id: 'agy-cli' }]);
+  assert.deepEqual(writes, []);
+  const { bridgeExecutorOptions } = await import('../src/loopx/executor-model.js');
+  const options = async (steward: boolean) => bridgeExecutorOptions('test', null, new AbortController().signal, steward);
+  assert.equal((await options(true))[0].available, true);
+  assert.equal((await options(false))[0].available, false);
+  for (policy of ['pinned', 'flexible']) assert.deepEqual((await readManagerCapabilities('test'))?.availableAlternatives, []);
+  policy = 'preferred';
+  for ([profile, cliReady, support] of [
+    ['restricted', true, true], ['unknown', true, true], ['trusted_owner', 'true', true],
+    ['trusted_owner', undefined, true], ['trusted_owner', true, 'true'], ['trusted_owner', true, false],
+  ] as [string, unknown, unknown][]) {
+    assert.deepEqual((await readManagerCapabilities('test'))?.availableAlternatives, []);
+    assert.equal((await options(true))[0].available, false);
+  }
+
+  profile = 'restricted';
+  cliReady = false;
+  support = true;
+  await act(async () => {
+    ui.update(createElement(StewardPage, { key: 'restricted', token: 'test', failure: null }));
+    await tick();
+  });
+  const buttons = ui.root.findAllByType('button').map(b => b.props.children);
+  assert.ok(buttons.includes(t('loopx.stewardRestoreTrustedOwner')));
+  assert.ok(!buttons.includes(t('loopx.stewardSwitchAgent', 'Antigravity CLI')));
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.stewardAgentTrustedOwnerRequired', 'Antigravity CLI')));
+  assert.deepEqual(writes, []);
+});
+
+test('an unknown or malformed trust capability cannot authorize a machine write', async ctx => {
+  const posts: string[] = [];
+  let support: unknown;
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname.split('/').pop()!;
+    if (init?.method === 'POST') posts.push(path);
+    if (path === 'app-steward') return json({ ok: true, binding_id: null, session_id: null });
+    if (path === 'capabilities') return json({ manager: { runtime: { runtime_profile: 'trusted_owner' } },
+      adapters: [{ agent_id: 'another', available: true, trusted_owner_steward_supported: support }] });
+    if (path === 'sessions') return json({ session_id: 'new' });
+    return json({ messages: [] });
+  });
+  for (support of [undefined, null, 'false', 0, true]) {
+    const caps = await readManagerCapabilities('test');
+    assert.ok(caps);
+    await switchManagerAgent('test', 'another', caps);
+    assert.deepEqual(posts.splice(0), ['sessions']);
+  }
+});
+
 test('when the steward default endpoint is missing, the failure view offers available agents and switches on click', async () => {
   const originalFetch = globalThis.fetch;
   const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
@@ -224,7 +314,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -234,7 +324,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
     }
     if (path.endsWith('/api/chat/machine-configuration/apply')) {
       configCalls.push({ path, body });
-      return json({ ok: true });
+      return json({ ok: true, transaction_id: 'restricted-recovery' });
     }
     if (path.endsWith('/sessions/session-claude')) return json({ messages: [] });
     throw new Error(`unexpected request: ${path}`);
@@ -247,6 +337,7 @@ test('when the steward default endpoint is missing, the failure view offers avai
     });
     const buttons = renderer!.root.findAllByType('button');
     assert.equal(buttons.length, 2, 'renders Retry and Use Claude Code');
+    assert.equal(buttons[1].props.children, t('loopx.stewardSwitchAgentRestricted', 'Claude Code'));
     assert.match(JSON.stringify(renderer!.toJSON()), /Codex/);
     assert.match(JSON.stringify(renderer!.toJSON()), /Claude Code/);
 
@@ -257,6 +348,8 @@ test('when the steward default endpoint is missing, the failure view offers avai
     });
     assert.equal(configCalls.length, 2, 'Restricts manager_runtime before opening a read-only steward adapter');
     assert.equal(configCalls[0].body.namespace, 'manager_runtime');
+    assert.deepEqual(configCalls[1].body.namespace_configuration,
+      { schema_version: 'manager_runtime_profile_v0', runtime_profile: 'restricted' });
     assert.deepEqual(sessionBodies, [
       { context_kind: 'manager' },
       { context_kind: 'manager', agent_id: 'claude-code' },
@@ -298,7 +391,7 @@ test('when an alternate steward session fails to open, the restricted manager_ru
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -359,7 +452,7 @@ test('when apply encounters a transport failure without a transaction receipt, s
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -383,8 +476,8 @@ test('when apply encounters a transport failure without a transaction receipt, s
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -427,8 +520,8 @@ test('when prior profile was restricted and fallback session fails, concurrent t
         runtimeProfile: 'restricted',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -482,8 +575,8 @@ test('when fallback session fails but configuration was updated concurrently, ro
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -515,7 +608,7 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
         },
         adapters: [
           { agent_id: 'codex', display_name: 'Codex', available: false, unavailable_reason: 'executable_not_found', executable: 'codex' },
-          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude' },
+          { agent_id: 'claude-code', display_name: 'Claude Code', available: true, executable: 'claude', trusted_owner_steward_supported: false },
         ],
       });
     }
@@ -543,8 +636,8 @@ test('when apply receives 409 conflict because Settings updated concurrently, sw
         runtimeProfile: 'trusted_owner',
         selectionPolicy: 'preferred',
         eligibleEndpoints: [],
-        adapters: [],
-        availableAlternatives: [],
+        adapters: [readOnlyAdapter],
+        availableAlternatives: [readOnlyAdapter],
       });
     } catch (e) {
       thrownError = e;
@@ -726,6 +819,11 @@ test('narrow steward composer auto-collapses to single-line pill, expands on foc
     assert.ok(findMentionBtn().props.className.includes('icon-only'), '@ button is compact icon-only while collapsed');
     assert.equal(renderer!.root.findAllByProps({ className: 'steward-mention-label' }).length, 0, '@ button hides text label while collapsed');
     assert.equal(renderer!.root.findAllByProps({ 'data-testid': 'steward-quiet-bar' }).length, 0);
+
+    for (const control of ['.steward-permission-trigger', '.steward-permission-panel', '.steward-model-trigger', '.steward-model-panel']) {
+      await act(async () => findBox().props.onFocus({ target: { closest: (selector: string) => selector.split(', ').includes(control) } }));
+      assert.equal(isCollapsed(), true, control);
+    }
 
     // 2. Focus expands into full multi-line composer with @ label; blur while empty collapses back.
     await act(async () => { findBox().props.onFocus(); });
@@ -2408,4 +2506,294 @@ test('an opted-in private open adopts one verified page, cursor and stream witho
     { ...page, messages: Array(31).fill(page.messages[0]) },
     { ...page, active_turn: { turn_id: 'review', events_path: '/api/chat/sessions/other/turns/review/events' } },
   ]) await assert.rejects(openManagerSession('reader'), ManagerError);
+});
+
+// A queued prompt is already stored before its turn starts. Queue membership and promotion come from Core.
+async function runningSteward(ctx: import('node:test').TestContext, goal = false, steering?: unknown) {
+  const old = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const streams = new Map<string, ReadableStreamDefaultController<Uint8Array>>();
+  const paths: string[] = [];
+  const posts: { client_ingress_id?: string; delivery: string; message: string; client_turn_id: string }[] = [];
+  const pending: Array<(value: Response) => void> = [];
+  const signals: AbortSignal[] = [];
+  const session = goal ? { session_id: 's1', goal_id: 'g1', channel_id: 'goal.g1' } : { session_id: 's1', channel_id: 'manager' };
+  const history = [{ message_id: 'u1', turn_id: 't1', role: 'user', text: 'First question' }];
+  const core = {
+    active: 't1' as string | null,
+    waiting: [] as { turn_id: string; preview: string }[],
+    hold: false, read: undefined as ((value: Response) => void) | undefined, queueOwner: 's1',
+    snapshot: () => json({
+      ok: true, session: { ...session, steering, active_turn_id: core.active },
+      active_turn: core.active ? { turn_id: core.active, status: 'running' } : null, messages: history,
+    }),
+  };
+  ctx.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), 'http://localhost').pathname;
+    if (path.endsWith('/sessions')) return json(goal ? { ...session, context_kind: 'goal', session } : session);
+    if (path.endsWith('/sessions/s1')) {
+      if (core.hold) return new Promise<Response>(resolve => { core.read = resolve; });
+      return core.snapshot();
+    }
+    if (path.endsWith('/sessions/s1/queue')) {
+      return json({ ok: true, session_id: core.queueOwner, active_turn_id: core.active, turns: core.waiting });
+    }
+    if ((path.endsWith('/sessions/s1/turns') || path.endsWith('/steer')) && init?.method === 'POST') {
+      paths.push(path);
+      posts.push(JSON.parse(String(init.body)));
+      signals.push(init.signal!);
+      return new Promise<Response>(resolve => pending.push(resolve));
+    }
+    const match = /\/turns\/([^/]+)\/events$/.exec(path);
+    if (match) return new Response(new ReadableStream({ start(controller) { streams.set(match[1]!, controller); } }));
+    return json({});
+  });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    if (old) Object.defineProperty(globalThis, 'location', old);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+  const mount = (token = 'test-token', note?: { id: string; quote: string; comment: string; nonce: number }) => createElement(StewardPage, {
+    note,
+    token, failure: null, goalScope: goal ? { goalId: 'g1', registeredAgents: ['review'] } : undefined,
+  });
+  await act(async () => {
+    ui = create(mount());
+    await tick();
+  });
+  assert.ok(streams.has('t1'));
+  const input = () => ui.root.findByType('textarea').props;
+  const type = (value: string) => act(async () => { input().onChange({ target: { value } }); });
+  const submit = (modifier: 'metaKey' | 'ctrlKey' | 'none' = 'none') => act(async () => {
+    input().onKeyDown({ key: 'Enter', [modifier]: true, nativeEvent: {}, preventDefault() {} });
+    ui.root.findByType('form').props.onSubmit({ preventDefault() {} });
+    await tick();
+  });
+  const accept = (turn_id: string, message: string) => {
+    history.push({ message_id: 'u-' + turn_id, role: 'user', text: message, turn_id });
+    return json({ ok: true, session_id: 's1', turn_id, status: 'queued', events_url: '/api/chat/sessions/s1/turns/' + turn_id + '/events' });
+  };
+  const reply = (response: Response) => act(async () => { pending.shift()!(response); await tick(); });
+  const finish = (turn_id: string, next: string | null) => act(async () => {
+    core.active = next;
+    history.push({ message_id: 'a-' + turn_id, role: 'agent', text: 'Final answer ' + turn_id, turn_id });
+    const stream = streams.get(turn_id)!;
+    stream.enqueue(new TextEncoder().encode('event: turn.completed\ndata: {"payload":{}}\n\n'));
+    stream.close();
+    await tick();
+  });
+  const view = () => JSON.stringify(ui.toJSON());
+  const strip = () => ui.root.findAllByProps({ className: 'queue-text' }).map(n => n.children.join(''));
+  const toggle = () => ui.root.findAllByProps({ className: 'split-send-toggle' });
+  const chooseSteer = async () => {
+    await act(async () => toggle()[0]!.props.onClick());
+    const options = ui.root.findAllByProps({ role: 'menuitemradio' });
+    assert.deepEqual(options.map(option => option.props['aria-checked']), [true, false]);
+    await act(async () => options[1]!.props.onClick());
+  };
+  const delivered = (turn_id = 't1') => json({
+    ok: true, session_id: 's1', turn_id, client_ingress_id: posts.at(-1)!.client_ingress_id, status: 'delivered',
+  });
+  return { ui, mount, streams, core, posts, paths, chooseSteer, toggle, delivered, signals, type, input, submit, accept, reply, finish, view, strip };
+}
+
+for (const goal of [false, true]) test('Steward queues once while streaming, retains edits and follows Core promotion in order, goal=' + goal, async ctx => {
+  const h = await runningSteward(ctx, goal);
+  assert.equal(h.input().disabled, false);
+  await h.type('Second question');
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+  await h.submit();
+  assert.equal(h.posts.length, 1);
+  assert.equal(h.posts[0]!.delivery, 'queue');
+  assert.equal(h.posts[0]!.message, 'Second question');
+  assert.ok(h.posts[0]!.client_turn_id);
+  await h.type('Third question');
+  h.core.waiting = [{ turn_id: 't2', preview: 'Second question' }];
+  await h.reply(h.accept('t2', 'Second question'));
+  assert.equal(h.input().value, 'Third question');
+  assert.deepEqual(h.strip(), ['Second question']);
+  await h.submit();
+  h.core.waiting.push({ turn_id: 't3', preview: 'Third question' });
+  await h.reply(h.accept('t3', 'Third question'));
+  assert.equal(h.input().value, '');
+  assert.deepEqual(h.strip(), ['Second question', 'Third question']);
+  assert.deepEqual([...h.streams.keys()], ['t1']);
+  h.core.waiting.shift();
+  await h.finish('t1', 't2');
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+  assert.match(h.view(), /Final answer t1/);
+  assert.match(h.view(), /Second question/);
+  assert.deepEqual(h.strip(), ['Third question']);
+  assert.equal(h.view().split('Third question').length, 2, 'the history echo is not rendered a second time');
+  h.core.waiting.shift();
+  await h.finish('t2', 't3');
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2', 't3']);
+  assert.deepEqual(h.strip(), []);
+});
+
+for (const hold of [true, false]) test('late queue acceptance follows the promoted turn across history settlement, held=' + hold, async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Slow acknowledgement');
+  await h.submit();
+  h.core.hold = hold;
+  await h.finish('t1', null);
+  const stale = h.core.snapshot();
+  if (hold) assert.ok(h.core.read);
+  h.core.hold = false;
+  h.core.active = 't2';
+  await h.reply(h.accept('t2', 'Slow acknowledgement'));
+  await act(async () => { h.core.read?.(stale); await tick(); });
+  assert.match(h.view(), /Final answer t1/);
+  assert.match(h.view(), /Slow acknowledgement/);
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+  assert.deepEqual(h.strip(), []);
+});
+
+test('Steward preserves the draft and retry identity on an ambiguous queue receipt and shows a definite refusal', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Retry me');
+  await h.submit();
+  await h.reply(json({ ok: true, session_id: 'other', turn_id: 't2', events_url: '/api/chat/sessions/s1/turns/t2/events' }));
+  assert.equal(h.input().value, 'Retry me');
+  assert.match(h.view(), /未确认消息是否送达/);
+  await h.submit();
+  assert.equal(h.posts[0]!.client_turn_id, h.posts[1]!.client_turn_id);
+  await h.reply(new Response(JSON.stringify({ error_code: 'session_queue_full', delivery_state: 'not_delivered' }), { status: 429 }));
+  assert.match(h.view(), /队列已满/);
+  assert.equal(h.input().value, 'Retry me');
+  assert.deepEqual([...h.streams.keys()], ['t1']);
+});
+
+test('queue read and late acceptance cannot leak across a Steward owner change', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('First owner');
+  await h.submit();
+  h.core.queueOwner = 'other';
+  h.core.waiting = [{ turn_id: 't2', preview: 'Private queue' }];
+  await act(async () => { h.ui.update(h.mount('changed-token')); await tick(); });
+  assert.equal(h.signals[0]?.aborted, true);
+  await h.type('Next owner');
+  await h.reply(h.accept('t2', 'First owner'));
+  assert.equal(h.input().value, 'Next owner');
+  assert.doesNotMatch(h.view(), /Private queue|First owner/);
+});
+
+test('a terminal event before promotion watches the queue head without claiming it is running', async ctx => {
+  const h = await runningSteward(ctx);
+  await h.type('Waiting');
+  await h.submit();
+  h.core.waiting = [{ turn_id: 't2', preview: 'Waiting' }];
+  await h.reply(h.accept('t2', 'Waiting'));
+  await h.finish('t1', null);
+  const watcher = h.streams.get('t2')!;
+  assert.ok(watcher);
+  assert.match(h.view(), /Final answer t1/);
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 0);
+  h.core.active = 't3';
+  h.core.waiting = [];
+  await act(async () => {
+    watcher.enqueue(new TextEncoder().encode('event: turn.started\ndata: {}\n\n'));
+    watcher.close();
+    await tick();
+  });
+  assert.ok(h.streams.has('t3'), 'the snapshot alone can name a different active turn');
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+});
+
+for (const steering of [false, undefined, 'true']) test('Steward requires explicit live steering support: ' + typeof steering, async ctx => {
+  const h = await runningSteward(ctx, false, steering);
+  await h.type('Follow up');
+  assert.equal(h.toggle().length, 0);
+  await h.submit('metaKey');
+  assert.equal(h.posts[0]!.delivery, 'queue');
+  await h.reply(h.accept('t2', 'Follow up'));
+});
+
+test('Steward selects steering without sending, preserves edits and resets Enter on promotion', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Adjust the plan');
+  await h.chooseSteer();
+  assert.equal(h.posts.length, 0);
+  assert.equal(h.ui.root.findAllByProps({ className: 'send-btn stop' }).length, 1);
+  await h.submit();
+  assert.equal(h.posts.length, 1);
+  assert.ok(h.paths[0]!.endsWith('/sessions/s1/turns/t1/steer'));
+  assert.ok(h.posts[0]!.client_ingress_id);
+  assert.deepEqual(h.posts[0], { client_ingress_id: h.posts[0]!.client_ingress_id, message: 'Adjust the plan' });
+  await h.type('My next question');
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, 'My next question');
+  await h.finish('t1', 't2');
+  await h.submit();
+  assert.equal(h.posts[1]!.delivery, 'queue');
+  await h.reply(h.accept('t3', 'My next question'));
+});
+
+test('Steward retries ambiguous steering only on the original turn and ingress after promotion', async ctx => {
+  const h = await runningSteward(ctx, true, true);
+  await h.type('One more constraint');
+  await h.submit('ctrlKey');
+  assert.ok(h.paths[0]!.endsWith('/turns/t1/steer'));
+  await h.finish('t1', 't2');
+  await h.reply(h.delivered('t2'));
+  assert.equal(h.input().value, 'One more constraint');
+  assert.match(h.view(), /未确认消息是否送达/);
+  assert.equal(h.toggle().length, 0);
+  await h.submit();
+  assert.equal(h.paths[1], h.paths[0]);
+  assert.deepEqual(h.posts[1], h.posts[0]);
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, '');
+  assert.doesNotMatch(h.view(), /已送达当前回合/);
+  assert.deepEqual([...h.streams.keys()], ['t1', 't2']);
+});
+
+test('Steward only clears the draft on delivery and never auto-queues a refused steer', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Amend');
+  await h.submit('metaKey');
+  await h.reply(new Response(JSON.stringify({ delivery_state: 'not_delivered' }), { status: 409 }));
+  assert.match(h.view(), /操作未完成/);
+  assert.equal(h.input().value, 'Amend');
+  assert.equal(h.posts.length, 1);
+  await h.submit('ctrlKey');
+  assert.notEqual(h.posts[1]!.client_ingress_id, h.posts[0]!.client_ingress_id);
+  await h.reply(h.delivered());
+  assert.equal(h.input().value, '');
+  assert.match(h.view(), /已送达当前回合/);
+  assert.deepEqual(h.strip(), []);
+});
+
+test('Steward keeps references added during delivery and ignores IME and Shift+Enter', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  const quote = (nonce: number) => act(async () => {
+    h.ui.update(h.mount(undefined, { id: 'note-' + nonce, quote: 'Reference ' + nonce, comment: '', nonce }));
+  });
+  await quote(1);
+  for (const composing of [false, true]) {
+    h.input().onKeyDown({ key: 'Enter', shiftKey: !composing, nativeEvent: { isComposing: composing },
+      preventDefault() { assert.fail('the editor owns this key'); } });
+  }
+  assert.equal(h.posts.length, 0);
+  await h.submit('metaKey');
+  assert.match(h.posts[0]!.message, /Reference 1/);
+  await quote(2);
+  await h.reply(h.delivered());
+  await h.submit();
+  assert.match(h.posts[1]!.message, /Reference 2/);
+  assert.doesNotMatch(h.posts[1]!.message, /Reference 1/);
+  assert.equal(h.posts[1]!.delivery, 'queue');
+});
+
+test('Steward keeps a queue retry on its endpoint even with the alternate shortcut', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  await h.type('Next');
+  await h.submit();
+  await h.reply(json({ ok: true }));
+  await h.submit('metaKey');
+  assert.equal(h.paths[1], h.paths[0]);
+  assert.deepEqual(h.posts[1], h.posts[0]);
+  await h.reply(h.accept('t2', 'Next'));
 });

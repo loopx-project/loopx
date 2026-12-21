@@ -335,6 +335,29 @@ for (const stage of ['join', 'readback']) {
   }
 }
 
+test('a wrong-Goal reply never requests a thread or becomes a readback receipt', async context => {
+  const requests: string[] = [], opened: string[] = [];
+  context.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    requests.push(JSON.parse(String(init.body)).clientRequestId);
+    return Response.json(requests.length === 1 ? { goalId: 'other', threadId: 'foreign' } : { goalId: 'g', threadId: 'ours' });
+  });
+  const reads: string[] = [];
+  const api = { thread: async (id: string) => { reads.push(id); return { ...recent, id }; } };
+  let ui!: ReactTestRenderer;
+  await act(async () => { ui = create(h(NewGoalChatDialog, {
+    goal, recent, agents, capabilities, api, onCreated: thread => opened.push(thread.id), onClose() {},
+  })); });
+  context.after(() => act(() => ui.unmount()));
+  const submit = () => act(async () => ui.root.findByProps({ className: 'primary' }).props.onClick());
+  await submit();
+  assert.deepEqual(reads, []);
+  assert.deepEqual(opened, []);
+  await submit();
+  assert.deepEqual(requests, [requests[0], requests[0]]);
+  assert.deepEqual(reads, ['ours']);
+  assert.deepEqual(opened, ['ours']);
+});
+
 test('join accepts typed Core results only for the returned Workbench thread and supports older daemons', async context => {
   const input = { agent: 'codex', goalId: 'g' };
   const binding = { threadId: 'created', agentId: 'codex', status: 'unavailable', hostSurface: 'workbench', reason: 'bind_failed' };

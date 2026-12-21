@@ -136,11 +136,11 @@ export function StewardModelPicker({
     void readStewardModel(token, hostId, signal).then(data => {
       if (!signal.aborted && knownSchema(data)) setSource(data);
     }).catch(() => {}); // Older cores can still open and send without a picker.
-    if (standalone && editable) void bridgeExecutorOptions(token, hostId, signal).then(rows => {
+    if (standalone && editable) void bridgeExecutorOptions(token, hostId, signal, localManager).then(rows => {
       if (!signal.aborted) setExecutors(rows);
     }).catch(() => {});
     return () => { controller.abort(); discovery.current?.abort(); };
-  }, [token, hostId, projectRef, standalone, editable]);
+  }, [token, hostId, projectRef, standalone, editable, localManager]);
 
   useLayoutEffect(() => {
     setRefresh(null);

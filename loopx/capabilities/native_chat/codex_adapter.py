@@ -1345,12 +1345,10 @@ class CodexAppServerAdapter:
 def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, message: str,
                           event_sink: EventSink, attachments: list[JsonDict]) -> JsonDict:
     """Keep attachment support and recovered source-route checks at the adapter."""
-    from ...chat.attachments import (
-        _local_owner_steward, managed_image_runtime, require_text_document_route,
-        steward_image_runtime, unbound_steward_channel,
-    )
+    from ...chat.attachments import managed_image_runtime, require_text_document_route, steward_image_runtime
     from ...chat.oar_chat_adapter import OarChatAdapter
     from ...chat.providers import ClaudeCodeAdapter
+    from ...chat.steward_uploads import local_owner_steward, unbound_steward_channel
     from .antigravity_adapter import AntigravityAdapter
     require_text_document_route(session, attachments, origin=str(turn.get("origin") or "web"))
     if isinstance(adapter, OarChatAdapter):
@@ -1359,7 +1357,7 @@ def start_attachment_turn(adapter: object, session: JsonDict, turn: JsonMap, mes
             raise ValueError("Image input does not match this local managed conversation")
         return adapter.start_turn_with_attachments(message, event_sink, attachments)
     if (isinstance(adapter, ClaudeCodeAdapter) and turn.get("origin") == "web"
-            and (_local_owner_steward(session) or unbound_steward_channel(session))):
+            and (local_owner_steward(session) or unbound_steward_channel(session))):
         return adapter.start_turn_with_attachments(message, event_sink, attachments)
     if not isinstance(adapter, (CodexAppServerAdapter, AntigravityAdapter)):
         raise ValueError(

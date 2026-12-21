@@ -1,6 +1,7 @@
 """Capability improvement: original-owner configuration and actual CLI."""
 from copy import deepcopy
 import json
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -198,6 +199,50 @@ def test_real_cli_trial_feedback_keeps_failed_inputs_out_of_retry_advice(registr
     off_before = registry.read_bytes()
     assert observe(broken)["agent_context"] is None
     assert registry.read_bytes() == off_before
+
+
+def test_outcome_catalog_leads_to_a_read_only_checkpoint_comparison(registry):
+    before = registry.read_bytes()
+    page = 1
+    while page is not None:
+        result = cli(registry, "capability", "list", "--outcomes", str(page))
+        assert result["read_only"] and not result["execution_authorized"]
+        candidates = [row for row in result["capabilities"] if row["id"] == "explore"]
+        if candidates:
+            break
+        assert result["next_page"] is None or result["next_page"] > page
+        page = result["next_page"]
+    [candidate] = candidates
+    assert candidate["provider_ready"]
+    assert all(term in candidate["user_value"].lower() for term in ("checkpoint", "cost"))
+    detail = cli(registry, "capability", "show", candidate["id"])["capability"]
+    [entry] = [row for row in detail["commands"]
+               if shlex.split(row["command"])[:3] == ["loopx", "explore", "counterfactual-eval"]]
+    assert "read-only" in entry["write_boundary"]
+    sample = "examples/explore-checkpoint-pair.example.json"
+    assert sample in entry["purpose"] and "missing_pair_counts" in entry["purpose"]
+    document = (Path(__file__).resolve().parents[2] / sample).read_bytes()
+    path = registry.parent / "paired observations.json"
+    path.write_bytes(document)
+    args = [str(path) if arg == "<pairs.json>" else arg for arg in shlex.split(entry["command"])[1:]]
+    assert args[args.index("--format") + 1] == "json"
+    report = cli(registry, *args)
+    assert report["estimand_summary"]["mean_tau_b"] == 2
+    costs = report["complete_marginal_costs"]
+    assert costs["observed_delta_sums"]["wall_seconds"] == -3
+    assert costs["missing_pair_counts"]["total_tokens"] == 1
+    assert costs["observed_pair_counts"]["total_tokens"] == 0
+    assert costs["observed_pair_counts"]["recovery_events"] == 1
+    assert costs["observed_delta_sums"]["recovery_events"] == 0
+    assert path.read_bytes() == document
+
+    # An input requesting audit mode cannot weaken the advertised strict comparison.
+    mismatched = json.loads(document)
+    mismatched["strict_identification"] = False
+    mismatched["pairs"][0]["treatment"]["input_revision"] = "suite:v2"
+    path.write_text(json.dumps(mismatched))
+    assert "input_revision_mismatch" in cli(registry, *args, success=False)["error"]
+    assert registry.read_bytes() == before
 
 
 def test_discovery_binds_feedback_to_the_relevant_goal_setting(registry):

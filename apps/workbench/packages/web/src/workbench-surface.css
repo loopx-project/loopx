@@ -5054,9 +5054,11 @@
   .loop-goal-heading:hover .loop-goal-add, .loop-goal-heading:focus-within .loop-goal-add { opacity: 1; }
 }
 @media (hover: none), (pointer: coarse) {
-  .loop-goal-rename, .loop-goal-add { display: none; }
+  .loop-goal-rename { display: none; }
+  .loop-goal-add { width: 40px; height: 40px; opacity: 1; }
 }
-.compact .loop-goal-rename, .compact .loop-goal-add { display: none; }
+.compact .loop-goal-rename { display: none; }
+.compact .loop-goal-add { opacity: 1; }
 .loop-goal-toggle, .loop-goal-title {
   min-height: 32px;
   border: 0;
@@ -5192,6 +5194,10 @@
 .wb-dock-item .wb-dispatch-source.is-core, .wb-dock-item .wb-dispatch-source.is-sub { background: var(--surface-2); color: var(--muted); }
 .wb-dispatch-source.is-error { background: var(--danger-bg, color-mix(in srgb, var(--danger) 12%, var(--surface))); color: var(--danger); }
 .wb-dispatch-state.is-error { color: var(--danger); }
+.loop-goal-autocontinue, .wb-managed-chip.is-autocontinue, .wb-dispatch-state.is-autocontinue,
+.thread-row-loop.is-autocontinue, .thread-note.is-autocontinue { color: var(--goal-green); }
+.loop-goal-autocontinue { flex: none; font-size: 16px; line-height: 1; }
+.wb-managed-chip.is-autocontinue { border-color: color-mix(in srgb, var(--goal-green) 36%, var(--border)); }
 .wb-dock-item-action {
   flex: none; display: inline-grid; place-items: center; width: 24px; height: 24px;
   padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--faint);
