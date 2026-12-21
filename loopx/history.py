@@ -24,7 +24,7 @@ from .control_plane.goals.activation import (
 from .control_plane.goals.legacy_event_source import LEGACY_TODO_EVENT_SOURCE_FIELDS
 from .control_plane.goals.path_resolution import resolve_goal_local_path
 from .control_plane.progress_scope import AGENT_LANE_PROGRESS_SCOPE
-from .control_plane.quota.monitor_poll import QUOTA_MONITOR_POLL_CLASSIFICATION
+from .control_plane.quota.policy_constants import QUOTA_MONITOR_POLL_CLASSIFICATION
 from .control_plane.quota.host_poll_receipts import read_host_worker_observations
 from .control_plane.quota.ledger_readback import (
     QUOTA_SLOT_SPENT_CLASSIFICATION,

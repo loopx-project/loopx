@@ -31,11 +31,6 @@ from .control_plane.quota.ledger_readback import (
     quota_slot_contribution,  # noqa: F401
     quota_slot_observation,
 )
-from .control_plane.quota.monitor_poll import (
-    build_quota_monitor_poll_event as build_quota_monitor_poll_event,
-    record_quota_monitor_poll_for_decision,
-    resolve_monitor_poll_target,
-)
 from .control_plane.quota.policy_constants import (
     AUTONOMOUS_CANDIDATE_CONTEXT_FIELDS,  # noqa: F401
     DEFAULT_COMPUTE_QUOTA,
@@ -84,6 +79,8 @@ _PUBLIC_COMPAT_REEXPORTS = {
     "AUTONOMOUS_CANDIDATE_CONTEXT_FIELDS": "loopx.control_plane.quota.policy_constants",
     "MONITOR_DUE_ITEM_LIMIT": "loopx.control_plane.quota.policy_constants",
     "build_quota_monitor_poll_event": "loopx.control_plane.quota.monitor_poll",
+    "record_quota_monitor_poll_for_decision": "loopx.control_plane.quota.monitor_poll",
+    "resolve_monitor_poll_target": "loopx.control_plane.quota.monitor_poll",
     "render_quota_markdown": "loopx.presentation.renderers.quota_markdown",
     "render_quota_scheduler_ack_markdown": "loopx.presentation.renderers.quota_markdown",
     "render_quota_should_run_markdown": "loopx.presentation.renderers.quota_markdown",
@@ -93,6 +90,9 @@ _PUBLIC_COMPAT_REEXPORTS = {
     "render_quota_slot_preview_markdown": "loopx.presentation.renderers.quota_event_markdown",
 }
 _LAZY_PUBLIC_COMPAT_REEXPORTS = frozenset({
+    "build_quota_monitor_poll_event",
+    "record_quota_monitor_poll_for_decision",
+    "resolve_monitor_poll_target",
     "build_quota_slot_void_event",
     "record_quota_slot_void_from_preview",
 })
@@ -1092,7 +1092,11 @@ def record_quota_monitor_poll(
     recovery_effect_id = None
     normalized_observation_todo_id = normalized_requested_todo_id
     if normalized_observation_todo_id is None:
-        normalized_observation_todo_id, recovery_effect_id = resolve_monitor_poll_target(
+        resolve_target = cast(
+            Callable[..., tuple[str | None, str | None]],
+            globals().get("resolve_monitor_poll_target") or __getattr__("resolve_monitor_poll_target"),
+        )
+        normalized_observation_todo_id, recovery_effect_id = resolve_target(
             registry_path=registry_path, runtime_root=runtime_root, goal_id=safe_goal_id,
             target_key=target_key, before=before, turn_instance_id=turn_instance_id,
             execute=execute, goal_ref=goal_ref,
@@ -1114,7 +1118,11 @@ def record_quota_monitor_poll(
             goal_id=safe_goal_id, todo_id=normalized_receipt_todo_id, role="agent",
         ).get("todo")
     effective_todo_id = normalized_observation_todo_id or (normalized_receipt_todo_id if not target_key else None)
-    result: dict[str, object] = record_quota_monitor_poll_for_decision(
+    record_monitor_poll = cast(
+        Callable[..., dict[str, object]],
+        globals().get("record_quota_monitor_poll_for_decision") or __getattr__("record_quota_monitor_poll_for_decision"),
+    )
+    result: dict[str, object] = record_monitor_poll(
         before, status_payload, goal_id=safe_goal_id,
         after_decision=should_run, registry_path=registry_path, execute=execute, source=source,
         reason_summary=reason_summary, agent_id=agent_id, settlement_todo_id=normalized_receipt_todo_id,

@@ -29,7 +29,7 @@ from .ledger_readback import (
     QUOTA_SLOT_SPENT_CLASSIFICATION,
     QUOTA_SLOT_VOIDED_CLASSIFICATION,
 )
-from .monitor_poll import QUOTA_MONITOR_POLL_CLASSIFICATION
+from .policy_constants import QUOTA_MONITOR_POLL_CLASSIFICATION
 from .scheduler_ack import QUOTA_SCHEDULER_ACK_CLASSIFICATION
 from .settlement import read_heartbeat_settlement
 from .settlement_validation import completion_validation_spend_error

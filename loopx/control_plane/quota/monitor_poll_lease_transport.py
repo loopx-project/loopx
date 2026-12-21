@@ -30,11 +30,13 @@ from ..todos.contract import (
 from ..todos.todo_semantics import todo_item_task_class
 from .decision_summary import quota_decision_agent_id
 from .error_codes import QuotaCommandValidationError
+from .policy_constants import (
+    QUOTA_MONITOR_POLL_CLASSIFICATION as QUOTA_MONITOR_POLL_CLASSIFICATION,
+)
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
 
-QUOTA_MONITOR_POLL_CLASSIFICATION = "quota_monitor_poll"
 QUOTA_MONITOR_POLL_COMMIT_REQUEST_SCHEMA = (
     "loopx_quota_monitor_poll_commit_request_v0"
 )

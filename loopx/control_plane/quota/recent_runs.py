@@ -6,7 +6,7 @@ from typing import Any, cast
 from ..todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from ..work_items.delivery_outcome import MATERIAL_DELIVERY_OUTCOMES, PROGRESS_DELIVERY_OUTCOMES
 from ..work_items.progress_observation import _progress_turn_instance_id
-from .monitor_poll import QUOTA_MONITOR_POLL_CLASSIFICATION
+from .policy_constants import QUOTA_MONITOR_POLL_CLASSIFICATION
 
 
 MONITOR_DEBT_UNCHANGED_TURN_THRESHOLD = 2
