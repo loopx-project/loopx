@@ -2726,6 +2726,14 @@ html.list-open body {
   color: var(--text);
 }
 
+.composer-box:not(.collapsed) textarea {
+  padding-left: 18px;
+}
+
+.composer-box:not(.collapsed) .composer-bar .composer-add {
+  margin-left: -4px;
+}
+
 .composer-bar {
   display: flex;
   align-items: center;
@@ -7713,20 +7721,33 @@ div.file-card:hover { background: var(--surface); }
   white-space: nowrap;
 }
 
-/* Several waiting messages collapse to this one row on a phone; the count is the detail at a glance. */
+/* Several waiting messages collapse to this one row; count and next preview fit on a single line. */
 .queue-summary {
   display: flex;
   align-items: center;
   gap: 8px;
   width: 100%;
-  min-height: 40px;
-  padding: 0 12px;
+  min-height: 36px;
+  padding: 0 10px 0 8px;
   border: 0;
   border-radius: var(--radius-sm);
   background: var(--surface-2);
   color: var(--muted);
   font-size: 13px;
   text-align: left;
+  cursor: pointer;
+}
+
+.queue-summary-count {
+  flex: none;
+  white-space: nowrap;
+}
+
+.queue-summary-preview {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--faint);
+  font-size: 12.5px;
 }
 
 .queue-summary svg {
@@ -7735,13 +7756,17 @@ div.file-card:hover { background: var(--surface); }
   color: var(--faint);
 }
 
+/* Expanded, the queue scrolls inside the composer instead of pushing the conversation away. */
+.queue.queue-expanded {
+  max-height: min(26dvh, 180px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
 @media (max-width: 640px) {
-  /* Expanded, the queue scrolls inside the composer instead of pushing the conversation away. */
-  .queue.queue-expanded {
-    max-height: min(34dvh, 300px);
-    overflow-y: auto;
-    overscroll-behavior: contain;
-    -webkit-overflow-scrolling: touch;
+  .queue-summary {
+    min-height: 40px;
   }
 }
 
