@@ -174,22 +174,27 @@ def _submit_progress(service, runtime, sid, actor, task):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("conflicts", [1, 2])
-def test_contended_index_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts):
+@pytest.mark.parametrize("target", ["index", "registry"])
+def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts, target):
     from loopx import file_lock
 
     service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
     store, runtime, *_ = steward
-    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    registry, root = commands.native_goal_source(runtime, actor["goal_id"])
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     acquire = file_lock.exclusive_mutation_file_lock
+    contested_path = registry if target == "registry" else index
+    operation = "refresh-state-registry" if target == "registry" else "refresh-state"
     attempts = []
 
     @contextmanager
     def compete(path, **kwargs):
-        if path == index and kwargs.get("operation") == "refresh-state":
+        if path == contested_path and kwargs.get("operation") == operation and (
+            target == "index" or kwargs.get("timeout_seconds") == 0
+        ):
             attempts.append(capture.read_bytes())
             if len(attempts) <= conflicts:
-                with acquire(path, operation="peer"), acquire(path, timeout_seconds=0, **kwargs):
+                with acquire(path, operation="peer"), acquire(path, **{**kwargs, "timeout_seconds": 0}):
                     pytest.fail("contended write entered")
         with acquire(path, **kwargs) as lock:
             yield lock
