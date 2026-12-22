@@ -1641,11 +1641,14 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     journal_path = runtime / "goals" / GOAL / "turns" / f"{journal['turn_key'].removeprefix('sha256:')}.json"
     before = journal_path.read_bytes()
     replay = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=False)
-    missing_validator = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
-    assert missing_validator["status"] == "unavailable"
-    assert "--validation-command-json" in missing_validator["reason"]
-    assert all(value is False for value in missing_validator["effects"].values())
-    assert journal_path.read_bytes() == before
+    # Supplying the original adapter cannot stand in for the missing validator.
+    adapter_arg = arguments[arguments.index("--host-adapter-command-json") + 1]
+    for command in (replay, [*replay, "--host-adapter-command-json", adapter_arg]):
+        missing_validator = json.loads(_run(core_python, command, workspace, expected=1).stdout)
+        assert missing_validator["status"] == "unavailable"
+        assert "--validation-command-json" in missing_validator["reason"]
+        assert all(value is False for value in missing_validator["effects"].values())
+        assert journal_path.read_bytes() == before
     result = json.loads(_run(core_python, resume, workspace).stdout)
     _assert_committed(core_python, workspace, runtime, result)
     assert result["effects"]["host_invoked"] is False
