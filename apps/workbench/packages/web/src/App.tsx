@@ -142,7 +142,8 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
@@ -1427,17 +1428,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const waitingOn = waiting[0] ?? null;
 
   const [stewardTasks, setStewardTasks] = useState<StewardTaskRecord[]>([]);
-  useEffect(() => {
-    if (!api || api.demo || !token) {
-      setStewardTasks([]);
-      return;
-    }
-    let alive = true;
-    void api.stewardTasks({ limit: 200 }).then((res) => {
-      if (alive) setStewardTasks(res.tasks);
-    }).catch(() => undefined);
-    return () => { alive = false; };
-  }, [api, token, todosKey, threads.length]);
+  useEffect(() => scheduleStewardTasksRead({
+    api: api && !api.demo ? api : null,
+    token,
+    threadCount: threads.length,
+    onTasks: setStewardTasks,
+    onClear: () => setStewardTasks((prev) => (prev.length ? [] : prev)),
+  }), [api, token, todosKey, threads.length]);
 
   const { dispatchedChildren, dispatchedParentByChild } = useMemo(() => {
     const byParent = new Map<string, Thread[]>();
@@ -1538,8 +1535,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [localRecord, setLocalRecord] = useState<string | null>(null);
   const ownerView = localView && authKind?.kind === 'permanent';
   const linkView = localView && authKind?.kind === 'link';
-  const { originals, managedSessions, observe } = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
-    loopxStatus?.goals, listedThreads);
+  const sidebarGoalsRef = useRef<{ key: string; goals: readonly LoopxGoal[] } | null>(null);
+  const sidebarGoals = useMemo(() => {
+    sidebarGoalsRef.current = stabilizeSidebarGoals(sidebarGoalsRef.current, loopxStatus?.goals);
+    return sidebarGoalsRef.current?.goals;
+  }, [loopxStatus?.goals]);
+  // Wait for the initial status directory read (or failure) before starting
+  // sidebar session discovery so cold load scans only Goals with registered agents.
+  const sidebarToken = ownerView && goalReaderAvailable && !merging && !(loopxRead.loading && !loopxStatus)
+    ? token
+    : undefined;
+  const { originals, managedSessions, observe } = useManagedSidebar(sidebarToken, sidebarGoals, listedThreads);
   const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
     ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)

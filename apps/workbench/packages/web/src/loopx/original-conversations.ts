@@ -282,6 +282,64 @@ export async function managedSidebarGoals(token: string, signal: AbortSignal) {
     ? [{ goalId: goal.id, title: goal.display_name, registeredAgents: undefined }] : []);
 }
 
+interface SidebarIndexFlight {
+  controller: AbortController;
+  promise: Promise<Row>;
+  waiters: number;
+}
+
+const sidebarIndexInflight = new Map<string, SidebarIndexFlight>();
+
+function fetchSidebarIndex(goalId: string, token: string, signal: AbortSignal): Promise<Row> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+  }
+  const key = JSON.stringify([token, goalId]);
+  let entry = sidebarIndexInflight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const promise = get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, controller.signal, null, 'low');
+    entry = { controller, promise, waiters: 0 };
+    sidebarIndexInflight.set(key, entry);
+    const created = entry;
+    promise.finally(() => {
+      if (sidebarIndexInflight.get(key) === created) sidebarIndexInflight.delete(key);
+    }).catch(() => undefined);
+  }
+  const active = entry;
+  active.waiters += 1;
+  let settled = false;
+  return new Promise<Row>((resolve, reject) => {
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      active.waiters -= 1;
+      if (active.waiters <= 0) {
+        if (sidebarIndexInflight.get(key) === active) sidebarIndexInflight.delete(key);
+        active.controller.abort(signal.reason);
+      }
+      reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    active.promise.then(
+      value => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters -= 1;
+        resolve(value);
+      },
+      err => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener('abort', onAbort);
+        active.waiters -= 1;
+        reject(err);
+      },
+    );
+  });
+}
+
 /** A general list is a hint only. The registered directory owns membership and incarnation. */
 export async function managedSidebarSessions(
   goalId: string, members: readonly string[] | undefined, token: string, signal: AbortSignal,
@@ -289,7 +347,7 @@ export async function managedSidebarSessions(
 ) {
   // A member can exhaust its own request, never the time budget of a sibling.
   const requestSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const index = await get(`${base}?${new URLSearchParams({ goal_id: goalId })}`, token, requestSignal(), null, 'low');
+  const index = await fetchSidebarIndex(goalId, token, requestSignal());
   if (index.schema_version !== 'loopx_chat_session_list_v1' || !Array.isArray(index.sessions)) {
     throw new Error('Invalid session index');
   }
