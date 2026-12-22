@@ -17,7 +17,7 @@ import { turnAnswer } from './coordination.js';
 import type { Store } from './store.js';
 import type { ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
-import { findCheckout } from './worktrees.js';
+import { findCheckout, isPlainDirectory } from './worktrees.js';
 import {
   applyDispatchPresetPatch,
   builtinPresetId,
@@ -1975,7 +1975,7 @@ export class StewardDispatchService {
     policy: StewardWorkspacePolicy,
     readonly: boolean,
   ): Promise<{ useWorktree: boolean; lockDir: string | null; effectivePolicy: StewardWorkspacePolicy }> {
-    if (readonly || policy === 'none') {
+    if (readonly) {
       return { useWorktree: false, lockDir: null, effectivePolicy: 'none' };
     }
     if (policy === 'new') {
@@ -1983,10 +1983,13 @@ export class StewardDispatchService {
       if (checkout && isWithinWorkdirs(checkout.main, this.deps.manager.allowedWorkdirs)) {
         return { useWorktree: true, lockDir: null, effectivePolicy: 'new' };
       }
-      // Non-git directory: degrade safely to canonical directory protected by FIFO write mutex.
-      return { useWorktree: false, lockDir: canonicalPath(sourceCwd), effectivePolicy: 'existing_queue' };
+      if (checkout || !(await isPlainDirectory(sourceCwd))) {
+        throw new HttpError(409, 'Cannot isolate this repository in the allowed workdirs');
+      }
     }
-    return { useWorktree: false, lockDir: canonicalPath(sourceCwd), effectivePolicy: policy };
+    // A workspace preference cannot turn a writable task into a lock-free reader.
+    const effectivePolicy = policy === 'new' || policy === 'none' ? 'existing_queue' : policy;
+    return { useWorktree: false, lockDir: realpathSync(sourceCwd), effectivePolicy };
   }
 
   private permissionModeFor(
@@ -2074,12 +2077,17 @@ export class StewardDispatchService {
     try {
       // Workspace admission can outlive either binding.
       this.assertHandoffBindings(task);
+      // A queued path may now point at a different writer's folder. Do not follow it
+      // under the old lock. A new thread uses the canonical path that owns the queue.
+      if (task.lockDir && realpathSync(task.sourceCwd) !== task.lockDir) {
+        throw new HttpError(409, 'Workspace changed while waiting for a writer');
+      }
       const targetThreadId = task.threadId;
       const thread: ThreadView = targetThreadId
         ? this.deps.manager.threadView(targetThreadId)
         : await this.deps.manager.createThread({
             agent: task.agent,
-            cwd: task.sourceCwd,
+            cwd: task.lockDir ?? task.sourceCwd,
             title: task.title,
             worktree: opts.useWorktree,
             permissionMode: this.permissionModeFor(task.agent, task.readonly, task.permissionMode),
@@ -2202,6 +2210,9 @@ export class StewardDispatchService {
       let ws: { useWorktree: boolean; lockDir: string | null; effectivePolicy: StewardWorkspacePolicy };
       try {
         ws = await this.resolveWorkspaceForTask(task.sourceCwd, task.workspacePolicy, task.readonly);
+        if (ws.lockDir && ws.lockDir !== lockKey) {
+          throw new HttpError(409, 'Workspace changed during dispatch');
+        }
       } catch (err) {
         const current = this.getTask(task.id);
         if (current?.status === 'cancelled') return { task: current, turnId: null, queuedId: null };

@@ -1,8 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.js';
@@ -218,12 +219,13 @@ function callUnixSocket(
 }
 
 async function createDispatchHarness(opts: {
+  inProcess?: boolean;
   autoFinish?: boolean;
   deferCancel?: boolean;
   models?: ModelOption[];
   effortLevels?: readonly ('low' | 'medium' | 'high')[];
 } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'steward-dispatch-'));
+  const dir = mkdtempSync(join(realpathSync(tmpdir()), 'steward-dispatch-'));
   const gitRepo = join(dir, 'repo-git');
   const plainDir = join(dir, 'plain-folder');
   const outsideDir = join(dir, 'outside-secret');
@@ -277,7 +279,7 @@ async function createDispatchHarness(opts: {
     dataDir: join(dir, 'data'),
   });
   const sockServer = stewardServer(ledger);
-  await listenPrivate(sockServer, ledger.socketPath);
+  if (!opts.inProcess) await listenPrivate(sockServer, ledger.socketPath);
 
   const httpServer = createHttpServer({
     manager,
@@ -286,14 +288,14 @@ async function createDispatchHarness(opts: {
     localSessions,
     stewardLedger: ledger,
   });
-  await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
-  const port = (httpServer.address() as AddressInfo).port;
+  if (!opts.inProcess) await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', r));
+  const port = opts.inProcess ? 0 : (httpServer.address() as AddressInfo).port;
   const cred = JSON.parse(readFileSync(ledger.credentialPath, 'utf8')) as { token: string; socketPath: string };
 
   const cleanup = async () => {
     await manager.shutdown();
-    await new Promise<void>((r) => sockServer.close(() => r()));
-    await new Promise<void>((r) => httpServer.close(() => r()));
+    if (!opts.inProcess) await new Promise<void>((r) => sockServer.close(() => r()));
+    if (!opts.inProcess) await new Promise<void>((r) => httpServer.close(() => r()));
     ledger.dispose();
     store.close();
     rmSync(dir, { recursive: true, force: true });
@@ -302,8 +304,154 @@ async function createDispatchHarness(opts: {
   return { dir, gitRepo, plainDir, outsideDir, adapter, store, manager, ledger, cred, port, cleanup };
 }
 
+test('writable non-Git tasks cannot bypass the active writer with workspace none', async () => {
+  const h = await createDispatchHarness({ inProcess: true });
+  try {
+    const task = { title: 'Edit', objective: 'Write text', cwd: h.plainDir, doneWhen: ['Saved'] };
+    const first = (await h.ledger.dispatch.taskPlan({ tasks: [task] })).tasks[0]!;
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const second = (await h.ledger.dispatch.taskPlan({ tasks: [{ ...task, workspace: 'none' }] })).tasks[0]!;
+    assert.equal(second.status, 'queued_workspace');
+    assert.equal(second.workspaceResolved.queuedBehindTaskId, first.id);
+    assert.equal(h.ledger.dispatch.getTask(second.id)?.workspacePolicy, 'existing_queue');
+    assert.equal(h.adapter.starts.length, 1);
+    h.adapter.popTurn()!.finish();
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.ledger.dispatch.getTask(second.id)?.status, 'running');
+    assert.equal(h.adapter.maxConcurrentByCwd.get(h.plainDir), 1);
+    h.adapter.popTurn()!.finish();
+    await waitFor(() => h.ledger.dispatch.getTask(second.id)?.status === 'idle');
+  } finally { await h.cleanup(); }
+});
+
+test('queued workspace refuses a redirected folder and drains the next writer', async () => {
+  const h = await createDispatchHarness({ inProcess: true });
+  try {
+    const initial = join(h.plainDir, 'first');
+    const other = join(h.plainDir, 'second');
+    const alias = join(h.plainDir, 'active');
+    mkdirSync(initial);
+    mkdirSync(other);
+    symlinkSync(initial, alias, 'dir');
+    const write = async (cwd: string) => (await h.ledger.dispatch.taskPlan({
+      tasks: [{ title: 'Edit', objective: 'Write text', cwd, doneWhen: ['Saved'] }],
+    })).tasks[0]!;
+    await write(initial);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const changed = await write(alias);
+    const next = await write(initial);
+    assert.equal(changed.status, 'queued_workspace');
+    assert.equal(next.status, 'queued_workspace');
+    rmSync(alias);
+    symlinkSync(other, alias, 'dir');
+    h.adapter.popTurn()!.finish();
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    assert.equal(h.ledger.dispatch.getTask(changed.id)?.status, 'failed');
+    assert.equal(h.ledger.dispatch.getTask(changed.id)?.threadId, null);
+    assert.equal(h.ledger.dispatch.getTask(next.id)?.status, 'running');
+    assert.equal(h.adapter.starts.length, 2);
+    h.adapter.popTurn()!.finish();
+    await waitFor(() => h.ledger.dispatch.getTask(next.id)?.status === 'idle');
+  } finally { await h.cleanup(); }
+});
+
+test('failed Git isolation never starts a writer in the source directory', async () => {
+  const h = await createDispatchHarness({ inProcess: true, autoFinish: true });
+  try {
+    // The allowed directory is a subdirectory of a repository outside the grant.
+    await initRepository(h.dir);
+    const task = { title: 'Edit', objective: 'Write text', cwd: h.plainDir, doneWhen: ['Saved'] };
+    const plan = () => h.ledger.dispatch.taskPlan({ tasks: [task] });
+    await assert.rejects(plan(), { status: 409 });
+    writeFileSync(join(h.plainDir, '.git'), 'gitdir: unavailable');
+    await assert.rejects(plan(), { status: 409 });
+    assert.equal(h.adapter.starts.length, 0);
+    assert.equal(h.store.listThreads().length, 0);
+    assert.ok(h.ledger.dispatch.listTasks().every(t => t.status === 'failed' && !t.threadId));
+  } finally { await h.cleanup(); }
+});
+
+test('failed thread persistence rolls back its own worktree while preserving source edits', async t => {
+  const h = await createDispatchHarness({ inProcess: true });
+  try {
+    t.mock.method(h.store, 'createThread', () => { throw new Error('store failure'); });
+    await assert.rejects(h.manager.createThread({ cwd: h.gitRepo, agent: 'codex', worktree: true }), /store failure/);
+    assert.equal(readFileSync(join(h.gitRepo, 'AGENTS.md'), 'utf8'), '# Original Repo Rules\n');
+    const run = (...args: string[]) => execFileSync('git', args, { cwd: h.gitRepo, encoding: 'utf8' });
+    assert.equal(run('branch', '--list', 'loopx-workbench/*'), '');
+    assert.equal(run('worktree', 'list', '--porcelain').split('worktree ').length, 2);
+    assert.equal(h.store.listThreads().length, 0);
+  } finally { await h.cleanup(); }
+});
+
+for (const mutation of ['edit', 'commit', 'ignored', 'hidden', 'staged'] as const) {
+  test('failed thread persistence preserves new work during rollback: ' + mutation, async t => {
+    const h = await createDispatchHarness({ inProcess: true });
+    const run = (cwd: string, ...args: string[]) => execFileSync('git',
+      ['-c', 'user.name=Tester', '-c', 'user.email=tester@example.com', ...args], { cwd, encoding: 'utf8' }).trim();
+    try {
+      writeFileSync(join(h.gitRepo, 'tracked'), 'original');
+      writeFileSync(join(h.gitRepo, '.gitignore'), 'notes.local\n');
+      run(h.gitRepo, 'add', '--', 'tracked', '.gitignore');
+      run(h.gitRepo, 'commit', '-qm', 'fixture');
+      let target = '';
+      const file = mutation === 'edit' ? 'AGENTS.md' : mutation === 'ignored' ? 'notes.local' : 'tracked';
+      t.mock.method(h.store, 'createThread', (input: { cwd: string }) => {
+        target = input.cwd;
+        if (mutation === 'hidden') run(target, 'update-index', '--assume-unchanged', 'tracked');
+        writeFileSync(join(target, file), 'new work');
+        if (mutation === 'commit') run(target, 'commit', '-qam', 'new work');
+        if (mutation === 'staged') {
+          run(target, 'add', '--', file);
+          writeFileSync(join(target, file), 'original');
+        }
+        throw new Error('store failure');
+      });
+      await assert.rejects(h.manager.createThread({ cwd: h.gitRepo, agent: 'codex', worktree: true }), /store failure/);
+      assert.notEqual(target, h.gitRepo);
+      assert.equal(existsSync(target), true);
+      assert.equal(mutation === 'staged' ? run(target, 'show', ':tracked') : readFileSync(join(target, file), 'utf8'), 'new work');
+      assert.equal(readFileSync(join(h.gitRepo, 'tracked'), 'utf8'), 'original');
+      assert.equal(h.store.listThreads().length, 0);
+    } finally { await h.cleanup(); }
+  });
+}
+
+test('thread deletion keeps a dirty empty thread and fences new turns during a clean rollback', async () => {
+  const h = await createDispatchHarness({ inProcess: true });
+  try {
+    const thread = await h.manager.createThread({ cwd: h.gitRepo, agent: 'codex', worktree: true });
+    const rollback = () => h.manager.deleteThread(thread.id, { worktree: true, ifEmpty: true });
+    await assert.rejects(rollback(), { status: 409, details: { code: 'worktree_dirty', changes: 1, commits: 0 } });
+    assert.ok(h.store.getThread(thread.id));
+    assert.equal(readFileSync(join(thread.cwd, 'AGENTS.md'), 'utf8'), '# Original Repo Rules\n');
+    rmSync(join(thread.cwd, 'AGENTS.md'));
+    const deleting = rollback();
+    await Promise.all([
+      deleting,
+      assert.rejects(h.manager.startTurn(thread.id, { text: 'Concurrent send' }), { status: 409 }),
+    ]);
+    assert.equal(h.adapter.starts.length, 0);
+    assert.ok(!h.store.getThread(thread.id));
+    assert.equal(existsSync(thread.cwd), false);
+    assert.equal(readFileSync(join(h.gitRepo, 'AGENTS.md'), 'utf8'), '# Original Repo Rules\n');
+  } finally { await h.cleanup(); }
+});
+
+test('thread deletion refuses a changed worktree branch even with force and retains the thread', async () => {
+  const h = await createDispatchHarness({ inProcess: true });
+  try {
+    const thread = await h.manager.createThread({ cwd: h.gitRepo, agent: 'codex', worktree: true });
+    execFileSync('git', ['checkout', '-q', '-b', 'other'], { cwd: thread.cwd });
+    writeFileSync(join(thread.cwd, 'draft'), 'keep');
+    await assert.rejects(h.manager.deleteThread(thread.id, { worktree: true, force: true }), { status: 409 });
+    assert.ok(h.store.getThread(thread.id));
+    assert.equal(readFileSync(join(thread.cwd, 'draft'), 'utf8'), 'keep');
+  } finally { await h.cleanup(); }
+});
+
 test('task_plan auto-resolves repo & agent, creates isolated git worktree, injects done_when, and validates writable criteria', async () => {
-  const h = await createDispatchHarness({ autoFinish: true });
+  const h = await createDispatchHarness({ autoFinish: true, inProcess: true });
   try {
     // 1. Writable task without done_when is rejected fail-closed.
     await assert.rejects(
@@ -360,7 +508,7 @@ test('task_plan auto-resolves repo & agent, creates isolated git worktree, injec
 });
 
 test('non-worktree same-directory writable tasks serialize strictly via durable FIFO write mutex and wake on finish or interrupt', async () => {
-  const h = await createDispatchHarness({ autoFinish: false });
+  const h = await createDispatchHarness({ autoFinish: false, inProcess: true });
   try {
     // Dispatch two concurrent writable tasks to the same non-git directory.
     const [p1, p2] = await Promise.all([

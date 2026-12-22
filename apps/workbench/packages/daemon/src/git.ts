@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { constants, open, lstat } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HttpError } from './errors.js';
 
 export interface GitFile { path: string; originalPath?: string; index: string; worktree: string }
@@ -34,12 +34,14 @@ function capDiff(text: string, truncated: boolean): { text: string; truncated: b
 
 /** Synchronous identity for the turn-start guard; separate worktrees have separate roots. */
 export function gitWorktreeRoot(cwd: string): string | null {
+  // Match repository discovery in the Git subprocess, including nested temporary workspaces.
+  const ceilings = process.env.GIT_CEILING_DIRECTORIES?.split(delimiter);
   let dir: string;
   try { dir = realpathSync(cwd); } catch { return null; }
   for (;;) {
-    if (existsSync(join(dir, '.git'))) return dir;
+    if (lstatSync(join(dir, '.git'), { throwIfNoEntry: false })) return dir;
     const parent = dirname(dir);
-    if (parent === dir) return null;
+    if (parent === dir || ceilings?.includes(parent)) return null;
     dir = parent;
   }
 }
