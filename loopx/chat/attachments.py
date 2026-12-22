@@ -11,10 +11,12 @@ import re
 import uuid
 from collections.abc import Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypedDict
+
+from .steward_uploads import local_owner_steward, unbound_steward_channel
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 
 CHAT_IMAGE_TYPES = {"image/gif", "image/jpeg", "image/png", "image/webp"}
@@ -55,25 +57,67 @@ def _local_managed(session: Mapping[str, object]) -> bool:
             and (project is None or isinstance(project, Mapping) and project.get("audience") == "local_owner"))
 
 
-def supports_steering_images(session: Mapping[str, object]) -> bool:
-    """Image steering has a stricter transport contract than starting a turn."""
-    return (_local_managed(session) and session.get("agent_id") == "codex"
-            and session.get("adapter_kind") == "codex_app_server")
+def steward_image_runtime(session: Mapping[str, object]) -> str | None:
+    """Resolve an OAR route for a local-owner Steward without broadening Goal membership."""
+    from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND, OAR_CHAT_RUNTIME_BY_AGENT_ID
+
+    if session.get("adapter_kind") != OAR_CHAT_ADAPTER_KIND:
+        return None
+    if not (local_owner_steward(session) or unbound_steward_channel(session)):
+        return None
+    agent = session.get("agent_id")
+    if not isinstance(agent, str):
+        return None
+    if agent in OAR_CHAT_RUNTIME_BY_AGENT_ID:
+        return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
+    return {"codex": "codex", "claude": "claude", "claude-code": "claude"}.get(agent)
+
+
+def _steward_native_image_adapter(session: Mapping[str, object]) -> bool:
+    return local_owner_steward(session) and (
+        session.get("agent_id") == "codex" and session.get("adapter_kind") == "codex_app_server"
+        or session.get("agent_id") == "claude-code" and session.get("adapter_kind") == "claude_code_cli"
+    )
+
+
+def supports_steering_images(
+    session: Mapping[str, object],
+    controller: ChatRuntimeController | None = None,
+) -> bool:
+    """Image steering requires Codex app-server or a live image-steerable OAR session."""
+    from .oar_chat_adapter import OarChatAdapter
+
+    if (_local_managed(session) and session.get("agent_id") == "codex"
+            and session.get("adapter_kind") == "codex_app_server"):
+        return True
+    if controller is None:
+        return False
+    runtime = managed_image_runtime(session)
+    if not runtime:
+        return False
+    with controller.lock:
+        adapter = controller.adapters.get(str(session.get("session_id")))
+    return bool(
+        isinstance(adapter, OarChatAdapter)
+        and adapter.runtime_id == runtime
+        and adapter.accepts_steering_images
+        and adapter.healthcheck()
+    )
 
 
 def managed_image_runtime(session: Mapping[str, object]) -> str | None:
     """Resolve a local member's OAR route. The opened session must also accept images."""
     from .endpoint_catalog import (
-        OAR_CHAT_ADAPTER_KIND, OAR_CHAT_RUNTIME_BY_AGENT_ID, OAR_MANAGED_UNRESTRICTED_AGENT_IDS,
+        MANAGED_OAR_RUNTIME_BY_AGENT_ID, MANAGED_UNRESTRICTED_OAR_AGENT_IDS, OAR_CHAT_ADAPTER_KIND,
     )
 
     agent = session.get("agent_id")
     if (not _local_managed(session) or not session.get("managed_agent_id")
             or session.get("adapter_kind") != OAR_CHAT_ADAPTER_KIND
-            or not isinstance(agent, str) or agent not in OAR_MANAGED_UNRESTRICTED_AGENT_IDS
+            or not isinstance(agent, str) or agent not in MANAGED_UNRESTRICTED_OAR_AGENT_IDS
             or session.get("executor_endpoint_id") != agent):
         return None
-    return OAR_CHAT_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
+    return MANAGED_OAR_RUNTIME_BY_AGENT_ID[agent]["runtime_id"]
 
 
 def local_image_capabilities(
@@ -84,13 +128,22 @@ def local_image_capabilities(
 
     if controller is None:
         return {}
-    if supports_steering_images(session):
+    if supports_steering_images(session, controller):
         return {"steering_images": True, "input_images": True}
-    runtime = managed_image_runtime(session)
-    if not runtime:
+    runtime = managed_image_runtime(session) or steward_image_runtime(session)
+    native_steward = _steward_native_image_adapter(session)
+    if not runtime and not native_steward:
         return {}
     with controller.lock:
         adapter = controller.adapters.get(str(session.get("session_id")))
+    if native_steward and session.get("agent_id") == "claude-code":
+        # A cold Claude session is rechecked during launch; a live one must
+        # already have advertised OAR image input.
+        if adapter is not None and not getattr(adapter, "accepts_images", False):
+            return {}
+        return {"input_images": True}
+    if native_steward:
+        return {"input_images": True}
     # A cold session can resume on demand. Dispatch rechecks the new handshake.
     if adapter is not None and not (
         isinstance(adapter, OarChatAdapter) and adapter.runtime_id == runtime and adapter.accepts_images
@@ -271,6 +324,13 @@ def normalize_local_chat_attachments(
 ) -> list[dict[str, Any]]:
     from .endpoint_catalog import OAR_CHAT_ADAPTER_KIND
 
+    if local_owner_steward(session):
+        # Local Steward turns admit images only. Text documents retain their
+        # narrower direct managed-Goal route and never inherit this grant.
+        images = normalize_chat_image_attachments(value)
+        if images and not local_image_capabilities(session, local_controller).get("input_images"):
+            raise ValueError("Images require an available local Steward image runtime")
+        return images
     if value and session.get("adapter_kind") == OAR_CHAT_ADAPTER_KIND:
         if not local_image_capabilities(session, local_controller).get("input_images"):
             raise ValueError("Images require a local managed conversation with image input support")
@@ -338,3 +398,82 @@ def native_user_inputs(text: str, attachments: Any) -> list[dict[str, Any]]:
         else:
             inputs.append({"type": "image", "url": attachment["data_url"], "detail": "auto"})
     return inputs
+
+
+MANAGED_INITIAL_INPUT_SCHEMA = "loopx_managed_initial_input_v0"
+
+
+class ManagedInitialInput(TypedDict):
+    text: str
+    attachments: list[dict[str, Any]]
+
+
+def parse_managed_initial_input(body: dict[str, Any]) -> ManagedInitialInput | None:
+    # Only the image payload may exceed the ordinary session request budget.
+    validate_chat_turn_envelope({key: value for key, value in body.items() if key != "initial_input"})
+    raw_input = body.get("initial_input")
+    if raw_input is None:
+        return None
+    if not isinstance(raw_input, dict) or set(raw_input) - {"text", "attachments"}:
+        raise ValueError("initial_input requires text or attachments")
+    text = raw_input.get("text", "")
+    if not isinstance(text, str) or not isinstance(raw_input.get("attachments", []), list):
+        raise ValueError("initial_input requires a text string and an attachment array when supplied")
+    text = text.strip()
+    attachments = normalize_chat_attachments(raw_input.get("attachments"))
+    if not text and not attachments:
+        raise ValueError("initial_input requires text or attachments")
+    validate_chat_turn_envelope({"message": text, "attachments": attachments})
+    return {"text": text, "attachments": attachments}
+
+
+def persist_session_initial_input(
+    session_dir: Path,
+    *,
+    initial_input: ManagedInitialInput,
+    atomic_write: Any,
+    now_iso: str,
+) -> None:
+    atomic_write(
+        session_dir / "initial_input.json",
+        {
+            "schema_version": MANAGED_INITIAL_INPUT_SCHEMA,
+            "text": initial_input["text"],
+            "attachments": initial_input["attachments"],
+            "consumed_turn_id": None,
+            "created_at": now_iso,
+        },
+    )
+
+
+def read_unconsumed_session_initial_input(session_dir: Path, *, read_json: Any) -> dict[str, Any] | None:
+    path = session_dir / "initial_input.json"
+    if not path.is_file() or path.is_symlink():
+        return None
+    payload = read_json(path)
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema_version") != MANAGED_INITIAL_INPUT_SCHEMA
+        or payload.get("consumed_turn_id") is not None
+    ):
+        return None
+    text = str(payload.get("text") or "").strip()
+    raw_attachments = payload.get("attachments")
+    normalized = [row for row in raw_attachments if isinstance(row, dict)] if isinstance(raw_attachments, list) else []
+    return {"text": text, "attachments": normalized} if (text or normalized) else None
+
+
+def consume_session_initial_input(
+    session_dir: Path, turn_id: str, *, read_json: Any, atomic_write: Any, now_iso: str,
+) -> None:
+    path = session_dir / "initial_input.json"
+    if not path.is_file() or path.is_symlink():
+        return
+    payload = read_json(path)
+    if not isinstance(payload, dict) or payload.get("consumed_turn_id") is not None:
+        return
+    payload.pop("text", None)
+    payload.pop("attachments", None)
+    payload["consumed_turn_id"] = turn_id
+    payload["consumed_at"] = now_iso
+    atomic_write(path, payload, preserve_mode=True)

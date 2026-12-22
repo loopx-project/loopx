@@ -12,6 +12,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { effectRuntimeErrorPayload } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   buildStdioMcpServerSpec,
   createLoopbackCallbackTool,
@@ -293,6 +294,38 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
 
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
+
+  // @botiverse/oar keeps the UnsupportedOptionError name and exposes the
+  // discriminator only through option/reason. Preserve it over the RPC payload.
+  for (const reason of ["not_listed", "other_cwd", "cwd_unreported", "listing_unavailable"]) {
+    const typed = Object.assign(new Error(`cwd ${reason}`), {
+      name: "UnsupportedOptionError", option: "cwd", reason,
+    });
+    const normalized = normalizeOarError(typed);
+    const expectedCode = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
+    assert.equal(normalized.code, expectedCode);
+    assert.equal(normalized.reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
+  }
+  const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
+  }));
+  assert.equal(nestedReason.reason, "not_listed");
+  const conflicting = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", reason: "not_listed", details: { reason: "other_cwd" },
+  }));
+  assert.equal(conflicting.code, "oar_resume_cwd_unverified");
+  assert.notEqual(normalizeOarError(Object.assign(new Error("cwd"), {
+    option: "cwd", reason: "not_listed",
+  })).code, "oar_resume_cwd_unlisted");
+  const genericCwdOption = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd",
+  });
+  assert.equal(normalizeOarError(genericCwdOption).code, "oar_unsupported_session_option");
 
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
@@ -2612,4 +2645,31 @@ test("OarSessionHub blocks Codex resume symlink/networkAccess escapes, routes ab
   } finally {
     process.off("unhandledRejection", onUnhandled);
   }
+});
+
+test("normalizeOarError maps ResumeCwdError and cwd UnsupportedOptionError reasons to distinct codes", () => {
+  for (const [reason, expectedCode] of [
+    ["not_listed", "oar_resume_cwd_unlisted"],
+    ["listing_unavailable", "oar_resume_cwd_unverified"],
+    ["cwd_unreported", "oar_resume_cwd_unverified"],
+    ["other_cwd", "oar_resume_cwd_mismatch"],
+  ] as const) {
+    const resumeErr = Object.assign(new Error(`resume failed: ${reason}`), {
+      name: "ResumeCwdError",
+      reason,
+    });
+    assert.equal(normalizeOarError(resumeErr).code, expectedCode);
+
+    const legacyUnsupported = Object.assign(new Error(`unsupported cwd: ${reason}`), {
+      name: "UnsupportedOptionError",
+      option: "cwd",
+      reason,
+    });
+    assert.equal(normalizeOarError(legacyUnsupported).code, expectedCode);
+  }
+  const nonCwdUnsupported = Object.assign(new Error("unsupported sandbox"), {
+    name: "UnsupportedOptionError",
+    option: "sandbox",
+  });
+  assert.equal(normalizeOarError(nonCwdUnsupported).code, "oar_unsupported_session_option");
 });

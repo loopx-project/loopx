@@ -1,9 +1,29 @@
+import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
+import { knownPermission, permissionRequest, permissions, preparedContinuationState, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
+
+export interface ManagedInitialAttachment {
+  name?: string;
+  data_url: string;
+}
+export interface ManagedInitialInput {
+  text?: string;
+  attachments?: ManagedInitialAttachment[];
+}
 type Pointer = { source: ManagedAddress; sessionId?: string };
-type Target = { source: ManagedAddress; unrestrictedExecutor?: string; model?: string; effort?: string; subscriptionSlot?: string };
+type Target = {
+  source: ManagedAddress;
+  unrestrictedExecutor?: string;
+  permissionMode?: PermissionMode;
+  continueGoal?: boolean;
+  initialInput?: ManagedInitialInput;
+  model?: string;
+  effort?: string;
+  subscriptionSlot?: string;
+};
 export interface ManagedSession {
   goal_id: string;
   managed_agent_id: string;
@@ -22,6 +42,7 @@ export interface ManagedSession {
   subscription_slot?: string;
   status: string;
   active_turn_id: string | null;
+  last_error_code?: string | null;
   continue_goal?: boolean;
   last_activity_at?: string;
   updated_at?: string;
@@ -34,8 +55,9 @@ interface ChatView {
   messages: Array<{ turn_id: string; role: string; text: string }>;
 }
 
-export function localCore(core: URL) {
-  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
+function codexPermission(session: ManagedSession) {
+  // Earlier Core releases had a fixed workspace permission and no projection.
+  return session.managed_permission === undefined ? 'workspace_write' : session.managed_permission?.required_mode;
 }
 
 /** Core owns the receiver, admission and wake for both new Goals and transfers. */
@@ -53,22 +75,35 @@ export class ManagedSessions {
     return result;
   }
 
-  async executor(unrestrictedExecutor?: string) {
+  async executor(unrestrictedExecutor?: string, fullAccess = false) {
+    const capabilitiesPath = '/api/chat/capabilities';
     if (unrestrictedExecutor !== undefined) {
-      const cap = await this.request<{ adapters: Record<string, unknown>[] }>('/api/chat/capabilities');
+      const cap = await this.request<{ adapters: Record<string, unknown>[] }>(capabilitiesPath);
       const rows = cap.adapters?.filter(row => row.agent_id === unrestrictedExecutor);
       const row = rows?.[0];
-      // Ordinary Chat is unavailable for a runtime without a read-only sandbox.
-      // Only Core's explicit managed capability can authorize this separate path.
-      this.require(rows?.length === 1 && row?.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime'
-        && row.trust_scope === 'unrestricted_native' && row.managed_session_supported === true
-        && row.managed_unrestricted_available === true && row.tool_calls === true
+      // Ordinary Chat is unavailable for a runtime without a read-only sandbox (except claude-code's
+      // dedicated read-only CLI adapter). Only Core's explicit managed capability authorizes unrestricted OAR.
+      const validOarRow = row?.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime'
+        && row.trust_scope === 'unrestricted_native';
+      const validClaudeRow = unrestrictedExecutor === 'claude-code' && row?.source === 'builtin'
+        && row.adapter_kind === 'claude_code_cli' && row.trust_scope === 'read_only'
+        && row.oar_runtime_id === 'claude';
+      this.require(rows?.length === 1 && (validOarRow || validClaudeRow)
+        && row?.managed_session_supported === true && row.managed_unrestricted_available === true
+        && row.tool_calls === true
         && (row.available === true || (row.available === false && row.unavailable_reason === 'oar_read_only_unavailable')), 'executor');
       return;
     }
-    const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>('/api/chat/capabilities');
+    const cap = await this.request<{ adapters: Array<{ agent_id: string; adapter_kind: string; available: boolean; tool_calls: boolean; trust_scope: string }> }>(capabilitiesPath);
     this.require(cap.adapters?.some(a => a.agent_id === 'codex' && a.adapter_kind === 'codex_app_server'
       && a.available === true && a.tool_calls === true && a.trust_scope === 'read_only'), 'executor');
+    if (fullAccess) {
+      const codex = cap.adapters.find(a => a.agent_id === 'codex') as Record<string, unknown> | undefined;
+      if (!codex || !supportsTurnPrecondition(cap.adapters) || codex.managed_handoff_supported !== true
+        || codex.managed_session_supported !== true || !permissions(codex)?.includes('unrestricted_explicit')) {
+        throw new HttpError(400, 'Full access requires a compatible Core', { code: 'managed_launch_unavailable' });
+      }
+    }
     return cap.adapters;
   }
 
@@ -81,6 +116,11 @@ export class ManagedSessions {
       && sessions.managed_agent_id === agentId && (sessions.goal_instance_id === null || typeof sessions.goal_instance_id === 'string')
       && Array.isArray(sessions.sessions), 'incomplete');
     return sessions;
+  }
+
+  /** Reads the authoritative goal_instance_id from Core without mutating anything. */
+  async goalInstanceId(goalId: string, agentId: string): Promise<string | null> {
+    return (await this.sessions(goalId, agentId)).goal_instance_id;
   }
 
   /** Refresh a pointer with outline metadata only. A replacement session never inherits the row. */
@@ -97,13 +137,14 @@ export class ManagedSessions {
     return session?.last_activity_at ?? session?.updated_at;
   }
 
-  protected matchesReceiver(s: ManagedSession, sessionId: string | undefined, { source, model, effort, subscriptionSlot, unrestrictedExecutor }: Target) {
+  protected matchesReceiver(s: ManagedSession, sessionId: string | undefined, { source, model, effort, subscriptionSlot, unrestrictedExecutor, permissionMode }: Target) {
     return typeof sessionId === 'string' && /^[a-f0-9]{32}$/.test(sessionId) && s?.session_id === sessionId
       && s.goal_id === source.goalId && s.goal_instance_id === source.goalInstanceId
       && s.managed_agent_id === source.agentId && s.channel_id === 'agent.' + source.agentId && s.session_mode === 'managed_runtime'
       && s.agent_id === (unrestrictedExecutor ?? 'codex') && s.executor_endpoint_id === s.agent_id && s.subscription_slot === subscriptionSlot
       && (s.agent_model_id === null || (typeof s.agent_model_id === 'string' && s.agent_model_id.trim() !== ''))
       && (s.agent_reasoning_effort === null || typeof s.agent_reasoning_effort === 'string')
+      && (unrestrictedExecutor !== undefined || permissionMode === undefined || codexPermission(s) === permissionMode)
       && (model === undefined || s.agent_model_id === model)
       && (s.requested_agent_model_id == null || s.requested_agent_model_id === s.agent_model_id)
       && (effort === undefined || s.agent_reasoning_effort === effort)
@@ -115,12 +156,14 @@ export class ManagedSessions {
   }
 
   private async openReceiver(target: Target) {
-    const { source, model, effort, subscriptionSlot } = target;
+    const { source, model, effort, subscriptionSlot, initialInput } = target;
+    const hasInitialInput = Boolean(initialInput && (initialInput.text || initialInput.attachments?.length));
     // Both launch and handoff require an empty directory at creation, across all executors.
     const result = await this.request<{ schema_version: string; session_id: string; resumed: boolean; session: ManagedSession;
       goal_id: string; agent_id: string; agent_model_id: string | null }>('/api/chat/sessions',
       { mode: 'new', goal_id: source.goalId, managed_agent_id: source.agentId, agent_id: target.unrestrictedExecutor ?? 'codex',
         if_no_managed_session: { goal_instance_id: source.goalInstanceId, ...(subscriptionSlot === undefined ? { subscription_slot: null } : {}) },
+        ...(hasInitialInput ? { initial_input: initialInput } : {}),
         agent_model_id: model, agent_reasoning_effort: effort, subscription_slot: subscriptionSlot });
     const s = result.session;
     this.require(s?.subscription_slot === subscriptionSlot, 'subscription');
@@ -165,7 +208,7 @@ export class ManagedSessions {
       const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string }; can_guard_launch?: boolean }>(
         `/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, prepare_continuation: true }, 120_000);
       this.require(result.session_id === sessionId && result.managed_agent_id === source.agentId
-        && ['eligible', 'waiting', 'scheduled'].includes(result.continuation?.state ?? ''), 'prepare');
+        && preparedContinuationState(result.continuation?.state), 'prepare');
       this.require(result.can_guard_launch === undefined || result.can_guard_launch === true, 'prepare');
       return result.can_guard_launch;
     } catch {
@@ -180,13 +223,18 @@ export class ManagedSessions {
     this.require((await this.continuation(checkpoint)).continue_goal, 'activation');
   }
 
-  protected async unrestrictedReceiver(receiver: Target & Pointer) {
+  private async directoryReceiver(receiver: Target & Pointer) {
     const { source, sessionId } = receiver;
     const directory = await this.sessions(source.goalId, source.agentId, sessionId);
     const [row] = directory.sessions;
     this.require(directory.goal_instance_id === source.goalInstanceId && directory.sessions.length === 1
-      && row && this.matchesReceiver(row, sessionId, receiver)
-      && row.managed_permission?.required_mode === 'unrestricted_explicit'
+      && row && this.matchesReceiver(row, sessionId, receiver), 'receiver');
+    return row;
+  }
+
+  protected async unrestrictedReceiver(receiver: Target & Pointer) {
+    const row = await this.directoryReceiver(receiver);
+    this.require(row.managed_permission?.required_mode === 'unrestricted_explicit'
       && row.managed_permission.adapter_mode === row.managed_permission.required_mode, 'receiver');
     return row;
   }
@@ -196,8 +244,13 @@ export class ManagedSessions {
   }
 
   /** A replay needs fresh permission and activity, never another activation or conversation history. */
-  async activeUnrestrictedLaunch(receiver: Target & Pointer) {
-    return this.active(await this.unrestrictedReceiver(receiver));
+  async matchesLaunch(receiver: Target & Pointer) {
+    const row = receiver.unrestrictedExecutor
+      ? await this.unrestrictedReceiver(receiver)
+      : await this.directoryReceiver(receiver);
+    return receiver.continueGoal === false
+      ? !row.continue_goal && (row.status === 'ready' || row.status === 'busy')
+      : this.active(row);
   }
 
   private async launchReceiver(receiver: Target & Pointer, original?: ManagedSession, activated = false) {
@@ -228,17 +281,39 @@ export class ManagedSessions {
     const { source } = target;
     const list = await this.sessions(source.goalId, source.agentId);
     this.require(list.goal_instance_id === source.goalInstanceId && !list.sessions.length, 'receiver');
-    const created = await this.openReceiver(target);
+    // Core creates the idle receiver with its local default. Only its existing
+    // revision-checked permission handoff can change that default.
+    let created = await this.openReceiver({ ...target, permissionMode: undefined });
     const sessionId = created.session_id;
-    const receiver = { ...target, sessionId };
-    const session = await this.launchReceiver(receiver);
+    const mode = target.permissionMode ?? 'workspace_write';
+    if (!target.unrestrictedExecutor) {
+      // The reviewed launch overrides the machine default. Do this only on the
+      // returned idle revision, before any wake, with no retry after a lost reply.
+      const active = codexPermission(created);
+      this.require(knownPermission(active), 'receiver');
+      if (mode !== active) {
+        this.require(created.updated_at && created.managed_permission, 'receiver');
+        const result = await this.request<{ session: ManagedSession }>(`/api/chat/sessions/${sessionId}/managed-handoff`,
+          permissionRequest(source.goalId, source.goalInstanceId, source.agentId, created.updated_at, mode));
+        this.require(this.matchesReceiver(result.session, sessionId, target)
+          && result.session.managed_permission?.required_mode === mode && result.session.updated_at?.trim()
+          && result.session.updated_at !== created.updated_at && result.session.status === 'ready'
+          && result.session.active_turn_id === null && !result.session.continue_goal, 'receiver');
+        created = result.session;
+      }
+    }
+    const receiver = { ...target, sessionId, permissionMode: mode };
+    // Core has acknowledged this exact idle receiver. Keep its ID even if the
+    // first read is lost. Only fresh, matching state below can authorize a wake.
     opened(sessionId);
-    // A pause can land after creation but before the first GET. Keep the verified
-    // pointer for recovery, but never use the newer read as permission to wake.
+    const session = await this.launchReceiver(receiver);
     this.require(created.updated_at === session.updated_at && created.agent_model_id === session.agent_model_id
       && created.agent_reasoning_effort === session.agent_reasoning_effort && created.agent_service_tier === session.agent_service_tier, 'receiver');
+    if (target.continueGoal === false) {
+      return sessionId;
+    }
     const guarded = await this.prepare(receiver);
-    if (target.unrestrictedExecutor) this.require(guarded === true, 'prepare');
+    if (target.unrestrictedExecutor || target.permissionMode === 'unrestricted_explicit') this.require(guarded === true, 'prepare');
     if (guarded) this.require(typeof created.updated_at === 'string' && created.updated_at.trim(), 'receiver');
     // Older Core versions have only readback. Never retry a guarded write without its condition.
     await this.launchReceiver(receiver, session);

@@ -377,9 +377,12 @@ async function assertClientArtifact(root) {
   const { document, styles } = createStyleDocument()
   const context = vm.createContext({ document })
   context.window = context
-  const staticModules = Object.fromEntries(
-    [...approvedRequires].map(specifier => [specifier, Object.freeze({})]),
-  )
+  // DSH 0.3 accepts static module registrations as an iterable of
+  // `{ id, factory }` rows instead of a plain namespace map.
+  const staticModules = [...approvedRequires].map(specifier => ({
+    id: specifier,
+    factory: () => Object.freeze({}),
+  }))
   const modules = await createRealClientModuleSystem(context, staticModules)
   vm.runInContext(source, context, { filename: 'client.js' })
   assert.equal(styles.length, 0, 'CSS ran before ModuleLoader materialization')
@@ -393,7 +396,8 @@ async function assertClientArtifact(root) {
     [...new Set(requires)].sort(),
     'real ClientModuleSystem observed a different require closure',
   )
-  assert.deepEqual([...record.styles], [`${packageId}/goalbar.module.css`])
+  // DSH 0.3 removed the per-module `record.styles` list; this plugin owns its
+  // CSS injection at factory execution, verified through the document below.
 
   const first = createClientApplyHarness()
   assert.equal(clientExports.apply(first.ctx), undefined)

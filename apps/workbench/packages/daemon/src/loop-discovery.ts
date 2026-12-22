@@ -17,13 +17,6 @@ export interface LoopDiscoveryStep {
   /** Why a step was skipped or failed, as a code the page translates. */
   reason?: string;
 }
-export interface LoopSuggestedSchedule {
-  label: string;
-  cron: string;
-  prompt: string;
-  maxRuns?: number | null;
-  endAt?: string | null;
-}
 export type LoopCandidateCategory = 'meeting' | 'launch' | 'feedback' | 'ui' | 'recurring';
 export interface LoopDiscoveryCandidate {
   id: string;
@@ -37,7 +30,6 @@ export interface LoopDiscoveryCandidate {
   boundary: string;
   cwd?: string | null;
   suggestedPermission?: 'read_only' | 'workspace_auto';
-  schedule?: LoopSuggestedSchedule | null;
 }
 export interface LoopDiscoveryStatus {
   id: string | null;
@@ -165,7 +157,7 @@ export class LoopDiscovery {
       if (candidate.cwd && !isWithinWorkdirs(candidate.cwd, this.manager.allowedWorkdirs)) return false;
       // A Goal may be registered through a symlinked path (macOS /var -> /private/var, a person's own link): compare both sides resolved.
       return !existing.some(loop => loop.proposal === candidate.id || ((!candidate.cwd || realPath(loop.cwd) === candidate.cwd) && topic(loop.title) === topic(candidate.title)));
-    }).map(candidate => ({ ...candidate, schedule: candidate.schedule ? { ...candidate.schedule } : candidate.schedule })) };
+    }).map(candidate => ({ ...candidate })) };
   }
 
   /** Race timeout as well as abort: injected providers need not cooperate to let other sources finish. */
@@ -243,24 +235,21 @@ export class LoopDiscovery {
     } finally { scan.status.finishedAt = this.now().toISOString(); }
   }
 
-  private candidate(category: LoopCandidateCategory, title: string, source: LoopDiscoverySourceId, evidence: string, cwd: string | null, schedule: LoopSuggestedSchedule | null = null): LoopDiscoveryCandidate {
+  private candidate(category: LoopCandidateCategory, title: string, source: LoopDiscoverySourceId, evidence: string, cwd: string | null, objective: string): LoopDiscoveryCandidate {
     const safeTitle = summary(title, 100);
     return {
       id: createHash('sha256').update(JSON.stringify([category, topic(safeTitle), cwd])).digest('hex').slice(0, 16),
       category, title: safeTitle, source, evidence: summary(evidence, 240), cwd,
       summary: '把已有工作变成有结果、有停止条件的持续闭环。',
-      objective: `持续跟进${safeTitle}，根据新证据调整下一步。`,
+      objective: `${safeTitle}。${objective}`,
       completion: '交付可核对的结果与证据；达到停止条件后结束。',
       boundary: '只读采集与分析；不自动对外发送、修改日程或上线。',
-      suggestedPermission: 'read_only', schedule,
+      suggestedPermission: 'read_only',
     };
   }
 
   private launch(title: string, source: LoopDiscoverySourceId, evidence: string, cwd: string | null): LoopDiscoveryCandidate {
-    return this.candidate('launch', `${title} · 上线效果追踪`, source, evidence, cwd, {
-      label: '每日追踪，7 次后停止', cron: '0 10 * * *', maxRuns: 7,
-      prompt: '只读检查上线后的指标、错误与反馈，保留来源并对比基线。第七天提交效果复盘；不自动发布或触达用户。',
-    });
+    return this.candidate('launch', `${title} · 上线效果追踪`, source, evidence, cwd, '只读检查上线后的指标、错误与反馈，保留来源并对比基线。提交有证据的效果复盘；不自动发布或触达用户。');
   }
 
   private threads(cwd: string | null): LoopDiscoveryCandidate[] {
@@ -279,9 +268,7 @@ export class LoopDiscovery {
     for (const keyword of REPEATED) {
       const groups = new Map<string | null, number>();
       for (const signal of signals.filter(item => item.text.includes(keyword))) groups.set(signal.cwd, (groups.get(signal.cwd) ?? 0) + 1);
-      for (const [directory, count] of groups) if (count >= 2) candidates.push(this.candidate('recurring', `${directory ? basename(directory) + ' · ' : ''}${keyword}`, 'loopx-threads', `近期对话及未完成/近期待办样本中有 ${count} 项工作涉及${keyword}`, directory, {
-        label: '每工作日 10:00', cron: '0 10 * * mon-fri', prompt: `只读跟进${keyword}，比较前次结果与新证据；无新进展时说明原因，不重复制造工作。`,
-      }));
+      for (const [directory, count] of groups) if (count >= 2) candidates.push(this.candidate('recurring', `${directory ? basename(directory) + ' · ' : ''}${keyword}`, 'loopx-threads', `近期对话及未完成/近期待办样本中有 ${count} 项工作涉及${keyword}`, directory, `只读跟进${keyword}，比较前次结果与新证据；无新进展时说明原因，不重复制造工作。`));
     }
     return candidates;
   }
@@ -315,13 +302,7 @@ export class LoopDiscovery {
       events.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
       const event = events.find(event => Date.parse(event.at) >= now.getTime()) ?? events[events.length - 1];
       const meeting = new Date(event.at);
-      // Weekly report preparation for Friday afternoon reviews; otherwise two hours before the meeting.
-      const before = new Date(meeting.getTime() - 2 * 3_600_000);
-      if (meeting.getDay() === 5 && meeting.getHours() === 14) { before.setDate(meeting.getDate() - 1); before.setHours(18, 0, 0, 0); }
-      candidates.push(this.candidate('meeting', `${title} · 周报迭代`, 'lark-calendar', `飞书日历「${title}」· ${meeting.toISOString()} · ${recurring ? '周期会议' : `${events.length} 次同标题会议`}`, null, {
-        label: '每周会前准备', cron: `${before.getMinutes()} ${before.getHours()} * * ${before.getDay()}`,
-        prompt: `只读整理${title}相关进展、证据与待确认事项，迭代周报草稿；不自动发送或修改会议。`,
-      }));
+      candidates.push(this.candidate('meeting', `${title} · 周报迭代`, 'lark-calendar', `飞书日历「${title}」· ${meeting.toISOString()} · ${recurring ? '周期会议' : `${events.length} 次同标题会议`}`, null, `只读整理${title}相关进展、证据与待确认事项，迭代周报草稿；不自动发送或修改会议。`));
     }
     return candidates;
   }
@@ -337,9 +318,7 @@ export class LoopDiscovery {
         const candidates: LoopDiscoveryCandidate[] = [];
         if (/\b(?:release|feat|fix|merge|launch|deploy)\b/i.test(text)) candidates.push(this.launch(basename(directory), 'git-activity', '最近 20 条 Git 提交中包含交付或修复活动', directory));
         const ui = text.split('\n').filter(line => /(?:^|\/)(?:web|ui|frontend|components)\/|\.(?:tsx|vue|css|scss)$/.test(line));
-        if (ui.length >= 2) candidates.push(this.candidate('ui', `${basename(directory)} · 界面回归`, 'git-activity', `最近提交中有 ${ui.length} 条界面文件变更记录`, directory, {
-          label: '每工作日回归', cron: '0 10 * * mon-fri', maxRuns: 7, prompt: '只读核对近期界面变更的关键入口、错误与恢复状态，记录可验证证据；不自动改代码。',
-        }));
+        if (ui.length >= 2) candidates.push(this.candidate('ui', `${basename(directory)} · 界面回归`, 'git-activity', `最近提交中有 ${ui.length} 条界面文件变更记录`, directory, '只读核对近期界面变更的关键入口、错误与恢复状态，记录可验证证据；不自动改代码。'));
         return candidates;
       } catch { return null; }
     }));
@@ -374,9 +353,7 @@ export class LoopDiscovery {
         group.count++; groups.set(key, group);
       }
     }
-    return [...groups.values()].filter(group => group.count >= 2).map(({ keyword, chat, count }) => this.candidate('feedback', `${chat} · ${keyword} · 反馈闭环`, 'lark-messages', `本次最多 50 条近期消息样本中，群「${chat}」有 ${count} 条涉及${keyword}`, null, {
-      label: '每日反馈复查', cron: '0 10 * * *', maxRuns: 7, prompt: '只读聚合近期反馈，保留来源与处理结果；不自动回复群聊或触达用户。',
-    }));
+    return [...groups.values()].filter(group => group.count >= 2).map(({ keyword, chat, count }) => this.candidate('feedback', `${chat} · ${keyword} · 反馈闭环`, 'lark-messages', `本次最多 50 条近期消息样本中，群「${chat}」有 ${count} 条涉及${keyword}`, null, '只读聚合近期反馈，保留来源与处理结果；不自动回复群聊或触达用户。'));
   }
 
   private async refine(scan: Scan): Promise<'rules' | 'ok' | 'fallback'> {
@@ -395,7 +372,7 @@ export class LoopDiscovery {
         if (typeof item.id === 'string' && typeof item.summary === 'string' && item.summary.trim()) updates.set(item.id, summary(item.summary, 240));
       }
       if (!baseline.some(candidate => updates.has(candidate.id))) throw new Error();
-      // The model cannot change evidence, ids, schedules, workspace, objective or execution boundaries.
+      // The model cannot change evidence, ids, workspace, objective or execution boundaries.
       scan.status.candidates = baseline.map(candidate => ({ ...candidate, summary: updates.get(candidate.id) ?? candidate.summary }));
       return 'ok';
     } catch { return 'fallback'; }

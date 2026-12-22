@@ -1094,3 +1094,50 @@ def test_lifecycle_review_identity_binds_todo_and_original_completion_not_displa
     assert original == identity("todo_original", "original-completion", "Changed display wording")
     assert original != identity("todo_other", "original-completion")
     assert original != identity("todo_original", "later-completion")
+
+
+def test_derive_goal_frontier_replan_obligation_executes_single_ts_crossing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import loopx.control_plane.goals.goal_frontier.replan_rules as replan_rules_mod
+    import loopx.control_plane.work_items.autonomous_replan_policy as novelty_mod
+
+    rule_ops: list[str] = []
+    novelty_ops: list[str] = []
+    orig_rule_rpc = replan_rules_mod.effect_runtime_result
+    orig_novelty_rpc = novelty_mod.effect_runtime_result
+
+    def _spy_rule(method: str, params: dict[str, object]) -> object:
+        rule_ops.append(f"{method}:{params.get('operation')}")
+        return orig_rule_rpc(method, params)
+
+    def _spy_novelty(method: str, params: dict[str, object]) -> object:
+        novelty_ops.append(f"{method}:{params.get('operation')}")
+        return orig_novelty_rpc(method, params)
+
+    monkeypatch.setattr(replan_rules_mod, "effect_runtime_result", _spy_rule)
+    monkeypatch.setattr(novelty_mod, "effect_runtime_result", _spy_novelty)
+
+    obligation = derive_goal_frontier_replan_obligation_from_summaries(
+        user_todo_summary={"open_count": 0},
+        agent_todo_summary={
+            "open_count": 0,
+            "completed_without_successor_items": [
+                {
+                    "todo_id": "todo_single_rpc",
+                    "completion_turn_key": "turn-key-1",
+                    "text": "Completed work item",
+                    "task_class": "advancement_task",
+                    "claimed_by": "current-agent",
+                }
+            ],
+        },
+        work_lane_contract=None,
+        agent_id="current-agent",
+        existing_replan_obligation=None,
+    )
+
+    assert obligation is not None
+    assert obligation["resolution_mode"] == "todo_lifecycle_settlement"
+    assert rule_ops == ["goal.replan_rules.evaluate:evaluate"]
+    assert novelty_ops == []

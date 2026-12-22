@@ -114,6 +114,33 @@ test("the section group's + files the new thread into the section", async () => 
   assert.equal(threads.find((t) => t.title === 'a section thread').sectionId, section.id);
 });
 
+test('the bell hint stays readable across the gap without changing the sort order', async () => {
+  await openUi(page, daemon);
+  await showProjectView();
+  const bell = page.getByTestId('sidebar-order-btn');
+  const tip = page.getByTestId('wb-icon-tooltip');
+  const title = await bell.getAttribute('title');
+  assert.ok(title);
+  for (const dismiss of ['leave', 'Escape', 'outside click']) {
+    await page.mouse.move(600, 400);
+    await bell.hover();
+    await tip.waitFor({ state: 'visible', timeout: 3000 });
+    const box = await tip.boundingBox();
+    assert.ok(box);
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 24 });
+    assert.equal(await tip.isVisible(), true, 'crossing the gap keeps the same hint open');
+    assert.equal(await tip.evaluate(el => el.matches(':hover')), true);
+    assert.equal(await tip.textContent(), title);
+    assert.equal(await bell.getAttribute('title'), null);
+    if (dismiss === 'leave') await page.mouse.move(600, 400);
+    else if (dismiss === 'Escape') await page.keyboard.press('Escape');
+    else await page.mouse.click(600, 400);
+    await tip.waitFor({ state: 'detached' });
+    assert.equal(await bell.getAttribute('title'), title);
+    assert.equal(await bell.getAttribute('aria-pressed'), 'false');
+  }
+});
+
 test('search sits behind a button, and Escape puts it away', async () => {
   await makeThread('search section fixture');
   await makeThread('search control fixture');

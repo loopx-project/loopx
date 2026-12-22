@@ -197,7 +197,8 @@ function effectiveOpinions<T extends Opinion>(reviews: readonly T[], author: str
  * Dismissal retires only that actor. */
 function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   complete: boolean, author: string | null, head: string, includeCoverage: boolean,
-  headCommitTime: number, reviewerFamily: string | null, opinion: ProviderOpinion): JsonObject {
+  headCommitTime: number, reviewerFamily: string | null, opinion: ProviderOpinion,
+  hasEffectiveDissent: boolean): JsonObject {
   if (!complete || !author) return {};
   const latest = new Map<string, ProviderOpinion>();
   const submitted: ProviderOpinion[] | null = includeCoverage ? [] : null;
@@ -243,11 +244,12 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
   // GitHub can reassign an existing review's reported commit after a force push.
   // A review that predates the reported commit cannot establish current coverage.
   const coversHead = (row: ProviderOpinion) => row.head === head && row.time >= headCommitTime;
-  const qualifies = (row: ProviderOpinion) => row.login !== author && coversHead(row)
-    && row.state !== "DISMISSED" && row.source.is_bot === false
+  const repositoryReviewer = (row: ProviderOpinion) => row.login !== author && row.source.is_bot === false
     && typeof row.source.association === "string" && repositoryReviewers.has(row.source.association)
     && typeof row.source.url === "string" && Boolean(row.source.url.trim());
-  const active = [...latest.values()].filter(qualifies).sort((a, b) => b.time - a.time || b.id - a.id);
+  const qualifies = (row: ProviderOpinion) => repositoryReviewer(row) && coversHead(row) && row.state !== "DISMISSED";
+  const currentOpinions = [...latest.values()];
+  const active = currentOpinions.filter(qualifies).sort((a, b) => b.time - a.time || b.id - a.id);
   const selected = active[0];
   const evidence: JsonObject = {};
   if (selected) evidence.independent_review = {
@@ -256,6 +258,16 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
     submitted_at: selected.source.submitted_at, source_complete: true,
     grants_approval: false, grants_merge_authority: false,
   };
+  // A previous opinion can identify evidence for a comparison, never current coverage.
+  if (!selected && !hasEffectiveDissent) {
+    const prior = currentOpinions.filter(row => repositoryReviewer(row)
+      && row.state === "APPROVED" && row.head !== head)
+      .sort((a, b) => b.time - a.time || b.id - a.id)[0];
+    if (prior) evidence.prior_approval_for_comparison = {
+      head_oid: prior.head, review_id: prior.id, submitted_at: prior.source.submitted_at,
+      url: prior.source.url,
+    };
+  }
   if (submitted) {
     const logins = new Set(active.map(row => row.login));
     const coverage = new Map<string, {
@@ -318,6 +330,36 @@ function independentReviewEvidence(reviews: readonly ProviderOpinion[],
         && typeof opinionId === "number" && (opinionId === authorReview?.id || qualifiedIds.has(opinionId));
     }
   }
+  if (author) {
+    const authorApprovedFamilies = new Set<string>();
+    const authorApprovalIds: number[] = [];
+    for (const row of reviews) {
+      if (row.state === "PENDING") continue;
+      const submittedAt = typeof row.source.submitted_at === "string"
+        ? parseIsoTimestamp(row.source.submitted_at)
+        : null;
+      const rowTime = submittedAt ? submittedAt.getTime() : row.time;
+      if (row.login !== author || row.head !== head || rowTime < headCommitTime) continue;
+      if (row.state === "DISMISSED") {
+        authorApprovedFamilies.clear();
+        authorApprovalIds.length = 0;
+        continue;
+      }
+      if (row.state === "COMMENTED" && row.conclusion.valid === true && row.conclusion.verdict === "APPROVE") {
+        const fam = typeof row.source.review_model_family === "string" && row.source.review_model_family
+          ? row.source.review_model_family
+          : "unattributed";
+        authorApprovedFamilies.add(fam);
+        if (typeof row.source.review_id === "number") {
+          authorApprovalIds.push(row.source.review_id);
+        }
+      }
+    }
+    if (authorApprovedFamilies.size > 0) {
+      evidence.author_exact_head_approved_families = [...authorApprovedFamilies].sort();
+      evidence.author_exact_head_approval_review_ids = authorApprovalIds;
+    }
+  }
   return evidence;
 }
 
@@ -357,16 +399,18 @@ export function selectPrReviewConclusion(value: unknown): JsonObject {
     .sort((a, b) => b.time - a.time || b.id - a.id);
   // Unformatted dissent remains dissent. A different reviewer's later approval
   // cannot erase it; complete closeout still reconciles blockers on older heads.
-  const selected = effective.find(row => row.head === head && (row.state === "CHANGES_REQUESTED"
+  const requestsChanges = (row: ProviderOpinion) => row.state === "CHANGES_REQUESTED"
     || isEffectiveCommentedOpinion(row, author, conclusions.get(row.id)!, head, headCommitTime).isRequestChangesObjection
-    || (conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES")))
+    || (conclusions.get(row.id)!.valid === true && conclusions.get(row.id)!.verdict === "REQUEST_CHANGES");
+  const selected = effective.find(row => row.head === head && requestsChanges(row))
     ?? effective.find(row => row.head === head && conclusions.get(row.id)!.valid === true)
     ?? effective[0] ?? reviews[0];
   const reviewerFamily = typeof request.reviewer_model_family === "string" && request.reviewer_model_family
     ? request.reviewer_model_family : null;
   const complete = request.reviews_complete === true;
   const {model_family_approved: modelApproved, model_family_dissent: modelDissent, ...evidence} = independentReviewEvidence(
-    reviews, complete, author, head, request.include_independent_coverage === true, headCommitTime, reviewerFamily, selected);
+    reviews, complete, author, head, request.include_independent_coverage === true, headCommitTime, reviewerFamily, selected,
+    effective.some(requestsChanges));
   // Dissent settles this review attempt without satisfying approval coverage.
   const crossModelReviewNeeded = reviewerFamily !== null && complete && modelApproved !== true && modelDissent !== true
     && (conclusions.get(selected.id)!.valid === true || evidence.independent_review !== undefined);
@@ -452,4 +496,116 @@ export function planPrReviewApprovalCloseout(value: unknown): JsonObject {
       state: approvalReview?.state ?? null,
       submitted_at: approvalReview?.submittedAt ?? null},
     dismissal_authorized: false, merge_authorized: false, github_write_performed: false};
+}
+
+const FAST_LANE_MAX_CHANGED_FILES = 10;
+const FAST_LANE_MAX_NET_ADDITIONS = 500;
+const FAST_LANE_MAX_DELETIONS = 300;
+const ARCHITECTURE_BLOAT_MIN_ADDITIONS = 1500;
+const ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO = 0.15;
+
+const REDLINE_PATH_PREFIXES = [
+  "loopx/control_plane/quota/",
+  "loopx/control_plane/scheduler/",
+  "loopx/control_plane/coordination/",
+  "loopx/control_plane/turn_driver/",
+  "loopx/control_plane/collaboration/turn_context",
+  "loopx/control_plane/projects/registry_codec",
+  ".github/loopx-review-profile",
+];
+
+const REDLINE_PATH_SUBSTRINGS = [
+  "schema",
+  "sqlite",
+  "migration",
+  "authority",
+  "permission",
+  "public_safety",
+  "public_boundary",
+  "loop_controller.ts",
+  "turn_journal",
+  "file_lock.py",
+  "loopx/contract.py",
+];
+
+function isRedlineReviewPath(rawPath: string): boolean {
+  const norm = rawPath.trim().replaceAll("\\", "/").toLowerCase();
+  if (!norm) return false;
+  if (REDLINE_PATH_PREFIXES.some(prefix => norm.startsWith(prefix))) return true;
+  return REDLINE_PATH_SUBSTRINGS.some(token => norm.includes(token));
+}
+
+export function parseReviewEscalationMarker(texts: readonly unknown[]): "gpt" | "maintainer" | null {
+  const pattern = /(?:^|\n)\s*(?:[-*>#]\s*)?(?:\*\*)?Review-Escalation(?:\*\*)?\s*:\s*(gpt|openai|maintainer|human)\b/i;
+  let found: "gpt" | "maintainer" | null = null;
+  for (const item of texts) {
+    if (typeof item !== "string" || !item.trim()) continue;
+    const match = pattern.exec(item);
+    if (!match) continue;
+    const target = match[1].toLowerCase();
+    if (target === "maintainer" || target === "human") return "maintainer";
+    found = "gpt";
+  }
+  return found;
+}
+
+/** Single TypeScript authority for PR review fast-lane vs redline slow-lane routing. */
+export function classifyPrReviewRiskLane(value: unknown): JsonObject {
+  const request = requireJsonObject(value, "PR review risk-lane request");
+  const changedFiles = typeof request.changed_files === "number" && Number.isFinite(request.changed_files)
+    ? Math.max(0, Math.trunc(request.changed_files))
+    : 0;
+  const additions = typeof request.additions === "number" && Number.isFinite(request.additions)
+    ? Math.max(0, Math.trunc(request.additions))
+    : 0;
+  const deletions = typeof request.deletions === "number" && Number.isFinite(request.deletions)
+    ? Math.max(0, Math.trunc(request.deletions))
+    : 0;
+  const paths = Array.isArray(request.paths)
+    ? request.paths.filter((p): p is string => typeof p === "string" && p.trim() !== "")
+    : [];
+  const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
+  const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
+
+  const netAdditions = additions - deletions;
+  const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
+  const architectureBloat = additions > ARCHITECTURE_BLOAT_MIN_ADDITIONS
+    && delAddRatio < ARCHITECTURE_BLOAT_MAX_DEL_ADD_RATIO;
+  const redlinePaths = paths.filter(isRedlineReviewPath);
+  const explicitEscalation = parseReviewEscalationMarker(escalationTexts);
+  const inFlightCollision = overlaps.length > 0;
+
+  const reasons: string[] = [];
+  if (changedFiles > FAST_LANE_MAX_CHANGED_FILES) reasons.push("exceeds_fast_lane_file_limit");
+  if (netAdditions > FAST_LANE_MAX_NET_ADDITIONS) reasons.push("exceeds_fast_lane_net_additions");
+  if (deletions > FAST_LANE_MAX_DELETIONS) reasons.push("exceeds_fast_lane_deletions");
+  if (redlinePaths.length > 0) reasons.push("touches_redline_surface");
+  if (architectureBloat) reasons.push("architecture_bloat_pure_additive");
+  if (inFlightCollision) reasons.push("in_flight_module_collision");
+  if (explicitEscalation !== null) reasons.push(`explicit_review_escalation_${explicitEscalation}`);
+
+  const fastLaneEligible = reasons.length === 0;
+  const escalationTarget = explicitEscalation === "maintainer"
+    ? "maintainer"
+    : fastLaneEligible
+      ? "cross_seat_fast_lane"
+      : "gpt";
+
+  return {
+    schema_version: "pr_review_risk_lane_v0",
+    risk_lane: fastLaneEligible ? "fast_lane" : "slow_lane",
+    fast_lane_eligible: fastLaneEligible,
+    escalation_target: escalationTarget,
+    explicit_escalation: explicitEscalation,
+    touches_redline_surface: redlinePaths.length > 0,
+    redline_paths: redlinePaths.slice(0, 10),
+    architecture_bloat: architectureBloat,
+    in_flight_collision: inFlightCollision,
+    changed_files: changedFiles,
+    additions,
+    deletions,
+    net_additions: netAdditions,
+    del_add_ratio: delAddRatio,
+    reasons,
+  };
 }

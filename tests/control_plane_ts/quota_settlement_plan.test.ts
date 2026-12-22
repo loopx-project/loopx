@@ -138,6 +138,7 @@ test("ordinary completion is conditional on deliverable acceptance, not Turn acc
   assert.equal(plan.steps[0].command_condition, "todo_deliverable_complete");
   assert.equal(plan.steps[0].conditional, undefined); // Validation itself is never optional.
   assert.match(plan.steps[0].precondition, /original declaration and current lease/);
+  assert.match(plan.steps[0].precondition, /If no check is declared, verify the outcome and close it with evidence/);
   assert.match(plan.steps[0].precondition, /Use --evidence for an artifact pointer/);
   assert.match(plan.steps[0].precondition,
     /--result-file requires approved Goal acceptance criteria bound to this Todo, not merely a Todo validator/);
@@ -309,5 +310,44 @@ test("material CLI and MCP retain authoring while in-flight CLI omits material c
     // MCP complete_task is material completion even when the CLI can continue in-flight.
     assert.deepEqual(contract.mcp_channel.vision_authoring, visionAuthoringContract());
     assert.match(visionAuthoringContract().authoring_hint as string, /original committed Turn writeback/);
+  }
+});
+
+test("manual periodic writeback carries only the admitted Todo lease", () => {
+  const plan = settlementPlanPayload(turnScopedCliSettlementPlan(input));
+  const preparation = {schema_version: EXECUTION_PREPARATION_SCHEMA_VERSION, state: "ready",
+    todo_id: "todo", agent_id: "agent", delivery_allowed: true, handoff_mode: "hard_lease",
+    lease_proof: {idempotency_key: "turn", expected_version: 3}};
+  const cli = {settlement_plan: plan, spend_after_validation: true, execution_preparation: preparation,
+    next_cli_actions: ["review", "spend"], replan_settlement_contract: {
+      settlement_binding: {kind: "todo", id: "todo"},
+      semantic_obligation: {id: "due", discharge: "todo_bound_writeback"}}};
+  const receipt = {status: "upgraded", closeout_required: true, turn_instance_id: "turn",
+    settlement_identity: plan.identity, semantic_replan_obligation_id: "due"};
+  const source = {goal_id: "goal", agent_identity: {agent_id: "agent"},
+    selected_todo: {todo_id: "todo", task_class: "advancement_task"},
+    should_run: true, effective_action: "normal_run", normal_delivery_allowed: true,
+    interaction_contract: {agent_channel: {delivery_allowed: true}, cli_channel: cli},
+    heartbeat_receipt: receipt, replan_action_packet: {obligation_id: "due"},
+    autonomous_replan_obligation: {obligation_id: "due", triggers: [{kind: "periodic_review_due"}]}};
+  const result = completeCliSettlementChannel(source);
+  const proof = " --task-lease-idempotency-key=turn --task-lease-expected-version 3";
+  assert.deepEqual(result.next_cli_actions, ["review" + proof, "spend"]);
+  const projected = result.settlement_plan as typeof plan;
+  assert.equal(projected.schema_version, plan.schema_version);
+  assert.equal((projected.ordered_steps as Record<string, unknown>[])[1].command_template, "writeback" + proof);
+  for (const changed of [
+    {heartbeat_receipt: {...receipt, semantic_replan_obligation_id: "other"}},
+    {autonomous_replan_obligation: {obligation_id: "due", triggers: [{kind: "long_todo_chain"}]}},
+    {normal_delivery_allowed: false},
+  ]) assert.equal(completeCliSettlementChannel({...source, ...changed}), cli);
+  for (const changed of [
+    {next_cli_actions: ["review", "foreign spend"]},
+    {execution_preparation: {...preparation, handoff_mode: "soft_claim"}},
+    {execution_preparation: {...preparation, todo_id: "other"}},
+  ]) {
+    const channel = {...cli, ...changed};
+    assert.equal(completeCliSettlementChannel({...source,
+      interaction_contract: {...source.interaction_contract, cli_channel: channel}}), channel);
   }
 });

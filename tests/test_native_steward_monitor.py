@@ -7,11 +7,18 @@ import pytest
 
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import steward as steward_fixture, finish
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.capabilities.native_chat.steward_monitor import StewardMonitor, pump_steward_monitors
 from loopx.chat.loopx_mode import DelegationWakeService
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-steward-monitor-runtime"):
+        yield
 
 
 def local_watch(steward, tmp_path, monkeypatch, provider="sqlite"):
@@ -80,8 +87,8 @@ def test_registration_and_a_managed_session_do_not_implicitly_enable_a_watch(ste
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(steward, tmp_path, monkeypatch, provider):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
 
     service, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch, provider)
     store, runtime, _, transport, *_ = steward
@@ -149,8 +156,8 @@ def test_local_managed_watch_uses_existing_idle_worker_without_private_binding(s
 
 
 def test_a_failed_accepted_local_watch_is_read_back_without_replaying_after_restart(steward, tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
     _, session, actor, todo_id, capture = local_watch(steward, tmp_path, monkeypatch)
     store, runtime, *_ = steward
     runtime.project_contexts.conversation_bindings = None
@@ -276,7 +283,6 @@ def test_local_watch_rechecks_native_authority_after_collection_before_poll(stew
 
 @pytest.mark.parametrize("provider", ["sqlite"])
 def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(steward, tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -345,7 +351,6 @@ def test_due_native_monitor_uses_original_worker_and_once_only_native_poll(stewa
 
 
 def prepared(steward, tmp_path, monkeypatch, provider="sqlite"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, runtime, _, _, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, provider)
@@ -395,7 +400,7 @@ def test_session_resume_preserves_live_model_free_watch_after_client_restart(ste
         else:
             import http.client
             import json
-            from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+            from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
             server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
             server.runtime_controller, server.chat_store, server.verbose = runtime, store, False
@@ -1099,6 +1104,7 @@ def test_disconnected_steward_goal_self_heals_and_preserves_handoff_unless_archi
     assert healed_goal.get("goal_instance_id") == before_goal.get("goal_instance_id")
     assert healed_goal["creation_operation_id"] == before_goal["creation_operation_id"]
     assert healed_goal["coordination"]["registered_agents"] == ["steward"]
+    assert "requires_parent_approval" not in healed_goal["coordination"]
     assert healed_goal["coordination"]["storage_target"]["provider"] == "sqlite"
     assert healed_goal["control_plane"]["periodic_report"]["schedule"]["schedule_id"] == "steward-daily-0900"
     health = managed.health(binding["binding_id"])

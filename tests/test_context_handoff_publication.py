@@ -6,7 +6,7 @@ import pytest
 
 import loopx.capabilities.manager_context as delivery
 import loopx.capabilities.manager_context.roundtrip as roundtrip
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.store import ChatSessionStore
 
 
 @pytest.fixture(params=["manager", "goal.research", "manager.external.test"])

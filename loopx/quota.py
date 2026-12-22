@@ -22,6 +22,7 @@ from .control_plane.quota.heartbeat_recommendation import (
     HEARTBEAT_POST_HANDOFF_RUN_COMPACT_FIELDS as POST_HANDOFF_RUN_COMPACT_FIELDS,
 )
 from .control_plane.quota.ledger_readback import (
+    _resolve_runs_dir,
     QUOTA_EVENT_UNREADABLE_EVENT_INVALID,
     QUOTA_EVENT_UNREADABLE_REASONS,
     QUOTA_SLOT_SPENT_CLASSIFICATION,
@@ -64,6 +65,7 @@ from .control_plane.quota.states import AutomaticTurnPauseCause, QUOTA_STATE_ORD
 from .control_plane.runtime.time import now_utc_iso, parse_timestamp as _parse_timestamp
 from .control_plane.scheduler.execution_context import SchedulerExecutionContextResolution
 from .control_plane.scheduler.state import CODEX_APP_SURFACE
+from .control_plane.status.diagnose_projection import _synthetic_contract_mask
 from .control_plane.todos.contract import normalize_todo_claimed_by, normalize_todo_id
 from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
@@ -388,6 +390,7 @@ def goal_quota_with_spend_ledger(
     contributions: list[tuple[str, str, int]] = []
     spend_event_count = void_event_count = unreadable_event_count = 0
     unreadable_reasons: set[str] = set()
+    resolved_runs_dir = _resolve_runs_dir(runs_dir) if runs_dir is not None else None
 
     for run in runs:
         if not isinstance(run, dict) or str(run.get("goal_id") or goal_id) != goal_id:
@@ -406,7 +409,12 @@ def goal_quota_with_spend_ledger(
         generated_at = _parse_timestamp(run.get("generated_at"))
         if generated_at is None or generated_at < window_start or generated_at > current_time:
             continue
-        contribution, unreadable_reason = quota_slot_observation(run, runs_dir=runs_dir, goal_id=goal_id)
+        contribution, unreadable_reason = quota_slot_observation(
+            run,
+            runs_dir=runs_dir,
+            goal_id=goal_id,
+            runs_real=resolved_runs_dir,
+        )
         if unreadable_reason is not None:
             # The index row claims a spend or a void that cannot be read back.
             # Counting it as no spend would silently hand the Goal fresh quota,
@@ -617,10 +625,7 @@ def _apply_unreadable_ledger_fail_closed(
 
 
 def _is_health_blocker_attention(item: Mapping[str, object]) -> bool:
-    return (
-        str(item.get("severity") or "") == "high"
-        or str(item.get("todo_source") or "") == "unavailable"
-    )
+    return str(item.get("severity") or "") == "high" or str(item.get("todo_source") or "") == "unavailable"
 
 
 def _quota_plan_goal_quota(
@@ -663,12 +668,14 @@ def _quota_plan_goal_quota(
 
 def build_quota_plan(
     status_payload: Mapping[str, object], *, mode: str = "status",
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> dict[str, object]:
     queue_items = _dict_items(_as_dict(status_payload.get("attention_queue")).get("items"))
     queue_by_goal: dict[str, dict[str, object]] = {}
-    for queue_item in queue_items:
+    for queue_item, synthetic in zip(queue_items, _synthetic_contract_mask(queue_items), strict=True):
         item_goal_id = str(queue_item.get("goal_id") or "")
-        if not item_goal_id:
+        # The synthetic alert stays in health_items, outside the registered Goal namespace.
+        if not item_goal_id or synthetic:
             continue
         existing = queue_by_goal.get(item_goal_id)
         if existing is not None and _is_health_blocker_attention(existing) and not _is_health_blocker_attention(queue_item):
@@ -679,7 +686,8 @@ def build_quota_plan(
     status_goal_by_id = {
         str(goal.get("id") or ""): goal for goal in _dict_items(status_payload.get("goals")) if goal.get("id")
     }
-    registry_goal_by_id = _registry_goal_by_id(status_payload)
+    if registry_goals is None:
+        registry_goals = _registry_goal_by_id(status_payload)
     groups: dict[str, list[dict[str, object]]] = {state: [] for state in QUOTA_STATE_ORDER}
     groups["unknown"] = []
 
@@ -687,7 +695,7 @@ def build_quota_plan(
         if not goal.get("registry_member"):
             continue
         goal_id = str(goal.get("id") or "")
-        status_goal = status_goal_by_id.get(goal_id) or registry_goal_by_id.get(goal_id) or {}
+        status_goal = status_goal_by_id.get(goal_id) or registry_goals.get(goal_id) or {}
         attention = queue_by_goal.get(goal_id, {})
         project_asset = _as_dict(attention.get("project_asset"))
         latest = _goal_latest_run(goal)
@@ -751,16 +759,12 @@ def build_quota_plan(
     for state_items in groups.values():
         state_items.sort(key=_quota_sort_key)
 
-    ordered_items = [
-        item for state in QUOTA_STATE_ORDER for item in groups.get(state, [])
-    ] + groups.get("unknown", [])
-    eligible = groups.get("eligible") or []
-    next_automatic_turn = eligible[0] if eligible else None
-    states: dict[str, int] = {state: len(groups.get(state, [])) for state in QUOTA_STATE_ORDER}
+    next_automatic_turn = next(iter(groups["eligible"]), None)
+    states: dict[str, int] = {state: len(groups[state]) for state in QUOTA_STATE_ORDER}
     if groups.get("unknown"):
         states["unknown"] = len(groups["unknown"])
     summary: _QuotaPlanSummary = {
-        "registered_goals": len(ordered_items), "health_blockers": len(health_items),
+        "registered_goals": sum(states.values()), "health_blockers": len(health_items),
         "next_automatic_turn": next_automatic_turn.get("goal_id") if next_automatic_turn else None,
         "states": states,
     }
@@ -802,8 +806,9 @@ def _describe_quota_observation(
 
 def _build_quota_plan_for_goal(
     status_payload: dict[str, object], *, goal_id: str,
+    registry_goals: Mapping[str, dict[str, object]] | None = None,
 ) -> tuple[dict[str, object], bool]:
-    plan = build_quota_plan(status_payload, mode="should-run")
+    plan = build_quota_plan(status_payload, mode="should-run", registry_goals=registry_goals)
     return plan, _goal_status_health_ok(status_payload, goal_id=goal_id, fallback=bool(plan.get("ok")))
 
 
@@ -1384,18 +1389,16 @@ def spend_quota_slot(
         )
     except StaleCanonicalQuotaSourceError:
         # Preview has not entered the debit writer. A later exception cannot make that claim.
-        return _spend_slot_reply(
+        action = (
+            "Rerun quota should-run with the original Turn identity. Execute only its current settlement_owed command, if present."
+            if identity is not None and execute else "Repeat the preview with fresh status and the original request parameters.")
+        reply = _spend_slot_reply(
             ok=False, execute=execute, goal_id=safe_goal_id, goal_ref=goal_ref, identity=identity,
-            error_code=StaleCanonicalQuotaSourceError.code,
-            reason="The canonical source changed during the spend preview.",
-            recommended_action=(
-                "Rerun quota should-run with the original Turn identity. "
-                "Execute only its current settlement_owed command, if present."
-                if identity is not None and execute
-                else "Repeat the preview with fresh status and the original request parameters."
-            ),
-            **({"effect_ref": normalized_effect_ref} if normalized_effect_ref else {}),
-        )
+            error_code=StaleCanonicalQuotaSourceError.code, recommended_action=action,
+            reason="The canonical source changed during the spend preview.")
+        if normalized_effect_ref:
+            reply["effect_ref"] = normalized_effect_ref
+        return reply
     from .control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
     from .control_plane.quota.spend_commit import (
         verify_committed_quota_spend_from_preview,

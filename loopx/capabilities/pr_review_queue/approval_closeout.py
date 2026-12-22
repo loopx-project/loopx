@@ -54,6 +54,17 @@ def select_review_history(request: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], result)
 
 
+def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
+    """Classify fast-lane vs redline slow-lane PR review routing via TypeScript owner."""
+    try:
+        result = effect_runtime_result("capabilities.pr_review.risk_lane.classify", request)
+    except EffectRuntimeRejected as error:
+        raise ValueError(str(error)) from error
+    if not isinstance(result, dict) or result.get("schema_version") != "pr_review_risk_lane_v0":
+        raise TypeError("typed PR review risk lane result mismatch")
+    return cast(dict[str, Any], result)
+
+
 def read_github_approval_closeout(*, repository: str, exact_head: str) -> dict[str, Any]:
     from .github_source import _fetch_complete_pr_files, fetch_complete_pr_reviews, run_gh_json
     from .review_body import reviewer_declaration_lines

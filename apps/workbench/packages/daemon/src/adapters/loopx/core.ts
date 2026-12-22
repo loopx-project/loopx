@@ -6,7 +6,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { realPath } from '../../workdirs.js';
 import { compactGoalText } from './goal-title.js';
 import { coreUrl } from './proxy.js';
-import type { LoopxCli } from './status.js';
+import { cliSourceArgs, type LoopxCli } from './status.js';
 
 /** The core refused or failed; `status` is the core's own, `code` its error_code when it gave one. */
 export class CoreError extends Error {
@@ -111,7 +111,7 @@ async function registeredGoals(cli: LoopxCli): Promise<RegistryGoalRow[]> {
   if (!cli.registry) return [];
   const [exe, ...prefix] = cli.command;
   const { stdout, code } = await new Promise<{ stdout: string; code: number }>((resolve, reject) => {
-    execFile(exe, [...prefix, '--registry', cli.registry!, '--format', 'json', 'registry'], {
+    execFile(exe, [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'registry'], {
       cwd: cli.cwd, timeout: 20000, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' },
     }, (error, stdout) => {
       if (!error) return resolve({ stdout, code: 0 });
@@ -154,9 +154,9 @@ export async function recordWorkbenchThreadBinding(
   const { registry } = cli;
   if (!registry) return { ...identity, status: 'unavailable', reason: 'registry_unconfigured' };
   const [exe, ...prefix] = cli.command;
-  const runtime = basename(registry) === 'registry.global.json' ? ['--runtime-root', dirname(registry)] : [];
+  const runtimeRoot = cli.runtimeRoot ?? (basename(registry) === 'registry.global.json' ? dirname(registry) : undefined);
   const args = [
-    ...prefix, ...runtime, '--registry', registry, '--format', 'json', 'bind-agent-thread',
+    ...prefix, ...cliSourceArgs({ ...cli, registry, ...(runtimeRoot ? { runtimeRoot } : {}) }), '--format', 'json', 'bind-agent-thread',
     '--goal-id', goalId, '--thread-id', threadId, '--host-surface', identity.hostSurface, '--agent-id', agentId, '--execute',
   ];
   try {
@@ -291,20 +291,8 @@ const WORDS = {
 
 const CORE_GOAL_TITLE_MAX = 200;
 const CORE_GOAL_SUMMARY_MAX = 200;
-const CORE_GOAL_TEXT_MAX = 1000;
+export const CORE_GOAL_TEXT_MAX = 1000;
 const CORE_GOAL_INITIAL_TODO_MAX = 400;
-
-// An ordinary Workbench launch can deliver a longer first message. Core Turn works from the Goal itself.
-export const managedLaunchLimits = {
-  maxLength: CORE_GOAL_TEXT_MAX,
-  // A separator, a localized field label, and a colon with spacing.
-  detailOverhead: Math.max(...Object.values(WORDS).flatMap(w => [w.completion.length, w.boundary.length])) + 3,
-};
-
-export function fitsManagedObjective(objective: string, ...details: string[]) {
-  const { maxLength, detailOverhead } = managedLaunchLimits;
-  return details.reduce((n, field) => n + (field ? field.length + detailOverhead : 0), objective.length) <= maxLength;
-}
 
 const LINE_BREAK_OR_SPACE_CTRL = /[\t\n\v\f\r\u0085\u2028\u2029]+/g;
 const NON_VISIBLE_CTRL = /[\u0000-\u001F\u007F-\u009F]/g;

@@ -435,6 +435,36 @@ test("observeStewardNativeExecutor admits qualified codex-to-antigravity fallbac
     },
   };
   assert.equal(observeStewardNativeExecutor(flexiblePrimaryMigrated).execution_available, true);
+  const reconciledFlexiblePrimary = {
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...flexiblePrimaryMigrated.session,
+      upstream_context_history: [],
+      manager_executor_allocation: {
+        ...flexiblePrimaryMigrated.session.manager_executor_allocation,
+        available: true,
+        executor_endpoint_source: "flexible_pool",
+      },
+    },
+  };
+  assert.equal(observeStewardNativeExecutor(reconciledFlexiblePrimary).execution_available, true);
+  assert.equal(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: flexiblePrimaryMigrated.session,
+  }).execution_available, true);
+  assert.deepEqual(observeStewardNativeExecutor({
+    binding: {...params.binding, executor_endpoint_id: "antigravity"},
+    session: {
+      ...reconciledFlexiblePrimary.session,
+      manager_executor_allocation: {
+        ...reconciledFlexiblePrimary.session.manager_executor_allocation,
+        selection_policy: "preferred",
+      },
+    },
+  }), {
+    execution_available: false,
+    execution_error_code: "unsupported_executor",
+  });
 });
 
 test("zero-effect worker exit, storage I/O, and runtime unavailability monitors admit one bounded recovery", () => {
@@ -2065,11 +2095,11 @@ test("a single PR watch admits each verdict on its own clock without broadening 
   const early = observation("2026-01-01T02:59:59.999999Z");
   assert.deepEqual(early.scoped_repository_items, []);
   const requested = observation("2026-01-01T03:00:00Z", early.result_hash);
-  assert.deepEqual(requested.scoped_repository_items.map((row: {number: number}) => row.number), [1]);
+  assert.deepEqual(scopedItems(requested).map((row) => row.number), [1]);
   assert.equal(requested.material_change, true);
   assert.equal(observation("2026-01-01T23:59:59Z", requested.result_hash).material_change, false);
   const unattended = observation("2026-01-02T00:00:00Z", requested.result_hash);
-  assert.deepEqual(unattended.scoped_repository_items.map((row: {number: number}) => row.number), [1, 2]);
+  assert.deepEqual(scopedItems(unattended).map((row) => row.number), [1, 2]);
   assert.equal(unattended.material_change, true);
   assert.equal(observation("2026-01-02T00:03:00Z", unattended.result_hash, {
     min_stalled_hours_by_verdict: {NONE: 24, REQUEST_CHANGES: 2},

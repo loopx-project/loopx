@@ -21,11 +21,18 @@ import { commandExists } from '../util.js';
 import { sanitizeSessionTitle } from '../session-title.js';
 import { titlePlan } from './plans.js';
 import { CODEX_ICON } from './icons.js';
-import { configDirectory, findSessionFile, quoteArg } from './session-location.js';
+import { codexCandidateHomes, configDirectory, findSessionFile, quoteArg } from './session-location.js';
 import { codexSystemPromptMeta, scanJsonl } from './system-prompt.js';
 import { installTomlMcpServer, removeTomlMcpServer, tomlMcpServers } from '../mcp-format.js';
 import { JsonRpcPeer, RpcError } from './jsonrpc.js';
-import { CodexLiveSubagentStore, mergeObservedCodexSubagents, observeCodexSubagentsFromDisk, projectCodexCollabEnd, projectCodexCollabStart } from './codex-subagents.js';
+import {
+  CodexLiveSubagentStore,
+  mergeObservedCodexSubagents,
+  observeCodexSubagentsFromDisk,
+  projectCodexCollabEnd,
+  projectCodexCollabStart,
+  readCodexSubagentHistory,
+} from './codex-subagents.js';
 import type {
   AgentAdapter,
   AgentSession,
@@ -1258,15 +1265,22 @@ export class CodexAppServerAdapter implements AgentAdapter {
   }
 
   async sessionLocation(agentSessionId: string | null, cwd: string) {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const primary = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
     const matches = (name: string, id: string) => name.startsWith('rollout-') && name.endsWith(`-${id}.jsonl`);
-    const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
-      ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
-    return { configDir, sessionPath, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
+    if (agentSessionId) {
+      for (const configDir of await codexCandidateHomes(this.env, cwd)) {
+        const sessionPath = await findSessionFile(join(configDir, 'sessions'), agentSessionId, 3, matches)
+          ?? await findSessionFile(join(configDir, 'archived_sessions'), agentSessionId, 3, matches);
+        if (sessionPath) {
+          return { configDir, sessionPath, resumeCommand: `env CODEX_HOME=${quoteArg(configDir)} codex resume ${quoteArg(agentSessionId)}` };
+        }
+      }
+    }
+    return { configDir: primary, sessionPath: null, ...(agentSessionId ? { resumeCommand: `env CODEX_HOME=${quoteArg(primary)} codex resume ${quoteArg(agentSessionId)}` } : {}) };
   }
 
   async observeSubagents(agentSessionId: string, cwd: string): Promise<SubagentObservation> {
-    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    const { configDir } = await this.sessionLocation(agentSessionId, cwd);
     const [diskRows, liveRows] = await Promise.all([
       observeCodexSubagentsFromDisk(configDir, agentSessionId),
       this.liveSubagents.snapshot(agentSessionId),
@@ -1274,6 +1288,11 @@ export class CodexAppServerAdapter implements AgentAdapter {
     // Live rows still identify those children during rotation. They cannot
     // settle any child last observed only in the unavailable disk snapshot.
     return { rows: mergeObservedCodexSubagents(diskRows ?? [], liveRows), complete: diskRows !== null };
+  }
+
+  async readSubagentHistory(conversationId: string, cwd: string, opts?: { threadId?: string; maxEvents?: number; running?: boolean }) {
+    const configDir = configDirectory(this.env, 'CODEX_HOME', ['.codex'], cwd);
+    return readCodexSubagentHistory(configDir, conversationId, opts);
   }
 
   /** The rollout's first record names who started it: `originator` (Codex Desktop, codex_cli_rs, …) and `source`. */

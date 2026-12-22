@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { StewardTaskRecord, Thread } from '../src/api';
 import type { ManagerDelegation } from '../src/loopx/manager';
-import { deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
+import { buildCoreTaskDispatches, deriveGoalDispatchedAgents as derive, extractHostSubagentsFromEvents as extract,
   filterDockDispatchedEntries, filterSidebarDispatchedEntries, isAsyncSubagentHost } from '../src/loopx/goal-dispatch-activity';
 import { parseLoopxStatus, type HostTurnThread } from '../src/loopx/status';
 import type { StoredEvent } from '../src/timeline';
@@ -90,8 +90,9 @@ test('native calls survive compaction and close with their own turn, never with 
     const entries = extract([...events, ev(4, 'turn.done', {}, 'another')], goalId);
     assert.equal(entries.length, 1);
     const row = entries[0];
-    assert.deepEqual([row.source, row.displayName, row.conversationId, row.state, row.live, row.active, row.target.kind],
-      ['host_subagent', 'audit', 'child-01', 'dispatched', true, true, 'none']);
+    assert.deepEqual([row.source, row.displayName, row.conversationId, row.state, row.live, row.active, row.target],
+      ['host_subagent', 'audit', 'child-01', 'dispatched', true, true, { kind: 'host_subagent', threadId: 'parent', conversationId: 'child-01' }]);
+    assert.deepEqual(extract([start], goalId)[0].target, { kind: 'none' }, 'missing conversationId keeps target none');
     assert.deepEqual(extract(events, goalId, [child])[0].target, { kind: 'thread', threadId: 'thread' });
     assert.doesNotMatch(JSON.stringify(row), /private/);
     for (const type of ['turn.done', 'turn.error']) {
@@ -253,7 +254,9 @@ test('the same agent on distinct Core hosts is never collapsed onto one local ta
   assert.deepEqual(filterDockDispatchedEntries(result, [task]).entries.map(row => row.hostSurface), ['desktop', 'acp']);
   const collision = { ...local, agentSessionId: 'session-1', loopxInfo: { goalId: 'elsewhere' } } as Thread;
   const end = ev(2, 'tool.end', { id: 'worker', status: 'completed', output: { conversationId: 'session-1' } });
-  assert.equal(extract([start, end], goalId, [collision])[0].target.kind, 'none');
+  assert.deepEqual(extract([start, end], goalId, [collision])[0].target,
+    { kind: 'host_subagent', threadId: 'parent', conversationId: 'session-1' },
+    'sibling Goal thread is never linked as a local thread target; stays scoped to parent host_subagent');
   assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
 });
 
@@ -272,4 +275,51 @@ test('one attached native role can be live while its local shell is idle; preser
   assert.equal(project([{ ...source, loopx: { ...source.loopx!, attachedAgentId: null } }], live).length, 1);
   const transferred = { ...source, loopx: { ...source.loopx, handoff: { phase: 'completed' } } } as Thread;
   assert.equal(project([transferred], live).length, 1);
+});
+
+test('Core task channels become exact live, follow-up, completed and failed entries without inventing liveness', () => {
+  const tasks = [
+    { id: 'todo-run', title: 'Run the independent repair', owner: 'worker-a', state: 'open', evidence: null, note: null, updatedAt: at },
+    { id: 'todo-wait', title: 'Review the returned patch', owner: 'worker-b', state: 'open', evidence: null, note: null, updatedAt: at },
+    { id: 'todo-done', title: 'Finish the release note', owner: 'worker-a', state: 'done', evidence: 'Release note verified', note: null, completedAt: at, updatedAt: at },
+  ] as any;
+  const sessions = [
+    { sessionId: 's-run', todoId: 'todo-run', goalId, agentId: 'worker-a', status: 'ready', activeTurnId: 'turn-run', updatedAt: at, channelId: 'task.todo-run' },
+    { sessionId: 's-wait', todoId: 'todo-wait', goalId, agentId: 'worker-b', status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-wait' },
+    { sessionId: 's-done', todoId: 'todo-done', goalId, agentId: 'worker-a', status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-done' },
+  ];
+  const taskDispatches = buildCoreTaskDispatches(tasks, sessions);
+  const summary = derive({ goalId, taskDispatches });
+  const rows = summary.entries.filter(entry => entry.source === 'core_task');
+  assert.deepEqual(rows.map(row => [row.target.kind, row.state, row.live, row.active]), [
+    ['task', 'running', true, true],
+    ['task', 'delivered', false, true],
+    ['task', 'completed', false, false],
+  ]);
+  assert.deepEqual(rows.map(row => row.target), [
+    { kind: 'task', goalId, todoId: 'todo-run', sessionId: 's-run' },
+    { kind: 'task', goalId, todoId: 'todo-wait', sessionId: 's-wait' },
+    { kind: 'task', goalId, todoId: 'todo-done', sessionId: 's-done' },
+  ]);
+  assert.equal(rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-done')?.summary, 'Release note verified');
+});
+
+test('a task session missing its Todo is unknown rather than an open follow-up; stale turns lose live liveness', () => {
+  const missing = { sessionId: 's-hidden-done', todoId: 'todo-hidden-done', goalId, agentId: 'worker-a',
+    status: 'ready', activeTurnId: null, updatedAt: at, channelId: 'task.todo-hidden-done' };
+  const staleRunning = { sessionId: 's-stale', todoId: 'todo-stale', goalId, agentId: 'worker-a',
+    status: 'ready', activeTurnId: 'turn-old', updatedAt: at, channelId: 'task.todo-stale', stale: true };
+  const tasks = [{ id: 'todo-stale', title: 'Keep the last turn only as an observation', owner: 'worker-a', state: 'open' }] as any;
+  const dispatches = buildCoreTaskDispatches(tasks, [missing, staleRunning]);
+  assert.deepEqual(dispatches.map(row => [row.todoId, row.state, row.todoState, row.stale]), [
+    ['todo-hidden-done', 'unknown', null, false],
+    ['todo-stale', 'running', 'open', true],
+  ]);
+  const rows = derive({ goalId, taskDispatches: dispatches }).entries;
+  const unknown = rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-hidden-done')!;
+  const stale = rows.find(row => row.target.kind === 'task' && row.target.todoId === 'todo-stale')!;
+  assert.equal(unknown.state, 'unknown');
+  assert.equal(unknown.active, false);
+  assert.equal(stale.live, false, 'an old activeTurnId must not keep animating after failed reads');
+  assert.equal(stale.stale, true);
 });

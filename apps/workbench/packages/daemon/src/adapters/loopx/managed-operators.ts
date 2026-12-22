@@ -3,7 +3,7 @@ import type { ThreadManager } from '../../threads.js';
 import { isWithinWorkdirs, type Workdirs } from '../../workdirs.js';
 import type { LoopxBinding, LoopxBindings } from './binding.js';
 import { CoreError } from './core.js';
-import { localCore } from './managed-sessions.js';
+import { localCore } from './proxy.js';
 
 export type AutoFoldMode = 'off' | 'interactive' | 'long_horizon_cache_safe';
 export type ManagedOperatorPreset = 'off' | 'interactive' | 'long_horizon_bench' | 'custom';

@@ -70,7 +70,7 @@ function normalizeTodoId(value: unknown): string | null {
   return todoIdPattern.test(candidate) ? candidate : null;
 }
 
-function normalizeReplanObligationId(value: unknown): string | null {
+export function normalizeReplanObligationId(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const candidate = value.trim();
   return replanObligationIdPattern.test(candidate) ? candidate : null;

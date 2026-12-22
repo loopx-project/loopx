@@ -9,15 +9,25 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from loopx.capabilities.explore import measurements as measurement_transport
+
 from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_finding_event, build_explore_node_event,
-    explore_result_log_path,
+    explore_result_log_path, read_recent_explore_findings,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import (
     encode_metadata_value,
     format_todo_metadata_line,
 )
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-explore-results-runtime"):
+        yield
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -76,10 +86,9 @@ def test_ninth_link_readback_pagination_scope_failure_and_recovery(tmp_path, mon
         + " -->\n",
         encoding="utf-8",
     )
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     active, archived, _ = parse_todo_source(state.read_text())
     rows = active['agent'] + archived
     for row in rows:
@@ -109,6 +118,27 @@ def test_ninth_link_readback_pagination_scope_failure_and_recovery(tmp_path, mon
         assert page["total"] == 41 and len(page["items"]) == 40
         history = read(base + "evidence-goal&view=history")
         assert history["total"] == 42 and len(history["items"]) == 40
+        recent_url = base + "evidence-goal&view=recent-evidence"
+        recent = read(recent_url)
+        assert recent["available"] is True and recent["partial"] is False
+        assert recent["total"] == 41 and recent["next_cursor"] is None
+        assert recent["items"][0]["result_id"] == "finding_0"
+        assert recent["items"][-1]["result_id"] == "finding_40"
+        assert "summary" not in recent["items"][0]
+        assert read(base + "other-goal&view=recent-evidence")["items"] == []
+        with pytest.raises(HTTPError) as no_recent_pages:
+            read(recent_url + "&cursor=stale")
+        assert no_recent_pages.value.code == 400
+        with pytest.raises(HTTPError) as denied_recent:
+            read(Request(recent_url, headers={"Origin": "https://unrelated.example"}))
+        assert denied_recent.value.code == 403
+
+        # A large prefix is outside the first-screen read. The selected suffix
+        # still has to pass the same canonical reader and retain append order.
+        log.write_bytes((b"x" * (256 * 1024) + b"\n") * 8 + before)
+        recent_large = read(recent_url)
+        assert recent_large["partial"] is True and recent_large["items"] == recent["items"]
+        log.write_bytes(before)
         timing_url = base + "evidence-goal&view=history-timing"
         assert read(timing_url) == {
             "ok": True, "goal_id": "evidence-goal", "source_namespace": None,
@@ -170,9 +200,8 @@ def test_saved_findings_survive_unavailable_task_associations(tmp_path, monkeypa
     from loopx.control_plane.coordination.local_authority import LocalCoordinationAuthorityUnavailable
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.presentation import explore_results_api
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     registry = tmp_path / "registry.json"
     state = tmp_path / "active.md"
@@ -253,7 +282,7 @@ def test_saved_findings_survive_unavailable_task_associations(tmp_path, monkeypa
 
 @pytest.mark.parametrize("use_local_snapshot", [False, True], ids=["inline", "local-snapshot"])
 def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, monkeypatch, use_local_snapshot):
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane import effect_runtime
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.work_items import yardstick_decision as transport
@@ -262,7 +291,6 @@ def test_populated_history_preserves_pages_and_original_comparisons(tmp_path, mo
     fixture_path = legacy_dashboard_dir(Path(__file__).resolve().parents[1]) / "smoke/research-verification-fixture.py"
     fixture = run_path(str(fixture_path))
     goal_id = fixture["GOAL"]
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime, registry, state = (tmp_path / name for name in ("runtime", "registry.json", "active.md"))
     state.write_text("# Synthetic research history\n")
     registry.write_text(json.dumps({"common_runtime_root": str(runtime), "goals": [
@@ -389,11 +417,10 @@ def test_server_source_snapshot_keeps_legacy_capture_wire_shape(tmp_path, provid
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_path, monkeypatch, provider):
     """Recorded method deviations remain visible without certifying benefit."""
-    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from loopx.extensions.lark.presentation.explore_record_values import _finding_record_values
+    from loopx.extensions.lark.ts_bridge import _finding_record_values
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     state = tmp_path / "active.md"
     state.write_text("# Read-only feedback\n")
     runtime = tmp_path / "runtime"
@@ -451,6 +478,205 @@ def test_execution_feedback_survives_http_and_lark_readback_after_disable(tmp_pa
                 assert "artifact:negative-result" in lark["Summary"]
                 assert "independently assessed" in lark["Summary"]
         assert all(path.read_bytes() == contents for path, contents in before.items())
+    finally:
+        server.shutdown()
+        worker.join(timeout=5)
+        server.server_close()
+
+
+def test_recent_measurements_use_one_batch_and_still_verify_persisted_rows(tmp_path, monkeypatch):
+    log = tmp_path / "explore-result-log.jsonl"
+    metric = {
+        "metric": "quality", "unit": "points", "higher_is_better": True,
+        "comparison_scope": "validation:fixed", "input_revision": "dataset-v1",
+        "evaluation_ref": "evaluator:v1", "candidate_ref": "candidate:a",
+        "evidence_ref": "result:a",
+    }
+    events = [
+        build_explore_finding_event(
+            goal_id="measured", node_id="question", finding_id=f"finding_{value}",
+            title=f"Measured observation {value}", status="confirmed",
+            evidence_refs=["result:a"], measurements=[{**metric, "value": value}],
+        ) for value in (8, 12)
+    ]
+    def write_rows(rows):
+        log.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+    original = measurement_transport.effect_runtime_result
+    requests = []
+    def observe(method, params):
+        requests.append((method, params))
+        return original(method, params)
+
+    monkeypatch.setattr(measurement_transport, "effect_runtime_result", observe)
+    write_rows(events)
+    rows, partial = read_recent_explore_findings(log, goal_id="measured")
+    assert partial is False
+    assert [row["event_id"] for row in rows] == [event["event_id"] for event in events]
+    assert [row["measurements"] for row in rows] == [[{**metric, "value": 8}], [{**metric, "value": 12}]]
+    assert read_recent_explore_findings(log, goal_id="measured") == (rows, False)
+    assert requests == [("explore.measurements.normalize", {
+        "measurement_groups": [[{**metric, "value": 8}], [{**metric, "value": 12}]],
+    })]
+
+    altered = {**events[-1], "measurements": [{**metric, "value": 99}]}
+    write_rows([events[0], altered])
+    with pytest.raises(ValueError, match="not canonical"):
+        read_recent_explore_findings(log, goal_id="measured")
+
+    write_rows(events)
+    with pytest.raises(ValueError, match="different goal"):
+        read_recent_explore_findings(log, goal_id="another-goal")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("separate_chat_store", [False, True])
+def test_recent_evidence_revokes_refuted_finding_without_new_measurements(
+    tmp_path, monkeypatch, provider, separate_chat_store
+):
+    import subprocess
+    from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
+    from loopx.semantics.production import _require_node_executable
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+
+    isolate_sqlite_runtime(tmp_path, monkeypatch)
+    runtime = tmp_path / "runtime"
+    registry = tmp_path / "registry.json"
+    state = tmp_path / "active.md"
+    state.write_text("# Metric revision Goal\n")
+    registry.write_text(json.dumps({
+        "common_runtime_root": str(runtime),
+        "goals": [{"id": "metric-goal", "repo": str(tmp_path), "state_file": state.name}],
+    }))
+    initialize_canonical_authority(
+        runtime,
+        "metric-goal",
+        build_todo_runtime_shadow_projection(goal_id="metric-goal", todos=[], handoff_mode="soft_claim"),
+        state_path=state,
+        provider=provider,
+    )
+    metric = {
+        "metric": "score",
+        "unit": "points",
+        "higher_is_better": True,
+        "comparison_scope": "validation:fixed",
+        "input_revision": "dataset-v1",
+        "evaluation_ref": "evaluator:v1",
+    }
+    log = explore_result_log_path(runtime, "metric-goal")
+    append_explore_result_event(log, build_explore_node_event(
+        goal_id="metric-goal", node_id="question_1", title="Candidate ranking",
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_90",
+        title="Candidate A",
+        status="confirmed",
+        evidence_refs=["result:cand-a"],
+        measurements=[{**metric, "candidate_ref": "cand:a", "evidence_ref": "result:cand-a", "value": 90}],
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_60",
+        title="Candidate B",
+        status="confirmed",
+        evidence_refs=["result:cand-b"],
+        measurements=[{**metric, "candidate_ref": "cand:b", "evidence_ref": "result:cand-b", "value": 60}],
+    ))
+    append_explore_result_event(log, build_explore_finding_event(
+        goal_id="metric-goal",
+        node_id="question_1",
+        finding_id="finding_90",
+        title="Candidate A refuted",
+        status="refuted",
+        summary="Counterexample invalidated Candidate A without a new numeric score.",
+        evidence_refs=["result:cand-a-counterexample"],
+    ))
+    before = log.read_bytes()
+
+    server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
+    server.registry_path = registry
+    server.runtime_root_override = str(tmp_path / "private-chat") if separate_chat_store else None
+    server.runtime_root = tmp_path / "private-chat" if separate_chat_store else runtime
+    server.verbose = False
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    base = f"http://127.0.0.1:{server.server_port}/api/chat/explore-results?goal_id=metric-goal"
+    try:
+        with urlopen(base + "&view=findings", timeout=10) as resp:
+            findings_page = json.load(resp)
+        by_id = {row["finding_id"]: row for row in findings_page["items"]}
+        assert by_id["finding_90"]["status"] == "refuted"
+        assert "measurements" not in by_id["finding_90"]
+        assert by_id["finding_60"]["status"] == "confirmed"
+        assert by_id["finding_60"]["measurements"][0]["value"] == 60
+
+        with urlopen(base + "&view=recent-evidence", timeout=10) as resp:
+            recent_page = json.load(resp)
+        assert [row["result_id"] for row in recent_page["items"]] == ["finding_90", "finding_60", "finding_90"]
+        assert [row["status"] for row in recent_page["items"]] == ["confirmed", "confirmed", "refuted"]
+        assert log.read_bytes() == before
+
+        from loopx.capabilities.explore.result_log import (
+            build_explore_result_projection,
+            load_explore_result_events_strict,
+        )
+        from loopx.control_plane.effect_runtime import effect_runtime_result
+
+        projection = build_explore_result_projection(
+            load_explore_result_events_strict(log, goal_id="metric-goal"),
+            goal_id="metric-goal",
+        )
+        turn = effect_runtime_result(
+            "explore.turn_context",
+            {
+                "goal_id": "metric-goal",
+                "agent_id": "worker",
+                "route": ["loopx"],
+                "graph_enabled": True,
+                "harness_gate": {"enabled": True},
+                "projection": projection,
+                "plan": {},
+            },
+        )["graph"]
+        assert turn["measurement_feedback"][0]["best"]["value"] == 60
+        assert turn["measurement_feedback"][0]["measured_count"] == 1
+
+        repo_root = Path(__file__).resolve().parent.parent
+        tsx_bin = repo_root / "apps/workbench/node_modules/.bin/tsx"
+        if tsx_bin.is_file():
+            node_bin = _require_node_executable()
+            explore_mod = (repo_root / "apps/workbench/packages/web/src/loopx/explore.ts").as_uri()
+            evidence_mod = (repo_root / "apps/workbench/packages/web/src/loopx/goal-evidence.ts").as_uri()
+            payload_file = tmp_path / "recent.json"
+            payload_file.write_text(json.dumps(recent_page), encoding="utf-8")
+            script = (
+                f"import fs from 'node:fs';\n"
+                f"import {{ parseExploreHistoryPage }} from {json.dumps(explore_mod)};\n"
+                f"import {{ projectGoalEvidence }} from {json.dumps(evidence_mod)};\n"
+                f"const body = JSON.parse(fs.readFileSync({json.dumps(str(payload_file))}, 'utf8'));\n"
+                f"const parsed = parseExploreHistoryPage(body, 'metric-goal');\n"
+                f"const out = projectGoalEvidence(parsed.items);\n"
+                f"console.log(JSON.stringify({{ milestones: out.milestones.map(m => m.result_id), points: out.series[0].points.map(p => ({{ value: p.value, best: p.best, rejected: p.rejected }})) }}));\n"
+            )
+            env = dict(__import__("os").environ)
+            env["PATH"] = f"{Path(node_bin).parent}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [str(tsx_bin), "--input-type=module", "-e", script],
+                cwd=repo_root / "apps/workbench/packages/web",
+                env=env,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+            web_projected = json.loads(proc.stdout.strip())
+            assert web_projected["milestones"] == ["finding_60"]
+            assert web_projected["points"] == [
+                {"value": 90, "best": None, "rejected": True},
+                {"value": 60, "best": 60, "rejected": False},
+            ]
     finally:
         server.shutdown()
         worker.join(timeout=5)

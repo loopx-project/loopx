@@ -21,7 +21,7 @@ from loopx.chat.endpoint_catalog import (
     oar_chat_endpoints,
 )
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.cli_commands.turn_registration import (
     PLANNED_TURN_HOST_CHOICES,
     RUN_ONCE_TURN_HOST_CHOICES,
@@ -433,8 +433,8 @@ def test_registered_chat_endpoint_keeps_its_command_when_oar_cli_appears(
 ) -> None:
     import sys
     from loopx.chat.endpoints import AgentEndpointRegistry
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "chat")
     registry = AgentEndpointRegistry(store.root)

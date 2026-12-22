@@ -34,7 +34,6 @@ from ..quota.decision_summary import (
 from ..quota.goal_boundary import (
     registry_goal_by_id as _registry_goal_by_id,
 )
-from ..quota.projection_repair import build_boundary_projection_repair_hint
 from ..projection_envelope_facts import seal_projection_envelope, source_fact
 from ..runtime.time import now_utc_iso
 from ..quota.selected_todo_projection import selected_todo_projection
@@ -482,7 +481,6 @@ def _apply_selected_todo_guards(
             route = _resolve_quota_should_run_route(prepared)
     workspace_guard = None
     # A compact legacy projection may legitimately omit every boundary field.
-    # Observe the selected workspace without inventing a write grant.
     goal_boundary = prepared.goal_boundary or {}
     captured_workspace: dict[str, Any] = {}
     local_workspace = observe_goal_local_workspace(
@@ -511,19 +509,7 @@ def _apply_selected_todo_guards(
             project_asset=prepared.project_asset,
             raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
         )
-    boundary_projection_repair = build_boundary_projection_repair_hint(
-        {**goal_boundary, "write_scope": [
-            *goal_boundary.get("write_scope", []),
-            *local_workspace.get("allowed_write_scopes", []),
-        ]},
-        prepared.agent_todo_summary,
-        candidate_should_run=bool(route.should_run),
-        capability_gate=prepared.capability_gate,
-        selected_todo=selected_todo,
-        raw_agent_todo_summary=raw_todos if isinstance(raw_todos, dict) else None,
-        goal_repo=prepared.item.get("repo") if isinstance(prepared.item, dict) else None,
-    )
-    if not workspace_guard and not boundary_projection_repair:
+    if not workspace_guard:
         return route
 
     prepared.workspace_guard = workspace_guard
@@ -538,15 +524,6 @@ def _apply_selected_todo_guards(
     )
     if isinstance(route.agent_lane_next_action, dict):
         prepared.guarded_agent_lane_next_action = route.agent_lane_next_action
-    if boundary_projection_repair:
-        prepared.boundary_projection_repair = boundary_projection_repair
-        prepared.stall_self_repair = boundary_projection_repair
-        prepared.self_repair_allowed = True
-        prepared.normal_delivery_allowed = False
-        prepared.recovery_allowed = False
-        prepared.reason = str(
-            boundary_projection_repair.get("reason") or prepared.reason
-        )
     return _resolve_quota_should_run_route(prepared)
 
 
@@ -797,10 +774,9 @@ def build_quota_should_run(
     )
     if receipt_bound_replay_phase is None:
         receipt_bound_replay_phase = receipt_bound_terminal_phase
-    registry_goal = _registry_goal_by_id(status_payload).get(safe_goal_id) or {}
+    registry_goals = _registry_goal_by_id(status_payload)
     plan, goal_health_ok = _build_quota_plan_for_goal(
-        status_payload,
-        goal_id=safe_goal_id,
+        status_payload, goal_id=safe_goal_id, registry_goals=registry_goals,
     )
     item = next(
         (
@@ -877,7 +853,7 @@ def build_quota_should_run(
             codex_app_automation_id=codex_app_automation_id,
             resolved_scheduler_context=resolved_scheduler_context,
             operator_inbox_urgency_projector=tracked_operator_inbox_reader,
-            registry_goal=registry_goal,
+            registry_goal=registry_goals.get(safe_goal_id) or {},
             plan=plan,
             goal_health_ok=goal_health_ok,
             item=item,

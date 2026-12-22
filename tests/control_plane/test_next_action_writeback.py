@@ -67,9 +67,9 @@ def write(registry, runtime, **kwargs):
 
 
 
-def routes(registry, runtime, root):
+def routes(registry, runtime, root, *, goal_id=None):
     status = collect_status(registry_path=registry, runtime_root_override=str(runtime),
-        limit=5, include_task_graph=True)
+        goal_id=goal_id, limit=5, include_task_graph=True)
     item = next(item for item in status["attention_queue"]["items"] if item["goal_id"] == "next-action-goal")
     return item, {r["agent_id"]: r for r in item.get("agent_next_actions", [])}
 
@@ -403,3 +403,86 @@ def test_explicit_retirement_cannot_revalidate_a_delayed_initial_basis(tmp_path)
     after = read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="next-action-goal")
     for key in ("provider_revision", "cursor", "todos"):
         assert after[key] == authority[key]
+
+
+@pytest.mark.parametrize("change", ["none", "replace", "collision", "during_hash", "delete", "broken", "legacy"])
+@pytest.mark.parametrize("scoped", [True, False])
+def test_status_reuses_only_current_lane_history(tmp_path, monkeypatch, change, scoped):
+    import hashlib
+
+    import loopx.history as history
+    from loopx.control_plane.work_items import recommendation_source_io as journal
+
+    registry, _, runtime, goal = fixture(tmp_path, ("agent-a", "agent-b"))
+    _, before = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+    for agent in before:
+        write(registry, runtime, agent_id=agent, next_action="Continue " + agent,
+              next_action_basis=before[agent]["next_action_basis"])
+    index = runtime / "goals" / goal["id"] / "runs/index.jsonl"
+    if change == "legacy":
+        with index.open("a") as stream:
+            print(json.dumps({"agent_id": "agent-a", "json_path": "legacy.json",
+                              "generated_at": "2001-01-01T00:00:00Z",
+                              "recommended_action_resolution": {"recommended_action_source": "explicit_arg"}}),
+                  file=stream)
+    with index.open("a") as stream:
+        for i in range(120):
+            print(json.dumps({"goal_id": goal["id"], "agent_id": "agent-a",
+                              "generated_at": "2099-01-01T00:00:00Z",
+                              "json_path": f"other-{i}.json"}), file=stream)
+
+    original = index.read_bytes()
+    revised = original.replace(b"Continue agent-a", b"Reassess agent-a")
+    assert original != revised and len(original) == len(revised)
+    if change == "collision":
+        # Even an indistinguishable filesystem revision cannot bypass the digest.
+        revision = journal.run_index_source_revision(index)
+        monkeypatch.setattr(journal, "run_index_source_revision", lambda path: revision)
+    if change == "during_hash":
+        file_digest = hashlib.file_digest
+
+        def replace_after_hash(stream, algorithm):
+            digest = file_digest(stream, algorithm)
+            if stream.name == str(index):
+                replacement = index.with_suffix(".new")
+                replacement.write_bytes(revised)
+                replacement.replace(index)
+            return digest
+
+        monkeypatch.setattr(hashlib, "file_digest", replace_after_hash)
+
+    decode = history.read_run_index_snapshot
+    reads = []
+
+    def observed(path, **kwargs):
+        result = decode(path, **kwargs)
+        if path == index:
+            reads.append(path)
+            if len(reads) == 1:
+                if change in ("replace", "collision"):
+                    # Keep the byte count and change just one member's decision.
+                    index.write_bytes(revised)
+                elif change == "delete":
+                    index.unlink()
+                elif change == "broken":
+                    with index.open("ab") as stream:
+                        stream.write(b"\xff\n")
+        return result
+
+    monkeypatch.setattr(history, "read_run_index_snapshot", observed)
+    if change == "broken":
+        with pytest.raises(UnicodeDecodeError):
+            routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+        return
+    _, after = routes(registry, runtime, tmp_path, goal_id=goal["id"] if scoped else None)
+    assert len(reads) == (1 if change == "none" else 2)
+    if change == "delete":
+        assert after == before
+    else:
+        assert after["agent-b"]["next_step"] == "Continue agent-b"
+        if change in ("replace", "collision", "during_hash"):
+            assert index.stat().st_size == len(original)
+            assert after["agent-a"]["next_step"] == "Reassess agent-a"
+        else:
+            assert after["agent-a"]["next_step"] == "Continue agent-a"
+            assert index.read_bytes() == original

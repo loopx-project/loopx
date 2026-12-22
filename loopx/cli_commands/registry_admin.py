@@ -740,6 +740,8 @@ def handle_registry_admin_command(
                     args.clear_peer_task_coordinator
                 ),
                 agent_profiles=agent_profiles,
+                agent_preferences_json=args.agent_preferences_json,
+                expected_preference_revision=args.expected_preference_revision,
                 clear_agent_profiles=args.clear_agent_profiles,
                 agent_work_modes=agent_work_modes or None,
                 clear_agent_work_modes=args.clear_agent_work_modes,
@@ -794,7 +796,7 @@ def handle_registry_admin_command(
                 ),
                 execute=bool(args.execute),
             )
-            if payload.get("ok"):
+            if payload.get("ok") and "agent_preference_plan" not in payload:
                 payload["host_loop_activation"] = unresolved_host_loop_activation()
         except Exception as exc:
             payload = {

@@ -1,8 +1,8 @@
 from __future__ import annotations
 
 from typing import Any
-from copy import deepcopy
 
+from ..runtime.json_clone import clone_json_value
 from .vision_checkpoint import (
     GOAL_VISION_BUDGET_ERROR as GOAL_VISION_BUDGET_ERROR,
     GoalVisionBudgetError as GoalVisionBudgetError,
@@ -154,7 +154,7 @@ def compact_goal_vision_packet(value: Any) -> dict[str, Any] | None:
 
     # Preserve the TS-normalized, bounded control proposal; no Python policy.
     if isinstance(value.get("stride_decision"), dict):
-        compact["stride_decision"] = deepcopy(value["stride_decision"])
+        compact["stride_decision"] = clone_json_value(value["stride_decision"])
 
     declarations = _compact_fallback_declarations(value.get("fallback_declarations"))
     if declarations:

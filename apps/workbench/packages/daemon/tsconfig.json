@@ -7,7 +7,13 @@
     "esModuleInterop": true,
     "skipLibCheck": true,
     "outDir": "dist",
-    "rootDir": "src",
+    "baseUrl": ".",
+    "paths": {
+      "@loopx/lark": ["../../../../packages/loopx-lark/src/index.ts"],
+      "@loopx/lark/*": ["../../../../packages/loopx-lark/src/*.ts", "../../../../packages/loopx-lark/src/*"]
+    },
+    "allowImportingTsExtensions": true,
+    "noEmit": true,
     "declaration": false,
     "sourceMap": true
   },

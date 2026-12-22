@@ -15,7 +15,7 @@ import sys
 from typing import TYPE_CHECKING, Protocol, cast
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 from ...agent_registry import load_goal_from_registry
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
@@ -170,7 +170,7 @@ class _StewardReportsBase:
         self, actor: dict[str, object], window: dict[str, object], turn: dict[str, object] | None,
     ) -> dict[str, str] | None:
         """Verify a failed report Turn that crashed locally before reaching any upstream model."""
-        from ...chat_store import _read_jsonl
+        from ...chat.store import _read_jsonl
 
         if not turn:
             return None
@@ -305,7 +305,7 @@ class _StewardReportsBase:
         the old window has no report to return, with no claim about model/tool
         effects and no authorization to retry the old Turn.
         """
-        from ...chat_store import _read_jsonl
+        from ...chat.store import _read_jsonl
         from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
         from ...control_plane.turn_driver.turn_journal_runtime import interpret_turn_journal_projection
         from .steward_turn import StewardTurnHost, report_turn
@@ -754,7 +754,7 @@ class StewardReports(_StewardReportsBase):
             ) != authorization_scope_id
         ):
             raise ValueError("the original report authorization changed before collection")
-        from ...chat_manager import manager_reporting_text
+        from ...chat.manager import manager_reporting_text
 
         reporting = self._read_reporting_rules(Path(self.managed._workspace(session)) / "REPORTING.md", manager_reporting_text)
         frozen = prepare_private_report(
@@ -771,6 +771,59 @@ def report_service(
     if actor.get("schema_version") == "loopx_managed_session_actor_v0":
         return ManagedSessionReports(controller), str(actor["session_id"])
     return StewardReports(controller), str(actor["goal_id"]).removeprefix("steward-agent-")
+
+
+def _guard_pending_blocker_digest_configuration(
+    *,
+    runtime_root: Path,
+    goal: Mapping[str, object],
+    window: Mapping[str, object],
+    current: Mapping[str, object],
+    proposed: Mapping[str, object] | None,
+) -> None:
+    """Allow pause or original-config restoration; reject edits that strand a pending intent."""
+    from ..periodic_report.goal_configuration import normalize_configuration
+    from ..periodic_report.machine_defaults import resolve_active_goal_periodic_report_subscription
+    from ..periodic_report.machine_store import read_periodic_report_machine_defaults
+
+    error_msg = (
+        "The pending blocker digest still requires delivery reconciliation. "
+        "Pause or restore its original configuration and let the pending delivery "
+        "reconcile before editing or clearing."
+    )
+    if proposed is None:
+        raise PendingStewardReportError(error_msg)
+    normalized = normalize_configuration(proposed)
+    expected_revision = window.get("subscription_revision")
+    active_candidate = {**normalized, "enabled": True}
+    raw_control_plane = goal.get("control_plane")
+    candidate_goal = {
+        **dict(goal),
+        "control_plane": {
+            **(dict(raw_control_plane) if isinstance(raw_control_plane, Mapping) else {}),
+            "periodic_report": active_candidate,
+        },
+    }
+    try:
+        resolved = resolve_active_goal_periodic_report_subscription(
+            candidate_goal,
+            read_periodic_report_machine_defaults(runtime_root),
+        )
+    except (TypeError, ValueError):
+        resolved = None
+    if resolved is not None and resolved.get("effective_revision") == expected_revision:
+        return
+    if normalized.get("enabled") is False and current:
+        try:
+            normalized_current = normalize_configuration(current)
+        except (TypeError, ValueError):
+            normalized_current = None
+        if normalized_current is not None and (
+            {k: v for k, v in normalized.items() if k != "enabled"}
+            == {k: v for k, v in normalized_current.items() if k != "enabled"}
+        ):
+            return
+    raise PendingStewardReportError(error_msg)
 
 
 @contextmanager
@@ -814,56 +867,71 @@ def session_report_configuration_guard(
         journal = as_optional_dict(read_cadence_journal(runtime_root=root, goal_id=goal_id))
         cancellation: tuple[dict[str, object], dict[str, object], dict[str, str]] | None = None
         report_target: _WindowGuardTargetProtocol = ManagedSessionReports(controller)
-        if journal and journal.get("publication") is None and not journal.get("retirement"):
+        if (
+            journal
+            and journal.get("publication") is None
+            and not journal.get("retirement")
+            and not journal.get("task_completion")
+            and not journal.get("blocker_digest_delivery")
+        ):
             window = as_dict(journal["window"])
-            profile_ref = as_mapping(window.get("profile_ref"))
-            folder = attempt_directory(root, window)
-            pre_dispatch_cancel = False
-            if profile_ref.get("profile_id") == "session_task":
-                from .session_calendar_tasks import SessionCalendarTasks
-
-                task_reports = SessionCalendarTasks(controller)
-                report_target = cast(_WindowGuardTargetProtocol, task_reports)
-                cancellable_reader: Callable[[dict[str, object], dict[str, object]], dict[str, str] | None] = task_reports._known_generation_failure
+            if journal.get("blocker_digest_intent") is not None:
+                _guard_pending_blocker_digest_configuration(
+                    runtime_root=root,
+                    goal=load_goal_from_registry(reg_path, goal_id) or {},
+                    window=window,
+                    current=current,
+                    proposed=proposed,
+                )
             else:
-                managed_reports = ManagedSessionReports(controller)
-                report_target = managed_reports
-                cancellable_reader = managed_reports._cancellable_failed_window
-            if folder.exists() and not report_target._published_window(window):
-                before = {k: v for k, v in current.items() if k != "enabled"}
-                after = {k: v for k, v in (proposed or {}).items() if k != "enabled"}
-                if before != after or not current and proposed is None:
-                    frozen_actor = report_target._frozen_actor(window)
-                    editorial_req = folder / "editorial-request.json"
-                    editorial_missing = not editorial_req.exists() and not editorial_req.is_symlink()
-                    if (
-                        frozen_actor is None
-                        and editorial_missing
-                        and proposed is None
-                        and profile_ref.get("profile_id") != "session_task"
-                    ):
-                        pre_actor = managed_reports._pre_dispatch_failed_actor(window)
-                        if pre_actor is not None:
-                            frozen_actor = pre_actor
-                            pre_dispatch_cancel = True
-                    failure = cancellable_reader(frozen_actor, window) if frozen_actor else None
-                    if (proposed is not None or not failure) and (current or proposed is not None):
-                        if profile_ref.get("profile_id") == "session_task":
-                            raise PendingStewardReportError("This calendar task is unfinished or its result is unconfirmed. Pause or restore its original plan; only a known failed independent validation can be cleared.")
-                        raise PendingStewardReportError("The original frozen report still requires verified delivery. Pause or restore the same plan; clear a known failed generation before changing its schedule or conversation.")
-                    if frozen_actor is not None and failure:
-                        cancellation = frozen_actor, window, failure
-            elif (
-                not folder.exists()
-                and proposed is None
-                and profile_ref.get("profile_id") != "session_task"
-                and not report_target._published_window(window)
-            ):
-                pre_actor = managed_reports._pre_dispatch_failed_actor(window)
-                failure = cancellable_reader(pre_actor, window) if pre_actor else None
-                if pre_actor is not None and failure:
-                    cancellation = pre_actor, window, failure
-                    pre_dispatch_cancel = True
+                profile_ref = as_mapping(window.get("profile_ref"))
+                folder = attempt_directory(root, window)
+                pre_dispatch_cancel = False
+                if profile_ref.get("profile_id") == "session_task":
+                    from .session_calendar_tasks import SessionCalendarTasks
+
+                    task_reports = SessionCalendarTasks(controller)
+                    report_target = cast(_WindowGuardTargetProtocol, task_reports)
+                    cancellable_reader: Callable[[dict[str, object], dict[str, object]], dict[str, str] | None] = task_reports._known_generation_failure
+                else:
+                    managed_reports = ManagedSessionReports(controller)
+                    report_target = managed_reports
+                    cancellable_reader = managed_reports._cancellable_failed_window
+                if folder.exists() and not report_target._published_window(window):
+                    before = {k: v for k, v in current.items() if k != "enabled"}
+                    after = {k: v for k, v in (proposed or {}).items() if k != "enabled"}
+                    if before != after or not current and proposed is None:
+                        frozen_actor = report_target._frozen_actor(window)
+                        editorial_req = folder / "editorial-request.json"
+                        editorial_missing = not editorial_req.exists() and not editorial_req.is_symlink()
+                        if (
+                            frozen_actor is None
+                            and editorial_missing
+                            and proposed is None
+                            and profile_ref.get("profile_id") != "session_task"
+                        ):
+                            pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                            if pre_actor is not None:
+                                frozen_actor = pre_actor
+                                pre_dispatch_cancel = True
+                        failure = cancellable_reader(frozen_actor, window) if frozen_actor else None
+                        if (proposed is not None or not failure) and (current or proposed is not None):
+                            if profile_ref.get("profile_id") == "session_task":
+                                raise PendingStewardReportError("This calendar task is unfinished or its result is unconfirmed. Pause or restore its original plan; only a known failed independent validation can be cleared.")
+                            raise PendingStewardReportError("The original frozen report still requires verified delivery. Pause or restore the same plan; clear a known failed generation before changing its schedule or conversation.")
+                        if frozen_actor is not None and failure:
+                            cancellation = frozen_actor, window, failure
+                elif (
+                    not folder.exists()
+                    and proposed is None
+                    and profile_ref.get("profile_id") != "session_task"
+                    and not report_target._published_window(window)
+                ):
+                    pre_actor = managed_reports._pre_dispatch_failed_actor(window)
+                    failure = cancellable_reader(pre_actor, window) if pre_actor else None
+                    if pre_actor is not None and failure:
+                        cancellation = pre_actor, window, failure
+                        pre_dispatch_cancel = True
 
         def after_verified_apply() -> None:
             assert cancellation is not None
@@ -983,7 +1051,7 @@ class ManagedSessionReports(_StewardReportsBase):
             }
             return {**source, "source_revision": _canonical_digest(source)}
 
-        from ...chat_manager import session_reporting_text
+        from ...chat.manager import session_reporting_text
 
         reporting = self._read_reporting_rules(Path(str(actor["workspace_path"])) / "REPORTING.md", session_reporting_text)
         with exclusive_file_lock(cadence_journal_path(root, actor_goal_id), operation="freeze_session_report_source"):

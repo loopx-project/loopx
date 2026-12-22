@@ -179,17 +179,15 @@ export function sortGoalTree(goals: LoopxGoal[]): LoopxGoal[] {
   return out;
 }
 
-/** Resolve the active Steward monitoring Goal, preferring the bound steward's declared Goal ID. */
+/** A missing or stopped bound Goal cannot authorize a different steward's monitors. */
 export function resolveStewardMonitorGoal(
   goals: LoopxGoal[],
-  preferredGoalId?: string | null,
+  boundGoalId?: string | null,
 ): LoopxGoal | null {
-  const active = goals.filter(goal => goal.activationState !== 'stopped');
-  if (preferredGoalId) {
-    const exact = active.find(goal => goal.goalId === preferredGoalId);
-    if (exact) return exact;
-  }
-  return active.find(goal => goal.goalId.startsWith('steward-agent-')) ?? null;
+  if (boundGoalId === null) return null;
+  const matching = goals.filter(goal => goal.activationState !== 'stopped'
+    && (boundGoalId === undefined ? goal.goalId.startsWith('steward-agent-') : goal.goalId === boundGoalId));
+  return matching.length === 1 ? matching[0] : null;
 }
 
 /** The goals whose attention rows wait on the person, not on an agent or the outside. */

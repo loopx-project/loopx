@@ -23,6 +23,9 @@ class RunIndexSnapshot:
     # Rows that are not text at all, so even their goal and kind are unknown.
     undecodable_count: int = 0
     source_revision: RunIndexSourceRevision | None = None
+    # One record per source row in universal-newline order, without overlays.
+    # Artifact presence is always observed separately.
+    rows_preserved: bool = False
 
 
 RunIndexObserver = Callable[[str, Path, RunIndexSourceRevision, RunIndexSnapshot], None]
@@ -62,6 +65,7 @@ def read_run_index_snapshot(
 
     with stream:
         revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
+        rows_preserved = revision is not None
         for encoded_line in stream:
             digest.update(encoded_line)
             try:
@@ -89,6 +93,11 @@ def read_run_index_snapshot(
                 continue
 
             key = index_identity(item)
+            # A bare CR can expose a nested object as a separate legacy row.
+            if rows_preserved and "\r" in line and (
+                not line.endswith("\r\n") or line.count("\r") > 1
+            ):
+                rows_preserved = False
             # These are observations, never persisted index authority.
             item.pop("json_exists", None)
             item.pop("markdown_exists", None)
@@ -106,4 +115,5 @@ def read_run_index_snapshot(
         invalid_count=invalid_count,
         undecodable_count=undecodable_count,
         source_revision=revision,
+        rows_preserved=rows_preserved and revision is not None and len(records) == raw_count,
     )

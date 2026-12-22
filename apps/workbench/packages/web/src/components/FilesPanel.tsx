@@ -28,6 +28,8 @@ export interface FilesTarget {
   file?: TextFile;
   /** A folder to stand the tree in, as when an answer's link names a directory. */
   folder?: string;
+  /** Read-only Steward file opened via `/api/personal/text` without a thread directory tree. */
+  personal?: true;
   /** A new number each time something is opened, so opening the same file again scrolls to it again. */
   seq: number;
 }
@@ -36,6 +38,8 @@ interface Props {
   api: Api;
   threadId: string;
   target: FilesTarget;
+  /** Read-only single-file mode backed by `/api/personal/text` and `/api/personal/files`. */
+  personal?: boolean;
   /** A phone: one full-screen page that switches between the file and its folder. */
   phone: boolean;
   /** The thread's writing stage, for the line under the article's title. */
@@ -106,7 +110,7 @@ const loadHighlighter = () => (highlighter ??= import('../highlight'));
  * and highlighting, and the folder tree beside it. On a computer it sits to the right of the
  * conversation; on a phone it is a page of its own, with the tree one step back from the file.
  */
-export function FilesPanel({ api, threadId, target, phone, revision, writingStage = null, writingHabits = null, noted = null, onOpenPreview, onClose }: Props) {
+export function FilesPanel({ api, threadId, target, personal = false, phone, revision, writingStage = null, writingHabits = null, noted = null, onOpenPreview, onClose }: Props) {
   const [root, setRoot] = useState<string | null>(target.file?.root ?? null);
   const [dirs, setDirs] = useState<Map<string, FolderListing | 'loading' | 'error'>>(new Map());
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -191,8 +195,9 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
 
   // The thread's folder first: the tree starts there, and it is where paths are counted from.
   useEffect(() => {
+    if (personal) return;
     void loadDir(null);
-  }, [loadDir]);
+  }, [loadDir, personal]);
 
   const releasePicture = () => {
     if (picture.current?.startsWith('blob:')) URL.revokeObjectURL(picture.current);
@@ -211,13 +216,14 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       setPhoneFolder(null);
       setShown({ state: 'loading', path });
       try {
-        const file = preloaded ?? (await api.threadText(threadId, path));
+        const file = preloaded ?? (personal ? await api.personalText(path) : await api.threadText(threadId, path));
         if (generation !== fileGeneration.current) return;
         setRoot((r) => r ?? file.root);
         releasePicture();
         if (IMAGE_FILE.test(file.path)) {
           try {
-            const url = await pictureUrl(await api.threadFile(threadId, file.path));
+            const blob = personal ? await api.personalFile(file.path) : await api.threadFile(threadId, file.path);
+            const url = await pictureUrl(blob);
             if (generation !== fileGeneration.current) {
               if (url.startsWith('blob:')) URL.revokeObjectURL(url);
               return;
@@ -231,7 +237,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         }
         // A video is streamed from a signed link, so seeking works and the whole file is never
         // pulled into memory. The player fetches only what it needs.
-        if (VIDEO_FILE.test(file.path)) {
+        if (!personal && VIDEO_FILE.test(file.path)) {
           try {
             const link = await api.downloadLink(threadId, file.path, false);
             if (generation !== fileGeneration.current) return;
@@ -242,7 +248,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
           }
         }
         // A report the browser reads in its own viewer, streamed the same way.
-        if (PDF_FILE.test(file.path)) {
+        if (!personal && PDF_FILE.test(file.path)) {
           try {
             const link = await api.downloadLink(threadId, file.path, false);
             if (generation !== fileGeneration.current) return;
@@ -260,13 +266,13 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         if (!localStorage.getItem(WIDTH_KEY)) setWidth(clampWidth(asArticle ? Math.max(640, Math.round(window.innerWidth * 0.55)) : Math.round(window.innerWidth * 0.45)));
         if (asArticle) setTreeOpen(localStorage.getItem(TREE_KEY) === '1');
         // Words left unsaved here before, kept on this device: back in the editor, as they were.
-        const draft = file.editable ? readBodyDraft(localStorage, threadId, file.path) : null;
+        const draft = !personal && file.editable ? readBodyDraft(localStorage, threadId, file.path) : null;
         if (draft) setEditing({ text: draft.text, baseHash: draft.baseHash, saving: false, conflict: draft.baseHash === file.hash ? null : file.hash ?? null, error: null });
       } catch {
         if (generation === fileGeneration.current) setShown({ state: 'error', path, message: t('files.notFound') });
       }
     },
-    [api, threadId, writingHabits],
+    [api, personal, threadId, writingHabits],
   );
 
   // Each time something is opened from outside: a file, a folder, or the thread's folder alone.
@@ -280,7 +286,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
   // The tree opens down to the file on show.
   const filePath = shown && shown.state !== 'loading' && shown.state !== 'error' ? shown.file.path : null;
   useEffect(() => {
-    if (!root || !filePath) return;
+    if (personal || !root || !filePath) return;
     const folders = foldersTo(root, filePath);
     if (folders.length === 0 || folders[0] !== root) return;
     setExpanded((s) => new Set([...s, ...folders]));
@@ -291,7 +297,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
   // The filter looks through the root the tree stands on, not just what it has opened.
   useEffect(() => {
     const q = query.trim();
-    if (!q) return setFound(null);
+    if (personal || !q) return setFound(null);
     let alive = true;
     const timer = setTimeout(() => {
       api
@@ -400,7 +406,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
   }, []);
 
   const textFile = shown?.state === 'text' ? shown.file : null;
-  const canEdit = !!textFile?.editable && typeof textFile.hash === 'string' && textFile.text !== null;
+  const canEdit = !personal && !!textFile?.editable && typeof textFile.hash === 'string' && textFile.text !== null;
   const dirty = !!editing && !!textFile && (editing.text !== textFile.text || editing.baseHash !== textFile.hash);
   // Notes carry the path the agent can find the file by: relative to the thread's folder.
   const noteFile = textFile && root && textFile.path.startsWith(`${root}/`) ? textFile.path.slice(root.length + 1) : textFile?.path;
@@ -533,7 +539,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     ? t('writing.articleMeta', bodyArticle && writingStage ? stageLabel(writingStage) : null, countWords(shown.file.text ?? '').toLocaleString())
     : null;
   const svg = shown?.state === 'picture' && /\.svg$/i.test(shown.file.path);
-  const htmlFile = shown?.state === 'text' && shown.file.text !== null && HTML_FILE.test(shown.file.path);
+  const htmlFile = !personal && shown?.state === 'text' && shown.file.text !== null && HTML_FILE.test(shown.file.path);
   const [inlinePreviewUrl, setInlinePreviewUrl] = useState<string | null>(null);
   const [inlinePreviewOn, setInlinePreviewOn] = useState(false);
 
@@ -583,6 +589,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     },
     img: ({ src, alt }) => {
       if (src && /^https?:/i.test(src)) return <img src={src} alt={alt ?? ''} loading="lazy" />;
+      if (personal) return null;
       const path = relativePicture(filePath ?? '', src);
       return path ? <FilePicture api={api} threadId={threadId} path={path} alt={alt ?? ''} onOpen={() => void openFile(path)} /> : null;
     },
@@ -592,7 +599,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       if (props && /\blanguage-mermaid\b/.test(props.className ?? '')) return <MermaidDiagram code={String(props.children ?? '').replace(/\n$/, '')} />;
       return <pre>{children}</pre>;
     },
-  }), [api, threadId, openFile, filePath, article, articleTitle]);
+  }), [api, personal, threadId, openFile, filePath, article, articleTitle]);
 
   const filter = (
     <label className="files-filter">
@@ -777,7 +784,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         <div className="files-empty">
           <IconFile size={30} />
           <span>{t('files.binary', sizeLabel(shown.file.size))}</span>
-          <DownloadButton api={api} threadId={threadId} path={shown.file.path} label={t('files.download')} />
+          {!personal && <DownloadButton api={api} threadId={threadId} path={shown.file.path} label={t('files.download')} />}
         </div>
       )}
       {shown?.state === 'text' && shown.file.text !== null && markdown && !source && (
@@ -855,7 +862,7 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
       <button type="button" className={phone ? 'pop-item' : 'icon-btn'} role={phone ? 'menuitem' : undefined} aria-label={t('files.copyPath')} title={copied ? t('common.copied') : t('files.copyPath')} onClick={() => void copyPath()}>
         <IconCopy size={16} />{phone && (copied ? t('common.copied') : t('files.copyPath'))}
       </button>
-      <DownloadButton api={api} threadId={threadId} path={filePath} label={t('files.download')} icon={!phone} menu={phone} />
+      {!personal && <DownloadButton api={api} threadId={threadId} path={filePath} label={t('files.download')} icon={!phone} menu={phone} />}
     </>
   );
   const fileActions = filePath && (editActions || <>{savedState}{readWrite}{previewSourceToggle}{secondaryActions}</>);
@@ -897,9 +904,11 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
               {closeMenu => <>
                 <div className="files-menu-path">{filePath}</div>
                 <div className="files-menu-actions">{secondaryActions}</div>
-                <button type="button" role="menuitem" className="pop-item" onClick={() => { closeMenu(); showFolder(filePath && root && filePath.startsWith(`${root}/`) ? parentDir(filePath) : (root ?? '')); }}>
-                  <IconFolder size={17} />{t('files.browse')}
-                </button>
+                {!personal && (
+                  <button type="button" role="menuitem" className="pop-item" onClick={() => { closeMenu(); showFolder(filePath && root && filePath.startsWith(`${root}/`) ? parentDir(filePath) : (root ?? '')); }}>
+                    <IconFolder size={17} />{t('files.browse')}
+                  </button>
+                )}
               </>}
             </Popover>
           </>)}
@@ -927,8 +936,8 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
     );
   }
 
-  const treeOnly = shown === null && !editing;
-  const showTree = treeOpen || treeOnly;
+  const treeOnly = !personal && shown === null && !editing;
+  const showTree = !personal && (treeOpen || treeOnly);
 
   return (
     <aside className={`files-panel${article ? ' article' : ''}`} style={{ width }} aria-label={t('files.files')}>
@@ -937,6 +946,14 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         <nav className="files-crumbs" aria-label={t('files.path')}>
           {visibleCrumbs.map((entry, i) => {
             if ('hidden' in entry) {
+              if (personal) {
+                return (
+                  <span key="hidden" className="files-crumb files-crumb-more">
+                    <IconChevron size={12} />
+                    <span className="files-crumb-ellipsis" title={entry.hidden.map((h) => h.name).join(' / ')}>…</span>
+                  </span>
+                );
+              }
               return (
                 <span key="hidden" className="files-crumb files-crumb-more">
                   <IconChevron size={12} />
@@ -982,6 +999,10 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
                   <span className="files-crumb-current" title={entry.path}>
                     {entry.name}
                   </span>
+                ) : personal ? (
+                  <span className="files-crumb-current" title={entry.path}>
+                    {entry.name}
+                  </span>
                 ) : (
                   <button type="button" title={entry.path} onClick={() => showFolder(entry.path)}>
                     {entry.name}
@@ -993,21 +1014,23 @@ export function FilesPanel({ api, threadId, target, phone, revision, writingStag
         </nav>
         <div className="files-actions">
           {fileActions}
-          <button
-            type="button"
-            className={`icon-btn${showTree ? ' on' : ''}`}
-            aria-pressed={showTree}
-            disabled={treeOnly}
-            aria-label={t('files.tree')}
-            title={t('files.tree')}
-            onClick={() => {
-              if (treeOnly) return;
-              setTreeOpen(!treeOpen);
-              remember(TREE_KEY, !treeOpen);
-            }}
-          >
-            <IconSidebar size={16} />
-          </button>
+          {!personal && (
+            <button
+              type="button"
+              className={`icon-btn${showTree ? ' on' : ''}`}
+              aria-pressed={showTree}
+              disabled={treeOnly}
+              aria-label={t('files.tree')}
+              title={t('files.tree')}
+              onClick={() => {
+                if (treeOnly) return;
+                setTreeOpen(!treeOpen);
+                remember(TREE_KEY, !treeOpen);
+              }}
+            >
+              <IconSidebar size={16} />
+            </button>
+          )}
           <button type="button" className="icon-btn" aria-label={t('files.close')} title={t('common.close')} onClick={onClose}>
             <IconClose size={16} />
           </button>

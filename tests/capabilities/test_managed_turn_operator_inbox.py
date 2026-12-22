@@ -272,7 +272,7 @@ def test_earlier_receiver_proposals_are_private_even_without_new_mail(steward, t
 
 def _owner_request(root, registry, actor, channel):
     from loopx.capabilities import manager_context
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     owner = ChatSessionStore(root / "source")
     options = {}
@@ -415,7 +415,7 @@ def test_deliberate_observation_wait_can_defer_without_changing_the_todo(steward
     from loopx.capabilities.manager_context.tracking import query
 
     service, session, actor, todo, _, _ = managed_fixture(
-        steward, tmp_path, monkeypatch, validator=False,
+        steward, tmp_path, monkeypatch, validator=False, read_only=True,
         candidate={"result_kind": "wait", "classification": "observation",
                    "summary": "The source is not yet available.", "next_action": "Await the corrected input."},
     )

@@ -580,8 +580,19 @@ function buildSpendRecord(
       "preview.replan_obligation_id",
     );
     if (todoId) record.todo_id = todoId;
-    if (replanId) record.replan_obligation_id = replanId;
     const identity = jsonObject(request.preview.settlement_identity);
+    if (replanId) {
+      record.replan_obligation_id = replanId;
+      // The native settlement command has no explicit provider ref. Retain
+      // the same derived debit locator as the Turn driver for confirmation.
+      if (!effectRef && identity?.binding_kind === "autonomous_replan" &&
+          identity.goal_id === request.goal_id && identity.agent_id === request.resolved_agent_id &&
+          identity.replan_obligation_id === replanId && identity.turn_instance_id === turnInstanceId &&
+          typeof identity.effect_id === "string" && request.effect_id === `${identity.effect_id}#quota_spend`) {
+        record.effect_ref = request.effect_id;
+        quotaEvent.effect_ref = request.effect_id;
+      }
+    }
     const workLaneId = optionalString(
       request.preview.work_lane_obligation_id ?? identity?.work_lane_obligation_id,
       "preview.work_lane_obligation_id",

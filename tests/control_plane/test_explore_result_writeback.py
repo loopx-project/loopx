@@ -1,4 +1,8 @@
-from canonical_authority_fixture import assert_todo_read_unchanged, read_fixture_todos
+from canonical_authority_fixture import (
+    assert_todo_read_unchanged,
+    managed_module_sqlite_runtime,
+    read_fixture_todos,
+)
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 import io
@@ -30,6 +34,13 @@ from loopx.capabilities.explore.result_log import (
 )
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "explore-result-writeback"):
+        yield
+    close_stale_cleanup_sweeps()
 
 
 def _invoke_loopx_cli(
@@ -380,7 +391,7 @@ def test_real_cli_inline_validation_precedes_primary_commit(tmp_path, case):
 def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_retry(
     tmp_path, terminal, interrupted, source_mode, provider, monkeypatch, capsys, request,
 ):
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import (
         build_todo_runtime_shadow_projection,
     )
@@ -395,9 +406,6 @@ def test_real_cli_normal_writeback_persists_attachment_and_rejects_conflicting_r
     )
     _run_cli = _invoke_loopx_cli
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-        request.addfinalizer(_teardown_sqlite_runtime)
     project, runtime, path = _write_fixture(tmp_path)
     config = json.loads(path.read_text())
     config["goals"][0]["explore_graph"] = {"enabled": True}
@@ -924,7 +932,7 @@ def test_hard_lease_is_required_for_new_delivery_but_not_successful_readback(
 def test_real_cli_open_capture_release_order_and_readback_replay(
     tmp_path, monkeypatch, request, provider,
 ):
-    from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+    from canonical_authority_fixture import initialize_canonical_authority
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.work_items.task_lease import acquire_task_lease
@@ -932,9 +940,6 @@ def test_real_cli_open_capture_release_order_and_readback_replay(
         _write_fixture, GOAL_ID, AGENT_ID, TODO_ID, TURN_ID,
     )
     _run_cli = _invoke_loopx_cli
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
-        request.addfinalizer(_teardown_sqlite_runtime)
 
     project, runtime, path = _write_fixture(tmp_path)
     config = json.loads(path.read_text())

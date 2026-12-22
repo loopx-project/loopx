@@ -3,12 +3,12 @@ import { attachedReferences, recoverNoteReferences, replaceAutomaticReference, s
 import { parseReferenceDraft } from '../reference-drafts';
 import { ReferenceChips, ReferencePicker, type ReferenceSource } from './ContextReferences';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ClipboardEvent, type DragEvent, type KeyboardEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
-import { flushSync } from 'react-dom';
+import { createPortal, flushSync } from 'react-dom';
 import { ApiError, MAX_QUEUED, type AgentMention, type ModelQueue, type OutgoingImage, type QueuedMessage, type SlashCommand } from '../api';
 import { commandDraft, searchCommands, slashQuery, type HubAction, type MenuRow } from '../commands';
 import { useIsNarrow, useIsTouch } from '../hooks';
-import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type DraftSendIdentity, type Sending } from '../drafts';
-import { isOptimisticThreadId } from '../optimistic';
+import { DRAFTS_KEY, hasDraftContent, readDrafts, SendCancelled, storedDraftKeys, writeDraft, type DraftSendIdentity, type Sending, type StoredDraft } from '../drafts';
+import { isOptimisticThreadId, UnconfirmedTurnError } from '../optimistic';
 import { sizeLabel } from '../files';
 import { mentionAt } from '../mentions';
 import { MAX_IMAGES, prepareImage, restoreImage, type PreparedImage } from '../images';
@@ -19,8 +19,10 @@ import { ComposerMenu, goalMenuActions, type GoalAction, type GoalCapability, ty
 import { GoalCard } from './GoalCard';
 import { Lightbox } from './Lightbox';
 import { NoteImageThumb, type NoteImageLoaders } from './NoteImageThumb';
+import { DialogSurface } from './Dialog';
 import { VideoPreview } from './VideoPreview';
 import { isPlayable, isSupportedVideo, MAX_UPLOADS, MAX_VIDEOS, prepareFile, prepareVideo, type PreparedVideo } from '../videos';
+import { SplitSendButton, useTurnSendMode } from './SplitSendButton';
 import {
   IconArchive,
   IconAgents,
@@ -70,6 +72,8 @@ interface Draft {
   videos?: PreparedVideo[];
   /** The message is on its way out. See `StoredDraft.sending`. */
   sending?: Sending;
+  /** A lost reply leaves a separate recovery copy, including live attachments until reload. */
+  unconfirmed?: UnconfirmedDraft[];
   /** A newly prepared handover should put the cursor in its input. */
   focus?: boolean;
 }
@@ -110,9 +114,32 @@ const noteId = () => `note-${Date.now()}-${++noteSeq}`;
  */
 const drafts = new Map<string, Draft>();
 const draftListeners = new Set<() => void>();
-/** Live presence reported by mounted composers so the list updates before the storage debounce. */
-const liveDrafts = new Map<symbol, { key: string; present: boolean }>();
+interface DraftBox {
+  current: Draft;
+  preparing: number;
+  update: (change: Partial<Draft>, durable?: boolean) => void;
+  focus: () => void;
+}
+// Pending edits outlive the originating box. Two rows in one draft can be edited independently.
+const pendingEdits = new Set<{ key: string }>();
+// A waiting row can be edited from a fresh box before this send settles.
+const queueSends = new Map<string, { sent: Draft; hasFollowUp?: boolean }>();
+/** Mounted composers own their live content before the storage debounce. */
+const liveDrafts = new Map<symbol, {
+  key: string;
+  present: boolean;
+  active: () => DraftBox | undefined;
+}>();
 let cachedDraftKeys: ReadonlySet<string> | null = null;
+
+// The same draft may have reopened in a new Composer while the request was in flight.
+function liveDraft(key: string): DraftBox | undefined {
+  for (const box of liveDrafts.values()) {
+    if (box.key !== key) continue;
+    const active = box.active();
+    if (active) return active;
+  }
+}
 
 const storage = (): Storage | null => {
   try {
@@ -122,6 +149,10 @@ const storage = (): Storage | null => {
   }
 };
 
+function hasDraft(draft: Draft): boolean {
+  return !!draft.unconfirmed?.length || hasDraftContent(draft);
+}
+
 function computeDraftKeys(): ReadonlySet<string> {
   const keys = new Set<string>();
   const store = storage();
@@ -129,7 +160,7 @@ function computeDraftKeys(): ReadonlySet<string> {
     for (const key of storedDraftKeys(store)) keys.add(key);
   }
   for (const [key, draft] of drafts) {
-    if (hasDraftContent(draft)) keys.add(key);
+    if (hasDraft(draft)) keys.add(key);
   }
   const liveByKey = new Map<string, boolean>();
   for (const { key, present } of liveDrafts.values()) {
@@ -148,10 +179,15 @@ function setsEqual(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return true;
 }
 
+function subscribeDrafts(listener: () => void) {
+  draftListeners.add(listener);
+  return () => { draftListeners.delete(listener); };
+}
+
 function notifyDraftKeys(): void {
   const next = computeDraftKeys();
-  if (cachedDraftKeys && setsEqual(cachedDraftKeys, next)) return;
-  cachedDraftKeys = next;
+  // A send can settle without changing the set of non-empty drafts.
+  if (!cachedDraftKeys || !setsEqual(cachedDraftKeys, next)) cachedDraftKeys = next;
   for (const listener of draftListeners) listener();
 }
 
@@ -164,7 +200,7 @@ function getDraftKeysSnapshot(): ReadonlySet<string> {
 export function useDraftKeys(): ReadonlySet<string> {
   return useSyncExternalStore(
     (listener) => {
-      draftListeners.add(listener);
+      const unsubscribe = subscribeDrafts(listener);
       const onStorage = (event: StorageEvent) => {
         if (event.key === null || event.key === DRAFTS_KEY) notifyDraftKeys();
       };
@@ -172,7 +208,7 @@ export function useDraftKeys(): ReadonlySet<string> {
         window.addEventListener('storage', onStorage);
       }
       return () => {
-        draftListeners.delete(listener);
+        unsubscribe();
         if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
           window.removeEventListener('storage', onStorage);
         }
@@ -183,21 +219,58 @@ export function useDraftKeys(): ReadonlySet<string> {
   );
 }
 
+function fromStored(stored: Pick<StoredDraft, 'text' | 'notes' | 'references' | 'mentions'>): Draft {
+  const recovered = recoverNoteReferences(stored.notes, stored.references ?? []);
+  return { text: stored.text, references: recovered.references, mentions: stored.mentions ?? [], notes: recovered.notes.map(n => ({ ...n, id: noteId() })), images: [] };
+}
+
+type UnconfirmedDraft = Draft & { sending: Sending };
+
+function recoveryText(copy: UnconfirmedDraft) {
+  return copy.sending.text || copy.images[0]?.name || copy.videos?.[0]?.name;
+}
+
+function releaseAttachments(draft: Draft) {
+  draft.images.forEach(img => URL.revokeObjectURL(img.previewUrl));
+  draft.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
+}
+
+function prependDraft(sent: Draft, current: Draft): Draft {
+  return {
+    ...prependMessage(sent, current),
+    mentions: [...(sent.mentions ?? []), ...(current.mentions ?? [])],
+    images: [...sent.images, ...current.images],
+    videos: [...(sent.videos ?? []), ...(current.videos ?? [])],
+  };
+}
+
 function loadDraft(key: string): Draft | undefined {
   const inMemory = drafts.get(key);
-  if (inMemory) return inMemory;
+  if (inMemory || queueSends.has(key)) return inMemory;
   const store = storage();
   const stored = store ? readDrafts(store)[key] : undefined;
   if (!stored) return undefined;
-  const recovered = recoverNoteReferences(stored.notes, stored.references ?? []);
-  return { text: stored.text, references: recovered.references, mentions: stored.mentions, notes: recovered.notes.map(n => ({ ...n, id: noteId() })), images: [], sending: stored.sending };
+  // Attachment-only copies no longer have recoverable content after a reload.
+  const unconfirmed = stored.unconfirmed?.filter(hasDraftContent).map(copy => ({ ...fromStored(copy), sending: copy.sending })) ?? [];
+  if (stored.sending && stored.followUp) {
+    if (hasDraftContent(stored)) unconfirmed.push({ ...fromStored(stored), sending: stored.sending });
+    return { ...fromStored(stored.followUp), unconfirmed };
+  }
+  return { ...fromStored(stored), sending: stored.sending, unconfirmed };
 }
 
 function keepDraft(key: string, draft: Draft | null): void {
-  if (hasDraftContent(draft) && draft) drafts.set(key, draft);
+  const pending = queueSends.get(key);
+  const current = draft && hasDraft(draft) ? draft : undefined;
+  if (current) drafts.set(key, current);
   else drafts.delete(key);
   const store = storage();
-  if (store) writeDraft(store, key, draft);
+  if (store && pending) {
+    // Clearing a follow-up must not put the earlier send back in the box on reload.
+    if (current) pending.hasFollowUp = true;
+    const followUp = pending.hasFollowUp ? draft ?? { text: '', notes: [] } : undefined;
+    writeDraft(store, key, { ...pending.sent, followUp, unconfirmed: current?.unconfirmed });
+  } else if (store) writeDraft(store, key, draft);
   notifyDraftKeys();
 }
 
@@ -205,6 +278,14 @@ function keepDraft(key: string, draft: Draft | null): void {
 function messageDraft(text: string): Pick<Draft, 'text' | 'notes' | 'references'> {
   const draft = parseReferenceDraft(text);
   return { ...draft, notes: draft.notes.map(note => ({ ...note, id: noteId() })) };
+}
+
+function prependMessage(restored: Pick<Draft, 'text' | 'notes' | 'references'>, current: Draft) {
+  return {
+    references: mergeReferences(restored.references ?? [], current.references ?? []),
+    notes: [...restored.notes, ...current.notes],
+    text: [restored.text, current.text].filter(s => s.trim()).join('\n\n'),
+  };
 }
 
 /** Seeds a newly created thread before the composer opens it, including an immediate durable copy. */
@@ -235,7 +316,11 @@ interface Props {
   /** Reusing a new-thread key for a different source invalidates old clipboard and picker work. */
   draftGeneration?: number;
   running: boolean;
+  /** Identity of a running turn eligible for non-interrupting guidance. */
+  steeringTurn?: string;
   disabled?: boolean;
+  /** An accepted draft may only retry its acknowledgement. */
+  inputLocked?: boolean;
   /** Disables submission without blocking typing (e.g. while draft model preferences are loading). */
   sendDisabled?: boolean;
   /** Allows sending with an empty text box (e.g. handoff continuation without an extra note). */
@@ -264,7 +349,7 @@ interface Props {
   /** The mark of the agent behind a choice, for the @ list. */
   mentionIcon?: (mention: AgentMention) => string | undefined;
   /** Report the created thread's scoped draft key before uploads, or null on rollback. */
-  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[], identity?: DraftSendIdentity) => Promise<void> | void;
+  onSend: (text: string, images: PreparedImage[], mentions?: AgentMention[], videos?: PreparedVideo[], onCreated?: (draftKey: string | null) => void, references?: string[], identity?: DraftSendIdentity, mode?: 'send' | 'queue' | 'steer') => Promise<void> | void;
   /** When the receiver supports idempotent sends, correlate local drafts with its receipts. */
   delivery?: { scope: string | null; receipts: readonly DraftSendIdentity[] };
   onStop: () => void;
@@ -357,6 +442,13 @@ const sameSending = (a?: Sending | null, b?: Sending | null): boolean =>
 const matchesSendingText = (text: string, sending: Sending): boolean =>
   sending.delivery ? text === sending.text : sameReferencedMessage(text, sending.text);
 
+// A changed message no longer matches a recovery copy, including an edit made off screen.
+function changedDraft(current: Draft, change: Partial<Draft>): Draft {
+  const next = { ...current, ...change };
+  if (next.sending && !matchesSendingText(asMessage(next.text, next.notes, next.references), next.sending)) delete next.sending;
+  return next;
+}
+
 const isOptimisticDraftKey = (key: string | undefined): boolean =>
   Boolean(key && (isOptimisticThreadId(key) || (key.startsWith('host:') && isOptimisticThreadId(key.slice(key.indexOf(':', 5) + 1)))));
 
@@ -366,7 +458,9 @@ export function Composer({
   draftKey,
   draftGeneration = 0,
   running,
+  steeringTurn,
   disabled,
+  inputLocked,
   sendDisabled,
   allowEmptySend = false,
   sendLabel,
@@ -455,6 +549,8 @@ export function Composer({
   }, [queuedProp]);
   const [videoPreview, setVideoPreview] = useState<PreparedVideo | null>(null);
   const [preparing, setPreparing] = useState(0);
+  const preparingRef = useRef(preparing);
+  preparingRef.current = preparing;
   const [dragOver, setDragOver] = useState(false);
   const [active, setActive] = useState(0);
   const [dismissed, setDismissed] = useState(false);
@@ -479,29 +575,32 @@ export function Composer({
   const scope = JSON.stringify([draftKey, draftGeneration]);
   const scopeRef = useRef(scope); scopeRef.current = scope;
   const loadedScope = useRef(scope);
+  const [unconfirmed, setUnconfirmed] = useState<UnconfirmedDraft[]>();
+  const [inspecting, setInspecting] = useState<UnconfirmedDraft>();
   const inFlight = useRef<Sending | null>(null);
-  const unsettled = inFlight.current !== null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
+  const unsettled = inFlight.current != null && matchesSendingText(asMessage(text, notes, references), inFlight.current);
   const draftRef = useRef<Draft>({ text, notes, references, images, videos });
   // A navigation renders before its layout cleanup. Keep the departing draft, not the arriving key's stale state.
-  if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, ...(unsettled ? { sending: inFlight.current! } : {}) };
-  const sendingRef = useRef<{ key: string | undefined; origin: string | undefined; scope: string; mark: Sending } | null>(null);
+  if (loadedScope.current === scope) draftRef.current = { text, notes, references, images, videos, mentions, unconfirmed, ...(unsettled ? { sending: inFlight.current! } : {}) };
+  const sendingRef = useRef<{ key: string | undefined; origin: string | undefined; scope: string; sent: Draft } | null>(null);
   const previousDraftKey = useRef<string | undefined>(draftKey);
   const keyRef = useRef(draftKey);
   keyRef.current = draftKey;
+  const canSave = (key: string) => sendingRef.current?.key !== key || queueSends.has(key);
   const updateDraft = (change: Partial<Draft>, durable = true) => {
-    const next = { ...draftRef.current, ...change };
-    if (next.sending && !matchesSendingText(asMessage(next.text, next.notes, next.references), next.sending)) {
-      if (next.sending.delivery && inFlight.current === next.sending) inFlight.current = null;
-      delete next.sending;
-    }
+    const current = draftRef.current;
+    const next = changedDraft(current, change);
+    if (change.sending) inFlight.current = next.sending ?? null;
+    else if (!next.sending && current.sending?.delivery && inFlight.current === current.sending) inFlight.current = null;
     draftRef.current = next;
+    if ('unconfirmed' in change) setUnconfirmed(next.unconfirmed);
     if (change.text !== undefined) setText(change.text);
     if (change.references !== undefined) setReferences(change.references);
     if (change.notes !== undefined) setNotes(change.notes);
     if (change.mentions !== undefined) setMentions(change.mentions);
     if (change.images !== undefined) setImages(change.images);
     if (change.videos !== undefined) setVideos(change.videos);
-    if (keyRef.current !== undefined && sendingRef.current?.key !== keyRef.current) {
+    if (keyRef.current !== undefined && canSave(keyRef.current)) {
       if (durable) keepDraft(keyRef.current, next);
       else drafts.set(keyRef.current, next);
     }
@@ -640,9 +739,7 @@ export function Composer({
   };
   const restoreMessage = (value: string) => {
     referencePaste.invalidate();
-    const restored = messageDraft(value);
-    const current = draftRef.current;
-    updateDraft({ references: mergeReferences(restored.references ?? [], current.references ?? []), notes: [...restored.notes, ...current.notes], text: [restored.text, current.text].filter(s => s.trim()).join('\n\n') });
+    updateDraft(prependMessage(messageDraft(value), draftRef.current));
   };
   const taskRefs = useRef<Array<HTMLTextAreaElement | null>>([]);
   const mentionListRef = useRef<HTMLDivElement>(null);
@@ -724,6 +821,8 @@ export function Composer({
     loadedScope.current = scope;
     draftRef.current = next;
     inFlight.current = next.sending ?? null;
+    setUnconfirmed(next.unconfirmed);
+    setInspecting(undefined);
     setText(next.text);
     setReferences(next.references ?? []);
     setMentions(next.mentions ?? []);
@@ -753,14 +852,15 @@ export function Composer({
       loadedScope.current = scope;
     } else {
       const saved = loadDraft(draftKey);
-      showDraft(activeSend && draftKey === activeSend.key && sameSending(saved?.sending, activeSend.mark) ? undefined : saved);
+      showDraft(activeSend && draftKey === activeSend.key && sameSending(saved?.sending, activeSend.sent.sending) ? undefined : saved);
     }
     return () => {
       const draft = draftRef.current;
       // A same-key navigation already replaced the automatic source in memory and storage.
       if (keyRef.current === draftKey && scopeRef.current !== scope) return;
       // Keep the durable `sending` marker intact until the in-flight request settles.
-      if (sendingRef.current?.key === draftKey || isOptimisticDraftKey(draftKey)) return;
+      if (!canSave(draftKey)) return;
+      if (isOptimisticDraftKey(draftKey)) return;
       // A creation receipt or send completion may already have moved/cleared this marked draft.
       // A late layout cleanup must not resurrect it or replace a newer draft.
       if (draft.sending && !sameSending(loadDraft(draftKey)?.sending, draft.sending)) return;
@@ -800,18 +900,16 @@ export function Composer({
 
   // Written down shortly after typing pauses, so a reload keeps it. The timer reads the box as it
   // is when it fires, so a switch to another thread in between saves under the right one.
+  const flush = () => {
+    if (keyRef.current !== undefined && canSave(keyRef.current)) keepDraft(keyRef.current, draftRef.current);
+  };
   useEffect(() => {
     if (draftKey === undefined) return;
-    const timer = setTimeout(() => {
-      if (keyRef.current !== undefined && sendingRef.current?.key !== keyRef.current) keepDraft(keyRef.current, draftRef.current);
-    }, SAVE_DELAY_MS);
+    const timer = setTimeout(flush, SAVE_DELAY_MS);
     return () => clearTimeout(timer);
   }, [draftKey, text, notes, references, mentions]);
   useEffect(() => {
     if (draftKey === undefined) return;
-    const flush = () => {
-      if (keyRef.current !== undefined && sendingRef.current?.key !== keyRef.current) keepDraft(keyRef.current, draftRef.current);
-    };
     const flushWhenHidden = () => {
       if (document.visibilityState === 'hidden') flush();
     };
@@ -824,6 +922,19 @@ export function Composer({
       document.removeEventListener('visibilitychange', flushWhenHidden);
     };
   }, [draftKey]);
+  // A queue row or a later turn with identical text could belong to another send.
+  // Only an operation receipt can retire a detached recovery copy automatically.
+  useEffect(() => {
+    const pending = draftRef.current.unconfirmed;
+    if (!pending?.length || !delivery?.receipts.length) return;
+    const remaining = pending.filter(copy => {
+      const identity = copy.sending.delivery;
+      if (!identity || !delivery.receipts.some(receipt => receipt.scope === identity.scope && receipt.id === identity.id)) return true;
+      releaseAttachments(copy);
+      return false;
+    });
+    if (remaining.length !== pending.length) updateDraft({ unconfirmed: remaining });
+  }, [unconfirmed, delivery?.receipts]);
   // A receipt resolves the original operation even after a reload. Ordinary sends
   // still recover from the user's next message in the thread.
   useEffect(() => {
@@ -842,13 +953,23 @@ export function Composer({
     setNotes([]);
     setReferences([]);
     setMentions([]);
-    if (draftKey !== undefined) keepDraft(draftKey, null);
+    if (draftKey !== undefined) keepDraft(draftKey, draftRef.current.unconfirmed?.length
+      ? { text: '', notes: [], images: [], unconfirmed: draftRef.current.unconfirmed } : null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [unsettled, lastSent?.turnId, lastSent?.text, draftKey, delivery?.receipts]);
   const draftSlot = useRef<symbol | null>(null);
   if (draftSlot.current === null) draftSlot.current = Symbol('composer-draft');
-  const hasDraftBox = hasDraftContent({ text, notes, images, videos, mentions, references });
-  useEffect(() => {
+  const hasDraftBox = hasDraft({ text, notes, images, videos, mentions, references, unconfirmed });
+  const activeBox = (): DraftBox | undefined => {
+    if (!ref.current || keyRef.current !== draftKey || loadedScope.current !== scopeRef.current) return;
+    return {
+      current: draftRef.current,
+      preparing: preparingRef.current,
+      update: updateDraft,
+      focus: () => { referencePaste.invalidate(); ref.current?.focus(); },
+    };
+  };
+  useLayoutEffect(() => {
     const slot = draftSlot.current!;
     if (draftKey === undefined) {
       if (liveDrafts.delete(slot)) notifyDraftKeys();
@@ -856,7 +977,7 @@ export function Composer({
     }
     const previous = liveDrafts.get(slot);
     if (previous?.key !== draftKey || previous.present !== hasDraftBox) {
-      liveDrafts.set(slot, { key: draftKey, present: hasDraftBox });
+      liveDrafts.set(slot, { key: draftKey, present: hasDraftBox, active: activeBox });
       notifyDraftKeys();
     }
     return () => {
@@ -918,23 +1039,46 @@ export function Composer({
 
   // A waiting message goes back in the box, in front of anything typed, pictures included.
   const editQueued = async (id: string) => {
+    // The daemon removes the row before replying. Each part belongs to the original draft,
+    // even if the box has switched threads or unmounted while the request was in flight.
+    const sourceKey = draftKey;
+    const pending = sourceKey === undefined ? null : { key: sourceKey };
+    if (pending) {
+      pendingEdits.add(pending);
+      if (sendingRef.current?.key === pending.key) queueSends.set(pending.key, sendingRef.current);
+    }
+    const mergeIntoSource = (edit: (current: Draft, preparing: number) => Partial<Draft>, focus = false) => {
+      const box = activeBox() ?? (sourceKey !== undefined ? liveDraft(sourceKey) : undefined);
+      if (box) {
+        box.update(edit(box.current, box.preparing));
+        if (focus) box.focus();
+      } else if (sourceKey !== undefined) {
+        const current = loadDraft(sourceKey) ?? { text: '', notes: [], images: [] };
+        keepDraft(sourceKey, changedDraft(current, edit(current, 0)));
+      }
+    };
+
     // The row goes at once; waiting for the thread list to say so left it standing beside its own text.
     setTaking(current => [...current, id]);
     try {
       const taken = await onEditQueued(id);
-      if (taken.mentions?.length) setMentions(current => [...taken.mentions!, ...current]);
-      restoreMessage(taken.text);
-      const room = MAX_IMAGES - images.length - preparing;
-      if (taken.images.length > room) onError(t('composer.maxImagesNotRestored', MAX_IMAGES));
-      const back = taken.images.slice(0, Math.max(0, room)).map(restoreImage);
-      if (back.length) setImages((prev) => [...back, ...prev]);
-      ref.current?.focus();
+      mergeIntoSource((current, preparingImages) => {
+        const room = Math.max(0, MAX_IMAGES - current.images.length - preparingImages);
+        if (taken.images.length > room) onError(t('composer.maxImagesNotRestored', MAX_IMAGES));
+        return {
+          ...prependMessage(messageDraft(taken.text), current),
+          mentions: [...(taken.mentions ?? []), ...(current.mentions ?? [])],
+          images: [...taken.images.slice(0, room).map(restoreImage), ...current.images],
+        };
+      }, true);
       const returnedVideos = await (taken.videos ?? []);
-      // What is in the box by now, not when the edit began: these may arrive a while later.
-      const videoRoom = Math.max(0, MAX_UPLOADS - (draftRef.current.videos?.length ?? 0));
-      if (returnedVideos.length > videoRoom) onError(t('composer.maxUploads', MAX_UPLOADS));
-      returnedVideos.slice(videoRoom).forEach(video => URL.revokeObjectURL(video.previewUrl));
-      setVideos(current => [...returnedVideos.slice(0, videoRoom), ...current]);
+      if (returnedVideos.length) mergeIntoSource(current => {
+        const videos = current.videos ?? [];
+        const room = Math.max(0, MAX_UPLOADS - videos.length);
+        if (returnedVideos.length > room) onError(t('composer.maxUploads', MAX_UPLOADS));
+        returnedVideos.slice(room).forEach(video => URL.revokeObjectURL(video.previewUrl));
+        return { videos: [...returnedVideos.slice(0, room), ...videos] };
+      });
     } catch (e) {
       // The turn ahead of it may have ended in the meantime, taking the message out with it.
       if (e instanceof ApiError && e.status === 404) onError(t('composer.alreadySent'));
@@ -942,6 +1086,8 @@ export function Composer({
         setTaking(current => current.filter(other => other !== id));
         onError(e instanceof Error ? e.message : t('composer.takeBackFailed'));
       }
+    } finally {
+      if (pending) pendingEdits.delete(pending);
     }
   };
 
@@ -1072,7 +1218,7 @@ export function Composer({
       leaving.current?.();
     };
   }, []);
-  const collapsed = !voiceControls && narrow && !header && !hasContent && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
+  const collapsed = !allowEmptySend && !voiceControls && narrow && !header && !hasContent && !unconfirmed?.length && queued.length === 0 && !modelQueue && preparing === 0 && !focused;
   // Fallback auto-resize for browsers without CSS `field-sizing: content` (older iOS Safari, Firefox).
   useLayoutEffect(() => {
     if (SUPPORTS_FIELD_SIZING) return;
@@ -1084,9 +1230,16 @@ export function Composer({
   }, [text, collapsed]);
   const goalControl = text.trim() === '/goal' ? 'show' : text.trim() === '/goal pause' ? 'pause' : text.trim() === '/goal clear' ? 'clear' : null;
   const immediate = !!goalControl && !!goal?.controls.includes(goalControl) && !images.length && !videos.length && !notes.length && !references.length && !mentions.length;
+  const runningQueueSteerActive = running && !immediate && !taker && !voiceControls;
+  // Videos, routed messages and commands require their own turn in the daemon.
+  const split = useTurnSendMode(runningQueueSteerActive && steeringTurn && !videos.length && !references.length
+    && !mentions.length && !notes.length && !text.trimStart().startsWith('/') ? JSON.stringify([scope, steeringTurn]) : undefined);
   const queueFull = running && !immediate && queued.length >= MAX_QUEUED;
   const resolvingReference = referencePaste.pending > 0 || pickingReference || attachedReferences(references, notes).some(value => value.pending);
-  const canSend = (hasContent || allowEmptySend) && !busy && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
+  // The original box can unmount while a send still owns this draft's recovery record.
+  const pendingQueueSend = useSyncExternalStore(subscribeDrafts, () => draftKey !== undefined && queueSends.has(draftKey), () => false);
+  const showSending = slow || (pendingQueueSend && !busy);
+  const canSend = (hasContent || allowEmptySend) && !busy && !pendingQueueSend && !menuBusy && !disabled && !sendDisabled && preparing === 0 && !queueFull && !resolvingReference;
   useEffect(() => {
     if (autoFocus && !isTouch) ref.current?.focus();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1096,6 +1249,7 @@ export function Composer({
   const sendClickReset = useRef<number | null>(null);
   const composing = useRef(false);
   const pendingImeSend = useRef(false);
+  const pendingImeMode = useRef<'send' | 'queue' | 'steer' | undefined>(undefined);
   const imeSendTask = useRef<number | null>(null);
   const imeFallbackTask = useRef<number | null>(null);
   useEffect(() => () => {
@@ -1104,6 +1258,7 @@ export function Composer({
     if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
     sendClickReset.current = imeSendTask.current = imeFallbackTask.current = null;
     sendPress.current = null;
+    pendingImeMode.current = undefined;
     suppressSendClick.current = composing.current = pendingImeSend.current = false;
   }, [draftKey]);
   const modelQueueNotice = modelQueue
@@ -1115,20 +1270,23 @@ export function Composer({
 
   const flushPendingImeSend = () => {
     if (!pendingImeSend.current || !ref.current) return;
+    const requestedMode = pendingImeMode.current;
+    pendingImeMode.current = undefined;
     pendingImeSend.current = false;
     composing.current = false;
     const committedText = ref.current.value;
     flushSync(() => updateDraft({ text: committedText }));
-    void submitRef.current();
+    void submitRef.current(requestedMode);
   };
 
-  const submit = async () => {
+  const submit = async (requestedMode?: 'send' | 'queue' | 'steer') => {
     if (referencePending()) { onError(t('references.pending')); return; }
     if (!canSend || sendingRef.current || pendingImeSend.current) return;
     if (composing.current) {
       // Keep this tap: blur asks the native IME to commit, and compositionend (or a short fallback
       // if the keyboard commits silently on blur) resumes the send without deadlocking the button.
       pendingImeSend.current = true;
+      pendingImeMode.current = requestedMode;
       if (imeFallbackTask.current !== null) window.clearTimeout(imeFallbackTask.current);
       imeFallbackTask.current = window.setTimeout(() => {
         imeFallbackTask.current = null;
@@ -1163,17 +1321,25 @@ export function Composer({
     setBusy(true);
     const mark: Sending = { text: message, after: lastSent?.turnId ?? null, ...(identity && { delivery: identity }) };
     const sentFrom = draftKey;
-    const sendOwner = { key: sentFrom, origin: sentFrom, scope, mark };
-    const sentDraft: Draft = { ...sent, sending: mark };
+    const sentDraft = { ...sent, sending: mark };
+    const sendOwner = { key: sentFrom, origin: sentFrom, scope, sent: sentDraft };
+    if (sentFrom !== undefined && (runningQueueSteerActive || unconfirmed?.length || queued.length || [...pendingEdits].some(edit => edit.key === sentFrom))) {
+      queueSends.set(sentFrom, sendOwner);
+    }
     sendingRef.current = sendOwner;
     // Persist the in-flight marker so a mid-send reload still recovers an undelivered draft,
     // while immediately clearing the visible box so follow-up typing never sticks to sent text.
-    const store = storage();
-    if (sentFrom !== undefined && store) writeDraft(store, sentFrom, sentDraft);
     inFlight.current = null;
     const emptyDraft: Draft = { text: '', notes: [], references: [], mentions: [], images: [], videos: [] };
-    draftRef.current = emptyDraft;
-    if (sentFrom !== undefined) drafts.delete(sentFrom);
+    draftRef.current = { ...emptyDraft, unconfirmed };
+    if (sentFrom !== undefined) {
+      if (queueSends.has(sentFrom)) keepDraft(sentFrom, draftRef.current);
+      else {
+        const store = storage();
+        if (store) writeDraft(store, sentFrom, sentDraft);
+        drafts.delete(sentFrom);
+      }
+    }
     setText('');
     setNotes([]);
     setReferences([]);
@@ -1199,34 +1365,52 @@ export function Composer({
         notifyDraftKeys();
       }
     };
+    const effectiveMode: 'send' | 'queue' | 'steer' = runningQueueSteerActive
+      ? (split.canSteer && (requestedMode ?? split.mode) === 'steer' ? 'steer' : 'queue')
+      : 'send';
+    const settleQueueSend = (result: 'sent' | 'failed' | 'cancelled' | 'unconfirmed') => {
+      const key = sendOwner.key;
+      if (key === undefined || queueSends.get(key) !== sendOwner) return false;
+      queueSends.delete(key);
+      // A remounted box can have newer files than the last saved draft.
+      const box = liveDraft(key);
+      const current = box?.current ?? drafts.get(key) ?? emptyDraft;
+      // A lost response can follow a successful enqueue. Keep it out of the next POST.
+      if (result === 'unconfirmed') {
+        const unconfirmed = [...(current.unconfirmed ?? []), sentDraft];
+        keepDraft(key, { ...current, unconfirmed });
+        box?.update({ unconfirmed }, false);
+        return true;
+      }
+      const next = result === 'sent' ? current : { ...prependDraft(sent, current), unconfirmed: current.unconfirmed };
+      if (result === 'failed' && !hasDraftContent(current)) next.sending = mark;
+      keepDraft(key, next);
+      if (result !== 'sent') box?.update(next, false);
+      return true;
+    };
     const slowTimer = setTimeout(() => setSlow(true), SLOW_SEND_MS);
     try {
       if (taker) await takeover!.go(taker.id, [message, taker.task?.trim()].filter(Boolean).join('\n\n'), attached);
-      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached, identity);
+      else await onSend(message, sent.images, sent.mentions, sent.videos, onCreated, attached, identity, effectiveMode);
       const sentKey = sendOwner.key;
-      const ownsDraft = sentKey === undefined || sameSending(loadDraft(sentKey)?.sending, mark);
-      if (sentKey !== undefined && ownsDraft) {
+      if (!settleQueueSend('sent') && sentKey !== undefined && sameSending(loadDraft(sentKey)?.sending, mark)) {
         if (keyRef.current === sentKey && hasDraftContent(draftRef.current)) keepDraft(sentKey, draftRef.current);
         else keepDraft(sentKey, null);
       }
       if (sentFrom !== undefined && sentFrom !== sentKey && sameSending(loadDraft(sentFrom)?.sending, mark)) {
         keepDraft(sentFrom, null);
       }
-      sent.images.forEach((img) => URL.revokeObjectURL(img.previewUrl));
-      sent.videos?.forEach(video => URL.revokeObjectURL(video.previewUrl));
+      releaseAttachments(sent);
     } catch (error) {
+      const outcome = error instanceof SendCancelled ? 'cancelled'
+        : error instanceof UnconfirmedTurnError ? 'unconfirmed' : 'failed';
+      if (settleQueueSend(outcome)) return;
       const sentKey = sendOwner.key;
       const stored = sentKey !== undefined ? loadDraft(sentKey) : undefined;
       const ownsStorage = sentKey === undefined || !stored || sameSending(stored.sending, mark);
       const viewingOwner = keyRef.current === sentKey || isOptimisticDraftKey(keyRef.current);
-      const current = viewingOwner ? draftRef.current : emptyDraft;
       const restored: Draft = {
-        text: [sent.text, current.text].filter(s => s.trim()).join('\n\n'),
-        notes: [...sent.notes, ...current.notes],
-        references: mergeReferences(sent.references ?? [], current.references ?? []),
-        mentions: [...(sent.mentions ?? []), ...(current.mentions ?? [])],
-        images: [...sent.images, ...current.images],
-        videos: [...(sent.videos ?? []), ...(current.videos ?? [])],
+        ...prependDraft(sent, viewingOwner ? draftRef.current : emptyDraft),
         ...(error instanceof SendCancelled ? {} : { sending: mark }),
       };
       if (keyRef.current !== undefined && keyRef.current !== sentKey && isOptimisticDraftKey(keyRef.current)) {
@@ -1310,6 +1494,12 @@ export function Composer({
     }
   };
 
+  const sendEvents = {
+    onPointerDown: sendPointerDown, onPointerMove: sendPointerMove,
+    onPointerUp: sendPointerUp, onPointerCancel: sendPointerCancel,
+    onClick: () => { void submit(); },
+  };
+
   const menuKeyDown = (e: KeyboardEvent<HTMLTextAreaElement | HTMLInputElement>): boolean => {
     if (menuOpen && !isImeComposing(e)) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -1349,9 +1539,16 @@ export function Composer({
       onEscape();
       return;
     }
-    // Desktop: Enter sends, Shift+Enter inserts a newline. Touch keyboards get the send button instead.
+    if (e.key !== 'Enter') return;
+    if (e.shiftKey || e.altKey || isImeComposing(e)) return;
+    if (e.metaKey || e.ctrlKey) {
+      e.preventDefault();
+      void submit(runningQueueSteerActive ? split.alternate : 'send');
+      return;
+    }
+    // Desktop: Enter sends (or queues/steers primary mode while running), Shift+Enter inserts a newline. Touch keyboards get the send button instead.
     const fine = typeof window !== 'undefined' && window.matchMedia?.('(pointer: fine)').matches;
-    if (fine && e.key === 'Enter' && !e.shiftKey && !isImeComposing(e)) {
+    if (fine) {
       e.preventDefault();
       void submit();
     }
@@ -1517,6 +1714,40 @@ export function Composer({
             </div>
           )}
 
+          {unconfirmed?.map((copy, index) => (
+            <div className="queue" key={index}>
+              <div className="queue-item">
+                <span className="queue-badge">{t('loopx.bridge.reportControl.delivery.unconfirmed')}</span>
+                <div className="queue-text">
+                  <button type="button" className="queue-summary" onClick={() => setInspecting(copy)}>
+                    <span className="queue-text">{referencePreview(recoveryText(copy) ?? '')}</span>
+                    <IconChevron size={14} open={false} />
+                  </button>
+                </div>
+                <button type="button" className="queue-now" onClick={() => {
+                  updateDraft({ ...prependDraft(copy, draftRef.current), unconfirmed: unconfirmed.filter(item => item !== copy) });
+                  ref.current?.focus();
+                }}>{t('composer.edit')}</button>
+              </div>
+            </div>
+          ))}
+          {inspecting && unconfirmed?.includes(inspecting) && createPortal(
+            <DialogSurface labelledBy="unconfirmed-send-title" onClose={() => setInspecting(undefined)}>
+              <h2 className="dialog-title" id="unconfirmed-send-title">{t('loopx.bridge.reportControl.delivery.unconfirmed')}</h2>
+              <p className="dialog-message" tabIndex={0} style={{ whiteSpace: 'pre-wrap', maxHeight: '50dvh', overflowY: 'auto' }}>
+                {recoveryText(inspecting)}
+              </p>
+              <div className="dialog-actions">
+                <button type="button" className="ghost" onClick={() => setInspecting(undefined)}>{t('common.cancel')}</button>
+                <button type="button" className="danger" onClick={() => {
+                  releaseAttachments(inspecting);
+                  updateDraft({ unconfirmed: unconfirmed.filter(item => item !== inspecting) });
+                  setInspecting(undefined);
+                }}>{t('loopx.original.discardAttempt')}</button>
+              </div>
+            </DialogSurface>,
+            document.body,
+          )}
           {queued.length > 0 && (
             <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
               {compactQueue && (
@@ -1701,14 +1932,15 @@ export function Composer({
             ref={ref}
             rows={1}
             value={text}
-            placeholder={dragOver ? t('composer.drop') : collapsed && running ? t('composer.appendOne') : placeholder}
+            placeholder={dragOver ? t('composer.drop') : split.mode === 'steer' ? t('loopx.original.steerPrimaryPlaceholder')
+              : collapsed && running ? t('composer.appendOne') : placeholder}
             onChange={(e) => { updateDraft({ text: e.target.value }, false); readSelection(e.target); }}
             onCompositionStart={() => { composing.current = true; }}
             onCompositionEnd={compositionEnd}
             onSelect={(e) => readSelection(e.currentTarget)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
-            disabled={disabled}
+            disabled={disabled || inputLocked}
             aria-label={t('composer.message')}
             aria-expanded={menuOpen || mentionOpen}
             aria-autocomplete="list"
@@ -1741,7 +1973,7 @@ export function Composer({
                     value={m.task ?? ''}
                     placeholder={taker ? t('composer.takeoverTask') : t('composer.taskPlaceholder')}
                     aria-label={t('composer.taskFor', m.label)}
-                    disabled={disabled}
+                    disabled={disabled || inputLocked}
                     onChange={(e) => { const task = e.target.value; setMentions(prev => prev.map(v => v === m ? { ...v, task } : v)); }}
                     onKeyDown={(e) => {
                       // Enter leaves the line for the message; a task is one line of intent, not an essay.
@@ -1772,7 +2004,7 @@ export function Composer({
                 className="tool-btn icon-only composer-add"
                 aria-label={t('actions.forkAddImage')}
                 title={attachBlocked ? t('composer.attachBlocked', attachBlocked) : attachNote ?? t('actions.forkAddImage')}
-                disabled={disabled || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
+                disabled={disabled || inputLocked || menuBusy || busy || Boolean(attachmentsBlocked) || (Boolean(uploadsBlocked) && Boolean(attachBlocked))}
                 onClick={() => fileRef.current?.click()}
               >
                 <IconPlus size={20} />
@@ -1824,21 +2056,18 @@ export function Composer({
                 <IconStop size={16} />
               </button>
             )}
-            {/* While a turn runs the send button appears on the right once there is something to queue;
-                the composer's click-capture guard suppresses any ghost click sliding onto stop after send unmounts. */}
-            {(voiceControls ? hasContent || slow : !running || hasContent || slow) && (
+            {runningQueueSteerActive && hasContent && !showSending ? (
+              <SplitSendButton key={steeringTurn} {...split} disabled={!canSend} primaryEvents={sendEvents}
+                disabledTitle={queueFull ? t('composer.queueMax', MAX_QUEUED) : undefined} />
+            ) : (voiceControls ? hasContent || slow : !running || hasContent || slow) && (
               <button
-                className={`send-btn${slow ? ' sending' : ''}`}
-                onPointerDown={sendPointerDown}
-                onPointerMove={sendPointerMove}
-                onPointerUp={sendPointerUp}
-                onPointerCancel={sendPointerCancel}
-                onClick={() => { void submit(); }}
+                className={`send-btn${showSending ? ' sending' : ''}`}
+                {...sendEvents}
                 disabled={!canSend}
-                aria-label={slow ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
-                title={slow ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
+                aria-label={showSending ? t('composer.sending') : taker ? t('composer.takeoverSend', taker.label) : running && !immediate ? t('composer.queueSend') : sendLabel ? sendLabel(hasContent) : t('common.send')}
+                title={showSending ? t('composer.sendingEllipsis') : taker ? t('composer.takeoverSend', taker.label) : queueFull ? t('composer.queueMax', MAX_QUEUED) : running ? immediate ? t('composer.goalNow') : t('composer.afterTurn') : sendLabel?.(hasContent)}
               >
-                {slow ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
+                {showSending ? <span className="send-spinner" aria-hidden="true" /> : <IconSend size={16} />}
               </button>
             )}
           </div>

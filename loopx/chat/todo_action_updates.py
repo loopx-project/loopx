@@ -11,7 +11,12 @@ from ..control_plane.coordination.local_authority import (
 from ..control_plane.todos.completion_validation import COMPLETION_VALIDATION_IN_PROGRESS
 from ..control_plane.todos.contract import normalize_todo_id
 from ..control_plane.todos.list_readback import list_goal_todos
-from ..control_plane.todos.mutation_api import archive_completed_todos, complete_goal_todo, update_goal_todo
+from ..control_plane.todos.mutation_api import (
+    archive_completed_todos,
+    complete_goal_todo,
+    supersede_goal_todo,
+    update_goal_todo,
+)
 from ..control_plane.todos.provider_projection import projection_delivery_requires_ack
 from ..control_plane.collaboration.action_store_common import (
     ActionConflictError,
@@ -55,40 +60,18 @@ def _maybe_claim_for_reassign(
         runtime_root=source.runtime_root,
         goal_id=goal_id,
     )
-    canonical_todo_id = normalize_todo_id(todo_id) or todo_id
-    target_todo = (
-        next(
-            (
-                row
-                for row in (snapshot.get("todos") or [])
-                if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
-            ),
-            None,
-        )
-        if isinstance(snapshot, Mapping)
-        else None
-    )
-    current_claimed_by = (
-        as_optional_str(target_todo.get("claimed_by"))
-        if isinstance(target_todo, Mapping)
-        else None
-    )
-    current_status = (
-        as_optional_str(target_todo.get("status"))
-        if isinstance(target_todo, Mapping)
-        else None
-    )
-    handoff_mode = (
-        as_optional_str(snapshot.get("handoff_mode"))
-        if isinstance(snapshot, Mapping)
-        else None
-    )
-    if snapshot is not None and not (
-        isinstance(target_todo, Mapping)
-        and current_claimed_by in {None, agent_id}
-        and (current_status == "open" or handoff_mode == "hard_lease")
-    ):
-        return None
+    if snapshot is not None:
+        if not isinstance(snapshot, Mapping):
+            return None
+        canonical_todo_id = normalize_todo_id(todo_id) or todo_id
+        target = next((
+            row for row in snapshot.get("todos") or []
+            if isinstance(row, Mapping) and row.get("todo_id") in {todo_id, canonical_todo_id}
+        ), None)
+        if target is None or as_optional_str(target.get("claimed_by")) not in {None, agent_id}:
+            return None
+        if as_optional_str(target.get("status")) != "open" and as_optional_str(snapshot.get("handoff_mode")) != "hard_lease":
+            return None
     return update_goal_todo(
         registry_path=source.registry_path,
         runtime_root_arg=str(source.runtime_root),
@@ -272,16 +255,11 @@ def run_todo_update(
         source.require_review(dict(basis))
     # Transport only caller-supplied proof. The terminal owner revalidates
     # the execution; a lease read or a Todo claim is never substitute proof.
-    lease_key = (
-        as_optional_str(parameters.get("task_lease_idempotency_key"))
-        if operation == "complete" and "task_lease_idempotency_key" in parameters
-        else None
-    )
-    lease_version = (
-        as_optional_int(parameters.get("task_lease_expected_version"), field="task_lease_expected_version")
-        if operation == "complete" and "task_lease_expected_version" in parameters
-        else None
-    )
+    lease_key = None
+    lease_version = None
+    if operation == "complete":
+        lease_key = as_optional_str(parameters.get("task_lease_idempotency_key"))
+        lease_version = as_optional_int(parameters.get("task_lease_expected_version"), field="task_lease_expected_version")
     successors = as_optional_str_list(parameters.get("successor_todo_ids"), field="successor_todo_ids")
     agent_id = as_optional_str(parameters.get("agent_id"))
     note = as_optional_str(parameters.get("note"))
@@ -298,6 +276,7 @@ def run_todo_update(
         basis is None or basis.get("schema_version") == CANONICAL_TERMINAL_BASIS_SCHEMA_VERSION
     ):
         completion_turn_key, terminal_review_basis = parse_reviewed_terminal_options(basis, operation_id)
+        evidence = as_optional_str(parameters.get("evidence")) or note
         return complete_goal_todo(
             registry_path=source.registry_path,
             runtime_root_arg=str(source.runtime_root),
@@ -305,6 +284,7 @@ def run_todo_update(
             goal_id=goal_id,
             todo_id=str(parameters["todo_id"]),
             note=note,
+            evidence=evidence,
             no_followup=bool(parameters.get("no_followup", True)),
             successor_todo_ids=successors,
             agent_id=agent_id,
@@ -314,6 +294,24 @@ def run_todo_update(
             task_lease_expected_version=lease_version,
             completion_turn_key=completion_turn_key,
             terminal_review_basis=terminal_review_basis,
+        )
+    if operation == "supersede" and (
+        basis is None or basis.get("schema_version") == CANONICAL_TERMINAL_BASIS_SCHEMA_VERSION
+    ):
+        completion_turn_key, terminal_review_basis = parse_reviewed_terminal_options(basis, operation_id)
+        return supersede_goal_todo(
+            registry_path=source.registry_path,
+            runtime_root_arg=str(source.runtime_root),
+            routing_registry_witness=source.routing_registry_witness,
+            goal_id=goal_id,
+            todo_id=str(parameters["todo_id"]),
+            reason=note or "Superseded via owner-confirmed typed Chat action",
+            successor_todo_ids=successors,
+            agent_id=agent_id,
+            authority_reason="owner-confirmed typed Chat action",
+            completion_turn_key=completion_turn_key,
+            terminal_review_basis=terminal_review_basis,
+            dry_run=dry_run,
         )
     return _dispatch_todo_update_mutation(
         source, parameters, goal_id=goal_id, operation=operation, basis=basis,
@@ -435,6 +433,8 @@ def _reviewed_edit_outcome(action_kind: str, operation: str, *, changed: bool) -
         return MONITOR_OUTCOME_BY_OPERATION[operation]
     if operation == "complete":
         return "todo_completed"
+    if operation == "supersede":
+        return "todo_superseded"
     if operation == "archive":
         return "todo_archived"
     return "todo_updated" if changed else "todo_unchanged"
@@ -516,7 +516,7 @@ def apply_reviewed_todo_edit(
         if action_kind == "gate.resolve"
         else host._run_todo_update
     )
-    terminal = action_kind == "gate.resolve" or parameters.get("operation") in {"complete", "stop"}
+    terminal = action_kind == "gate.resolve" or parameters.get("operation") in {"complete", "supersede", "stop"}
     try:
         result = run(parameters, dry_run=False, basis=basis, operation_id=operation_id)
     except ChatTodoSourceChanged as error:
@@ -600,6 +600,8 @@ def apply_todo_update(
             if decision
             else "todo_completed"
             if operation == "complete"
+            else "todo_superseded"
+            if operation == "supersede"
             else "todo_archived"
             if operation == "archive"
             else ("todo_updated" if result.get("changed") else "todo_unchanged")

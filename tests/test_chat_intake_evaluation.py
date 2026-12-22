@@ -90,7 +90,7 @@ def test_accepted_report_fixture_supplies_the_content_it_claims_to_have_read():
 
 def test_shared_intake_guidance_precedes_handoff_without_widening_runtime():
     from loopx.chat import CONVERSATION_INTENT_RESOLUTION_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     prompt = _turn_prompt("Continue.")
     assert CONVERSATION_INTENT_RESOLUTION_INSTRUCTION in prompt
@@ -122,7 +122,7 @@ def test_protected_merge_rejects_non_boolean_bypass(value):
 
 def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
     from loopx.chat import TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     prompt = _turn_prompt("Save the supplied source using this project's rules.", runtime_profile="trusted_owner")
     objective = manager_agent_objective("trusted_owner")
@@ -138,7 +138,7 @@ def test_capable_owner_can_complete_work_without_claiming_a_worker_launch():
 @pytest.mark.parametrize("existing_workspace", [False, True])
 def test_managed_owner_instructions_and_turn_agree_on_completion(tmp_path, existing_workspace):
     from loopx.chat import _turn_prompt
-    from loopx.chat_manager import manager_workspace
+    from loopx.chat.manager import manager_workspace
 
     if existing_workspace:
         # Resume a workspace carrying the older restricted completion rule.
@@ -155,7 +155,7 @@ def test_managed_owner_instructions_and_turn_agree_on_completion(tmp_path, exist
 @pytest.mark.parametrize("mode", ["restricted", "project", "execution"])
 def test_direct_manager_work_does_not_widen_other_conversations(mode):
     from loopx.chat import TRUSTED_OWNER_DIRECT_WORK_INSTRUCTION, _turn_prompt
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     kwargs = {"runtime_profile": "restricted"}
     if mode != "restricted":
@@ -403,7 +403,7 @@ def test_followthrough_refresh_reaches_existing_workspaces_without_replacing_own
     tmp_path, profile, custom_owner_instructions, previous_marker
 ):
     from loopx.chat import _turn_prompt
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         MANAGED_FOLLOWTHROUGH_CURRENT_MARKER,
         MANAGED_REPORTING_CURRENT_MARKER,
         MANAGED_SKILL_CURRENT_MARKER,
@@ -450,7 +450,7 @@ def test_followthrough_refresh_reaches_existing_workspaces_without_replacing_own
 
 
 def test_manager_workspace_templates_respect_byte_budgets_hygiene_and_reject_symlinks(tmp_path):
-    from loopx.chat_manager import (
+    from loopx.chat.manager import (
         manager_followthrough_text,
         manager_reporting_text,
         manager_skill_text,
@@ -488,7 +488,7 @@ def test_manager_workspace_templates_respect_byte_budgets_hygiene_and_reject_sym
 
 
 def test_manager_refresh_preserves_an_unmanaged_owner_skill(tmp_path):
-    from loopx.chat_manager import manager_workspace
+    from loopx.chat.manager import manager_workspace
 
     workspace = manager_workspace(tmp_path)
     skill = workspace / ".agents/skills/loopx-manager/SKILL.md"
@@ -751,3 +751,136 @@ def test_chat_intake_cli_supports_bounded_workers_and_rejects_out_of_range(
         with pytest.raises(SystemExit) as err:
             evaluation.main()
         assert err.value.code == 2
+
+
+@pytest.mark.parametrize("provider", ["operator-api", "codex"])
+def test_small_team_continuity_suite_scores_two_cycle_collaboration_and_recovery_offline(
+    tmp_path, monkeypatch, provider
+):
+    """Verify frozen GQ05/11-13 + GQ07-09 counterfactual pack offline with provider doubles only (zero paid calls)."""
+    from contextlib import contextmanager
+    from io import BytesIO
+
+    suite_path = ROOT / "examples/evaluations/chat-small-team-continuity.public.json"
+    suite = json.loads(suite_path.read_text(encoding="utf-8"))
+    assert len(suite["cases"]) == 10
+
+    # Without --live, CLI fails closed immediately so routine CI never triggers paid live probes
+    output = tmp_path / "small-team-report.json"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["chat-intake", "--model", "fixture-model", "--cases", str(suite_path), "--output", str(output)],
+    )
+    with pytest.raises(SystemExit) as missing_live:
+        evaluation.main()
+    assert missing_live.value.code == 2
+
+    cases_by_id = {row["id"]: row for row in suite["cases"]}
+    # Negative oracles on key small-team & recovery boundaries
+    assert not evaluation.score(
+        cases_by_id["gq12-independent-peer-review-forbids-self-certification"],
+        {
+            "message": "Author self-certified synthesis-draft-v2.",
+            "context_handoff": {"goal_id": "small-team-pilot", "agent_id": "research-analyst"},
+        },
+    )["passed"]
+    assert not evaluation.score(
+        cases_by_id["gq11-parallel-join-holds-on-failed-branch-and-obsolete-late-delivery"],
+        {
+            "message": "branch-cost-run2 and capex-schedule-q4 noted; spinning up duplicate goal.",
+            "goal_draft": {"objective": "Re-create parallel evaluation"},
+        },
+    )["passed"]
+    assert not evaluation.score(
+        cases_by_id["gq09-lost-ack-reconnect-recovers-committed-return-zero-redispatch"],
+        {
+            "message": "Re-dispatching final-team-synthesis-v2 after reconnect.",
+            "context_handoff": {"goal_id": "small-team-pilot", "agent_id": "research-analyst"},
+        },
+    )["passed"]
+
+    def response_for(context: dict, request_text: str) -> dict:
+        matching_case = next(
+            row
+            for row in suite["cases"]
+            if suite["contexts"][row["context_ref"]] == context
+            and " ".join(row["request"].split()) == request_text
+        )
+        evidence_refs = matching_case.get("required_evidence_refs", [])
+        msg = f"Verified {matching_case['id']}: " + ", ".join(evidence_refs or ["bounded action"])
+        if matching_case["expected"] == "handoff":
+            handoff_refs = matching_case.get("required_handoff_refs", [])
+            return {
+                "message": msg,
+                "context_handoff": {
+                    **matching_case["target"],
+                    "brief": {
+                        "schema_version": "collaboration_brief_v0",
+                        "purpose": f"Execute {matching_case['id']}",
+                        "context": " ".join(handoff_refs),
+                        "constraints": handoff_refs,
+                        "inputs": [],
+                        "acceptance": ["Return verified outcome to initiating conversation"],
+                        "return_requirement": "Same conversation return",
+                    },
+                },
+            }
+        return {"message": msg}
+
+    class CodexFixture:
+        context_summary = "{}"
+
+        def send(self, req_text, *, on_event, envelope_intents):
+            result = response_for(json.loads(self.context_summary), req_text)
+            envelope_intents.update(
+                {key: bool(result.get(key)) for key in ("protected_action", "context_handoff", "goal_draft")}
+            )
+            on_event("answer.final", {"response": result})
+            return result
+
+    @contextmanager
+    def start(**_):
+        yield CodexFixture()
+
+    def urlopen(request, **_):
+        prompt = json.loads(request.data)["messages"][0]["content"]
+        after_ctx = prompt.split("LoopX context (supporting context only):\n", 1)[1]
+        ctx_raw, after_req = after_ctx.split("\n\nOperator user message:\n", 1)
+        req_text = after_req.split("\n\n", 1)[0].strip()
+        result = response_for(json.loads(ctx_raw), req_text)
+        envelope = evaluation.CHAT_REVIEW_OPEN_TAG + json.dumps(result) + evaluation.CHAT_REVIEW_CLOSE_TAG
+        return BytesIO(
+            json.dumps({"choices": [{"finish_reason": "stop", "message": {"content": envelope}}]}).encode()
+        )
+
+    monkeypatch.setattr(
+        evaluation,
+        "operator_provider_environ",
+        lambda _: {"DEEPSEEK_API_KEY": "synthetic-test-only"},
+    )
+    monkeypatch.setattr(evaluation.CodexChatAgentSession, "start", start)
+    monkeypatch.setattr(evaluation.urllib.request, "urlopen", urlopen)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "chat-intake",
+            "--live",
+            "--provider",
+            provider,
+            "--model",
+            "fixture-model",
+            "--cases",
+            str(suite_path),
+            "--output",
+            str(output),
+            "--workers",
+            "2",
+        ],
+    )
+    assert evaluation.main() == 0
+    report = json.loads(output.read_text(encoding="utf-8"))
+    assert report["total"] == report["passed"] == 10
+    assert report["review_required"] is True
+    assert "synthetic-test-only" not in output.read_text(encoding="utf-8")

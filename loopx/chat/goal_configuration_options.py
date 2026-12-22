@@ -40,7 +40,16 @@ _ALLOWED_CAPABILITY_FIELDS: dict[str, frozenset[str]] = {
     "coordination_runtime_shadow": frozenset({"enabled"}),
     "lark_kanban_heartbeat_sync": frozenset({"enabled"}),
     "periodic_report": frozenset(
-        {"enabled", "profile_preset", "route_ref", "timezone", "schedule", "task", "review_required"}
+        {
+            "enabled",
+            "profile_preset",
+            "route_ref",
+            "timezone",
+            "schedule",
+            "task",
+            "review_required",
+            "blocker_digest",
+        }
     ),
     "reward_memory": frozenset({"config_path", "enabled_agents", "agent_id", "enabled"}),
 }

@@ -1,22 +1,68 @@
 """Shared Zero-Any schema, validation, and protocol contracts for Chat ingress."""
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping, Set as AbstractSet
+from collections.abc import Callable, Iterator, Mapping, Sequence, Set as AbstractSet
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, TypeAlias, TypeGuard, cast
 
 from ..capabilities.native_chat.file_discovery import FileChatDiscovery
-from .attachments import normalize_local_chat_attachments, validate_chat_turn_envelope
+from .attachments import (
+    normalize_local_chat_attachments,
+    validate_chat_turn_envelope,
+)
+from .steward_uploads import local_owner_steward, normalize_upload_ids
 
 if TYPE_CHECKING:
-    from ..chat_runtime import ChatRuntimeController
+    from .runtime import ChatRuntimeController
 
 LockFileFn: TypeAlias = Callable[..., AbstractContextManager[Path]]
 
 NONTERMINAL_TURN_STATES: frozenset[str] = frozenset(
     {"queued", "starting", "running", "completing", "interrupting"}
 )
+
+LIVE_STEERING_MANAGED_ADAPTER_KINDS: frozenset[str] = frozenset(
+    {"codex_app_server", "oar_runtime"}
+)
+
+
+def attached_live_steering_unavailable(session: Mapping[str, object]) -> bool:
+    """Attached hosts must explicitly advertise active-Turn delivery."""
+    capabilities = session.get("attached_capabilities")
+    return session.get("session_mode") == "attached_host" and (
+        not isinstance(capabilities, Mapping) or capabilities.get("live_steering") is not True
+    )
+
+
+def session_live_steering_supported(
+    session: Mapping[str, object] | None,
+    *,
+    live_adapter: object | None = None,
+    controller: object | None = None,
+) -> bool:
+    """Return True only when the Session's mode and adapter support mid-turn live steering."""
+    if not isinstance(session, Mapping) or session.get("status") == "closed":
+        return False
+    if session.get("session_mode") == "attached_host":
+        return not attached_live_steering_unavailable(session)
+    if live_adapter is None and controller is not None:
+        adapter_map = getattr(controller, "adapters", None)
+        sid = str(session.get("session_id") or "")
+        if isinstance(adapter_map, Mapping) and sid:
+            live_adapter = adapter_map.get(sid)
+    caps_fn = getattr(live_adapter, "capabilities", None)
+    if callable(caps_fn):
+        caps = caps_fn()
+        if isinstance(caps, Mapping) and "steering" in caps:
+            return caps.get("steering") is True
+    adapter_kind = str(session.get("adapter_kind") or "").strip()
+    if adapter_kind:
+        return adapter_kind in LIVE_STEERING_MANAGED_ADAPTER_KINDS
+    agent_id = str(session.get("agent_id") or "").strip()
+    if agent_id:
+        return agent_id in {"codex", "oar"}
+    return True
 
 
 QUEUED_TURN_ATTACHMENTS_INVALID_CODE = "queued_turn_attachments_invalid"
@@ -37,13 +83,34 @@ class ChatTurnPreconditionFailed(ValueError):
     """A different revision won admission before this message was sent."""
 
 
+def steering_turn_input(body: dict[str, object], *, local: bool) -> tuple[str, str, list[object]]:
+    """Live steering accepts a bounded message or local images, never file uploads."""
+    if set(body) - {"message", "client_ingress_id", "attachments"}:
+        raise ValueError("unknown steering field")
+    validate_chat_turn_envelope(body)
+    attachments = body.get("attachments", [])
+    if not isinstance(attachments, list) or (attachments and not local):
+        raise ValueError("steering images require a local image list")
+    message = body.get("message")
+    ingress_id = body.get("client_ingress_id")
+    if not isinstance(message, str) or not (message.strip() or attachments) or len(message) > 12000:
+        raise ValueError("a message of 1–12000 characters or an image is required")
+    if not isinstance(ingress_id, str) or not ingress_id.strip():
+        raise ValueError("client_ingress_id is required")
+    return message, ingress_id, attachments
+
+
 def local_turn_input(
     session: dict[str, object], body: dict[str, object], *, local_controller: ChatRuntimeController | None,
 ) -> tuple[str, str | None, list[dict[str, object]]]:
     """Validate the complete local submission before admission or durable queueing."""
     validate_chat_turn_envelope(body)
-    if set(body) - {"message", "client_turn_id", "attachments", "delivery", "if_session_updated_at"}:
+    if set(body) - {"message", "client_turn_id", "attachments", "uploads", "delivery", "if_session_updated_at", "resume_queued_turn_id"}:
         raise ValueError("unknown turn field")
+    local_steward = local_owner_steward(session)
+    if "uploads" in body and not local_steward:
+        raise ValueError("file uploads require a local-owner Steward conversation")
+    upload_ids = normalize_upload_ids(body.get("uploads")) if local_steward else []
     if body.get("delivery") not in (None, "queue"):
         raise ValueError("delivery must be queue when supplied")
     version = body.get("if_session_updated_at")
@@ -53,11 +120,49 @@ def local_turn_input(
         or session.get("steward_context") is not None or session.get("project_context") is not None
     ):
         raise ValueError("a turn precondition requires a direct managed member message")
+    if "resume_queued_turn_id" in body:
+        turn_id, client_id = body["resume_queued_turn_id"], body.get("client_turn_id")
+        if (not version or not isinstance(turn_id, str) or len(turn_id) != 32
+                or any(c not in "0123456789abcdef" for c in turn_id)
+                or not isinstance(client_id, str) or not 0 < len(client_id) <= 160
+                or client_id != "".join(client_id.split()) or not isinstance(body.get("message"), str)
+                or "attachments" in body or "uploads" in body or "delivery" in body):
+            raise ValueError("Queued recovery requires the original text, both Turn IDs and the session version.")
     message = str(body.get("message") or "").strip()
-    if not message:
-        raise ValueError("message is required")
     attachments = normalize_local_chat_attachments(session, body.get("attachments"), local_controller=local_controller)
+    # Local Steward attachments have already passed the image-only validator.
+    if not message and not (local_steward and attachments) and not upload_ids:
+        raise ValueError("message is required unless images or uploaded files are attached")
     return message, version if isinstance(version, str) else None, attachments
+
+
+def queued_resume_facts(
+    turn_id: str, client_id: str, expected_updated_at: str | None,
+    session: Mapping[str, object] | None, matching: Mapping[str, object] | None,
+    turns: Sequence[Mapping[str, object]], messages: Sequence[Mapping[str, object]],
+    events: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    """Project locked ingress facts without sending native identifiers or message text."""
+    if not session or not expected_updated_at or session.get("updated_at") != expected_updated_at:
+        raise ChatTurnPreconditionFailed("chat session changed before recovery")
+    turn = matching or {}
+    return {
+        "turn_id": turn_id,
+        "session_mode": session.get("session_mode"),
+        "adapter_kind": session.get("adapter_kind"),
+        "managed_member": bool(session.get("managed_agent_id")),
+        "last_error_code": session.get("last_error_code"),
+        "continue_goal": session.get("continue_goal"),
+        "queued_count": sum(t.get("status") == "queued" for t in turns),
+        "client_count": sum(t.get("client_turn_id") == client_id for t in turns),
+        "event_count": len(events),
+        "message_count": sum(m.get("turn_id") == turn.get("turn_id") for m in messages),
+        "has_files": bool(turn.get("attachments") or turn.get("uploads")),
+        "execution": {k: turn.get(k) is not None for k in (
+            "started_at", "first_event_at", "completed_at", "upstream_turn_id", "response", "error_code", "error",
+        )},
+        "delta_count": turn.get("delta_count"),
+    }
 
 
 def validate_recoverable_attachments(value: object) -> list[dict[str, object]] | None:
@@ -88,7 +193,7 @@ def as_str(value: object, default: str = "") -> str:
 
 def read_chat_json(path: Path) -> dict[str, object]:
     """Read one persisted Chat JSON object while preserving ``chat_store._read_json`` hooks."""
-    from .. import chat_store
+    from . import store as chat_store
     from ..control_plane.collaboration.source_chat_observation import (
         _read_json as default_read_json,
     )
@@ -222,6 +327,10 @@ class IngressStoreHostProtocol(Protocol):
 
     def _turn_path(self, session_id: str, turn_id: str) -> Path: ...
 
+    def _locked_turn_path(
+        self, session_id: str, turn_id: str, operation: str
+    ) -> AbstractContextManager[Path]: ...
+
     def _event_path(self, session_id: str, turn_id: str) -> Path: ...
 
     def _ingress_path(self, session_id: str, client_ingress_id: str) -> Path: ...
@@ -286,6 +395,7 @@ class IngressStoreHostProtocol(Protocol):
         text: str,
         turn_id: str | None = None,
         attachments: list[dict[str, object]] | None = None,
+        uploads: list[dict[str, object]] | None = None,
         origin: str | None = None,
         message_id: str | None = None,
         goal_draft: dict[str, object] | None = None,

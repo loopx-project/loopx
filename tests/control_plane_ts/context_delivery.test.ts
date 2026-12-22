@@ -1028,6 +1028,79 @@ test("legacy quota fields are bound by the existing adapter, never caller data",
   assert.deepEqual(inline(prepareContextDelivery(request), ["heartbeat_recommendation"]), value.heartbeat_recommendation);
 });
 
+test("file comparisons cannot inherit another lifetime of the same Goal", () => {
+  const original = {goal_id: scope.goal_id, goal_instance_id: "ginst_" + "a".repeat(32)};
+  const replacement = {...original, goal_instance_id: "ginst_" + "b".repeat(32)};
+  for (const surface of ["quota_packet", "complete_turn", "managed_model_input"]) {
+    const capture = (ref: unknown, id: string) => {
+      const fields = ref === undefined ? {} : {goal_ref: ref};
+      const context = surface === "managed_model_input"
+        ? {instructions: long, request: {...fields, task_context: {goal_id: scope.goal_id}}}
+        : {...fields, goal_id: scope.goal_id, body: long};
+      return {surface, scope, context, capture_id: id};
+    };
+    if (surface === "managed_model_input") {
+      const baseline = prepareContextDelivery(capture(original, "first"));
+      const context = {instructions: long, request: {goal_ref: original, task_context: {goal_ref: replacement}}};
+      const conflict = prepareContextDelivery({context, surface, scope, baseline, capture_id: "second",
+        continuity: {basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+      assert.equal(conflict.mode, "full");
+    }
+    for (const [before, after, mode] of [
+      [original, original, "delta"], [original, replacement, "full"],
+      [original, undefined, "full"], [undefined, replacement, "full"],
+      [{goal_id: "goal"}, {goal_id: "goal"}, "full"],
+      [{...original, goal_id: "other"}, {...original, goal_id: "other"}, "full"],
+    ]) {
+      const baseline = prepareContextDelivery(capture(before, "prior"));
+      const next = capture(after, "current");
+      const delivery = prepareContextDelivery({...next, baseline, continuity: {
+        basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+      assert.equal(delivery.mode, mode, surface);
+      const current = prepareContextDelivery(next);
+      const restored = restoreContextDelivery({baseline, delivery, current});
+      assert.equal(restored.mode, mode);
+      assert.deepEqual(restored.context, next.context);
+    }
+  }
+});
+
+test("an identical foreign source cannot seed or reuse a scoped file delta", () => {
+  const owner = {goal_id: scope.goal_id, agent_id: scope.agent_id};
+  const foreign = {...owner, agent_id: "elsewhere"};
+  for (const [surface, context] of [
+    ["quota_packet", {...owner, agent_identity: foreign, body: long}],
+    ["complete_turn", {...owner, goal_id: "elsewhere", body: long}],
+    ["managed_model_input", {instructions: long, request: {task_context: {agent_identity: foreign}}}],
+    ["managed_model_input", {instructions: long, request: {task_context: {}, detail_ref: {captured_decision: foreign}}}],
+  ] as const) {
+    const request = {scope, surface, context};
+    const baseline = prepareContextDelivery({...request, capture_id: "first"});
+    const current = prepareContextDelivery({...request, capture_id: "second"});
+    const delivery = prepareContextDelivery({...request, capture_id: "second", baseline,
+      continuity: {basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+    assert.equal(delivery.mode, "full", surface);
+    const old = {schema_version: baseline.schema_version, mode: "delta", continuity_basis: "captured_file",
+      base: baseline.target, target: current.target, ancestry: 1, changes: null};
+    const restored = restoreContextDelivery({baseline, delivery: old, current});
+    assert.equal(restored.reason, "automatic_full_recovery");
+    assert.deepEqual(restored.context, context);
+  }
+});
+
+test("recovery of an old cross-instance delta returns only the current full file", () => {
+  const capture = (id: string) => prepareContextDelivery({scope, surface: "quota_packet", capture_id: id,
+    context: {goal_ref: {goal_id: scope.goal_id, goal_instance_id: "ginst_" + id.repeat(32)}, body: long}});
+  const baseline = capture("a"), current = capture("b");
+  // A valid, reconstructible pre-fix wire with both original digests.
+  const delivery = {schema_version: baseline.schema_version, mode: "delta", continuity_basis: "captured_file",
+    base: baseline.target, target: current.target, ancestry: 1,
+    changes: {changed: {goal_ref: {changed: {goal_instance_id: {value: "ginst_" + "b".repeat(32)}}}}}};
+  const restored = restoreContextDelivery({baseline, delivery, current});
+  assert.equal(restored.reason, "automatic_full_recovery");
+  assert.deepEqual(restored.context, current.context);
+});
+
 test("verified file deltas inherit unchanged controls within an epoch without retained-input claims", () => {
   const original = {ok: true, goal_id: "goal", controls: {stop: false, owner: "agent"},
     context_details: {unread_context_index: {pointers: ["/support"]}},
@@ -1239,6 +1312,16 @@ test("oversized acceptance is a required read, including when relevance is unkno
   }
   assert.deepEqual(plan(source), {required_outcomes: [{index: 0, selector:
     "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  const moderateOutcomes = [{id: "required", objective: "核".repeat(5_000)}];
+  const combinedRequirements = {schema_version: "loopx_goal_outcomes_v0",
+    outcomes: moderateOutcomes, acceptance_gaps: ["未完成项".repeat(5_000)]};
+  assert.deepEqual(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: combinedRequirements,
+  }}}), {required_outcomes: [{index: 0, selector:
+    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  assert.equal(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: {...combinedRequirements, outcomes: [{id: "small", objective: "核".repeat(500)}]},
+  }}}), undefined);
   assert.equal(plan(source, false), undefined);
   for (const overrides of [{source: "selected_todo"}, {ordering: "optional"},
     {content: {...source.content, read_complete: false}}]) assert.equal(plan({...source, ...overrides}), undefined);

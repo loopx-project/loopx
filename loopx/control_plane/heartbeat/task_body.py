@@ -205,28 +205,6 @@ def _render_goal_task_body(
     )
 
 
-def render_ark_managed_agent_goal_task_body(
-    *, goal_id: str, active_state: str, cli_preflight: str,
-    pr_review_pre_quota_command: str, quota_guard_command: str, quota_spend_command: str,
-    refresh_state_command: str, progress_refresh_state_command: str,
-    material_queue_rule: str, permission_rule: str, cli_bin: str,
-    agent_scope_instruction: str, expanded_prompt_command: str, compact_prompt_command: str,
-    brief_prompt_command: str, thin_prompt_command: str,
-) -> str:
-    del (
-        cli_preflight, quota_spend_command, refresh_state_command, progress_refresh_state_command,
-        cli_bin, expanded_prompt_command, compact_prompt_command, brief_prompt_command,
-        thin_prompt_command,
-    )
-    return _evaluate_str(
-        "render_ark_managed_agent_goal_task_body",
-        goal_id=goal_id, active_state=active_state,
-        pr_review_pre_quota_command=pr_review_pre_quota_command,
-        quota_guard_command=quota_guard_command, material_queue_rule=material_queue_rule,
-        permission_rule=permission_rule, agent_scope_instruction=agent_scope_instruction,
-    )
-
-
 def render_thin_heartbeat_task_body(
     *, goal_id: str, active_state: str, cli_preflight: str,
     pr_review_pre_quota_command: str, quota_guard_command: str, quota_spend_command: str,

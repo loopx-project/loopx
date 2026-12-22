@@ -9,25 +9,30 @@ from ..control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime
 from ..control_plane.projects.registry_codec import ProjectRegistryProtocolError, load_registry
 
 
-def _read_goal_policy(registry_path: Path | None, goal_id: str | None) -> dict[str, Any] | None:
+def read_turn_goal_policy(registry_path: Path | None, goal_id: str | None) -> dict[str, Any] | None:
+    """An unavailable optional policy allows fallback. None denotes protocol rejection."""
     if registry_path is None or not goal_id or not registry_path.is_file():
-        return None
+        return {}
     try:
         registry = load_registry(registry_path)
-    except (ProjectRegistryProtocolError, OSError, TypeError, ValueError):
+        goal = next(
+            (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
+            None,
+        )
+    except ProjectRegistryProtocolError:
         return None
-    goal = next(
-        (g for g in registry.get("goals", []) if isinstance(g, Mapping) and g.get("id") == goal_id),
-        None,
-    )
+    except (OSError, TypeError, ValueError):
+        return {}
     policy = goal.get("policy") if goal is not None else None
-    return dict(policy) if isinstance(policy, Mapping) and policy else None
+    return dict(policy) if isinstance(policy, Mapping) else {}
 
 
 def resolve_turn_execution_config_for_goal(
     *,
+    managed_goal_continuation: bool = False,
     cli_fold_mode: str | None = None,
     cli_semantic_unit_fold: Mapping[str, Any] | None = None,
+    epoch_prefetch: Mapping[str, Any] | None = None,
     cli_research_mode: bool | None = None,
     cli_research_mode_json: Mapping[str, Any] | None = None,
     managed_operators: Mapping[str, Any] | None = None,
@@ -40,7 +45,7 @@ def resolve_turn_execution_config_for_goal(
     effective_policy = (
         dict(goal_policy)
         if isinstance(goal_policy, Mapping)
-        else _read_goal_policy(registry_path, goal_id)
+        else read_turn_goal_policy(registry_path, goal_id)
     )
     has_policy_config = bool(
         effective_policy
@@ -58,6 +63,7 @@ def resolve_turn_execution_config_for_goal(
     if (
         cli_fold_mode is None
         and cli_semantic_unit_fold is None
+        and epoch_prefetch is None
         and cli_research_mode is None
         and cli_research_mode_json is None
         and managed_operators is None
@@ -98,10 +104,20 @@ def resolve_turn_execution_config_for_goal(
             },
         }
     params: dict[str, Any] = {}
+    if managed_goal_continuation is True:
+        params["managed_goal_continuation"] = True
     if cli_fold_mode is not None:
         params["cli_fold_mode"] = cli_fold_mode
     if cli_semantic_unit_fold is not None:
         params["cli_semantic_unit_fold"] = dict(cli_semantic_unit_fold)
+    if epoch_prefetch is not None:
+        # Keep the command, source and raw receipt facts out of the policy round trip.
+        params["epoch_prefetch"] = {
+            key: epoch_prefetch[key] for key in (
+                "enabled", "workload_class", "min_net_savings_tokens",
+                "cold_prefill_amortization_tokens", "debug_allow_early_fold",
+            ) if key in epoch_prefetch
+        }
     if cli_research_mode is not None:
         params["cli_research_mode"] = bool(cli_research_mode)
     if cli_research_mode_json is not None:
@@ -135,6 +151,8 @@ def resolve_turn_execution_config_for_goal(
     except EffectRuntimeRejected as exc:
         raise ValueError(str(exc)) from exc
     config = dict(result) if isinstance(result, Mapping) else {}
+    if epoch_prefetch is not None:
+        config["epoch_prefetch"] = {**epoch_prefetch, **config["epoch_prefetch"]}
     if config.get("research_mode_enabled") is True:
         from .deep_research.catalog_entry import RESEARCH_INSTALL_HINT, research_workflows_installed
 

@@ -39,9 +39,6 @@ When the user provides text after `/loopx`, the host should:
    - `codex-cli`: set the visible Codex CLI TUI to `/goal <task_body>`.
    - `codex-ide-plugin`: set the visible IDE composer task to
      `/goal <task_body>` through the same `codex_cli` runtime profile.
-   - `ark-managed-agent`: submit the generated `<task_body>` once as a native
-     Goal. The Goal runtime owns continuation and terminal evaluation; do not
-     wrap its inner iterations in LoopX Turn or resubmit at phase boundaries.
    - `claude-code`: arm LoopX with `/loopx <task>`, then run native `/loop`.
    - `opencode`: call `loopx_goal_activate` from the installed LoopX OpenCode
      bridge; the bridge gates idle continuation and timer wakes through
@@ -76,7 +73,7 @@ activation paths.
 Likewise, callers must choose `trae_app` for Trae App heartbeat automation or
 `traex-cli` for the existing visible `/goal` loop.
 
-Codex App SSH, Codex CLI/IDE, and Ark Managed Agent form one native Goal host
+Codex App SSH and Codex CLI/IDE form the native Goal host
 family. They share the stable `loopx_goal_prompt_v0` body, the 4,000-character
 host budget, per-continuation `quota should-run` packets, durable LoopX
 writeback, and non-heartbeat quota accounting. Their continuation owner remains
@@ -85,7 +82,6 @@ an explicit host contract:
 | Native Goal host | Activation | Continuation and blocked-state owner |
 | --- | --- | --- |
 | Codex App SSH / Codex CLI / Codex IDE | Set a visible `/goal <task_body>`. | Native Codex Goal; after the unchanged limit it may call `update_goal(status=blocked)`, and only user `/goal resume` reactivates it. |
-| Ark Managed Agent | Submit the same prompt family once. | Managed Agent Goal runtime and its durable journal; LoopX must not emulate `/goal resume` or blindly resubmit. |
 
 This family is a prompt, quota, and state-boundary abstraction, not a claim that
 all hosts have the same transport or lifecycle API.
@@ -111,8 +107,8 @@ The verified re-entry invocation becomes the capability envelope for that
 decision. LoopX then projects the same session-scoped capability flags into
 follow-up refresh, spend, monitor, and quota commands. It never persists those
 observations as durable grants, and owner-held capabilities such as credentials
-remain user gates. This contract is shared by local visible Goal hosts and Ark
-Managed Agent Goal mode without requiring prompt regeneration.
+remain user gates. This contract is shared by local visible Goal hosts
+without requiring prompt regeneration.
 
 Agent identity follows the same fail-closed rule. `agent-onboard` keeps its
 fresh-registration path, while Codex App `start-goal --guided` consumes the

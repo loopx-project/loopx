@@ -7,11 +7,11 @@ from typing import Any
 _EXPORTS = {
     "periodic_report_lark_sink_adapter": ".periodic_report",
     "periodic_report_miaoda_html_sink_adapter": ".periodic_report",
-    "PRESET_CARD_TEMPLATE_SCHEMA_VERSION": ".card_templates",
-    "PRESET_CARD_TEMPLATES": ".card_templates",
-    "get_preset_card_template": ".card_templates",
-    "list_preset_card_templates": ".card_templates",
-    "render_preset_card_template": ".card_templates",
+    "PRESET_CARD_TEMPLATE_SCHEMA_VERSION": "..ts_bridge",
+    "PRESET_CARD_TEMPLATES": "..ts_bridge",
+    "get_preset_card_template": "..ts_bridge",
+    "list_preset_card_templates": "..ts_bridge",
+    "render_preset_card_template": "..ts_bridge",
 }
 
 __all__ = list(_EXPORTS)

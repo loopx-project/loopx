@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
@@ -20,7 +20,8 @@ from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due, monitor
 from ...registry import registry_goals
 from .managed_session_poll import (
     idle_for_poll,
-    launching_goals,
+    launch_resource,
+    launching_resources,
     poll_continuation_only,
     prioritize_deferred,
     reconcile_draining_peer_inbox,
@@ -42,10 +43,6 @@ _LOG = logging.getLogger(__name__)
 _DEFAULT_POLL_INTERVAL_SECONDS = 60.0
 _MAX_FAILURE_BACKOFF_SECONDS = 3600.0
 _SAFE_ERROR_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-
-
-class _CancelCheck(Protocol):
-    def __call__(self) -> bool: ...
 
 
 class _BindingsReaderProtocol(Protocol):
@@ -75,10 +72,7 @@ def _failure_key(lane: str, owner_id: str, item_id: str = "") -> str:
 
 
 _SESSION_FAILURE_LANES = (
-    "session.admit",
-    "watch.session",
-    "calendar.session",
-    "report.session",
+    "session.admit", "watch.session", "calendar.session", "report.session", "blocker_digest.session",
 )
 
 
@@ -551,9 +545,10 @@ def _process_managed_session(
     session_goal_id = str(session["goal_id"])
     goal_fail_key = _failure_key("continuation.session", session_id)
     enrolled = session.get("continue_goal") is True
+    resource = launch_resource(controller.store, session) if enrolled and launching else None
     continuation_only = poll_continuation_only(
         cache, key, deferred, now_mono, _DEFAULT_POLL_INTERVAL_SECONDS, enrolled=enrolled,
-        held=session_goal_id in launching, retry_at=cache.get(goal_fail_key, 0))
+        held=resource in launching, retry_at=cache.get(goal_fail_key, 0))
     if continuation_only is None:
         return
     service = ManagedSessionTurn(controller)
@@ -562,34 +557,35 @@ def _process_managed_session(
     wctx = _WitnessCtx(controller, cache, failures, witnesses, now_mono, [session_id], session_goal_id)
     report_config = {} if continuation_only else native_goal_periodic_report_config(controller, session_goal_id)
     route_ref = "managed-session:" + session_id
-    calendar_fail_key = _failure_key("calendar.session", session_id)
-    if report_config.get("enabled") is True and report_config.get("profile_preset") == "session-task" and report_config.get("route_ref") == route_ref and not wctx.active(calendar_fail_key):
-        from .session_calendar_tasks import SessionCalendarTasks
-
+    preset = report_config.get("profile_preset") if report_config.get("enabled") is True and report_config.get("route_ref") == route_ref else None
+    if preset in {"session-task", "weekly-progress"}:
+        is_task = preset == "session-task"
+        slot_key = _failure_key("calendar.session" if is_task else "report.session", session_id)
+        if not wctx.active(slot_key):
+            from .session_calendar_tasks import SessionCalendarTasks
+            from .steward_reports import ManagedSessionReports
+            try:
+                runner = SessionCalendarTasks(controller) if is_task else ManagedSessionReports(controller)
+                accepted, created = runner.frontier(session_id)
+                wctx.clear(slot_key)
+                if created:
+                    cache.pop(deferred, None)
+                    changed.append(_coerce_dict(accepted))
+                    return
+            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
+                wctx.fail(slot_key, "A managed calendar task is unavailable; its original window and work are retained" if is_task else "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_calendar" if is_task else "managed_report")
+    elif preset == "blocker-digest" and not wctx.active(_failure_key("blocker_digest.session", session_id)):
+        digest_key = _failure_key("blocker_digest.session", session_id)
+        from .managed_blocker_digest import ManagedSessionBlockerDigest
         try:
-            accepted, created = SessionCalendarTasks(controller).frontier(session_id)
-            wctx.clear(calendar_fail_key)
-            if created:
-                cache.pop(deferred, None)
-                changed.append(_coerce_dict(accepted))
-                return
+            delivered, mutated = ManagedSessionBlockerDigest(controller).deliver_due(session_id)
+            wctx.clear(digest_key)
+            if mutated:
+                changed.append(_coerce_dict(delivered))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            wctx.fail(calendar_fail_key, "A managed calendar task is unavailable; its original window and work are retained", exc, stage="managed_calendar")
-    report_fail_key = _failure_key("report.session", session_id)
-    if report_config.get("enabled") is True and report_config.get("profile_preset") == "weekly-progress" and report_config.get("route_ref") == route_ref and not wctx.active(report_fail_key):
-        from .steward_reports import ManagedSessionReports
-
-        try:
-            accepted, created = ManagedSessionReports(controller).frontier(session_id)
-            wctx.clear(report_fail_key)
-            if created:
-                cache.pop(deferred, None)
-                changed.append(_coerce_dict(accepted))
-                return
-        except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-            wctx.fail(report_fail_key, "A managed Session report is unavailable; its original window and other work are retained", exc, stage="managed_report")
+            wctx.fail(digest_key, "A managed blocker digest is unavailable; its original window and other work are retained", exc, stage="managed_blocker_digest")
     backed_off = enrolled and wctx.active(goal_fail_key)
-    if enrolled and (backed_off or session_goal_id in launching):
+    if enrolled and (backed_off or resource in launching):
         from .managed_goal_continuation import record_deferred_check
         cache[deferred] = now_mono + _DEFAULT_POLL_INTERVAL_SECONDS
         if not backed_off:
@@ -602,7 +598,7 @@ def _process_managed_session(
             accepted = advance_idle_session(service, request["actor"])
             wctx.clear(goal_fail_key)
             if accepted is not None:
-                launching.add(session_goal_id)
+                launching.add(launch_resource(controller.store, session))
                 record_check(controller, session_id, "submitted")
                 changed.append(_coerce_dict(accepted))
                 return
@@ -650,12 +646,10 @@ def _process_managed_session(
 
 
 def pump_steward_monitors(
-    controller: StewardControllerProtocol,
-    *,
-    cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """One cheap frontier check in the existing host; never consume messages."""
-    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
     if controller.closed.is_set() or cancelled():
         return []
     changed = pump_managed_session_monitors(controller, cancelled=cancelled)
@@ -701,10 +695,10 @@ def pump_steward_monitors(
 
 
 def pump_managed_session_monitors(
-    controller: StewardControllerProtocol, *, cancelled: _CancelCheck = lambda: False,
+    controller: StewardControllerProtocol, *, cancelled: Callable[[], bool] = lambda: False,
 ) -> list[dict[str, object]]:
     """Advance enrolled Goals and explicit session watches on the existing host."""
-    from ...chat_runtime import ChatTurnAcceptanceUnavailableError
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
     from .turn_release import session_owner
     changed: list[dict[str, object]] = []
     cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
@@ -712,7 +706,7 @@ def pump_managed_session_monitors(
     witnesses: dict[str, _WitnessRecord] = _ensure_dict_cache(controller, "_steward_monitor_failure_witnesses")
     sessions = list(controller.store.list_sessions())
     prioritize_deferred(sessions, cache)
-    launching = launching_goals(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
+    launching = launching_resources(controller.store, sessions, hold_seconds=2 * _DEFAULT_POLL_INTERVAL_SECONDS)
     for session in sessions:
         if cancelled():
             break

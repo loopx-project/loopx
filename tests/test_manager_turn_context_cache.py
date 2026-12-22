@@ -20,7 +20,7 @@ from loopx.capabilities.manager_context.turn_context_cache import (
     get_cached_manager_turn_context,
     put_cached_manager_turn_context,
 )
-from loopx.chat_manager import MANAGED_FOLLOWTHROUGH_CURRENT_MARKER, manager_followthrough_text
+from loopx.chat.manager import MANAGED_FOLLOWTHROUGH_CURRENT_MARKER, manager_followthrough_text
 
 
 @pytest.fixture(autouse=True)

@@ -16,9 +16,9 @@ import pytest
 
 from test_original_task_entry import cart_host as cart_host
 from test_new_goal_storage_defaults import environment as environment
-from loopx.chat_actions import ChatActionService
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.actions import ChatActionService
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.chat_turn_acceptance import CHAT_TURN_ACCEPTANCE_CAPSULE_SCHEMA
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.capabilities.native_chat.project_context import ChatProjectContexts
@@ -105,7 +105,8 @@ def test_workbench_creation_retains_only_confirmed_writes(environment, cart_host
     todo = task_row(runtime, receipt["resource_ids"]["todo_ids"][0])
     assert (todo.get("required_write_scopes") or []) == expected
 
-    # Exercise External runs against the original, undeclared Todo without configure-goal.
+    # Separate Loop, opened after Goal creation. Its own session permission applies.
+    # Explicit read-only launch through managed-handoff is covered by the HTTP launch suite.
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     answer = json.dumps({"result_kind": "wait", "classification": "observation",
         "summary": "Reviewed cart.py.", "next_action": "Verify the checks."})
@@ -126,11 +127,11 @@ def test_workbench_creation_retains_only_confirmed_writes(environment, cart_host
     done = controller.wait_for_turn(session_id=sid, turn_id=ack["turn"]["turn_id"], timeout_sec=20)
     assert done["status"] == "completed" and done["response"]["native_loopx"]["result_kind"] == "wait", done
     if agent == "codex":
-        assert [policy["type"] for policy in policies] == ["workspaceWrite" if expected else "readOnly"]
+        assert [policy["type"] for policy in policies] == ["workspaceWrite"]
     else:
         events = controller.store.events_after(sid, done["turn_id"], None)
         policy, = [evt["payload"]["sandbox_policy"] for evt in events if evt["kind"] == "turn.started"]
-        assert policy["admittedWriteScope"] == ("workspace_write" if expected else "read_only_advisory")
+        assert policy["admittedWriteScope"] == "workspace_write"
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
@@ -382,8 +383,8 @@ import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.native_chat.creation_queue import consume_creation_request, resume_creation_requests
 store = ChatSessionStore(Path(sys.argv[1]), startup_maintenance=False)
 actions = ChatActionStore(Path(sys.argv[2]))

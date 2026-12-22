@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 import loopx.chat.manager_context as context
-from loopx.chat_manager import (
+from loopx.chat.manager import (
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_CONTEXT_VERSION,
@@ -17,9 +17,9 @@ from loopx.chat_manager import (
     manager_skill_text,
     manager_workspace,
 )
-from loopx.chat_agent import CodexChatAgentError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
 )
@@ -459,7 +459,7 @@ def test_manager_prompt_uses_the_window_source_health_rows_as_guidance():
 
 
 def test_manager_reporting_guidance_scopes_diagnostics_to_the_requested_answer():
-    from loopx.chat_manager import manager_agent_objective
+    from loopx.chat.manager import manager_agent_objective
 
     for profile in ("restricted", "trusted_owner"):
         objective = manager_agent_objective(profile)
@@ -897,7 +897,7 @@ class Adapter:
 def test_trusted_manager_profile_drives_host_and_session_readback(
     monkeypatch, tmp_path
 ):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
 
     runtime_root = tmp_path / "runtime"
     _apply_manager_runtime_profile(runtime_root, "trusted_owner")
@@ -953,7 +953,7 @@ def test_trusted_manager_profile_drives_host_and_session_readback(
 def test_external_manager_channel_remains_restricted_without_scoped_host_grant(
     monkeypatch, tmp_path
 ):
-    import loopx.chat_runtime as runtime_module
+    import loopx.chat.runtime as runtime_module
 
     runtime_root = tmp_path / "runtime"
     _apply_manager_runtime_profile(runtime_root, "trusted_owner")
@@ -1012,10 +1012,7 @@ def test_trusted_manager_profile_rejects_endpoint_that_cannot_enforce_it(
         "sandbox": "danger-full-access",
     }
 
-    with pytest.raises(
-        CodexChatAgentError,
-        match="requires the Codex or Antigravity endpoint",
-    ) as caught:
+    with pytest.raises(CodexChatAgentError) as caught:
         runtime._start_adapter(
             agent_id="claude-code",
             work_dir=tmp_path,
@@ -1025,7 +1022,11 @@ def test_trusted_manager_profile_rejects_endpoint_that_cannot_enforce_it(
         )
 
     assert caught.value.error_code == "manager_runtime_endpoint_unsupported"
-    assert "Select the Codex or Antigravity Agent" in caught.value.gate["next_action"]
+    assert caught.value.gate["kind"] == "host_tool_gate"
+    for guidance in (str(caught.value), caught.value.gate["next_action"]):
+        assert "Codex" in guidance and "Antigravity CLI" in guidance
+        assert "Antigravity" in guidance.replace("Antigravity CLI", "")
+    assert "restricted" in caught.value.gate["next_action"]
 
 
 @pytest.mark.parametrize("initial_profile,next_profile", [("restricted", "trusted_owner"), ("trusted_owner", "restricted")])

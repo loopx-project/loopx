@@ -10,9 +10,9 @@ from urllib.parse import urlencode
 import pytest
 
 from test_goal_amendment_authority import source_goal, _root  # noqa: F401
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.effect_runtime import restart_effect_runtime
 
 

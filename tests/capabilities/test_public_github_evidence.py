@@ -102,7 +102,7 @@ def test_partial_reads_are_observed_not_admitted_or_complete(monkeypatch):
 def test_source_observation_and_completion_clocks_follow_reads(monkeypatch, contents, status):
     from datetime import datetime, timedelta, timezone
 
-    from loopx.extensions.lark.presentation.message_card import build_lark_markdown_reply_card
+    from loopx.extensions.lark.ts_bridge import build_lark_markdown_reply_card
 
     started = datetime(2026, 1, 1, tzinfo=timezone.utc)
     current = started
@@ -178,7 +178,7 @@ def test_failed_source_identifies_reached_step_without_exception_details(
 
 
 def test_partial_http_failure_step_reaches_cli_and_shared_sinks(tmp_path, monkeypatch):
-    from loopx.extensions.lark.presentation.message_card import build_lark_markdown_reply_card
+    from loopx.extensions.lark.ts_bridge import build_lark_markdown_reply_card
 
     monkeypatch.setattr(provider, "_read", reader)
     p = plan([REF, SECOND])
@@ -275,7 +275,7 @@ def test_partial_downstream_projection_retains_until_all_sources_read_back(tmp_p
 
 
 def test_existing_lark_sink_preserves_shared_readback_facts(tmp_path, monkeypatch):
-    from loopx.extensions.lark.presentation.message_card import build_lark_markdown_reply_card
+    from loopx.extensions.lark.ts_bridge import build_lark_markdown_reply_card
     monkeypatch.setattr(provider, "_read", reader)
     p = plan()
     receipt = provider.execute_public_github(p)["receipt"]
@@ -292,7 +292,7 @@ def test_existing_lark_sink_preserves_shared_readback_facts(tmp_path, monkeypatc
 
 def test_long_readback_uses_existing_lossless_lark_transport(monkeypatch):
     from loopx.extensions.lark.outbound import split_lark_outbound_text
-    from loopx.extensions.lark.presentation.message_card import build_lark_markdown_reply_card
+    from loopx.extensions.lark.ts_bridge import build_lark_markdown_reply_card
     monkeypatch.setattr(provider, "_read", reader)
     p = plan()
     receipt = provider.execute_public_github(p)["receipt"]

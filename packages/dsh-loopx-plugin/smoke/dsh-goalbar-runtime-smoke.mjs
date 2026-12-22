@@ -365,23 +365,21 @@ async function openPackedConnection(host, service) {
   const harnessRequire = createRequire(join(packageRoot, 'package.json'))
   const dshRequire = createRequire(harnessRequire.resolve('@deepseek-ai/dsh/package.json'))
   const appRequire = createRequire(dshRequire.resolve('@deepseek-ai/dsh-web-app/package.json'))
-  const [{ Context }, { HostConnectionService }, { WebServer }] = await Promise.all([
+  const [{ Context }, Connection, { WebServer }] = await Promise.all([
     import(pathToFileURL(harnessRequire.resolve('@deepseek-ai/cordis')).href),
     import(pathToFileURL(harnessRequire.resolve('@deepseek-ai/dsh-client-connection')).href),
     import(pathToFileURL(appRequire.resolve('@deepseek-ai/dsh-host-webserver')).href),
   ])
   const ctx = new Context()
   await ctx.plugin(WebServer, { host: '127.0.0.1', port: 0 })
-  // 0.1.5 constructs the service as `(ctx, trustedHosts, browserAuth)`. The
-  // deployment's Connection plugin owns the concrete browser-auth face and is
-  // gated on a `credentials` service, so this carrier probe supplies its own
-  // permissive face to isolate the host-half state machine; the real fence is
-  // asserted by the real-profile phase against the installed application.
-  const connection = new HostConnectionService(ctx, [], {
-    isAuthenticated: () => true,
-    authorizeIndex: () => true,
-    authenticatedUrl: url => url,
-  })
+  // DSH 0.3 mounts Connection through its plugin so the `connection.authentication`
+  // service is provided before `HostConnectionService` is constructed. This carrier
+  // probe registers a permissive verifier to isolate the host-half state machine;
+  // the real fence is asserted by the real-profile phase against the installed app.
+  await ctx.plugin(Connection)
+  const connection = ctx.get('connection')
+  const peer = connection.createPeer({ principal: { kind: 'owner' } })
+  connection.authentication.register({ authenticate: () => peer })
   const disposeRpc = host.registerGoalBarConnectionRpc(connection, service)
   return {
     baseUrl: `http://127.0.0.1:${String(ctx.webServer.port)}`,
@@ -467,7 +465,7 @@ async function exercisePackedService(installed) {
       signal,
       connection.sharedApi,
     )
-    assert.equal(result.response.status, 200)
+    assert.equal(result.response.status, 200, `unexpected RPC status: ${JSON.stringify(result.body)}`)
     assert.equal(result.body.rpcId, result.rpcId)
     return result.body.result
   }
@@ -788,7 +786,12 @@ async function materializeServedClient(source) {
   const { document, styles } = createStyleDocument()
   const context = vm.createContext({ document })
   context.window = context
-  const staticModules = Object.fromEntries([...approvedRequires].map(id => [id, Object.freeze({})]))
+  // DSH 0.3 accepts static module registrations as an iterable of
+  // `{ id, factory }` rows instead of a plain namespace map.
+  const staticModules = [...approvedRequires].map(id => ({
+    id,
+    factory: () => Object.freeze({}),
+  }))
   const modules = await createClientModuleSystem(context, staticModules)
   vm.runInContext(source, context, { filename: 'served-client.js' })
   const client = await modules.import(packageId, '', {})

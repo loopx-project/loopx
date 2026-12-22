@@ -1128,6 +1128,7 @@ def test_cli_install_mode_follows_the_loaded_core(
     ("assembly", "reason"),
     [
         ("complete", None),
+        ("unowned-workspace", "release_dependency_unavailable"),
         ("normalized-pins", None),
         ("missing-pin", "invalid_companion_metadata"),
         ("duplicate-pin", "invalid_companion_metadata"),
@@ -1143,6 +1144,7 @@ def test_cli_install_mode_follows_the_loaded_core(
         ("truncated-description", "release_dependency_unavailable"),
         ("different-version", "release_dependency_unavailable"),
         ("unowned-handler", "unowned_files"),
+        ("aliased-prefix", None),
         ("missing-helper", "missing_files"),
         ("missing-catalog", "missing_files"),
     ],
@@ -1153,7 +1155,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
     from importlib.metadata import PackageNotFoundError
     from importlib.machinery import ModuleSpec
 
-    from loopx import python_install_owner
+    from loopx import cli_runtime, python_install_owner
 
     from loopx.capabilities.benchmark_catalog.catalog_entry import BENCHMARK_TOOLKIT_STARTUP_MODULES
 
@@ -1189,6 +1191,14 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
           if name != "loopx.capabilities.benchmark_toolkit"),
     )
 
+    install_prefix = tmp_path
+    if assembly == "aliased-prefix":
+        install_prefix = tmp_path / "prefix-alias"
+        try:
+            install_prefix.symlink_to(tmp_path, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"directory symlink unavailable: {exc}")
+
     def write_distribution(name: str, release: str, *, pins=(), assets=()) -> PathDistribution:
         info = tmp_path / f"{name.replace('-', '_')}-{release}.dist-info"
         info.mkdir()
@@ -1205,7 +1215,7 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
             path = tmp_path / asset
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"\n")
-        return PathDistribution(info)
+        return PathDistribution(install_prefix / info.name)
 
     installed = {}
     for name in packages:
@@ -1265,7 +1275,14 @@ def test_split_cli_compatibility_requires_exact_release_metadata(
         python_install_owner, "find_spec", lambda name: ModuleSpec(name, loader=None, origin=str(origins[name])),
     )
 
+    def inspect_workspace(*, builtin_cli_present: bool) -> dict[str, bool]:
+        assert builtin_cli_present is False
+        assert reason is None or assembly == "unowned-workspace"
+        return {"ready": assembly != "unowned-workspace"}
+
+    monkeypatch.setattr(cli_runtime, "inspect_workspace_distribution", inspect_workspace)
     state = python_install_owner.inspect_cli_compatibility_distribution()
+    assert python_install_owner.split_cli_compatibility_ready() is state["ready"]
 
     assert state["installed"] is True
     assert state["ready"] is (reason is None)

@@ -10,10 +10,12 @@ import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {normalizeExploreMetricProfile} from "../capabilities/explore_measurements.ts";
 import {jsonObject, optionalNonEmptyString} from "../runtime_decode.ts";
+import {normalizeStageThenSwapConfig} from "../quota/stage_then_swap.ts";
 import {
   defaultManagedRatchetMetricProfile,
   resolveManagedOperatorConfig,
 } from "./managed_operator_config.ts";
+import {isLongHorizonWorkload} from "./semantic_unit_fold_core.ts";
 import {decodeSemanticUnitFoldOption} from "./semantic_unit_fold_settlement.ts";
 
 export const TURN_EXECUTION_CONFIG_SCHEMA = "loopx_turn_execution_config_v0";
@@ -133,7 +135,7 @@ function resolveSettleTrigger(value: unknown): "validated_completion" | "validat
   return value as "validated_completion" | "validated_progress_or_completion";
 }
 
-function resolveEffectiveFold(params: JsonObject): {
+function resolveEffectiveFold(params: JsonObject, longGoal: boolean): {
   enabled: boolean;
   mode: "off" | "high_watermark";
   source: "cli" | "goal_policy" | "default";
@@ -234,6 +236,10 @@ function resolveEffectiveFold(params: JsonObject): {
     enabled: true,
     mode: "high_watermark",
   };
+  // A CLI override may tighten the budget but cannot relabel a long Goal.
+  if (longGoal || [goalFoldJson, cliFoldJson].some(fold => isLongHorizonWorkload(fold?.workload_class))) {
+    mergedRaw.workload_class = "long_horizon";
+  }
   const highWatermarkRatio = optionalBoundedNumber(
     mergedRaw.high_watermark_ratio,
     "semantic_unit_fold.high_watermark_ratio",
@@ -437,7 +443,19 @@ function resolveEffectiveResearchMode(params: JsonObject): {
 
 /** Resolve the unified effective Turn execution configuration across CLI and Goal policy. */
 export function resolveTurnExecutionConfig(params: JsonObject): JsonObject {
-  const fold = resolveEffectiveFold(params);
+  const policy = jsonObject(params.goal_policy);
+  // Native Chat supplies the enrolled session state independently of user fold options.
+  const longGoal = params.managed_goal_continuation === true
+    || [policy?.workload_class, jsonObject(policy?.turn_execution)?.workload_class].some(isLongHorizonWorkload);
+  const fold = resolveEffectiveFold(params, longGoal);
+  const epoch = jsonObject(params.epoch_prefetch);
+  // Budget inheritance cannot enable either mechanism or share a debug exemption.
+  const longEpoch = epoch?.enabled === true && (
+    longGoal || isLongHorizonWorkload(fold.semantic_unit_fold?.workload_class)
+    || isLongHorizonWorkload(epoch.workload_class)
+  );
+  const epochPolicy = longEpoch ? {...epoch, workload_class: "long_horizon"} : epoch;
+  if (longEpoch) normalizeStageThenSwapConfig(epochPolicy);
   const research = resolveEffectiveResearchMode(params);
   const active = fold.enabled || research.enabled;
 
@@ -460,6 +478,7 @@ export function resolveTurnExecutionConfig(params: JsonObject): JsonObject {
     fold_mode: fold.mode,
     fold_source: fold.source,
     semantic_unit_fold: fold.semantic_unit_fold,
+    ...(epochPolicy ? {epoch_prefetch: epochPolicy} : {}),
     research_mode_enabled: research.enabled,
     research_mode_source: research.source,
     research_mode: research.config,

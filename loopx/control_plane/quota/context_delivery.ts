@@ -1,7 +1,9 @@
 /** Presentation of immutable quota, Turn and work-context captures. No admission or state writes.
  * Confirmed final input and explicit native-hook continuity assumptions remain
  * distinct; successful capture handoff alone is never retained-input proof. */
+import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
+import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
@@ -50,6 +52,45 @@ export function compactTodoContextSource(content: JsonObject): JsonObject {
     result = {...result, authority_read: {...authority, todo_read_model: metadata}};
   }
   return result;
+}
+
+const CANDIDATE_LANES = ["runnable_candidates", "blocked_candidates"];
+const CANDIDATE_PROSE = ["text", "title", "note"];
+
+function indexedCandidateGate(value: unknown): JsonObject | null {
+  const gate = jsonObject(value), ids = new Set<string>();
+  if (gate?.schema_version !== "capability_gate_v0") return null;
+  for (const lane of CANDIDATE_LANES) {
+    const rows = gate[lane];
+    if (!Array.isArray(rows)) return null;
+    for (const row of rows) {
+      const id = jsonObject(row)?.todo_id;
+      if (typeof id !== "string" || !id || ids.has(id)) return null;
+      ids.add(id);
+    }
+  }
+  return gate;
+}
+
+function hasCandidateProseSchema(row: JsonObject): boolean {
+  return row.schema_version === COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
+    && CANDIDATE_PROSE.every(key => !Object.hasOwn(row, key) || typeof row[key] === "string");
+}
+
+// Only authoring strings may move behind the capture reader. Keep every
+// candidate in order with current ownership, capabilities and unknown controls.
+export function compactRunnableCandidates(value: unknown, selectedId: string): JsonObject[] | null {
+  const gate = indexedCandidateGate(value);
+  if (gate?.action !== "run") return null;
+  const rows = gate.runnable_candidates as JsonObject[];
+  if (rows.length < 2 || rows.length !== gate.runnable_count || !rows.some(row => row.todo_id === selectedId)
+      || !rows.every(row => hasCandidateProseSchema(row) && typeof row.todo_id === "string" && row.todo_id.trim() === row.todo_id)) return null;
+  return rows.map(row => {
+    if (row.todo_id === selectedId) return row;
+    const copy = {...row};
+    for (const key of CANDIDATE_PROSE) delete copy[key];
+    return copy;
+  });
 }
 
 function parentAt(root: JsonObject, path: Path): Record<string | number, unknown> {
@@ -270,28 +311,21 @@ function freshPaths(context: JsonObject, surface: Surface, legacyQuotaFields: re
     }
   };
   const candidates = (value: unknown, path: Path) => {
-    const gate = jsonObject(value), ids = new Set<string>();
-    const lanes = ["runnable_candidates", "blocked_candidates"];
-    if (gate?.schema_version !== "capability_gate_v0"
-        || lanes.some(lane => !Array.isArray(gate[lane]) || (gate[lane] as unknown[]).some(value => {
-          const row = jsonObject(value), id = row?.todo_id;
-          if (typeof id !== "string" || !id || ids.has(id)) return true;
-          ids.add(id); return false;
-        }))) { paths.push(path); return; }
+    const gate = indexedCandidateGate(value);
+    if (!gate) { paths.push(path); return; }
     for (const [field, item] of Object.entries(gate)) {
-      if (!lanes.includes(field)) { paths.push([...path, field]); continue; }
+      if (!CANDIDATE_LANES.includes(field)) { paths.push([...path, field]); continue; }
       if (!(item as unknown[]).length) { paths.push([...path, field]); continue; }
       (item as JsonObject[]).forEach((row, i) => {
         const prefix = [...path, field, i];
-        if (row.schema_version !== COORDINATION_STATE_CONTRACT.todo_read_record.item_schema_version
-            || ["text", "title", "note"].some(key => Object.hasOwn(row, key) && typeof row[key] !== "string")) {
+        if (!hasCandidateProseSchema(row)) {
           paths.push(prefix); return;
         }
         // Reuse only registered authoring strings through the exact codec.
         // Selection, order, revisions, ownership, capability facts, handoffs and
         // all unknown controls remain current literals, even when unchanged.
         for (const key of Object.keys(row))
-          if (!["text", "title", "note"].includes(key)) paths.push([...prefix, key]);
+          if (!CANDIDATE_PROSE.includes(key)) paths.push([...prefix, key]);
       });
     }
   };
@@ -627,7 +661,34 @@ function targetBinding(request: JsonObject, context: JsonObject, surface: Surfac
   return binding;
 }
 
-function compatible(base: JsonObject, target: JsonObject): boolean {
+// The cursor identifies the intended owner. Both saved projections may
+// predate the host's write checks, so verify their declared owners as well.
+function projectionOwners(context: JsonObject, managed: boolean): (JsonObject | null)[] {
+  if (!managed) return [context];
+  const packet = jsonObject(context.request);
+  return [packet, jsonObject(packet?.task_context), jsonObject(jsonObject(packet?.detail_ref)?.captured_decision)];
+}
+
+function compatible(base: JsonObject, target: JsonObject, prior: JsonObject, current: JsonObject): boolean {
+  const managed = target.surface === "managed_model_input";
+  const before = projectionOwners(prior, managed), after = projectionOwners(current, managed);
+  for (const source of [...before, ...after]) {
+    if (!source) continue;
+    if ((source.goal_id !== undefined && source.goal_id !== target.goal_id)
+        || (source.agent_id !== undefined && source.agent_id !== target.agent_id)
+        || (source.agent_identity != null && jsonObject(source.agent_identity)?.agent_id !== target.agent_id)) return false;
+  }
+  // Older unbound captures can compare only with other unbound captures.
+  let reference: unknown;
+  for (const [index, source] of after.entries()) {
+    const ref = source?.goal_ref;
+    if (!equal(before[index]?.goal_ref, ref)) return false;
+    if (ref === undefined) continue;
+    const parsed = parseExactGoalRef(ref);
+    if (parsed.kind !== "parsed" || parsed.value.goalId.value !== target.goal_id
+        || (reference !== undefined && !equal(reference, ref))) return false;
+    reference = ref;
+  }
   return ["goal_id", "agent_id", "session_id", "context_epoch", "projection_version", "surface", "continuity_generation"]
     .every(key => base[key] === target[key]);
 }
@@ -644,8 +705,8 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** An oversized mandatory list can move to a pinned read, never to optional
- * history. Incomplete coverage still requires every outcome before work. */
+/** Budget the whole requirement block, including open gaps. Keep small lists
+ * inline. Larger lists can move to a pinned read, always before work. */
 function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
   const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
   const sources = jsonObject(channel?.work_context)?.sources;
@@ -657,7 +718,7 @@ function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
         || content?.status !== "loaded" || content.ok === false || content.read_complete === false
         || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
         || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
-        || bytes(requirements.outcomes) <= 64_000) return [];
+        || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
     const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
       + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
     return [{index, selector}];
@@ -733,7 +794,7 @@ export function encodeContextDelivery(request: JsonObject, legacyQuotaFields: re
   const fileBacked = !retained && continuity?.basis === "captured_file"
     && continuity.capture_bytes_verified === true && equal(continuity.target, binding);
   if (surface === "managed_inbox" && !fileBacked) return fullResult("source_not_reusable");
-  if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target)
+  if (!binding || !prior || (!confirmed && !assumed && !fileBacked) || !compatible(binding, target, prior, context)
       || (fileBacked && binding.capture_id === target.capture_id)
       || binding.context_digest !== digest(prior)) return fullResult("baseline_unavailable");
   const depth = baseline?.ancestry;
@@ -801,7 +862,7 @@ export function restoreContextDelivery(request: JsonObject, legacyQuotaFields: r
     const fileBacked = delivery.continuity_basis === "captured_file";
     if (surface === "managed_inbox" && !fileBacked) return fallback();
     if (delivery.schema_version !== VERSION || delivery.mode !== "delta" || !equal(delivery.target, target)
-        || !equal(delivery.base, base) || !compatible(base, target) || base.context_digest !== digest(context)
+        || !equal(delivery.base, base) || !compatible(base, target, context, currentContext) || base.context_digest !== digest(context)
         || (fileBacked && base.capture_id === target.capture_id)
         || !Number.isSafeInteger(baseline.ancestry) || Number(baseline.ancestry) < 0
         || delivery.ancestry !== Number(baseline.ancestry) + 1 || Number(delivery.ancestry) > MAX_ANCESTRY) return fallback();

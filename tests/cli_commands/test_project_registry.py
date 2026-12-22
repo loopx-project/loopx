@@ -65,6 +65,30 @@ def _atlas_registration_args(registry_path: Path, knowledge_root: Path) -> list[
     ]
 
 
+def test_registration_replays_without_rewriting_legacy_metadata(recoverable_registration):
+    arguments = recoverable_registration
+    created = project_registry.register_project_goal(**arguments)
+    path = arguments["registry_path"]
+    registry = json.loads(path.read_text())
+    policy = registry["goals"][0]["coordination"]
+    assert "requires_parent_approval" not in policy
+    policy["requires_parent_approval"] = ["publish", "custom"]
+    path.write_text(json.dumps(registry))
+    before = path.read_bytes()
+
+    replay = project_registry.register_project_goal(**arguments)
+    assert replay["changed"] is False
+    assert replay["goal"] == created["goal"]
+    assert replay["storage_selection"]["provider_revision"] == created["storage_selection"]["provider_revision"]
+    with pytest.raises(ValueError, match="conflicts with existing registration"):
+        project_registry.register_project_goal(**{**arguments, "objective": "Changed request"})
+    assert path.read_bytes() == before
+    policy["write_scope"] = ["extra/**"]
+    path.write_text(json.dumps(registry))
+    with pytest.raises(ValueError, match="conflicts with existing registration"):
+        project_registry.register_project_goal(**arguments)
+
+
 def test_completed_registration_replays_after_later_work_and_preserves_display(recoverable_registration):
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.todos import add_goal_todo

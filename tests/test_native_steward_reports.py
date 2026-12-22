@@ -66,8 +66,8 @@ def configured_local_report(steward, tmp_path, monkeypatch, provider="sqlite", s
 def test_report_publication_recovery(steward, tmp_path, monkeypatch, provider, route):
     """Recover one generation through successive interruptions without repeating effects."""
     from loopx.capabilities.periodic_report import incremental, review
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
     from tests.control_plane.test_quota_settlement_cli import _spend_run_count
 
     expected = json.loads((Path(__file__).parent / "verify_tree/steward_publication.json").read_text())[route]
@@ -174,16 +174,24 @@ def test_report_publication_recovery(steward, tmp_path, monkeypatch, provider, r
 
 
 def test_local_report_rejects_source_substitution_before_original_model(steward, tmp_path, monkeypatch):
+    from datetime import timezone
+
+    from loopx.capabilities.periodic_report.cadence_journal import admit_cadence_window
     from loopx.capabilities.periodic_report.pending_intent import _canonical_digest
     from loopx.registry import atomic_write_json
 
     session, reports, _, _ = configured_local_report(steward, tmp_path, monkeypatch)
     store, _, bot, _, _, capture, _ = steward
     sid = session["session_id"]
-    reports.frontier(sid)
-    _, window = reports.current_window(sid)
-    request = {"actor": reports.selected(sid)["actor"], "report_window_id": window["window_id"]}
+    # Admit the real window without launching a competing report Turn.
     messages, calls, writes = store.messages(sid), capture.read_bytes(), list(bot.writes)
+    actor = reports.selected(sid)["actor"]
+    window = admit_cadence_window(
+        runtime_root=reports.goal_runtime_root(actor["goal_id"]),
+        goal_id=actor["goal_id"], agent_id=actor["agent_id"],
+        subscription=reports.subscription(sid), now=datetime.now(timezone.utc),
+    )["window"]
+    request = {"actor": actor, "report_window_id": window["window_id"]}
     reports.prepare(request, None)
     folder = attempt_directory(reports.root, window)
     original_source = (folder / "source.json").read_bytes()
@@ -494,7 +502,7 @@ def test_report_quota_failure_continues_once_after_native_no_effects_and_availab
         steward, tmp_path, monkeypatch, advance_report_day, retry):
     import copy
     import time
-    from loopx.chat_agent import CodexChatAgentError
+    from loopx.chat.agent import CodexChatAgentError
     from loopx.capabilities.native_chat import steward_turn
     from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
     from loopx.control_plane.turn_driver.journal_store import turn_journal_path
@@ -1115,8 +1123,8 @@ def _setup_missed_report_failure(steward, tmp_path, monkeypatch, provider, local
 
 
 def _restart_steward_runtime(store, runtime):
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     runtime.close()
     restarted = ChatRuntimeController(
@@ -1645,7 +1653,7 @@ def test_periodic_report_uses_shipped_reporting_templates_and_respects_workspace
     from datetime import timezone
     from loopx.capabilities.periodic_report import cadence_runtime
     import loopx.capabilities.native_chat.steward_reports as report_host
-    from loopx.chat_manager import manager_reporting_text, session_reporting_text
+    from loopx.chat.manager import manager_reporting_text, session_reporting_text
 
     point = datetime.now(timezone.utc).replace(hour=9, minute=1, second=0, microsecond=0) - timedelta(days=2)
 

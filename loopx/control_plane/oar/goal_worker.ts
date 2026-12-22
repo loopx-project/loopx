@@ -7,7 +7,7 @@
  * through one quota-gated, backoff-aware, lease-fenced persistent loop instead
  * of duplicating host-specific state machines per CLI.
  */
-import { execFile as execFileCallback } from "node:child_process";
+import { execFile as execFileCallback, type ExecFileException } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { promises as fs, realpathSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
@@ -44,9 +44,9 @@ export const TERMINAL_STATE_SCHEMA_VERSION = "goal_terminal_state_v0";
 export const SOURCE_COMPLETENESS_SCHEMA_VERSION = "goal_terminal_source_completeness_v0";
 export const DEFAULT_RETRY_MINUTES = 3;
 export const MAX_RETRY_MINUTES = 30;
-export const DEFAULT_TURN_TIMEOUT_MS = 120 * 60 * 1000;
+export const DEFAULT_TURN_TIMEOUT_MS: number | null = null;
 export const DEFAULT_MAX_TURNS = 10_000;
-export const DEFAULT_MAX_DURATION_MS = 30 * 24 * 60 * 60 * 1000;
+export const DEFAULT_MAX_DURATION_MS: number | null = null;
 export const LEASE_STALE_MS = 5 * 60 * 1000;
 export const DEFAULT_LEASE_HEARTBEAT_MS = 60 * 1000;
 export const DEFAULT_MAX_DISPATCH_REJECTIONS = 3;
@@ -58,6 +58,13 @@ export class GoalWorkerLeaseLostError extends Error {
   }
 }
 
+interface LocalSchedulerHint {
+  readonly recheck_after_seconds?: number;
+  readonly unchanged_poll_limit?: number;
+  readonly recommended_interval_minutes?: number;
+  readonly example_progression_minutes?: readonly number[];
+}
+
 export interface GoalQuotaDecision {
   readonly ok?: boolean;
   readonly should_run?: boolean;
@@ -67,16 +74,15 @@ export interface GoalQuotaDecision {
     readonly action?: string;
     readonly reset_policy?: { readonly reset_token?: string };
     readonly unchanged_poll?: {
+      readonly final_quota_replan_check_enabled?: boolean;
+      readonly final_quota_replan_check_action?: string | null;
       readonly local_scheduler?: string | Record<string, unknown>;
       readonly limits?: { readonly local_scheduler?: number };
       readonly after_limits?: { readonly local_scheduler?: string };
     };
     readonly cold_path_detail?: {
-      readonly local_scheduler?: {
-        readonly unchanged_poll_limit?: number;
-        readonly recommended_interval_minutes?: number;
-        readonly example_progression_minutes?: readonly number[];
-      };
+      readonly frontier_recheck?: { readonly frontier_recheck_after_seconds?: number };
+      readonly local_scheduler?: LocalSchedulerHint;
     };
   };
   readonly goal_frontier_projection?: {
@@ -90,6 +96,7 @@ export interface GoalQuotaDecision {
       readonly schema_version?: string;
       readonly user_todos?: string;
       readonly agent_todos?: string;
+      readonly goal_acceptance?: string | null;
     };
   };
 }
@@ -135,6 +142,7 @@ export interface GoalWorkerLock {
 
 export interface GoalWaitPlan {
   readonly stop: boolean;
+  readonly finalCheck?: true;
   readonly minutes?: number;
   readonly schedulerToken?: string;
   readonly unchangedPolls?: number;
@@ -177,8 +185,8 @@ export interface RunOarGoalWorkerOptions {
   readonly provider?: string | null;
   readonly permissionMode?: LoopxPermissionMode;
   readonly maxTurns?: number;
-  readonly maxDurationMs?: number;
-  readonly turnTimeoutMs?: number;
+  readonly maxDurationMs?: number | null;
+  readonly turnTimeoutMs?: number | null;
   readonly leaseHeartbeatIntervalMs?: number;
   readonly maxDispatchRejections?: number;
   readonly maxCycles?: number;
@@ -275,7 +283,8 @@ export function isGoalTerminalNoFollowup(decision: GoalQuotaDecision | null | un
   const terminal = frontier?.terminal_state;
   const completeness = frontier?.source_completeness;
   return Boolean(
-    decision?.should_run === false &&
+    decision?.ok !== false &&
+      decision?.should_run === false &&
       decision?.effective_action === EffectiveAction.TERMINAL_NO_FOLLOWUP &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
@@ -283,7 +292,8 @@ export function isGoalTerminalNoFollowup(decision: GoalQuotaDecision | null | un
       terminal?.source === "validated_goal_closure" &&
       completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
       completeness?.user_todos === "valid" &&
-      completeness?.agent_todos === "valid",
+      completeness?.agent_todos === "valid" &&
+      (completeness.goal_acceptance === undefined || completeness.goal_acceptance === "accepted"),
   );
 }
 
@@ -303,11 +313,7 @@ export function computeGoalWaitPlan(
   const unchanged = hint.unchanged_poll ?? {};
   const legacyLocal =
     typeof unchanged.local_scheduler === "object" && unchanged.local_scheduler !== null
-      ? (unchanged.local_scheduler as {
-          readonly unchanged_poll_limit?: number;
-          readonly recommended_interval_minutes?: number;
-          readonly example_progression_minutes?: readonly number[];
-        })
+      ? (unchanged.local_scheduler as LocalSchedulerHint)
       : null;
   const local = hint.cold_path_detail?.local_scheduler ?? legacyLocal;
   if (
@@ -324,6 +330,11 @@ export function computeGoalWaitPlan(
     const limit = Number(unchanged.limits?.local_scheduler);
     const afterLimit = String(unchanged.after_limits?.local_scheduler ?? "");
     if (unchangedPolls + 1 >= limit && afterLimit === "stop_tick_loop") {
+      if (limit > 0 && decision?.ok !== false && decision?.should_run === false &&
+          unchanged.final_quota_replan_check_enabled === true &&
+          unchanged.final_quota_replan_check_action === "rerun_quota_should_run_once") {
+        return { stop: true, finalCheck: true };
+      }
       return { stop: true };
     }
   } else if (Number.isInteger(local.unchanged_poll_limit)) {
@@ -335,23 +346,33 @@ export function computeGoalWaitPlan(
     ? local.example_progression_minutes.filter((value) => Number(value) > 0)
     : [];
   const fallback = Number(local.recommended_interval_minutes ?? DEFAULT_RETRY_MINUTES);
-  const minutes = progression.length
+  const interval = progression.length
     ? Number(progression[Math.min(unchangedPolls, progression.length - 1)])
     : fallback;
+  // Cap coarse backoff at the earliest recheck, retaining the local one-minute floor.
+  let minutes = Number.isFinite(interval) && interval > 0 ? interval : DEFAULT_RETRY_MINUTES;
+  for (const seconds of [local.recheck_after_seconds, hint.cold_path_detail?.frontier_recheck?.frontier_recheck_after_seconds]) {
+    if (typeof seconds === "number" && Number.isSafeInteger(seconds) && seconds > 0) {
+      minutes = Math.min(minutes, Math.max(1, seconds / 60));
+    }
+  }
   return {
     stop: false,
-    minutes: Number.isFinite(minutes) && minutes > 0 ? minutes : DEFAULT_RETRY_MINUTES,
+    minutes,
     schedulerToken: token,
     unchangedPolls: unchangedPolls + 1,
   };
+}
+
+function retryMinutes(priorFailures: number): number {
+  return Math.min(DEFAULT_RETRY_MINUTES * 2 ** Math.min(priorFailures, 4), MAX_RETRY_MINUTES);
 }
 
 export function computeGoalRetryPlan(
   state: Pick<GoalWorkerState, "probeRetryCount">,
 ): { readonly minutes: number; readonly probeRetryCount: number } {
   const count = Number(state.probeRetryCount || 0);
-  const minutes = Math.min(DEFAULT_RETRY_MINUTES * 2 ** Math.min(count, 4), MAX_RETRY_MINUTES);
-  return { minutes, probeRetryCount: count + 1 };
+  return { minutes: retryMinutes(count), probeRetryCount: count + 1 };
 }
 
 export function buildGoalQuotaArgs(
@@ -761,24 +782,29 @@ export function createGoalQuotaProbe(options: {
     // execFile forwards AbortSignal to spawn without its configured killSignal.
     const stopProbe = () => { execution.child.kill("SIGKILL"); };
     signal?.addEventListener("abort", stopProbe, { once: true });
-    let stdout = "";
+    let stdout: string;
+    let failure: ExecFileException | undefined;
     try {
       stdout = (await execution).stdout;
     } catch (error) {
       signal?.throwIfAborted();
-      const errOut = (error as { readonly stdout?: unknown })?.stdout;
-      if (typeof errOut === "string" && errOut.trim()) {
-        stdout = errOut;
-      } else {
+      // Only a normal CLI exit with status 1 can carry a structured failure.
+      // A killed or truncated probe may already have written plausible JSON.
+      const err = error as ExecFileException & { stdout?: unknown };
+      if (err.code !== 1 || err.killed || err.signal || typeof err.stdout !== "string" || !err.stdout.trim()) {
         throw error;
       }
+      failure = err;
+      stdout = err.stdout;
     } finally {
       signal?.removeEventListener("abort", stopProbe);
     }
-    const decision = JSON.parse(stdout || "{}") as GoalQuotaDecision;
+    signal?.throwIfAborted();
+    const decision = JSON.parse(stdout) as GoalQuotaDecision;
     if (!decision || typeof decision !== "object" || Array.isArray(decision)) {
       throw new Error("loopx quota should-run returned a non-object payload");
     }
+    if (failure && decision.ok !== false) throw failure;
     return decision;
   };
 }
@@ -832,7 +858,7 @@ function reconcileInFlightDispatchFromStream(
 
 function reconcileInFlightDispatchFromRecords(
   hub: OarSessionHub,
-  openSessionKey: string,
+  openSessionKey: string | null,
   inFlight: GoalWorkerInFlightDispatch,
 ): InFlightReconciliation {
   const streamKeys: string[] = [];
@@ -1086,7 +1112,10 @@ export async function runOarGoalWorker(
 
     const sleepWithLeaseWatch = async (requestedMs: number): Promise<boolean> => {
       if (leaseLost || terminatedBySignal) return false;
-      const delayMs = Math.min(requestedMs, maxDurationMs - (now() - state.startedAt));
+      const delayMs =
+        maxDurationMs !== null && maxDurationMs > 0
+          ? Math.min(requestedMs, maxDurationMs - (now() - state.startedAt))
+          : requestedMs;
       if (delayMs <= 0) return true;
       let timer: ReturnType<typeof setTimeout> | undefined;
       const wait = options.sleepImpl ? options.sleepImpl(delayMs) : new Promise<void>((resolve) => {
@@ -1120,15 +1149,19 @@ export async function runOarGoalWorker(
     };
 
     const durationExceeded = new Error("Goal duration budget exhausted");
-    const probeWithDeadline = async (remainingMs: number): Promise<GoalQuotaDecision> => {
+    const probeWithDeadline = async (remainingMs: number | null): Promise<GoalQuotaDecision> => {
       if (leaseLost || terminatedBySignal) {
         throw options.signal?.reason ?? new Error("Goal worker terminated");
       }
       const controller = new AbortController();
       activeProbe = controller;
-      const timeoutMs = Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs);
+      const timeoutMs =
+        remainingMs !== null ? Math.min(QUOTA_PROBE_TIMEOUT_MS, remainingMs) : QUOTA_PROBE_TIMEOUT_MS;
       const timer = setTimeout(
-        () => controller.abort(remainingMs <= QUOTA_PROBE_TIMEOUT_MS ? durationExceeded : undefined),
+        () =>
+          controller.abort(
+            remainingMs !== null && remainingMs <= QUOTA_PROBE_TIMEOUT_MS ? durationExceeded : undefined,
+          ),
         Math.ceil(timeoutMs),
       );
       const aborted = new Promise<never>((_, reject) => {
@@ -1161,22 +1194,44 @@ export async function runOarGoalWorker(
       };
     };
 
-    const settleRecoveredTurn = async (dispatch: GoalWorkerInFlightDispatch): Promise<void> => {
-      state.turns += 1;
-      if (dispatch.isInitialTask) {
-        state.initialTaskDelivered = true;
-        state.pendingTaskBody = null;
+    const reconcileSaved = async (dispatch: GoalWorkerInFlightDispatch): Promise<InFlightReconciliation> => {
+      const receipt = reconcileInFlightDispatchFromRecords(hub, openSessionKey, dispatch);
+      if (receipt !== "completed" && receipt !== "not_executed") return receipt;
+
+      if (receipt === "completed") {
+        state.turns += 1;
+        if (dispatch.isInitialTask) {
+          state.initialTaskDelivered = true;
+          state.pendingTaskBody = null;
+        }
+        state.dispatchRejectionCount = 0;
+        state.unchangedPolls = 0;
+        state.schedulerToken = "";
       }
       state.inFlightDispatch = null;
-      state.dispatchRejectionCount = 0;
-      state.unchangedPolls = 0;
-      state.schedulerToken = "";
       allowDiscardExistingUncertain = false;
       await store.write(state.goalId, state);
+      if (receipt === "completed") {
+        options.onNotice?.({
+          kind: "dispatch_reconciled",
+          message: "Reconciled previously in-flight goal turn from durable native session records.",
+        });
+      }
+      return receipt;
+    };
+
+    const pauseUncertain = async (): Promise<RunOarGoalWorkerResult> => {
+      state.paused = true;
+      state.pausedReason = "inflight_dispatch_reconciliation_required";
+      await store.write(state.goalId, state);
       options.onNotice?.({
-        kind: "dispatch_reconciled",
-        message: "Reconciled previously in-flight goal turn from durable native session records.",
+        kind: "paused",
+        message: "Goal paused with an unresolved dispatch. Inspect the durable native session records before resuming.",
       });
+      return {
+        kind: "paused", runtimeId: resolvedRuntime, goalId: state.goalId,
+        sessionId: state.nativeSessionId, turns: state.turns, reason: state.pausedReason, lastText,
+      };
     };
 
     let cycles = 0;
@@ -1211,16 +1266,9 @@ export async function runOarGoalWorker(
       let recoveredTurn = false;
       const pending = state.inFlightDispatch;
       if (cycles === 1 && pending?.sessionKey) {
-        const receipt = reconcileInFlightDispatchFromStream(hub, pending.sessionKey, pending);
+        const receipt = await reconcileSaved(pending);
         if (receipt === "handled") return await pauseAfterNativeHandling();
-        if (receipt === "completed") {
-          await settleRecoveredTurn(pending);
-          recoveredTurn = true;
-        } else if (receipt === "not_executed") {
-          state.inFlightDispatch = null;
-          allowDiscardExistingUncertain = false;
-          await store.write(state.goalId, state);
-        }
+        recoveredTurn = receipt === "completed";
       }
 
       if (state.turns >= maxTurns) {
@@ -1244,16 +1292,31 @@ export async function runOarGoalWorker(
 
       if (leaseLost) return leaseLostResult(state);
       if (terminatedBySignal) return terminatedResult(state);
-      const remainingProbeMs = maxDurationMs - (now() - state.startedAt);
-      if (remainingProbeMs <= 0) return await pauseAtDurationLimit();
+      const hasDurationLimit = maxDurationMs !== null && maxDurationMs > 0;
+      const remainingProbeMs = hasDurationLimit ? maxDurationMs - (now() - state.startedAt) : null;
+      if (remainingProbeMs !== null && remainingProbeMs <= 0) return await pauseAtDurationLimit();
 
       let decision: GoalQuotaDecision;
+      let wait: GoalWaitPlan | undefined;
       try {
         decision = await probeWithDeadline(remainingProbeMs);
+        if (!isGoalTerminalNoFollowup(decision) && !shouldGoalRunNow(decision)) {
+          wait = computeGoalWaitPlan(decision, state);
+        }
+        // At the unchanged-poll limit Core can request one last observation.
+        // Process its result normally, without recursively extending the check.
+        if (wait?.finalCheck) {
+          const remaining = hasDurationLimit ? maxDurationMs - (now() - state.startedAt) : null;
+          if (remaining !== null && remaining <= 0) return await pauseAtDurationLimit();
+          decision = await probeWithDeadline(remaining);
+          wait = undefined;
+        }
       } catch (error) {
         if (leaseLost) return leaseLostResult(state);
         if (terminatedBySignal) return terminatedResult(state);
-        if (error === durationExceeded || now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+        if (error === durationExceeded || (hasDurationLimit && now() - state.startedAt >= maxDurationMs)) {
+          return await pauseAtDurationLimit();
+        }
         const retry = computeGoalRetryPlan(state);
         state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
@@ -1265,27 +1328,8 @@ export async function runOarGoalWorker(
 
       if (leaseLost) return leaseLostResult(state);
       if (terminatedBySignal) return terminatedResult(state);
-      if (now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+      if (hasDurationLimit && now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
       state.probeRetryCount = 0;
-
-      if (isGoalTerminalNoFollowup(decision)) {
-        state.paused = true;
-        state.pausedReason = "validated_terminal_no_followup";
-        await store.write(state.goalId, state);
-        options.onNotice?.({
-          kind: "completed",
-          message: "LoopX validated goal completion with no follow-up work.",
-        });
-        return {
-          kind: "completed",
-          runtimeId: resolvedRuntime,
-          goalId: state.goalId,
-          sessionId: state.nativeSessionId,
-          turns: state.turns,
-          reason: state.pausedReason,
-          lastText,
-        };
-      }
 
       if (shouldGoalRunNow(decision)) {
         // Recovery already accounted for this cycle's turn. Re-poll for any new work.
@@ -1312,24 +1356,11 @@ export async function runOarGoalWorker(
         }
 
         if (state.inFlightDispatch) {
-          const reconciled = reconcileInFlightDispatchFromRecords(
-            hub,
-            openSessionKey,
-            state.inFlightDispatch,
-          );
-          if (reconciled === "handled") {
-            allowDiscardExistingUncertain = false;
-            return await pauseAfterNativeHandling();
-          }
-          if (reconciled === "completed") {
-            await settleRecoveredTurn(state.inFlightDispatch);
-            continue;
-          }
-          if (reconciled === "not_executed") {
-            state.inFlightDispatch = null;
-            allowDiscardExistingUncertain = false;
-            await store.write(state.goalId, state);
-          } else if (allowDiscardExistingUncertain) {
+          const reconciled = await reconcileSaved(state.inFlightDispatch);
+          if (reconciled === "handled") return await pauseAfterNativeHandling();
+          if (reconciled === "completed") continue;
+          if (reconciled === "uncertain") {
+            if (!allowDiscardExistingUncertain) return await pauseUncertain();
             const discardedInputId = state.inFlightDispatch.inputId;
             state.inFlightDispatch = null;
             allowDiscardExistingUncertain = false;
@@ -1338,30 +1369,21 @@ export async function runOarGoalWorker(
               kind: "uncertain_dispatch_discarded",
               message: `Explicitly discarded uncertain in-flight dispatch '${discardedInputId}' after durable records could not confirm its outcome.`,
             });
-          } else {
-            state.paused = true;
-            state.pausedReason = "inflight_dispatch_reconciliation_required";
-            await store.write(state.goalId, state);
-            options.onNotice?.({
-              kind: "paused",
-              message:
-                "Paused goal worker because a previously dispatched turn has uncertain execution state; inspect durable native session records or pass --discard-uncertain-dispatch to explicitly authorize re-execution.",
-            });
-            return {
-              kind: "paused",
-              runtimeId: resolvedRuntime,
-              goalId: state.goalId,
-              sessionId: state.nativeSessionId,
-              turns: state.turns,
-              reason: state.pausedReason,
-              lastText,
-            };
           }
         }
 
-        const remainingDurationMs = maxDurationMs - (now() - state.startedAt);
-        if (remainingDurationMs <= 0) return await pauseAtDurationLimit();
-        const effectiveTurnTimeoutMs = Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs));
+        const remainingDurationMs =
+          maxDurationMs !== null && maxDurationMs > 0 ? maxDurationMs - (now() - state.startedAt) : null;
+        if (remainingDurationMs !== null && remainingDurationMs <= 0) return await pauseAtDurationLimit();
+        const hasTurnTimeout = turnTimeoutMs !== null && turnTimeoutMs > 0;
+        const effectiveTurnTimeoutMs =
+          hasTurnTimeout && remainingDurationMs !== null
+            ? Math.max(1, Math.min(turnTimeoutMs, remainingDurationMs))
+            : hasTurnTimeout
+              ? Math.max(1, turnTimeoutMs)
+              : remainingDurationMs !== null
+                ? Math.max(1, remainingDurationMs)
+                : undefined;
 
         const isInitialTask = !state.initialTaskDelivered && Boolean(state.pendingTaskBody);
         const promptText = isInitialTask
@@ -1394,7 +1416,7 @@ export async function runOarGoalWorker(
           sessionKey: openSessionKey,
           input: promptText,
           inputId,
-          timeoutMs: effectiveTurnTimeoutMs,
+          ...(effectiveTurnTimeoutMs !== undefined ? { timeoutMs: effectiveTurnTimeoutMs } : {}),
         });
         const settled = await Promise.race([
           promptPromise.then((runResult) => ({ kind: "settled" as const, runResult })),
@@ -1412,167 +1434,100 @@ export async function runOarGoalWorker(
             : null;
         const outcomeKind = String(rawOutcome?.kind ?? "");
 
-        if (resultKind === "rejected") {
-          const rejectionCode = String(runResult.code ?? "rejected");
-          const rejectionReason = String(runResult.reason ?? "prompt rejected");
-          state.inFlightDispatch = null;
-          state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
-          options.onNotice?.({
-            kind: "dispatch_rejected",
-            message: `OAR host rejected goal turn (${rejectionCode}): ${rejectionReason}`,
-          });
-          if (["runtime_exited", "session_released", "session_not_found", "disposed", "exited"].includes(rejectionCode)) {
-            await hub.closeSession(openSessionKey).catch(() => {});
-            openSessionKey = null;
-          }
-          if (
-            rejectionCode === "unsupported" ||
-            state.dispatchRejectionCount >= maxDispatchRejections
-          ) {
-            state.paused = true;
-            state.pausedReason = `prompt_rejected:${rejectionCode}`;
-            await store.write(state.goalId, state);
-            return {
-              kind: "error",
-              runtimeId: resolvedRuntime,
-              goalId: state.goalId,
-              sessionId: state.nativeSessionId,
-              turns: state.turns,
-              reason: state.pausedReason,
-              lastText,
-            };
-          }
-          const retry = computeGoalRetryPlan(state);
-          state.probeRetryCount = retry.probeRetryCount;
-          await store.write(state.goalId, state);
-          if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
-            return leaseLost ? leaseLostResult(state) : terminatedResult(state);
-          }
-          continue;
-        }
-
-        // Settle based on inner native terminal outcome BEFORE outer transport
-        // wrapper kind. OAR can validly return outer `kind: "interrupted"` with
-        // inner `outcome.kind === "completed"` when timeout/abort races completion.
-        if (outcomeKind === "completed") {
-          lastText = typeof runResult.text === "string" ? runResult.text : lastText;
-          state.turns += 1;
-          state.initialTaskDelivered = true;
-          state.pendingTaskBody = null;
-          state.inFlightDispatch = null;
-          state.dispatchRejectionCount = 0;
-          state.probeRetryCount = 0;
-          state.unchangedPolls = 0;
-          state.schedulerToken = "";
-          await store.write(state.goalId, state);
-          continue;
-        }
-
-        if (resultKind === "handled") {
-          return await pauseAfterNativeHandling();
-        }
-
-        if (outcomeKind !== "failed") {
-          // Outer interrupted / aborted / unknown outcome: reconcile from native
-          // records first, and preserve inFlightDispatch if execution is uncertain
-          // so we never silently re-dispatch an already-executed task.
-          const reconciled = state.inFlightDispatch
+        const rejected = resultKind === "rejected";
+        // Native completion wins over an outer interrupt. A rejected prompt was never accepted.
+        let completed = !rejected && outcomeKind === "completed";
+        if (!completed && resultKind === "handled") return await pauseAfterNativeHandling();
+        if (!rejected && !completed && outcomeKind !== "failed") {
+          const receipt = state.inFlightDispatch
             ? reconcileInFlightDispatchFromRecords(hub, openSessionKey, state.inFlightDispatch)
             : "uncertain";
-          if (reconciled === "completed") {
-            lastText = typeof runResult.text === "string" ? runResult.text : lastText;
-            state.turns += 1;
-            state.initialTaskDelivered = true;
-            state.pendingTaskBody = null;
-            state.inFlightDispatch = null;
-            state.dispatchRejectionCount = 0;
-            state.probeRetryCount = 0;
-            state.unchangedPolls = 0;
-            state.schedulerToken = "";
-            await store.write(state.goalId, state);
-            continue;
-          }
-          if (reconciled === "handled") {
-            return await pauseAfterNativeHandling();
-          }
-          if (reconciled !== "not_executed") {
-            state.paused = true;
-            state.pausedReason = "inflight_dispatch_reconciliation_required";
-            await store.write(state.goalId, state);
-            options.onNotice?.({
-              kind: "paused",
-              message:
-                "Paused goal worker because an interrupted turn has uncertain execution state; preserving inFlightDispatch for reconciliation.",
-            });
-            return {
-              kind: "paused",
-              runtimeId: resolvedRuntime,
-              goalId: state.goalId,
-              sessionId: state.nativeSessionId,
-              turns: state.turns,
-              reason: state.pausedReason,
-              lastText,
-            };
-          }
-          if (reconciled === "not_executed" && terminatedBySignal) {
+          if (receipt === "handled") return await pauseAfterNativeHandling();
+          if (receipt !== "completed" && receipt !== "not_executed") return await pauseUncertain();
+          completed = receipt === "completed";
+          if (!completed && terminatedBySignal) {
             state.inFlightDispatch = null;
             await store.write(state.goalId, state).catch(() => {});
             return terminatedResult(state);
           }
         }
 
-        const failureClass = String(rawOutcome?.failure ?? resultKind);
-        const failureReason = String(rawOutcome?.reason ?? failureClass);
         state.inFlightDispatch = null;
-        state.dispatchRejectionCount = (state.dispatchRejectionCount ?? 0) + 1;
-        options.onNotice?.({
+        if (completed) {
+          lastText = typeof runResult.text === "string" ? runResult.text : lastText;
+          state.turns += 1;
+          state.initialTaskDelivered = true;
+          state.pendingTaskBody = null;
+          state.dispatchRejectionCount = 0;
+          state.unchangedPolls = 0;
+          state.schedulerToken = "";
+          await store.write(state.goalId, state);
+          continue;
+        }
+
+        // A successful quota probe says nothing about dispatch progress. Only a
+        // completed turn resets this streak, including after a worker restart.
+        const priorFailures = state.dispatchRejectionCount ?? 0;
+        state.dispatchRejectionCount = priorFailures + 1;
+        const code = rejected ? String(runResult.code ?? "rejected") : String(rawOutcome?.failure ?? resultKind);
+        options.onNotice?.(rejected ? {
+          kind: "dispatch_rejected",
+          message: `OAR host rejected goal turn (${code}): ${runResult.reason ?? "prompt rejected"}`,
+        } : {
           kind: "turn_failed",
-          message: `Goal turn did not complete (${failureClass}): ${failureReason}`,
+          message: `Goal turn did not complete (${code}): ${rawOutcome?.reason ?? code}`,
         });
-        if (failureClass === "runtime_exited") {
+        if (
+          code === "runtime_exited" ||
+          (rejected && ["session_released", "session_not_found", "disposed", "exited"].includes(code))
+        ) {
           await hub.closeSession(openSessionKey).catch(() => {});
           openSessionKey = null;
         }
-        if (state.dispatchRejectionCount >= maxDispatchRejections) {
+        if ((rejected && code === "unsupported") || state.dispatchRejectionCount >= maxDispatchRejections) {
           state.paused = true;
-          state.pausedReason = `turn_failed:${failureClass}`;
+          state.pausedReason = `${rejected ? "prompt_rejected" : "turn_failed"}:${code}`;
           await store.write(state.goalId, state);
           return {
-            kind: "error",
-            runtimeId: resolvedRuntime,
-            goalId: state.goalId,
-            sessionId: state.nativeSessionId,
-            turns: state.turns,
-            reason: state.pausedReason,
-            lastText,
+            kind: "error", runtimeId: resolvedRuntime, goalId: state.goalId,
+            sessionId: state.nativeSessionId, turns: state.turns, reason: state.pausedReason, lastText,
           };
         }
-        const retry = computeGoalRetryPlan(state);
-        state.probeRetryCount = retry.probeRetryCount;
         await store.write(state.goalId, state);
-        if (!(await sleepWithLeaseWatch(retry.minutes * 60_000))) {
+        if (!(await sleepWithLeaseWatch(retryMinutes(priorFailures) * 60_000))) {
           return leaseLost ? leaseLostResult(state) : terminatedResult(state);
         }
         continue;
       }
 
-      const wait = computeGoalWaitPlan(decision, state);
-      if (wait.stop) {
+      const terminal = isGoalTerminalNoFollowup(decision);
+      wait ??= computeGoalWaitPlan(decision, state);
+      if (terminal || wait.stop) {
+        // Quota cannot attest to native execution. A receipt may have arrived
+        // during backoff or the final probe. Never reopen or replay on stop.
+        if (state.inFlightDispatch) {
+          const receipt = await reconcileSaved(state.inFlightDispatch);
+          if (leaseLost) return leaseLostResult(state);
+          if (terminatedBySignal) return terminatedResult(state);
+          if (receipt === "uncertain") return await pauseUncertain();
+          if (receipt === "handled") return await pauseAfterNativeHandling();
+          if (hasDurationLimit && now() - state.startedAt >= maxDurationMs) return await pauseAtDurationLimit();
+        }
+        const kind = terminal ? "completed" : "paused";
         state.paused = true;
-        state.pausedReason = String(decision.effective_action || decision.reason || "quota_stop");
+        state.pausedReason = decision.effective_action === EffectiveAction.TERMINAL_NO_FOLLOWUP
+          ? (terminal ? "validated_terminal_no_followup" : "quota_stop")
+          : String(decision.effective_action || decision.reason || "quota_stop");
         await store.write(state.goalId, state);
         options.onNotice?.({
-          kind: "paused",
-          message: `LoopX stopped this goal (${state.pausedReason}).`,
+          kind,
+          message: terminal
+            ? "LoopX validated goal completion with no follow-up work."
+            : `LoopX stopped this goal (${state.pausedReason}).`,
         });
         return {
-          kind: "paused",
-          runtimeId: resolvedRuntime,
-          goalId: state.goalId,
-          sessionId: state.nativeSessionId,
-          turns: state.turns,
-          reason: state.pausedReason,
-          lastText,
+          kind, runtimeId: resolvedRuntime, goalId: state.goalId,
+          sessionId: state.nativeSessionId, turns: state.turns, reason: state.pausedReason, lastText,
         };
       }
 

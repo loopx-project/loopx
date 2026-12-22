@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { settlementIdentityPayload } from "../../loopx/control_plane/effect_program.ts";
+import {
+  COMPLETE_TURN_DECISION_VERSION,
+  COMPLETE_TURN_HASH_CODEC,
+  completeSourceHash,
+} from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 import { controllerRequest } from "../../loopx/control_plane/turn_driver/loop_controller.ts";
 import { TURN_CONTROLLER_CONTRACT } from "../../loopx/control_plane/turn_driver/turn_contract_generated.ts";
 import type { JsonObject } from "../../loopx/control_plane/runtime_decode.ts";
@@ -138,6 +143,28 @@ test("progress history checks every slot and binds the latest receipt to the sam
       step_kind => ({step_kind, status, effect_id: id}))},
   });
   const first = make("start"), last = make("end");
+  // A hook can write local state while the task's own writeback is still unknown.
+  const replay = {...first, ok: true, replayed: true, dry_run: false, execution_mode: "isolated-headless",
+    quota_slot_spend_count: 1, effects: {host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false}};
+  const hook = {external_writes_performed: false, local_private_state_mutated: true};
+  const recover = (row: JsonObject, key = first.receipt.turn_key) => controllerRequest({
+    operation: "receipt", execution: replay,
+    interrupted: {schema_version: first.schema_version, mode: "run_once", ok: false,
+      effects_scope: "current_invocation", resume_turn_key: key,
+      effects: {host_invoked: null, state_written: true, quota_spent: null, scheduler_acknowledged: null},
+      turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+        phase: "turn_start", results: [row]},
+      journal_observation: {scope: "original_turn", status: "observed", journal_status: "in_progress",
+        journal_consistent: true, completed_phases: ["host_execute", "typed_result", "validation"],
+        recorded_effects: {host_invoked: true, state_written: null, quota_spent: false, scheduler_acknowledged: false},
+        recovery_decision: {action: "continue", can_continue: true, reinvoke_host: false,
+          resume_from: "durable_writeback", reason: "resolve_prepared_effect"}}},
+  }).ok;
+  assert.equal(recover(hook), true);
+  assert.equal(recover(hook, "another"), false);
+  assert.equal(recover({...hook, external_writes_performed: true}), false);
+  assert.equal(recover({...hook, local_private_state_mutated: false}), false);
+  assert.equal(recover({local_private_state_mutated: true}), false);
   const history = (older: JsonObject, maximum = "2", count = "2") => controllerRequest({
     operation: "progress_history", executions: [older, last],
     budget: {lineage: identity, max_turns: maximum, completed_turns: count},
@@ -207,4 +234,445 @@ test("selection bookkeeping is distinct from a task effect only with the origina
   for (const patch of [{state_written: null}, {quota_spent: true}, {scheduler_acknowledged: true}]) {
     assert.equal(observe(proof, {...run, effects: {...effects, ...patch}}).ok, false);
   }
+});
+
+test("scheduled_followup backs off zero-write quota_exhausted replans and excludes quota_exhausted choices", () => {
+  const replanObligation = "replan-quota-fixture";
+  const replanInstance = "managed-session.replan.fixture";
+  const replanBinding = settlementIdentityPayload({
+    goal_id: identity.goal_id,
+    agent_id: identity.agent_id,
+    todo_id: "",
+    turn_instance_id: replanInstance,
+    replan_obligation_id: replanObligation,
+  });
+  const replanReceipt = {
+    schema_version: "loopx_turn_receipt_validation_v0",
+    ok: true,
+    status: "failed",
+    result_kind: "host_failure",
+    turn_key: "fixture-replan-quota",
+    lineage: {goal_id: identity.goal_id, agent_id: identity.agent_id, todo_id: "", replan_obligation_id: replanObligation},
+    settlement_effect_id: replanBinding.effect_id,
+    completed_phases: [],
+    failed_phase: "host_execute",
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false},
+  };
+  const hostFailure = {schema_version: "loopx_turn_host_failure_v0", kind: "quota_exhausted", attempt: 1, retryable: false};
+  const legacyHostFailure = {schema_version: "loopx_turn_host_failure_v0", kind: "unknown", attempt: 1, retryable: false};
+  const signDecision = (source: JsonObject): JsonObject => {
+    const unsignedBinding: JsonObject = {
+      hash_codec: COMPLETE_TURN_HASH_CODEC,
+      source_decision_hash: completeSourceHash(source),
+      scheduler_execution_args: "",
+    };
+    const content: JsonObject = {
+      ...source,
+      schema_version: COMPLETE_TURN_DECISION_VERSION,
+      contract_binding: unsignedBinding,
+    };
+    return {
+      ...content,
+      contract_binding: {...unsignedBinding, content_hash: completeSourceHash(content)},
+    };
+  };
+  const replanDecision = signDecision({
+    ok: true,
+    goal_id: identity.goal_id,
+    agent_id: identity.agent_id,
+    agent_identity: {agent_id: identity.agent_id},
+    should_run: true,
+    effective_action: "autonomous_replan_required",
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      mode: "autonomous_replan",
+      agent_channel: {
+        must_attempt: true,
+        delivery_allowed: false,
+        quiet_noop_allowed: false,
+        primary_action: "complete autonomous replan",
+      },
+      cli_channel: {
+        spend_allowed_now: false,
+        spend_after_validation: true,
+        spend_policy: "validate_before_spend",
+        next_cli_actions: [],
+      },
+      user_channel: {action_required: false, notify: "DONT_NOTIFY"},
+    },
+    scheduler_hint: {action: "run_now", execution_context: {valid: true, scheduler_owner: "outer_controller"}},
+    automation_cadence_readback: {eligibility: {eligible_now: true}},
+    autonomous_replan_obligation: {obligation_id: replanObligation, replan_context: {context_id: "ctx-1"}},
+    replan_action_packet: {
+      obligation_id: replanObligation,
+      stride_control: {reference_obligation_id: replanObligation, reference_context_id: "ctx-1"},
+    },
+  });
+  const makeReplanCheck = (failure: JsonObject, errorCode: string | null = "quota_exhausted", extraExec: JsonObject = {}) => ({
+    execution: {
+      schema_version: "loopx_turn_execution_v0",
+      ok: false,
+      mode: "run_once",
+      execution_mode: "isolated-headless",
+      status: "failed",
+      result_kind: "host_failure",
+      error_code: errorCode,
+      dry_run: false,
+      replayed: false,
+      quota_slot_spend_count: 0,
+      resume_turn_key: replanReceipt.turn_key,
+      host: {executable: "built-in", kind: "oar"},
+      host_failure: failure,
+      scheduler: {completed: false},
+      receipt: replanReceipt,
+      effects: {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false},
+      ...extraExec,
+    },
+    exhausted: false,
+    review_observation: {
+      turn_key: replanReceipt.turn_key,
+      request_instance: replanInstance,
+      receipt: replanReceipt,
+      identity: replanBinding,
+      host: {executable: "built-in", kind: "oar"},
+      attempt: 1,
+      completed_phases: [],
+      has_result: false,
+      has_attempted_effect: false,
+      host_failure: failure,
+      automatic: true,
+      route: {kind: "replan_required", selected_todo: null},
+      recovery: {
+        schema_version: "loopx_turn_recovery_decision_v0",
+        action: "continue",
+        can_continue: true,
+        retry_failed: true,
+        reinvoke_host: true,
+        resume_from: "host_execute",
+      },
+      settlement_matches: false,
+      obligation: replanObligation,
+      delivered_obligation: replanObligation,
+      context: "ctx-1",
+      delivered: "ctx-1",
+      inspection: {
+        schema_version: "loopx_turn_journal_inspection_v1",
+        journal_consistent: true,
+        replay_legal: true,
+        journal_status: "failed",
+        turn_key_matches: true,
+        goal_matches: true,
+        owner_matches: true,
+        recorded_effects: {host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false},
+      },
+    },
+  });
+  // Loss of Goal authority after a governance launch has no failed receipt.
+  // An advisory OAR launch also needs the original observation scope.
+  const prior = makeReplanCheck(hostFailure).review_observation;
+  const unresolved = {journal_status: "in_progress", journal_consistent: true, completed_phases: [],
+    recorded_effects: prior.inspection.recorded_effects,
+    recovery_decision: {action: "blocked", reason: "host_outcome_unknown", resume_from: "host_execute",
+      can_continue: false, reinvoke_host: false}};
+  const {host_failure: _failure, ...facts} = prior;
+  const reviewProof = {...facts, receipt: null, source: "oar", journal_host: "oar", admitted_scope: "read_only_advisory",
+    recovery: unresolved.recovery_decision, inspection: {...prior.inspection, ...unresolved, replay_legal: false}};
+  const hook = {external_writes_performed: false, local_private_state_mutated: true};
+  const interruptedReview = {schema_version: "loopx_turn_execution_v0", ok: false, mode: "run_once",
+    effects_scope: "current_invocation", resume_turn_key: reviewProof.turn_key, error_code: "goal_authority_unavailable",
+    journal_observation: {...unresolved, scope: "original_turn", status: "observed"},
+    effects: {host_invoked: null, state_written: true, quota_spent: null, scheduler_acknowledged: null},
+    turn_start_capability_hook_dispatch: {schema_version: "loopx_turn_start_capability_hook_dispatch_v1",
+      phase: "turn_start", results: [hook]}};
+  const review = (patch: JsonObject, changed: JsonObject = {}, count = 1) =>
+    (controllerRequest({operation: "scheduled_followup", decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id}, obligation: replanObligation, wait_count: count,
+      checks: [{execution: {...interruptedReview, ...changed}, review_observation: {...reviewProof, ...patch}}],
+    }).value as JsonObject).followups;
+  assert.deepEqual(review({}), [{recheck_after_seconds: 60}]);
+  assert.deepEqual(review({}, {}, 2), [{recheck_after_seconds: 120}]);
+  for (const invalid of [{automatic: false}, {admitted_scope: null}, {source: "another"}, {request_instance: "other"},
+    {obligation: "other"}, {delivered: "other"}, {attempt: 2}, {has_result: true}, {has_attempted_effect: true},
+    {settlement_matches: true}, {route: {...reviewProof.route, selected_todo: {todo_id: "task"}}},
+    {inspection: {...reviewProof.inspection, completed_phases: ["host_execute"]}}])
+    assert.deepEqual(review(invalid), [{}]);
+  for (const invalid of [{error_code: "other"}, {resume_turn_key: "wrong"}, {receipt: replanReceipt},
+    {effects: {...interruptedReview.effects, quota_spent: true}}, {turn_start_capability_hook_dispatch: null},
+    {turn_start_capability_hook_dispatch: {...interruptedReview.turn_start_capability_hook_dispatch,
+      results: [{...hook, external_writes_performed: true}]}}]) assert.deepEqual(review({}, invalid), [{}]);
+
+  for (const check of [makeReplanCheck(hostFailure, "quota_exhausted"), makeReplanCheck(legacyHostFailure, "quota_exhausted")]) {
+    const res = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: 1,
+      checks: [check],
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual((res.value as JsonObject).followups, [{recheck_after_seconds: 600}]);
+  }
+  const explicitResetRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: replanDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    obligation: replanObligation,
+    wait_count: 1,
+    checks: [makeReplanCheck(hostFailure, "quota_exhausted", {quota_reset_seconds: 14400})],
+  });
+  assert.equal(explicitResetRes.ok, true);
+  assert.deepEqual((explicitResetRes.value as JsonObject).followups, [{recheck_after_seconds: 14400}]);
+  for (const [waitCount, expectedDelay] of [[2, 1200], [3, 2400], [5, 3600]] as const) {
+    const backoffRes = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: waitCount,
+      checks: [makeReplanCheck(hostFailure, "quota_exhausted")],
+    });
+    assert.equal(backoffRes.ok, true);
+    assert.deepEqual((backoffRes.value as JsonObject).followups, [{recheck_after_seconds: expectedDelay}]);
+  }
+  for (const badCheck of [
+    makeReplanCheck(legacyHostFailure, "runtime_error"),
+    makeReplanCheck(hostFailure, "quota_exhausted", {quota_slot_spend_count: 1}),
+    makeReplanCheck(hostFailure, "quota_exhausted", {
+      effects: {host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: false},
+    }),
+  ]) {
+    const res = controllerRequest({
+      operation: "scheduled_followup",
+      decision: replanDecision,
+      actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+      obligation: replanObligation,
+      wait_count: 1,
+      checks: [badCheck],
+    });
+    assert.equal(res.ok, true);
+    assert.deepEqual((res.value as JsonObject).followups, [{}]);
+  }
+
+  const choiceDecision = signDecision({
+    ok: true,
+    goal_id: identity.goal_id,
+    agent_id: identity.agent_id,
+    agent_identity: {agent_id: identity.agent_id},
+    should_run: true,
+    effective_action: "normal_run",
+    selected_todo: {todo_id: identity.todo_id, claimed_by: identity.agent_id, status: "open", task_class: "advancement_task"},
+    interaction_contract: {
+      schema_version: "loopx_interaction_contract_v0",
+      mode: "normal_run",
+      agent_channel: {
+        must_attempt: true,
+        delivery_allowed: true,
+        quiet_noop_allowed: false,
+        primary_action: "execute selected todo",
+      },
+      cli_channel: {
+        spend_allowed_now: false,
+        spend_after_validation: true,
+        spend_policy: "validate_before_spend",
+        next_cli_actions: [],
+      },
+      user_channel: {action_required: false, notify: "DONT_NOTIFY"},
+    },
+    scheduler_hint: {action: "run_now", execution_context: {valid: true, scheduler_owner: "outer_controller"}},
+    automation_cadence_readback: {goal_id: identity.goal_id, agent_id: identity.agent_id,
+      min_interval_minutes: 3, configuration_revision: 1, automation_id: null,
+      eligibility: {state: "eligible", reason: "owner_minimum_interval", eligible_now: true, next_eligible_at_ms: null}},
+  });
+  const choiceReceipt = {
+    schema_version: "loopx_turn_receipt_validation_v0",
+    ok: true,
+    status: "failed",
+    result_kind: "host_failure",
+    turn_key: "fixture-choice-quota",
+    lineage: identity,
+    settlement_effect_id: "effect-choice-quota",
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false},
+  };
+  const makeChoiceCheck = (errorCode: string | null, failure: JsonObject) => ({
+    execution: {
+      schema_version: "loopx_turn_execution_v0",
+      ok: false,
+      execution_mode: "isolated-headless",
+      status: "failed",
+      result_kind: "host_failure",
+      error_code: errorCode,
+      dry_run: false,
+      replayed: false,
+      quota_slot_spend_count: 0,
+      host_failure: failure,
+      agent_selection: {host_invoked: true, todo_id: identity.todo_id},
+      receipt: choiceReceipt,
+      effects: {host_invoked: true, state_written: true, quota_spent: false, scheduler_acknowledged: false},
+    },
+    exhausted: false,
+  });
+  const gap = {ok: false, agent_selection: {host_invoked: true, todo_id: identity.todo_id},
+    journal_observation: {scope: "original_turn", status: "unavailable"},
+    effects: {quota_spent: null, scheduler_acknowledged: null}};
+  const switched = {selection_only: true, journal: "absent", source: "old", target: "new", stop: "01", start: "03",
+    transitions: [{source: "old", target: "new", at: "02"}]};
+  const request_instance = "observed-wait";
+  const binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const receipt = {...choiceReceipt, status: "stopped", result_kind: "wait", settlement_effect_id: binding.effect_id};
+  const zero = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "stopped", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects: zero};
+  const proof = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection,
+    journal_host: "old", source: "old", target: "new", stop: "01", start: "03", transitions: switched.transitions};
+  const waiting = {ok: true, status: "stopped", result_kind: "wait", receipt,
+    schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false,
+    effects: {...zero, state_written: true}, quota_slot_spend_count: 0, agent_selection: gap.agent_selection};
+  const held = {exclude_todo_id: identity.todo_id};
+  const checkWait = (facts: JsonObject, execution: JsonObject = waiting) =>
+    (controllerRequest({operation: "scheduled_followup", decision: choiceDecision, actor: identity,
+      checks: [{execution, stop_observation: facts}]}).value as JsonObject).followups;
+  assert.deepEqual(checkWait(proof), [{}]);
+  // Changing executors cannot clear an unresolved effect from the original selection.
+  const dispatch = {schema_version: "loopx_turn_start_capability_hook_dispatch_v1", phase: "turn_start",
+    results: [{local_private_state_mutated: true}]};
+  assert.deepEqual(checkWait(proof, {...waiting, turn_start_capability_hook_dispatch: dispatch}), [{}]);
+  assert.deepEqual(checkWait(proof, {...waiting, turn_start_capability_hook_dispatch: {
+    ...dispatch, uncertain_local_effects: true,
+  }}), [held]);
+  const direct: JsonObject = {...waiting, effects: zero};
+  delete direct.agent_selection;
+  const stop = "2026-01-02T03:04:05Z", due = Date.parse(stop) + 180000;
+  const observed = {...proof, target: "old", stop, observed_at_ms: due, automatic: true, bound_todo: identity.todo_id};
+  const interruptedFacts = {journal_consistent: true, journal_status: "in_progress", completed_phases: [],
+    recorded_effects: {...zero, host_invoked: null}, recovery_decision: {reason: "host_outcome_unknown",
+      action: "blocked", reinvoke_host: false, resume_from: "host_execute", can_continue: false}};
+  const interrupted = {...gap, effects: {...gap.effects, host_invoked: true},
+    journal_observation: {scope: "original_turn", status: "observed", ...interruptedFacts}};
+  const live = {...observed, receipt: null, inspection: {...inspection, ...interruptedFacts}};
+  const repair = {...waiting, status: "committed", result_kind: "repair_required", receipt: {
+    ...receipt, status: "committed", result_kind: "repair_required", commit_eligibility: {writeback: true},
+  }};
+  const closed = {...observed, receipt: repair.receipt, inspection: {...inspection, journal_status: "committed"}};
+  const noDebit = {...repair.receipt, commit_eligibility: {writeback: true, quota_spend: false, scheduler_ack: true}};
+  const bound = {...direct, status: "committed", result_kind: "repair_required", receipt: noDebit,
+    effects: {...zero, state_written: true}, scheduler: {completed: true}, settlement_result: {ok: true}};
+  const window = {...closed, receipt: noDebit, inspection: {...closed.inspection, recorded_effects: bound.effects}};
+  assert.deepEqual(checkWait(window, bound), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...window, observed_at_ms: due - 1}, bound), [{...held, next_eligible_at_ms: due}]);
+  for (const invalid of [{automatic: false}, {bound_todo: "another"}, {request_instance: "another"}, {receipt},
+    {inspection: {...window.inspection, recorded_effects: {...bound.effects, quota_spent: true}}}]) {
+    assert.deepEqual(checkWait({...window, ...invalid}, bound), [{}]);
+  }
+  for (const invalid of [{quota_slot_spend_count: 1}, {replayed: true}, {scheduler: {completed: false}},
+    {turn_start_capability_hook_dispatch: {...dispatch, uncertain_local_effects: true}},
+    {turn_start_capability_hook_dispatch: {...dispatch, results: [
+      {local_private_state_mutated: true, external_writes_performed: true},
+    ]}}]) assert.deepEqual(checkWait(window, {...bound, ...invalid}), [{}]);
+  for (const [evidence, run] of [[live, interrupted], [closed, repair]] as const) {
+    assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, run), [held]);
+    assert.deepEqual(checkWait(evidence, run), [{resume_todo_id: identity.todo_id}]);
+    for (const mismatch of [{request_instance: "another"}, {identity: {}}, {automatic: false},
+      {inspection: {...evidence.inspection, owner_matches: false}}]) {
+      assert.deepEqual(checkWait({...evidence, ...mismatch}, run), [{}]);
+    }
+    assert.deepEqual(checkWait(evidence, {...run, turn_start_capability_hook_dispatch: {
+      ...dispatch, uncertain_local_effects: true,
+    }}), [held]);
+  }
+  assert.deepEqual(checkWait({...live, receipt}, interrupted), [{}]);
+  assert.deepEqual(checkWait({...closed, receipt}, repair), [held]);
+  assert.deepEqual(checkWait(closed, {...repair, replayed: true}), [{}]);
+  assert.deepEqual(checkWait(closed, {...repair, agent_selection: {...gap.agent_selection, todo_id: "other"}}), [{}]);
+  assert.deepEqual(checkWait(observed, direct), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait(observed), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...observed, observed_at_ms: due - 1}, direct), [{...held, next_eligible_at_ms: due}]);
+  for (const invalid of [{inspection: null}, {automatic: false}, {bound_todo: "other"}, {journal_host: "other"},
+    {inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}, {stop: "invalid"}]) {
+    assert.deepEqual(checkWait({...observed, ...invalid}, direct), [{}]);
+  }
+  for (const patch of [{target: "old"}, {journal_host: "other"}, {transitions: []}, {stop: "02"}, {start: "01"}]) {
+    assert.deepEqual(checkWait({...proof, ...patch}), [held]);
+  }
+  assert.deepEqual(checkWait({...proof, inspection: null}), [held]);
+  assert.deepEqual(checkWait({...proof, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}), [held]);
+  const gated = {...receipt, result_kind: "user_action_required"};
+  assert.deepEqual(checkWait({...proof, receipt: gated}, {...waiting, receipt: gated, result_kind: gated.result_kind}), [held]);
+  const choiceRes = controllerRequest({
+    operation: "scheduled_followup",
+    decision: choiceDecision,
+    actor: {goal_id: identity.goal_id, agent_id: identity.agent_id},
+    checks: [
+      {execution: gap}, {execution: gap, stop_observation: {...switched, transitions: []}},
+      {execution: gap, stop_observation: {...switched, journal: "unknown"}},
+      {execution: gap, stop_observation: switched},
+      makeChoiceCheck("quota_exhausted", hostFailure),
+      makeChoiceCheck("quota_exhausted", legacyHostFailure),
+      makeChoiceCheck("runtime_error", legacyHostFailure),
+      makeChoiceCheck("quota_exhausted", {schema_version: "loopx_turn_host_failure_v0", kind: "contract_rejected", attempt: 1, retryable: false}),
+    ],
+  });
+  assert.equal(choiceRes.ok, true);
+  assert.deepEqual((choiceRes.value as JsonObject).followups, [
+    {}, {}, {},
+    {exclude_todo_id: identity.todo_id},
+    {exclude_todo_id: identity.todo_id},
+    {exclude_todo_id: identity.todo_id},
+    {},
+    {},
+  ]);
+});
+
+test("wake inventory only narrows claims, including blocked summaries, duplicate and dependent rows", () => {
+  const row = (todo_id: string, extra: JsonObject = {}) => ({
+    todo_id, claimed_by: "worker", task_class: "advancement_task", status: "open", actionable: true,
+    priority: "P2", created_at: "2026-01-01", ...extra,
+  });
+  const rows = [
+    row("primary"), row("later"), row("next", {priority: "P0"}), row("first", {created_at: "2025-12-01"}),
+    row("blocked"), row("held", {dependencies: ["blocked"]}), row("foreign", {claimed_by: "elsewhere"}),
+    row("completed", {status: "done"}), row("free", {dependencies: ["completed"]}),
+    row("ambiguous"), row("ambiguous", {status: "done"}), row("pending", {dependencies: ["ambiguous"]}),
+    row("reserved", {reserved: true}), row("not-ready", {resume_ready: false}), row("unclaimed", {claimed_by: ""}),
+    row("report", {action_kind: "generate_periodic_report"}), row("watch", {task_class: "continuous_monitor"}),
+  ];
+  const request = {operation: "continuation_candidates", agent: "worker", selected: "primary", rows,
+    summary: {deferred_resume_candidates: ["blocked"]}};
+  assert.deepEqual(controllerRequest(request).value, {ids: ["primary", "next", "first", "free", "later"]});
+  assert.deepEqual(controllerRequest({...request, selected: "watch"}).value,
+    {ids: ["watch", "next", "first", "free", "later", "primary"]});
+});
+
+test("a later settlement can release quota exhaustion only across a witnessed cutover with an unspent journal", () => {
+  const request_instance = "fixture-instance", binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
+  const base = {schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false};
+  const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true, turn_key: "failed", lineage: identity,
+    status: "failed", result_kind: "host_failure", settlement_effect_id: binding.effect_id,
+    commit_eligibility: {writeback: false, quota_spend: false, scheduler_ack: false}};
+  const zero = {host_invoked: true, state_written: false, quota_spent: false, scheduler_acknowledged: false};
+  const inspection = {schema_version: "loopx_turn_journal_inspection_v1", journal_consistent: true, replay_legal: true,
+    journal_status: "failed", owner_matches: true, goal_matches: true, turn_key_matches: true, recorded_effects: zero};
+  const stop_observation = {turn_key: receipt.turn_key, request_instance, receipt, identity: binding, inspection};
+  const execution = {...base, ok: false, status: "failed", result_kind: "host_failure", receipt,
+    error_code: "quota_exhausted", host_failure: {kind: "quota_exhausted"}, quota_slot_spend_count: 0,
+    effects: {...zero, state_written: true}, agent_selection: {host_invoked: true, todo_id: identity.todo_id}};
+  const progress = {...base, ok: true, status: "committed", result_kind: "validated_progress",
+    receipt: {schema_version: receipt.schema_version, ok: true, status: "committed", result_kind: "validated_progress",
+      lineage: identity, turn_key: "later", settlement_effect_id: "new"},
+    effects: {host_invoked: true, state_written: true, quota_spent: true}, scheduler: {completed: true},
+    settlement_result: {ok: true, receipts: ["validation", "durable_writeback", "quota_spend"].map(
+      step_kind => ({step_kind, status: "committed", effect_id: "new"}))}};
+  const edge = {source: "a", target: "b", at: "02"};
+  const check = (patch: JsonObject) => controllerRequest({
+    operation: "direct_progress", actor: identity, todo_id: identity.todo_id, execution, progress, stop_observation,
+    stop: "01", start: "02", end: "03", upper: "04", source: "a", target: "b", transitions: [edge], indexed: true, ...patch,
+  }).value;
+  assert.deepEqual(check({}), {eligible: true});
+  for (const bad of [
+    {transitions: []}, {transitions: [{...edge, at: "01"}]}, {transitions: [{...edge, source: "other"}]},
+    {start: "01"}, {upper: "02"}, {stop_observation: null}, {progress: {...progress, replayed: true}},
+    {execution: {...execution, result_kind: "user_action_required"}}, {execution: {...execution, quota_slot_spend_count: 1}},
+    {stop_observation: {...stop_observation, inspection: {...inspection, recorded_effects: {...zero, quota_spent: true}}}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+  ]) assert.deepEqual(check(bad), {eligible: false});
 });

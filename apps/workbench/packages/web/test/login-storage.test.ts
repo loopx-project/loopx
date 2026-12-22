@@ -12,6 +12,8 @@ import { cachedQuota, rememberQuota } from '../src/quota-cache';
 import { cachedRouterThreadId, rememberRouterThreadId } from '../src/history-cache';
 import { peekCachedPage, refreshHistoryPage, watchHistory, type HistoryPage } from '../src/history';
 
+const loginQuery = (token: string) => new URLSearchParams({ token }).toString();
+
 function browser(ctx: TestContext, host = 'localhost') {
   const storage = () => {
     const map = new Map<string, string>();
@@ -39,7 +41,7 @@ function browser(ctx: TestContext, host = 'localhost') {
   const start = () => {
     runInNewContext(readFileSync(new URL('../public/bootstrap.js', import.meta.url), 'utf8'),
       { ...world, URL, URLSearchParams });
-    assert.doesNotMatch(location.href, /token=/);
+    assert.equal(location.href.includes('token='), false);
     const active = takeInitialLogin();
     assert.equal(Object.hasOwn(world.window, 'takeWorkbenchLogin'), false);
     return active;
@@ -50,14 +52,14 @@ function browser(ctx: TestContext, host = 'localhost') {
 test('temporary sign-in uses its own scope on first paint, hash change and reload', ctx => {
   const { normal, tab, location, start } = browser(ctx);
   saveToken('profile-example');
-  location.hash = '/goals?token=wl_first';
+  location.hash = '/goals?' + loginQuery('wl_first');
   assert.equal(start(), 'wl_first');
   assert.equal(location.hash, '#/goals');
   assert.equal(start(), 'wl_first');
   assert.equal(savedLocalLogin('wl_first'), 'profile-example');
   assert.equal(containsLogin('wl_first'), true);
   assert.equal(containsLogin('profile-example'), true);
-  location.hash = 'token=wl_second';
+  location.hash = loginQuery('wl_second');
   assert.equal(captureLinkToken(), 'wl_second');
   assert.equal(location.hash, '');
   assert.equal(savedLocalLogin('wl_first'), '');
@@ -72,12 +74,12 @@ test('temporary sign-in uses its own scope on first paint, hash change and reloa
 test('rejecting a tab link stays signed out and explicit sign-out also forgets the saved login', ctx => {
   const { normal, location, start } = browser(ctx);
   saveToken('profile-example');
-  location.search = '?token=wl_expired';
+  location.search = '?' + loginQuery('wl_expired');
   assert.equal(start(), 'wl_expired');
   saveToken('', true);
   assert.equal(start(), '');
   assert.equal(normal.getItem('calli.token'), 'profile-example');
-  location.hash = 'token=wl_next';
+  location.hash = loginQuery('wl_next');
   assert.equal(start(), 'wl_next');
   saveToken('');
   assert.equal(start(), '');
@@ -86,10 +88,10 @@ test('rejecting a tab link stays signed out and explicit sign-out also forgets t
 
 test('links without a saved local login keep their existing lifetime and cannot switch back', ctx => {
   const { normal, location, start } = browser(ctx);
-  location.hash = 'token=wl_first';
+  location.hash = loginQuery('wl_first');
   assert.equal(start(), 'wl_first');
   assert.equal(normal.getItem('calli.token'), 'wl_first');
-  location.hash = 'token=wl_second';
+  location.hash = loginQuery('wl_second');
   assert.equal(start(), 'wl_second');
   assert.equal(savedLocalLogin('wl_second'), '');
   assert.equal(normal.getItem('calli.token'), 'wl_second');
@@ -98,7 +100,7 @@ test('links without a saved local login keep their existing lifetime and cannot 
 test('never offer a saved device login on a remote host', ctx => {
   const { location, start } = browser(ctx, 'workbench.invalid');
   saveToken('profile-example');
-  location.hash = 'token=wl_remote';
+  location.hash = loginQuery('wl_remote');
   assert.equal(start(), 'wl_remote');
   assert.equal(savedLocalLogin('wl_remote'), '');
 });
@@ -106,7 +108,7 @@ test('never offer a saved device login on a remote host', ctx => {
 test('a temporary tab cannot reuse or overwrite the device cache when another tab writes', ctx => {
   const { normal, tab, location, start } = browser(ctx);
   saveToken('profile-example');
-  location.hash = 'token=wl_temporary';
+  location.hash = loginQuery('wl_temporary');
   assert.equal(start(), 'wl_temporary');
   const url = '/api/agents/one/quota';
   const owner = { windows: [], checkedAt: '2026-10-15T10:00:00Z' };
@@ -131,7 +133,7 @@ for (const entry of ['watch', 'refresh']) {
       const { normal, tab, location } = browser(ctx);
       saveToken('profile-example');
       const openLink = () => {
-        location.hash = 'token=wl_temporary';
+        location.hash = loginQuery('wl_temporary');
         assert.equal(captureLinkToken(), 'wl_temporary');
       };
       if (destination === 'local') openLink();
@@ -167,7 +169,7 @@ test('opening and closing a tab link preserves existing device caches', ctx => {
   const quota = { windows: [], checkedAt: '2026-10-15T10:00:00Z' };
   rememberQuota('/example', quota);
   rememberRouterThreadId('local', 'profile-thread');
-  location.hash = 'token=wl_temporary';
+  location.hash = loginQuery('wl_temporary');
   assert.equal(start(), 'wl_temporary');
   assert.equal(cachedRouterThreadId('local'), null);
   assert.equal(cachedQuota('/example'), null);
@@ -180,7 +182,7 @@ test('when a link cannot be saved, its reads never use the device cache', ctx =>
   const { normal, tab, location, start } = browser(ctx);
   saveToken('profile-example');
   tab.setItem = () => { throw new Error('storage full'); };
-  location.hash = 'token=wl_temporary';
+  location.hash = loginQuery('wl_temporary');
   assert.equal(start(), 'wl_temporary');
   assert.equal(loadToken(), 'wl_temporary');
   rememberRouterThreadId('local', 'temporary-thread');
@@ -200,7 +202,7 @@ test('a single click resumes only the revalidated local account while both login
     else Reflect.deleteProperty(globalThis, 'React');
   });
   saveToken('profile-example');
-  location.hash = 'token=wl_temporary';
+  location.hash = loginQuery('wl_temporary');
   const token = start();
   const switched: string[] = [];
   let failed = 0;

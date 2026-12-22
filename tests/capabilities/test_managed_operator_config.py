@@ -21,8 +21,8 @@ from loopx.capabilities.todo_replan_cadence.machine_defaults import (
     apply_todo_replan_cadence_machine_default,
 )
 from loopx.capabilities.turn_context import attach_turn_context, configured_post_settlement
-import loopx.chat_server as chat_server
-from loopx.chat_store import ChatSessionStore
+import loopx.chat.server as chat_server
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.projects.registry_codec import mutate_project_registry
 from tests.test_native_steward_private import steward as steward_fixture
 from tests.test_native_steward_turn_host import managed_fixture
@@ -32,7 +32,7 @@ steward = steward_fixture
 
 @pytest.fixture
 def managed_operator_http_env(tmp_path: Path):
-    from loopx.chat_runtime import ChatRuntimeController
+    from loopx.chat.runtime import ChatRuntimeController
 
     runtime_root = tmp_path / "runtime-root"
     runtime_root.mkdir()

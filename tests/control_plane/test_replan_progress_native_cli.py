@@ -301,8 +301,12 @@ def test_captured_replan_preserves_scoped_memory_without_trusting_reader_locatio
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("advice", [False, True])
+def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypatch, provider, advice):
     fixture = make_progress_cli_fixture(tmp_path, provider, "advanced")
+    if advice:
+        call_progress_cli(fixture, "configure-goal", "--goal-id", GOAL,
+                          "--capability-improvement-mode", "bounded", "--capability-max-trials", "0", "--execute")
     capture = tmp_path / "capture"
     scope = ("--codex-app", "--goal-id", GOAL, "--agent-id", AGENT, "--turn-instance-id", TURN)
     delivery = ("--context-delivery", "on", "--delta-delivery", "off")
@@ -325,7 +329,16 @@ def test_stateless_progressive_replan_uses_the_saved_decision(tmp_path, monkeypa
             page = read_stage(shlex.split(page["next_command"]))
 
     def review_for(body):
-        fields = {row["pointer"]: row["value"] for row in json.loads(body)["selections"]}
+        fields = selected_context_values(body)
+        address = "/interaction_contract/agent_context"
+        if advice:
+            context = source["interaction_contract"]["agent_context"]
+            assert context["scope"] == {"goal_id": GOAL, "agent_id": AGENT, "todo_id": TODO}
+            assert context["authority"] == "guidance_only"
+            assert context["contributions"][0]["facts"]["reason_code"] == "no_goal_gap"
+            assert fields[address] == context
+        else:
+            assert address not in fields
         assert fields["/heartbeat_receipt"] == source["heartbeat_receipt"]
         assert "/replan_action_packet/planning_guidance" not in fields
         return shlex.split(fields["/replan_action_packet/review"])
@@ -673,10 +686,9 @@ def test_stalled_stride_review_drives_an_executed_mechanism_comparison(
             "--agent-id", AGENT, "--turn-instance-id", turn,
             *(["--todo-id", todo] if todo else []), )
 
-    def spend(turn: str, *, todo: str | None = TODO, obligation: str | None = None) -> dict:
+    def spend(turn: str, *, todo: str = TODO) -> dict:
         return call("quota", "spend-slot", "--goal-id", GOAL, "--agent-id", AGENT,
-            "--turn-instance-id", turn, *(["--todo-id", todo] if todo else []),
-            *(["--replan-obligation-id", obligation] if obligation else []),
+            "--turn-instance-id", turn, "--todo-id", todo,
             "--slots", "1", "--source", "heartbeat", "--execute")
 
     call("configure-goal", "--goal-id", GOAL, "--execution-replan-after-turns", "1", "--execute")
@@ -830,6 +842,7 @@ Path(sys.argv[1]).write_text(json.dumps({'results': results, 'winner': winner,
         "--task-class", "advancement_task", "--action-kind", "validate",
         "--target-key", "joint-assignment-transfer", "--replan-obligation-id", next_obligation["obligation_id"])
     next_guard = guard(next_turn, todo=successor["todo_id"])
+    assert next_guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == successor["todo_id"]
     next_control = next_guard["replan_action_packet"]["stride_control"]
     next_decision = {**decision, "action": "switch", "basis": "useful_new_route",
         "reference_context_id": next_control["reference_context_id"],
@@ -849,12 +862,12 @@ Path(sys.argv[1]).write_text(json.dumps({'results': results, 'winner': winner,
     packet = {**packet, "stride_decision": next_decision, "todo_delta": [f"create:{successor['todo_id']}"]}
     vision.write_text(json.dumps(packet))
     adopted = call("refresh-state", "--goal-id", GOAL, "--agent-id", AGENT,
-        "--replan-obligation-id", next_obligation["obligation_id"], "--turn-instance-id", next_turn,
+        "--todo-id", successor["todo_id"], "--turn-instance-id", next_turn,
         "--agent-vision-json", str(vision), "--classification", "bounded_replan_progress",
         "--delivery-batch-scale", "single_surface", "--delivery-outcome", "outcome_progress",
         "--no-global-sync", "--suppress-external-sinks")
     assert adopted["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True
-    spend(next_turn, todo=None, obligation=next_obligation["obligation_id"])
+    spend(next_turn, todo=successor["todo_id"])
     if comparison_binding:
         spent = [json.loads(line) for line in fixture["index"].read_text().splitlines()
                  if json.loads(line).get("quota_spend_commit")]

@@ -144,16 +144,18 @@ def _handle_turn_command_scoped(
         recovery_command = getattr(args, "host_recovery_command_json", None)
         if recovery_command is not None:
             from ..control_plane.turn_driver.host_recovery import GenericHostRecoveryDescriptor
-            if args.host != "generic-cli" or not getattr(args, "validation_command_json", None):
-                raise ValueError("--host-recovery-command-json requires generic-cli and --validation-command-json")
-            host_recovery = GenericHostRecoveryDescriptor.parse(recovery_command)
+            if args.host not in {"generic-cli", "codex-cli"} or not getattr(args, "validation_command_json", None):
+                raise ValueError("--host-recovery-command-json requires generic-cli or codex-cli with --validation-command-json")
+            host_recovery = GenericHostRecoveryDescriptor.parse(
+                recovery_command, validator=args.validation_command_json if args.host == "codex-cli" else None,
+            )
         args.execution_mode = turn_cli_execution_mode(args.host, args.execution_mode)
         if args.host == "oar":
             from ..control_plane.turn_driver.oar_turn_host import normalize_oar_turn_runtime_id
 
             args.oar_runtime = normalize_oar_turn_runtime_id(getattr(args, "oar_runtime", None))
         if (native_host_runner is not None or native_session_binding_resolver is not None) and (
-            args.host not in {"codex-app-server", "oar", "ark-managed-agent"}
+            args.host not in {"codex-app-server", "oar"}
             or native_host_runner is None
             or native_session_binding_resolver is None
         ):
@@ -192,6 +194,7 @@ def _handle_turn_command_scoped(
                 args.host,
                 getattr(args, "host_adapter_request_schema", None),
                 getattr(args, "validation_command_json", None),
+                native_in_process=native_host_runner is not None,
             )
         ):
             from ..control_plane.turn_driver.codex_execution_preparation import (
@@ -488,6 +491,16 @@ def _handle_turn_command_scoped(
                     agent_id=args.agent_id,
                     available=args.available_capabilities,
                 )
+                if native_host_runner is None and args.agent_id and getattr(args, "session_scope", None) == "agent":
+                    from ..control_plane.turn_driver.session_recovery import ensure_turn_executor_continuity
+
+                    ensure_turn_executor_continuity(
+                        runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        host=args.host,
+                        runtime_id=getattr(args, "oar_runtime", None),
+                    )
 
             from ..capabilities.turn_start import observe_agent_turn_context
 
@@ -534,6 +547,14 @@ def _handle_turn_command_scoped(
                 args, read_owner=read_decision_owner, registry_path=registry_path,
                 runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
             )
+            if (args.turn_command == "run-once" and args.execute
+                    and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
+                # A fresh repair is an instruction to the controller. No
+                # transaction exists yet, so never advertise a journal replay.
+                from .turn_decision import TurnQuotaDecisionError
+
+                raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
+                    "reason": "Select a matching independent workspace and recheck admission before execution."})
             operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
             scheduler_context = decision_owner.scheduler_execution_context
             decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
@@ -608,7 +629,7 @@ def _handle_turn_command_scoped(
             # Operation-equipped app-server sessions retain their Todo-bound
             # approval/handoff contract; this option controls exec conversation reuse.
             native_in_process_oar = bool(
-                args.host in {"oar", "ark-managed-agent"} and native_host_runner is not None
+                args.host == "oar" and native_host_runner is not None
             )
             session_scope = resolve_turn_session_scope(
                 host=args.host,
@@ -622,41 +643,28 @@ def _handle_turn_command_scoped(
                 decision=decision,
                 native_in_process_host=native_in_process_oar,
             )
-            from ..capabilities.context_strategy import (
-                prepare_planned_iteration_context_for_strategy,
-                resolve_context_strategy_config,
-            )
-            from ..capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+            from .turn_host_request import resolve_turn_plan_configs
 
-            strategy_config = resolve_context_strategy_config(
-                cli_mode=getattr(args, "context_strategy_mode", None),
-                cli_json=getattr(args, "context_strategy_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-                decision=decision,
-            )
-            turn_execution_config = resolve_turn_execution_config_for_goal(
-                cli_fold_mode=getattr(args, "fold_mode", None),
-                cli_semantic_unit_fold=getattr(args, "semantic_unit_fold_json", None),
-                cli_research_mode=getattr(args, "research_mode", None),
-                cli_research_mode_json=getattr(args, "research_mode_json", None),
-                registry_path=registry_path,
-                goal_id=args.goal_id,
-            )
+            strategy_config, turn_execution_config = resolve_turn_plan_configs(args, registry_path, decision)
             selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
-            effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
-                runtime_root=runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                todo_id=selected_todo_id,
-                host=args.host,
-                requested_iteration_context=args.iteration_context,
-                session_scope=session_scope,
-                strategy_config=strategy_config,
-                resume_requested=resume_requested,
-                resume_turn_key=getattr(args, "resume_turn_key", None),
-                persist_backup=False,
-            )
+            effective_iteration_context = args.iteration_context
+            _staged_handoff: dict[str, Any] | None = None
+            if strategy_config.get("mode") == "auto":
+                from ..capabilities.context_strategy import prepare_planned_iteration_context_for_strategy
+
+                effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    todo_id=selected_todo_id,
+                    host=args.host,
+                    requested_iteration_context=args.iteration_context,
+                    session_scope=session_scope,
+                    strategy_config=strategy_config,
+                    resume_requested=resume_requested,
+                    resume_turn_key=getattr(args, "resume_turn_key", None),
+                    persist_backup=False,
+                )
             _research_fork_pending: dict[str, Any] | None = None
             if turn_execution_config.get("research_mode_enabled") is True:
                 from ..capabilities.explore.turn_research_hooks import (
@@ -693,22 +701,6 @@ def _handle_turn_command_scoped(
                     resolved_binding = oar_turn_session_binding(
                         runtime_root, runtime_id=args.oar_runtime, work_contract=decision,
                         goal_admission=strict_goal_admission, session_scope=session_scope,
-                        read_only=args.turn_command == "plan",
-                    )
-                if (args.host == "ark-managed-agent" and native_session_binding_resolver is None
-                        and not resume_requested and not getattr(args, "resume_turn_key", None)
-                        and iter_ctx != "fresh" and getattr(args, "ark_ma_agent_id", None)
-                        and (decision.get("selected_todo") or session_scope == "agent")
-                        and decision.get("effective_action") != EffectiveAction.GOVERNED_CAPABILITY_INTENT.value):
-                    from ..control_plane.turn_driver.ark_ma_turn_host import ark_ma_turn_session_binding
-
-                    resolved_binding = ark_ma_turn_session_binding(
-                        runtime_root,
-                        env=getattr(args, "ark_ma_env", None),
-                        ark_agent_id=str(args.ark_ma_agent_id),
-                        work_contract=decision,
-                        goal_admission=strict_goal_admission,
-                        session_scope=session_scope,
                         read_only=args.turn_command == "plan",
                     )
                 if (

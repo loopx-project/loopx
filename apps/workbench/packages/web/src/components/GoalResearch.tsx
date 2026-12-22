@@ -1,8 +1,13 @@
 import { ResearchUsageComparison } from './ResearchUsageComparison';
 import { ResearchTurnCosts } from './ResearchTurnCosts';
+import { ResearchCaseStudyArticle } from './ResearchCaseStudy';
 import { ExecutionObservationRow, GoalResearchTimeline } from './GoalResearchTimeline';
 import { AcceptanceTreeAdaptiveCard } from './GoalAcceptance';
 import { PAIRED_ABBA_VARIANCE_THRESHOLD, type AcceptanceTreeView } from '../loopx/acceptance';
+import {
+  readCaseStudyCatalog,
+  type CaseStudyCatalogRead,
+} from '../loopx/research-case-study';
 import type { LoopxGoal } from '../loopx/status';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
@@ -995,6 +1000,77 @@ export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { ma
   const metricTree = props.goal?.acceptance?.goalId === props.goalId && props.goal.acceptance.contract?.acceptanceTree?.metrics.length
     ? props.goal.acceptance.contract.acceptanceTree
     : null;
+  const canProbeCaseStudy = props.machineAvailable !== false && Boolean(props.token);
+  const [readingMode, setReadingMode] = useState<'case' | 'records'>('case');
+  const [selectedPackId, setSelectedPackId] = useState<string | null>(null);
+  const [caseState, setCaseState] = useState<{
+    data: CaseStudyCatalogRead | null;
+    loading: boolean;
+    error: string | null;
+    everHadStudy: boolean;
+  }>({ data: null, loading: false, error: null, everHadStudy: false });
+  const caseAbortRef = useRef<AbortController | null>(null);
+
+  const loadCaseStudy = useCallback(
+    async (packId: string | null) => {
+      if (!canProbeCaseStudy) return;
+      caseAbortRef.current?.abort();
+      const controller = new AbortController();
+      caseAbortRef.current = controller;
+      setCaseState(prev => ({ ...prev, loading: true, error: null }));
+      try {
+        const read = await readCaseStudyCatalog(props.token, props.goalId, packId, controller.signal);
+        if (controller.signal.aborted) return;
+        const hasStudy =
+          Boolean(read.pack?.case_study) ||
+          read.catalog.packs.some(item => Boolean(item.case_study_summary));
+        setCaseState(prev => ({
+          data: read,
+          loading: false,
+          error: null,
+          everHadStudy: prev.everHadStudy || hasStudy,
+        }));
+      } catch (cause) {
+        if (controller.signal.aborted) return;
+        // Goals without registered trajectory packs return 400/404; leave ExploreResearch untouched.
+        if (cause instanceof ActionError && (cause.status === 400 || cause.status === 404) && packId === null) {
+          setCaseState({ data: null, loading: false, error: null, everHadStudy: false });
+          return;
+        }
+        const detail = cause instanceof Error ? cause.message : String(cause);
+        setCaseState(prev => ({
+          ...prev,
+          loading: false,
+          error: prev.everHadStudy || packId !== null ? detail : null,
+        }));
+      }
+    },
+    [canProbeCaseStudy, props.token, props.goalId],
+  );
+
+  useEffect(() => {
+    setReadingMode('case');
+    setSelectedPackId(null);
+    setCaseState({ data: null, loading: false, error: null, everHadStudy: false });
+    if (canProbeCaseStudy) {
+      void loadCaseStudy(null);
+    }
+    return () => caseAbortRef.current?.abort();
+  }, [props.goalId, props.token, canProbeCaseStudy, loadCaseStudy]);
+
+  const secondaryTools =
+    props.machineAvailable === false ? null : (
+      <>
+        <ResearchUsageComparison token={props.token} goalId={props.goalId} />
+        <ResearchTurnCosts key={`${props.goalId}:${props.token ?? ''}`} token={props.token} goalId={props.goalId} />
+      </>
+    );
+
+  const hasCaseCapability =
+    caseState.everHadStudy ||
+    Boolean(caseState.data?.pack?.case_study) ||
+    Boolean(caseState.data?.catalog.packs.some(item => Boolean(item.case_study_summary)));
+
   return (
     <>
       {metricTree && (
@@ -1003,14 +1079,64 @@ export function GoalResearch(props: Parameters<typeof ExploreResearch>[0] & { ma
           <ResearchYardstickFidelity tree={metricTree} />
         </>
       )}
-      <ExploreResearch
-        {...props}
-        secondaryAction={
-          props.machineAvailable === false
-            ? null
-            : <><ResearchUsageComparison token={props.token} goalId={props.goalId} /><ResearchTurnCosts key={`${props.goalId}:${props.token ?? ""}`} token={props.token} goalId={props.goalId} /></>
-        }
-      />
+      {hasCaseCapability && (
+        <div className="goal-research-mode-bar">
+          <div className="goal-tasks-view-toggle" role="group" aria-label={t('loopx.tabResearch')}>
+            <button
+              type="button"
+              aria-pressed={readingMode === 'case'}
+              onClick={() => setReadingMode('case')}
+            >
+              {t('loopx.caseStudy.modeCase')}
+            </button>
+            <button
+              type="button"
+              aria-pressed={readingMode === 'records'}
+              onClick={() => setReadingMode('records')}
+            >
+              {t('loopx.caseStudy.modeRecords')}
+            </button>
+          </div>
+        </div>
+      )}
+      {hasCaseCapability && readingMode === 'case' ? (
+        <div className="goal-research" aria-busy={caseState.loading}>
+          {caseState.error && (
+            <p className="goal-failure" role="alert">
+              {caseState.error}{' '}
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => void loadCaseStudy(selectedPackId)}
+              >
+                {t('common.retry')}
+              </button>
+            </p>
+          )}
+          {caseState.data ? (
+            <ResearchCaseStudyArticle
+              token={props.token}
+              goalId={props.goalId}
+              parentGoalId={props.goal?.parentId ?? null}
+              packs={caseState.data.catalog.packs}
+              pack={caseState.data.pack}
+              unreadablePacks={Boolean(caseState.data.catalog.unreadable_pack_ids?.length)}
+              onSelectPack={nextId => {
+                setSelectedPackId(nextId);
+                void loadCaseStudy(nextId);
+              }}
+              toolbarRight={secondaryTools}
+            />
+          ) : caseState.loading ? (
+            <p className="goal-empty" role="status">{t('common.loading')}</p>
+          ) : null}
+        </div>
+      ) : (
+        <ExploreResearch
+          {...props}
+          secondaryAction={secondaryTools}
+        />
+      )}
     </>
   );
 }

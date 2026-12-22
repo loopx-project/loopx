@@ -266,6 +266,11 @@ export function normalizeTodoResumeWhen(value: unknown): string | null {
   return parseResumeWhen(request.resume_when)?.normalized ?? null;
 }
 
+/** Persisted wire tokens, including historical kinds the evaluator does not ship. */
+export function todoResumeWhenMatchesWireGrammar(lowered: string): boolean {
+  return Boolean(lowered) && !lowered.startsWith("resume_at:") && RESUME_PATTERN.test(lowered);
+}
+
 interface PrRef {
   repo: string | null;
   number: number;

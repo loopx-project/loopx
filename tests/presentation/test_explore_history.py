@@ -13,7 +13,7 @@ from loopx.capabilities.explore.result_log import (
     append_explore_result_event, build_explore_node_event, build_explore_finding_event,
     explore_result_log_path,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from tests.legacy_dashboard_paths import legacy_dashboard_dir
 
 

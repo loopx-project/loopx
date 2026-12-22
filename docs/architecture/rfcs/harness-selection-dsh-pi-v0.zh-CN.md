@@ -60,9 +60,9 @@ C1、开销、保留与 Mode B 各行。
 | L1 事件源与会话归属 runtime 候选 | DSH | opt-in，未晋级；有界 Turn 宿主角色见上一行默认值 | 本文 C0、C1、开销、保留与 Mode B 各行被真实执行并通过评审 |
 | 可选的可见宿主循环 | Pi | 不是 managed runtime | 先声明按绑定持久化且可回读的会话模式，证明重启下的单执行器行为、"对话不是回执"、宿主本地状态非权威，并提供一条真实宿主重启行 |
 
-### 可选 Ark 受控 Turn 档位
+### 可选 Ark 受控 Turn 档位（已退役）
 
-[`loopx-ark-turn`](../../../packages/loopx-ark-turn/README.md)单独安装，通过
+`loopx-ark-turn`（已从 `main` 移除）曾单独安装，通过
 `--host generic-cli` 显式选择并使用 fresh iteration context。它复用 dsh 的签名
 请求/候选转换；admission、独立验收、工作写回及 quota 仍由 LoopX 拥有。每次 Turn
 绑定一个 stdio MCP 进程，只暴露 operator 选择的工具和绑定的工作身份。Provider
@@ -183,8 +183,8 @@ DeepSeek-V4.1-Flash 世代的正式 ID `deepseek-flash`。该退役拼写仍被�
 区分 provider、会话归属和续跑 owner。把同一 managed 工作合同扩展到合格云端宿主，
 不能编码成本地=Turn、云端=原生 Goal；上文现有 managed-host 与管家默认保持不变。
 
-LoopX 公开的 [Ark Managed Agent host contract](../../../loopx/ark_managed_agent_host.py)
-当前规定一次 Goal 激活、原生续跑、无外层 Turn driver。云端 governed-Turn adapter
+LoopX 历史上的 Ark Managed Agent host contract（已从 `main` 移除）
+规定一次 Goal 激活、原生续跑、无外层 Turn driver。云端 governed-Turn adapter
 是**独立、尚未资格化、需显式选择的候选**，不能重新解释该 profile。DSH 的
 [有界 Turn adapter](../../../loopx/hosts/dsh/README.md)与
 [同会话 plugin](../../../packages/dsh-loopx-plugin/README.md)也有不同续跑合同，资格
@@ -465,7 +465,7 @@ journal 与配额语义；B 作为上游接口出现时的低成本替代；只�
 行为。需要命名空间未列出适配器的运维方
 仍然可以使用 `LOOPX_MANAGER_ENDPOINT`。
 
-优先级只在通道所有者（`loopx/chat_manager.py`）声明一次：machine configuration、
+优先级只在通道所有者（`loopx/chat/manager.py`）声明一次：machine configuration、
 服务环境变量、出货默认值。机器层才是产品界面拥有的那一层，因此
 `loopx machine-config describe` 发布模板，前端通过既有的 revision 锁定事务编辑同一份
 文档；通道回读新增 `executor_endpoint_source: machine_configuration` 以及该文档的
@@ -516,7 +516,7 @@ binding。本阶段交付分配边界及可用性 fallback，不从对话 prose 
   一个被发现的适配器永远不会被呈现成管家。
 
 运维方的显式选择仍然在该上下文里优先；运维方没有选择时，客户端依旧不发送任何端点，
-因此 `loopx/chat_server.py` 的建会话契约——"每个通道通过自己的属主解析自己的默认值"
+因此 `loopx/chat/server.py` 的建会话契约——"每个通道通过自己的属主解析自己的默认值"
 ——没有变化。显式选择也是这条通道离开已声明执行器的唯一路径，这让一个被发现的 CLI
 不会静默改写一项机器决定。
 

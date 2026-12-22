@@ -17,7 +17,7 @@ from ...capabilities.native_chat.file_discovery import (
     file_change_fingerprint,
     iter_directory_entries,
 )
-from ...chat_store import CHAT_MESSAGE_SCHEMA_VERSION, ChatSessionStore, TERMINAL_TURN_STATES, _atomic_write_json
+from ...chat.store import CHAT_MESSAGE_SCHEMA_VERSION, ChatSessionStore, TERMINAL_TURN_STATES, _atomic_write_json
 from ...file_lock import exclusive_file_lock, try_exclusive_file_lock
 from ...presentation.markdown import markdown_scalar
 from ...presentation.renderers.conversation_status_markdown import render_conversation_status

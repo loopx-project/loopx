@@ -150,6 +150,14 @@ def read_turn_observation_text(path: Path) -> str:
         return source.read()
 
 
+MAX_HOST_RESULT_CORRECTIONS = 3
+RESULT_KIND_GUIDANCE = "Set the top-level JSON field 'result_kind' (not 'status') to a supported result_kind value."
+
+
+class InvalidCorrectionFormat(ValueError):
+    """A malformed correction with a static diagnosis, never the raw reply."""
+
+
 @dataclass(frozen=True)
 class LocalChatHostRunner:
     """An in-process managed chat whose native client can read local capture files."""
@@ -224,7 +232,7 @@ def stage_turn_decision_capture(
     host_kind = host.get("kind") if isinstance(host, Mapping) else None
     reader_admitted = current and (
         local_capture_reader or host_kind == "generic-cli"
-        or host_kind in ("oar", "ark-managed-agent")
+        or host_kind == "oar"
         or (isinstance(host_kind, str) and host_kind in ("codex-cli", "codex-app-server", "dsh")
             and host_supports_capability(host_kind, "local_file_pointer_read"))
     )

@@ -1,15 +1,14 @@
-"""Session/turn identity, retry classification, scope storage, and typed protocols."""
+"""Steward session lookup, attempt recovery, retry classification and typed protocols."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
-import hashlib
-import json
 from pathlib import Path
+import time
 from typing import Literal, NoReturn, Protocol, overload
 
-from ...chat_store import ChatSessionStore, _atomic_write_json
+from ...chat.store import ChatSessionStore, _atomic_write_json
 from ...control_plane.runtime.time import timestamp_age_at_least
 from .steward_followup_reconcile import (
     classify_native_payload_effects,
@@ -19,6 +18,15 @@ from .steward_followup_reconcile import (
     resolve_followup_journal_runtime_root,
 )
 from .steward_monitor_scope import (
+    STEWARD_BACKGROUND_CHANNEL_PREFIX as STEWARD_BACKGROUND_CHANNEL_PREFIX,
+    STEWARD_BACKGROUND_SESSION_PREFIX as STEWARD_BACKGROUND_SESSION_PREFIX,
+    actor_steward_binding_id as actor_steward_binding_id,
+    advancement_turn_id as advancement_turn_id,
+    monitor_turn_id as monitor_turn_id,
+    steward_background_channel_id as steward_background_channel_id,
+    steward_background_session_id as steward_background_session_id,
+    steward_monitor_delivery_dir as steward_monitor_delivery_dir,
+    steward_monitor_snapshot_path as steward_monitor_snapshot_path,
     _MONITOR_TARGET_KEY_RE as _MONITOR_TARGET_KEY_RE,
     normalize_steward_monitor_scope as normalize_steward_monitor_scope,
     read_steward_monitor_scope as read_steward_monitor_scope,
@@ -30,11 +38,10 @@ from .steward_monitor_scope import (
 
 TARGET = "steward-portfolio-watch"
 FOLLOWUP_TARGET_PREFIX = "steward-monitor-followup:"
-STEWARD_BACKGROUND_SESSION_PREFIX = "steward.background."
-STEWARD_BACKGROUND_CHANNEL_PREFIX = "manager.external.steward.background."
 ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS = 60
 ADVANCEMENT_ADMISSION_RETRY_SUFFIX = ".admission-retry"
 ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX = ".precommit-retry"
+ADVANCEMENT_QUOTA_RETRY_PREFIX = ".quota-retry."
 
 
 class StewardTodoRecord(dict[str, object]):
@@ -291,23 +298,6 @@ def _coerce_dict(raw: object) -> dict[str, object]:
     return {str(k): v for k, v in raw.items()}
 
 
-def steward_background_session_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_SESSION_PREFIX}{binding_id}"
-
-
-def steward_background_channel_id(binding_id: str) -> str:
-    return f"{STEWARD_BACKGROUND_CHANNEL_PREFIX}{binding_id}"
-
-
-def actor_steward_binding_id(actor: Mapping[str, object]) -> str | None:
-    if actor.get("schema_version") != "loopx_steward_managed_actor_v0":
-        return None
-    goal_id = str(actor.get("goal_id") or "")
-    if not goal_id.startswith("steward-agent-"):
-        return None
-    return goal_id.removeprefix("steward-agent-") or None
-
-
 def lookup_steward_monitor_turn(
     store: StewardSessionStoreProtocol,
     binding_id: str | None,
@@ -343,7 +333,7 @@ def ensure_steward_background_session(
     binding_id: str,
     parent_session: Mapping[str, object],
 ) -> dict[str, object]:
-    from ...chat_store import utc_now
+    from ...chat.store import utc_now
 
     saved = parent_session.get("steward_context")
     if not isinstance(saved, Mapping):
@@ -414,27 +404,6 @@ class StewardObservationAdapter:
 
     def start_turn(self, *_args: object, **_kwargs: object) -> NoReturn:
         raise ValueError("native watch observations do not invoke a model")
-
-
-def monitor_turn_id(todo: Mapping[str, object]) -> str:
-    # The native deadline, not a wall-clock tick, names this attempt. Restart
-    # observes its original Core request; it never replays an unknown attempt.
-    identity = json.dumps([todo["todo_id"], todo["next_due_at"]], sort_keys=True)
-    digest = hashlib.sha256(identity.encode()).hexdigest()[:40]
-    return f"monitor.{digest}"
-
-
-def advancement_turn_id(todo: Mapping[str, object]) -> str:
-    """Stable Turn instance identity per Todo revision for Steward follow-ups."""
-    stamp = todo.get("updated_at") or todo.get("created_at") or "0"
-    note = str(todo.get("note") or "")
-    basis: list[object] = [todo["todo_id"], stamp]
-    if note.startswith("rearm-followup:"):
-        basis.append(note)
-    return (
-        "advancement."
-        + hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()[:40]
-    )
 
 
 _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES = frozenset({
@@ -521,6 +490,11 @@ def _is_precommit_retryable_advancement_turn(
         return True
     nl = _zero_write_advancement_response(turn, now=now)
     if nl is None:
+        return False
+    from .managed_retry import quota_cooldown_due_ms
+    due_ms = quota_cooldown_due_ms(turn)
+    now_ms = int((now if now is not None else time.time()) * 1000)
+    if due_ms is not None and due_ms > now_ms:
         return False
     effects = nl.get("effects")
     if nl.get("error_code") == "action_selection_required":
@@ -639,6 +613,48 @@ ADVANCEMENT_ATTEMPT_SUFFIXES = (
 )
 
 
+def is_advancement_attempt_suffix(suffix: str) -> bool:
+    """Validate canonical advancement retry suffixes including numbered quota retries."""
+    if suffix in ADVANCEMENT_ATTEMPT_SUFFIXES:
+        return True
+    if not suffix.startswith(ADVANCEMENT_QUOTA_RETRY_PREFIX):
+        return False
+    ordinal = suffix[len(ADVANCEMENT_QUOTA_RETRY_PREFIX):]
+    return ordinal.isascii() and ordinal.isdecimal() and not ordinal.startswith("0")
+
+
+def latest_advancement_attempt(
+    store: StewardSessionStoreProtocol,
+    actor: Mapping[str, object],
+    operation: str,
+    cache: dict[str, Mapping[str, object] | None],
+) -> tuple[str, Mapping[str, object]] | None:
+    """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
+    from ...turn_identity import MANAGED_OPERATION_ID_RE
+    from .steward_turn import native_steward_client_id
+
+    latest_quota: tuple[str, Mapping[str, object]] | None = None
+    attempt = 1
+    while True:
+        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
+        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
+            break
+        expected_client = native_steward_client_id(actor, token)
+        turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
+        if turn is None or turn.get("client_turn_id") != expected_client:
+            break
+        latest_quota = (token, turn)
+        attempt += 1
+    if latest_quota is not None:
+        return latest_quota
+    for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):
+        token = operation + suffix
+        turn = cache.get(token)
+        if turn is not None:
+            return token, turn
+    return None
+
+
 def _open_monitor_followup_attempts(
     store: StewardSessionStoreProtocol, actor: Mapping[str, object], todo: Mapping[str, object], *, now: float | None = None,
 ) -> list[tuple[str, Mapping[str, object]]] | None:
@@ -693,29 +709,6 @@ def is_terminal_rearmable_followup_todo(
     """A fresh signal may also retry other terminal zero-write outcomes."""
     return is_exhausted_zero_write_followup_todo(
         store, actor, todo, now=now, runtime_root=runtime_root, allow_terminal_rearm=True,
-    )
-
-
-def steward_monitor_snapshot_path(
-    runtime_root: Path, goal_id: str, todo_id: str
-) -> Path:
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / goal_id
-        / f"{todo_id}.latest.json"
-    )
-
-
-def steward_monitor_delivery_dir(runtime_root: Path, goal_id: str) -> Path:
-    safe_goal = str(goal_id or "").strip()
-    if not safe_goal or "/" in safe_goal or "\\" in safe_goal or ".." in safe_goal:
-        raise ValueError("invalid monitor delivery goal_id")
-    return (
-        Path(runtime_root).expanduser().resolve()
-        / "steward-monitors"
-        / safe_goal
-        / "deliveries"
     )
 
 

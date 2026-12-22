@@ -1,8 +1,21 @@
+import type { SessionRetrievalPromptMode } from '../../worker-session-retrieval.js';
 import type { GoalState } from './status.js';
 import type { LoopxBinding } from './binding.js';
 
+export interface GoalContextRetrievalHints {
+  workers?: boolean;
+  peers?: boolean;
+  handover?: boolean;
+}
+
+export interface GoalContextOptions {
+  sessionRetrievalEnabled?: boolean;
+  sessionRetrievalPromptMode?: SessionRetrievalPromptMode;
+  sessionRetrievalGatedHints?: GoalContextRetrievalHints;
+}
+
 const PERMISSION_TEXT: Record<LoopxBinding['permission'], string> = {
-  full_access: '完全访问（无沙盒）：可以在工作区外读写并执行命令。操作仍须符合用户授权。',
+  full_access: '完全访问（无沙箱）：可以在工作区外读写并执行命令。操作仍须符合用户授权。',
   read_only: '只读：可以读取项目和 Goal 状态，不能写任何文件，也不要尝试执行会改动环境的命令。',
   workspace_auto: '工作区内自动：只改 Goal 的项目目录，不要写目录之外的任何东西。',
 };
@@ -21,7 +34,7 @@ export function goalContextBlock(
   binding: LoopxBinding,
   state: GoalState | null,
   unavailable?: string,
-  opts: { sessionRetrievalEnabled?: boolean } = {},
+  opts: GoalContextOptions = {},
 ): string {
   const lines = [
     '<loopx-context kind="loop">',
@@ -37,12 +50,28 @@ export function goalContextBlock(
   } else {
     lines.push(`Goal 状态暂时读不到（${unavailable ?? '未知原因'}）。不要凭记忆说明进度，需要时请用户刷新。`);
   }
-  if (opts.sessionRetrievalEnabled && binding.goalInstanceId && !binding.goalMissing &&
-      (binding.basis === 'workbench' || binding.basis === 'core')) {
-    lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
-  }
-  if (opts.sessionRetrievalEnabled) {
+  const peerEligible = Boolean(
+    binding.goalInstanceId && !binding.goalMissing && (binding.basis === 'workbench' || binding.basis === 'core'),
+  );
+  const promptMode: SessionRetrievalPromptMode = !opts.sessionRetrievalEnabled
+    ? 'off'
+    : (opts.sessionRetrievalPromptMode ?? 'off');
+  if (promptMode === 'passive') {
+    if (peerEligible) {
+      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+    }
     lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate`。后续 timeline、search、read-slice 保留返回的 --binding-ref。默认预览，加 --execute 只读检索。');
+  } else if (promptMode === 'gated') {
+    const hints = opts.sessionRetrievalGatedHints;
+    if (peerEligible && hints?.peers) {
+      lines.push('同一 Goal 实例中，使用 `loopx-context session locate --scope peers --execute` 查看已授权的对话引用。后续 timeline、search、read-slice 均保留 --scope peers 和返回的会话或执行绑定。');
+    }
+    if (hints?.workers) {
+      lines.push('需要查看已派子任务的历史证据时，使用 `loopx-context session locate --scope workers --execute`。后续 timeline、search、read-slice 保留返回的 --binding-ref。');
+    }
+    if (hints?.handover) {
+      lines.push('需要回查交接前任或前序失败轮次的历史证据时，使用 `loopx-context session locate --scope handover --execute`。后续 timeline、search、read-slice 均保留 --scope handover 和返回的会话或执行绑定。');
+    }
   }
   lines.push(
     'Goal 的待办、验收和状态由核心维护，这里不要直接改；需要改动时说明你的建议，由用户在 Goal 页确认。',

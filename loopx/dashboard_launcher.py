@@ -52,7 +52,7 @@ def _probe_existing_chat(
     # Imported here rather than at module level: the launcher probes a port that
     # may hold no LoopX process at all, and the server module's import graph
     # costs ~110ms on this path.
-    from .chat_server import CHAT_CAPABILITIES_PATH, CHAT_READINESS_PATH
+    from .chat.server import CHAT_CAPABILITIES_PATH, CHAT_READINESS_PATH
 
     paths = ([CHAT_CAPABILITIES_PATH] if goal_subagent_configuration_enabled is not None
              else [CHAT_READINESS_PATH, CHAT_CAPABILITIES_PATH])
@@ -277,7 +277,7 @@ def launch_dashboard(
             "sub-agent configuration gate; restart it with the requested setting."
         )
 
-    from .chat_server import serve_chat
+    from .chat.server import serve_chat
 
     resolved_assets = assets_dir or default_packaged_assets_dir()
     if not (resolved_assets / "index.html").is_file():

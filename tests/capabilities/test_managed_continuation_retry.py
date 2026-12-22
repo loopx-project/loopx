@@ -12,7 +12,7 @@ import pytest
 
 from loopx import codex_app_thread_activity
 from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
-from loopx.capabilities.native_chat.managed_session_poll import launching_goals
+from loopx.capabilities.native_chat.managed_session_poll import launching_resources
 from loopx.capabilities.native_chat import steward_monitor_pump as pump
 from loopx.hosts.codex_rollout_file import codex_thread_idle_during
 
@@ -101,7 +101,27 @@ def _managed_poll(monkeypatch, members):
     return runtime, rows
 
 
-def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
+def test_only_shared_launch_resources_stagger(monkeypatch, tmp_path):
+    runtime, rows = _managed_poll(monkeypatch, [("one", "a"), ("one", "b"), ("two", "c")])
+    first, second, alias = (tmp_path / name for name in ("a", "b", "alias"))
+    first.mkdir()
+    second.mkdir()
+    alias.symlink_to(first, target_is_directory=True)
+    private = {row["session_id"]: dict(row, managed_worktree=str(path))
+               for row, path in zip(rows, (first, second, alias), strict=True)}
+    runtime.store.load_session.side_effect = private.__getitem__
+    # A slow model on A does not consume B's startup window. The same
+    # directory reached under another Goal is still shared.
+    assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "b"]
+    rows[0]["active_turn_id"] = "starting"
+    runtime.store.load_turn.return_value = {"origin": "native_loopx", "status": "starting",
+                                            "created_at": datetime.now(timezone.utc).isoformat()}
+    assert not pump.pump_managed_session_monitors(runtime)
+    runtime.store.load_turn.return_value["upstream_turn_id"] = "connected"
+    assert pump.pump_managed_session_monitors(runtime) == [{"session_id": "c"}]
+
+
+def test_stagger_unknown_directory_until_start_and_leave_other_goals_alone(monkeypatch):
     runtime, rows = _managed_poll(monkeypatch, [("first", "a"), ("first", "b"), ("second", "c")])
     store, now = runtime.store, datetime.now(timezone.utc)
     assert [t["session_id"] for t in pump.pump_managed_session_monitors(runtime)] == ["a", "c"]
@@ -109,11 +129,11 @@ def test_stagger_same_goal_until_start_and_leave_other_goals_alone(monkeypatch):
     rows[0]["active_turn_id"] = "accepted"
     starting = {"status": "running", "origin": "native_loopx", "created_at": now.isoformat()}
     store.load_turn.return_value = starting
-    assert launching_goals(store, rows, hold_seconds=120) == {"first"}
+    assert launching_resources(store, rows, hold_seconds=120) == {"goal:first"}
     for fields in ({"upstream_turn_id": "launched"}, {"status": "completed"}, {"origin": "web"},
                    {"created_at": (now - timedelta(minutes=3)).isoformat()}):
         store.load_turn.return_value = {**starting, **fields}
-        assert not launching_goals(store, rows, hold_seconds=120)
+        assert not launching_resources(store, rows, hold_seconds=120)
 
 
 def test_a_fast_worker_cannot_retake_each_slot_from_waiting_siblings(monkeypatch):
@@ -288,7 +308,7 @@ def test_retry_never_rebinds_original_request_or_bypasses_missing_evidence(monke
 
 @pytest.mark.parametrize("damage", ["truncated", "missing", "phase", "activity", "sequence", "trailing", "torn_tail"])
 def test_retention_cannot_repair_a_malformed_selection(tmp_path, damage):
-    from loopx.chat_store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
+    from loopx.chat.store import CHAT_TURN_SCHEMA_VERSION, ChatSessionStore
 
     failure = {"ok": False, "resume_turn_key": "original"}
     turn = {"schema_version": CHAT_TURN_SCHEMA_VERSION, "session_id": "s", "turn_id": "t", "status": "completed",
@@ -395,7 +415,7 @@ def test_only_matching_failed_preparations_can_yield_to_later_settled_work(tmp_p
 
 
 def test_only_a_later_direct_turn_on_this_waited_todo_can_supply_progress(tmp_path, monkeypatch):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     actor = {"schema_version": "loopx_managed_session_actor_v0", "goal_id": "goal",
              "agent_id": "worker", "session_id": "original", "goal_instance_id": "first"}

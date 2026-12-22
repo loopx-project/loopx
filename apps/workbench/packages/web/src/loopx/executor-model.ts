@@ -1,8 +1,49 @@
+import { loopDefault, type LoopSettings } from './launch';
 import { t } from '../i18n';
 import { callBridge } from './lark-bridge';
-import { applyMachineNamespace } from './manager';
+import { applyMachineNamespace, managerRuntimeProfile, parseChatAdapters } from './manager';
 
 export interface ModelChoice { endpoint: string; model: string; effort: string }
+export const stewardDefaultsChanged = 'loopx:steward-defaults-changed';
+
+export interface StewardDefaultsChangedDetail {
+  hostId: string | null;
+  choice: ModelChoice;
+}
+
+export function notifyStewardDefaultsChanged(hostId: string | null, choice: ModelChoice): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return;
+  const detail: StewardDefaultsChangedDetail = { hostId, choice };
+  const event = typeof CustomEvent === 'function'
+    ? new CustomEvent<StewardDefaultsChangedDetail>(stewardDefaultsChanged, { detail })
+    : Object.assign(new Event(stewardDefaultsChanged), { detail });
+  window.dispatchEvent(event);
+  // Cross-tab invalidation only; never store credentials or sensitive config.
+  try {
+    window.localStorage?.setItem(stewardDefaultsChanged, JSON.stringify({ ...detail, at: Date.now() }));
+  } catch { /* recheck on open */ }
+}
+
+export function parseStewardDefaultsChangedDetail(raw: unknown): StewardDefaultsChangedDetail | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const row = raw as Record<string, unknown>;
+  const hostId = row.hostId === null || row.hostId === undefined
+    ? null
+    : typeof row.hostId === 'string' && row.hostId.trim() ? row.hostId : undefined;
+  if (hostId === undefined || !row.choice || typeof row.choice !== 'object') return null;
+  const choice = row.choice as Record<string, unknown>;
+  const endpoint = typeof choice.endpoint === 'string' ? choice.endpoint.trim() : '';
+  const model = typeof choice.model === 'string' ? choice.model.trim() : '';
+  const effort = typeof choice.effort === 'string' ? choice.effort.trim() : '';
+  if (!endpoint) return null;
+  return { hostId, choice: { endpoint, model, effort } };
+}
+
+export function parseStewardDefaultsChangedStorage(raw: string | null): StewardDefaultsChangedDetail | null {
+  if (!raw) return null;
+  try { return parseStewardDefaultsChangedDetail(JSON.parse(raw)); }
+  catch { return null; }
+}
 interface StewardDefaults {
   schema_version: string;
   executor_endpoint: string;
@@ -68,28 +109,20 @@ export function stewardExecutorCatalog(data: {
   return { endpointOptions: options('executor_endpoint'), policyOptions: options('selection_policy') };
 }
 
-interface AdapterRow {
-  agent_id?: unknown; display_name?: unknown; available?: unknown; unavailable_reason?: unknown;
-  executable?: unknown; environment_variable?: unknown; source?: unknown;
-}
-
-/** Every endpoint Core reports, with its live readiness verdict; nothing is filtered out here. */
-export async function bridgeExecutorOptions(token: string | undefined, hostId: string | null, signal: AbortSignal): Promise<ExecutorOption[]> {
-  const caps = await callBridge<{ adapters: AdapterRow[] }>(token, '/api/chat/capabilities', { signal }, hostId);
-  return (caps.adapters ?? []).map(row => {
-    const available = row.available === true;
-    const reason = typeof row.unavailable_reason === 'string' && row.unavailable_reason ? row.unavailable_reason : null;
-    return {
-      value: typeof row.agent_id === 'string' ? row.agent_id : '',
-      label: typeof row.display_name === 'string' && row.display_name ? row.display_name : String(row.agent_id ?? ''),
-      status: executorStatus({ available, unavailable_reason: reason }),
-      available,
-      unavailableReason: reason,
-      executable: typeof row.executable === 'string' ? row.executable : null,
-      environmentVariable: typeof row.environment_variable === 'string' ? row.environment_variable : null,
-      managedGoalOnly: row.source === 'builtin_oar',
-    };
-  }).filter(row => row.value);
+export async function bridgeExecutorOptions(
+  token: string | undefined, hostId: string | null, signal: AbortSignal, steward = false,
+): Promise<ExecutorOption[]> {
+  const caps = await callBridge<{ adapters: unknown; manager?: unknown }>(token, '/api/chat/capabilities', { signal }, hostId);
+  return parseChatAdapters(caps.adapters, steward ? managerRuntimeProfile(caps.manager) : null).map(row => ({
+    value: row.agentId,
+    label: row.displayName,
+    status: executorStatus({ available: row.available, unavailable_reason: row.unavailableReason }),
+    available: row.available,
+    unavailableReason: row.unavailableReason,
+    executable: row.executable,
+    environmentVariable: row.environmentVariable ?? null,
+    managedGoalOnly: !!row.managedGoalOnly,
+  }));
 }
 
 /** The machine-default vocabulary Core accepts for the steward namespace; empty when unpublished. */
@@ -111,11 +144,12 @@ export async function readStewardModel(token: string | undefined, hostId: string
     namespace_catalog?: { namespaces?: { namespace: string; configuration_template: StewardDefaults }[] };
     status?: string;
     capability_catalog?: { capabilities?: { machine_namespace?: unknown; configuration_editor?: { fields?: { key?: unknown; options?: unknown }[] } }[] };
-  }>(token, '/api/chat/machine-configuration', { signal }, hostId);
+  } & LoopSettings>(token, '/api/chat/machine-configuration', { signal }, hostId);
   const stored = data.machine_configuration?.namespaces?.steward_executor;
   const config = stored ?? data.namespace_catalog?.namespaces?.find(row => row.namespace === 'steward_executor')?.configuration_template;
   if (!data.revision || data.status === 'invalid' || !config?.executor_endpoint) throw new Error(t('loopx.bridge.modelStale'));
-  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data) };
+  return { config, revision: data.revision, hostId, stored: !!stored, catalog: stewardExecutorCatalog(data),
+    ...(hostId ? {} : { loop: loopDefault(data) }) };
 }
 
 export async function saveStewardModel(
@@ -123,6 +157,7 @@ export async function saveStewardModel(
   source: Awaited<ReturnType<typeof readStewardModel>>,
   choice: ModelChoice,
   policy?: { selection_policy?: string; eligible_endpoints?: string[] },
+  signal?: AbortSignal,
 ) {
   const { config, hostId } = source;
   const { endpoint, model, effort } = choice;
@@ -140,9 +175,10 @@ export async function saveStewardModel(
       next.eligible_endpoints = [...requestedPolicy.eligible_endpoints];
     }
   }
-  const transaction = await applyMachineNamespace(token, 'steward_executor', next, undefined, source);
+  const transaction = await applyMachineNamespace(token, 'steward_executor', next, signal, source);
   if (!transaction) throw new Error(t('loopx.bridge.modelStale'));
-  const after = await readStewardModel(token, hostId);
+  signal?.throwIfAborted();
+  const after = await readStewardModel(token, hostId, signal);
   if (!after.stored || after.config.executor_endpoint !== endpoint || after.config.executor_model !== model
       || after.config.executor_reasoning_effort !== effort) throw new Error(t('loopx.bridge.modelStale'));
   // Verify the policy and pool too: a write that landed between apply and this

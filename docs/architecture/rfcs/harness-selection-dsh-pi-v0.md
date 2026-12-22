@@ -72,9 +72,9 @@ dated 2026-09-15 and is written to land with the managed stack:
 | L1 event source and session-owning runtime candidate | DSH | opt-in, not promoted; the bounded Turn host role is the default row above | the C0, C1, overhead, retention and Mode B rows in this document being run and reviewed |
 | Optional visible host loop | Pi | not a managed runtime | declare a per-binding session mode with readback, prove single-executor behavior under restart, "conversation is not a receipt", non-authoritative host-local state, and one real-host restart row |
 
-### Optional Ark governed Turn profile
+### Optional Ark governed Turn profile (retired)
 
-[`loopx-ark-turn`](../../../packages/loopx-ark-turn/README.md) is a separately
+`loopx-ark-turn` (retired from `main`) was a separately
 installed provider selected explicitly through `--host generic-cli` with fresh
 iteration context. It shares DSH's signed request/candidate conversion; LoopX
 still owns admission, independent validation, work writeback and quota. A
@@ -237,8 +237,8 @@ separates provider, session ownership and continuation owner. Extend the same
 managed work contract to a qualified cloud host; do not encode local = Turn and
 cloud = native Goal. Keep the current managed-host and steward defaults above.
 
-LoopX's public [Ark Managed Agent host contract](../../../loopx/ark_managed_agent_host.py)
-currently specifies one-shot Goal activation, native continuation and no outer
+LoopX's historical Ark Managed Agent host contract (retired from `main`)
+specified one-shot Goal activation, native continuation and no outer
 Turn driver. A cloud governed-Turn adapter is a **separate, unqualified opt-in
 candidate**, not a reinterpretation of that profile. DSH's
 [bounded Turn adapter](../../../loopx/hosts/dsh/README.md) and
@@ -628,7 +628,7 @@ their former `preferred` behavior. An operator who needs an adapter the
 namespace does not list still has `LOOPX_MANAGER_ENDPOINT`.
 
 Precedence is stated once, in the channel owner
-(`loopx/chat_manager.py`): machine configuration, then the service environment,
+(`loopx/chat/manager.py`): machine configuration, then the service environment,
 then the shipped default. The machine layer is the one a product surface owns,
 so `loopx machine-config describe` publishes the template and the Dashboard
 edits the same document through the existing revision-locked transaction; the
@@ -705,7 +705,7 @@ Two rules now hold on the manager channel:
 
 An explicit operator pick still wins for that context, and the client still
 sends no endpoint when the operator made no pick, so the create-session contract
-in `loopx/chat_server.py` -- "each channel resolves its own default through its
+in `loopx/chat/server.py` -- "each channel resolves its own default through its
 own owner" -- is unchanged. An explicit pick is also the only path that moves
 this channel off the declared executor, which keeps a discovered CLI from
 silently rewriting a machine decision.

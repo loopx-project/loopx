@@ -4,9 +4,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import logging
+import os
 from typing import Any
 
-from ...chat_store import scheduled_task_completion_request
+from ...chat.store import scheduled_task_completion_request
 from ...control_plane.runtime.time import parse_timestamp
 
 
@@ -36,10 +37,28 @@ def poll_continuation_only(
     return True
 
 
-def launching_goals(
+def launch_resource(store: Any, session: Mapping[str, Any]) -> str:
+    """Local startup contention only. Task claims and execution rights remain with Core."""
+    # Public Session projections deliberately omit paths. Resolve filesystem
+    # aliases by directory identity, without publishing paths or reading Git.
+    try:
+        row = store.load_session(session["session_id"]) or {}
+        for directory in (row.get("managed_worktree"), row.get("managed_workspace_path")):
+            if directory:
+                try:
+                    stat = os.stat(directory)
+                    return f"dir:{stat.st_dev}:{stat.st_ino}"
+                except FileNotFoundError:
+                    continue
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    return "goal:" + str(session.get("goal_id"))
+
+
+def launching_resources(
     store: Any, sessions: Sequence[Mapping[str, object]], *, hold_seconds: float,
 ) -> set[str]:
-    """Stagger automatic starts during admission, without serializing actual model work."""
+    """Only stagger starts on a shared directory during admission."""
     launching = set()
     now = datetime.now(timezone.utc)
     for session in sessions:
@@ -56,7 +75,7 @@ def launching_goals(
                 continue
             created = parse_timestamp(turn.get("created_at"))
             if created and 0 <= (now - created).total_seconds() < hold_seconds:
-                launching.add(goal)
+                launching.add(launch_resource(store, session))
         except (OSError, KeyError, ValueError, RuntimeError, TypeError):
             # The individual session retains its own failure handling in the pump.
             continue

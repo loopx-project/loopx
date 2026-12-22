@@ -638,6 +638,18 @@ consensus. Fail one branch before a join, deliver a late obsolete artifact and
 withhold one input; the whole team must not declare success, unrelated work
 continues, and the actual dependency owner gets a recoverable request.
 
+The public-safe [small-team continuity pack](../../../../examples/evaluations/chat-small-team-continuity.public.json)
+freezes ten offline counterfactual intake/continuity cases spanning two-cycle
+`GQ05/GQ11–13` (`artifact-lease-v1` rejection → `artifact-lease-v2` adoption,
+parallel branch join hold and targeted owner recovery, non-self-certifying
+independent review, and resolved error with retained scenario uncertainty) plus
+`GQ07–09` (owner correction with retained non-publication constraints,
+conversation-vs-worker stop scope, same-lifetime checkpoint resume, and
+lost-ACK reconnect return with zero duplicate dispatch). Routine CI exercises
+this pack strictly offline through provider doubles and packaged Workbench
+continuity tests, keeping `--live` opt-in untouched and adding zero paid model
+probes outside authorized release gates.
+
 GQ14 changes a scoped dependency, not the team's authority. GQ15 varies only
 qualified machine profiles and the previously fixed budget; one unavailable
 profile remains an explicit gap. GQ16/GQ17 require their own later freeze packs:

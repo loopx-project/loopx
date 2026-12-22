@@ -14,14 +14,19 @@ import { floorEpochSecondsMicros, parseIsoTimestamp, parseTodoTimestampMicros } 
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import { unresolvedHostStart } from "../turn_driver/turn_journal_effect_readback.ts";
-import {boundConversationExecutorMatches, goalAgentConversationIdentity, resolveConversationScope} from "./conversation_scope.ts";
+import {
+  boundConversationExecutorMatches,
+  goalAgentConversationIdentity,
+  qualifiedFlexibleStewardPoolSession,
+  resolveConversationScope,
+} from "./conversation_scope.ts";
 import {readTurnSelectionRejection} from "../turn_driver/selection_rejection.ts";
 import {readDelegationReviewFrontierRevision} from "../work_items/replan_semantics.ts";
+import {repeatableTurnStart} from "../capability_hooks.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
-import {projectTurnBoundary, turnPlanWorkSource} from "../quota/turn_envelope.ts";
-import {projectGoalWriteScopes} from "../todos/work_requirements.ts";
-import {canonicalWriteScope} from "../work_items/write_scope_codec.ts";
+import {quotaCooldownSeconds} from "../quota/run_decision.ts";
+import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
   headBindingExplicitlyBindsCurrentHead,
@@ -439,15 +444,18 @@ function admitReportSelectionRecovery(params: JsonObject, request: JsonObject, s
   }
 }
 
-const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "pi", "opencode"]);
-const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "pi", "opencode"]);
+function codexTaskPermission(mode: unknown): boolean {
+  return mode === "read_only" || mode === "workspace_write" || mode === "unrestricted_explicit";
+}
+
+const OAR_MANAGED_AGENT_ENDPOINTS = new Set(["agy-cli", "claude-code", "pi", "opencode"]);
+const OAR_MANAGED_RUNTIME_IDS = new Set(["antigravity", "claude", "pi", "opencode"]);
 
 function managedEndpoint(agent: unknown) {
   if (agent === "codex") return {host: "codex-app-server", adapter: "codex_app_server"} as const;
   if (typeof agent === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(agent)) {
     return {host: "oar", adapter: "oar_runtime"} as const;
   }
-  if (agent === "ark-managed-agent") return {host: agent, adapter: "ark_managed_agent"} as const;
   return null;
 }
 
@@ -468,6 +476,27 @@ function requireDeliveryWorktree(params: JsonObject, agentId: unknown): void {
         && typeof guard.task_repository === "string" && guard.task_repository === params.registered_repository))) {
     throw new EffectRuntimeRequestError("the managed Goal cannot prepare this delivery worktree");
   }
+}
+
+/** Reconnecting transports never proves a read. A failed reader must present
+ * its own client id in addition to the committed turn, then read again. */
+function reconnectProofMatches(move: JsonObject): boolean {
+  const stored = jsonObject(move.reconnect_evidence);
+  if (!stored || !Array.isArray(stored.tail) || stored.session_id !== move.session_id
+      || stored.turn_id !== move.reconnect_after_turn_id) return false;
+  const last = jsonObject(stored.tail.at(-1));
+  if (!last || last.turn_id !== stored.turn_id) return false;
+  if (move.failed_read_client_turn_id === undefined) {
+    return last.role === "agent" && stored.status === "completed";
+  }
+  const first = jsonObject(stored.tail.at(-2));
+  return typeof move.failed_read_client_turn_id === "string" && !!move.failed_read_client_turn_id.trim()
+    && stored.client_turn_id === move.failed_read_client_turn_id && stored.origin === "web"
+    && stored.status === "failed" && typeof stored.completed_at === "string" && !!stored.completed_at.trim()
+    && stored.same_request === true && stored.delta_count === 0 && stored.has_response === false && stored.turn_messages === 2
+    && first?.role === "user" && first.turn_id === stored.turn_id && last.role === "error"
+    && (stored.error_code === "usage_limit_exceeded" || stored.error_code === "quota_exhausted"
+      || stored.error_code === "model_auth_unavailable");
 }
 
 /** Registration and current Goal lifetime are observed by the host, never by
@@ -520,6 +549,27 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
     const move = requireJsonObject(params.handoff, "managed executor handoff");
     const host = managedSessionHostForSession(source);
     const target = typeof move.executor === "string" && OAR_MANAGED_AGENT_ENDPOINTS.has(move.executor);
+    const reconnect = move.reconnect_after_turn_id !== undefined;
+    if (!reconnect && (move.reconnect_evidence !== undefined || move.failed_read_client_turn_id !== undefined)) {
+      throw new EffectRuntimeRequestError("only a reconnection may carry turn evidence");
+    }
+    if (reconnect) {
+      const history = source.upstream_context_history;
+      const prior = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+      // Only the just-published handoff may replace a missing transport.
+      // Even an explicit pause supersedes that original session version.
+      if (host !== "oar" || !target || move.executor !== source.agent_id || move.permission_only !== undefined
+          || prior?.agent_id !== "codex" || prior.handoff_at !== source.updated_at || source.continue_goal != null
+          || typeof source.upstream_thread_id !== "string" || !source.upstream_thread_id.trim()
+          || typeof prior.thread_id !== "string" || !prior.thread_id.trim() || source.upstream_thread_id === prior.thread_id
+          || source.managed_subscription != null
+          || typeof move.reconnect_after_turn_id !== "string" || !/^[a-f0-9]{32}$/.test(move.reconnect_after_turn_id)
+          || !reconnectProofMatches(move)
+          || source.agent_model_id !== move.agent_model_id || source.requested_agent_model_id !== move.agent_model_id
+          || (source.requested_agent_reasoning_effort ?? null) !== move.agent_reasoning_effort) {
+        throw new EffectRuntimeRequestError("only the unchanged handoff receiver may reconnect");
+      }
+    }
     const checkout = source.managed_worktree == null
       ? goal.registered_agents.length === 1 && source.managed_worktree_registration == null
       : typeof source.managed_worktree === "string" && hasWorktreeRegistration(source);
@@ -531,13 +581,18 @@ export function admitManagedSessionIdentity(params: JsonObject): JsonObject {
         || source.updated_at !== move.if_session_updated_at || !checkout || source.parked_native_working != null
         || (host !== "codex-app-server" && host !== "oar")
         || source.upstream_mode !== (host === "oar" ? "default" : "chat")
-        || move.from_executor !== source.agent_id || move.executor === source.agent_id
-        || (!target && move.executor !== "codex") || move.confirm_unrestricted !== target
-        || move.if_permission_mode !== (target ? "unrestricted_explicit" : "workspace_write")
+        || move.from_executor !== source.agent_id
+        || (move.permission_only === true
+          ? move.executor !== "codex" || source.agent_id !== "codex" || move.subscription_slot !== undefined
+          : !reconnect && move.executor === source.agent_id)
+        || (!target && move.executor !== "codex")
+        || move.confirm_unrestricted !== (move.if_permission_mode === "unrestricted_explicit")
+        || (target ? move.if_permission_mode !== "unrestricted_explicit" : !codexTaskPermission(move.if_permission_mode))
         || (target && move.subscription_slot !== undefined) || params.request != null || params.turn != null) {
       throw new EffectRuntimeRequestError("handoff requires the unchanged idle managed member and a confirmed local executor");
     }
-    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, executor: move.executor};
+    return {...identity, goal_instance_id: goal.goal_instance_id ?? null, executor: move.executor,
+      ...(reconnect && {reconnect_after_turn_id: move.reconnect_after_turn_id})};
   }
   return {...identity, goal_instance_id: goal.goal_instance_id ?? null};
 }
@@ -581,40 +636,63 @@ function sameWorkAfterHandoff(session: JsonObject, request: JsonObject, prior: J
     && (receiverStart === undefined || cutover <= receiverStart);
 }
 
-/** The read-only selector reserves cadence before proposing a Todo.
- * Preserve that start. Quota, leases and cadence are checked afresh. */
+/** Selection may reserve cadence or save an observation even if admission
+ * changes before dispatch. Neither binds a task. Always recheck the offer. */
 function unboundSelection(prior: JsonObject, request: JsonObject, basis: JsonObject, moved: boolean): boolean {
   const event = jsonObject(basis.selection_event), choice = jsonObject(event?.agent_selection);
   const completed = prior.status === "completed" && isDeepStrictEqual(jsonObject(prior.response)?.native_loopx, event);
   const interrupted = moved && prior.status === "interrupted" && prior.response === null;
-  return !!event && (completed || interrupted) && prior.has_error === false && prior.error_code === null
-    && typeof prior.started_at === "string" && typeof prior.first_event_at === "string"
-    && event.ok === false && event.schema_version === "loopx_turn_execution_v0" && event.mode === "run_once"
-    && event.effects_scope === "current_invocation" && choice?.host_invoked === true && choice.todo_id === null
+  const effects = jsonObject(event?.effects);
+  if (!event || !(completed || interrupted) || prior.has_error !== false || prior.error_code !== null
+      || typeof prior.started_at !== "string" || typeof prior.first_event_at !== "string"
+      || event.ok !== false || event.schema_version !== "loopx_turn_execution_v0" || event.mode !== "run_once"
+      || event.effects_scope !== "current_invocation" || choice?.todo_id !== null
+      || !effects || Object.keys(effects).length !== 4 || typeof effects.state_written !== "boolean"
+      || effects.scheduler_acknowledged !== false || effects.quota_spent !== false
+      || effects.host_invoked !== choice.host_invoked || (event.replayed != null && event.replayed !== false)
+      || !Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
+        "agent_selection", "error_code", "quota_reset_seconds", "selection_required", "turn_instance_id", "replayed",
+        "turn_start_capability_hook_dispatch"].includes(k))
+      || !repeatableTurnStart(event,
+        completed && choice.host_invoked === false && effects.state_written === true))
+    return false;
+  const unselected = event.selection_required === undefined && event.turn_instance_id === undefined;
+  if (choice.host_invoked === false) {
+    return completed && unselected && Object.keys(choice).length === 2 && event.quota_reset_seconds === undefined
+      && (event.error_code === "quota_canonical_source_changed" || event.error_code === "goal_authority_unavailable");
+  }
+  return choice.host_invoked === true
     && Object.keys(choice).every(k => ["host_invoked", "todo_id", "usage"].includes(k))
-    && isDeepStrictEqual(event.effects, {
-      host_invoked: true, state_written: true, scheduler_acknowledged: false, quota_spent: false,
-    })
-    && Object.keys(event).every(k => ["ok", "schema_version", "mode", "effects", "effects_scope",
-      "agent_selection", "error_code", "selection_required", "turn_instance_id"].includes(k))
-    && (event.error_code === undefined && event.selection_required === undefined && event.turn_instance_id === undefined
+    && (unselected && (event.error_code === undefined || event.error_code === "quota_exhausted"
+        || (interrupted && event.error_code === "interrupted"))
       || event.error_code === "action_selection_required" && event.selection_required === true
         && event.turn_instance_id === request.turn_instance_id);
 }
 
-/** The first selection on a new executor can itself fail before
- * binding. Only that completed attempt can use the remaining admission
- * retry. The source attempt is independently checked in the same chain. */
-function receiverSelection(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject): boolean {
+/** Both selectors must pass their own admission checks. The remaining
+ * admission slot can follow a quota reset, or a verified executor handoff
+ * between the two selections or after both of them. */
+function selectionRetry(session: JsonObject, request: JsonObject, prior: JsonObject, basis: JsonObject,
+                        sameRequest: boolean): boolean {
   const source = jsonObject(basis.selection_source);
   const instance = String(request.turn_instance_id).slice(0, -".precommit-retry".length);
   const end = typeof source?.completed_at === "string" ? parseTodoTimestampMicros(source.completed_at) : null;
   const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
-  return !!source && prior.status === "completed"
-    && source.session_id === session.session_id && source.origin === "native_loopx"
-    && source.client_turn_id === "managed." + instance.slice("managed-session.".length)
-    && end !== null && start !== null && end < start
-    && sameWorkAfterHandoff(session, {...request, turn_instance_id: instance}, source, start);
+  if (!source || prior.status !== "completed" || source.session_id !== session.session_id
+      || source.origin !== "native_loopx" || source.client_turn_id !== "managed." + instance.slice("managed-session.".length)
+      || end === null || start === null || end >= start) return false;
+  const original = {...request, turn_instance_id: instance};
+  if (sameRequest) {
+    return sameWorkAfterHandoff(session, original, source, start)
+      || (basis.selection_quota_recovery === true && isDeepStrictEqual(source.loopx_request, original));
+  }
+  // The caller proved sameWorkAfterHandoff for the second attempt. Require
+  // a dated cutover and the same previous host for both selectors.
+  const history = session.upstream_context_history;
+  const previous = Array.isArray(history) ? jsonObject(history.at(-1)) : null;
+  const completed = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  return typeof previous?.handoff_at === "string" && completed !== null && start <= completed
+    && isDeepStrictEqual(source.loopx_request, {...jsonObject(prior.loopx_request), turn_instance_id: instance});
 }
 
 /** Recheck all current work constraints for each bounded retry. */
@@ -626,11 +704,14 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
+  const oarInputRefusal = request.host === "oar" && basis.oar_prestart_refusal === true
+    && result?.error_code === "input_too_large"
+    && typeof prior?.upstream_turn_id === "string" && prior.upstream_turn_id.length > 0;
   if (session.continue_goal !== true || request.work_kind !== "native_turn"
       || request.creation_request !== undefined || !instance.startsWith("managed-session.")
       || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
-      || prior.delta_count !== 0 || prior.upstream_turn_id != null
+      || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
       || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
@@ -644,7 +725,9 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     const receiver = operation.endsWith(".precommit-retry");
     return automatic && (sameRequest || moved) && request.advancement_choices !== undefined
       && /^advancement\.choice\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?(?:\.precommit-retry)?$/u.test(operation)
-      && (receiver ? sameRequest && receiverSelection(session, request, prior, basis) : basis.selection_source === undefined)
+      && (receiver
+        ? selectionRetry(session, request, prior, basis, sameRequest)
+        : basis.selection_source === undefined && basis.selection_quota_recovery === undefined)
       && unboundSelection(prior, request, basis, moved);
   }
   if (!sameRequest && !moved) {
@@ -674,7 +757,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
       || !result || result.schema_version !== "loopx_turn_execution_v0" || result.mode !== "run_once"
       || result.ok !== false || (result.replayed != null && result.replayed !== false)
-      || !effects) return false;
+      || !effects || !repeatableTurnStart(result)) return false;
   if (result.error_code === "stale_goal_authority") {
     // The journal still blocks replay. Only a refused launch corroborated by
     // the original idle thread and Quota can offer a fresh admission once.
@@ -707,17 +790,19 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   if (refused) {
     if ((changed || !codex) && ((!sameRequest && !moved) || prior.automatic_advancement !== true)) return false;
     const selection = jsonObject(result.agent_selection);
+    const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
+      && typeof result.resume_turn_key === "string"
+      && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key);
     return result.effects_scope === "current_invocation" && effects.host_invoked === false
       && (result.agent_selection == null || (selection?.host_invoked === false && selection.todo_id == null))
-      && result.resume_turn_key == null && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
+      && (result.resume_turn_key == null || plannedLockTimeoutKey)
+      && (result.quota_slot_spend_count == null || result.quota_slot_spend_count === 0)
       && result.status == null && result.result_kind == null && result.receipt == null && basis.journal === "absent";
   }
-  if (!codex) return false;
   const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
   const eligibility = jsonObject(receipt?.commit_eligibility);
   const inspection = jsonObject(basis.inspection), recovery = jsonObject(inspection?.recovery_decision);
-  return basis.obligation != null && basis.journal === "zero_write"
-    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+  const zeroWriteHostFailure = basis.journal === "zero_write"
     && effects.host_invoked === true && result.status === "failed" && result.result_kind === "host_failure"
     && result.replayed === false && result.quota_slot_spend_count === 0 && result.agent_selection == null
     && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
@@ -725,12 +810,146 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
     && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed" && receipt.result_kind === "host_failure"
     && receipt.failed_phase === "host_execute" && isDeepStrictEqual(receipt.completed_phases, [])
     && lineage?.goal_id === actor.goal_id && lineage?.agent_id === actor.agent_id
-    && lineage?.replan_obligation_id === basis.obligation
     && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
     && inspection.journal_consistent === true && inspection.journal_status === "failed"
     && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
     && isDeepStrictEqual(inspection.completed_phases, []) && recovery?.action === "continue" && recovery.retry_failed === true
     && recovery.can_continue === true && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
+  if (oarInputRefusal) {
+    const matchesWork = basis.obligation != null
+      ? lineage?.replan_obligation_id === basis.obligation
+      : (request.registered_watch === undefined && request.advancement_choices === undefined
+        && typeof request.todo_id === "string" && !!request.todo_id
+        && /^advancement\.[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.test(operation)
+        && lineage?.todo_id === request.todo_id && lineage?.replan_obligation_id == null);
+    return sameRequest && prior.automatic_advancement === true && zeroWriteHostFailure && matchesWork
+      && isDeepStrictEqual(inspection?.recorded_effects, {
+        host_invoked: null, state_written: false, quota_spent: false, scheduler_acknowledged: false,
+      })
+      && isDeepStrictEqual(inspection?.effects, []);
+  }
+  if (!codex) return false;
+  return basis.obligation != null && zeroWriteHostFailure
+    && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
+    && lineage?.replan_obligation_id === basis.obligation;
+}
+
+function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
+  const failureKind = jsonObject(result.host_failure)?.kind;
+  return result.status === "failed" && result.result_kind === "host_failure"
+    && (failureKind === "quota_exhausted"
+      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
+}
+
+/** A bound retry can move with the task only when the failed attempt
+ * falls inside the outgoing executor's recorded tenure. */
+function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: JsonObject, nowMs: number): boolean {
+  const history = session.upstream_context_history;
+  if (!Array.isArray(history) || typeof jsonObject(history.at(-1))?.handoff_at !== "string"
+      || !Number.isSafeInteger(nowMs) || !sameWorkAfterHandoff(session, request, prior, BigInt(nowMs) * 1000n)) return false;
+  const start = typeof prior.started_at === "string" ? parseTodoTimestampMicros(prior.started_at) : null;
+  const end = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  if (start === null || end === null || start > end) return false;
+  if (history.length === 1) return true;
+  const entered = jsonObject(history.at(-2))?.handoff_at;
+  const lower = typeof entered === "string" ? parseTodoTimestampMicros(entered) : null;
+  return lower !== null && lower <= start;
+}
+
+/** Multi-wave quota-exhausted recovery for zero-write bound advancements and
+ * unbound choice selections. Non-quota and partial-effect failures remain
+ * strictly fail-closed; cooldown and backoff are verified here in TS. */
+function quotaRecoveryAttempt(
+  session: JsonObject,
+  request: JsonObject,
+  basis: JsonObject,
+): {retry_allowed: true; retry_operation: string} | {retry_allowed: false; next_eligible_at_ms?: number} {
+  const prior = jsonObject(basis.prior);
+  const response = jsonObject(prior?.response);
+  const result = jsonObject(response?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  const actor = requireJsonObject(request.actor, "managed actor");
+  const instance = String(request.turn_instance_id);
+  const operation = instance.slice("managed-session.".length);
+  if (session.continue_goal !== true || session.status !== "ready" || session.active_turn_id != null
+      || request.work_kind !== "native_turn" || request.creation_request !== undefined
+      || request.registered_watch !== undefined || request.idle_delegation !== undefined
+      || !instance.startsWith("managed-session.")
+      || !prior || prior.session_id !== session.session_id || prior.client_turn_id !== "managed." + operation
+      || prior.origin !== "native_loopx" || prior.loopx_execution !== true || prior.automatic_advancement !== true) {
+    return {retry_allowed: false};
+  }
+  const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
+  const completedMicros = typeof prior.completed_at === "string" ? parseTodoTimestampMicros(prior.completed_at) : null;
+  const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
+  // Derive the next slot and backoff from the exact recorded attempt. A caller
+  // cannot restart the exponential delay by submitting a smaller ordinal.
+  const attempt = /^(advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?)\.(precommit-retry(?:\.admission-retry)?|admission-retry|quota-retry\.([1-9][0-9]*))$/u.exec(operation);
+  if (!attempt || Boolean(attempt[2]) !== (request.advancement_choices !== undefined)
+      || completedMicros === null || nowMs === null) return {retry_allowed: false};
+  const [, slot, , suffix, sequence] = attempt;
+  const ordinal = Number(sequence ?? 0);
+  const quotaAttempt = suffix === "precommit-retry.admission-retry" ? 3 : ordinal + 2;
+  if (!Number.isSafeInteger(quotaAttempt)
+      || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
+  const retryOperation = `${slot}.quota-retry.${ordinal + 1}`;
+  const afterDelay = (seconds: number) => {
+    const dueMs = Number(completedMicros / 1000n) + seconds * 1000;
+    return nowMs < dueMs
+      ? {retry_allowed: false as const, next_eligible_at_ms: dueMs}
+      : {retry_allowed: true as const, retry_operation: retryOperation};
+  };
+  // A .quota-retry.<N> attempt can transiently fail before model dispatch
+  // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
+  const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
+  if (basis.pre_dispatch_recovery === true) {
+    const validTarget = request.advancement_choices !== undefined
+      ? request.todo_id === null
+      : typeof request.todo_id === "string" && !!request.todo_id;
+    const preDispatchQualified = sameRequest && validTarget && ordinal > 0
+      && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
+      && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
+      && prior.first_event_at === null && basis.journal === "absent";
+    if (!preDispatchQualified) return {retry_allowed: false};
+    const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
+    return afterDelay(backoffSeconds);
+  }
+  if (prior.status !== "completed" || prior.error_code != null || prior.has_error === true
+      || !result || result.ok !== false || result.schema_version !== "loopx_turn_execution_v0"
+      || result.mode !== "run_once" || (result.replayed != null && result.replayed !== false)
+      || !effects || effects.state_written !== false || effects.quota_spent !== false
+      || effects.scheduler_acknowledged !== false) {
+    return {retry_allowed: false};
+  }
+  let qualified = false;
+  if (request.advancement_choices !== undefined) {
+    const event = jsonObject(basis.selection_event);
+    qualified = sameRequest && request.todo_id === null && basis.journal === "absent"
+      && unboundSelection(prior, request, basis, false)
+      && (event?.error_code === "quota_exhausted" || basis.selection_quota_exhausted === true);
+  } else if (typeof request.todo_id === "string" && !!request.todo_id) {
+    const receipt = jsonObject(result.receipt), lineage = jsonObject(receipt?.lineage);
+    const eligibility = jsonObject(receipt?.commit_eligibility);
+    const inspection = jsonObject(basis.inspection), recorded = jsonObject(inspection?.recorded_effects);
+    qualified = repeatableTurnStart(result) && isQuotaExhaustedHostFailure(result)
+      && (sameRequest || (effects.host_invoked === true && result.replayed === false
+        && boundQuotaHandoff(session, request, prior, nowMs)))
+      && result.quota_slot_spend_count === 0 && result.agent_selection == null
+      && typeof result.resume_turn_key === "string" && ENVELOPED_SHA256_PATTERN.test(result.resume_turn_key)
+      && receipt?.turn_key === result.resume_turn_key && receipt.status === "failed"
+      && receipt.result_kind === "host_failure" && receipt.failed_phase === "host_execute"
+      && isDeepStrictEqual(receipt.completed_phases, [])
+      && eligibility?.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+      && lineage !== null && lineage.goal_id === actor.goal_id && lineage.agent_id === actor.agent_id && lineage.todo_id === request.todo_id
+      && basis.journal === "zero_write"
+      && inspection?.schema_version === "loopx_turn_journal_inspection_v1" && inspection.ok === true
+      && inspection.journal_consistent === true && inspection.journal_status === "failed"
+      && inspection.goal_matches === true && inspection.owner_matches === true && inspection.turn_key_matches === true
+      && isDeepStrictEqual(inspection.completed_phases, [])
+      && recorded?.state_written === false && recorded.quota_spent === false && recorded.scheduler_acknowledged === false;
+  }
+  if (!qualified) return {retry_allowed: false};
+  return afterDelay(quotaCooldownSeconds(result, quotaAttempt));
 }
 
 function requireAdvancementChoices(request: JsonObject, session: JsonObject, turn: JsonObject | null): void {
@@ -764,14 +983,26 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   // A linked Git checkout changes the delivery directory only. Registration,
   // lifetime and owner scope remain tied to the original Goal above.
-  const delivery = session.managed_worktree ?? goal.workspace_path;
+  const checkout = session.managed_worktree;
   const restoring = params.missing_worktree !== undefined;
-  if ((restoring ? params.missing_worktree : params.observed_worktree) !== session.managed_worktree ||
-      (session.managed_worktree !== undefined
-      && (typeof delivery !== "string" || delivery === goal.workspace_path
-        || !(posix.isAbsolute(delivery) || win32.isAbsolute(delivery))))) {
+  const absent = params.absent_checkout !== undefined;
+  if ((restoring ? params.missing_worktree : absent ? params.absent_checkout : params.observed_worktree) !== checkout ||
+      (checkout !== undefined && (typeof checkout !== "string" || checkout === goal.workspace_path
+        || !(posix.isAbsolute(checkout) || win32.isAbsolute(checkout))))) {
     throw new EffectRuntimeRequestError("the original managed worktree is unavailable");
   }
+  if (absent) {
+    const contract = jsonObject(params.workspace_contract);
+    const preview = !turn && request.turn_instance_id === "managed-session.preview" && request.todo_id === null;
+    const independent = typeof request.todo_id === "string" && contract?.todo_id === request.todo_id
+      && contract.requirement === "not_required" && session.continue_goal === true;
+    if (restoring || params.observed_worktree !== undefined || !hasWorktreeRegistration(session)
+        || request.work_kind !== "native_turn" || request.advancement_choices !== undefined
+        || request.creation_request !== undefined || !(preview || independent)) {
+      throw new EffectRuntimeRequestError("this task requires its original managed worktree");
+    }
+  }
+  const delivery = absent ? goal.workspace_path : checkout ?? goal.workspace_path;
   const fields = ["schema_version", "goal_id", "goal_instance_id", "agent_id", "session_id", "workspace_path"];
   if (Object.keys(actor).some(key => !fields.includes(key))
       || actor.schema_version !== "loopx_managed_session_actor_v0"
@@ -782,13 +1013,43 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
       || typeof actor.session_id !== "string" || !/^[a-f0-9]{32}$/.test(actor.session_id)) {
     throw new EffectRuntimeRequestError("the native Turn must retain its original managed Session and Goal lifetime");
   }
+  const baseFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind"];
+  if (request.work_kind === "owner_instruction") {
+    // A local operator can direct the active Loop. This grants no scheduler,
+    // Todo, validation, delegation, or settlement authority.
+    const mode = expectedHost === "oar" ? "unrestricted_explicit" :
+      session.managed_permission_mode === undefined ? "workspace_write" : session.managed_permission_mode;
+    const instance = request.turn_instance_id;
+    const instructionFields = [...baseFields, "executor_id", "permission_mode"];
+    const paths = typeof delivery === "string" && posix.isAbsolute(delivery) ? posix : win32;
+    if (request.operation !== "native_turn" || request.host !== expectedHost || request.executor_id !== session.agent_id
+        || request.permission_mode !== mode || (mode !== "workspace_write" && mode !== "unrestricted_explicit")
+        || request.todo_id !== null || request.validation_command !== null
+        || Object.keys(request).some(key => !instructionFields.includes(key))
+        || typeof instance !== "string" || !/^managed-session\.[A-Za-z0-9._:-]{1,120}$/.test(instance)
+        || session.upstream_mode !== (expectedHost === "oar" ? "default" : "chat")
+        || session.loopx_tools === true || jsonObject(session.loopx_mode)?.enabled === true
+        || typeof delivery !== "string" || !paths.isAbsolute(delivery)
+        || paths.resolve(delivery) !== delivery || delivery === paths.parse(delivery).root || restoring
+        || (turn && (turn.origin !== "web" || turn.session_id !== session.session_id || turn.turn_id !== session.active_turn_id
+          || turn.loopx_execution !== true || !["starting", "running"].includes(String(turn.status))
+          || turn.client_turn_id !== "managed.input." + instance.slice("managed-session.".length)
+          || turn.collaboration_request !== undefined || JSON.stringify(turn.loopx_request) !== JSON.stringify(request)))) {
+      throw new EffectRuntimeRequestError("the original managed instruction or its permission is no longer current");
+    }
+    const policy = expectedHost === "oar" ? {type: mode, permissionMode: mode, workspacePath: delivery,
+      sandboxEnforced: false, readOnlyEnforced: false} : codexWritePolicy(delivery, mode === "unrestricted_explicit", false);
+    // The exact owner input is dispatched directly, without manager framing.
+    return {actor, workspace_path: delivery, instruction_policy: policy, defer_manager_status: true};
+  }
   const observationOnly = request.work_kind === "monitor";
   const reportWork = request.work_kind === "report";
   const scheduledWork = request.work_kind === "scheduled_task";
-  const requestFields = ["operation", "host", "actor", "turn_instance_id", "todo_id", "validation_command", "work_kind",
+  const requestFields = [...baseFields,
     ...(request.creation_request === undefined ? [] : ["creation_request"]),
     ...(request.advancement_choices === undefined ? [] : ["advancement_choices"]),
     ...(request.idle_delegation === undefined ? [] : ["idle_delegation"]),
+    ...(request.material_review_page_ref === undefined ? [] : ["material_review_page_ref"]),
     ...(request.registered_watch === undefined ? [] : ["registered_watch"]),
     ...(observationOnly ? ["monitor_deadline", "monitor_lease_version", "monitor_restart_recovery"] : []),
     ...(reportWork ? ["report_window_id", "report_subscription_revision", "report_quota_recovery", "report_timeout_recovery"] : []),
@@ -801,11 +1062,20 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     throw new EffectRuntimeRequestError("managed work uses the native task's existing validation, without caller commands");
   }
   if (request.advancement_choices !== undefined) requireAdvancementChoices(request, session, turn);
-  if (request.idle_delegation !== undefined) {
-    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+  const page = request.material_review_page_ref;
+  if (page !== undefined || request.idle_delegation !== undefined) {
     if (request.work_kind !== "native_turn" || request.todo_id !== null || request.advancement_choices !== undefined ||
       request.creation_request !== undefined || request.registered_watch !== undefined || session.continue_goal !== true ||
-      (turn && turn._automatic_continuation !== true) || !/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
+      (turn && turn._automatic_continuation !== true) || (page !== undefined && request.idle_delegation !== undefined)) {
+      throw new EffectRuntimeRequestError("idle review requires one automatic review source and no task");
+    }
+  }
+  if (page !== undefined && (typeof page !== "string" || !ENVELOPED_SHA256_PATTERN.test(page))) {
+    throw new EffectRuntimeRequestError("inbox review requires the original page");
+  }
+  if (request.idle_delegation !== undefined) {
+    const proof = requireJsonObject(request.idle_delegation, "idle delegation review");
+    if (!/^managed-session\.replan\.[a-f0-9]{40}(?:\.|$)/.test(request.turn_instance_id) ||
       Object.keys(proof).length !== 2 || typeof proof.held_advancement_digest !== "string" ||
       !BARE_SHA256_PATTERN.test(proof.held_advancement_digest) ||
       !readDelegationReviewFrontierRevision("unlinked_incoming_delegation", proof.frontier_revision)) {
@@ -816,7 +1086,7 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     const source = requireJsonObject(params.registered_watch, "current watch source");
     const watch = requireJsonObject(request.registered_watch, "original watch source");
     if (request.work_kind !== "native_turn"
-        || (expectedHost !== "codex-app-server" && expectedHost !== "ark-managed-agent")
+        || expectedHost !== "codex-app-server"
         || actor.agent_id === AGENT_ID
         || request.creation_request !== undefined || request.advancement_choices !== undefined
         || !request.todo_id || source.todo_id !== request.todo_id || (!turn && session.continue_goal !== true)
@@ -954,8 +1224,13 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
     return {resume_progress: resolution !== null, ...resolution};
   }
   if (params.continuation_retry !== undefined) {
+    const retry = requireJsonObject(params.continuation_retry, "prior attempt");
+    if (retry.quota_recovery === true) {
+      if (turn || params.workspace_repair !== undefined) return {retry_allowed: false};
+      return quotaRecoveryAttempt(session, request, retry);
+    }
     return {retry_allowed: !turn && params.workspace_repair === undefined
-      && retryBeforeStart(session, request, requireJsonObject(params.continuation_retry, "prior attempt"))};
+      && retryBeforeStart(session, request, retry)};
   }
   if (params.workspace_repair !== undefined) {
     if (turn !== null || observationOnly || reportWork || scheduledWork || request.todo_id != null
@@ -967,6 +1242,9 @@ export function admitManagedSessionTurn(params: JsonObject): JsonObject {
   }
   return {actor, workspace_path: delivery, goal_workspace_path: goal.workspace_path,
     host: expectedHost, observation_only: observationOnly,
+    // Managed work consumes the checked Core envelope. Other work kinds
+    // retain their existing evidence contracts, including observation.
+    defer_manager_status: request.work_kind === "native_turn",
     ...(jsonObject(request.creation_request)?.permission === "read_only" ? {creation_read_only: true} : {})};
 }
 
@@ -1089,9 +1367,10 @@ export function observeStewardNativeExecutor(params: JsonObject): JsonObject {
   const binding = requireJsonObject(params.binding, "steward binding");
   const session = requireJsonObject(params.session, "original steward Session");
   const supported = (session.agent_id === "codex" && (binding.executor_endpoint_id === "codex"
-    || boundConversationExecutorMatches(binding, session)))
-    || (binding.executor_endpoint_id === "codex" && session.agent_id === "antigravity"
-      && boundConversationExecutorMatches(binding, session));
+    || qualifiedFlexibleStewardPoolSession(binding, session)))
+    || (session.agent_id === "antigravity"
+      && (binding.executor_endpoint_id === "codex" || binding.executor_endpoint_id === "antigravity")
+      && qualifiedFlexibleStewardPoolSession({...binding, executor_endpoint_id: "codex"}, session));
   return {execution_available: supported, ...(!supported ? {execution_error_code: "unsupported_executor"} : {})};
 }
 
@@ -1477,6 +1756,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
     const allowedFilterKeys = new Set([
       "exclude_drafts",
       "exclude_conflicting",
+      "exclude_architecture_frozen",
       "effective_verdicts",
       "required_approver_declarations",
       "author_mode",
@@ -1490,7 +1770,7 @@ export function normalizeStewardSignalMonitorScope(value: unknown): JsonObject |
       }
     }
     const nextFilter: JsonObject = {};
-    for (const boolKey of ["exclude_drafts", "exclude_conflicting"] as const) {
+    for (const boolKey of ["exclude_drafts", "exclude_conflicting", "exclude_architecture_frozen"] as const) {
       if (rawFilter[boolKey] !== undefined) {
         if (typeof rawFilter[boolKey] !== "boolean") {
           throw new EffectRuntimeRequestError(`pr_filter.${boolKey} must be a boolean`);
@@ -1878,10 +2158,146 @@ function classifyStalledBucket(stalledAgeMicros: bigint, authorReplyBypass: bool
   return "under_24h";
 }
 
+const ARCHITECTURE_FREEZE_TAG = "[架构膨胀/撞车冻结]";
+const STEWARD_BLOAT_MIN_ADDITIONS = 1500;
+const STEWARD_BLOAT_MAX_DEL_ADD_RATIO = 0.15;
+
+function extractPrModuleRoots(item: JsonObject): string[] {
+  const roots = new Set<string>();
+  const rawFiles: string[] = [];
+  for (const field of ["files", "changed_files", "key_files", "module_roots"]) {
+    const val = item[field];
+    if (!Array.isArray(val)) continue;
+    for (const entry of val) {
+      if (typeof entry === "string" && entry.trim()) rawFiles.push(entry.trim());
+      else if (entry && typeof entry === "object" && typeof (entry as JsonObject).path === "string") {
+        rawFiles.push(String((entry as JsonObject).path).trim());
+      }
+    }
+  }
+  for (const raw of rawFiles) {
+    const norm = raw.replaceAll("\\", "/").replace(/^\/+/, "");
+    const parts = norm.split("/");
+    if (parts[0] === "packages" && parts.length >= 2 && parts[1] !== "README.md") {
+      roots.add(`packages/${parts[1]}`);
+    } else if (parts[0] === "apps" && parts[1] === "workbench" && parts[2] === "packages" && parts.length >= 6 && parts[4] === "src") {
+      const seg = parts[5];
+      if (!seg.includes(".")) roots.add(`apps/workbench/packages/${parts[3]}/src/${seg}`);
+    } else if (parts[0] === "loopx" && (parts[1] === "control_plane" || parts[1] === "capabilities" || parts[1] === "extensions") && parts.length >= 3) {
+      const seg = parts[2];
+      if (!seg.includes(".")) roots.add(`loopx/${parts[1]}/${seg}`);
+    }
+  }
+  return [...roots].sort();
+}
+
+export function detectStewardPrArchitectureAlerts(rawItems: readonly unknown[]): {
+  alerts: JsonObject[];
+  frozenPrKeys: Set<string>;
+} {
+  const alertsByKey = new Map<string, {
+    repository: string;
+    number: number;
+    headRefOid: string | null;
+    additions: number;
+    deletions: number;
+    del_add_ratio: number;
+    reasons: Set<string>;
+    overlapping_modules: Set<string>;
+    colliding_prs: Set<number>;
+  }>();
+  const moduleToPrs = new Map<string, Array<{ repo: string; number: number; key: string }>>();
+
+  const parsedItems: Array<{ item: JsonObject; repo: string; number: number; key: string; additions: number; deletions: number }> = [];
+  for (const raw of rawItems) {
+    const item = jsonObject(raw);
+    if (!item || item.isDraft === true) continue;
+    const state = typeof item.state === "string" ? item.state.toUpperCase() : "OPEN";
+    if (state !== "OPEN") continue;
+    const num = typeof item.number === "number" && Number.isInteger(item.number) ? item.number : null;
+    if (num === null) continue;
+    const repo = itemRepositorySlug(item);
+    const key = repo ? `${repo}#${num}` : `#${num}`;
+    const scale = jsonObject(item.scale);
+    const additions = typeof item.additions === "number" ? item.additions : (typeof scale?.additions === "number" ? scale.additions : 0);
+    const deletions = typeof item.deletions === "number" ? item.deletions : (typeof scale?.deletions === "number" ? scale.deletions : 0);
+    parsedItems.push({ item, repo, number: num, key, additions, deletions });
+    for (const modRoot of extractPrModuleRoots(item)) {
+      const scopedMod = repo ? `${repo}:${modRoot}` : modRoot;
+      const list = moduleToPrs.get(scopedMod) ?? [];
+      list.push({ repo, number: num, key });
+      moduleToPrs.set(scopedMod, list);
+    }
+  }
+
+  function ensureAlert(entry: typeof parsedItems[number]) {
+    let record = alertsByKey.get(entry.key);
+    if (!record) {
+      const ratio = entry.additions > 0 ? Number((entry.deletions / entry.additions).toFixed(4)) : 1;
+      record = {
+        repository: entry.repo,
+        number: entry.number,
+        headRefOid: typeof entry.item.headRefOid === "string" ? entry.item.headRefOid
+          : (typeof entry.item.head_oid === "string" ? entry.item.head_oid : null),
+        additions: entry.additions,
+        deletions: entry.deletions,
+        del_add_ratio: ratio,
+        reasons: new Set<string>(),
+        overlapping_modules: new Set<string>(),
+        colliding_prs: new Set<number>(),
+      };
+      alertsByKey.set(entry.key, record);
+    }
+    return record;
+  }
+
+  const byKey = new Map(parsedItems.map(p => [p.key, p]));
+  for (const entry of parsedItems) {
+    const ratio = entry.additions > 0 ? entry.deletions / entry.additions : 1;
+    if (entry.additions > STEWARD_BLOAT_MIN_ADDITIONS && ratio < STEWARD_BLOAT_MAX_DEL_ADD_RATIO) {
+      ensureAlert(entry).reasons.add("architecture_bloat_pure_additive");
+    }
+  }
+
+  for (const [scopedMod, owners] of moduleToPrs.entries()) {
+    if (owners.length < 2) continue;
+    const modName = scopedMod.includes(":") ? scopedMod.split(":", 2)[1] : scopedMod;
+    for (const owner of owners) {
+      const entry = byKey.get(owner.key);
+      if (!entry) continue;
+      const alert = ensureAlert(entry);
+      alert.reasons.add("in_flight_module_collision");
+      alert.overlapping_modules.add(modName);
+      for (const peer of owners) {
+        if (peer.number !== owner.number) alert.colliding_prs.add(peer.number);
+      }
+    }
+  }
+
+  const alerts: JsonObject[] = [...alertsByKey.values()]
+    .sort((a, b) => a.repository.localeCompare(b.repository) || a.number - b.number)
+    .map(rec => ({
+      ...(rec.repository ? { repository: rec.repository } : {}),
+      number: rec.number,
+      headRefOid: rec.headRefOid,
+      freeze_tag: ARCHITECTURE_FREEZE_TAG,
+      additions: rec.additions,
+      deletions: rec.deletions,
+      del_add_ratio: rec.del_add_ratio,
+      reasons: [...rec.reasons].sort(),
+      overlapping_modules: [...rec.overlapping_modules].sort(),
+      colliding_pr_numbers: [...rec.colliding_prs].sort((a, b) => a - b),
+      recommended_action: "freeze_routine_review_nudge_and_escalate_for_architectural_convergence",
+    }));
+
+  return { alerts, frozenPrKeys: new Set(alertsByKey.keys()) };
+}
+
 function filterScopedRepositoryItems(
   rawItems: unknown[],
   filter: JsonObject | null,
   observedAtValue: unknown,
+  frozenPrKeys: ReadonlySet<string> = new Set(),
 ): { items: JsonObject[]; observationIncomplete: boolean } {
   const hours = jsonObject(filter?.min_stalled_hours_by_verdict);
   const byVerdict = hours && new Map(Object.entries(hours).map(
@@ -1907,6 +2323,11 @@ function filterScopedRepositoryItems(
     const item = jsonObject(rawItem);
     if (!item) continue;
     if (filter?.exclude_drafts === true && item.isDraft === true) continue;
+    if (filter?.exclude_architecture_frozen === true && typeof item.number === "number") {
+      const repoSlug = itemRepositorySlug(item);
+      const itemKey = repoSlug ? `${repoSlug}#${item.number}` : `#${item.number}`;
+      if (frozenPrKeys.has(itemKey)) continue;
+    }
     if (authorMode !== null && authors !== null) {
       const login = prAuthorLogin(item);
       if (authorMode === "include" && (!login || !authors.has(login))) continue;
@@ -2110,11 +2531,15 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
   }
   const usesStalledAgeFilter = prFilter?.min_stalled_hours !== undefined
     || prFilter?.min_stalled_hours_by_verdict !== undefined;
+  const architectureFreeze = rawRepoItems !== null
+    ? detectStewardPrArchitectureAlerts(rawRepoItems)
+    : { alerts: [] as JsonObject[], frozenPrKeys: new Set<string>() };
   const scopedResult = signalScope !== null && rawRepoItems !== null
     ? filterScopedRepositoryItems(
       rawRepoItems,
       prFilter,
       params.observed_at ?? repo?.observed_at,
+      architectureFreeze.frozenPrKeys,
     )
     : null;
   if (scopedResult?.observationIncomplete) {
@@ -2173,6 +2598,7 @@ export function observeStewardSignalMonitor(params: JsonObject): JsonObject {
     observation_incomplete: false,
     own_monitor_bookkeeping_excluded: true,
     ...(scopedRepoItems !== null ? { scoped_repository_items: scopedRepoItems } : {}),
+    ...(architectureFreeze.alerts.length > 0 ? { architecture_freeze_alerts: architectureFreeze.alerts } : {}),
     ...(approvalSourceBuckets !== null ? { approval_source_buckets: approvalSourceBuckets } : {}),
     ...(delegationEval !== null ? {
       delegation_buckets: delegationEval.buckets,
@@ -2229,13 +2655,12 @@ export function bindStewardManagedActor(params: JsonObject): JsonObject {
     session_id: current.sessionId, source_ref: current.source, creation_operation_id: current.creation});
 }
 
-/** Adapt a current, already admitted native Task to the host's existing
- * sandbox vocabulary. A Task selection or check confirmation grants no writes.
- * Only the existing whole-workspace approval is expressible here. The current
- * Task lease cannot enlarge it. Narrower scopes remain read-only; the native
- * transport pins the same workspace roots in the guarded Task-start frame.
+/** The Loop selects host access. Directory hints coordinate work between peers.
+ * A write still requires the same admitted task, current lease and actual checkout.
  */
 export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject {
+  const mode = params.session_permission_mode === undefined ? "workspace_write" : params.session_permission_mode;
+  if (!codexTaskPermission(mode)) throw new EffectRuntimeRequestError("unknown managed permission");
   const actor = requireJsonObject(params.actor, "original native Task actor");
   const authority = requireJsonObject(params.authority, "admitted Task authority");
   const validation = requireJsonObject(params.validation, "current Task validation plan");
@@ -2246,8 +2671,7 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && Array.isArray(validation.effects) && validation.effects.length === 0;
   const hostSupported =
     params.host === "codex-app-server"
-    || params.host === "oar"
-    || params.host === "ark-managed-agent";
+    || params.host === "oar";
   if (!(hostSupported && actor.schema_version === "loopx_managed_session_actor_v0"
     && typeof actor.workspace_path === "string" && actor.workspace_path.length > 0
     && identity.goal_id === actor.goal_id && identity.agent_id === actor.agent_id
@@ -2259,38 +2683,20 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
   }
   const readonly = {type: "readOnly", networkAccess: false};
   const codex = params.host === "codex-app-server";
-  const arkMa = params.host === "ark-managed-agent";
   if (params.registered_watch !== undefined) {
-    if ((!codex && !arkMa) || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
+    if (!codex || requireJsonObject(params.registered_watch, "original watch").todo_id !== identity.todo_id) {
       throw new EffectRuntimeRequestError("the managed watch no longer owns this observation");
-    }
-    if (arkMa) {
-      const paths = actor.workspace_path.startsWith("/") ? posix : win32;
-      if (!paths.isAbsolute(actor.workspace_path)) {
-        throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
-      }
-      return {
-        type: "remote_managed_sandbox",
-        sandboxEnforced: true,
-        readOnlyEnforced: false,
-        workspacePath: paths.resolve(actor.workspace_path),
-        admittedWriteScope: "read_only_advisory",
-      };
     }
     return readonly;
   }
   if (params.host === "oar"
       && (typeof params.oar_runtime_id !== "string" || !OAR_MANAGED_RUNTIME_IDS.has(params.oar_runtime_id))) {
     throw new EffectRuntimeRequestError(
-      "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, pi, or opencode)",
+      "native OAR host policy requires an authorized unrestricted_explicit runtime (antigravity, claude, pi, or opencode)",
     );
   }
 
-  const boundary = projectTurnBoundary(authority);
-  // Quota already combines the configured Goal scope and active approvals.
-  // Historical inputs may only carry the validated approval summary.
-  const scopes = boundary.write_scope ?? jsonObject(boundary.checkpointed_boundary_authority)?.active_write_scope;
-  if (codex && (params.creation_read_only === true || !Array.isArray(scopes) || !scopes.length)) return readonly;
+  if (codex && (params.creation_read_only === true || mode === "read_only")) return readonly;
 
   const lease = requireJsonObject(params.task_lease, "current original Task write lease");
   if (lease.schema_version !== "task_lease_v0" || lease.status !== "active"
@@ -2304,26 +2710,14 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     throw new EffectRuntimeRequestError("native filesystem policy requires the original absolute workspace");
   }
   const workspace = paths.resolve(actor.workspace_path);
-  // A legacy empty lease inventory never expands the Goal's authority.
-  const wholeLease = lease.write_scopes.length === 0 || lease.write_scopes.includes("**");
   if (!codex) {
-    // These hosts already own their sandboxes. Disclose the advisory scope
-    // without claiming a locally enforced read-only boundary.
-    const writable = wholeLease && !(Array.isArray(boundary.write_scope) && boundary.write_scope.length === 0);
-    const access = {workspacePath: workspace, readOnlyEnforced: false,
-      admittedWriteScope: writable ? "workspace_write" : "read_only_advisory"};
-    return params.host === "oar"
-      ? {...access, type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
-        oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false}
-      : {...access, type: "remote_managed_sandbox", sandboxEnforced: true};
+    return {type: "unrestricted_explicit", permissionMode: "unrestricted_explicit",
+      oarRuntimeId: params.oar_runtime_id, sandboxEnforced: false, readOnlyEnforced: false,
+      workspacePath: workspace, admittedWriteScope: "workspace_write"};
   }
-
-  // Match absolute scopes only at the registered root from admission.
-  // A linked checkout receives the grant, never the primary directory.
-  if (!wholeLease || paths.parse(workspace).root === workspace) return readonly;
-  const projected = projectGoalWriteScopes({project_root: params.goal_workspace_path ?? workspace,
-    allowed_scopes: scopes}).allowed_write_scopes;
-  if (!Array.isArray(projected) || !projected.some(scope => canonicalWriteScope(scope) === "**")) return readonly;
+  if (paths.parse(workspace).root === workspace) {
+    throw new EffectRuntimeRequestError("a filesystem root is not a task checkout");
+  }
   // Only a current host observation can lift the offline default of older
   // transports. Never derive permissions from the prompt or remembered capabilities.
   const selected = jsonObject(authority.selected_todo);
@@ -2331,6 +2725,15 @@ export function canonicalNativeTaskSandboxPolicy(params: JsonObject): JsonObject
     && [actor.goal_id, actor.agent_id, identity.todo_id].every(id => typeof id === "string" && id.trim().length > 0)
     && selected?.task_class === "advancement_task" && selected.todo_id === identity.todo_id
     && selected.agent_id === actor.agent_id && selected.claimed_by === actor.agent_id;
+  if (mode === "unrestricted_explicit") {
+    // Full Access also grants network. Keep the same live task and claim checks.
+    if (!networkAccess) throw new EffectRuntimeRequestError("full access requires an owned network-eligible task");
+  }
+  return codexWritePolicy(workspace, mode === "unrestricted_explicit", networkAccess);
+}
+
+function codexWritePolicy(workspace: string, fullAccess: boolean, networkAccess: boolean): JsonObject {
+  if (fullAccess) return {type: "dangerFullAccess"};
   return {type: "workspaceWrite", writableRoots: [workspace], networkAccess,
     excludeTmpdirEnvVar: true, excludeSlashTmp: true};
 }
