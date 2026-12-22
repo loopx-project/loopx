@@ -5,6 +5,7 @@ import { createEffectRuntimeHandlers } from "../../loopx/control_plane/effect_ru
 import { EffectRuntimeRequestError } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import {
+  DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK,
   GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION,
   RUN_CONTEXT_RETENTION_REQUEST_SCHEMA,
   RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
@@ -195,4 +196,38 @@ test("retained vision projection strips unrelated fields and preserves absent sl
     {},
   ]);
   assert.throws(() => project([{}, null]), EffectRuntimeRequestError);
+});
+
+test("latestRunsWithAgentContext keeps quiet monitor poll floods bounded without evicting lane work", () => {
+  const quietPolls: JsonObject[] = Array.from({ length: 30 }, (_, index) => ({
+    id: `poll-${index}`,
+    agent_id: "worker-a",
+    classification: "quota_monitor_poll",
+    monitor_event: { agent_id: "worker-a", material_change: false },
+  }));
+  const materialPoll: JsonObject = {
+    id: "poll-material",
+    agent_id: "worker-a",
+    classification: "quota_monitor_poll",
+    monitor_event: { agent_id: "worker-a", material_change: true },
+  };
+  const workRuns: JsonObject[] = Array.from({ length: 6 }, (_, index) => ({
+    id: `work-${index}`,
+    agent_id: "worker-a",
+    classification: "progress",
+  }));
+
+  const selected = latestRunsWithAgentContext(
+    [...quietPolls, materialPoll, ...workRuns],
+    2,
+    "worker-a",
+    8,
+  );
+  const ids = selected.map((r) => r.id);
+  const retainedQuietPolls = ids.filter((id) => String(id).startsWith("poll-") && id !== "poll-material");
+  assert.equal(retainedQuietPolls.length, DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK);
+  assert.ok(ids.includes("poll-material"));
+  for (let i = 0; i < 6; i += 1) {
+    assert.ok(ids.includes(`work-${i}`));
+  }
 });

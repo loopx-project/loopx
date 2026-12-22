@@ -19,6 +19,9 @@ from .run_compaction import RUN_BASE_COMPACT_FIELDS, attach_run_recommendation, 
 from .time import now_utc_iso
 
 GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION = "goal_semantic_history_v0"
+# Retain enough leading unchanged monitor polls for dead_monitor_repeat (6) and
+# monitor_debt_arbitration (12) without letting quiet liveness polls evict work.
+LANE_UNCHANGED_MONITOR_LOOKBACK = 12
 SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS = {
     "latest_lane_step_run": ("generated_at", "json_path", "goal_id", "agent_id", "recommended_action_resolution"),
     "latest_agent_vision_run": (
@@ -86,8 +89,9 @@ _TARGET_FIELDS = {"agent_id": None}
 _LANE_FIELDS = {
     "agent_id": None,
     "classification": None,
+    "material_change": None,
     "monitor_target": _TARGET_FIELDS,
-    "monitor_event": {"monitor_target": _TARGET_FIELDS},
+    "monitor_event": {"monitor_target": _TARGET_FIELDS, "material_change": None},
     "autonomous_replan_ack": _ACK_FIELDS,
 }
 _SEMANTIC_FIELDS = {
@@ -345,6 +349,7 @@ def latest_runs_with_agent_context(
             "limit": bounded,
             "agent_lane_id": str(agent_lane_id),
             "periodic_lookback": AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
+            "monitor_lookback": LANE_UNCHANGED_MONITOR_LOOKBACK,
             "neutral_classifications": sorted(REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS),
         },
     )

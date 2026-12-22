@@ -29,6 +29,9 @@ export const RUN_CONTEXT_RETENTION_RESULT_SCHEMA =
 export const GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION = "goal_semantic_history_v0";
 
 export const DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK = 18;
+// Retain enough leading unchanged monitor polls for dead_monitor_repeat (6) and
+// monitor_debt_arbitration (12) without letting quiet liveness polls evict work.
+export const DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK = 12;
 const RECOMMENDED_ACTION_SOURCE_EXPLICIT = "explicit_arg";
 const PROGRESS_OBSERVATION_SCHEMA_VERSION = "typed_progress_observation_v0";
 const PROGRESS_RESULT_CLASS_ADVANCED = "advanced";
@@ -159,6 +162,17 @@ function autonomousReplanAckRecorded(run: JsonObject): boolean {
   if (ack === null || ack.recorded !== true) return false;
   const delta = jsonObject(ack.semantic_delta);
   return delta !== null && delta.accepted === true;
+}
+
+function isNonMaterialMonitorPoll(run: JsonObject): boolean {
+  if (strippedText(run.classification) !== "quota_monitor_poll") {
+    return false;
+  }
+  const monitorEvent = jsonObject(run.monitor_event);
+  if (monitorEvent !== null && monitorEvent.material_change === true) {
+    return false;
+  }
+  return run.material_change !== true;
 }
 
 function isEvidenceDeliveryRun(run: JsonObject): boolean {
@@ -473,6 +487,7 @@ export function selectLatestRunsWithAgentContext(
   agentLaneId: string | null = null,
   periodicLookback: number = DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
   neutralClassifications: ReadonlySet<string> = DEFAULT_NEUTRAL_CLASSIFICATIONS,
+  monitorLookback: number = DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK,
 ): number[] {
   const bounded = Math.max(0, Math.trunc(limit));
   const goalCount = Math.min(bounded, runs.length);
@@ -481,8 +496,10 @@ export function selectLatestRunsWithAgentContext(
   if (!agentLaneId) return goalIndexes;
 
   const lookback = Math.max(0, Math.trunc(periodicLookback));
+  const boundedMonitorLookback = Math.max(0, Math.trunc(monitorLookback));
   let lanePresent = false;
   const lanePositions: number[] = [];
+  const monitorPositions: number[] = [];
   for (let position = 0; position < runs.length; position += 1) {
     const run = runs[position];
     const attributed = runHistoryAgentId(run);
@@ -491,12 +508,16 @@ export function selectLatestRunsWithAgentContext(
     } else if (attributed !== null) {
       continue;
     }
+    const isAck = autonomousReplanAckRecorded(run);
+    if (!isAck && isNonMaterialMonitorPoll(run)) {
+      if (monitorPositions.length < boundedMonitorLookback) {
+        monitorPositions.push(position);
+      }
+      continue;
+    }
     if (lanePositions.length < lookback) {
       const classification = strippedText(run.classification);
-      if (
-        neutralClassifications.has(classification) &&
-        !autonomousReplanAckRecorded(run)
-      ) {
+      if (neutralClassifications.has(classification) && !isAck) {
         continue;
       }
       lanePositions.push(position);
@@ -511,6 +532,9 @@ export function selectLatestRunsWithAgentContext(
   for (const pos of lanePositions.slice(0, lookback)) {
     merged.add(pos);
   }
+  for (const pos of monitorPositions.slice(0, boundedMonitorLookback)) {
+    merged.add(pos);
+  }
   return [...merged].sort((a, b) => a - b);
 }
 
@@ -520,6 +544,7 @@ export function latestRunsWithAgentContext(
   agentLaneId: string | null = null,
   periodicLookback: number = DEFAULT_AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
   neutralClassifications: ReadonlySet<string> = DEFAULT_NEUTRAL_CLASSIFICATIONS,
+  monitorLookback: number = DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK,
 ): JsonObject[] {
   return selectLatestRunsWithAgentContext(
     runs,
@@ -527,6 +552,7 @@ export function latestRunsWithAgentContext(
     agentLaneId,
     periodicLookback,
     neutralClassifications,
+    monitorLookback,
   ).map((idx) => runs[idx]);
 }
 
@@ -632,6 +658,16 @@ export function evaluateRunContextRetentionPolicy(
         }
         neutralSet = new Set(entries);
       }
+      let monitorLookback = DEFAULT_LANE_UNCHANGED_MONITOR_LOOKBACK;
+      if (params.monitor_lookback !== undefined && params.monitor_lookback !== null) {
+        if (
+          typeof params.monitor_lookback !== "number" ||
+          !Number.isInteger(params.monitor_lookback)
+        ) {
+          throw new EffectRuntimeRequestError("monitor_lookback must be an integer");
+        }
+        monitorLookback = params.monitor_lookback;
+      }
       return {
         schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA,
         operation,
@@ -641,6 +677,7 @@ export function evaluateRunContextRetentionPolicy(
           agentLaneId,
           lookback,
           neutralSet,
+          monitorLookback,
         ),
       };
     }
