@@ -273,6 +273,56 @@ def _join_codes(value: object) -> str:
     return ", ".join(str(item) for item in _as_list(value)) or "none"
 
 
+_ACTIVE_CLOCK_OVERHEAD_KEYS = (
+    "active_compute_ms",
+    "excluded_non_active_ms",
+    "control_plane_wall_overhead_ratio",
+    "control_plane_context_overhead_ratio",
+    "control_plane_tool_overhead_ratio",
+)
+_EIGHT_HOURS_MS = 28_800_000
+_CONTROL_PLANE_OVERHEAD_MAX_RATIO = 0.05
+
+
+def _as_non_neg_number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    parsed = float(value)
+    return parsed if parsed >= 0.0 and parsed == parsed and parsed != float("inf") else None
+
+
+def _active_clock_and_overhead_rows(runs: Sequence[object]) -> list[list[str]]:
+    rows: list[list[str]] = []
+    for raw_row in runs:
+        if not isinstance(raw_row, Mapping):
+            continue
+        row = _as_map(raw_row)
+        effort = _as_map(row.get("effort"))
+        if not any(effort.get(key) is not None for key in _ACTIVE_CLOCK_OVERHEAD_KEYS):
+            continue
+        active_ms = _as_non_neg_number(effort.get("active_compute_ms"))
+        excluded_ms = _as_non_neg_number(effort.get("excluded_non_active_ms"))
+        wall_r = _as_non_neg_number(effort.get("control_plane_wall_overhead_ratio"))
+        ctx_r = _as_non_neg_number(effort.get("control_plane_context_overhead_ratio"))
+        tool_r = _as_non_neg_number(effort.get("control_plane_tool_overhead_ratio"))
+        ratios = [r for r in (wall_r, ctx_r, tool_r) if r is not None]
+        rows.append(
+            [
+                str(row.get("case_id")),
+                str(row.get("arm_role")),
+                str(row.get("arm_id")),
+                "n/a" if active_ms is None else f"{active_ms / 3_600_000:.2f}h",
+                "n/a" if excluded_ms is None else f"{excluded_ms / 3_600_000:.2f}h",
+                "n/a" if active_ms is None else ("pass" if active_ms >= _EIGHT_HOURS_MS else "fail"),
+                "n/a" if wall_r is None else f"{wall_r * 100:.2f}%",
+                "n/a" if ctx_r is None else f"{ctx_r * 100:.2f}%",
+                "n/a" if tool_r is None else f"{tool_r * 100:.2f}%",
+                "n/a" if not ratios else ("pass" if max(ratios) < _CONTROL_PLANE_OVERHEAD_MAX_RATIO else "fail"),
+            ]
+        )
+    return rows
+
+
 def _render_table_section(
     title: str,
     headers: Sequence[str],
@@ -354,6 +404,20 @@ def render_benchmark_experiment_board_markdown(payload: PayloadView) -> str:
             run_rows,
         )
     )
+
+    active_clock_rows = _active_clock_and_overhead_rows(_as_list(payload.get("runs")))
+    if active_clock_rows:
+        lines.extend(
+            _render_table_section(
+                "Active-Clock & Control-Plane Overhead",
+                [
+                    "Case", "Role", "Arm", "Active (h)", "Excluded (h)",
+                    "8h Gate", "CP Wall", "CP Context", "CP Tool", "CP <5%",
+                ],
+                ["---", "---", "---", "---:", "---:", "---", "---:", "---:", "---:", "---"],
+                active_clock_rows,
+            )
+        )
 
     comparison_rows: list[list[str]] = []
     for raw_item in _as_list(payload.get("comparisons")):
