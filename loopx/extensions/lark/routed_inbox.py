@@ -20,7 +20,6 @@ from .event_inbox import (
     InboxReceiptRead,
     acknowledge_configured_inbox,
     acknowledge_inbox_batch,
-    event_drain_urgency,
     ingest_lark_event_inbox,
     inspect_loaded_inbox,
     load_lark_event_inbox_config,
@@ -31,6 +30,7 @@ from .event_inbox import (
     validated_ack_ids,
 )
 from .inbox_reply import REPLY_RECEIPT_PURPOSE_FINAL_ANSWER, read_verified_reply_receipt
+from .inbox_urgency import event_drain_urgency
 from .joined_chat_speak_policy import (
     JOINED_CHAT_WILDCARD_ROUTE,
     SPEAK_POLICY_FULL_PARTICIPANT,
