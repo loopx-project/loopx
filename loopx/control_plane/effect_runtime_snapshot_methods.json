@@ -10,6 +10,7 @@
   "collaboration.inbox.read",
   "collaboration.delegation.inventory_page",
   "benchmark.trajectory.codex-usage",
+  "runtime.trajectory_hygiene.project",
   "coordination.local_authority.todo_source",
   "coordination.local_authority.todo_snapshot",
   "todo.context.page",
