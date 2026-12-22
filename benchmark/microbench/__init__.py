@@ -16,6 +16,12 @@ from .m4_session_retrieval import (
     M4B_SCENARIO_ID,
     run_m4_tier0_gate,
 )
+from .m5_goal_frontier_vision import (
+    M5_SCENARIO_IDS,
+    M5A_SCENARIO_ID,
+    M5B_SCENARIO_ID,
+    run_m5_tier0_gate,
+)
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     MICROBENCH_RECEIPT_SCHEMA_VERSION,
@@ -50,6 +56,9 @@ __all__ = [
     "M4A_SCENARIO_ID",
     "M4B_SCENARIO_ID",
     "M4_SCENARIO_IDS",
+    "M5A_SCENARIO_ID",
+    "M5B_SCENARIO_ID",
+    "M5_SCENARIO_IDS",
     "MICROBENCH_DIFF_SCHEMA_VERSION",
     "MICROBENCH_RECEIPT_SCHEMA_VERSION",
     "MICROBENCH_SCENARIO_IDS",
@@ -64,6 +73,7 @@ __all__ = [
     "run_m2_deterministic_arm",
     "run_m3_deterministic_arm",
     "run_m4_tier0_gate",
+    "run_m5_tier0_gate",
     "run_tier0_differential",
     "run_tier1_dual_model_suite",
 ]
