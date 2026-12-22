@@ -228,8 +228,11 @@ async function main(): Promise<void> {
   });
   // 自动取名 has a daemon side: it hears turns end and asks the chosen agent for a title.
   const autotitleManifest = extensions.builtin(AUTOTITLE_ID);
-  const autotitle = autotitleManifest ? new AutoTitle(autotitleManifest, manager, store, extensions) : undefined;
-  if (autotitle) extensions.register(autotitle);
+  const autotitle = autotitleManifest ? new AutoTitle(autotitleManifest, manager, store, extensions, loopx) : undefined;
+  if (autotitle) {
+    extensions.register(autotitle);
+    loopx.onGoalCreated = (event) => autotitle.scheduleGoal(event);
+  }
   // 看板 and 自动取名 come installed; an uninstall is kept, so each is installed once per machine.
   // 自动取名 asks agents by itself, so only a fresh machine (a data directory without a database) gets it:
   // an older database without its record may be the person's own uninstall, even an otherwise empty one.
