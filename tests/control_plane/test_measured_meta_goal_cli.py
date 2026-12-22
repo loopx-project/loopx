@@ -9,7 +9,7 @@ from hashlib import sha256
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from loopx.control_plane.turn_driver.codex_context import _context_pages, _verified_context_pages, codex_context_hook
 from loopx.control_plane.turn_driver.decision_capture import (
     read_context_read_reference, write_decision_capture, write_initial_context_read_reference,
@@ -18,9 +18,14 @@ from research_comparison_fixture import vision
 import test_quota_settlement_cli as fixture
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="meas-meta-cli-rt-"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
     # Share the real CLI entry point for the repeated local settlement calls.
     # Rendered commands and the independent verification still run as children.
@@ -608,7 +613,6 @@ def test_yardstick_follows_question_and_settled_candidate(tmp_path, monkeypatch,
 def test_first_measured_question_authoring_uses_explore_capability(
     tmp_path, monkeypatch, provider, explore_enabled, yardstick_enabled,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, state, registry = fixture._write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     goal = config["goals"][0]
