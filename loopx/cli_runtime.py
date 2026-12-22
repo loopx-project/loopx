@@ -1340,12 +1340,14 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             output_format=output_format, print_payload=print_payload,
         )
     elif args.command == "pr-review":
-        from .cli_commands.pr_review import handle_pr_review_command
-        from .paths import effective_runtime_root
+        from .cli_commands.pr_review import (
+            handle_pr_review_command,
+            resolve_pr_review_runtime_root,
+        )
 
         result = handle_pr_review_command(
             args, registry_path=registry_path, output_format=output_format, print_payload=print_payload,
-            runtime_root=effective_runtime_root(registry_path, args.runtime_root) if registry_path.exists() else None,
+            runtime_root=resolve_pr_review_runtime_root(args, registry_path),
         )
     elif args.command == "preset":
         from .cli_commands.preset import handle_preset_command

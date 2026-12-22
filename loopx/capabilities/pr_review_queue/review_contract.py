@@ -22,80 +22,17 @@ from .repository_profile import (
     area_classification,
     is_behavior_bearing_areas,
 )
+from .private_verify_tree import (
+    PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA,
+    PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+    PRIVATE_VERIFY_TREES_MOUNT_ENV,
+    private_verify_tree_applicability,
+    resolve_private_verify_tree_mount,
+)
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
 REVIEW_POLICY_REVISION = 28
-
-PRIVATE_VERIFY_TREES_MOUNT_ENV = "LOOPX_PRIVATE_VERIFY_TREES_DIR"
-PRIVATE_VERIFY_TREE_MOUNT_SCHEMA = "private_verify_tree_mount_v0"
-
-
-def resolve_private_verify_tree_mount(
-    *,
-    mount_dir: str | Path | None = None,
-    goal: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve optional private VerifyTree pack mount without leaking local paths."""
-    raw_dir: object = mount_dir
-    if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
-        raw_dir = os.environ.get(PRIVATE_VERIFY_TREES_MOUNT_ENV)
-    if (raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip())) and isinstance(goal, Mapping):
-        metadata = goal.get("metadata")
-        if isinstance(metadata, Mapping):
-            raw_dir = metadata.get("private_verify_trees_dir")
-        if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
-            raw_dir = goal.get("private_verify_trees_dir")
-    text = str(raw_dir).strip() if isinstance(raw_dir, (str, Path)) else ""
-    if not text:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "skipped_unmounted_public_contributor",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    try:
-        root = Path(text).expanduser()
-        if not root.is_dir():
-            return {
-                "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-                "status": "unavailable_unmounted",
-                "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-                "public_redaction_required": True,
-            }
-        packs_dir = root / "packs"
-        if packs_dir.is_dir():
-            pack_entries = [
-                entry for entry in packs_dir.iterdir()
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.suffix in {".json", ".py"})
-            ]
-            has_content = bool(pack_entries)
-            pack_count = len(pack_entries)
-        else:
-            root_entries = [entry for entry in root.iterdir() if not entry.name.startswith(".")]
-            has_content = bool(root_entries)
-            pack_count = 0
-    except OSError:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "unavailable_unmounted",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    if not has_content:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "unavailable_empty_mount",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    return {
-        "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-        "status": "mounted_available",
-        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-        "pack_count": pack_count,
-        "public_redaction_required": True,
-    }
 
 # Agent-consumed prose is observable behavior even when JSON shape is stable.
 # Reuse the existing semantic verdicts; this is evidence within the same review.
@@ -1679,6 +1616,11 @@ def build_review_plan(
             "exact_head_key": target_key,
         },
         "private_verify_tree_mount": mount_status,
+        "private_verify_tree_applicability": private_verify_tree_applicability(
+            areas=areas,
+            area_classes=area_classes,
+            mount_status=mount_status,
+        ),
         "applicability": {
             "areas": sorted(areas),
             "code_change": code_change,

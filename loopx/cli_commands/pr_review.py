@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
@@ -14,6 +15,7 @@ from ..capabilities.pr_review_queue import (
     build_pull_request_review_queue_observation,
     normalize_fresh_audit_exact_heads,
     resolve_private_verify_tree_mount,
+    run_private_verify_tree_for_review,
 )
 from ..capabilities.machine_configuration.builtins import (
     build_builtin_machine_configuration_registry,
@@ -253,6 +255,69 @@ def register_pr_review_command(
             "monitor can advance to the next unhandled PR. Repeatable."
         ),
     )
+    parser.add_argument(
+        "--run-private-verify-tree",
+        metavar="NUMBER@HEAD_OID",
+        help=(
+            "Run one applicable machine-configured private VerifyTree pack in isolation "
+            "against --core-repo (default: cwd) and emit a public-safe receipt bound to NUMBER@HEAD_OID."
+        ),
+    )
+    parser.add_argument(
+        "--verify-tree-pack",
+        help="Optional mounted private VerifyTree pack_id for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-suite",
+        help="Optional suite filter for --run-private-verify-tree.",
+    )
+    parser.add_argument(
+        "--verify-tree-preflight-only",
+        action="store_true",
+        help="Inspect mount and exact-head binding without executing private VerifyTree suites (cannot pass).",
+    )
+    parser.add_argument(
+        "--core-repo",
+        help="Core repository checkout path matching NUMBER@HEAD_OID for --run-private-verify-tree (default: cwd).",
+    )
+
+
+def resolve_pr_review_runtime_root(
+    args: argparse.Namespace,
+    registry_path: Path,
+) -> Path | None:
+    """Resolve runtime root for pr-review, honoring machine VerifyTree config without requiring a registry."""
+    from ..paths import effective_runtime_root
+
+    if registry_path.exists():
+        return effective_runtime_root(registry_path, getattr(args, "runtime_root", None))
+    raw_runtime = getattr(args, "runtime_root", None)
+    if raw_runtime:
+        return Path(raw_runtime).expanduser()
+    if getattr(args, "fixture", None):
+        return None
+    env_root = os.environ.get("LOOPX_RUNTIME_ROOT", "").strip()
+    if env_root:
+        return Path(env_root).expanduser()
+    home_root = Path.home() / ".loopx"
+    if (home_root / "machine" / "configuration.json").is_file():
+        return home_root
+    return None
+
+
+def _resolve_pr_review_repo_root(
+    *,
+    goal: dict[str, Any] | None,
+    registry_path: Path | None,
+) -> Path | None:
+    if isinstance(goal, dict) and goal.get("repo"):
+        candidate = Path(str(goal["repo"])).expanduser()
+        if not candidate.is_absolute() and registry_path is not None:
+            candidate = registry_path.parent.parent / candidate
+        if candidate.is_dir():
+            return candidate
+    cwd = Path.cwd()
+    return cwd if cwd.is_dir() else None
 
 
 def _resolve_pr_review_state_filter(
@@ -343,6 +408,41 @@ def handle_pr_review_command(
                 )
             print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
             return 1 if payload["status"] == "hold" else 0
+        if getattr(args, "run_private_verify_tree", None):
+            if any((
+                args.check_result, args.packet, args.check_merge_readiness, args.fixture,
+                args.autonomous_observation, args.observation_state_file,
+                args.previous_observation_json, args.handled_exact_head,
+                args.projected_exact_head, args.since, args.fresh_audit_exact_head,
+                target_exact_heads,
+            )):
+                raise ValueError(
+                    "--run-private-verify-tree cannot be combined with scan, fixture, result, or readiness options"
+                )
+            repository = args.repo or (
+                configured_repositories[0]
+                if goal_id and len(configured_repositories) == 1
+                else resolve_current_github_repository()
+            )
+            if not repository:
+                raise ValueError("--run-private-verify-tree requires a GitHub repository")
+            core_repo_arg = getattr(args, "core_repo", None)
+            core_repo_root = (
+                Path(core_repo_arg).expanduser().resolve()
+                if core_repo_arg
+                else (_resolve_pr_review_repo_root(goal=goal, registry_path=registry_path) or Path.cwd()).resolve()
+            )
+            payload = run_private_verify_tree_for_review(
+                runtime_root=runtime_root,
+                core_repo_root=core_repo_root,
+                target_repository=repository,
+                target_exact_head=args.run_private_verify_tree,
+                pack_id=getattr(args, "verify_tree_pack", None),
+                suite=getattr(args, "verify_tree_suite", None),
+                preflight_only=bool(getattr(args, "verify_tree_preflight_only", False)),
+            )
+            print_payload(payload, output_format(args), lambda value: json.dumps(value, indent=2))
+            return 0 if payload.get("ok") else 1
         if goal_id:
             if runtime_root is None:
                 raise ValueError("--goal-id requires an available runtime root")
@@ -573,7 +673,15 @@ def handle_pr_review_command(
         source = "github_cli"
         reviewer_login = None
         reviewer_model_family = None
-        mount_status = resolve_private_verify_tree_mount(goal=goal)
+        mount_status = resolve_private_verify_tree_mount(
+            goal=goal,
+            runtime_root=runtime_root,
+            repo_root=(
+                None
+                if args.fixture and not goal
+                else _resolve_pr_review_repo_root(goal=goal, registry_path=registry_path)
+            ),
+        )
         if args.fixture:
             repository_from_fixture, pull_requests, reviewer_login = load_pr_fixture(
                 Path(args.fixture).expanduser()
