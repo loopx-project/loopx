@@ -828,18 +828,19 @@ function directProgress(params: JsonObject): boolean {
   }
   const receipt = object(previous.receipt), eligibility = object(receipt.commit_eligibility);
   const actor = object(params.actor), later = object(next.receipt);
-  // A later independent commit can retire a failed selection, never retry
-  // the timed-out host or count the old attempt as progress.
+  // The host may have acted even when its failure is unclassified. Only the
+  // later commit counts. Never retry or settle the old selection here.
   const failure = object(previous.host_failure), observed = object(params.stop_observation);
   const exhausted = previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted";
-  const timedOut = failure.kind === "executor_timeout" && previous.error_code == null
+  const unsettledHostFailure = (failure.kind === "executor_timeout" || failure.kind === "unknown")
+    && previous.error_code == null
     && previous.mode === "run_once" && object(previous.host).kind === params.source
     && object(previous.host).executable === "built-in" && previous.resume_turn_key === receipt.turn_key
     && typeof observed.attempt === "number" && Number.isSafeInteger(observed.attempt) && observed.attempt > 0
     && isDeepStrictEqual(failure, hostFailureRecordRequest({kind: failure.kind, attempt_text: String(observed.attempt)}))
     && failedBeforeTaskValidation(previous, observed);
   return params.indexed === true && previous.status === "failed" && previous.result_kind === "host_failure"
-    && (exhausted || timedOut)
+    && (exhausted || unsettledHostFailure)
     && previous.quota_slot_spend_count === 0 && previous.settlement_result == null
     && (effects.state_written === true || effects.state_written === false)
     && eligibility.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false

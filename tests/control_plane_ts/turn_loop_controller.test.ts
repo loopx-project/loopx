@@ -736,7 +736,7 @@ test("wake inventory only narrows claims, including blocked summaries, duplicate
     {ids: ["watch", "next", "first", "free", "later", "primary"]});
 });
 
-test("a later settlement can release quota exhaustion only across a witnessed cutover with an unspent journal", () => {
+test("only independent same-task progress can supersede a verified unspent host failure", () => {
   const request_instance = "fixture-instance", binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
   const base = {schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false};
   const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true, turn_key: "failed", lineage: identity,
@@ -771,6 +771,27 @@ test("a later settlement can release quota exhaustion only across a witnessed cu
     error_code: null, host_failure: timeout};
   const recovered = {execution: prior, stop_observation: observed, target: "a", transitions: []};
   assert.deepEqual(check(recovered), {eligible: true});
+  // A host may have run. Retiring a stale selection must never grant a retry.
+  const unknown = {schema_version: timeout.schema_version, kind: "unknown", attempt: 1, retryable: false};
+  const unresolved = {...prior, host_failure: unknown};
+  const journal = {...observed, host_failure: unknown};
+  const retired = {execution: unresolved, stop_observation: journal};
+  assert.deepEqual(check(retired), {eligible: true});
+  for (const invalid of [{...unknown, retryable: true}, {...unknown, kind: "auth_failed"}, {kind: "unknown"}]) {
+    assert.deepEqual(check({execution: {...unresolved, host_failure: invalid},
+      stop_observation: {...journal, host_failure: invalid}}), {eligible: false});
+  }
+  assert.deepEqual(check({...retired, target: "a", transitions: []}), {eligible: true});
+  for (const bad of [
+    {progress: undefined}, {indexed: false}, {transitions: []}, {start: "01"},
+    {execution: {...unresolved, error_code: "quota_exhausted"}},
+    {execution: {...unresolved, host_failure: {...unknown, retryable: true}}},
+    {stop_observation: {...journal, has_attempted_effect: true}},
+    {stop_observation: {...journal, inspection: {...inspection, recorded_effects: {...zero, state_written: true}}}},
+    {progress: {...progress, receipt: {...progress.receipt, turn_key: failed.turn_key}}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+    {progress: {...progress, replayed: true}},
+  ]) assert.deepEqual(check({...retired, ...bad}), {eligible: false});
   const malformed = {...timeout, retryable: false};
   for (const bad of [
     {execution: {...prior, host_failure: malformed}, stop_observation: {...observed, host_failure: malformed}},
