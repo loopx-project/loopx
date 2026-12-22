@@ -51,6 +51,10 @@ const AUTO_ARCHIVE_SWEEP_MS = 60 * 60_000;
 const REMEMBERED_TURNS = 128;
 const MAX_PROMPT = 8000;
 const MAX_NAME = 60;
+const SCHEDULE_EXECUTION_FIELDS = [
+  'agent', 'cwd', 'prompt', 'cron', 'mode', 'threadId', 'permissionMode',
+  'enabled', 'timezone', 'catchUp', 'endAt', 'maxRuns',
+] as const satisfies readonly (keyof ScheduleRecord)[];
 
 const pad = (n: number) => String(n).padStart(2, '0');
 /** The local date, which is what `{{date}}` in a prompt and the daemon's cron both speak. */
@@ -78,6 +82,10 @@ function maxRunsReached(schedule: ScheduleRecord): boolean {
 function scheduleExpired(schedule: ScheduleRecord, now: Date): boolean {
   return schedule.endAt != null && now.getTime() >= Date.parse(schedule.endAt)
     || maxRunsReached(schedule);
+}
+
+function scheduleExecutionChanged(current: ScheduleRecord, next: ScheduleRecord): boolean {
+  return SCHEDULE_EXECUTION_FIELDS.some(field => current[field] !== next[field]);
 }
 
 function scheduleConfig(s: ScheduleRecord, adapters: ReadonlyMap<string, AgentAdapter>) {
@@ -691,15 +699,14 @@ export class Scheduler {
     const next = { ...current, ...patch };
     this.checkTarget(next);
     const now = new Date();
-    if (next.enabled && (!current.enabled || scheduleExpired(current, now)
-      || next.cron !== current.cron || next.timezone !== current.timezone)) {
+    const executionChanged = scheduleExecutionChanged(current, next);
+    if (next.enabled && executionChanged) {
       patch.recoveryFrom = now.toISOString();
     }
     this.store.updateSchedule(id, patch);
     // A pause and resume can share a timestamp. Invalidate pending ticks on effective edits
     // to execution settings, independently of display names and ordinary clock progress.
-    const keys = Object.keys(patch) as (keyof ScheduleRecord)[];
-    if (keys.some(key => key !== 'name' && current[key] !== patch[key])) {
+    if (executionChanged) {
       for (const tick of this.pendingTicks) tick.edited.add(id);
     }
     this.changed();

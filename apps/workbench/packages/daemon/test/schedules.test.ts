@@ -1241,6 +1241,26 @@ test('schedules: a pending catch-up survives a display name change', async t => 
   assert.deepEqual(await daily.restart('01T09:06:00', '01T09:07:00'), once);
 });
 
+test('schedules: a prompt edit advances the recovery boundary after a cancelled tick', async t => {
+  const daily = await dailySchedule(t, { maxRuns: 1 });
+  const release = holdRoots(t, daily.hub.manager);
+  daily.at('01T09:00:59');
+  const ticking = daily.hub.scheduler.tick();
+  daily.at('01T09:01:01');
+  await daily.update({ prompt: '更新后的提示词' });
+  release();
+  await ticking;
+
+  assert.deepEqual(await daily.read(), noRuns);
+  assert.equal(daily.schedule().recoveryFrom, '2030-01-01T09:01:01.000Z');
+  assert.deepEqual(await daily.restart('01T09:02:00', '01T09:05:00'), noRuns);
+
+  daily.at('02T09:00:00');
+  await daily.hub.scheduler.tick();
+  assert.deepEqual(await daily.read(), { prompts: 1, runCount: 1, statuses: ['done'], missed: [] });
+  assert.match(daily.sent[0], /更新后的提示词/);
+});
+
 test('schedules: a pending catch-up cannot spend a run on a new HTTP configuration', async t => {
   const { daily, release } = await pendingCatchUp(t);
   daily.at('01T09:06:00');
