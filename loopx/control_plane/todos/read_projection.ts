@@ -25,6 +25,21 @@ export const TODO_READ_RESULT = "todo_read_result_v0";
 import {recordFields, id, object, text, ids, withoutNull, compactTodoReadText, pythonJson,
   taskClass, canonicalTodoReadItems, structureCanonicalTodo, readAgent, readExcludedAgents, readNoFollowup, readResume, handoffSource} from "./read_codec.ts";
 
+const COMPACT_EXTRA_RECORD_FIELDS = recordFields.filter(
+  key => key !== "index" && key !== "done" && key !== "text",
+);
+const SCHEDULE_DATE_PREFIX_RE = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/;
+const ACTIVE_OMITTED_KEYS = new Set(["note", "evidence", "reason", "completed_at", "updated_at", "superseded_by"]);
+const RECENT_OMITTED_KEYS = new Set(["note", "evidence", "reason"]);
+
+function copyWithoutKeys(source: JsonObject, omitted: ReadonlySet<string>): JsonObject {
+  const out: JsonObject = {};
+  for (const key of Object.keys(source)) {
+    if (!omitted.has(key)) out[key] = source[key]!;
+  }
+  return out;
+}
+
 function successionFacts(item: JsonObject): JsonObject {
   const resume = readResume(item.resume_when) || "", handoff = readExcludedAgents(item.excluded_agents).length > 0 && id(item.unblocks_todo_id) !== null;
   const status = stripPythonWhitespace(text(item.status)).toLowerCase();
@@ -40,7 +55,11 @@ function successionFacts(item: JsonObject): JsonObject {
 }
 function compactRecord(item: JsonObject): JsonObject {
   const result: JsonObject = {index: item.index ?? null, done: Boolean(item.done), text: item.text ?? null};
-  for (const key of recordFields) if (!Object.hasOwn(result, key) && item[key] != null) result[key] = item[key]!;
+  for (let i = 0; i < COMPACT_EXTRA_RECORD_FIELDS.length; i += 1) {
+    const key = COMPACT_EXTRA_RECORD_FIELDS[i]!;
+    const value = item[key];
+    if (value != null) result[key] = value;
+  }
   if (item.content_revision) result.content_revision = item.content_revision;
   if (item.goal_acceptance_guard && typeof item.goal_acceptance_guard === "object") result.goal_acceptance_guard = item.goal_acceptance_guard;
   return result;
@@ -71,7 +90,7 @@ function resumeEvaluated(item: JsonObject): boolean {
 
 function readScheduleTime(value: unknown): number | null {
   if (typeof value === "string") {
-    const date = /^([0-9]{4})-([0-9]{2})-([0-9]{2})/.exec(value.trim());
+    const date = SCHEDULE_DATE_PREFIX_RE.exec(value.trim());
     if (date) {
       const year = Number(date[1]), month = Number(date[2]), day = Number(date[3]);
       const check = new Date(0); check.setUTCFullYear(year, month - 1, day);
@@ -83,13 +102,23 @@ function readScheduleTime(value: unknown): number | null {
 }
 
 function frontierFacts(items: JsonObject[]): JsonObject[] {
+  const frontierFields = codec.frontier_fields;
   return items.map(item => {
     const advancement = taskClass(item) === "advancement_task";
+    let serialized = "";
+    if (advancement) {
+      const picked: JsonObject = {};
+      for (let i = 0; i < frontierFields.length; i += 1) {
+        const key = frontierFields[i]!;
+        const value = item[key];
+        if (value != null) picked[key] = value;
+      }
+      serialized = pythonJson(picked);
+    }
     return {id: stripPythonWhitespace(text(item.todo_id)), claim: readAgent(item.claimed_by),
       excluded: readExcludedAgents(item.excluded_agents), updated: stripPythonWhitespace(text(item.updated_at || item.completed_at)),
       advancement, actionable: item.done !== true && item.status === "open" && (!readResume(item.resume_when) || item.resume_ready === true) && object(item.goal_acceptance_guard).allowed !== false,
-      serialized: advancement
-        ? pythonJson(Object.fromEntries(codec.frontier_fields.filter(key => item[key] != null).map(key => [key, item[key]!]))): ""};
+      serialized};
   });
 }
 
@@ -191,7 +220,7 @@ const CAPABILITY_ACTION_KIND = /^[a-z][a-z0-9_-]{0,63}$/;
 
 /** Capability-bound User actions grouped before the generic Todo display cap. */
 function projectCapabilityActions(
-  items: readonly JsonObject[], openIndices: readonly number[], compacts: readonly JsonObject[],
+  items: readonly JsonObject[], openIndices: readonly number[], compactAt: (index: number) => JsonObject,
 ): JsonObject {
   const groups = new Map<string, number[]>();
   for (const index of openIndices) {
@@ -208,7 +237,7 @@ function projectCapabilityActions(
     groups.set(actionKind, group);
   }
   const byRecency = (left: number, right: number) => {
-    const l = compacts[left]!, r = compacts[right]!;
+    const l = compactAt(left), r = compactAt(right);
     return authorityUnicodeCompare(text(r.updated_at || r.created_at), text(l.updated_at || l.created_at)) ||
       authorityUnicodeCompare(text(l.todo_id), text(r.todo_id));
   };
@@ -217,10 +246,10 @@ function projectCapabilityActions(
     return {
       action_kind: actionKind,
       count: ordered.length,
-      latest_at: ordered.length ? (compacts[ordered[0]!]!.updated_at ?? compacts[ordered[0]!]!.created_at ?? null) : null,
+      latest_at: ordered.length ? (compactAt(ordered[0]!).updated_at ?? compactAt(ordered[0]!).created_at ?? null) : null,
       items: ordered.slice(0, CAPABILITY_ACTION_ITEM_LIMIT).flatMap(index => {
         const item = items[index]!;
-        const summary = compacts[index]!;
+        const summary = compactAt(index);
         const todoId = id(item.todo_id);
         const title = compactTodoReadText(text(item.title || item.text), 200);
         if (!todoId || !title) return [];
@@ -319,30 +348,59 @@ export async function projectTodoReadGroup(
   }
   const preferred = new Set(Array.isArray(input.preferred_todo_ids) ? input.preferred_todo_ids : []);
   const rows = items.map((item, i) => summaryRow(item, decisions[i]!, preferred));
-  const compacts = items.map(compactRecord);
+  const compacts: Array<JsonObject | undefined> = Array(items.length);
+  const compactAt = (index: number): JsonObject => {
+    let cached = compacts[index];
+    if (cached === undefined) {
+      cached = compactRecord(items[index]!);
+      compacts[index] = cached;
+    }
+    return cached;
+  };
   const projected = projectTodoSummary({rows, succession: {facts, evaluations: decisions},
     frontier_rows: input.role === "agent" ? frontierFacts(items) : null,
     observed_at: input.observed_at!, selection: input.selection ?? null, role: input.role ?? null,
     source_section: input.source_section ?? null, item_limit: input.item_limit ?? null, full_selection: input.full_selection ?? true});
-  const visible = [...new Set([...Object.values(projected.lanes).flatMap(lane => lane.format === "raw" ? [] : lane.indices),
-    ...Object.values(projected.orchestration).flat()])].sort((a, b) => a - b);
-  const handoffs = projectTodoHandoffContext(visible.map(index => handoffSource(compacts[index]!)));
-  visible.forEach((index, i) => {if (handoffs[i]!.note) compacts[index]!.handoff_note = handoffs[i]!.note;});
+  const visibleSet = new Set<number>();
+  for (const lane of Object.values(projected.lanes)) {
+    if (lane.format === "raw") continue;
+    for (let i = 0; i < lane.indices.length; i += 1) visibleSet.add(lane.indices[i]!);
+  }
+  for (const ordinals of Object.values(projected.orchestration)) {
+    for (let i = 0; i < ordinals.length; i += 1) visibleSet.add(ordinals[i]!);
+  }
+  const visible = [...visibleSet].sort((a, b) => a - b);
+  const handoffs = projectTodoHandoffContext(visible.map(index => handoffSource(compactAt(index))));
+  for (let i = 0; i < visible.length; i += 1) {
+    const note = handoffs[i]!.note;
+    if (note) compactAt(visible[i]!).handoff_note = note;
+  }
   const summary = projected.fields;
   if (options?.acceptance) summary.goal_acceptance_contract = observeOutcomePrWaits(options.acceptance, items);
+  const gapRecommendedAction = summary.todo_succession_warning
+    ? object(summary.todo_succession_warning).recommended_action
+    : undefined;
   for (const [name, lane] of Object.entries(projected.lanes)) {
-    summary[name] = lane.indices.map(index => {
-      if (lane.format === "raw") return items[index]!;
-      const row = {...compacts[index]!};
-      const removed = lane.format === "active" ? ["note", "evidence", "reason", "completed_at", "updated_at", "superseded_by"] :
-        lane.format === "recent" || lane.format === "gap" ? ["note", "evidence", "reason"] : [];
-      for (const key of removed) delete row[key];
-      if (lane.format === "gap") Object.assign(row, {succession_tracked: true, recommended_action: object(summary.todo_succession_warning).recommended_action});
-      return row;
-    });
+    const format = lane.format;
+    if (format === "raw") {
+      summary[name] = lane.indices.map(index => items[index]!);
+    } else if (format === "active") {
+      summary[name] = lane.indices.map(index => copyWithoutKeys(compactAt(index), ACTIVE_OMITTED_KEYS));
+    } else if (format === "recent") {
+      summary[name] = lane.indices.map(index => copyWithoutKeys(compactAt(index), RECENT_OMITTED_KEYS));
+    } else if (format === "gap") {
+      summary[name] = lane.indices.map(index => {
+        const row = copyWithoutKeys(compactAt(index), RECENT_OMITTED_KEYS);
+        row.succession_tracked = true;
+        row.recommended_action = gapRecommendedAction;
+        return row;
+      });
+    } else {
+      summary[name] = lane.indices.map(index => ({...compactAt(index)}));
+    }
   }
   if (input.role === "user") {
-    summary.capability_actions = projectCapabilityActions(items, projected.source_indices, compacts);
+    summary.capability_actions = projectCapabilityActions(items, projected.source_indices, compactAt);
   }
   if (summary.todo_succession_warning) object(summary.todo_succession_warning).items = summary.completed_without_successor_items!;
   const chosen = projected.source_indices.map(index => items[index]!);
@@ -351,7 +409,10 @@ export async function projectTodoReadGroup(
   if (gates.length) summary.handoff_gates = gates;
   return {schema_version: TODO_READ_RESULT, summary, items: chosen, evaluations: chosenDecisions,
     visible_evaluations: projected.lanes.items!.indices.map(index => decisions[index]!),
-    orchestration: Object.fromEntries(Object.entries(projected.orchestration).map(([name, ordinals]) => [name, ordinals.map(i => compacts[i]!)]))};
+    orchestration: {
+      candidate_items: projected.orchestration.candidate_items.map(i => compactAt(i)),
+      user_blocker_items: projected.orchestration.user_blocker_items.map(i => compactAt(i)),
+    }};
 }
 
 export function includeTodoAcceptance(input: JsonObject, query: JsonObject = {}): boolean {

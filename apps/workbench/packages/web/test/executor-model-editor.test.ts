@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { ExecutorModelEditor } from '../src/components/ExecutorModelEditor';
-import { readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
+import { clearExecutorModelCaches, readStewardModel, saveStewardModel, stewardPolicyEditable } from '../src/loopx/executor-model';
 import { setLoopxHostId } from '../src/loopx/host-url';
 import { t } from '../src/i18n';
 
 (globalThis as unknown as { React: typeof React }).React = React;
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+afterEach(() => clearExecutorModelCaches());
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;

@@ -657,7 +657,7 @@ export function classifyTodoDispatchError(cause: unknown): TodoDispatchFailureKi
 export interface TodoValidationRevision {
   revision: string | null;
   sha256: string | null;
-  status: string | null;
+  actorAgentId: string | null;
   at: string | null;
 }
 
@@ -727,15 +727,20 @@ export function parseReviewMaterials(raw: unknown): GoalInlineTurnArtifact[] {
   });
 }
 
+// Core numbers the initial rule 0. Older detail payloads used text labels.
+function validationRevision(value: unknown): string | null {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? String(value) : str(value);
+}
+
 function parseValidationHistory(raw: unknown): TodoValidationRevision[] {
   if (!Array.isArray(raw)) return [];
   return raw.map(entry => {
     const obj = rec(entry);
     return {
-      revision: str(obj.revision) ?? str(obj.completion_validation_revision),
-      sha256: str(obj.sha256) ?? str(obj.completion_validation_sha256),
-      status: str(obj.status) ?? str(obj.outcome),
-      at: str(obj.at) ?? str(obj.updated_at) ?? str(obj.recorded_at),
+      revision: validationRevision(obj.revision) ?? validationRevision(obj.completion_validation_revision),
+      sha256: str(obj.declaration_sha256) ?? str(obj.sha256) ?? str(obj.completion_validation_sha256),
+      actorAgentId: str(obj.actor_agent_id),
+      at: str(obj.revised_at) ?? str(obj.at) ?? str(obj.updated_at) ?? str(obj.recorded_at),
     };
   });
 }
@@ -787,7 +792,7 @@ export function parseGoalTodoDetail(payload: unknown, fallbackRole: TaskRole = '
     supersededBy: str(p.superseded_by),
     completionValidationRequired: bool(p.completion_validation_required),
     completionValidationSha256: str(p.completion_validation_sha256),
-    completionValidationRevision: str(p.completion_validation_revision),
+    completionValidationRevision: validationRevision(p.completion_validation_revision),
     completionValidationHistory: parseValidationHistory(p.completion_validation_revision_history),
     reviewMaterials: parseReviewMaterials(p.review_materials),
     reviewBasis: typeof rawBasis === 'object' && rawBasis !== null && !Array.isArray(rawBasis) ? rawBasis as Raw : null,
@@ -815,6 +820,20 @@ export async function fetchGoalTodoDetail(
   return parseGoalTodoDetail(raw, options.role ?? 'agent');
 }
 
+// Only display a complete observation from the selected reply. Missing is normal
+// on older replies. Malformed evidence must not erase an independent disposition.
+function returnCheck(input: unknown) {
+  if (input === undefined) return undefined;
+  const { state, ref, sha256, criterion_id, checked_at } = rec(input);
+  if ((state !== 'current' && state !== 'stale' && state !== 'unavailable')
+    || typeof ref !== 'string' || ref.length > 512 || ref !== ref.trim() || /[\\:\x00-\x1f]/.test(ref)
+    || ref.split('/').some(part => !part || part === '.' || part === '..')
+    || typeof criterion_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/.test(criterion_id)
+    || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+    || typeof checked_at !== 'string' || checked_at.length > 32 || !Number.isFinite(Date.parse(checked_at))) return null;
+  return { state, ref, sha256, criterion: criterion_id, checkedAt: checked_at };
+}
+
 function returnRequest(input: unknown) {
   const row = rec(input);
   const id = str(row.request_id);
@@ -833,6 +852,7 @@ function returnRequest(input: unknown) {
     seen.add(key);
     return {
       key, decision: phase === 'decision', revision: positiveCount(reply.request_revision),
+      check: phase === 'conclusion' ? returnCheck(reply.checked_output) : undefined,
       created: str(reply.created_at), status: str(reply.status), disposition: str(reply.requester_disposition),
     };
   });

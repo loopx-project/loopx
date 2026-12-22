@@ -20,6 +20,7 @@ import {
   owners,
   parseDeliveryWorkMap,
   parseGoalTasks,
+  parseGoalTodoDetail,
   previewTodoMutation,
   TodoApiError,
 } from '../src/loopx/tasks.js';
@@ -445,4 +446,19 @@ test('Goal task session index accepts only exact task channels for the scoped Go
   } finally {
     globalThis.fetch = saved;
   }
+});
+
+test('validation rule versions distinguish zero, missing values and historical labels', () => {
+  const detail = (value: unknown) => parseGoalTodoDetail(todo('a', { completion_validation_revision: value }));
+  assert.equal(detail(0).completionValidationRevision, '0');
+  assert.equal(detail('rev-2').completionValidationRevision, 'rev-2');
+  for (const value of [undefined, null, false, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, ' ']) {
+    assert.equal(detail(value).completionValidationRevision, null);
+  }
+  const legacy = parseGoalTodoDetail(todo('a', { completion_validation_revision_history: [
+    { completion_validation_revision: 'rev-2', sha256: 'a'.repeat(64), recorded_at: 'yesterday' },
+  ] }));
+  assert.deepEqual(legacy.completionValidationHistory, [
+    { revision: 'rev-2', sha256: 'a'.repeat(64), at: 'yesterday', actorAgentId: null },
+  ]);
 });

@@ -132,8 +132,9 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
     plan = prepared.initial_read_plan or {}
     selector = plan.get("supporting_pointer_list")
     required = plan.get("required_outcomes", [])
+    sections = plan.get("required_sections", [])
     recovery = prepared.delivery.get("recovery") or {}
-    if (not (selector or required) or not prepared.published_natively or not recovery.get("command")
+    if (not (selector or required or sections) or not prepared.published_natively or not recovery.get("command")
             or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
         return full
     opening = deepcopy(dict(packet))
@@ -143,16 +144,31 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
         index = task["context_details"]["unread_context_index"]
         index.pop("pointers")
         index["pointers_command"] = command + selector
+    if sections:
+        for read in sections:
+            parent = task
+            *path, field = read["path"]
+            for key in path:
+                parent = parent[key]
+            del parent[field]
+            parent.setdefault("offloaded_fields", []).append(field)
+        task["read_before_work_command"] = command + " --select ".join(read["selector"] for read in sections)
+        task["read_instruction"] = (
+            "Read all offloaded_fields via read_before_work_command before work or replanning. "
+            "Follow next_command through EOF. Missing evidence blocks dependent work."
+        )
     for read in required:
         sources = task["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         content = sources[read["index"]]["content"]
         requirements = content["goal_acceptance_contract"]["outcome_requirements"]
-        count = len(requirements.pop("outcomes"))
-        requirements["read_before_work_command"] = command + read["selector"]
-        requirements["read_instruction"] = (
-            f"Read all {count} outcomes before work. Follow next_command through EOF. "
-            "If the pinned read fails, stop dependent work and report the missing evidence."
-        )
+        rows = requirements.pop("outcomes")
+        requirements["read_instruction"] = read["instruction"]
+        if "selector" in read:
+            requirements["read_before_work_command"] = command + read["selector"]
+        else:
+            requirements["read_command"] = recovery["command"]
+            if read["inline"]:
+                requirements["opening_outcomes"] = [rows[i] for i in read["inline"]]
     shown = instructions + "Turn request:\n" + json.dumps(
         opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return shown if len(shown.encode()) < len(full.encode()) else full
@@ -230,13 +246,8 @@ def managed_session_model_delivery(
                 "Use only this Turn's readers for offloaded sources and staged review. "
                 f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
             )
-            required = (prepared.initial_read_plan or {}).get("required_outcomes")
-            if required:
-                selectors = ", ".join("--select " + read["selector"] for read in required)
-                warm_header = warm_header.rstrip() + (
-                    " Before work, recover any missing required outcomes with recovery.command "
-                    f"({selectors}). Follow next_command through EOF. Stop dependent work if unavailable.\n"
-                )
+            for read in (prepared.initial_read_plan or {}).get("required_outcomes", ()):
+                warm_header = warm_header.rstrip() + f" Use recovery.command. {read['instruction']}\n"
             # Compare a delta against the same pinned opening as a cold start.
             # A changed pointer list can dwarf that opening on its own.
             full = _managed_opening(prepared, instructions, packet, full)

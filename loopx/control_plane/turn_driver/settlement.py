@@ -563,17 +563,20 @@ def execute_turn_driver_settlement(
             effect_ref = str(raw_effect.get("effect_ref") or "")
             if not effect_ref:
                 raise RuntimeError("TypeScript Turn settlement effect ref is empty")
+            confirm_existing = (spend_confirmation_only and action == "prepare_and_execute"
+                                and committed_effect_id and effect_ref == f"{committed_effect_id}#quota_spend")
             if spend_confirmation_only and (step_kind is not SettlementStepKind.QUOTA_SPEND
-                    or action not in {"resolve_prepared", "checkpoint"}):
+                    or not confirm_existing and action not in {"resolve_prepared", "checkpoint"}):
                 raise ValueError("quota confirmation cannot start a provider effect")
-            if action == "resolve_prepared":
-                if resume_prepare is not None:
+            if action == "resolve_prepared" or confirm_existing:
+                if action == "resolve_prepared" and resume_prepare is not None:
                     resume_prepare(step_kind, effect_ref)
                 observation = _read_prepared_effect(resolvers, step_kind, effect_ref)
                 if spend_confirmation_only and not _confirmed_spend(observation, effect_ref):
                     raise ValueError("the original quota spend is still unconfirmed")
                 observations[step_kind.value] = observation
-                continue
+                if not confirm_existing:
+                    continue
             if action in {"prepare_and_execute", "execute_prepared"}:
                 if action == "prepare_and_execute":
                     if prepare is not None:
@@ -582,6 +585,10 @@ def execute_turn_driver_settlement(
                         "status": "prepared",
                         "effect_ref": effect_ref,
                     }
+                    # An independently confirmed debit goes straight back to
+                    # the reducer with its observation, never to the writer.
+                    if confirm_existing:
+                        continue
                 elif (
                     allow_absent_reexecute is not None
                     and not allow_absent_reexecute(step_kind, effect_ref)

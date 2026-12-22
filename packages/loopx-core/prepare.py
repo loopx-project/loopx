@@ -100,7 +100,7 @@ EXPLORE_CORE_FILES = {
     "__init__.py", "activation.py", "candidate_content.py", "catalog_entry.py",
     "composition_frontier.py", "execution_observation.py", "harness_gate.py",
     "machine_defaults.py", "measurements.py", "research_evidence.py",
-    "research_frontier.py", "result_log.py", "result_writeback.py",
+    "recent_findings.py", "research_frontier.py", "result_log.py", "result_writeback.py",
     "turn_context.py", "README.md", "README.zh-CN.md",
 }
 RESEARCH_FILES = {

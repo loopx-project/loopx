@@ -109,6 +109,11 @@ export interface TransferSelection {
   confirmUnrestricted: boolean;
 }
 
+/** Shared admission states from Core's continuation preflight. */
+export function preparedContinuationState(state: unknown) {
+  return state === 'eligible' || state === 'waiting' || state === 'scheduled';
+}
+
 export function transferRequest(
   goalId: string, instance: string | null, member: string, from: string,
   updatedAt: string, destination: TransferSelection, subscriptionSlot?: string,

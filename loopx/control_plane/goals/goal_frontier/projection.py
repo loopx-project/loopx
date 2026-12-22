@@ -263,10 +263,9 @@ def build_vision_continuation_audit(
             "create_successor_or_write_vision_replan_trigger_when_unproven",
         ],
         "recommended_action": (
-            "audit active per-agent vision acceptance before todo closeout; "
-            "if evidence is weak or missing, inspect registry-declared material "
-            "references before bounded public research, then keep the vision "
-            "active with a successor todo or --vision-replan-trigger"
+            "Audit vision before Todo closeout. A met Todo can close while the vision stays open. "
+            "Check registry materials before bounded public research. Track remaining gaps "
+            "with existing work, a distinct successor or --vision-replan-trigger."
         ),
     }
     if acceptance_requirements:

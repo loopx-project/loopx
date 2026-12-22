@@ -18,10 +18,7 @@ from .turn_release import guard_submission, session_owner
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
 from ...chat.store import _atomic_write_json, public_chat_turn
 from ...control_plane.goals.activation import goal_is_stopped
-from ...control_plane.turn_driver.command_validation import (
-    CanonicalTaskValidationUnavailable as ManagedTaskValidationUnavailable,  # noqa: F401
-    CanonicalTurnTaskValidation,
-)
+from ...control_plane.turn_driver.command_validation import CanonicalTurnTaskValidation
 from ...file_lock import exclusive_file_lock
 from ...turn_identity import MANAGED_OPERATION_ID_RE
 from .managed_worktree import missing_checkout, observed_worktree, renew_binding, verified_worktree
@@ -537,40 +534,8 @@ class ManagedSessionTurn:
     def __init__(self, controller: Any) -> None:
         self.controller, self.store = controller, controller.store
         self._core_validation: CanonicalTurnTaskValidation | None = None
-        self._manual_basis: dict[str, Any] | None = None
         self._wake_id: str | None = None
         self.validation_unavailable = False
-        self._allow_undeclared_progress = False
-
-    @property
-    def allow_undeclared_progress(self) -> bool:
-        return bool(getattr(self, "_allow_undeclared_progress", False))
-
-    @allow_undeclared_progress.setter
-    def allow_undeclared_progress(self, value: bool) -> None:
-        self._allow_undeclared_progress = bool(value)
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            core.allow_undeclared_progress = self._allow_undeclared_progress
-
-    @property
-    def validation_basis(self) -> dict[str, Any] | None:
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            return core.validation_basis
-        return getattr(self, "_manual_basis", None)
-
-    @validation_basis.setter
-    def validation_basis(self, value: dict[str, Any] | None) -> None:
-        self._manual_basis = value
-        core = getattr(self, "_core_validation", None)
-        if core is not None:
-            core.validation_basis = value
-
-    @property
-    def task_validator(self) -> Any:
-        core = getattr(self, "_core_validation", None)
-        return core.task_validator if core is not None else None
 
     def _request(self, session_id: str, agent_id: str, operation_id: str,
                  todo_id: str | None = None) -> dict[str, Any]:
@@ -1242,7 +1207,6 @@ class ManagedSessionTurn:
                 agent_id=actor["agent_id"],
                 workspace=workspace,
             )
-            self._core_validation.allow_undeclared_progress = self._allow_undeclared_progress
         return self._core_validation
 
     def _validation_source(
@@ -1251,7 +1215,7 @@ class ManagedSessionTurn:
         return self._core_task_validation(request).read_source(todo_id, allow_observation=allow_observation)
 
     def prepare_validation(self, request: dict[str, Any], native_request: dict[str, Any], *,
-                           _checked_work_identity: dict[str, str] | None = None) -> None:
+                           _checked_work_identity: dict[str, str] | None = None) -> CanonicalTurnTaskValidation:
         core = self._core_task_validation(request)
         core.prepare(
             native_request,
@@ -1259,22 +1223,7 @@ class ManagedSessionTurn:
             checked_work_identity=_checked_work_identity,
             disallow_unscheduled_cadence=request.get("work_kind") != "scheduled_task",
         )
-
-    @property
-    def observing_undeclared_task(self) -> bool:
-        basis = self.validation_basis
-        return bool(basis and basis["plan"].get("reason") == "no_declaration")
-
-    def recheck_observation(self, request: dict[str, Any]) -> None:
-        basis = self.validation_basis
-        if basis is None:
-            raise ValueError("the observed original task or its acceptance changed")
-        fresh = self._validation_source(request, basis["todo_id"], allow_observation=True)
-        CanonicalTurnTaskValidation.verify_observation_basis(
-            basis,
-            fresh,
-            allow_undeclared_progress=self.allow_undeclared_progress,
-        )
+        return core
 
     def validator(
         self, request: dict[str, Any], *, turn_id: str,

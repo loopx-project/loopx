@@ -8,7 +8,7 @@ scope never grants management or starts a worker, container, tunnel or daemon.
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
+from ..runtime.json_clone import clone_json_value
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -405,7 +405,7 @@ class GoalSourceReader:
                     status = self.source.read_status(selected)
                     self._status = status
                     self._selected, self._read_at = selected, monotonic()
-                return deepcopy(self._status)
+                return clone_json_value(self._status)
             except SourceGoalNotFoundError:
                 # Missing another selector is not a failed source read. A
                 # known loss of the current Goal still revokes its cache.
@@ -661,7 +661,7 @@ class GoalSourceCatalog:
             if existing is not None and existing != link:
                 # Only a reading attachment may change in place. The original
                 # connection, Goal and parent must retain their exact contract.
-                previous, proposed_link = deepcopy(existing), deepcopy(link)
+                previous, proposed_link = clone_json_value(existing), clone_json_value(link)
                 previous["source"].pop("goal_document_snapshot", None)
                 proposed_link["source"].pop("goal_document_snapshot", None)
                 if previous != proposed_link:

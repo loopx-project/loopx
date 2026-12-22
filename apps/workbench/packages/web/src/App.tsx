@@ -93,6 +93,8 @@ import { StatusPanel } from './components/StatusPanel';
 import { TerminalPanel } from './components/TerminalPanel';
 import { DesktopPanel } from './components/DesktopPanel';
 import { FilesPanel, type FilesTarget } from './components/FilesPanel';
+import { Lightbox } from './components/Lightbox';
+import { pictureUrl } from './images';
 import { PreviewPanel } from './components/PreviewPanel';
 import { isReadOnlySession } from './link-auth';
 import { DockPanel } from './components/DockPanel';
@@ -140,7 +142,8 @@ import { getLoopxHostId, setLoopxHostId } from './loopx/host-url';
 import { failureLabel, resolveStewardMonitorGoal, sortGoalTree, type LoopxGoal } from './loopx/status';
 import { resolveBoundStewardGoalId } from './loopx/lark-bridge';
 import { ActivityPage } from './components/ActivityPage';
-import { ObserveManagedActivity, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { ObserveManagedActivity, stabilizeSidebarGoals, useManagedSidebar } from './loopx/use-managed-sidebar';
+import { scheduleStewardTasksRead } from './loopx/steward-tasks-loader';
 import { ManagedHandoffOwner } from './components/ManagedExecutorHandoff';
 import { LaunchedConversation, ManagedConversation, OriginalConversations } from './components/OriginalConversations';
 import { AttachedHistory } from './components/AttachedHistory';
@@ -169,7 +172,9 @@ import { useGoalSubagents } from './loopx/use-goal-subagents';
 import type { ManagerDelegation } from './loopx/manager';
 import { MainConversationDock, type MainDockTab } from './components/MainConversationDock';
 import { EntityDetailDrawer } from './components/EntityDetailDrawer';
-import type { EntityTarget } from './components/EntityMarkdown';
+import { FileLinkJump, type EntityTarget, type FileLinkHandlers } from './components/EntityMarkdown';
+import { OPTIMISTIC_THREAD_PREFIX } from './optimistic';
+import type { PathKind } from './path-presence';
 import { DispatchSettingsSection } from './components/DispatchSettingsSection';
 import { EMPTY_DISPATCH_PRESET_SETTINGS, type DispatchPresetSettings } from '../../daemon/src/dispatch-presets';
 import { isSubagentRefreshTool } from '../../daemon/src/subagent-tool';
@@ -1423,17 +1428,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const waitingOn = waiting[0] ?? null;
 
   const [stewardTasks, setStewardTasks] = useState<StewardTaskRecord[]>([]);
-  useEffect(() => {
-    if (!api || api.demo || !token) {
-      setStewardTasks([]);
-      return;
-    }
-    let alive = true;
-    void api.stewardTasks({ limit: 200 }).then((res) => {
-      if (alive) setStewardTasks(res.tasks);
-    }).catch(() => undefined);
-    return () => { alive = false; };
-  }, [api, token, todosKey, threads.length]);
+  useEffect(() => scheduleStewardTasksRead({
+    api: api && !api.demo ? api : null,
+    token,
+    threadCount: threads.length,
+    onTasks: setStewardTasks,
+    onClear: () => setStewardTasks((prev) => (prev.length ? [] : prev)),
+  }), [api, token, todosKey, threads.length]);
 
   const { dispatchedChildren, dispatchedParentByChild } = useMemo(() => {
     const byParent = new Map<string, Thread[]>();
@@ -1534,8 +1535,17 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [localRecord, setLocalRecord] = useState<string | null>(null);
   const ownerView = localView && authKind?.kind === 'permanent';
   const linkView = localView && authKind?.kind === 'link';
-  const { originals, managedSessions, observe } = useManagedSidebar(ownerView && goalReaderAvailable && !merging ? token : undefined,
-    loopxStatus?.goals, listedThreads);
+  const sidebarGoalsRef = useRef<{ key: string; goals: readonly LoopxGoal[] } | null>(null);
+  const sidebarGoals = useMemo(() => {
+    sidebarGoalsRef.current = stabilizeSidebarGoals(sidebarGoalsRef.current, loopxStatus?.goals);
+    return sidebarGoalsRef.current?.goals;
+  }, [loopxStatus?.goals]);
+  // Wait for the initial status directory read (or failure) before starting
+  // sidebar session discovery so cold load scans only Goals with registered agents.
+  const sidebarToken = ownerView && goalReaderAvailable && !merging && !(loopxRead.loading && !loopxStatus)
+    ? token
+    : undefined;
+  const { originals, managedSessions, observe } = useManagedSidebar(sidebarToken, sidebarGoals, listedThreads);
   const openingOriginal = ownerView && !merging && !readerGoal && readerGoalId && goalRequest?.section === 'conversations'
     ? originals?.get(readerGoalId)?.find(row => row.sessionId === goalRequest.original?.sessionId
       && row.instance === goalRequest.original.instance && row.agentId === goalRequest.original.agentId)
@@ -2418,6 +2428,25 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [preview, setPreview] = useState<{ threadId: string; path: string } | null>(null);
   const [diffFile, setDiffFile] = useState<{ threadId: string; file: ChangedFile } | null>(null);
   const [picture, setPicture] = useState<{ threadId: string; path: string; name: string } | null>(null);
+  const [fileLightbox, setFileLightbox] = useState<{ url: string; name: string } | null>(null);
+  const fetchedFileUrl = useRef<string | null>(null);
+  const fileLightboxSeq = useRef(0);
+  const releaseFileLightbox = useCallback(() => {
+    if (fetchedFileUrl.current?.startsWith('blob:')) URL.revokeObjectURL(fetchedFileUrl.current);
+    fetchedFileUrl.current = null;
+  }, []);
+  const closeFileLightbox = useCallback(() => {
+    fileLightboxSeq.current++;
+    setFileLightbox(null);
+    releaseFileLightbox();
+  }, [releaseFileLightbox]);
+  useEffect(() => () => {
+    fileLightboxSeq.current++;
+    releaseFileLightbox();
+  }, [releaseFileLightbox]);
+  useLayoutEffect(() => {
+    closeFileLightbox();
+  }, [selectedId, readerGoalId, view, api, closeFileLightbox]);
   useLayoutEffect(() => {
     setPreview(value => !onPage && value?.threadId === selectedId ? value : null);
     setDiffFile(value => !onPage && value?.threadId === selectedId ? value : null);
@@ -2530,6 +2559,140 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
     },
     [api, selectedId, openHtmlPreview],
+  );
+  const openPersonalFileLink = useCallback(
+    async (raw: string) => {
+      if (!api) throw new Error('no api');
+      const ref = fileRef(raw);
+      const file = await api.personalText(ref.path);
+      setPreview(null);
+      setFilesThreadId(null);
+      setAgentsOpen(false);
+      setTraceOpen(false);
+      setFiles({ path: file.path, line: ref.line, file, personal: true, seq: ++filesSeq.current });
+    },
+    [api],
+  );
+  const openPictureBlob = useCallback(
+    async (name: string, load: () => Promise<Blob>) => {
+      const seq = ++fileLightboxSeq.current;
+      const url = await pictureUrl(await load());
+      if (seq !== fileLightboxSeq.current) {
+        if (url.startsWith('blob:')) URL.revokeObjectURL(url);
+        return;
+      }
+      releaseFileLightbox();
+      fetchedFileUrl.current = url;
+      setFileLightbox({ url, name });
+    },
+    [releaseFileLightbox],
+  );
+  const openThreadPicture = useCallback(
+    (threadId: string, raw: string) => {
+      if (!api) return Promise.reject(new Error('no api'));
+      const ref = fileRef(raw);
+      return openPictureBlob(ref.path, () => api.threadFile(threadId, ref.path));
+    },
+    [api, openPictureBlob],
+  );
+  const openPersonalPicture = useCallback(
+    (raw: string) => {
+      if (!api) return Promise.reject(new Error('no api'));
+      const ref = fileRef(raw);
+      return openPictureBlob(ref.path, () => api.personalFile(ref.path));
+    },
+    [api, openPictureBlob],
+  );
+  const loopFileLinks = useMemo<FileLinkHandlers | null>(
+    () => (api && selectedId ? {
+      openText: (path) => openFileLink(path),
+      openFile: (path) => openThreadPicture(selectedId, path),
+      openPreview: (path) => openHtmlPreview(selectedId, path),
+      paths: !api.demo && !selectedId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+        ? { scope: `${api.host ?? ''}\n${selectedId}`, ask: (list) => api.threadPaths(selectedId, list) }
+        : undefined,
+    } : null),
+    [api, selectedId, openFileLink, openThreadPicture, openHtmlPreview],
+  );
+  const stewardFileLinks = useMemo<FileLinkHandlers | null>(
+    () => (api ? {
+      openText: openPersonalFileLink,
+      openFile: openPersonalPicture,
+      paths: !api.demo
+        ? { scope: `${api.host ?? ''}\n:personal`, ask: (list) => api.personalPaths(list) }
+        : undefined,
+    } : null),
+    [api, openPersonalFileLink, openPersonalPicture],
+  );
+  const goalStewardFileLinks = useMemo<FileLinkHandlers | null>(() => {
+    if (!api) return null;
+    const threadId = readerGoalBoundThread?.id;
+    if (!threadId) return stewardFileLinks;
+    return {
+      openText: async (raw) => {
+        const ref = fileRef(raw);
+        try {
+          const file = await api.threadText(threadId, ref.path);
+          if (!ref.line && /\.html?$/i.test(ref.path)) {
+            openHtmlPreview(threadId, ref.path);
+            return;
+          }
+          setPreview(null);
+          setFilesThreadId(threadId);
+          setAgentsOpen(false);
+          setTraceOpen(false);
+          setFiles({ path: file.path, line: ref.line, file, seq: ++filesSeq.current });
+        } catch {
+          await openPersonalFileLink(raw);
+        }
+      },
+      openFile: async (raw) => {
+        try {
+          await openThreadPicture(threadId, raw);
+        } catch {
+          await openPersonalPicture(raw);
+        }
+      },
+      paths: !api.demo && !threadId.startsWith(OPTIMISTIC_THREAD_PREFIX)
+        ? {
+            scope: `${api.host ?? ''}\n${threadId}:goal-steward`,
+            ask: async (list) => {
+              let threadResults: Array<{ path: string; kind: PathKind }>;
+              try {
+                threadResults = await api.threadPaths(threadId, list);
+              } catch {
+                return api.personalPaths(list);
+              }
+              const unresolved = threadResults
+                .filter(item => item.kind === 'missing' || item.kind === 'denied')
+                .map(item => item.path);
+              if (unresolved.length === 0) return threadResults;
+              try {
+                const fallback = new Map((await api.personalPaths(unresolved)).map(item => [item.path, item.kind]));
+                return threadResults.map(item => {
+                  if (item.kind !== 'missing' && item.kind !== 'denied') return item;
+                  const next = fallback.get(item.path);
+                  return next && next !== 'missing' && next !== 'denied' ? { path: item.path, kind: next } : item;
+                });
+              } catch {
+                return threadResults;
+              }
+            },
+          }
+        : undefined,
+    };
+  }, [api, readerGoalBoundThread?.id, stewardFileLinks, openHtmlPreview, openPersonalFileLink, openThreadPicture, openPersonalPicture]);
+  const launchedRoots = useMemo(
+    () => [...new Set([...threadRoots, launched?.workspace ?? ''].filter(Boolean))],
+    [threadRoots, launched?.workspace],
+  );
+  const stewardRoots = useMemo(
+    () => [...new Set([personal?.directory ?? '', ...workdirs].filter(Boolean))],
+    [personal?.directory, workdirs],
+  );
+  const goalStewardRoots = useMemo(
+    () => [...new Set([readerGoalBoundThread?.cwd ?? '', readerGoalBoundThread?.cwdReal ?? '', ...stewardRoots].filter(Boolean))],
+    [readerGoalBoundThread?.cwd, readerGoalBoundThread?.cwdReal, stewardRoots],
   );
 
   useEffect(() => {
@@ -4949,18 +5112,21 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         ) : inGoalSteward && readerGoalId ? (
           <div key={JSON.stringify([hostId, readerGoalId])} className="scroller">
+            <FileLinkJump.Provider value={goalStewardFileLinks}>
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
               hostId={hostId}
               failure={null}
               goalScope={readerGoal}
+              roots={goalStewardRoots}
               unavailable={loopxRead.failure
                 ? <p role="alert">{failureLabel(loopxRead.failure)} <button className="ghost" onClick={loopxRead.reload}>{t('common.retry')}</button></p>
                 : !readerGoal && <p role="status">{t(loopxStatus ? 'loopx.goal.stateUnavailable' : 'common.loading')}</p>}
               initialDraft={goalDraft?.text}
               onOpenGoal={id => { if (id === readerGoalId) openGoalDetailReader(id); }}
             />
+            </FileLinkJump.Provider>
           </div>
         ) : readerGoalId ? (
           <div key={readerGoalId} className="scroller">
@@ -4999,11 +5165,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           </div>
         ) : onSteward ? (
           <div key={JSON.stringify([hostId, 'steward'])} className="scroller">
+            <FileLinkJump.Provider value={stewardFileLinks}>
             <StewardPage
               onDelegationsObserved={onDelegationsObserved}
               token={token}
               hostId={hostId}
               failure={loopxRead.failure}
+              roots={stewardRoots}
               deferSessionOpen={deferStewardSession}
               onOpened={stewardOpening.finish}
               api={api}
@@ -5021,6 +5189,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
               onNoteConsumed={consumeNote}
               onNotesChange={onStewardNotesChange}
             />
+            </FileLinkJump.Provider>
           </div>
         ) : onActivity ? (
           // The same document shape: days from the top, each conversation's asks under its name.
@@ -5033,22 +5202,26 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
             <button className="ghost" type="button" onClick={() => { setOriginalRecord(selectedId); setLocalRecord(null); }}>
               {t('loopx.attached.source')}
             </button></div>}
+          <FileLinkJump.Provider value={loopFileLinks}>
           {launched && token && <LaunchedConversation onOpened={opening.finish} key={selectedId} {...receiverAccess} binding={launched} token={token} active={showReceiver}
-            headerSlot={threadManagedTools}
+            headerSlot={threadManagedTools} roots={launchedRoots}
             note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
             onNoteConsumed={consumeNote} onNotesChange={onNotesChange} />}
           {showNative && managed && token && <div hidden={!showReceiver}>
             <ManagedConversation onOpened={opening.finish} key={managed.sessionId} handoff={managed} threadId={selectedId ?? undefined} token={token}
-              headerSlot={threadManagedTools}
+              headerSlot={threadManagedTools} roots={threadRoots}
               {...receiverAccess} active={showReceiver} onSource={ownerView ? () => setOriginalRecord(selectedId)
                 : selected?.hubTurnAt ? () => setLocalRecord(selectedId) : undefined}
               note={showReceiver && noteSignal?.draftKey === composerDraftKey ? noteSignal.note : null}
               onNoteConsumed={consumeNote} onNotesChange={onNotesChange} />
           </div>}
+          </FileLinkJump.Provider>
           {checkingReceiver ? <ConversationSkeleton /> : showReceiver ? null : ownerView && showNative && selected && token ?
+            <FileLinkJump.Provider value={loopFileLinks}>
             <AttachedHistory key={selected.id} threadId={selected.id} token={token}
               handoff={managed ? undefined : threadActions.agentHandoff(selected)}
-              onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} /> : <>
+              onLocal={selected.hubTurnAt === null ? undefined : () => setLocalRecord(selected.id)} />
+            </FileLinkJump.Provider> : <>
           {selected && !controller.turn && !controller.discovering && <TurnRuler key={`ruler:${selected.id}`} threadId={selected.id} scrollerRef={scrollerRef} previews={turnPreviewMap} turnIds={rulerTurnIds} onJump={turnId => setJump({ threadId: selected.id, turnId })} />}
           {selected && (controller.discovering || (!controller.turn && eventsLoading)) && <ConversationSkeleton />}
           {showcase && selected && !eventsLoading && !timeline.items.length && showcase.intro(selected.id)}
@@ -5717,7 +5890,10 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           onJumpTurn={(turnId) => { setDiffFile(null); setJump({ threadId: diffFile.threadId, turnId }); }}
         />
       )}
-      {files && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onOpenPreview={(path) => openHtmlPreview(filesThread.id, path)} onClose={() => setFiles(null)} />}
+      {files && api && files.personal && (
+        <FilesPanel api={api} threadId="" target={files} personal phone={compact} onClose={() => setFiles(null)} />
+      )}
+      {files && !files.personal && filesThread && api && <FilesPanel api={api} threadId={filesThread.id} target={files} phone={compact} revision={filesThread.updatedAt} writingStage={filesThread.writing?.stage ?? null} writingHabits={filesThread.writing?.habits ?? null} noted={{ count: noteCount, nonce: filesNotePulse }} onOpenPreview={(path) => openHtmlPreview(filesThread.id, path)} onClose={() => setFiles(null)} />}
       {gitOpen && selected && api && <GitPanel key={`${hostId ?? ''}:${selected.id}`} api={api} threadId={selected.id} phone={compact} running={selected.status === 'running'} onClose={() => setGitOpen(false)} />}
       {traceOpen && selected && (
         <ThreadTracePanel
@@ -5876,7 +6052,8 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       )}
 
       {agentHandoff && token && !hostId && <AgentHandoffDialog thread={agentHandoff} token={token}
-        onClose={() => setAgentHandoff(null)} onOpen={result => openReceiver(agentHandoff, result)} />}
+        onClose={() => setAgentHandoff(null)} onOpen={result => openReceiver(agentHandoff, result)}
+        onOpenConflict={goalId => { setAgentHandoff(null); openGoalDetailReader(goalId, 'conversations'); }} />}
       {threadActions.layer}
       {remoteMenu && <RemoteThreadMenu key={remoteMenu.machine ?? 'local'} api={remoteMenu.api} target={remoteMenu} board={Boolean(boardExt?.enabled)}
         onChange={updated => updateMachineThread(remoteMenu.machine, updated)}
@@ -5910,6 +6087,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
           else setSideAsk({ text, nonce: Date.now() });
         }}
       />
+      {fileLightbox && <Lightbox url={fileLightbox.url} name={fileLightbox.name} onClose={closeFileLightbox} />}
       <IconTooltipLayer />
     </div></QuotaNavigation.Provider>
     </GoalItemActions.Provider>

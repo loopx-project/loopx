@@ -4,6 +4,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast
 
+from .control_plane.work_items.recommendation_source_io import RecommendationHistory as _RecommendationHistory
 from .control_plane.work_items.replan_history_codec import (
     REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS as _REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS,
 )
@@ -14,6 +15,8 @@ from .control_plane.effect_runtime import effect_runtime_request_scope
 from .control_plane.runtime.promotion_readiness import (
     PROMOTION_READINESS_CLASSIFICATIONS,
     PROMOTION_READINESS_FRESHNESS_HOURS,
+    PROMOTION_READINESS_PROXY_NOTE,
+    ReadinessObservation,
     add_promotion_readiness_freshness,
     latest_promotion_readiness_event,
 )
@@ -146,9 +149,6 @@ from .control_plane.runtime.decision_freshness import (
     DECISION_FRESHNESS_ITEM_LIMIT,
     DECISION_FRESHNESS_PROXY_NOTE,
     DECISION_FRESHNESS_WINDOW_DAYS,
-)
-from .control_plane.runtime.promotion_readiness import (
-    PROMOTION_READINESS_PROXY_NOTE,
 )
 from .control_plane.handoff.handoff_runs import (
     is_custom_post_handoff_work_run as _is_custom_post_handoff_work_run_read_model,
@@ -641,6 +641,7 @@ def active_state_todo_fields(
     runtime_root: Path | None = None,
     registry_path: Path | None = None,
     todo_snapshot: _CanonicalTodoSnapshot | None = None,
+    recommendation_history: _RecommendationHistory | None = None,
     include_agent_next_actions: bool = False,
     rollout_events: Sequence[Mapping[str, object]] | None = None,
 ) -> dict[str, object]:
@@ -649,6 +650,7 @@ def active_state_todo_fields(
         runtime_root=runtime_root,
         registry_path=registry_path,
         todo_snapshot=todo_snapshot,
+        recommendation_history=recommendation_history,
         include_agent_next_actions=include_agent_next_actions,
         rollout_events=rollout_events,
         resolve_goal_local_path=resolve_goal_local_path,
@@ -997,6 +999,7 @@ def build_attention_queue(
     include_stopped_goal_context: bool = False,
     events_for_goal: EventsForGoal | None = None,
     todo_snapshot: _CanonicalTodoSnapshot | None = None,
+    recommendations: Mapping[str, _RecommendationHistory] | None = None,
     current_registry: dict[str, object] | None = None,
     registry_path: Path | None = None,
     include_goal_channel_projection: bool = True,
@@ -1023,6 +1026,7 @@ def build_attention_queue(
             include_agent_next_actions=include_task_graph,
             registry_path=registry_path,
             rollout_events=supplied_events,
+            recommendation_history=recommendations.get(goal_id) if recommendations else None,
             todo_snapshot=todo_snapshot,
         )
 
@@ -1227,6 +1231,7 @@ def build_status_runtime_summaries(
     include_goal_subagent_configuration: bool = False,
     events_for_goal: EventsForGoal | None = None,
     global_readiness: dict[str, object] | None = None,
+    legacy_observations: Mapping[Path, ReadinessObservation] | None = None,
 ) -> dict[str, object]:
     return _build_status_runtime_summaries_read_model(
         history=history,
@@ -1242,6 +1247,7 @@ def build_status_runtime_summaries(
         events_for_goal=events_for_goal,
         context=build_status_runtime_summary_context(),
         global_readiness=global_readiness,
+        legacy_observations=legacy_observations,
     )
 
 

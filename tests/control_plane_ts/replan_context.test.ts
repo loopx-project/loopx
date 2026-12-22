@@ -990,3 +990,31 @@ test("a larger scan with the same findings preserves review identity, including 
   const changed = project(todos.map(row => row === hidden ? {...row, resume_when: "todo_done:todo_other_missing"} : row));
   assert.notEqual(initial.context_id, changed.context_id);
 });
+
+test("cadence continuation requires attributable subsequent delivery beyond the display window", () => {
+  const decision = reviewed(1);
+  const previous = followthrough(projectReplanContext({...strideRequest, rows: [decision]})).previous_decision;
+  const ref = (row: JsonObject) => evidenceRows(projectReplanContext({...strideRequest, rows: [row]}))[0].evidence_ref;
+  const replay = (row: JsonObject, citation = ref(row)) => projectReplanContext({...strideRequest,
+    operation: "review_evidence", continuation_todo_id: "todo-a", previous_decision_ref: previous.evidence_ref,
+    evidence_refs: ["artifact:inputs", citation], rows: [decision, row, ...Array.from({length: 30}, (_, i) => subsequent(i + 3))]});
+  const outcome = {delivery_outcome: "outcome_progress"};
+  const work = {...subsequent(2), ...outcome};
+  const ordinary = {...work, progress_observation: null, delivery_outcome: "primary_goal_outcome"};
+  for (const item of [work, ordinary]) {
+    assert.deepEqual(replay(item), {previous_decision_ref: previous.evidence_ref, continuation_todo_id: "todo-a",
+      evidence_ref: ref(item)});
+  }
+  for (const item of [
+    {...work, delivery_outcome: "outcome_gap"}, {...work, delivery_outcome: "surface_only"},
+    {...work, progress_observation: progress}, {...work, progress_observation: {...progress, result_class: "blocked"}},
+    {...subsequent(0), ...outcome}, {...subsequent(2, "todo-b"), ...outcome},
+    {...ordinary, classification: "quota_slot_spent"},
+    {...ordinary, _source_facts: {...work._source_facts, settlement_identity: null}},
+  ]) assert.equal(replay(item).evidence_ref, null);
+  const conflict = {...work, _source_facts: {...work._source_facts, turn_instance_id: "other"}};
+  assert.equal(replay(conflict, ref(work)).evidence_ref, null);
+  const alias = String(ref(ordinary));
+  assert.equal(replay({...work, progress_observation: {...progress, result_class: "advanced", evidence_ids: [alias]}},
+    alias).evidence_ref, null);
+});

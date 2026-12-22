@@ -1655,11 +1655,14 @@ class ChatSessionLifecycleMixin:
                         and model_allocation.get("configured_model")):
                     expected_model = (agent_config or {}).get("model") or model_allocation["model"]
                 expected_effort = session.get("requested_agent_reasoning_effort") if verify_selection else None
+                # Check the ID returned by the handshake. Recovery and relocation
+                # can explicitly start a fresh thread above.
+                if (native_resume and (resume_unrestricted_oar or refresh_oar_model)
+                        and not recovered_empty_oar_resume and not oar_worktree_rotated
+                        and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
+                    raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
+                                              error_code="unsupported_configuration", gate=None)
                 if refresh_oar_model:
-                    if (native_resume and not recovered_empty_oar_resume
-                            and (not isinstance(adapter, OarChatAdapter) or adapter.confirmed_native_id != native_resume)):
-                        raise CodexChatAgentError("The Agent did not confirm the original thread; no message was sent.",
-                                                  error_code="unsupported_configuration", gate=None)
                     expected_model = (agent_config or {}).get("model")
                     expected_effort = (agent_config or {}).get("reasoning_effort")
                 observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
