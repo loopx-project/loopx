@@ -22,7 +22,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {capturedOutcomeSelection, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedOutcomeSelection, compactOutcomeSummary, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -856,6 +856,30 @@ function inlineReadSections(request: JsonObject, required: JsonObject, exactBody
   return contextReadSectionDigests(request, paths, exactBody);
 }
 
+// Automatic pre-binding can only return one allowed Todo ID. Open discovery,
+// bound work and replanning still need the ordinary planning horizon.
+function automaticChoiceAgent(payload: JsonObject, choiceIds: unknown[]): string | null {
+  return known(payload, ["ok", "goal_id", "planning_horizon", "action_portfolio", "latest_run_recommended_action",
+    "active_state_next_action", "agent_id", "turn_instance_id", "candidate_discovery_command", "automatic_todo_ids",
+    "incoming_delegations"]) && isGoalOutcomeIdentifier(payload.agent_id)
+    && choiceIds === payload.automatic_todo_ids && choiceIds.length > 0
+    && choiceIds.every(id => typeof id === "string" && id.trim() === id && id.length > 0)
+    ? payload.agent_id : null;
+}
+
+function peerHistory(row: JsonObject, agent: string): boolean {
+  if (!isGoalOutcomeIdentifier(row.id) || !isGoalOutcomeIdentifier(row.owner_agent_id)
+      || row.owner_agent_id === agent || row.declaration_owner_agent_id === agent || row.owner_registration_missing
+      || !Array.isArray(row.todo_ids) || !Array.isArray(row.work)) return false;
+  const links = new Set(row.todo_ids);
+  return links.size === row.todo_ids.length && row.work.length === links.size && row.work.every(value => {
+    const work = jsonObject(value);
+    return work && known(work, ["todo_id", "status", "wait_evidence_digest"])
+      && typeof work.status === "string" && links.delete(work.todo_id)
+      && (work.wait_evidence_digest === undefined || typeof work.wait_evidence_digest === "string");
+  });
+}
+
 /** Return paths instead of round-tripping the caller's JSON numeric values
  * through JS. The IO adapter performs only these typed-owner-selected edits. */
 export function progressiveContextPlan(request: JsonObject,
@@ -890,6 +914,7 @@ export function progressiveContextPlan(request: JsonObject,
     ? Array.isArray(payload.automatic_todo_ids) ? payload.automatic_todo_ids
       : Array.isArray(suggestions) ? suggestions.map(row => jsonObject(row)?.todo_id) : []
     : [];
+  const choiceAgent = automaticChoiceAgent(payload, choiceIds);
   const relevantTodoIds = new Set<string>(
     [selectedTodo?.todo_id, selectedTodo?.unblocks_todo_id,
       ...choiceIds,
@@ -981,6 +1006,23 @@ export function progressiveContextPlan(request: JsonObject,
       && (carrier[0] !== "interaction_contract" || suggestedIds !== undefined)
       && declaration.outcomes.length > SCOPED_OUTCOME_THRESHOLD
       && declaration.projection_mode !== SCOPED_OUTCOME_PROJECTION_MODE;
+    const peers = new Map<string, unknown>();
+    const duplicates = new Set<string>();
+    if (choiceAgent) {
+      const seen = new Set<string>();
+      for (const value of declaration.outcomes) {
+        const id = jsonObject(value)?.id;
+        if (typeof id === "string") {
+          if (seen.has(id)) duplicates.add(id);
+          seen.add(id);
+        }
+      }
+    }
+    const indexChoiceDetail = (path: Path, summary: JsonObject) => {
+      deferred.push({path, ...(!peers.size ? {read_instruction:
+        "Read indexed peer outcomes and gaps via supporting_material_pointer before a choice depends on them. "} : {})});
+      instructions.push({path, value: {...summary, supporting_material_pointer: pointer(path)}});
+    };
     declaration.outcomes.forEach((value, i) => {
       const row = jsonObject(value);
       if (!row || !known(row, ["id", "owner_agent_id", "declaration_owner_agent_id", "owner_registration_missing",
@@ -1016,18 +1058,40 @@ export function progressiveContextPlan(request: JsonObject,
         || row.todo_ids.some(id => typeof id !== "string" || !id.trim() || relevantTodoIds.has(id))
         || suggestedIds?.has(row.id) === true
         || gapOutcomeIds.has(row.id);
-      if (deferLargeHistoricalOutcomes && !isActiveOutcome) {
-        if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
+      const historical = deferLargeHistoricalOutcomes && !isActiveOutcome;
+      if (historical && choiceAgent && carrier[0] === "planning_horizon"
+          && !duplicates.has(row.id) && peerHistory(row, choiceAgent)) {
+        indexChoiceDetail(parent, compactOutcomeSummary(row));
+        peers.set(row.id, row.owner_agent_id);
+        return;
+      }
+      if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
+      if (historical) {
         if (row.requirements.length) {
           deferred.push({path: [...parent, "requirements"], parent, index_key});
           deferredHistoricalRequirements = true;
         }
         return;
       }
-      if (row.sources.length) deferred.push({path: [...parent, "sources"], parent, index_key});
       for (const j of reviews) for (const field of ["note", "evidence_refs"])
         deferred.push({path: [...parent, "requirements", j, "agent_review", field], parent, index_key});
     });
+    if (peers.size && Array.isArray(declaration.acceptance_gaps)) {
+      declaration.acceptance_gaps.forEach((value, i) => {
+        const gap = jsonObject(value);
+        if (!gap || gap.kind !== "goal_outcome_uncovered" || gap.source !== "goal_acceptance_contract"
+            || !isGoalOutcomeIdentifier(gap.outcome_id) || !isGoalOutcomeIdentifier(gap.agent_id)
+            || peers.get(gap.outcome_id) !== gap.agent_id
+            || !Array.isArray(gap.requirement_ids) || !gap.requirement_ids.every(id => typeof id === "string")
+            || ![gap.frontier_revision, gap.replan_trigger_summary, gap.acceptance_summary,
+              gap.resolution_hint].every(value => typeof value === "string")
+            || !Array.isArray(gap.vision_todo_ids) || gap.vision_todo_ids.length
+            || !known(gap, ["kind", "source", "agent_id", "outcome_id", "requirement_ids", "frontier_revision",
+              "replan_trigger_summary", "acceptance_summary", "vision_todo_ids", "resolution_hint"])) return;
+        indexChoiceDetail([...path, "acceptance_gaps", i],
+          {kind: gap.kind, agent_id: gap.agent_id, outcome_id: gap.outcome_id, summary_only: true});
+      });
+    }
   }
   const progressiveOutcomeGuidance = deferredHistoricalRequirements
     ? PROGRESSIVE_OUTCOME_READ_GUIDANCE.replace(
