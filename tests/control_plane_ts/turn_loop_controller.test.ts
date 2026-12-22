@@ -457,7 +457,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.deepEqual((res.value as JsonObject).followups, [{}]);
   }
 
-  const choiceDecision = signDecision({
+  const choiceSource = {
     ok: true,
     goal_id: identity.goal_id,
     agent_id: identity.agent_id,
@@ -486,7 +486,8 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     automation_cadence_readback: {goal_id: identity.goal_id, agent_id: identity.agent_id,
       min_interval_minutes: 3, configuration_revision: 1, automation_id: null,
       eligibility: {state: "eligible", reason: "owner_minimum_interval", eligible_now: true, next_eligible_at_ms: null}},
-  });
+  };
+  const choiceDecision = signDecision(choiceSource);
   const choiceReceipt = {
     schema_version: "loopx_turn_receipt_validation_v0",
     ok: true,
@@ -654,6 +655,28 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...closed, receipt}, repair), [held]);
   assert.deepEqual(checkWait(closed, {...repair, replayed: true}), [{}]);
   assert.deepEqual(checkWait(closed, {...repair, agent_selection: {...gap.agent_selection, todo_id: "other"}}), [{}]);
+  // Steering may replace one default poll, never the configured minimum or the journal.
+  const early = {...observed, poll_interval_ms: 60000, observed_at_ms: Date.parse(stop) + 1};
+  const steered = {...early, delivered_live_steer: true};
+  assert.deepEqual(checkWait(steered, direct), [{...held, next_eligible_at_ms: due}]);
+  const noFloor = signDecision({...choiceSource, automation_cadence_readback: {
+    ...choiceSource.automation_cadence_readback, min_interval_minutes: 0, configuration_revision: 0,
+    eligibility: {state: "unconfigured", reason: "unconfigured", eligible_now: null, next_eligible_at_ms: null},
+  }});
+  const outcomes = (controllerRequest({operation: "scheduled_followup", decision: noFloor, actor: identity,
+    checks: [
+      {execution: direct, stop_observation: early},
+      {execution: direct, stop_observation: steered},
+      {execution: waiting, stop_observation: steered},
+      {execution: direct, stop_observation: {...steered, automatic: false}},
+      {execution: direct, stop_observation: {...steered, inspection: null}},
+      {execution: {...direct, replayed: true}, stop_observation: steered},
+      {execution: {...direct, quota_slot_spend_count: 1}, stop_observation: steered},
+      {execution: bound, stop_observation: {...steered, receipt: noDebit, inspection: window.inspection}},
+    ]}).value as JsonObject).followups;
+  assert.deepEqual(outcomes, [{...held, next_eligible_at_ms: Date.parse(stop) + 60000},
+    {resume_todo_id: identity.todo_id}, {resume_todo_id: identity.todo_id}, {}, {}, {}, {},
+    {...held, next_eligible_at_ms: Date.parse(stop) + 60000}]);
   assert.deepEqual(checkWait(observed, direct), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait(observed), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait({...observed, observed_at_ms: due - 1}, direct), [{...held, next_eligible_at_ms: due}]);

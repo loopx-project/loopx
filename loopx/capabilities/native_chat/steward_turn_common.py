@@ -686,6 +686,15 @@ def is_zero_effect_replan_selection_deferral(result: Mapping[str, object]) -> bo
     )
 
 
+def delivered_live_steer(store: object, session_id: str, turn_id: str) -> bool:
+    """Use only confirmed ingress for this exact Chat Turn."""
+    check = getattr(store, "has_delivered_live_steer", None)
+    try:
+        return callable(check) and check(session_id, turn_id) is True
+    except (OSError, ValueError):
+        return False
+
+
 def monitor_controller_for(controller: StewardControllerProtocol) -> _MonitorControllerProtocol:
     """Adapt the outer Chat controller protocol to the monitor controller boundary."""
     return cast("_MonitorControllerProtocol", controller)
