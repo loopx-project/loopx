@@ -750,3 +750,29 @@ test("legacy managed progress hints cannot shorten Quota replan cadence", async 
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test("tolerant and strict settlement modes agree on multi-window single-Todo streak counts", async () => {
+  const root = await createSettledTurnFixture(["t-1", "t-2", "t-3", "t-4"]);
+  try {
+    const runs = [
+      makeRunRow("t-4", 5),
+      makeRunRow("t-3", 4),
+      makeRunRow("ack-1", 3, { ack: true }),
+      makeRunRow("t-2", 2),
+      makeRunRow("t-1", 1),
+    ];
+    for (const tolerate of [true, false]) {
+      const res = await projectSettledReplanHistory(
+        makeRequest(root, runs, { operation: "periodic", periodicThreshold: 2, tolerate }),
+      );
+      const trigger = requireJsonObject(res.trigger, "trigger");
+      assert.equal(trigger.kind, "periodic_review_due");
+      assert.equal(trigger.single_todo_id, TODO_ID);
+      assert.equal(trigger.run_count, 2);
+      assert.equal(trigger.single_todo_consecutive_turns, 4);
+      assert.equal(trigger.single_todo_review_windows, 2);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});

@@ -18,6 +18,7 @@ import { isSideEffectFreeTurnArchivalRecord } from "../quota/side_effect_free_tu
 import {
   finishReplanHistory,
   periodicCandidateTurns,
+  periodicStreakCandidateTurns,
   prepareReplanHistory,
   projectReplanHistory,
 } from "./replan_history.ts";
@@ -139,7 +140,9 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
       tolerate,
     );
     const qualified = new Map<string, string | null>();
-    for (const candidate of admittedCandidates) {
+    const checked = new Set<string>();
+    const qualifyCandidate = (candidate: SettlementCandidate): { settled: boolean; todoId: string | null } => {
+      checked.add(candidate.key);
       const settlement = readQuotaSettlementForAdmittedOwnerFromSnapshot({
         schema_version: QUOTA_SETTLEMENT_READBACK_REQUEST_SCHEMA,
         runtime_root: runtimeRoot, goal_id: goalId, agent_id: candidate.agent,
@@ -158,13 +161,58 @@ export async function projectSettledReplanHistory(value: unknown): Promise<JsonO
           settlement.replay_phase === "settled" && writebackRun !== null &&
           settlement.monitor_phase !== "settled" && !isSideEffectFreeArchival) {
         const identity = jsonObject(jsonObject(jsonObject(settlement.identity)?.result)?.value);
-        qualified.set(candidate.key, typeof identity?.todo_id === "string" && identity.todo_id === writebackRun.todo_id
-          ? identity.todo_id : null);
-        if (tolerate && qualified.size >= prepared.request.periodic) {
-          break;
+        const todoId = typeof identity?.todo_id === "string" && identity.todo_id === writebackRun.todo_id
+          ? identity.todo_id : null;
+        qualified.set(candidate.key, todoId);
+        return { settled: true, todoId };
+      }
+      return { settled: false, todoId: null };
+    };
+    for (const candidate of admittedCandidates) {
+      qualifyCandidate(candidate);
+      if (tolerate && qualified.size >= prepared.request.periodic) {
+        break;
+      }
+    }
+    const initial = finishReplanHistory(prepared, qualified);
+    const initialTrigger = jsonObject(initial.trigger);
+    if (
+      tolerate &&
+      initialTrigger?.kind === "periodic_review_due" &&
+      typeof initialTrigger.single_todo_id === "string"
+    ) {
+      const streakLane = agentId ?? (typeof initialTrigger.agent_id === "string" ? initialTrigger.agent_id : null);
+      if (streakLane) {
+        const streakCandidates = periodicStreakCandidateTurns(prepared, streakLane, checked);
+        if (streakCandidates.length > 0) {
+          const streakTurnIds = new Set(streakCandidates.map(item => item.turn));
+          const streakReceiptKeys = new Set<string>();
+          for (const event of events) {
+            if (event.event_kind !== "quota_should_run" || event.goal_id !== goalId) continue;
+            if (event.agent_id !== streakLane || typeof event.run_id !== "string") continue;
+            if (!streakTurnIds.has(event.run_id)) continue;
+            if (!quotaOwnerOwnsProjection(owner, event.goal_ref)) continue;
+            streakReceiptKeys.add(JSON.stringify([event.agent_id, event.run_id]));
+          }
+          let qualifiedExtra = false;
+          for (const candidate of streakCandidates) {
+            if (!streakReceiptKeys.has(candidate.key)) continue;
+            let result: { settled: boolean; todoId: string | null };
+            try {
+              result = qualifyCandidate(candidate);
+            } catch {
+              // Tolerant mode fails closed on malformed pre-ACK history instead
+              // of rejecting the healthy post-ACK periodic review.
+              break;
+            }
+            if (!result.settled) continue;
+            qualifiedExtra = true;
+            if (result.todoId !== initialTrigger.single_todo_id) break;
+          }
+          if (qualifiedExtra) return finishReplanHistory(prepared, qualified);
         }
       }
     }
-    return finishReplanHistory(prepared, qualified);
+    return initial;
   });
 }

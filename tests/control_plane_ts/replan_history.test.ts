@@ -502,3 +502,58 @@ test("snapshot rejects changed, missing, malformed and unsafe references", async
     await assert.rejects(projectReplanHistorySnapshot(ref), /replan history schema/);
   });
 });
+
+test("multi-window single-Todo streak counts across ACKs and fails closed on other Todos or unattributed work", () => {
+  const key = (n: number) => JSON.stringify(["worker-a", `turn-${n}`]);
+  const runs = [
+    run(6),
+    run(5),
+    run(99, { classification: "quota_monitor_poll", monitor: { mode: "due_monitor_observed_without_material_transition", material_change: false } }),
+    run(98, { agent_id: "peer", todo_id: "todo_peer" }),
+    run(97, { accepted_ack: true, classification: "replan_ack" }),
+    run(4),
+    run(3),
+    run(2, { accepted_ack: true }),
+    run(1),
+    run(0),
+  ];
+  const qualified = new Map<string, string | null>([
+    [key(6), "todo_long"],
+    [key(5), "todo_long"],
+    [key(4), "todo_long"],
+    [key(3), "todo_long"],
+    [key(2), "todo_long"],
+    [key(1), "todo_long"],
+    [key(0), "todo_other"],
+  ]);
+  const res = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    qualified,
+  ).trigger as JsonObject;
+  assert.equal(res.kind, "periodic_review_due");
+  assert.equal(res.single_todo_id, "todo_long");
+  assert.equal(res.run_count, 2);
+  assert.equal(res.single_todo_consecutive_turns, 6);
+  assert.equal(res.single_todo_review_windows, 3);
+  assert.match(String(res.text), /6 consecutive settled Turns across 3 review windows/);
+
+  // Intervening work on another Todo immediately before the ACK breaks the multi-window streak.
+  const broken = new Map(qualified).set(key(4), "todo_sibling");
+  const singleWindow = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    broken,
+  ).trigger as JsonObject;
+  assert.equal(singleWindow.single_todo_id, "todo_long");
+  assert.equal(singleWindow.single_todo_consecutive_turns, undefined);
+  assert.equal(singleWindow.single_todo_review_windows, undefined);
+
+  // Unattributed settled work fails closed instead of bridging two windows.
+  const unattributed = new Map(qualified).set(key(4), null);
+  const capped = projectReplanHistory(
+    request(runs, { operation: "periodic", periodic_threshold: 2 }),
+    unattributed,
+  ).trigger as JsonObject;
+  assert.equal(capped.single_todo_id, "todo_long");
+  assert.equal(capped.single_todo_consecutive_turns, undefined);
+  assert.equal(capped.single_todo_review_windows, undefined);
+});
