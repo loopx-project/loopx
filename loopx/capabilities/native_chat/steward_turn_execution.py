@@ -716,8 +716,10 @@ def execute_steward_turn(
                 preferences = {}
             progressive = preferences.get("mode") == "on"
             compare = preferences.get("delta_delivery") == "auto"
+        from ...cli_commands.context_machine import OpeningRetention
+
+        retention = OpeningRetention()
         if file_session:
-            from ...cli_commands.context_delivery_session_retention import maybe_prune_for_capture_location
             from ...control_plane.turn_driver.session_context import (
                 managed_session_inbox_delivery, managed_session_model_delivery,
             )
@@ -728,7 +730,7 @@ def execute_steward_turn(
                 identity=as_mapping(authority["_work_identity"]), policy=delivery_policy,
                 capture_id=str(native_request["turn_key"]),
                 epoch=adapter.context_generation, goal_instance_id=actor.get("goal_instance_id"),
-                prune_root=maybe_prune_for_capture_location,
+                retain_capture=retention.retain,
             )
             if compare:
                 deliver_model_input = managed_session_model_delivery(**delivery_scope)
@@ -765,7 +767,7 @@ def execute_steward_turn(
                                              runtime_root=runtime_root, workspace=Path(str(admitted["workspace_path"])),
                                              bulk_context_reader=local_session and isinstance(adapter, CodexAppServerAdapter) and
                                                  getattr(adapter.session, "bulk_context_reader", False) is True,
-                                             prepare_context=prepare_inbox, receiver=receiver,
+                                             prepare_context=prepare_inbox, receiver=receiver, capture=retention.capture,
                                              work_turn_key=(native_request.get("turn_key")
                                                  if managed_todo_execution and not observation_only else None))
             except (OSError, RuntimeError, ValueError):
@@ -776,6 +778,7 @@ def execute_steward_turn(
                 }))
                 stop_answers[(stopped["turn_key"], "wait")] = (note, False)
                 return stopped
+        retention.submit()
         from ...cli_commands.lark_inbox import capture_material_review_work_lane
         from ...control_plane.turn_driver.command_validation import MATERIAL_REVIEW_WORK_LANE_REMINDER
 

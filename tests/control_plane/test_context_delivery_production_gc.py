@@ -507,6 +507,40 @@ def test_capture_context_recovery_triggers_opportunistic_prune(
     assert kept.is_dir()
 
 
+def test_opening_retention_keeps_new_captures_and_their_sources(tmp_path, monkeypatch):
+    from threading import Event
+    from loopx.cli_commands import context_delivery_session_retention as retention
+    from loopx.cli_commands.context_machine import OpeningRetention
+
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_KEEP_RECENT", "0")
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY_MIN_AGE_SECONDS", "0")
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    old = time.time() - 200_000
+    unused, prompt, source = [
+        _make_small_settled_capture(root, f"recovery-{key}-01", mtime=old)
+        for key in ("unused", "prompt", "source")
+    ]
+    done = Event()
+    sweep = retention.maybe_prune_for_capture_location
+
+    def observed(*args, **kwargs):
+        sweep(*args, **kwargs)
+        done.set()
+
+    monkeypatch.setattr(retention, "maybe_prune_for_capture_location", observed)
+    opening = OpeningRetention()
+    opening.retain(prompt)
+    value = {"ok": True, "path": str(source / "required-context.json")}
+    offered = opening.capture(value, runtime_root=tmp_path)
+    assert unused.exists()
+    opening.submit()
+    assert done.wait(10)
+    assert not unused.exists()
+    assert prompt.exists() and source.exists()
+    assert json.loads(Path(offered["path"]).read_bytes()) == value
+
+
 def test_session_level_hol_starvation_cured_via_witness_cache(tmp_path: Path) -> None:
     """Session-scoped `.retention-protected.json` entries prevent unsettled session children from starving later sessions."""
     runtime_root = tmp_path / "runtime"

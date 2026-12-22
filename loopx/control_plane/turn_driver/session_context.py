@@ -63,7 +63,7 @@ def _identified_session(identity: Mapping[str, Any], session_id: str, native_ses
 def managed_session_inbox_delivery(
     view: dict[str, Any], output_bytes: int, *, root: Path, host: str, native_session: str, session_id: str,
     identity: Mapping[str, Any], policy: Mapping[str, Any], capture_id: str, epoch: str,
-    goal_instance_id: str | None, prune_root: Callable[[Path], None] | None = None,
+    goal_instance_id: str | None, retain_capture: Callable[[Path], None] | None = None,
     progressive_enabled: bool = True, delta_enabled: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Any] | None] | None:
     """Offer an exact Inbox comparison and its current recovery from a single host read."""
@@ -89,18 +89,20 @@ def managed_session_inbox_delivery(
 
             root.mkdir(mode=0o700, parents=True, exist_ok=True)
             require_private_path(root, directory=True)
-            if prune_root is not None:
-                prune_root(root)
+            offer = Path(mkdtemp(prefix="context-", dir=root))
             _, reference, _ = capture_progressive_context(
-                view, directory=Path(mkdtemp(prefix="context-", dir=root)), surface="managed_inbox",
+                view, directory=offer, surface="managed_inbox",
                 scope={key: identity[key] for key in ("goal_id", "agent_id")},
                 max_page_output_bytes=output_bytes)
+            if retain_capture is not None:
+                retain_capture(offer)
             return reference, None
-        prepared, _ = prepare_session_file_context(view, root=root, host=host,
+        prepared, offer = prepare_session_file_context(view, root=root, host=host,
             native_session=native_session, session_scope=scope, identity=identity, surface="managed_inbox",
             capture_id=capture_id, continuity_generation=generation, max_page_output_bytes=output_bytes,
-            progressive_enabled=progressive_enabled,
-            prune_root=prune_root)
+            progressive_enabled=progressive_enabled)
+        if retain_capture is not None:
+            retain_capture(offer)
         if not prepared.published_natively:
             return None
         delivery = prepared.delivery
@@ -205,7 +207,7 @@ def _matches_cursor_owner(packet: Mapping[str, Any], detail: Mapping[str, Any],
 def managed_session_model_delivery(
     *, root: Path, host: str, native_session: str, session_id: str, identity: Mapping[str, Any],
     policy: Mapping[str, Any], capture_id: str, epoch: str,
-    prune_root: Callable[[Path], None] | None = None, goal_instance_id: str | None = None,
+    retain_capture: Callable[[Path], None] | None = None, goal_instance_id: str | None = None,
 ) -> Callable[[str, Mapping[str, Any], str], str]:
     """Render warm Turns from quota's exact saved-file delta, with current controls inline."""
     from ..quota.error_codes import QuotaDecisionTransportError
@@ -230,11 +232,12 @@ def managed_session_model_delivery(
             json.dumps([epoch, policy, instructions, goal_instance_id], sort_keys=True).encode()
         ).hexdigest()
         try:
-            prepared, _ = prepare_session_file_context(
+            prepared, offer = prepare_session_file_context(
                 {"instructions": instructions, "request": dict(packet)}, root=root, host=host,
                 session_scope=scope, native_session=native_session, identity=identity,
-                surface="managed_model_input", capture_id=capture_id, continuity_generation=generation,
-                prune_root=prune_root)
+                surface="managed_model_input", capture_id=capture_id, continuity_generation=generation)
+            if retain_capture is not None:
+                retain_capture(offer)
             delta = prepared.delivery
             if delta.get("mode") != "delta" or delta.get("continuity_basis") != "captured_file":
                 return _managed_opening(prepared, instructions, packet, full)
