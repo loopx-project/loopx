@@ -31,7 +31,7 @@ import { ENVELOPED_SHA256_PATTERN } from "../content_digest.ts";
 import {
   omitUnboundExploreResultWriteback, referenceExploreResultDelivery,
 } from "../capabilities/explore_context_delivery.ts";
-import { compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
+import { compactRunnableCandidates, compactTodoContextSource, prepareContextDelivery, restoreContextDelivery } from "./context_delivery.ts";
 import { updateNativeContextLifecycle } from "./native_context_lifecycle.ts";
 import {
   buildSemanticUnitFoldSwap,
@@ -999,9 +999,9 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
     if (compactedSelected) thin.selected_todo = compactedSelected;
   }
 
+  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
   // 1. Offload heavy work_context.sources (keeping metadata + per-source index/digests).
   // Replan turns retain work_context.sources inline so Explore guidance & material readers remain directly readable.
-  const isReplanTurn = decision.replan_action_packet != null || decision.autonomous_replan_obligation != null;
   const precision = decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
     ? replanReadPrecision(decision, request.source_number_tokens) : undefined;
   const replanIndex = isReplanTurn && stagedHostReplanIndex(decision, view, request, precision);
@@ -1029,6 +1029,21 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   const agent = jsonObject(interaction?.agent_channel);
   const work = jsonObject(agent?.work_context);
   const origWork = jsonObject(jsonObject(jsonObject(decision.interaction_contract)?.agent_channel)?.work_context);
+  const selectedId = selectedWorkTodoId(decision);
+  const gate = jsonObject(thin.capability_gate);
+  if (!isReplanTurn && decision.effective_action === EffectiveAction.NORMAL_RUN && decision.normal_delivery_allowed === true
+      && agent?.must_attempt === true && agent.delivery_allowed === true && work?.complete === true
+      && selectedId && selectedId === selectedTodoRow?.todo_id
+      && gate && !Object.hasOwn(gate, "runnable_candidate_prose_pointer")
+      && isDeepStrictEqual(gate, decision.capability_gate)) {
+    const compact = compactRunnableCandidates(gate, selectedId);
+    if (compact && jsonByteLength(gate.runnable_candidates) - jsonByteLength(compact) > THIN_INLINE_SECTION_CAP_BYTES) {
+      const pointer = "/capability_gate/runnable_candidates";
+      recordOffload(pointer, gate.runnable_candidates);
+      thin.capability_gate = {...gate, runnable_candidates: compact, runnable_candidate_prose_pointer: pointer};
+    }
+  }
+
   if (interaction && agent && work) {
     const compactWork: JsonObject = {...work};
     if (!isReplanTurn && Array.isArray(origWork?.sources) && origWork.sources.length > 0
@@ -1080,7 +1095,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
   // 2. Compact agent_todo_summary and user_todo_summary to actionable scalar counts.
   const origAgentSummary = jsonObject(decision.agent_todo_summary);
   if (origAgentSummary && Object.hasOwn(thin, "agent_todo_summary")) {
-    recordOffload("/agent_todo_summary", origAgentSummary);
+    const pointer = "/agent_todo_summary";
+    recordOffload(pointer, origAgentSummary);
+    // Keep the Quota signal discoverable without copying peer records into
+    // every prompt. A display sample may be shorter than the full count.
+    const watchCount = jsonObject(origAgentSummary.stale_peer_watches)?.count;
     const deferred = jsonObject(origAgentSummary.deferred_work_counts);
     const executableCount = typeof origAgentSummary.executable_count === "number"
       ? origAgentSummary.executable_count
@@ -1092,8 +1111,11 @@ function projectThinCapturedModelContext(decision: JsonObject, view: JsonObject,
       ...pickTyped(origAgentSummary, {schema_version: "string", open_count: "number", done_count: "number", total_count: "number"}),
       executable_count: executableCount,
       blocked_count: blockedCount,
+      ...(typeof watchCount === "number" && Number.isSafeInteger(watchCount) && watchCount > 0
+        ? {stale_peer_watches: {count: watchCount, diagnostic_only: true, pointer: `${pointer}/stale_peer_watches`}}
+        : {}),
       offloaded: true,
-      pointer: "/agent_todo_summary",
+      pointer,
     };
   }
   const origUserSummary = jsonObject(decision.user_todo_summary);

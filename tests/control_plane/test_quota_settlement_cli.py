@@ -46,7 +46,7 @@ from tests.control_plane.canonical_authority_fixture import (
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 
 _ORIGINAL_SUBPROCESS_RUN = subprocess.run
-_INPROCESS_CLI_ENABLED = False
+_INPROCESS_CLI_ENABLED = True
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 GOAL_ID = "settlement-cli-fixture"
@@ -83,6 +83,8 @@ def _module_sqlite_runtime(tmp_path_factory):
 
 def _can_run_cli_inprocess(argv: list[str]) -> bool:
     if not _INPROCESS_CLI_ENABLED:
+        return False
+    if "PYTEST_CURRENT_TEST" not in os.environ:
         return False
     if threading.current_thread() is not threading.main_thread():
         return False
@@ -3348,6 +3350,7 @@ def test_unbound_visible_goal_spend_returns_typed_mismatch_without_receipt(
     assert bound_interaction["agent_channel"]["delivery_allowed"] is True
     assert "turn_binding_required" not in bound_interaction["cli_channel"]
     plan = bound_interaction["cli_channel"]["settlement_plan"]
+    assert "If no check is declared" in plan["ordered_steps"][0]["precondition"]
     assert plan["identity"]["todo_id"] == TODO_ID
     assert plan["identity"]["agent_id"] == AGENT_ID
     if profile != "codex_app_ssh_goal":

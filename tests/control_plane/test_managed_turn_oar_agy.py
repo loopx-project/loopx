@@ -969,12 +969,14 @@ def test_managed_images_require_a_local_member_and_a_capable_live_session(tmp_pa
     adapter.close_session()
 
 
+@pytest.mark.parametrize("declared", [True, False])
 @pytest.mark.parametrize("provider,endpoint,runtime_id", [
     ("file", "agy-cli", "antigravity"), ("sqlite", "agy-cli", "antigravity"),
     ("sqlite", "pi", "pi"), ("sqlite", "opencode", "opencode"),
 ])
 def test_managed_session_turn_executes_and_commits_on_oar(
     steward, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, endpoint: str, runtime_id: str,
+    declared: bool,
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
@@ -1004,6 +1006,8 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         "work_evidence": ["managed-source.txt contains ready"],
         "validation_evidence": ["Independent validator checked managed-source.txt"],
     }
+    if not declared:
+        candidate.pop("validation_evidence")
     observation_result = {
         "result_kind": "wait", "classification": "observation",
         "summary": "Observed the source.", "next_action": "Validate it.",
@@ -1106,10 +1110,11 @@ def test_managed_session_turn_executes_and_commits_on_oar(
         runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
         "--text", "Validate readiness source on OAR agy-cli.", "--claimed-by", actor["agent_id"],
         "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery",
-        "--validation-command-json", json.dumps(declaration), "--execute",
+        *(["--validation-command-json", json.dumps(declaration)] if declared else []), "--execute",
     )
     todo_id = added["todo_id"]
-    configure_native_goal_check(runtime, actor, todo_id, observation)
+    if declared:
+        configure_native_goal_check(runtime, actor, todo_id, observation)
 
     service = ManagedSessionTurn(runtime)
     req = service._request(session["session_id"], actor["agent_id"], "oar-op-1", todo_id)
@@ -1138,6 +1143,8 @@ def test_managed_session_turn_executes_and_commits_on_oar(
     assert result["effects"]["host_invoked"] is True
     assert result["effects"]["quota_spent"] is True
     assert result["validation"]["status"] == "passed"
+    if not declared:
+        assert result["validation"]["validator_kind"] == "todo_lifecycle"
     assert len(fake_client.prompts) == prompt_count_before + 2
 
     cold, warm = [str(row["input"]) for row in fake_client.prompts[-2:]]

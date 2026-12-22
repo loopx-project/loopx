@@ -238,7 +238,8 @@ export function turnScopedCliSettlementPlan(params: JsonObject): SettlementPlan 
       "claimed_by alone does not confer a lease. Recover an expired, released or replaced lease through normal ownership recovery. " +
       "This plan cannot acquire or renew execution. " : "";
     validation.precondition = claimHint + "validate the original Todo deliverable; when complete, run ordinary Todo completion " +
-      "with its original declaration and current lease before writeback/spend. Use --evidence for " +
+      "with its original declaration and current lease before writeback/spend. " +
+      "If no check is declared, verify the outcome and close it with evidence. An open Goal or scale target does not expand this Todo. Use --evidence for " +
       "an artifact pointer; --result-file requires approved Goal acceptance criteria bound to this Todo, " +
       "not merely a Todo validator. Link a known successor with --successor-todo-id <existing-id>. No invented successor or --no-follow-up is required. " +
       "Todo done does not settle the Turn. Keep an unfinished Todo open with its original declaration.";

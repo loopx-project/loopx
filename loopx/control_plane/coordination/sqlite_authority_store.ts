@@ -9,6 +9,10 @@ import {
   closeSqliteAuthorityHandles,
   type SqliteAuthorityPooledHandle,
 } from "./sqlite_authority_pool.ts";
+import {
+  matchVerifiedSqliteHead,
+  recordVerifiedSqliteHead,
+} from "./sqlite_authority_head_cache.ts";
 import { dirname, join, resolve } from "node:path";
 import type { DatabaseSync, StatementSync } from "node:sqlite";
 
@@ -1207,8 +1211,25 @@ export class SqliteAuthorityStore implements AuthorityStore {
         (bounds?.first !== "1" || bounds.last !== bounds.count || bounds.last !== row.sequence)) {
       protocol("SQLite authority store is not a contiguous committed lineage");
     }
+    const retained = cachedPrepare(db, `SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence) as
+      | Record<string, unknown>
+      | undefined;
+    if (matchVerifiedSqliteHead(this.path, identity, row.sequence, row.state_digest, row.projection, retained)) {
+      const parent = cursor === 1n ? null : cachedPrepare(db, "SELECT state_digest FROM commits WHERE cursor = ?")
+        .get((cursor - 1n).toString());
+      const parentMatches = cursor === 1n
+        ? retained!.parent_state_digest === null
+        : retained!.parent_state_digest === parent?.state_digest;
+      if (parentMatches && cachedPrepare(db, "SELECT 1 FROM checkpoints WHERE cursor = ?")
+        .get(authorityStateCheckpointCursor(cursor).toString())) {
+        const digest = row.state_digest as string;
+        const projection = JSON.parse(row.projection as string) as JsonObject;
+        return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
+      }
+    }
     const parsedProjection = this.parseJson(row.projection, "SQLite head projection");
-    const projection = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection)
+    const isCanonicalParsed = isAuthorityJsonObject(parsedProjection) && isCanonicalParsedAuthorityJson(parsedProjection);
+    const projection = isCanonicalParsed
       ? parsedProjection
       : canonicalAuthorityObject(parsedProjection, "SQLite head projection");
     const projectionBytes = Buffer.from(JSON.stringify(projection), "utf8");
@@ -1216,7 +1237,6 @@ export class SqliteAuthorityStore implements AuthorityStore {
     if (createHash("sha256").update(projectionBytes).digest("hex") !== digest) {
       protocol("SQLite authority head digest mismatch");
     }
-    const retained = cachedPrepare(db, `SELECT ${COMMIT_COLUMNS} FROM commits WHERE cursor = ?`).get(row.sequence);
     if (!retained) protocol("SQLite authority head has no retained transaction");
     const newest = this.decodeCommitRow(retained as unknown as Record<string, unknown>);
     if (newest.state_digest !== digest) protocol("SQLite authority head state digest is not retained");
@@ -1239,6 +1259,26 @@ export class SqliteAuthorityStore implements AuthorityStore {
     if (!cachedPrepare(db, "SELECT 1 FROM checkpoints WHERE cursor = ?")
       .get(authorityStateCheckpointCursor(cursor).toString())) {
       protocol("SQLite authority checkpoint is missing for the live window");
+    }
+    if (
+      isCanonicalParsed &&
+      typeof row.projection === "string" &&
+      typeof retained.delta === "string" &&
+      typeof retained.events === "string" &&
+      typeof retained.receipts === "string"
+    ) {
+      recordVerifiedSqliteHead(this.path, {
+        identity,
+        sequence: row.sequence,
+        stateDigest: digest,
+        rawProjection: row.projection,
+        operationId: newest.operation_id,
+        commitDigest: newest.commit_digest,
+        parentStateDigest: newest.parent_state_digest,
+        rawDelta: retained.delta,
+        rawEvents: retained.events,
+        rawReceipts: retained.receipts,
+      });
     }
     return {state: {cursor, projection, digest}, provider_revision: `${identity}:${cursor}`, identity};
   }

@@ -1143,6 +1143,10 @@ diaries in this RFC.
    runtime; everything else is a package. Resolve accidental eager imports
    through the registry rather than treating their existence as proof of core
    need. Record exact install/load/activation closures for minimal and standard.
+   Default-off context strategy resolves the same configuration without loading
+   session handoff and settlement execution. Selecting `auto` or requesting a
+   public execution export loads the existing owner. This reduces Core's Python
+   loading closure; it does not retire Python orchestration or qualify full D2.
    Deadline: selected composition before R1/M3; full inventory before M4.
 3. **D3 — Shim lifetime.** Owner: release owner. Options: one minor release
    (recommended) or two. Deadline: M1.

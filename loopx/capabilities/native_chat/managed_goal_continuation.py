@@ -591,15 +591,20 @@ def _next_advancement(
             result = recovered_progress(store, turn, controller=controller)
             if i == len(attempts) - 1:
                 final_recovery = result
-        substituted = result is None
-        if substituted:
-            key = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
-            if choices and controller is not None and first is turn:
-                result = progress_after_failed_choice(
-                    controller, store, actor, choices, key, turn, following, index=index,
-                )
-            elif len(todo_ids) == 1:
-                result = progress_after_failed_start(store, actor, next(iter(todo_ids)), key, first, turn, following)
+        if result is None and controller is not None and not choices and max_turns is None:
+            from .managed_progress import recovered_bound_repair
+            result = recovered_bound_repair(controller, turn)
+        slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
+        substituted = False
+        if choices and controller is not None and first is turn and (
+            result is None or (max_turns is None and result.get("result_kind") == "repair_required")
+        ):
+            later = progress_after_failed_choice(controller, store, actor, choices, slot, turn, following, index=index)
+            if later:
+                result, substituted = later, True
+        elif result is None and len(todo_ids) == 1:
+            result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
+            substituted = True
         if result is None:
             # A missing earlier selection in an already advanced sequence
             # is an admission failure, not the wait of an excluded sibling.
@@ -626,11 +631,11 @@ def _next_advancement(
                     or actual.get("turn_key") in keys
                     or actual.get("settlement_effect_id") in effects):
                 return None
-        if controller is not None and result.get("status") == "stopped" and not substituted:
+        repair = not choices and max_turns is None and result.get("result_kind") == "repair_required"
+        if controller is not None and (result.get("status") == "stopped" or repair) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
-            slot = f"{base}{ADVANCEMENT_PROGRESS_STEP_PREFIX}{slots[i]}" if slots[i] else base
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 observation = task_stop_observation(controller, session, owner, turn, result)
                 if i == len(attempts) - 1:
@@ -647,12 +652,12 @@ def _next_advancement(
     due = False
 
     def observe_stop(receipt: ValidatedTurnReceipt) -> None:
-        # A manual recovery can replace a stop. Only the actual final stop
-        # can describe the current wait or narrow a retained choice.
+        # A manual recovery can replace a wait. A resolved repair may
+        # close the window through its original journal instead.
         nonlocal due
-        if receipt.status == "stopped":
+        if receipt.status == "stopped" or receipt.result_kind == "repair_required":
             last = executions[-1]
-            if last is not _completed_native_execution(attempts[-1][1]):
+            if receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
             deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
@@ -660,7 +665,9 @@ def _next_advancement(
                     wake_decision, [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
                 if followup and followup[0].get("resume_todo_id") == final_todo:
-                    if renewed is not None:
+                    # A bound repair restores eligibility. It must not jump
+                    # ahead of a choice the agent already made.
+                    if renewed is not None and receipt.status == "stopped":
                         renewed.add(final_todo)
                     due = True
                     return
@@ -759,6 +766,17 @@ def continuation_status(controller: Any, row: Mapping[str, Any]) -> dict[str, An
     return {**result, "independent_worktree": bool(row.get("managed_worktree"))}
 
 
+def _unbound_advancement_choice(guard: Mapping[str, Any]) -> bool:
+    portfolio = guard.get("action_portfolio")
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+    return (
+        not guard.get("selected_todo")
+        and action_portfolio_requires_explicit_selection(guard)
+        and isinstance(policy, Mapping)
+        and policy.get("recommendation_role") == "none"
+    )
+
+
 def _alternative_workspace_repair(
     service: Any, actor: Mapping[str, Any], session: Mapping[str, Any], guard: dict[str, Any],
     routes: Sequence[str],
@@ -768,8 +786,12 @@ def _alternative_workspace_repair(
 
     peers = (guard.get("agent_identity") or {}).get("registered_agents")
     selected = guard.get("selected_todo") or {}
+    unbound_choice = _unbound_advancement_choice(guard)
     if (session.get("managed_worktree") or not isinstance(peers, list) or len(peers) < 2
-            or selected.get("task_class") != "advancement_task" or selected.get("claimed_by") != actor["agent_id"]):
+            or (not unbound_choice and (
+                selected.get("task_class") != "advancement_task"
+                or selected.get("claimed_by") != actor["agent_id"]
+            ))):
         return None
     rows = native_agent_todos(service.controller, actor)
     for candidate in _candidates(rows, actor["agent_id"], guard).values():
@@ -928,7 +950,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return None
     selected = guard.get("selected_todo") or {}
     selected_todo_id = selected.get("todo_id")
-    if (
+    unbound_choice = action == "normal_run" and _unbound_advancement_choice(guard)
+    if not unbound_choice and (
         not isinstance(selected_todo_id, str)
         or not selected_todo_id
         or selected.get("task_class") not in ("advancement_task", "continuous_monitor")

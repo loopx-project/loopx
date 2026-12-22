@@ -1546,6 +1546,27 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     agent_vision: continuing, bound_work_todo_id: "todo_sum", runnable_bound_todo_id: "todo_sum",
     open_runnable_advancement_count: 1,
     observation_delta: {delta_kinds: []}, ...overrides});
+  for (const outcome of ["continue", "no_change"]) {
+    const previous = {todo_id: "todo_sum", evidence_ref: "replan-decision-" + "1".repeat(24), path_delta: {outcome}};
+    const repeat = {obligation: {...point, replan_context: {...point.replan_context,
+      decision_followthrough: {previous_decision: previous}}}};
+    const replay = {previous_decision_ref: previous.evidence_ref, continuation_todo_id: "todo_sum",
+      evidence_ref: vision.path_delta.evidence_refs[0]};
+    for (const source of [undefined, {...replay, evidence_ref: "artifact:unrelated"},
+      {...replay, continuation_todo_id: "other"}, {...replay, previous_decision_ref: "old"}]) {
+      const refused = run({...repeat, stride_review_evidence: source,
+        observation_delta: {delta_kinds: ["new_surface"]}});
+      assert.equal(refused.accepted, false);
+      assert.deepEqual(refused.outcomes, ["new_surface"]);
+      assert.equal(refused.reason_code, "periodic_retention_requires_review");
+    }
+    assert.equal(run({...repeat, stride_review_evidence: replay}).accepted, true);
+    const reassess = {...strideDecision(), action: "verify", previous_review: {
+      reference_decision_ref: previous.evidence_ref, adoption: "unknown", information_gain: "unknown",
+      goal_gain: "unknown", evidence_refs: [], lesson: "Verify the missing result on the same task."}};
+    assert.equal(run({...repeat, agent_vision: {...continuing, periodic_review: {...periodic_review, review: true},
+      stride_decision: reassess}}).accepted, true);
+  }
   assert.equal(run().accepted, true);
   assert.equal(run({agent_vision: {...continuing, periodic_review: undefined}}).accepted, false);
   assert.equal(run({agent_vision: {...continuing, periodic_review: {...periodic_review, review: true}}}).accepted, false);

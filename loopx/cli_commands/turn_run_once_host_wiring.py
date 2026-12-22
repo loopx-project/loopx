@@ -8,11 +8,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
-from ..capabilities.context_strategy import (
-    record_candidate_session_binding_for_epoch_reset,
-    resolve_context_strategy_config,
-    restore_session_binding_on_unsettled_epoch_reset,
-)
+from ..capabilities.context_strategy import resolve_context_strategy_config
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -370,6 +366,8 @@ def resolve_turn_execution_wiring(
     planned_turn_key = str(transaction.get("turn_key") or "")
     on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
     if args.execute and strategy_config.get("mode") == "auto":
+        from ..capabilities.context_strategy import record_candidate_session_binding_for_epoch_reset
+
         def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
             record_candidate_session_binding_for_epoch_reset(
                 runtime_root=runtime_root,
@@ -532,6 +530,8 @@ def finalize_turn_run_once_result(
             retry_failed=bool(getattr(args, "retry_failed_turn", False)),
         )
     if args.execute and wiring.strategy_config.get("mode") == "auto":
+        from ..capabilities.context_strategy import restore_session_binding_on_unsettled_epoch_reset
+
         restore_session_binding_on_unsettled_epoch_reset(
             runtime_root=runtime_root,
             goal_id=args.goal_id,

@@ -31,7 +31,8 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
   return result;
 }
 
-function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = []): Record<string, unknown> {
+function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = [],
+  extra: Record<string, unknown> = {}): Record<string, unknown> {
   const todo = {
     schema_version: "todo_item_v0",
     todo_id: "todo_primary_01",
@@ -155,10 +156,54 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources
   };
   return evaluateTurnEnvelope({
     operation: "compose_complete",
-    payload: raw,
+    payload: {...raw, ...extra},
     scheduler_execution_args: "",
   }) as Record<string, unknown>;
 }
+
+test("captured execution keeps candidate controls and retrieves only sibling prose on demand", () => {
+  const pointer = "/capability_gate/runnable_candidates";
+  const sibling = {schema_version: "todo_item_v0", todo_id: "sibling", title: "Other work", note: "review",
+    text: "long sibling detail ".repeat(150), priority: "P1", claimed_by: "peer",
+    continuation_hint: {next: "check"}, required_capabilities: ["build"], unknown_control: {stop: true}};
+  const selected = {...sibling, todo_id: "todo_primary_01", text: "current task", note: "pending proof"};
+  const gate = {schema_version: "capability_gate_v0", action: "run", runnable_count: 2,
+    runnable_candidates: [sibling, selected], blocked_candidates: [{todo_id: "blocked", text: sibling.text + "!"}],
+    repair_missing: ["publish"]};
+  const project = (overrides: Record<string, unknown> = {}, readable = true, extra: Record<string, unknown> = {}) => {
+    const original = {...gate, ...overrides};
+    const decision = makeHeavyDecision("origin", "scope", [], {capability_gate: structuredClone(original), ...extra});
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "1".repeat(64),
+        source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash},
+      original_context_readable: readable, include_model_context: true});
+    assert.deepEqual(decision.capability_gate, original);
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    return {gate: view.capability_gate, original,
+      digest: (result.model_context_section_digests as Record<string, string> | undefined)?.[pointer]};
+  };
+  const thin = project();
+  const {title, text, note, ...controls} = sibling;
+  assert.deepEqual(thin.gate, {...gate, runnable_candidates: [controls, selected],
+    runnable_candidate_prose_pointer: pointer});
+  assert.equal(thin.digest, canonicalHash(gate.runnable_candidates).slice(7, 23));
+  assert.notEqual(thin.digest, project({runnable_candidates: [{...sibling, note: "changed"}, selected]}).digest);
+  const paused = makeHeavyDecision("origin", "scope").interaction_contract as {agent_channel: {delivery_allowed: boolean}};
+  paused.agent_channel.delivery_allowed = false;
+  for (const full of [
+    project({}, false), project({action: "blocked"}), project({runnable_count: 3}),
+    project({runnable_candidates: [{...sibling, text: "short"}, selected]}),
+    project({runnable_candidates: [{...sibling, note: {stop: true}}, selected]}),
+    project({runnable_candidates: [sibling, {...selected, todo_id: "elsewhere"}]}),
+    project({blocked_candidates: [sibling]}), project({runnable_candidate_prose_pointer: "existing"}),
+    project({runnable_candidates: [{...sibling, todo_id: " "}, selected]}),
+    project({}, true, {interaction_contract: paused}),
+    project({}, true, {selected_todo: null}), project({}, true, {replan_action_packet: {}}),
+  ]) {
+    assert.deepEqual(full.gate, full.original);
+    assert.equal(full.digest, undefined);
+  }
+});
 
 test("a captured Turn reuses Quota's current requirements and keeps history selectable without bulk reads", () => {
   const outcomes = Array.from({length: 32}, (_, index) => ({
@@ -331,6 +376,29 @@ test("captured host opening carries quota's original unread pointer and the curr
   assert.deepEqual(boundary.checkpointed_boundary_authority.active_write_scope, ["**"]);
 });
 
+
+test("replan exposes the peer watch count even when Quota samples the items", () => {
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  raw.effective_action = "autonomous_replan_required";
+  raw.replan_action_packet = {schema_version: "replan_action_packet_v0", decision: "replan_required",
+    obligation_id: "watch-review"};
+  const signal = {count: 7, items: [{claimed_by: "observer", todo_id: "todo_watch"}]};
+  const summary = raw.agent_todo_summary as Record<string, unknown>;
+  const project = (count: unknown, readable = true) => {
+    summary.stale_peer_watches = {...signal, count};
+    const decision = evaluateTurnEnvelope({operation: "compose_complete", payload: raw, scheduler_execution_args: ""});
+    const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "2".repeat(64),
+      source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash};
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+      original_context_readable: readable, include_model_context: true});
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    return (view.agent_todo_summary as Record<string, unknown>).stale_peer_watches;
+  };
+  assert.deepEqual(project(7), {count: 7, diagnostic_only: true, pointer: "/agent_todo_summary/stale_peer_watches"});
+  assert.deepEqual(project(7, false), signal);
+  for (const count of [0, -1, "7", 0.5]) assert.equal(project(count), undefined);
+});
 
 test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
   const hygiene = {

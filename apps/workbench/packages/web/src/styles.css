@@ -2555,9 +2555,14 @@ html.list-open body {
   outline: none;
   resize: none;
   background: transparent;
-  font-size: 15.5px;
+  font-size: 15px;
   line-height: 1.5;
   field-sizing: content;
+}
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .composer-box textarea {
+    font-size: 16px;
+  }
 }
 
 .composer-box textarea::placeholder {
@@ -4068,7 +4073,10 @@ a.pop-item {
 .attached-history .original-messages { grid-template-columns: minmax(0, 1fr); margin-top: 0; }
 .receiver-reply-slot:empty { display: none; }
 .receiver-reply-slot .original-composer { margin: 0; max-height: 42dvh; overflow-y: auto; }
-.receiver-reply-slot .original-composer textarea { font-size: 16px; }
+.receiver-reply-slot .original-composer textarea { font-size: 15px; }
+@media (max-width: 640px), (hover: none) and (pointer: coarse) {
+  .receiver-reply-slot .original-composer textarea { font-size: 16px; }
+}
 .original-reply-access {
   padding-block: 6px;
   display: flex;

@@ -16,6 +16,16 @@ def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
+def _native_scope(contract):
+    identity = contract.get("agent_identity") or {}
+    return {
+        "goal_id": str(contract.get("goal_id") or ""),
+        "agent_id": str(identity.get("agent_id") or ""),
+        "session_id": "native",
+        "context_epoch": "epoch",
+    }
+
+
 @pytest.mark.parametrize("native", [False, True])
 def test_checked_complete_progressive_projection_keeps_sparse_numeric_source(tmp_path, native):
     from tests.control_plane.test_progressive_native_context import payload, outcome
@@ -27,10 +37,17 @@ def test_checked_complete_progressive_projection_keeps_sparse_numeric_source(tmp
     before = _json(contract)
     reference = {"path": str(tmp_path / "original.json"), "sha256": "a" * 64}
     if native:
-        result = turn.prepare_context_delivery(contract, scope={"goal_id": "fixture", "agent_id": "reader",
-            "session_id": "native", "context_epoch": "epoch"}, capture_id="original",
+        result = turn.prepare_context_delivery(contract, scope=_native_scope(contract), capture_id="original",
             surface="complete_turn", native_projection=reference, include_initial_read_plan=True)
         assert result["delivery"]["context"] == result["context"]
+        context_snapshot = deepcopy(result["context"])
+        delivered_observations = result["delivery"]["context"]["observations"]
+        assert len(delivered_observations) == 5
+        delivered_observations.append(6.0)
+        assert result["context"] == context_snapshot
+        assert _json(result["delivery"]["context"]["observations"]) == _json(
+            [*source["observations"], 6.0]
+        )
         assert "initial_read_plan" in result and "read_sections" in result
     else:
         result = turn.prepare_progressive_context(contract, surface="complete_turn", source_reference=reference)
@@ -102,7 +119,7 @@ def test_complete_numeric_observations_keep_full_transport_cost_proportional(tmp
         model_input = complete_host_input({"work_contract": current, "turn_envelope": envelope})
         assert model_input is not None and _json(model_input["work_contract"]) == _json(current)
         assert _json(current["observations"]) == _json(after["observations"])
-        scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
+        scope = _native_scope(first)
         cold = turn.prepare_context_delivery(first, scope=scope, capture_id="before")
         full = turn.prepare_context_delivery(current, scope=scope, capture_id="after")
         delta = turn.prepare_context_delivery(current, scope=scope, capture_id="after", baseline=cold,
@@ -127,7 +144,7 @@ def test_bounded_guard_transport_matches_inline_through_native_readback(tmp_path
     source["observations"] = {"text": "repeatable synthesis evidence. " * 960,
                               "values": [-0.0, 1.0, 2**60 + 1]}
     additions = {"projection_evidence": {"value": 2**60 + 3}}
-    scope = dict(goal_id="fixture", agent_id="reader", session_id="native", context_epoch="epoch")
+    scope = _native_scope(turn.compose_turn_decision(source))
     requests = []
     rpc = turn.effect_runtime_projection_result
 

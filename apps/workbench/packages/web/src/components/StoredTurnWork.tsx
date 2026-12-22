@@ -8,13 +8,63 @@ import { HistoryMore, ResourceStatus, useWorkDuration } from './WorkTimeline';
 
 const PAGE_SIZE = 80;
 
+export interface StoredTurnWorkOptions {
+  /** Workspace root paths used to shorten absolute paths like Chat's StepRow. */
+  roots?: readonly string[];
+  /** Optional host file opener; falls back to copying the path when absent or on error. */
+  onOpenFile?: (path: string) => Promise<void>;
+}
+
+function validTimeBounds(
+  startedAt?: string | null,
+  endedAt?: string | null,
+): { startedAt: string; endedAt: string } | null {
+  if (!startedAt || !endedAt) return null;
+  const start = Date.parse(startedAt);
+  const end = Date.parse(endedAt);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) return null;
+  return { startedAt, endedAt };
+}
+
+/**
+ * Derive trustworthy wall-clock bounds for a finished turn from transcript messages:
+ * uses the earliest non-system user message paired with the same `turnId` strictly before `reply`.
+ * Never fabricates a duration for unpaired or system turns.
+ */
+export function resolveTurnTimeBounds(
+  messages: readonly ManagerMessage[],
+  reply: ManagerMessage,
+): { startedAt?: string; endedAt?: string } {
+  const turnId = reply.turnId?.trim();
+  if (!turnId || !reply.createdAt) return {};
+  const replyIndex = messages.indexOf(reply);
+  if (replyIndex <= 0) return {};
+  for (let i = 0; i < replyIndex; i += 1) {
+    const candidate = messages[i]!;
+    if (
+      candidate.role === 'user'
+      && candidate.origin !== 'native_loopx'
+      && candidate.turnId === turnId
+      && candidate.createdAt
+    ) {
+      return validTimeBounds(candidate.createdAt, reply.createdAt) ?? {};
+    }
+  }
+  return {};
+}
+
 /** One handle per finished turn, even when the snapshot contains several messages for that turn. */
 export function storedTurnWork(
-  messages: readonly ManagerMessage[] | null | undefined, token: string | undefined,
-  sessionId: string | null | undefined, activeTurnId?: string, onResize?: () => void,
+  messages: readonly ManagerMessage[] | null | undefined,
+  token: string | undefined,
+  sessionId: string | null | undefined,
+  activeTurnId?: string,
+  onResize?: () => void,
+  options?: StoredTurnWorkOptions,
 ) {
+  const list = messages ?? [];
   const replies = new Map<string, ManagerMessage>();
-  for (const message of messages ?? []) {
+  for (const message of list) {
     const id = message.turnId;
     if (message.role !== 'user' && message.id && id?.trim() && id !== activeTurnId && id !== '.' && id !== '..') {
       replies.set(id, message);
@@ -23,15 +73,44 @@ export function storedTurnWork(
   return (message: ManagerMessage) => {
     const id = message.turnId;
     if (!sessionId || !id || replies.get(id) !== message) return null;
-    return <StoredTurnWork key={JSON.stringify([getLoopxHostId(), sessionId, id])} token={token} sessionId={sessionId} turnId={id} onResize={onResize} />;
+    const bounds = resolveTurnTimeBounds(list, message);
+    return (
+      <StoredTurnWork
+        key={JSON.stringify([getLoopxHostId(), sessionId, id])}
+        token={token}
+        sessionId={sessionId}
+        turnId={id}
+        onResize={onResize}
+        startedAt={bounds.startedAt}
+        endedAt={bounds.endedAt}
+        roots={options?.roots}
+        onOpenFile={options?.onOpenFile}
+      />
+    );
   };
 }
 
 type Result = Awaited<ReturnType<typeof readManagerWork>>;
 
 /** Fetch only after a click. A different host, login or turn never reuses an open disclosure. */
-function StoredTurnWork({ sessionId, turnId, token, onResize }: {
-  sessionId: string; turnId: string; token?: string; onResize?: () => void;
+export function StoredTurnWork({
+  sessionId,
+  turnId,
+  token,
+  onResize,
+  startedAt = null,
+  endedAt = null,
+  roots,
+  onOpenFile,
+}: {
+  sessionId: string;
+  turnId: string;
+  token?: string;
+  onResize?: () => void;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  roots?: readonly string[];
+  onOpenFile?: (path: string) => Promise<void>;
 }) {
   const body = useRef<HTMLDivElement>(null);
   const panelId = useId();
@@ -42,7 +121,8 @@ function StoredTurnWork({ sessionId, turnId, token, onResize }: {
   const [visible, setVisible] = useState(PAGE_SIZE);
   const open = expanded === scope;
   const result = loaded?.scope === scope ? loaded.data : undefined;
-  const time = useWorkDuration(false, result?.startedAt, result?.endedAt);
+  const activeBounds = validTimeBounds(result?.startedAt, result?.endedAt) ?? validTimeBounds(startedAt, endedAt);
+  const time = useWorkDuration(false, activeBounds?.startedAt, activeBounds?.endedAt);
   useLayoutEffect(() => {
     if (!open || !onResize) return;
     // Account for this commit immediately, then track nested action groups.
@@ -85,7 +165,7 @@ function StoredTurnWork({ sessionId, turnId, token, onResize }: {
             : !result.steps.length ? <span className="muted">{t('loopx.workSteps.empty')}</span>
             : <>
               {result.partial && <span className="muted">{t('loopx.workSteps.partial')}</span>}
-              <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} />
+              <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} roots={roots} onOpenFile={onOpenFile} />
               {result.steps.length > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
             </>)}
         </div>

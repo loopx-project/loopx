@@ -89,3 +89,59 @@ def test_refused_managed_launch_requires_independent_idle_evidence(steward, tmp_
     assert managed_retry.retry_candidate(store, actor, operation, refused, probe)[0] is None
     assert starts() == before + 1
     assert store.load_turn(sid, refused["turn_id"])["response"]["native_loopx"] == original
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_launch_waits_for_local_peer(steward, tmp_path, monkeypatch, provider):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from dataclasses import replace
+    from threading import Event
+
+    from loopx.file_lock import LOCK_POLICIES, LockAcquisitionPolicy
+
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    _, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    launch = FirstPartyHostGoalAdmission.launch_lifetime
+    held, release = Event(), Event()
+
+    def peer(admission):
+        with launch(admission, operation="fixture_concurrent_dispatch"):
+            held.set()
+            release.wait(0.3)
+
+    @contextmanager
+    def concurrent_launch(admission, *, operation):
+        if operation != "native_conversation_turn_launch":
+            with launch(admission, operation=operation):
+                yield
+            return
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(peer, admission)
+            try:
+                assert held.wait(3)
+                # Compress the mutation deadline only for this overlap.
+                policy = LockAcquisitionPolicy.MUTATION
+                with monkeypatch.context() as patch:
+                    patch.setitem(LOCK_POLICIES, policy, replace(LOCK_POLICIES[policy], timeout_seconds=0.05))
+                    with launch(admission, operation=operation):
+                        yield
+            finally:
+                release.set()
+                future.result(timeout=3)
+
+    def starts():
+        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
+
+    before = starts()
+    monkeypatch.setattr(FirstPartyHostGoalAdmission, "launch_lifetime", concurrent_launch)
+    row = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert held.is_set()
+    assert row["loopx_request"]["todo_id"] == task
+    result = row["response"]["native_loopx"]
+    assert result.get("status") == "committed", (result.get("error_code"), starts() - before)
+    assert result["quota_slot_spend_count"] == 1
+    assert starts() == before + 1
