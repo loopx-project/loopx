@@ -274,12 +274,24 @@ function collectAcceptanceGaps(
   return {globalAmbiguity, gapOutcomeIds};
 }
 
+/** Shared summary. Each surface supplies its own recovery address. */
+export function compactOutcomeSummary(outcome: JsonObject): JsonObject {
+  const todoIds = Array.isArray(outcome.todo_ids) ? outcome.todo_ids : [];
+  return {
+    id: outcome.id,
+    owner_agent_id: outcome.owner_agent_id ?? null,
+    basis_digest: outcome.basis_digest ?? null,
+    revision: outcome.revision ?? null,
+    todo_count: todoIds.length,
+    summary_only: true,
+  };
+}
+
 export function compactOutcomeIndexEntry(
   outcome: JsonObject,
   goalId: string,
   options: ScopeGoalAcceptanceOptions & {outcomeIndex?: number} = {},
 ): JsonObject {
-  const todoIds = Array.isArray(outcome.todo_ids) ? outcome.todo_ids : [];
   const cliArgv = options.cliArgv ?? ["loopx"];
   const captureReferenceFile = nonEmptyString(options.captureReferenceFile);
   const captureReadCommand = captureReferenceFile && options.outcomeIndex !== undefined && options.outcomeIndex >= 0
@@ -290,12 +302,7 @@ export function compactOutcomeIndexEntry(
     })
     : null;
   return {
-    id: outcome.id,
-    owner_agent_id: outcome.owner_agent_id ?? null,
-    basis_digest: outcome.basis_digest ?? null,
-    revision: outcome.revision ?? null,
-    todo_count: todoIds.length,
-    summary_only: true,
+    ...compactOutcomeSummary(outcome),
     ...(captureReadCommand ? {
       capture_read_command: captureReadCommand,
       read_modes: "capture_read_command=immutable admission baseline; cold_read_command=live workspace inspect",

@@ -1036,6 +1036,10 @@ export const zh = {
   'time.minutesAgo': (n: number) => `${n} 分钟前`,
   'time.hoursAgo': (n: number) => `${n} 小时前`,
   'time.daysAgo': (n: number) => `${n} 天前`,
+  'time.soon': '即将',
+  'time.inMinutes': (n: number) => `${n} 分钟后`,
+  'time.inHours': (n: number) => `${n} 小时后`,
+  'time.inDays': (n: number) => `${n} 天后`,
 
   // Terminal sessions to import
   'sessions.untitled': (folder: string) => `${folder} 里的未命名会话`,
@@ -3172,11 +3176,12 @@ export const zh = {
   'loopx.vitalAgentTodos': 'Agent 待办',
   'loopx.vitalDone': '已完成',
   'loopx.vitalWaitingOn': '在等',
-  'loopx.sinceLine': (done: number, decisions: number, blocked: number) => {
+  'loopx.sinceLine': (done: number, decisions: number, blocked: number, results: number) => {
     const parts: string[] = [];
     if (done) parts.push(`新完成 ${done}`);
     if (decisions) parts.push(`新决定 ${decisions}`);
     if (blocked) parts.push(`新阻塞 ${blocked}`);
+    if (results) parts.push(`新结果 ${results}`);
     return `自上次看过：${parts.join('，')}`;
   },
   'loopx.objective': '目标',
@@ -3864,6 +3869,23 @@ export const zh = {
   'loopx.home.live': 'A2UI 默认视图 · 实时数据已绑定',
   'loopx.home.redraw': '让 Agent 重绘视图',
   'loopx.home.refresh': '换一批',
+  'loopx.pulse.label': '长程运行摘要',
+  'loopx.pulse.autoRunning': '自动推进中',
+  'loopx.pulse.autoQueued': '自动轮次排队中',
+  'loopx.pulse.autoTurns': (n: number) => `自动续跑 ${n} 轮`,
+  'loopx.pulse.autoTurnsAtLeast': (n: number) => `至少 ${n} 轮自动推进`,
+  'loopx.pulse.autoIdle': '暂无自动轮次',
+  'loopx.pulse.noMonitors': '暂无定时巡检',
+  'loopx.pulse.monitorsUnscheduled': '巡检未排期',
+  'loopx.pulse.monitorsDue': (n: number) => n === 1 ? '巡检已到期' : `${n} 项巡检已到期`,
+  'loopx.pulse.monitorsDuePartial': (n: number) => n === 1 ? '至少 1 项巡检已到期' : `至少 ${n} 项巡检已到期`,
+  'loopx.pulse.monitorsPartial': '巡检列表未完整读取',
+  'loopx.pulse.monitorsPartialHelp': 'Core 本次没有列全巡检；这里只显示已读到的条目。',
+  'loopx.pulse.openTasks': '在任务页查看完整列表',
+  'loopx.pulse.nextMonitor': (when: string) => `下次巡检 ${when}`,
+  'loopx.pulse.allMonitors': (n: number) => `查看全部 ${n} 项巡检`,
+  'loopx.pulse.addMonitor': '添加定时巡检',
+  'loopx.pulse.addMonitorPrompt': '为这个 Goal 添加一个定时巡检任务，定期检查关键进展和阻塞；没有实质变化时保持安静。',
   'loopx.home.turn': (n: number) => `第 ${n} 轮`,
   'loopx.home.remaining': (n: number) => `预算余 ${n}%`,
   'loopx.home.monitoring': '遥测与视图操作',
@@ -4804,6 +4826,7 @@ export const zh = {
   'loopx.handoff.adaptive': '跟随目标调度',
   'loopx.handoff.minimum': (duration: string) => '最小间隔 ' + duration,
   'loopx.handoff.earliest': (time: string) => '最早可运行时间为 ' + time,
+  'loopx.handoff.nextWakePrefix': '下次',
   'loopx.handoff.cadenceError': '暂时无法核实目标的调度间隔，请稍后重试。',
   'loopx.handoff.activationError': '原会话已停用。继续交接以核实托管会话的续跑状态。',
   'loopx.handoff.preparationError': '无法准备托管工作区或通过续跑检查。请核对目标仓库和运行条件后重试。',
@@ -5835,6 +5858,11 @@ export const zh = {
   'a2ui.synth.openWorkPartial': (shown: number, total: number) => `未完成的工作 · 列出 ${shown}/${total}`,
   'a2ui.synth.monitors': '周期巡检',
   'loopx.cadence.title': '自动执行间隔',
+  'loopx.cadence.presets': '快捷间隔',
+  'loopx.cadence.presetMinutes': (n: number) => `${n} 分钟`,
+  'loopx.cadence.presetHours': (n: number) => `${n} 小时`,
+  'loopx.cadence.unlimited': '不限间隔',
+  'loopx.cadence.about': '间隔说明',
   'loopx.cadence.boundary': '分别约束每个 Agent。受管 Turn 在启动前检查；其他宿主仅提供排程建议。不创建排程、不保证下次运行时间；手动执行和更严格的 Agent 规则不变。',
   'loopx.cadence.absent': '尚未设置 Goal 级间隔。',
   'loopx.cadence.zero': 'Goal 级间隔已明确设为 0（不限制）。',

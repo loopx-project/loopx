@@ -4886,6 +4886,20 @@ button.goal-distance-chip:hover {
 }
 
 .goal-cadence button[aria-disabled='true'] { opacity: .55; cursor: default; }
+.goal-cadence > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  list-style: none; font-weight: 550;
+}
+.goal-cadence > summary::-webkit-details-marker { display: none; }
+.goal-cadence > summary > svg { color: var(--muted); transition: transform 160ms ease; }
+.goal-cadence[open] > summary > svg { transform: rotate(180deg); }
+.goal-cadence-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.goal-cadence-preset { border-radius: 999px; padding: 4px 11px; }
+.goal-cadence-preset.is-active { border-color: var(--text); font-weight: 600; }
+.goal-cadence-about { padding-top: 2px; }
+.goal-cadence-about > summary { width: fit-content; min-height: 30px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.goal-cadence-about > p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.goal-cadence-about[open] > p + p { margin-top: 6px; }
 .report-schedule { margin: 12px 0; }
 .report-schedule summary { cursor: pointer; padding: 8px 0; }
 .goal-report-schedule-body { display: grid; gap: 10px; overflow-wrap: anywhere; }

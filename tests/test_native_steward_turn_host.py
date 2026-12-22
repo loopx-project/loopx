@@ -316,7 +316,24 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
     prompts = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
     assert len(prompts) == 2
-    assert context_reads == ["directory", "directory"]
+    assert context_reads == []
+    store, controller = steward[:2]
+    sid = session["session_id"]
+    history = store.events_after(sid, submitted["turn_id"], None)
+    assert "manager.context" not in [e["kind"] for e in history]
+    assert history[1]["payload"] == {"phase": "native_loopx_preparation"}
+    reader = controller.adapters[sid].session.read_tool_handler
+    # Verify the per-Turn reader still consults live scope before doing any work.
+    original = store.load_session
+    with monkeypatch.context() as revoked:
+        revoked.setattr(store, "load_session", lambda sid: {**original(sid), "status": "closed"})
+        assert reader("loopx_context_read", {"view": "sources"})["error"] == "authorization_changed"
+    assert context_reads == []
+    assert reader("loopx_context_read", {"view": "sources"})["rows"][0]["source_id"] == "local"
+    assert not reader("loopx_context_read", {"view": "todos", "goal_id": "outside"})["ok"]
+    assert not reader("loopx_context_read", {"view": "agents", "source_id": "ssh:other"})["ok"]
+    assert reader("loopx_context_read", {"view": "todos", "goal_id": actor["goal_id"]})["ok"]
+    assert context_reads.count("directory") == 1
     assert "Turn request:" in prompts[0]
     assert '"continuity_basis":"captured_file"' in prompts[1]
     assert '"goal_boundary":' in prompts[1]

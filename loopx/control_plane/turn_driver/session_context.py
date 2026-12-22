@@ -132,8 +132,9 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
     plan = prepared.initial_read_plan or {}
     selector = plan.get("supporting_pointer_list")
     required = plan.get("required_outcomes", [])
+    sections = plan.get("required_sections", [])
     recovery = prepared.delivery.get("recovery") or {}
-    if (not (selector or required) or not prepared.published_natively or not recovery.get("command")
+    if (not (selector or required or sections) or not prepared.published_natively or not recovery.get("command")
             or plan.get("capture") != {k: recovery.get(k) for k in ("path", "sha256")}):
         return full
     opening = deepcopy(dict(packet))
@@ -143,6 +144,19 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
         index = task["context_details"]["unread_context_index"]
         index.pop("pointers")
         index["pointers_command"] = command + selector
+    if sections:
+        for read in sections:
+            parent = task
+            *path, field = read["path"]
+            for key in path:
+                parent = parent[key]
+            del parent[field]
+            parent.setdefault("offloaded_fields", []).append(field)
+        task["read_before_work_command"] = command + " --select ".join(read["selector"] for read in sections)
+        task["read_instruction"] = (
+            "Read all offloaded_fields via read_before_work_command before work or replanning. "
+            "Follow next_command through EOF. Missing evidence blocks dependent work."
+        )
     for read in required:
         sources = task["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         content = sources[read["index"]]["content"]

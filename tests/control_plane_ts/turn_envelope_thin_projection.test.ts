@@ -213,7 +213,7 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
     sources: [{ref: "fixture-" + index, summary: "A long supporting note. ".repeat(480)}],
     requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
   }));
-  const source = {source: "goal_acceptance", content: {status: "loaded",
+  const source = {source: "goal_acceptance", ordering: "before_work", content: {status: "loaded",
     provider_revision: "live", decision_read_from_provider: true, legacy_fallback_used: false,
     outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "fixture-thin-goal",
       agent_id: "worker-a", todo_id: "todo_primary_01", provider_revision: "live", outcome_revision: 1,
@@ -252,7 +252,28 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
   assert.equal((view.context_details as Record<string, string>).sha256, "d".repeat(64));
   assert.ok(JSON.stringify(view).length < 90_000);
   assert.ok(project("Conservative coverage. ".repeat(8100)).work.sources);
-  assert.equal(project("oversize ".repeat(31000)).work.sources_offloaded, true);
+  const indexed = () => {
+    const {work} = project("oversize ".repeat(31000));
+    assert.equal(work.sources_offloaded, true);
+    return (Reflect.get(work, "source_index") as Record<string, unknown>[])[3];
+  };
+  const selectors = String(indexed().before_work_select).split("--select ").map(value => value.trim());
+  const rows = base + "/3/content/goal_acceptance_contract/outcome_requirements/outcomes";
+  assert.ok(selectors.includes(rows + "/0"));
+  assert.ok(!selectors.includes(rows + "/1") && !selectors.includes(rows));
+  source.content.provider_revision = "newer";
+  const fallback = indexed();
+  assert.equal(fallback.before_work_select, undefined);
+  assert.equal(fallback.pointer, base + "/3");
+  source.content.provider_revision = "live";
+  source.content.outcome_context.suggested_outcome_ids = outcomes.map(row => row.id);
+  assert.equal(indexed().before_work_select, undefined);
+  source.content.outcome_context.suggested_outcome_ids = ["outcome-0"];
+  for (const key of ["future/constraint", "x".repeat(9000)]) {
+    Reflect.set(source.content, key, true);
+    assert.equal(indexed().before_work_select, undefined);
+    Reflect.deleteProperty(source.content, key);
+  }
   assert.deepEqual(project("Current goal", false).work.sources?.[3], source);
   // A partial or absent navigation map cannot prove the other criteria irrelevant.
   for (const coverage of [false, undefined]) {

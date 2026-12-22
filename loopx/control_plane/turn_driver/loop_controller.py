@@ -361,6 +361,8 @@ class ScheduledTurnCheck(NamedTuple):
             result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
         if self.execution.get("status") == "failed" and "host_failure" in self.execution:
             result["host_failure"] = self.execution["host_failure"]
+            if self.stop_observation:
+                result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:

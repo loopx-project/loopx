@@ -738,6 +738,29 @@ test("a later settlement can release quota exhaustion only across a witnessed cu
     stop: "01", start: "02", end: "03", upper: "04", source: "a", target: "b", transitions: [edge], indexed: true, ...patch,
   }).value;
   assert.deepEqual(check({}), {eligible: true});
+  const host = {kind: "a", executable: "built-in"};
+  const timeout = {schema_version: "loopx_turn_host_failure_v0", kind: "executor_timeout", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5}};
+  const failed = {...receipt, completed_phases: [], failed_phase: "host_execute"};
+  const observed = {...stop_observation, receipt: failed, host, host_failure: timeout, attempt: 1,
+    completed_phases: [], has_result: false, has_attempted_effect: false};
+  const prior = {...execution, receipt: failed, host, mode: "run_once", resume_turn_key: failed.turn_key,
+    error_code: null, host_failure: timeout};
+  const recovered = {execution: prior, stop_observation: observed, target: "a", transitions: []};
+  assert.deepEqual(check(recovered), {eligible: true});
+  const malformed = {...timeout, retryable: false};
+  for (const bad of [
+    {execution: {...prior, host_failure: malformed}, stop_observation: {...observed, host_failure: malformed}},
+    {stop_observation: {...observed, has_attempted_effect: true}},
+    {stop_observation: {...observed, has_result: true}},
+    {stop_observation: {...observed, attempt: 2}},
+    {stop_observation: {...observed, host_failure: {kind: "unknown"}}},
+    {execution: {...prior, host_failure: {kind: "unknown"}}},
+    {execution: {...prior, agent_selection: undefined}},
+    {execution: {...prior, quota_slot_spend_count: 1}},
+    {progress: {...progress, replayed: true}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+  ]) assert.deepEqual(check({...recovered, ...bad}), {eligible: false});
   for (const bad of [
     {transitions: []}, {transitions: [{...edge, at: "01"}]}, {transitions: [{...edge, source: "other"}]},
     {start: "01"}, {upper: "02"}, {stop_observation: null}, {progress: {...progress, replayed: true}},

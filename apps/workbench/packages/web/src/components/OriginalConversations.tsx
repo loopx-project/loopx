@@ -46,6 +46,7 @@ import {
   type ManagerTurn,
 } from '../loopx/manager';
 import { getLoopxHostId } from '../loopx/host-url';
+import { formatWakeLabel } from '../loopx/next-wake';
 import type { HostTurnObservation, HostTurnThread } from '../loopx/status';
 
 import { ConversationImages, OriginalConversationComposer } from './OriginalConversationComposer';
@@ -198,7 +199,7 @@ export function continuationNotice(
   if (!check) return null;
   const note = (text: string, retry = false) => ({ text, retry });
   if (check.state === 'scheduled' && check.nextAt && check.nextAt > now) {
-    return note(t('loopx.handoff.earliest', formatDateTime(new Date(check.nextAt).toISOString())));
+    return note(t('loopx.handoff.nextWakePrefix') + ' ' + formatWakeLabel(check.nextAt, now));
   }
   const age = check.checkedAt ? now - check.checkedAt : 0;
   if (check.state === 'workspace_required') return age < 120_000

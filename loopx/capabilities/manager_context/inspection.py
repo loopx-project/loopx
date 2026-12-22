@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from copy import deepcopy
+from functools import cached_property
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -953,7 +954,7 @@ class ManagerInspection:
     def __init__(
         self,
         *,
-        context: dict[str, Any],
+        context: dict[str, Any] | Callable[[], dict[str, Any]],
         registry_path: Path,
         runtime_root: Path,
         owner_scope: bool,
@@ -967,7 +968,7 @@ class ManagerInspection:
         discovery_scope: Callable[[], list[str] | None] | None = None,
         delegation_authority: Callable[[], dict] | None = None,
     ) -> None:
-        self.context = context
+        self._context = context
         self.registry_path = registry_path
         self.runtime_root = runtime_root
         self.owner_scope = owner_scope
@@ -983,6 +984,11 @@ class ManagerInspection:
         # An explicit report read freezes one bounded source in this original
         # Turn's reader. No durable shadow history or cross-session cache.
         self._report_snapshot = None
+
+    @cached_property
+    def context(self) -> dict[str, Any]:
+        """Resolve deferred directories only inside the authorized Turn reader."""
+        return self._context() if callable(self._context) else self._context
 
     def sources(self) -> list[dict[str, Any]]:
         if self.context.get("scope") == "owner_goal":
