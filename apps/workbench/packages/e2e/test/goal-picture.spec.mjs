@@ -39,8 +39,11 @@ test('a Goal started with a picture and a video is created at once on Core manag
         });
         await openUi(page, daemon);
         if (mobile) await page.locator('.menu-btn').click();
-        await page.locator('.sidebar').getByRole('button', { name: '新建', exact: true }).click();
-        await page.getByRole('menuitem', { name: '新 loop', exact: true }).click();
+        const sidebar = page.locator('.sidebar');
+        if ((await sidebar.getByTestId('sidebar-seg-loop').getAttribute('aria-pressed')) !== 'true') {
+          await sidebar.getByTestId('sidebar-seg-loop').click();
+        }
+        await sidebar.getByRole('button', { name: '新建loop', exact: true }).click();
         await page.locator('.composer-context').waitFor();
         const answer = () => page.locator('.row.assistant').last();
         const picker = page.locator('.composer input[type=file]');
