@@ -1511,19 +1511,28 @@ loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json 
 
 When enabled, only `slow_lane` rows receive
 `pull_requests[].risk_lane.anti_entropy_review_checklist` with four advisory
-items and matching `risk_notes` entries prefixed
+items, a `[Slow-Lane Anti-Entropy Review]` intro risk note requiring a
+per-item PASS/FINDING verification section against repository owners outside
+the diff, and matching `risk_notes` entries prefixed
 `[Slow-Lane Anti-Entropy:<id>]`:
 
-- `cross_stack_duplicate_implementation` — Cross-stack duplicate implementation
-- `single_authority_source` — Single authority source
-- `delete_first` — Delete-First
-- `temporary_directory_ttl` — Temporary directory TTL
+- `cross_stack_duplicate_implementation` — search other language stacks and
+  shared packages for an existing owner; report a parallel implementation
+  without an owner-backed convergence reason
+- `single_authority_source` — search for mirrored or derived state, policy,
+  schema, constants, or protocol definitions and cite both locations
+- `delete_first` — inspect the full diff for the superseded implementation or
+  leftover compatibility shim; list deleted symbols or report a finding
+- `temporary_directory_ttl` — search for temp/cache directories, temp-file
+  helpers, lock directories, and persisted local state; verify owner, cleanup
+  path, and bounded TTL
 
 `fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
 The checklist never changes lane thresholds or routing and adds no blocking
 gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
 the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
-validates the typed effect result before `loopx/pr_review.py` maps items into
+requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
+fields, and non-empty strings before `loopx/pr_review.py` maps items into
 `risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI

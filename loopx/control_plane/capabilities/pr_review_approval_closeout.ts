@@ -560,26 +560,34 @@ export const SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST: readonly AntiEntropyReview
   {
     id: "cross_stack_duplicate_implementation",
     label: "Cross-stack duplicate implementation",
-    instruction: "Check for parallel implementations of the same behavior across stacks or owners; "
-      + "verify the change converges on one implementation or records an owner-backed reason.",
+    instruction: "Before approving, search the repository outside the changed files—including other "
+      + "language stacks and shared packages—for an existing owner of the same behavior. If this "
+      + "change adds or retains a parallel implementation without an owner-backed convergence reason, "
+      + "report a FINDING citing both the new and existing paths; otherwise record PASS with the "
+      + "owner/path evidence you checked.",
   },
   {
     id: "single_authority_source",
     label: "Single authority source",
-    instruction: "Verify each state, policy and protocol has one authoritative source; "
-      + "flag mirrored or derived copies that can drift.",
+    instruction: "Search for state, policy, schema, constants, or protocol definitions mirrored or "
+      + "derived between stacks or packages instead of one authoritative source. Report any copy that "
+      + "can drift as a FINDING with both locations, or record PASS with the authoritative owner evidence.",
   },
   {
     id: "delete_first",
     label: "Delete-First",
-    instruction: "When replacing or moving behavior, verify the superseded implementation is deleted "
-      + "in this change rather than retained as parallel debt or an open-ended compatibility fallback.",
+    instruction: "When behavior is replaced or moved, inspect the full diff for the superseded "
+      + "implementation and any compatibility shim or fallback left behind. Report a FINDING with "
+      + "file:line if the old implementation is retained without a deletion or retirement reason, or "
+      + "record PASS listing the deleted symbols or confirming no replacement.",
   },
   {
     id: "temporary_directory_ttl",
     label: "Temporary directory TTL",
-    instruction: "Verify new temporary or cache directories have an explicit owner, cleanup path and "
-      + "bounded TTL so stale local state does not accumulate.",
+    instruction: "Search the diff for temporary or cache directories, temp-file helpers, lock "
+      + "directories, and persisted local state. Verify each has an explicit owner, cleanup path, and "
+      + "bounded TTL; report a FINDING with file:line if unmanaged, or record PASS with the searched "
+      + "paths/evidence (or state that none were introduced).",
   },
 ];
 

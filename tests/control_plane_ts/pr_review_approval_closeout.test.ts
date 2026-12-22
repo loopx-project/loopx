@@ -1259,7 +1259,10 @@ test("anti-entropy checklist is opt-in slow_lane only and default output stays u
   for (const item of checklist) {
     assert.ok(item.label.trim());
     assert.ok(item.instruction.trim());
+    assert.ok(/PASS/.test(item.instruction) || /FINDING/.test(item.instruction));
   }
+  assert.match(checklist[0].instruction, /outside the changed files/);
+  assert.match(checklist[0].instruction, /other language stacks/);
   assert.deepEqual(antiEntropySemanticReviewChecklist("slow_lane"), []);
   assert.deepEqual(antiEntropySemanticReviewChecklist("fast_lane", true), []);
   assert.deepEqual(

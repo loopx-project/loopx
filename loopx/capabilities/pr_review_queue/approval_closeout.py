@@ -54,6 +54,33 @@ def select_review_history(request: dict[str, Any]) -> dict[str, Any]:
     return cast(dict[str, Any], result)
 
 
+_ANTI_ENTROPY_CHECKLIST_IDS = frozenset({
+    "cross_stack_duplicate_implementation",
+    "single_authority_source",
+    "delete_first",
+    "temporary_directory_ttl",
+})
+_ANTI_ENTROPY_CHECKLIST_FIELDS = frozenset({"id", "label", "instruction"})
+
+
+def _valid_anti_entropy_checklist(checklist: object) -> bool:
+    if not isinstance(checklist, list) or len(checklist) != len(_ANTI_ENTROPY_CHECKLIST_IDS):
+        return False
+    seen_ids: set[str] = set()
+    for row in checklist:
+        if not isinstance(row, dict) or set(row) != _ANTI_ENTROPY_CHECKLIST_FIELDS:
+            return False
+        if any(
+            not isinstance(row[key], str) or not row[key].strip()
+            for key in _ANTI_ENTROPY_CHECKLIST_FIELDS
+        ):
+            return False
+        if row["id"] not in _ANTI_ENTROPY_CHECKLIST_IDS or row["id"] in seen_ids:
+            return False
+        seen_ids.add(row["id"])
+    return seen_ids == _ANTI_ENTROPY_CHECKLIST_IDS
+
+
 def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
     """Classify fast-lane vs redline slow-lane PR review routing via TypeScript owner."""
     try:
@@ -68,19 +95,7 @@ def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
     anti_entropy_review = request.get("anti_entropy_review") is True
     has_checklist = "anti_entropy_review_checklist" in result
     if lane == "slow_lane" and anti_entropy_review:
-        checklist = result.get("anti_entropy_review_checklist")
-        if (
-            not isinstance(checklist, list)
-            or len(checklist) != 4
-            or any(
-                not isinstance(row, dict)
-                or any(
-                    not isinstance(row.get(key), str) or not row[key].strip()
-                    for key in ("id", "label", "instruction")
-                )
-                for row in checklist
-            )
-        ):
+        if not _valid_anti_entropy_checklist(result.get("anti_entropy_review_checklist")):
             raise TypeError("typed PR review slow-lane anti-entropy checklist mismatch")
     elif has_checklist:
         raise TypeError("typed PR review anti-entropy checklist is opt-in slow-lane only")

@@ -836,7 +836,12 @@ def _slow_lane_anti_entropy_notes(risk_lane_info: Mapping[str, object]) -> list[
     checklist = risk_lane_info.get("anti_entropy_review_checklist")
     if not isinstance(checklist, list):
         return []
-    notes: list[str] = []
+    notes = [
+        "[Slow-Lane Anti-Entropy Review] Complete all four advisory checks against the diff and "
+        "existing repository owners outside the diff. Include an Anti-Entropy Verification section "
+        "listing each checklist id as PASS (with concrete path evidence) or FINDING (with file:line); "
+        "do not skip an item or mark PASS without searching existing owners."
+    ]
     for raw in checklist:
         if not isinstance(raw, Mapping):
             continue
