@@ -197,20 +197,36 @@ class SupermemoryClient:
         if not isinstance(raw_results, list):
             return []
         parsed: list[MemoryRecord] = []
+        untagged_rows = 0
         for idx, row in enumerate(raw_results):
             if not isinstance(row, dict):
                 continue
+            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
             tag = row.get("containerTag")
-            # Fail closed if backend omits or mismatches the bound namespace.
+            if tag is None:
+                tag = meta.get("containerTag")
+            if not isinstance(tag, str) or not tag.strip():
+                # Track untagged rows so unsupported backends fail closed instead of
+                # silently masquerading as a genuine empty recall.
+                untagged_rows += 1
+                continue
+            # Reject any row whose echoed containerTag belongs to another scope.
             if tag != self._profile.namespace:
                 continue
-            text = row.get("content") or row.get("text") or ""
+            text = row.get("content") or row.get("text")
+            if not text and isinstance(row.get("chunks"), list):
+                chunk_texts = [
+                    str(ch.get("content"))
+                    for ch in row["chunks"]
+                    if isinstance(ch, dict) and isinstance(ch.get("content"), str) and ch.get("content").strip()
+                ]
+                text = "\n".join(chunk_texts)
             if not isinstance(text, str):
                 continue
-            meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+            memory_id = str(row.get("id") or row.get("documentId") or f"sm-{idx}")
             parsed.append(
                 MemoryRecord(
-                    memory_id=str(row.get("id") or f"sm-{idx}"),
+                    memory_id=memory_id,
                     namespace=tag,
                     text=text,
                     score=float(row.get("score") or 0.0),
@@ -224,6 +240,8 @@ class SupermemoryClient:
                     revision=int(meta.get("revision") or 1),
                 )
             )
+        if raw_results and untagged_rows == len([r for r in raw_results if isinstance(r, dict)]):
+            raise ValueError("unverified_scope_response: backend results omitted containerTag")
         return filter_and_bound_records(
             parsed,
             expected_namespace=self._profile.namespace,

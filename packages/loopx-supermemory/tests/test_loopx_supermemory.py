@@ -196,23 +196,13 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
     # Private extension config + local synthetic HTTP transport (no SUPERMEMORY_API_KEY env var)
     expected_ns = derive_namespace("goal-s", "inst-1", "agent-1")
     seen_auth: list[str] = []
+    response_results: list[dict] = []
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self) -> None:  # noqa: N802
             seen_auth.append(self.headers.get("Authorization", ""))
             _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
-            payload = {
-                "results": [
-                    {
-                        "id": "sm-1",
-                        "containerTag": expected_ns,
-                        "content": "hello from private config",
-                        "score": 0.95,
-                        "metadata": {"revision": 1},
-                    }
-                ]
-            }
-            data = json.dumps(payload).encode("utf-8")
+            data = json.dumps({"results": response_results}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
@@ -237,6 +227,16 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
             ),
             encoding="utf-8",
         )
+        # 1) Supported tagged response (using documentId + chunks + echoed containerTag) -> recalled
+        response_results = [
+            {
+                "documentId": "doc-1",
+                "containerTag": expected_ns,
+                "chunks": [{"content": "hello from private config"}],
+                "score": 0.95,
+                "metadata": {"revision": 1},
+            }
+        ]
         proc_ok = subprocess.run(
             [sys.executable, "-m", "loopx_supermemory.provider"],
             input=req_bytes,
@@ -248,6 +248,54 @@ def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Pat
         assert _assert_turn_memory_recall_contract(parsed, "c" * 64) == "recalled"
         assert parsed["items"][0]["text"] == "hello from private config"
         assert seen_auth == ["Bearer synthetic-private-key"]
+
+        # 2) Mismatched containerTag -> cross-scope rejected as empty
+        response_results = [
+            {
+                "documentId": "doc-other",
+                "containerTag": "lx-sm-other-goal",
+                "content": "should not leak",
+                "score": 0.99,
+            }
+        ]
+        proc_cross = subprocess.run(
+            [sys.executable, "-m", "loopx_supermemory.provider"],
+            input=req_bytes,
+            capture_output=True,
+            env=base_env,
+            check=True,
+        )
+        assert _assert_turn_memory_recall_contract(json.loads(proc_cross.stdout), "c" * 64) == "empty"
+
+        # 3) Genuine empty results list -> ok:true, empty
+        response_results = []
+        proc_zero = subprocess.run(
+            [sys.executable, "-m", "loopx_supermemory.provider"],
+            input=req_bytes,
+            capture_output=True,
+            env=base_env,
+            check=True,
+        )
+        assert _assert_turn_memory_recall_contract(json.loads(proc_zero.stdout), "c" * 64) == "empty"
+
+        # 4) Untagged v3 results (no per-row containerTag) -> fail closed (ok:false, exit 1)
+        response_results = [
+            {
+                "documentId": "doc-untagged",
+                "chunks": [{"content": "unverifiable scope row"}],
+                "content": "unverifiable scope row",
+                "score": 0.95,
+            }
+        ]
+        proc_untagged = subprocess.run(
+            [sys.executable, "-m", "loopx_supermemory.provider"],
+            input=req_bytes,
+            capture_output=True,
+            env=base_env,
+            check=False,
+        )
+        assert proc_untagged.returncode == 1
+        assert json.loads(proc_untagged.stdout) == {"ok": False}
     finally:
         server.shutdown()
         server.server_close()
