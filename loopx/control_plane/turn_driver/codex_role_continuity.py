@@ -4,23 +4,56 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import hashlib
+import importlib
 import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...codex_app_thread_activity import indexed_active_codex_rollout
-from ...hosts.codex_rollout_file import read_completed_exec_turn_message
-from ...registry import find_registry_goal
 from ..content_digest import BARE_SHA256_PATTERN
-from ..effect_runtime import effect_runtime_result
-from ..goals.first_party_host_admission import (
-    FirstPartyHostGoalAdmission,
-    capture_first_party_host_goal_ref,
-)
-from ..projects.registry_codec import project_registry_transaction
-from .driver import SessionBindingScope, session_identity_fields, turn_host_lineage
-from .journal_store import load_turn_journal, turn_journal_path
-from .turn_journal_runtime import interpret_turn_journal_projection
+
+if TYPE_CHECKING:
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "indexed_active_codex_rollout": ("...codex_app_thread_activity", "indexed_active_codex_rollout"),
+    "read_completed_exec_turn_message": (
+        "...hosts.codex_rollout_file",
+        "read_completed_exec_turn_message",
+    ),
+    "find_registry_goal": ("...registry", "find_registry_goal"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "FirstPartyHostGoalAdmission": ("..goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
+    "capture_first_party_host_goal_ref": (
+        "..goals.first_party_host_admission",
+        "capture_first_party_host_goal_ref",
+    ),
+    "project_registry_transaction": ("..projects.registry_codec", "project_registry_transaction"),
+    "SessionBindingScope": (".driver", "SessionBindingScope"),
+    "session_identity_fields": (".driver", "session_identity_fields"),
+    "turn_host_lineage": (".driver", "turn_host_lineage"),
+    "load_turn_journal": (".journal_store", "load_turn_journal"),
+    "turn_journal_path": (".journal_store", "turn_journal_path"),
+    "interpret_turn_journal_projection": (".turn_journal_runtime", "interpret_turn_journal_projection"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def role_creation_binding(runtime_root: Path, admission: FirstPartyHostGoalAdmission) -> str | None:
@@ -36,17 +69,18 @@ def role_creation_binding(runtime_root: Path, admission: FirstPartyHostGoalAdmis
 def _current_role_creation_binding(
     runtime_root: Path, registry_path: Path, goal_id: str, *, witness: Mapping[str, str] | None = None,
 ) -> str | None:
-    with project_registry_transaction(registry_path, operation="codex_role_creation_read") as transaction:
+    registry_tx = _resolve("project_registry_transaction")
+    with registry_tx(registry_path, operation="codex_role_creation_read") as transaction:
         observed_witness = transaction.source_read_witness()
         if witness is not None and observed_witness != witness:
             raise ValueError("Goal registration changed before binding native roles")
-        goal = find_registry_goal(transaction.payload_copy(), goal_id)
+        goal = _resolve("find_registry_goal")(transaction.payload_copy(), goal_id)
     operation = (goal or {}).get("creation_operation_id")
     binding = role_creation_receipt_binding(runtime_root, registry_path, goal_id, operation)
     if binding is None:
         return None
     if witness is None:
-        with project_registry_transaction(registry_path, operation="codex_role_creation_readback") as transaction:
+        with registry_tx(registry_path, operation="codex_role_creation_readback") as transaction:
             if transaction.source_read_witness() != observed_witness:
                 raise ValueError("Goal registration changed while reading the original Turn")
     return binding
@@ -58,7 +92,7 @@ def role_creation_receipt_binding(
     """Read the registered creation receipt without acquiring launch authority."""
     if not isinstance(operation, str) or not operation:
         return None
-    result = effect_runtime_result("coordination.local_authority.operation_receipt", {
+    result = _resolve("effect_runtime_result")("coordination.local_authority.operation_receipt", {
         "schema_version": "loopx_local_coordination_operation_receipt_request_v0",
         "goal_id": goal_id, "runtime_root": str(runtime_root), "operation_id": operation,
     })
@@ -89,7 +123,7 @@ def require_original_controller_attachment(
         raise ValueError("Turn does not belong to the original native Controller session")
     plan = journal["plan"]
     registry_path = registry_path.expanduser().resolve()
-    current_goal_ref = capture_first_party_host_goal_ref(registry_path=registry_path, goal_id=goal_id)
+    current_goal_ref = _resolve("capture_first_party_host_goal_ref")(registry_path=registry_path, goal_id=goal_id)
     if plan.get("goal_ref") is not None or current_goal_ref is not None:
         if plan.get("goal_ref") == current_goal_ref:
             return
@@ -102,7 +136,8 @@ def require_original_controller_attachment(
 
 def _scope(source: Mapping[str, Any]) -> str:
     policy = source["session"]["context_policy"]
-    return SessionBindingScope(policy.get("binding_scope", SessionBindingScope.TODO)).value
+    binding_scope = _resolve("SessionBindingScope")
+    return binding_scope(policy.get("binding_scope", binding_scope.TODO)).value
 
 
 def native_role_input_sha256(observation: Mapping[str, Any], role: str) -> str | None:
@@ -117,22 +152,23 @@ def resolve_role_predecessor(
     workspace: Path, home: Path, profile: str, creation_binding: str | None,
 ) -> dict[str, str]:
     """Read the predecessor under the existing Goal/Agent executor lane."""
-    lineage = turn_host_lineage(request)
+    host_lineage = _resolve("turn_host_lineage")
+    lineage = host_lineage(request)
     goal_ref = request.get("goal_ref")
     if goal_ref is None and creation_binding is None:
         raise ValueError("Native role continuation requires the original canonical Goal creation")
-    path = turn_journal_path(runtime_root, goal_id=lineage["goal_id"], turn_key=turn_key)
-    journal = load_turn_journal(path)
+    path = _resolve("turn_journal_path")(runtime_root, goal_id=lineage["goal_id"], turn_key=turn_key)
+    journal = _resolve("load_turn_journal")(path)
     if journal is None or journal.get("status") != "committed":
         raise ValueError("Native role predecessor must be a committed Turn")
-    checked = interpret_turn_journal_projection(journal, goal_id=lineage["goal_id"],
+    checked = _resolve("interpret_turn_journal_projection")(journal, goal_id=lineage["goal_id"],
         agent_id=lineage["agent_id"], turn_key=turn_key)
     if checked.get("journal_consistent") is not True:
         raise ValueError("Native role predecessor journal is inconsistent")
     prior = journal["plan"]
     scope = _scope(request)
-    prior_lineage = turn_host_lineage(prior)
-    fields = session_identity_fields(scope)
+    prior_lineage = host_lineage(prior)
+    fields = _resolve("session_identity_fields")(scope)
     if (prior.get("goal_ref") != goal_ref or prior["host"].get("codex_role_native_profile") != profile
             or prior["host"].get("codex_role_creation_binding") != creation_binding
             or _scope(prior) != scope or any(prior_lineage[field] != lineage[field] for field in fields)):
@@ -141,11 +177,13 @@ def resolve_role_predecessor(
     sessions = observation.get("sessions") or {}
     if set(sessions) != {"controller", "worker"}:
         raise ValueError("Native role predecessor has no complete session pair")
+    find_rollout = _resolve("indexed_active_codex_rollout")
+    read_turn_msg = _resolve("read_completed_exec_turn_message")
     for role, session in sessions.items():
         digest = native_role_input_sha256(observation, role)
-        rollout = indexed_active_codex_rollout(home, session)
+        rollout = find_rollout(home, session)
         try:
-            matching = isinstance(digest, str) and rollout is not None and read_completed_exec_turn_message(
+            matching = isinstance(digest, str) and rollout is not None and read_turn_msg(
                 rollout, session_id=session, workspace=str(workspace), input_sha256=digest,
             ) is not None
         except (OSError, ValueError):

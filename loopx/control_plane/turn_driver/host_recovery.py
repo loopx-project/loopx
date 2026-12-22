@@ -3,34 +3,65 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...file_lock import write_bytes_atomic
 from ..content_digest import BARE_SHA256_PATTERN
-from ..quota.turn_envelope import COMPLETE_TURN_PLAN_SCHEMA_VERSION
-from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from .host_failure import record_failed_host_stage_journal
-from .recovery import (
-    CliStartReplay, TurnRecoveryAssessment, accept_recovered_host_result,
-    assess_existing_turn_recovery, assess_locked_turn_recovery, host_attempt_requirements,
-)
-from .session_recovery import SessionBindingResolver
-from .transaction import TRANSACTION_PHASES
-from .turn_contract_generated import LoopXTurnResultKind
-from .command_validation import TaskValidator, normalize_host_argv
-from .decision_capture import open_regular_capture, private_capture_uid
-from .host_process_transport import (
-    HOST_PROCESS_PARENT_ENV,
-    HOST_PROCESS_RECORD_ENV,
-    HOST_RESULT_MAX_BYTES,
-    run_host_process,
-)
+
+if TYPE_CHECKING:
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from .command_validation import TaskValidator
+    from .recovery import CliStartReplay, TurnRecoveryAssessment
+    from .session_recovery import SessionBindingResolver
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "write_bytes_atomic": ("...file_lock", "write_bytes_atomic"),
+    "COMPLETE_TURN_PLAN_SCHEMA_VERSION": ("..quota.turn_envelope", "COMPLETE_TURN_PLAN_SCHEMA_VERSION"),
+    "FirstPartyHostGoalAdmission": ("..goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
+    "record_failed_host_stage_journal": (".host_failure", "record_failed_host_stage_journal"),
+    "CliStartReplay": (".recovery", "CliStartReplay"),
+    "TurnRecoveryAssessment": (".recovery", "TurnRecoveryAssessment"),
+    "accept_recovered_host_result": (".recovery", "accept_recovered_host_result"),
+    "assess_existing_turn_recovery": (".recovery", "assess_existing_turn_recovery"),
+    "assess_locked_turn_recovery": (".recovery", "assess_locked_turn_recovery"),
+    "host_attempt_requirements": (".recovery", "host_attempt_requirements"),
+    "SessionBindingResolver": (".session_recovery", "SessionBindingResolver"),
+    "TRANSACTION_PHASES": (".transaction", "TRANSACTION_PHASES"),
+    "LoopXTurnResultKind": (".turn_contract_generated", "LoopXTurnResultKind"),
+    "TaskValidator": (".command_validation", "TaskValidator"),
+    "normalize_host_argv": (".command_validation", "normalize_host_argv"),
+    "open_regular_capture": (".decision_capture", "open_regular_capture"),
+    "private_capture_uid": (".decision_capture", "private_capture_uid"),
+    "HOST_PROCESS_PARENT_ENV": (".host_process_transport", "HOST_PROCESS_PARENT_ENV"),
+    "HOST_PROCESS_RECORD_ENV": (".host_process_transport", "HOST_PROCESS_RECORD_ENV"),
+    "HOST_RESULT_MAX_BYTES": (".host_process_transport", "HOST_RESULT_MAX_BYTES"),
+    "run_host_process": (".host_process_transport", "run_host_process"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 MAX_DISPATCH_BYTES = 1_048_576
 # JSON can expand an ASCII control character to a six-byte escape.
@@ -45,9 +76,9 @@ def require_host_recovery_support(
     direct = host.get("kind") == "codex-cli" and isinstance(host_runner, LaunchFinalizingHostRunner)
     generic = host.get("kind") == "generic-cli" and host_runner is None
     if (not (generic or direct) or task_validator is None
-            or plan.get("schema_version") != COMPLETE_TURN_PLAN_SCHEMA_VERSION):
+            or plan.get("schema_version") != _resolve("COMPLETE_TURN_PLAN_SCHEMA_VERSION")):
         raise ValueError("Host receipt recovery requires a complete supported Turn and an independent validator")
-    private_capture_uid()
+    _resolve("private_capture_uid")()
 
 
 @dataclass(frozen=True)
@@ -65,7 +96,7 @@ class GenericHostRecoveryDescriptor:
         # Keep room for the Turn key, which the operator cannot replace.
         if not value:
             raise ValueError("--host-recovery-command-json must contain a command")
-        return cls(tuple(normalize_host_argv([*value, "turn-key"])[:-1]), validator)
+        return cls(tuple(_resolve("normalize_host_argv")([*value, "turn-key"])[:-1]), validator)
 
     def binding(self, project: Path) -> str:
         parts = [self.argv, str(project.resolve())]
@@ -88,7 +119,7 @@ def prepare_host_invocation(
     if host_runner is None:
         if host_argv is None and resume_existing_turn:
             return None, {}
-        argv = normalize_host_argv(host_argv or [])
+        argv = _resolve("normalize_host_argv")(host_argv or [])
         return argv, {"executable": Path(argv[0]).name, "argv_count": len(argv)}
     return None, {"executable": "built-in", "kind": str(planned_host.get("kind") or "codex-cli")}
 
@@ -138,7 +169,7 @@ def capture_host_dispatch(
     path: Path, *, turn_key: str, attempt: int, request: str, argv: Sequence[str],
     descriptor: GenericHostRecoveryDescriptor, project: Path,
 ) -> str:
-    private_capture_uid()
+    _resolve("private_capture_uid")()
     if len(request.encode("utf-8")) > MAX_DISPATCH_BYTES:
         raise ValueError("Host recovery dispatch exceeds the private capture budget")
     raw = (json.dumps(
@@ -152,7 +183,7 @@ def capture_host_dispatch(
         },
         ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ) + "\n").encode("utf-8")
-    write_bytes_atomic(_capture_path(path, attempt), raw, mode=0o600, directory_mode=0o700, fsync_directory=True)
+    _resolve("write_bytes_atomic")(_capture_path(path, attempt), raw, mode=0o600, directory_mode=0o700, fsync_directory=True)
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -201,7 +232,7 @@ def check_pending_codex_dispatch(
     # write still points at the already durable Host attempt, before prompt.
     with turn_runtime_artifact_mutation(path):
         check()
-        write_bytes_atomic(locator, path.stem.encode("ascii"), mode=0o600, directory_mode=0o700, fsync_directory=True)
+        _resolve("write_bytes_atomic")(locator, path.stem.encode("ascii"), mode=0o600, directory_mode=0o700, fsync_directory=True)
 
 
 def record_host_dispatch(
@@ -231,8 +262,8 @@ def recover_host_candidate(
     if not isinstance(expected_sha256, str) or BARE_SHA256_PATTERN.fullmatch(expected_sha256) is None:
         return None
     try:
-        uid = private_capture_uid()
-        with os.fdopen(open_regular_capture(_capture_path(path, attempt)), "rb") as stream:
+        uid = _resolve("private_capture_uid")()
+        with os.fdopen(_resolve("open_regular_capture")(_capture_path(path, attempt)), "rb") as stream:
             info = os.fstat(stream.fileno())
             if info.st_uid != uid or info.st_mode & 0o077:
                 return None
@@ -251,12 +282,12 @@ def recover_host_candidate(
             return None
         output: list[str] = []
         environment = os.environ.copy()
-        environment.pop(HOST_PROCESS_RECORD_ENV, None)
-        environment.pop(HOST_PROCESS_PARENT_ENV, None)
-        process = run_host_process(
+        environment.pop(_resolve("HOST_PROCESS_RECORD_ENV"), None)
+        environment.pop(_resolve("HOST_PROCESS_PARENT_ENV"), None)
+        process = _resolve("run_host_process")(
             [*descriptor.argv, turn_key], project=project, input_text=request,
             timeout_seconds=min(timeout_seconds or 30, 30),
-            stdout_limit_bytes=HOST_RESULT_MAX_BYTES + 256,
+            stdout_limit_bytes=_resolve("HOST_RESULT_MAX_BYTES") + 256,
             on_stdout=output.append, environment=environment,
         )
         if process["outcome"] != "exited" or process["returncode"] != 0 or not process["output_complete"]:
@@ -297,7 +328,7 @@ def _accept_codex_completion(
 
     candidate = witness["candidate"]
     if (session_binding_resolver is None or task_validator is None
-            or candidate.get("result_kind") != LoopXTurnResultKind.VALIDATED_COMPLETION.value
+            or candidate.get("result_kind") != _resolve("LoopXTurnResultKind").VALIDATED_COMPLETION.value
             or candidate.get("turn_key") != journal["turn_key"]
             or not candidate.get("work_evidence") or not candidate.get("validation_evidence")):
         return False
@@ -305,7 +336,7 @@ def _accept_codex_completion(
     if not binding or binding.get("native_session_sha256") != witness["native_session_sha256"]:
         return False
     staged = dict(journal)
-    if not accept_recovered_host_result(
+    if not _resolve("accept_recovered_host_result")(
         staged, plan, candidate, validator=validate_loopx_turn_host_result,
         completion_lifecycle_configured=completion_lifecycle_configured, persist_journal=lambda _: None,
     ):
@@ -315,7 +346,7 @@ def _accept_codex_completion(
         return False
     persist_journal(dict(staged))
     staged.update(task_validation=validation, validation_stage="task_postcondition",
-                  completed_phases=list(TRANSACTION_PHASES[:3]))
+                  completed_phases=list(_resolve("TRANSACTION_PHASES")[:3]))
     persist_journal(staged)
     journal.update(staged)
     return True
@@ -382,13 +413,13 @@ def assess_host_recovery(
         if candidate is not None and goal_admission is not None:
             with goal_admission.launch_lifetime(operation="turn_receipt_recovery_lifetime"):
                 pass
-        return accept_recovered_host_result(
+        return _resolve("accept_recovered_host_result")(
             journal, plan, candidate, validator=validate_loopx_turn_host_result,
             completion_lifecycle_configured=completion_lifecycle_configured,
             persist_journal=persist_journal,
         )
 
-    assessment, original_result_recovered = assess_locked_turn_recovery(
+    assessment, original_result_recovered = _resolve("assess_locked_turn_recovery")(
         journal,
         request,
         goal_id=goal_id,
@@ -405,7 +436,7 @@ def assess_host_recovery(
             and assessment.decision.get("action") == "continue"
             and journal.get("status") == "failed" and "host_dispatch_capture" in journal
             and journal.get("host") == {"executable": "built-in", "kind": "codex-cli"}
-            and host_attempt_requirements(journal)[0]):
+            and _resolve("host_attempt_requirements")(journal)[0]):
         proof = probe_dispatch()
         if proof is None or "candidate" in proof:
             raise ValueError("Retry requires proof that the original Codex dispatch stopped without effects")
@@ -416,13 +447,13 @@ def assess_host_recovery(
         reconciled = dict(journal)
         failure = _host_failure(plan, completed_phases=[],
                                 failed_phase="host_execute", reason="codex_cli_transport_lost")
-        record_failed_host_stage_journal(
+        _resolve("record_failed_host_stage_journal")(
             reconciled, reason=failure["reason"], receipt=failure["receipt"],
             result_kind=failure["receipt"]["result_kind"], failure_kind="transport_lost",
             recovery_kind="resume_session", native_session_sha256=witness["native_session_sha256"],
             persist_journal=lambda _: None,
         )
-        assessment = assess_existing_turn_recovery(
+        assessment = _resolve("assess_existing_turn_recovery")(
             reconciled, request, goal_id=goal_id, agent_id=agent_id, turn_key=turn_key,
             retry_failed=True, session_binding_resolver=session_binding_resolver,
         )

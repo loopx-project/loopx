@@ -1,22 +1,48 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TypedDict, cast
+import importlib
+from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from dataclasses import dataclass
 
-from ...state_projection import actions_are_projection_aligned
-from ..goals.contract_health import project_contract_health_for_goal
-from ..goals.goal_frontier import (
-    autonomous_replan_is_required,
-    autonomous_replan_scope_decision,
-    goal_frontier_is_terminal_no_followup,
-)
-from ..effect_runtime import effect_runtime_result
-from .effective_action import EffectiveAction
-from .effect_program import ReceiptBoundReplayPhase
-from ..todos.contract import normalize_todo_claimed_by
-from ..work_items.work_lane import work_lane_contract_is_due_monitor_attempt
+if TYPE_CHECKING:
+    from .effect_program import ReceiptBoundReplayPhase
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "actions_are_projection_aligned": ("...state_projection", "actions_are_projection_aligned"),
+    "project_contract_health_for_goal": ("..goals.contract_health", "project_contract_health_for_goal"),
+    "autonomous_replan_is_required": ("..goals.goal_frontier", "autonomous_replan_is_required"),
+    "autonomous_replan_scope_decision": ("..goals.goal_frontier", "autonomous_replan_scope_decision"),
+    "goal_frontier_is_terminal_no_followup": ("..goals.goal_frontier", "goal_frontier_is_terminal_no_followup"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "EffectiveAction": (".effective_action", "EffectiveAction"),
+    "ReceiptBoundReplayPhase": (".effect_program", "ReceiptBoundReplayPhase"),
+    "normalize_todo_claimed_by": ("..todos.contract", "normalize_todo_claimed_by"),
+    "work_lane_contract_is_due_monitor_attempt": (
+        "..work_items.work_lane",
+        "work_lane_contract_is_due_monitor_attempt",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def quota_plan_items(plan: dict[str, Any]) -> list[dict[str, Any]]:
@@ -78,7 +104,7 @@ def quota_decision_agent_id(decision: dict[str, Any]) -> str | None:
         if isinstance(decision.get("agent_identity"), dict)
         else {}
     )
-    return normalize_todo_claimed_by(agent_identity.get("agent_id"))
+    return _resolve("normalize_todo_claimed_by")(agent_identity.get("agent_id"))
 
 
 # A Goal whose declared active state file is gone cannot be advanced by an
@@ -136,7 +162,7 @@ def goal_status_health_ok(
     global_registry = status_payload.get("global_registry")
     if isinstance(global_registry, dict) and global_registry.get("ok") is False:
         return False
-    scoped = project_contract_health_for_goal(contract, goal_id=goal_id)
+    scoped = _resolve("project_contract_health_for_goal")(contract, goal_id=goal_id)
     return scoped.get("ok") is True
 
 
@@ -161,7 +187,7 @@ class QuotaRunDecision:
         self, effective_action: str, reason: str, selected_action: Any,
     ) -> tuple[Any, dict[str, Any] | None]:
         """Project the resolved route after receipt, lane and peer overrides."""
-        if effective_action == EffectiveAction.TERMINAL_NO_FOLLOWUP.value:
+        if effective_action == _resolve("EffectiveAction").TERMINAL_NO_FOLLOWUP.value:
             return reason, {
                 "route_decision": effective_action,
                 "reason": reason,
@@ -203,7 +229,7 @@ def refine_quota_recommended_action(
     ):
         refined = work_lane_contract["action"]
 
-    due_monitor_attempt = work_lane_contract_is_due_monitor_attempt(work_lane_contract)
+    due_monitor_attempt = _resolve("work_lane_contract_is_due_monitor_attempt")(work_lane_contract)
     if capability_gate and not due_monitor_attempt and not capability_monitor_fallback:
         if capability_gate.get("action") in {"repair_bridge", "ask_owner", "skip"}:
             refined = (
@@ -218,7 +244,7 @@ def refine_quota_recommended_action(
             runnable = runnable if isinstance(runnable, list) else []
             if any(
                 isinstance(item, dict)
-                and actions_are_projection_aligned(refined, item.get("text"))
+                and _resolve("actions_are_projection_aligned")(refined, item.get("text"))
                 for item in blocked
             ):
                 refined = next(
@@ -287,10 +313,10 @@ def resolve_quota_run_decision(
 ) -> QuotaRunDecision:
     """Apply the ordered final guards for one quota run decision."""
 
-    replan_required = autonomous_replan_is_required(replan_obligation)
+    replan_required = _resolve("autonomous_replan_is_required")(replan_obligation)
     settlement_packet = (replan_obligation or {}).get("settlement_action_packet")
     # Scope evaluation can synthesize a legacy identity; preserve its lazy read boundary.
-    scope = autonomous_replan_scope_decision(
+    scope = _resolve("autonomous_replan_scope_decision")(
         replan_obligation, agent_id=agent_frontier_id,
         registered_agent_ids=registered_agent_ids,
     ) if replan_required and not (inbox_reply_due or inbox_material_review_due) else {}
@@ -302,7 +328,7 @@ def resolve_quota_run_decision(
         if not isinstance(lanes, list):
             lanes = task_orchestration_contract.get("eligible_peer_lanes")
         task_orchestration_lane_count = len(lanes) if isinstance(lanes, list) else 0
-    result = effect_runtime_result("quota.run_decision", {
+    result = _resolve("effect_runtime_result")("quota.run_decision", {
         "normal_delivery_allowed": normal_delivery_allowed,
         "recovery_delivery_allowed": recovery_delivery_allowed,
         "self_repair_allowed": self_repair_allowed,
@@ -323,7 +349,7 @@ def resolve_quota_run_decision(
             and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
         ),
         "replan_settlement_pending": (
-            receipt_bound_replan_phase is ReceiptBoundReplayPhase.SETTLEMENT_PENDING
+            receipt_bound_replan_phase is _resolve("ReceiptBoundReplayPhase").SETTLEMENT_PENDING
             and (replan_obligation or {}).get("selection_binding") == "heartbeat_receipt"
             and isinstance(settlement_packet, dict)
             and settlement_packet.get("settlement_only") is True
@@ -340,7 +366,7 @@ def resolve_quota_run_decision(
         "goal_health_ok": goal_health_ok,
         "inbox_reply_due": inbox_reply_due,
         "inbox_material_review_due": inbox_material_review_due,
-        "terminal_no_followup": goal_frontier_is_terminal_no_followup(
+        "terminal_no_followup": _resolve("goal_frontier_is_terminal_no_followup")(
             projection=goal_frontier_projection),
         "task_orchestration_lane_count": task_orchestration_lane_count,
         "task_orchestration_contract": _guard_strings(
