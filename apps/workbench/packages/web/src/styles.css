@@ -2975,7 +2975,7 @@ html.list-open body {
   align-items: center;
   gap: 2px;
   border-radius: var(--radius-pill);
-  padding: 4px 6px 4px 4px;
+  padding: 4px 8px;
 }
 
 .composer-box.collapsed .composer-context,

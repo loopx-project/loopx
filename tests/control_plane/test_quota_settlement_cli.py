@@ -100,8 +100,11 @@ def _can_run_cli_inprocess(argv: list[str]) -> bool:
     return pythonpath in (None, "", str(REPO_ROOT))
 
 
-def _invoke_loopx_cli(argv: list[str], *, cwd: Path) -> tuple[int, str]:
-    if _can_run_cli_inprocess(argv):
+def _invoke_loopx_cli(
+    argv: list[str], *, cwd: Path, via_subprocess: bool = False,
+) -> tuple[int, str]:
+    # A competing caller must never inherit the parent process's patched selection.
+    if not via_subprocess and _can_run_cli_inprocess(argv):
         from loopx.entrypoint import main as loopx_cli_main
 
         stdout_buf = io.StringIO()
@@ -296,6 +299,7 @@ def _run_cli(
     runtime: Path,
     *args: str,
     cwd: Path = REPO_ROOT,
+    via_subprocess: bool = False,
     raw_guard: bool = True,
 ) -> tuple[int, dict[str, Any]]:
     # Existing guard observers consume the authority decision, independently of
@@ -312,7 +316,7 @@ def _run_cli(
         "json",
         *args,
     ]
-    returncode, stdout = _invoke_loopx_cli(argv, cwd=cwd)
+    returncode, stdout = _invoke_loopx_cli(argv, cwd=cwd, via_subprocess=via_subprocess)
     return returncode, json.loads(stdout)
 
 
@@ -336,6 +340,7 @@ def _run_generated_cli(
     *,
     registry_path: Path,
     cwd: Path = REPO_ROOT,
+    via_subprocess: bool = False,
 ) -> tuple[int, dict[str, Any]]:
     argv = shlex.split(command)
     # The worker renderer may pin this environment's executable explicitly.
@@ -343,7 +348,7 @@ def _run_generated_cli(
     assert argv[0] in {"loopx", str(Path(sys.executable).parent / "loopx")}
     if "--registry" not in argv:
         argv[1:1] = ["--registry", str(registry_path)]
-    returncode, stdout = _invoke_loopx_cli(argv[1:], cwd=cwd)
+    returncode, stdout = _invoke_loopx_cli(argv[1:], cwd=cwd, via_subprocess=via_subprocess)
     return returncode, read_cli_policy_payload(stdout, returncode=returncode)
 
 

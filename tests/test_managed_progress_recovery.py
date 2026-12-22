@@ -364,8 +364,12 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
 
     with monkeypatch.context() as patch:
         patch.setattr(execution_preparation, "exclusive_mutation_file_lock", contention)
+        from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+
+        todo = next(r for r in commands.native_agent_todos(runtime, actor) if r["todo_id"] == tid)
+        operation = advancement_turn_id(todo) if kind == "repair_required" else "contended"
         accepted, created = service.submit(
-            sid, agent_id=actor["agent_id"], operation_id="contended", todo_id=tid, _automatic=kind == "repair_required",
+            sid, agent_id=actor["agent_id"], operation_id=operation, todo_id=tid, _automatic=kind == "repair_required",
         )
         assert created
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
@@ -434,9 +438,14 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
     assert not progress.settle_idle_progress(service, actor)
     assert store.previous_reply_turn(sid)["response"]["native_loopx"] == failed
     assert result["result_kind"] == kind
+    assert capture.read_bytes() == saved
     if kind == "validated_progress":
         _check_recovered_view(store, runtime, turn)
-    assert capture.read_bytes() == saved
+    else:
+        from test_managed_displaced_progress import _expect_fresh_task
+
+        assert progress.recovered_progress(store, turn, controller=runtime) is None
+        _expect_fresh_task(actor, turn, tid, runtime, capture, monkeypatch)
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

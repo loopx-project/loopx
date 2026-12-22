@@ -487,3 +487,41 @@ def test_frontier_candidate_selectors_and_handoff_gates_parity():
         assert [item["todo_id"] for item in route_candidates] == ["todo_route_1"]
         assert route_candidates[0]["route_continuation_replan_required"] is True
         assert route_candidates[0]["route_id"] == "route-a"
+
+
+def test_goal_route_hint_accepts_list_tuple_and_set_handoff_exclusions_without_mutation():
+    import copy
+
+    results: list[dict] = []
+    for container in (["a"], ("a",), {"a"}, frozenset({"a"})):
+        summary = {
+            "handoff_gates": [
+                {
+                    "todo_id": "todo_handoff_blocked",
+                    "gate_state": "blocking",
+                    "excluded_agents": container,
+                    "text": "Handoff blocked for agent a",
+                }
+            ]
+        }
+        before = copy.deepcopy(summary)
+        hint = build_goal_route_hint(
+            agent_identity={"agent_id": "a"},
+            agent_todo_summary=summary,
+            agent_lane_next_action=None,
+            agent_scope_frontier=None,
+            agent_lane_frontier_hint=None,
+            active_state_next_action=None,
+            latest_run_recommended_action=None,
+            selected_recommended_action=None,
+        )
+        assert hint is not None
+        assert summary == before
+        assert hint["route_decision"] == "wait_or_reassign_other_agent_lane"
+        assert hint["counts"]["blocking_handoff_gate_count"] == 1
+        assert [gate["todo_id"] for gate in hint["blocking_handoff_gates"]] == [
+            "todo_handoff_blocked"
+        ]
+        results.append(hint)
+    for result in results[1:]:
+        assert result == results[0]

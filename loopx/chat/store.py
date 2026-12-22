@@ -236,6 +236,10 @@ class ChatSessionBusyError(ValueError):
     """A writer temporarily owns the Session snapshot fence."""
 
 
+class ChatSessionConflictError(ValueError):
+    """The Session executor or snapshot changed before update."""
+
+
 class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
     """Filesystem store kept outside project and public LoopX run history."""
 
@@ -543,7 +547,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
 
     def update_session(self, session_id: str, *, expected_statuses: set[str] | None = None,
                        expected_upstream_thread_id: str | None = None, metadata_review: bool = False,
-                       expected_updated_at: str | None = None,
+                       expected_updated_at: str | None = None, expected_agent_id: str | None = None,
                        quota_recovery: bool = False, preparation_recovery_attempt: int | None = None,
                        answer_review_admission: bool = False,
                        **changes: Any) -> dict[str, Any]:
@@ -551,8 +555,8 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
             payload = self.load_session(session_id)
             if payload is None:
                 raise KeyError("chat session was not found")
-            if expected_updated_at is not None and payload.get("updated_at") != expected_updated_at:
-                raise ValueError("chat session changed before update")
+            if (expected_updated_at is not None and payload.get("updated_at") != expected_updated_at) or (expected_agent_id is not None and payload.get("agent_id") != expected_agent_id):
+                raise ChatSessionConflictError("chat session changed before update" if expected_updated_at is not None and payload.get("updated_at") != expected_updated_at else "chat session executor changed before update")
             if expected_statuses is not None and payload.get("status") not in expected_statuses:
                 raise KeyError("chat session is no longer open")
             if expected_upstream_thread_id is not None and payload.get("upstream_thread_id") != expected_upstream_thread_id:
@@ -1453,9 +1457,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return next(self.previous_reply_turns(session_id, before_turn_id=before_turn_id), None)
 
     def previous_reply_turns(
-        self, session_id: str, *, before_turn_id: str | None = None,
+        self, session_id: str, *, before_turn_id: str | None = None, errors_only: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Read adjacent replies newest first. The bounded journal tail is only an index."""
+        terminal_role = "error" if errors_only else "agent"
         try:
             with (self._session_dir(session_id) / "messages.jsonl").open("rb") as stream:
                 offset = max(0, stream.seek(0, 2) - 512 * 1024)
@@ -1473,7 +1478,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 end = next((i for i, row in enumerate(rows) if row.get("turn_id") == before_turn_id), 0)
                 if not end or rows[end].get("role") != "user":
                     return
-            while end and rows[end - 1].get("role") == "agent":
+            while end and rows[end - 1].get("role") == terminal_role:
                 turn_id = rows[end - 1].get("turn_id")
                 if not isinstance(turn_id, str) or not turn_id:
                     return
@@ -1482,7 +1487,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     return
                 yield turn
                 end -= 1
-                while end and rows[end - 1].get("turn_id") == turn_id and rows[end - 1].get("role") == "agent":
+                while end and rows[end - 1].get("turn_id") == turn_id and rows[end - 1].get("role") == terminal_role:
                     end -= 1
                 if not end or rows[end - 1].get("turn_id") != turn_id or rows[end - 1].get("role") != "user":
                     return

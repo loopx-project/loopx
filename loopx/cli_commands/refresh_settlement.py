@@ -20,6 +20,7 @@ from ..control_plane.effect_program import (
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
+from ..control_plane.quota.execution_preparation import WritebackRegistryBusy
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
@@ -32,14 +33,19 @@ def refresh_from_current_source(
     refresh: Callable[..., dict[str, Any]], /, *,
     original: SettlementIdentity | None = None, root: Path | None = None, **request: Any,
 ) -> dict[str, Any]:
-    """Share one fresh admission across source drift and index contention."""
+    """Share one fresh admission across stale reads and pre-write contention."""
     try:
         return refresh(**request)
     except (StaleCanonicalQuotaSourceError, LockAcquireTimeoutError) as error:
-        # Only an original task can retry accounting admission. Nested
-        # maintenance locks must still yield immediately to the other writer.
+        if isinstance(error, WritebackRegistryBusy):
+            if original is not None and original != error.identity:
+                raise
+            original = error.identity
+        elif isinstance(error, LockAcquireTimeoutError) and not error.waited_for("refresh-state"):
+            # Maintenance and unrelated timeouts still yield to their owners.
+            raise
         if isinstance(error, LockAcquireTimeoutError) and (
-            not error.waited_for("refresh-state") or original is None or not original.todo_id or request.get("dry_run")
+            original is None or not original.todo_id or request.get("dry_run")
         ):
             raise
         goal, agent = request["goal_id"], request.get("agent_id")
@@ -51,6 +57,10 @@ def refresh_from_current_source(
             registry = request["registry_path"]
             if root is None:
                 root = effective_runtime_root(registry, request["runtime_root_override"])
+            if isinstance(error, WritebackRegistryBusy):
+                # The failed attempt has released index and maintenance. Wait
+                # once, then check the receipt and re-enter full lease admission.
+                error.wait_for_release()
             prior = read_heartbeat_settlement(
                 root, goal_id=goal, agent_id=agent, todo_id=todo, turn_instance_id=turn,
                 replan_obligation_id=review, registry_path=registry, goal_ref=request.get("goal_ref"),

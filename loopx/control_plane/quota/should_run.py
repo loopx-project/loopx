@@ -724,6 +724,7 @@ def build_quota_should_run(
     available_capabilities: Any = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: Any = None,
     codex_app_automation_id: Any = None,
     scheduler_execution_context: (
@@ -921,6 +922,7 @@ def build_quota_should_run(
             quota_preview=quota_preview,
             turn_instance_id=turn_instance_id,
             include_agent_todo_detail=include_agent_todo_detail,
+            automatic_todo_ids=automatic_todo_ids,
             runtime_root=runtime_root,
             workspace_path=workspace_path,
             goal_ref=goal_ref,
