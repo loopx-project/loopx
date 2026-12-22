@@ -1,3 +1,5 @@
+import { TaskReturns } from './TaskReturns';
+import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { IconChevron } from './icons';
@@ -152,15 +154,31 @@ function actionSummary(kind: TodoMutationKind, detail: TodoDetail, decision?: st
 
 type TaskSummary = Pick<Task, 'text' | 'evidence' | 'note' | 'reviewMaterials' | 'status'>;
 
+// Collapse wire metadata in the existing evidence view. This is display only.
+function continuationSummary(value: string) {
+  if (!value.trimStart().startsWith('{')) return;
+  try {
+    const entry = JSON.parse(value);
+    if (entry?.kind === 'loopx-explicit-continuation' && typeof entry.work_summary === 'string') {
+      return entry.work_summary.trim();
+    }
+  } catch { /* Free-form notes are displayed verbatim. */ }
+}
+
 function Evidence({ task }: { task: TaskSummary }) {
   const actions = useContext(GoalItemActions);
   const materials = task.reviewMaterials ?? [];
+  const summary = task.note && continuationSummary(task.note);
   return <>
-    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && <p key={value} className="goal-todo-inspector-text">
+    {[...new Set([task.evidence, task.note])].map(value => value?.trim() && (
+      summary && value === task.note ? <details key={value} className="goal-todo-inspector-text">
+        <summary>{summary}</summary>
+        <p>{value}</p>
+      </details> : <p key={value} className="goal-todo-inspector-text">
       {splitAtRefs(value, findMessageRefs(value), ref => !!ref.url || !!actions).map((part, i) =>
         typeof part === 'string' ? part : <GoalArtifact key={i} onOpenFile={actions?.openFile}
           item={{ label: part.text, href: part.url ?? part.text, kind: part.url ? 'link' : 'file' }} />)}
-    </p>)}
+    </p>))}
     {materials.length > 0 && <div className="goal-artifacts">
       {materials.map((item, i) => <GoalArtifact key={i} item={item} onOpenFile={actions?.openFile} />)}
     </div>}
@@ -234,6 +252,7 @@ export function GoalTodoInspector({
   const [detailState, setDetailState] = useState<{ scopeKey: string; selectionEpoch: number; data: TodoDetail; refreshKey: number } | null>(null);
   const [loading, setLoading] = useState(true);
   const [errorState, setErrorState] = useState<{ scopeKey: string; selectionEpoch: number; message: string } | null>(null);
+  const [transfer, setTransfer] = useState<{ epoch: number; busy: boolean; owner?: string; preparedBy?: string }>();
   const [reloadNonce, setReloadNonce] = useState(0);
   const [pendingState, setPendingState] = useState<{ scopeKey: string; selectionEpoch: number; action: PendingActionState } | null>(null);
   const [runReceipt, setRunReceipt] = useState<{ scopeKey: string; selectionEpoch: number; seq: number; message: string } | null>(null);
@@ -577,6 +596,9 @@ export function GoalTodoInspector({
             </>}
           </div>
 
+          {token && !refreshing && !pending && detail.goalId === goalId && detail.todoId === todoId &&
+            <TaskReturns task={detail} token={token} onRefresh={() => setReloadNonce(n => n + 1)} />}
+
           <dl className="goal-todo-inspector-meta">
             <div><dt>{t('loopx.tasks.owner')}</dt><dd>{detail.role === 'user' ? t('loopx.tasks.you') : detail.owner ?? t('loopx.tasks.unassigned')}</dd></div>
             {detail.taskClass ? <div><dt>{t('loopx.tasks.class')}</dt><dd>{formatTaskClassLabel(detail.taskClass)}</dd></div> : null}
@@ -584,6 +606,20 @@ export function GoalTodoInspector({
             {detail.updatedAt ? <div><dt>{t('loopx.tasks.updated')}</dt><dd>{detail.updatedAt}</dd></div> : null}
             {detail.completedAt ? <div><dt>{t('loopx.tasks.inspector.completedAt')}</dt><dd>{detail.completedAt}</dd></div> : null}
           </dl>
+
+          {transfer?.epoch === selectionEpoch && transfer.preparedBy && detail.owner === transfer.preparedBy &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.noteSaved', transfer.preparedBy)}</p>}
+          {transfer?.epoch === selectionEpoch && transfer.owner && detail.owner === transfer.owner &&
+            <p className="goal-task-run-receipt" role="status">{t('loopx.handoff.sentTask', transfer.owner)}</p>}
+          {!readOnly && !pending && token && hasExplicitRegisteredAgents && detail.goalId === goalId &&
+            <TaskHandoffReview detail={detail} agents={availableAgents} token={token}
+              onRefresh={() => setReloadNonce(n => n + 1)} onTransfer={(busy, target, preparedBy) => {
+                if (mountedRef.current && selectionEpochRef.current === selectionEpoch && scopeKeyRef.current === scopeKey) {
+                  setTransfer({ epoch: selectionEpoch, busy, owner: target, preparedBy });
+                  if (target || preparedBy) setReloadNonce(n => n + 1);
+                }
+                if (target || preparedBy) onMutated();
+              }} />}
 
           {(detail.taskClass === 'continuous_monitor' || detail.cadence || detail.nextDueAt || detail.lastCheckedAt || detail.targetKey) ? (
             <section className="goal-todo-inspector-section" data-inspector-section="monitor">
@@ -688,22 +724,22 @@ export function GoalTodoInspector({
               {detail.completionValidationSha256 ? (
                 <div><dt>{t('loopx.tasks.inspector.validationSha')}</dt><dd><code>{detail.completionValidationSha256.slice(0, 12)}</code></dd></div>
               ) : null}
+              {detail.completionValidationHistory.map((entry, idx) => (
+                <div key={idx}>
+                  <dt>{t('loopx.tasks.inspector.ruleChange')} <code>{entry.revision ?? t('common.unknown')}</code></dt>
+                  {entry.actorAgentId ? <dd>{t('loopx.tasks.inspector.ruleEditedBy', entry.actorAgentId)}</dd> : null}
+                  {entry.at ? <dd>{Number.isFinite(Date.parse(entry.at)) ? formatDateTime(entry.at) : entry.at}</dd> : null}
+                  {entry.sha256 && entry.sha256 !== detail.completionValidationSha256 ? (
+                    <dd><code>{entry.sha256.slice(0, 12)}</code></dd>
+                  ) : null}
+                </div>
+              ))}
             </dl>
-            {detail.completionValidationHistory.length > 0 ? (
-              <ul className="goal-todo-inspector-list">
-                {detail.completionValidationHistory.map((entry, idx) => (
-                  <li key={`${idx}:${entry.revision ?? entry.sha256 ?? idx}`}>
-                    {entry.revision ? <code>{entry.revision}</code> : null}{' '}
-                    {entry.status ?? ''}{' '}
-                    {entry.at ?? ''}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
           </details>
 
           {showActions ? (
-            <section className="goal-todo-inspector-section goal-todo-inspector-actions">
+            <section className="goal-todo-inspector-section goal-todo-inspector-actions"
+              ref={node => { if (node) node.inert = transfer?.epoch === selectionEpoch && transfer.busy; }}>
               <h5>{t('loopx.tasks.inspector.actions')}</h5>
               <div className="goal-task-action-row">
                 {canRunMonitorNow ? (

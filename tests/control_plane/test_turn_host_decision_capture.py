@@ -24,6 +24,7 @@ from tests.control_plane.canonical_authority_fixture import (
     managed_module_sqlite_runtime,
 )
 from tests.control_plane.host_process_fixture import assert_host_task_context
+from tests.test_loopx_turn_codex_cli import _session_files
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -770,11 +771,12 @@ def test_todo_scope_turn_requires_unambiguous_native_identity(tmp_path, provider
         codex_bin=executable, model=None, timeout_seconds=20,
         expected_marker=expected_marker, turn_instance_id="native-session-authority")
     code, result = fixture._run_cli([*argv, "--session-scope", "todo", "--execute"])
-    bindings = list((runtime / "goals" / fixture.GOAL_ID / "turn-sessions").glob("*.json"))
+    bindings = _session_files(runtime)
     if returned_id == "session-fixture-0001":
         assert fixture._marker_matches(workspace, expected_marker)
         assert code == 0 and result["status"] == "committed", result
         assert len(bindings) == 1
+        assert bindings[0].parent == runtime / "goals" / fixture.GOAL_ID / "turn-sessions"
         assert json.loads(bindings[0].read_bytes())["session_id"] == returned_id
         assert fixture._quota_spend_count(runtime) == 1
     else:

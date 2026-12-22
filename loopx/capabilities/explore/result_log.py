@@ -20,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict
 
+from .recent_findings import read_recent_explore_findings as read_recent_explore_findings
 from ...file_lock import exclusive_file_lock
 from ...control_plane.runtime.time import chronology_key
 
@@ -313,6 +314,7 @@ def build_explore_finding_event(
     execution_observation: object = None, measurements: object = None,
     work_yardstick: object = None, work_binding: object = None,
     _check_execution_measurements: bool = True,
+    _normalized_measurements: list[Payload] | None = None,
 ) -> Payload:
     safe_goal_id = _safe_goal_id(goal_id)
     safe_title = _require_nonempty_title(title)
@@ -344,10 +346,12 @@ def build_explore_finding_event(
 
         if not node_id:
             raise ValueError("measurements require an explicit node")
-        measured = (
-            normalize_measurements(measurements, execution_observation=event.get("execution_observation"))
-            if _check_execution_measurements else normalize_measurements(measurements)
-        )
+        if _check_execution_measurements:
+            measured = normalize_measurements(measurements, execution_observation=event.get("execution_observation"))
+        elif _normalized_measurements is not None:
+            measured = _normalized_measurements
+        else:
+            measured = normalize_measurements(measurements)
         if any(item["evidence_ref"] not in event_refs for item in measured):
             raise ValueError("measurement evidence must be included in the finding's evidence_refs")
         event["measurements"] = measured
@@ -420,6 +424,7 @@ def validate_explore_result_event(
     event: PayloadView,
     *,
     expected_goal_id: str | None = None,
+    _normalized_measurements: list[Payload] | None = None,
 ) -> Payload:
     """Return one canonical public-safe Explore event or fail closed.
 
@@ -476,6 +481,7 @@ def validate_explore_result_event(
             # original bytes/identities auditable; current views qualify the
             # folded result separately, and append rechecks new writes below.
             _check_execution_measurements=False,
+            _normalized_measurements=_normalized_measurements,
         )
     if summary:
         rebuilt["summary"] = summary

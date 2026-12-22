@@ -39,6 +39,12 @@ from .turn_journal_runtime import interpret_turn_journal_projection
 LOOPX_TURN_RECOVERY_AUDIT_SCHEMA_VERSION = "loopx_turn_recovery_audit_v0"
 CLI_START_REPLAY_GUIDANCE = "Use --resume-turn-instance-id to inspect or recover the original Turn."
 
+_REPLAN_FIELD_REPAIR = (
+    f"Fix the rejected fields. Keep replan_successor_json.text <= {REPLAN_SUCCESSOR_TEXT_MAX_CHARS} chars. "
+    "When changing durable vision fields, include path_delta with "
+    "schema_version='goal_path_delta_v0' and outcome='replan'."
+)
+
 
 @dataclass(frozen=True)
 class CliStartReplay:
@@ -356,15 +362,10 @@ def _is_autonomous_replan_plan(plan: Mapping[str, Any]) -> bool:
 
 
 def _redact_remediation_detail(raw: object, *, limit: int = 240) -> str:
-    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
-    from ..runtime.public_safety import PUBLIC_SAFE_LOCAL_PATH_PATTERNS, compact_text
+    from ..runtime.public_safety import compact_text
+    from .host_candidate import redact_turn_detail
 
-    text = str(raw or "").strip()
-    for pattern in PUBLIC_SAFE_LOCAL_PATH_PATTERNS:
-        text = pattern.sub("<local-path-redacted>", text)
-    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
-        return "private diagnostic omitted"
-    return compact_text(text, limit=limit)
+    return compact_text(redact_turn_detail(raw), limit=limit)
 
 
 def supplement_missing_gap(
@@ -473,9 +474,7 @@ def host_result_contract_retry_remediation(
             )
             return (
                 f"Prior autonomous_replan validation failed: {safe_summary}. "
-                "Fix the rejected fields (keep replan_successor_json.text <= 600 chars, and when "
-                "changing durable vision fields include path_delta with "
-                f"schema_version='goal_path_delta_v0' and outcome='replan' or omit agent_vision_json).{stride_hint}"
+                f"{_REPLAN_FIELD_REPAIR}{stride_hint}"
             )
         return (
             f"Prior task validation failed: {safe_summary}. "
@@ -497,7 +496,7 @@ def host_result_contract_retry_remediation(
         if autonomous_replan:
             return (
                 f"Prior autonomous_replan writeback was rejected: {safe_reason}. "
-                "Fix the rejected vision/path_delta or replan payload before retrying."
+                f"{_REPLAN_FIELD_REPAIR}"
             )
         return (
             f"Prior durable writeback was rejected: {safe_reason}. "

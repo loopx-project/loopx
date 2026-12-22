@@ -9,10 +9,10 @@ import {
   acquireBotEventBusLease, botAppConsumerLockKey, buildApprovalCard, buildInputCard, buildLarkMarkdownReplyCard, buildSafeLarkCliArgv,
   cardActionOf, cardCallbackRpcDispatch, cardByteLength, compactMarkdown, compactPlainText, classifyLarkCliError, clipMarkdownSafe, compactLarkKanbanSyncReceipt, detectBotEventBusConflict, doctorLarkTsProvider,
   exploreBoardStyle, findForbiddenLarkCredentialFlag, fitsFeishuCardBudget, inspectBotEventBusLease, larkMarkdownPostContent, larkReadbackMatchesOutbound, verifyLarkReplyReadback, makeCard,
-  maskFeishuEmails, maskFeishuSecrets, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
+  maskFeishuEmails, maskFeishuSecrets, materialReviewReceipts, planManagedAnswers, planMarkdownRecovery, mdElement, normalizeLarkMarkdownEmphasis, parseCallbackTimestamp,
   imagePostMatches, postRequestBytes, postResourceKeys, privateAnswerImages, privateDeliveryHints, renderLarkKanbanMarkdown, splitLarkMarkdownPosts,
   outboundRpcDispatch, recommendedBotScopeApplyUrl, releaseBotEventBusLease, renderPresetCardTemplate, renewBotEventBusLease,
-  resolveLarkCliExecutable, sanitizeLarkMdText, routedInboxCounts, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
+  resolveLarkCliExecutable, sanitizeLarkMdText, projectRoutedInboxPage, projectRoutedInboxUrgency, routedInboxCounts, selectIdleMentionRetries, selectManagedMentions, selectRoutedInboxPage, sourceProjectionCoverageGuard, splitLarkOutboundText, validateGoalChannelBindingRoute,
 } from "../../packages/loopx-lark/src/index.ts";
 
 const FAKE_VALUE = "zz9y8x7w6v5u4t3s";
@@ -155,7 +155,7 @@ test("reply preparation keeps group roots flat except pinned topics and explicit
   const prepare = (source: unknown, options = {}) => outboundRpcDispatch({
     op: "prepare_reply", value: "  done 🚀  ", policy: "source_context", source, limit: 1, ...options,
   });
-  const root = { text: "done 🚀", placement: "chat_root" };
+  const root = { text: "done 🚀", placement: "chat_root", contentFormat: "text", mentions: {} };
   const thread = { ...root, placement: "source_thread" };
   assert.deepEqual(prepare(group), root);
   assert.deepEqual(prepare(group, { topicRoot: "om_other" }), root);
@@ -167,6 +167,42 @@ test("reply preparation keeps group roots flat except pinned topics and explicit
   assert.deepEqual(prepare(null, { policy: "source_thread", limit: null }), root);
   assert.throws(() => prepare(null), /delivery limit/);
   assert.throws(() => prepare(group, { value: "文".repeat(50000) }), /150 KB/);
+});
+
+test("reply format, normalized text and canonical mention kinds travel together", () => {
+  const prepare = (value: string) => outboundRpcDispatch({ op: "prepare_reply", value, preserveFormat: true });
+  assert.deepEqual(prepare(" **Result**   🚀 "), {
+    text: "**Result**   🚀", placement: "chat_root", contentFormat: "markdown", mentions: {},
+  });
+  const tags = '<at user_id="ou_bot">Bot</at> <at user_id="on_user">User</at>';
+  assert.deepEqual(prepare(tags + "   🚀"), {
+    text: tags + " 🚀", placement: "chat_root", contentFormat: "text",
+    mentions: { ou_bot: "open_id", on_user: "union_id" },
+  });
+  assert.throws(() => prepare(tags + '<at union_id="ou_bot">Bot</at>'), /ambiguous/);
+});
+
+test("member responses prove the exact requested kind and unique bot aliases only", () => {
+  const bot = { member_id: "ou_bot", app_id: "cli_bot" };
+  assert.deepEqual(outboundRpcDispatch({ op: "member_identities", value: [bot] }), ["ou_bot"]);
+  const verify = (open_id: unknown, user_id: unknown = { users: [{ user_id: "user" }] }) =>
+    outboundRpcDispatch({ op: "verify_mentions", expected: { ou_bot: "open_id", user: "user_id" },
+      responses: { open_id, user_id } });
+  const data = { bots: [bot] };
+  assert.deepEqual(verify({ ok: true, code: 0, data }), { cli_bot: "ou_bot" });
+  assert.deepEqual(verify({ users: [bot] }), {});
+  assert.deepEqual(verify({ items: [{ open_id: "ou_bot" }] }), {});
+  assert.equal(verify({ bots: [bot], users: [{ member_id: "user" }] }, { users: [] }), null);
+  for (const invalid of [{ ok: false, data }, { ok: "true", data }, { code: 1, data },
+    { data: { ...data, ok: false } }, { ...data, member_id_type: "union_id" },
+    { bots: [{ union_id: "ou_bot" }] }, { users: [{ inviter: bot }] },
+    { users: [], items: [bot] }, { bots: [{ ...bot, open_id: "ou_other" }] }]) {
+    assert.equal(verify(invalid), null);
+  }
+  for (const partial of [{ bots: [bot, { ...bot, member_id: "ou_other" }] },
+    { ...data, has_more: true }, { ...data, truncations: [{ member_type: "bot" }] }]) {
+    assert.deepEqual(verify(partial), {});
+  }
 });
 
 test("@loopx/lark cli-runner blocks all 11 inline credential flags and binds explicit --profile", () => {
@@ -534,6 +570,48 @@ test("routed inbox reserves replies and shares the remaining places by route", (
   ], limit: 4 }), [3, 0, 2, 1]);
 });
 
+test("joined guidance cannot lift a read-only veto or invent a speak grant", () => {
+  const page = projectRoutedInboxPage({ rows: [
+    [0, 1, false, [true, true, true]], [1, 2, false, [false, false, true]],
+    [2, 3, false, [false, true, false]], [3, null, true, null],
+  ], limit: 4 });
+  assert.deepEqual(page.map(([index, guidance]) => [index, guidance?.outbound_reply_allowed,
+    guidance?.speak_request_allowed, guidance?.proactive_speak_request_allowed,
+    guidance?.mention_speak_request_allowed]), [
+    [0, false, false, false, false], [1, false, true, false, true],
+    [2, false, true, true, false], [3, undefined, undefined, undefined, undefined],
+  ]);
+});
+
+test("routed urgency keeps healthy observations visible without granting a wakeup for unreadable chats", () => {
+  const route = {
+    enabled: true, thread_complete: true, pending_count: 1, reply_allowed: false, reply_due: true,
+    oldest_pending_at: "2026-01-02T00:00:00+00:00", oldest_pending_age_seconds: 0,
+    direct_question_count: 0, direct_mention_count: 1, reply_to_bot_count: 0, attention_required_count: 1,
+    material_review_count: 0, material_attachment_count: 0, material_review_due: false, material_review_drain_limit: 1,
+  };
+  const joined = { count: 3, observed: 2, pending: 0, withPending: 0, authorizedPending: true,
+    enabled: true, thread_complete: true };
+  const args = { configured: [route], joined, deferMaterial: false };
+  const partial = projectRoutedInboxUrgency(args);
+  assert.equal(partial.enabled, true);
+  assert.equal(partial.thread_complete, false);
+  assert.equal(partial.reply_due, false);
+  assert.equal(partial.oldest_pending_age_seconds, 0);
+  assert.equal(projectRoutedInboxUrgency({ ...args, configured: [{ ...route, reply_allowed: true }] }).reply_due, true);
+  const older = "2026-01-01T00:00:00+00:00";
+  const recovered = projectRoutedInboxUrgency({ ...args, joined: {
+    ...joined, observed: 3, pending: 4, withPending: 2, oldest_pending_at: older, oldest_pending_age_seconds: 86400,
+  } });
+  assert.equal(recovered.thread_complete, true);
+  assert.equal(recovered.reply_due, true);
+  assert.equal(recovered.pending_count, 5);
+  assert.equal(recovered.routes_with_pending_count, 3);
+  assert.equal(recovered.oldest_pending_at, older);
+  assert.equal(recovered.oldest_pending_age_seconds, 86400);
+  assert.equal(recovered.material_review_due, false);
+});
+
 test("joined activity never schedules material review or changes the configured page limit", () => {
   const quiet = {
     pending_count: 2, direct_question_count: 1, direct_mention_count: 0, reply_to_bot_count: 1,
@@ -555,4 +633,111 @@ test("joined activity never schedules material review or changes the configured 
   const onlyQuiet = routedInboxCounts({ ...args, configured: [quiet] });
   assert.equal(onlyQuiet.material_review_due, false);
   assert.equal(onlyQuiet.material_review_drain_limit, 20);
+});
+
+test("material recovery distinguishes pending work, partial evidence and verified final answers", () => {
+  const read = (rows: Parameters<typeof materialReviewReceipts>[0]["rows"], verified = true) =>
+    materialReviewReceipts({ rows, ack_routes_verified: verified });
+  const ambiguous = read([["pending", false, "sent_verified", false, true]], false);
+  assert.equal(ambiguous.recovery_available, false);
+  assert.equal(read([["pending", false, "pending", false, false]], false).recovery_available, false);
+  assert.equal(read([["committed", true, null, false, false]], false).verification.ok, true);
+  assert.equal(read([["pending", false, "pending", false, false]]).recovery_available, true);
+  for (const status of ["readback_unavailable", "source_changed", "not_captured", null]) {
+    assert.equal(read([["pending", false, status, false, false]]).recovery_available, false);
+    assert.equal(read([[status, false, "pending", false, false]]).recovery_available, false);
+  }
+  for (const flag of [false, null, undefined, 1, "true"] as unknown as boolean[]) {
+    const result = read([["pending", false, "sent_verified", true, flag]]);
+    assert.equal(result.verification.ok, false);
+    assert.equal(result.recovery_available, false);
+    assert.deepEqual(result.receipts, [null]);
+  }
+  const mixed = read([
+    ["committed", false, "sent_verified", true, false],
+    ["pending", false, "sent_verified", false, true],
+    ["pending", false, "sent_verified", true, true],
+    ["pending", false, "pending", true, false],
+  ]);
+  assert.equal(mixed.recovery_available, false);
+  assert.equal(mixed.verification.settled_count, 1);
+  assert.deepEqual(mixed.receipts, [
+    { receipt_kind: "material_review", acknowledged: false },
+    { receipt_kind: "reply", acknowledged: false },
+    { receipt_kind: "reply", acknowledged: true },
+    null,
+  ]);
+});
+
+test("managed answers recover verified posts without repeating them", () => {
+  const rows: Parameters<typeof planManagedAnswers>[0]["rows"] = [
+    ["pending", false, false, false], ["pending", true, false, true], ["sent_verified", false, true, true],
+    ["sent_verified", true, true, false], ["sent_verified", false, false, true], [null, null, false, false],
+    ["readback_unavailable", false, false, true], ["pending", null, false, false], ["pending", false, false, true],
+  ];
+  for (const hasAnswer of [false, true]) {
+    assert.deepEqual(planManagedAnswers({rows, hasAnswer}), [
+      hasAnswer ? "send" : "answer_empty", "already_processed", "delivered", "already_processed",
+      null, null, null, null, hasAnswer ? "recover" : null,
+    ]);
+  }
+});
+
+test("an idle timeout needs an unanswered attempt, including during reaction cleanup", () => {
+  type Attempt = Parameters<typeof selectIdleMentionRetries>[0]["rows"][number];
+  const clear: Attempt = ["timed_out", true, "failed_cleaned", null, false, false, false, true, "pending", false];
+  const cleanup: Attempt = ["timed_out", true, "cleanup_pending", "failed_cleaned", false, false, false, true, "pending", false];
+  const blocked: Attempt[] = [
+    ["failed", true, "failed_cleaned", null, false, false, false, true, "pending", false],
+    ["timed_out", false, "failed_cleaned", null, false, false, false, true, "pending", false],
+    ["timed_out", true, "cleanup_pending", "delivered", false, false, false, true, "pending", false],
+    ["timed_out", true, "cleanup_pending", null, false, false, false, true, "pending", false],
+    ["timed_out", true, "pending", null, false, true, false, true, "pending", false],
+    ["timed_out", true, "pending", null, false, false, true, true, "pending", false],
+    ["timed_out", true, "pending", null, false, false, false, false, "pending", false],
+    ["timed_out", true, "pending", null, false, false, false, true, "sent_verified", false],
+    ["timed_out", true, "pending", null, false, false, false, true, "pending", true],
+  ];
+  assert.deepEqual(selectIdleMentionRetries({ rows: [clear, cleanup, ...blocked] }),
+    [true, true, ...blocked.map(() => false)]);
+});
+
+test("managed mentions distinguish live steering, delayed replies and one-shot ambient grants", () => {
+  const rows = [
+    [true, false, true, true, false, false, true, false, 101, false], // provider mention
+    [true, false, true, false, false, false, true, false, 101, false], // legacy text
+    [true, false, false, false, true, true, true, false, 102, false], // verified reply
+    [true, false, false, false, true, false, true, false, 102, false],
+    [true, false, false, false, false, false, true, false, null, true], // approved ambient
+    [true, true, true, true, false, false, true, false, 102, true], // context only
+    [false, false, true, true, false, false, true, false, 102, true], // non-human
+    [true, false, true, true, false, false, true, false, 100, false],
+    [true, false, true, true, false, false, true, false, 103, false],
+    [true, false, true, true, false, false, false, true, 102, false],
+  ] as const;
+  assert.deepEqual(selectManagedMentions({rows, live: null}),
+    [true, true, true, false, true, false, false, true, true, true]);
+  assert.deepEqual(selectManagedMentions({rows, live: [100, 102]}),
+    [true, false, true, false, false, false, false, false, false, false]);
+  assert.deepEqual(selectManagedMentions({rows, live: [102, 100]}), rows.map(() => false));
+  const legacy = [[null, false, true, true, false, false, true, false, 101, false]] as const;
+  assert.deepEqual(selectManagedMentions({rows: legacy, live: null}), [true]);
+  assert.deepEqual(selectManagedMentions({rows: legacy, live: [100, 102]}), [false]);
+});
+
+test("markdown recovery validates one contiguous prefix before any provider reads", () => {
+  const text = "测".repeat(20000);
+  const count = splitLarkMarkdownPosts(text, {}).length;
+  const input = { text, template: {}, count, sent: 0, positions: ["0"], started: 0, cursor: true,
+    matches: true, completed: false, attempted: true, direct: false, resume: true };
+  assert.ok(count > 1);
+  assert.equal(planMarkdownRecovery(input)?.verify, 0);
+  assert.equal(planMarkdownRecovery(input)?.action, "resume");
+  const readOnly = planMarkdownRecovery({ ...input, resume: false });
+  assert.equal(readOnly?.verify, 1);
+  assert.equal(readOnly?.action, "pending");
+  for (const bad of [{ sent: 2 }, { count: count + 1 }, { positions: ["1"] }, { started: 1 },
+    { matches: false }, { completed: true }, { cursor: false }, { positions: ["0", "0"], sent: 1 }]) {
+    assert.equal(planMarkdownRecovery({ ...input, ...bad }), null);
+  }
 });

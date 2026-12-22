@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import parse_qs, urlparse
 
+from . import ingress_common, steward_uploads
+
 from ..presentation import configuration_api as config_api
 from ..presentation.codex_accounts_api import CodexAccountService
 if TYPE_CHECKING:
@@ -31,12 +33,7 @@ from . import TodoReviewPreviewConflict, redact_local_paths
 from ..hosts.errors import CodexChatAgentError
 from ..capabilities.native_chat.project_context import ChatProjectContexts
 from .action_normalization import WorkspaceNotGranted
-from .attachments import (
-    CHAT_JSON_MAX_BYTES,
-    CHAT_TURN_MAX_BODY_BYTES,
-    local_image_capabilities,
-    validate_chat_turn_envelope,
-)
+from .attachments import CHAT_JSON_MAX_BYTES, CHAT_TURN_MAX_BODY_BYTES, local_image_capabilities
 from .actions import ChatActionService, ProtectedActionGate, goal_workspace_labels, goal_workspace_ref
 from ..control_plane.collaboration.action_store import ACTION_KINDS, ActionConflictError, ChatActionStore
 from ..control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
@@ -45,7 +42,6 @@ from .goal_subagent_api import (
     add_goal_subagent_capability,
     add_goal_subagent_routes,
 )
-from .ingress_common import ChatTurnAcceptanceReadError, ChatTurnPreconditionFailed, local_turn_input
 from .result_files_api import ChatResultFilesRequestMixin
 from ..capabilities.native_chat.model_settings_api import ChatModelSettingsRequestMixin, handle_managed_handoff
 from ..capabilities.native_chat.queue_api import ChatQueueRequestMixin
@@ -57,7 +53,7 @@ from .runtime import (
     ChatTurnAcceptanceUnavailableError,
     ChatSessionConfigurationRejectedError,
 )
-from .manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_projection
+from .manager import MANAGER_AGENT_GOAL_ID, manager_capabilities_with_steward_projection
 from .session_open import ManagedSessionConflict, open_chat_session, session_context
 from ..file_lock import LockAcquireTimeoutError
 from .ssh_source_api import SshSourceRequestMixin
@@ -315,6 +311,7 @@ class ChatHTTPServer(background_api.BackgroundServicesServerMixin, DisconnectSaf
 
 
 class ChatRequestHandler(
+    steward_uploads.StewardUploadRequestMixin,
     ChatResultFilesRequestMixin,
     background_api.BackgroundServicesRequestMixin,
     ChatModelSettingsRequestMixin,
@@ -598,9 +595,6 @@ class ChatRequestHandler(
             status=201,
         )
 
-    def _local_image_controller(self) -> ChatRuntimeController | None:
-        return self.server.runtime_controller if is_loopback_host(str(self.server.server_address[0])) else None
-
     def _session_turn(self, session_id: str) -> None:
         self.server.runtime_controller.recover_exited_turn(session_id)
         session = self.server.chat_store.load_session(session_id)
@@ -608,10 +602,18 @@ class ChatRequestHandler(
             self._send_error("chat session was not found", status=404, session_invalidated=True,
                              turn_replay_safe=True, delivery_state="not_delivered")
             return
+        session = self._local_attachment_session(session)
         try:
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES)
-            message, version, attachments = local_turn_input(session, body, local_controller=self._local_image_controller())
+            message, version, attachments = ingress_common.local_turn_input(
+                session, body, local_controller=self._local_image_controller())
+            uploads = (steward_uploads.resolve_turn_uploads(self.server.chat_store.root, session_id, body.get("uploads"))
+                       if "uploads" in body else [])
             client_turn_id = _compact_text(body.get("client_turn_id"), limit=160) or uuid.uuid4().hex
+        except steward_uploads.UploadOwnershipError as exc:
+            self._send_error(str(exc), status=403, error_code="steward_upload_owner",
+                             turn_replay_safe=True, delivery_state="not_delivered")
+            return
         except (ValueError, TypeError, OverflowError) as exc:
             self._send_error(str(exc), turn_replay_safe=True, delivery_state="not_delivered")
             return
@@ -635,6 +637,7 @@ class ChatRequestHandler(
                 turn, created = self.server.runtime_controller.enqueue_turn(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
+                    **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]) if context else None, objective=runtime_objective, origin="web",
                 )
             else:
@@ -642,8 +645,10 @@ class ChatRequestHandler(
                 turn, created = self.server.runtime_controller.submit_turn(
                     session_id=session_id, client_turn_id=client_turn_id,
                     message=message, attachments=attachments,
+                    **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
                     if_session_updated_at=version,
+                    **({"resume_queued_turn_id": body["resume_queued_turn_id"]} if "resume_queued_turn_id" in body else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -676,7 +681,7 @@ class ChatRequestHandler(
                 )
                 return
             response = completed.get("response")
-        except ChatTurnPreconditionFailed as exc:
+        except ingress_common.ChatTurnPreconditionFailed as exc:
             self._send_error(str(exc), status=409, error_code="managed_session_conflict",
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
@@ -685,7 +690,7 @@ class ChatRequestHandler(
                              error_code="runtime_error" if exc.error_code == "resume_failed" else exc.error_code,
                              delivery_state="not_delivered", turn_replay_safe=True)
             return
-        except (ChatTurnAcceptanceUnavailableError, ChatTurnAcceptanceReadError):
+        except (ChatTurnAcceptanceUnavailableError, ingress_common.ChatTurnAcceptanceReadError):
             self._send_error(
                 "Chat turn acceptance is temporarily unavailable.",
                 status=503,
@@ -752,7 +757,10 @@ class ChatRequestHandler(
             project_provider=lambda rows: self._link_history_images(
                 session_id, session, selection, project_private_reply_history(store, session, rows)))
         if "session" in payload:
-            if caps := local_image_capabilities(session, self._local_image_controller()):
+            if (controller := self._local_image_controller()) is not None:
+                caps = local_image_capabilities(session, controller)
+                if session.get("session_mode") == "managed_runtime":
+                    caps["steering"] = ingress_common.session_live_steering_supported(session, controller=controller)
                 payload["session"] = {**payload["session"], **caps}
             if markers:
                 payload["session"] = media.summary(payload["session"], markers)
@@ -956,22 +964,11 @@ class ChatRequestHandler(
         try:
             local = is_loopback_host(str(self.server.server_address[0]))
             body = self._read_json(max_bytes=CHAT_TURN_MAX_BODY_BYTES if local else CHAT_JSON_MAX_BYTES)
-            if set(body) - {"message", "client_ingress_id", "attachments"}:
-                raise ValueError("unknown steering field")
-            validate_chat_turn_envelope(body)
-            attachments = body.get("attachments", [])
-            if not isinstance(attachments, list) or (attachments and not local):
-                raise ValueError("steering images require a local image list")
-            message = body.get("message")
-            ingress_id = body.get("client_ingress_id")
-            if not isinstance(message, str) or not (message.strip() or attachments) or len(message) > 12000:
-                raise ValueError("a message of 1–12000 characters or an image is required")
-            if not isinstance(ingress_id, str) or not ingress_id.strip():
-                raise ValueError("client_ingress_id is required")
+            message, ingress_id, attachments = ingress_common.steering_turn_input(body, local=local)
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
+            from ..capabilities.native_chat.queued_admission import steer_web_turn, steering_message_id
             if local:
-                from ..capabilities.native_chat.queued_admission import steer_web_turn
                 def disconnected() -> bool:
                     readable, _, _ = select.select([self.connection], [], [], 0)
                     return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
@@ -1003,9 +1000,9 @@ class ChatRequestHandler(
             )
             return
         self._send_json({
-            "ok": True, "schema_version": "loopx_chat_turn_steer_v1",
-            "session_id": session_id, "turn_id": turn["turn_id"],
-            "client_ingress_id": ingress_id, "status": "delivered", "created": created,
+            "ok": True, "schema_version": "loopx_chat_turn_steer_v1", "status": "delivered",
+            "session_id": session_id, "turn_id": turn["turn_id"], "created": created,
+            "client_ingress_id": ingress_id, "message_id": steering_message_id(ingress_id),
         })
 
     def _interrupt_turn(self, session_id: str, turn_id: str) -> None:
@@ -1581,15 +1578,14 @@ class ChatRequestHandler(
             # separate requests and execution retain their own discovery.
             adapters = self.server.runtime_controller.capabilities()
             host_container = _compact_text(self.headers.get("X-LoopX-Host-Container"), limit=40) or None
+            manager, adapters = manager_capabilities_with_steward_projection(
+                self.server.runtime_controller, self.server.chat_store,
+                endpoint_capabilities=adapters, host_container=host_container,
+            )
             capabilities = {
                 "ok": True,
                 "schema_version": "loopx_chat_capabilities_v1",
-                "manager": manager_capabilities_projection(
-                    self.server.runtime_controller,
-                    self.server.chat_store,
-                    endpoint_capabilities=adapters,
-                    host_container=host_container,
-                ),
+                "manager": manager,
                 "runtime_identity": self.server.runtime_identity,
                 "agent_backend": "multi_adapter",
                 "sandbox": "read-only",
@@ -1627,8 +1623,7 @@ class ChatRequestHandler(
             GOAL_SOURCE_STRATEGIES_PATH: self._goal_source_strategies,
             GOAL_SOURCE_DOCUMENT_PATH: self._goal_source_document,
             GOAL_SOURCE_EXECUTION_PATH: self._goal_source_execution,
-            "/api/chat/todo/handoff": self._todo_handoff,
-            "/api/chat/todo/detail": self._todo_detail,
+            **self._todo_get_routes(),
             "/api/chat/completed-todos": self._completed_todos,
             "/api/chat/explore-results": self._explore_results,
             RESEARCH_ANALYSIS_PATH: self._research_analysis_read,
@@ -1669,6 +1664,8 @@ class ChatRequestHandler(
             return self._session_oar_status(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":
             return handle_loopx_request(self, parts[3])
+        if len(parts) == 6 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "uploads":
+            return self._download_steward_upload(parts[3], parts[5])
         if len(parts) == 4 and parts[:3] == ["api", "chat", "sessions"]:
             return self._session_snapshot(parts[3])
         if len(parts) == 7 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "turns" and parts[6] == "events":
@@ -1716,6 +1713,7 @@ class ChatRequestHandler(
             CHAT_PROJECTION_MESSAGES_PATH: self._record_projection_exchange,
             CHAT_ACTION_PREVIEW_PATH: self._action_preview,
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
+            "/api/chat/todo/handoff": lambda: self._todo_handoff(post=True),
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
             DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,
@@ -1740,6 +1738,8 @@ class ChatRequestHandler(
         add_goal_subagent_routes(post_dispatch, handler=self)
         if path in post_dispatch:
             return post_dispatch[path]()
+        if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "uploads":
+            return self._upload_steward_file(parts[3])
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "native-turn":
             return self._managed_native_turn(parts[3], execute=True)
         if len(parts) == 5 and parts[:3] == ["api", "chat", "sessions"] and parts[4] == "loopx":

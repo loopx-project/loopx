@@ -72,21 +72,73 @@ export function expectedLarkMentionIdentities(text: string): Record<string, stri
   return expected;
 }
 
+function successfulResponse(payload: Record<string, unknown>): boolean {
+  return (payload.ok === undefined || payload.ok === true) &&
+    (payload.code === undefined || payload.code === 0);
+}
+
+function asObj(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+// Only direct members of a successful list are evidence. A nested operator,
+// inviter or error payload may carry the very identity we are looking for.
+function* memberRows(value: unknown, kind?: MentionIdentityKind) {
+  const response = !kind && Array.isArray(value) ? { items: value } : asObj(value);
+  if (!successfulResponse(response)) return;
+  const data = response.data === undefined ? response : asObj(response.data);
+  if (!successfulResponse(data)) return;
+  if (kind && [response, data].some(row => row.member_id_type !== undefined && row.member_id_type !== kind)) return;
+  // The raw list endpoint uses items. The CLI separates users and bots.
+  const buckets = data.users === undefined && data.bots === undefined ? ["items"] : ["users", "bots"];
+  const capped = Array.isArray(data.truncations) && data.truncations.some(row => asObj(row).member_type === "bot");
+  for (const bucket of buckets) {
+    const rows = data[bucket];
+    if (!Array.isArray(rows)) continue;
+    // A partial list proves direct membership but cannot establish a unique bot alias.
+    const bot = bucket === "bots" && !capped && !data.has_more;
+    for (const row of rows) yield { member: asObj(row), bot };
+  }
+}
+
 export function collectLarkMemberIdentities(value: unknown): string[] {
   const found = new Set<string>();
-  const keys = new Set(["member_id", ...MENTION_ID_KEYS]);
-  const visit = (node: unknown): void => {
-    if (Array.isArray(node)) {
-      node.forEach(visit);
-    } else if (node !== null && typeof node === "object") {
-      for (const [k, child] of Object.entries(node as Record<string, unknown>)) {
-        if (keys.has(k) && typeof child === "string" && child.trim()) found.add(child.trim());
-        else visit(child);
+  for (const { member } of memberRows(value)) {
+    for (const key of ["member_id", ...MENTION_ID_KEYS]) {
+      const id = member[key];
+      if (typeof id === "string" && id.trim()) found.add(id.trim());
+    }
+  }
+  return [...found].sort();
+}
+
+function verifiedMentionAliases(
+  expected: Record<string, unknown>, responses: Record<string, unknown>,
+): Record<string, string> | null {
+  const missing = new Set(Object.keys(expected));
+  const aliases = new Map<string, string | null>();
+  for (const kind of MENTION_ID_KEYS) {
+    // A bot can have different ids across queries. Check uniqueness within
+    // each id type before combining only the requested aliases across types.
+    const bots = new Map<string, string | null>();
+    for (const { member, bot } of memberRows(responses[kind], kind)) {
+      if (member.member_id_type !== undefined && member.member_id_type !== kind) continue;
+      const raw = member.member_id === undefined ? member[kind] : member.member_id;
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const id = raw.trim();
+      if (member[kind] !== undefined && member[kind] !== raw) continue;
+      if (expected[id] === kind) missing.delete(id);
+      const app = member.app_id;
+      if (bot && typeof app === "string" && app) {
+        bots.set(app, bots.has(app) && bots.get(app) !== id ? null : id);
       }
     }
-  };
-  visit(value);
-  return [...found].sort();
+    for (const [app, id] of bots) {
+      if (id && expected[id] === kind) aliases.set(app, aliases.has(app) ? null : id);
+    }
+  }
+  if (missing.size) return null;
+  return Object.fromEntries([...aliases].filter((entry): entry is [string, string] => entry[1] !== null));
 }
 
 export function normalizedLarkLines(value: unknown): string {
@@ -315,26 +367,30 @@ function countOccurrences(haystack: string, needle: string): number {
   return count;
 }
 
+/** An outbound dry run must describe exactly one successful request. */
+export function larkPreviewBody(payload: Record<string, unknown>): Record<string, unknown> | null {
+  if (!successfulResponse(payload)) return null;
+  const data = payload.data;
+  const nested = data && typeof data === "object" && "api" in data ? data.api : undefined;
+  if (payload.api !== undefined && nested !== undefined) return null;
+  const calls = payload.api === undefined ? nested : payload.api;
+  if (!Array.isArray(calls) || calls.length !== 1) return null;
+  const body = calls[0]?.body;
+  return body && typeof body === "object" && !Array.isArray(body) ? body : null;
+}
+
+export function textPreviewBodyMatches(body: Record<string, unknown>, text: string): boolean {
+  if (body.msg_type !== undefined && body.msg_type !== "text") return false;
+  const actual = extractContentText(body);
+  return !!actual && normalizedLarkLines(actual) === normalizedLarkLines(text);
+}
+
 export function larkProviderPreviewMatchesOutbound(options: {
   readonly outboundText: string;
   readonly payload: Record<string, unknown>;
 }): boolean {
-  const payload = options.payload;
-  const apiCalls = Array.isArray(payload.api)
-    ? payload.api
-    : payload.data !== null && typeof payload.data === "object" && !Array.isArray(payload.data)
-      ? (payload.data as Record<string, unknown>).api
-      : null;
-  if (!Array.isArray(apiCalls)) return false;
-  const expectedNormalized = normalizedLarkLines(options.outboundText);
-  for (const call of apiCalls) {
-    if (!call || typeof call !== "object" || Array.isArray(call)) continue;
-    const body = (call as Record<string, unknown>).body;
-    if (!body || typeof body !== "object" || Array.isArray(body)) continue;
-    const previewText = extractContentText(body);
-    if (previewText && normalizedLarkLines(previewText) === expectedNormalized) return true;
-  }
-  return false;
+  const body = larkPreviewBody(options.payload);
+  return body !== null && textPreviewBodyMatches(body, options.outboundText);
 }
 
 export function larkReadbackMatchesOutbound(options: {
@@ -486,7 +542,6 @@ function defaultReplyPlacement(
 export function outboundRpcDispatch(payload: unknown): unknown {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) raiseValueError("outboundRpcDispatch payload must be an object");
   const req = payload as Record<string, unknown>;
-  const asObj = (v: unknown): Record<string, unknown> => (v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {});
   switch (String(req.op ?? "")) {
     case "mention_prefix": {
       const mentions = Array.isArray(req.mentions)
@@ -503,13 +558,17 @@ export function outboundRpcDispatch(payload: unknown): unknown {
     }
     case "expected_mentions":
       return expectedLarkMentionIdentities(String(req.text ?? ""));
+    case "verify_mentions":
+      return verifiedMentionAliases(asObj(req.expected), asObj(req.responses));
     case "member_identities":
       return collectLarkMemberIdentities(req.value);
     case "normalized_lines":
       return normalizedLarkLines(req.value);
     case "prepare_reply": {
       const source = req.source == null ? null : asObj(req.source);
-      const preserveFormat = Boolean(req.preserveFormat);
+      // Structured mentions always use the member-verified text transport.
+      const preserveFormat = Boolean(req.preserveFormat) &&
+        !new RegExp(AT_MENTION_SOURCE, "i").test(String(req.value ?? ""));
       const text = normalizeLarkOutboundText(req.value, {
         limit: source || req.limit === null ? null : typeof req.limit === "number" ? req.limit : undefined,
         preserveFormat,
@@ -517,7 +576,11 @@ export function outboundRpcDispatch(payload: unknown): unknown {
       // Check the encoded text before building CLI arguments. The sender also
       // checks the complete request returned by the provider preview.
       if (!preserveFormat) validateLarkTextRequestSize({ content: JSON.stringify({ text }) });
-      return { text, placement: defaultReplyPlacement(req.policy, source, String(req.topicRoot ?? "").trim()) };
+      return {
+        text, placement: defaultReplyPlacement(req.policy, source, String(req.topicRoot ?? "").trim()),
+        contentFormat: preserveFormat ? "markdown" : "text",
+        mentions: preserveFormat ? {} : expectedLarkMentionIdentities(text),
+      };
     }
     case "normalize_text":
       return normalizeLarkOutboundText(req.value, {

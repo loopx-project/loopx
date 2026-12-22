@@ -116,11 +116,20 @@ def native_agent_todos(
     raw_todos = result["todos"]
     if not isinstance(raw_todos, Sequence) or isinstance(raw_todos, (str, bytes)):
         raise TypeError("todos payload must be a sequence")
-    return [
-        {str(k): v for k, v in row.items()}
-        for row in raw_todos
-        if isinstance(row, Mapping)
-    ]
+    rows = [{str(k): v for k, v in row.items()} for row in raw_todos if isinstance(row, Mapping)]
+    workspace = actor.get("workspace_path")
+    if execution_holds is not None and isinstance(workspace, str) and workspace:
+        from ...control_plane.agents.workspace_guard import repository_execution_holds
+
+        targets = [row for row in rows if row.get("task_repository") and row.get("todo_id")
+                   and row.get("claimed_by") == actor["agent_id"] and row.get("status") == "open"
+                   and row.get("task_class") == "advancement_task"]
+        if targets:
+            goal = load_goal_from_registry(registry_path, goal_id)
+            if goal is None:
+                raise ValueError("the managed Goal is unavailable")
+            execution_holds.update(repository_execution_holds(goal, str(actor["agent_id"]), targets, Path(workspace)))
+    return rows
 
 
 def native_goal_periodic_report_config(controller: _GoalSourceController, goal_id: str) -> Mapping[str, object]:
@@ -346,6 +355,29 @@ def _try_adopt_claim_lease(
             runtime_root=runtime_root,
         ):
             return None
+        # Adoption changes the execution key before the managed Turn runs
+        # its normal guard. Check the receiver using the same preparation
+        # owner now, while a refusal still leaves the original lease intact.
+        if retained.get("write_workspace") is not None:
+            from ...control_plane.quota.execution_preparation import project_selected_todo_execution_preparation
+
+            workspace = request["actor"].get("workspace_path")
+            if not isinstance(workspace, str) or not Path(workspace).is_absolute():
+                raise ValueError("a worktree-bound claim requires the managed session workspace")
+            preparation = project_selected_todo_execution_preparation(
+                runtime_root=runtime_root, registry_path=registry_path, goal_id=goal_id, agent_id=owner,
+                selected_todo={"todo_id": request["todo_id"]}, workspace_path=Path(workspace),
+            )
+            if preparation is None:
+                raise ValueError("the original task lease could not be verified")
+            if preparation["delivery_allowed"] is not True:
+                raise NativeStewardCommandError({
+                    "ok": False, "error_code": preparation["reason_code"], "error": preparation.get("reason"),
+                })
+            if preparation.get("lease_epoch") != retained["lease_epoch"] or preparation.get("lease_proof") != {
+                "idempotency_key": retained["idempotency_key"], "expected_version": retained["version"],
+            }:
+                raise ValueError("the original task execution lease changed")
         return _adopt_same_agent_claim_lease(
             controller,
             todo_args=todo_args,
@@ -622,7 +654,9 @@ class ExternalStewardCommissionMixin:
                 "canonical_acceptance_attested": False})
         return facts
 
-    def todo_confirmation_reply(self, request_ref: str, response: dict[str, Any]) -> str:
+    def todo_confirmation_reply(
+        self, request_ref: str, response: dict[str, Any], *, terminal_delivery_started: bool = False,
+    ) -> str:
         """Project the completed reply and optional Todo or PR-merge preview through Core.
 
         The original request journal freezes expiry and idempotency before IO.
@@ -644,17 +678,33 @@ class ExternalStewardCommissionMixin:
             selected = self.bindings.resolve(binding_id=row["binding_id"], **row["source"])
             if selected["binding"]["context_kind"] != "steward":
                 return message
+            cached_reply = row.get("todo_confirmation_reply")
+            if protected is not None and terminal_delivery_started and cached_reply is not None:
+                return str(cached_reply)
             if self.actions is None:
-                return message + ("\n\n受保护操作尚未执行：当前宿主的确认入口不可用。" if protected and not proposals else "\n\n待办尚未写入：当前宿主的确认入口不可用。")
-            if row.get("todo_confirmation_reply") is not None:
-                return str(row["todo_confirmation_reply"])
+                if protected is not None:
+                    return "当前宿主的确认入口不可用，无法创建预览。"
+                return message + "\n\n待办尚未写入：当前宿主的确认入口不可用。"
+            if cached_reply is not None:
+                reply = str(cached_reply)
+                if protected is None or row.get("todo_confirmation_reply_host_only") is True:
+                    return reply
+                # The old producer joined the exact stored model reply and host blocks
+                # with a blank line. Recover the host blocks without issuing a new preview.
+                host_reply = reply.removeprefix(f"{message}\n\n")
+                if host_reply == reply or not host_reply.strip():
+                    host_reply = "无法核对旧合并预览的宿主结果。请在原对话重新生成预览。"
+                row.update(todo_confirmation_reply=host_reply, todo_confirmation_reply_host_only=True)
+                _ext._atomic_write_json(path, row)
+                return host_reply
             context = selected["context"]
             if "todo_confirmation_created_at" not in row:
                 row["todo_confirmation_created_at"] = _ext.datetime.now(timezone.utc).isoformat()
                 _ext._atomic_write_json(path, row)
             created = row["todo_confirmation_created_at"]
             proposal_context = _steward_proposal_context(context, created, dt_cls=_ext.datetime)
-            lines = [message]
+            # A model proposal precedes validation. Only the host can report its outcome.
+            lines = [message] if protected is None else []
             for index, todo in enumerate(proposals):
                 try:
                     request = {"action_kind": "todo.create", "summary": str(todo["text"]),
@@ -684,6 +734,8 @@ class ExternalStewardCommissionMixin:
                     created=created, expiry=proposal_context["expires_at"], protected=protected))
             reply_text = "\n\n".join(lines)
             row["todo_confirmation_reply"] = reply_text
+            if protected is not None:
+                row["todo_confirmation_reply_host_only"] = True
             _ext._atomic_write_json(path, row)
             return reply_text
 

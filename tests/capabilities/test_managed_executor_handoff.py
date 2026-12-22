@@ -7,6 +7,7 @@ import pytest
 
 from loopx.capabilities.native_chat.managed_worktree import observed_worktree
 from loopx.capabilities.native_chat.model_settings_api import handle_managed_handoff
+from loopx.chat.agent import CodexChatAgentError
 from loopx.chat.oar_chat_adapter import OarChatAdapter
 from tests.capabilities.test_managed_delivery_worktree import _peer_checkout
 from tests.capabilities.test_managed_turn_operator_inbox import _deliver, _worker_inbox
@@ -150,6 +151,118 @@ def test_handoff_keeps_source_on_unavailable_target_or_a_competing_request(stewa
     assert runtime.adapters[sid] is source
     assert store.queued_turns(sid)[0]["message"] == "Please wait."
     assert post()[0] == 409 and len(client.opens) == 2
+
+
+def _transferred_reader(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    proof = store.accept_managed_turn(sid, client_turn_id="read-proof", message="Read the original.").turn["turn_id"]
+    store.update_turn(sid, proof, status="completed")
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="agent", text="Read the original.", turn_id=proof)
+    assert post()[0] == 200
+    runtime.adapters.pop(sid).close_session()
+    return store, runtime, sid, client, post, proof
+
+
+@pytest.mark.parametrize("native", ["other-thread", None])
+def test_resumed_reader_checks_the_native_thread_before_dispatch(steward, tmp_path, monkeypatch, native):
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, "sqlite")
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Read the new revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": native})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    thread = moved["upstream_thread_id"]
+    assert client.opens[-1]["resume"] == thread
+    assert not client.prompts and not client.live_sessions and sid not in runtime.adapters
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+    # The guarded launch cannot bypass a queued input. Explicit session
+    # recovery must retry that same accepted Turn on a confirmed connection.
+    queued = store.turn_for_client(sid, "read-again")
+    assert queued["status"] == "queued"
+    runtime.resume_session(session_id=sid, work_dir=request["work_dir"], objective=request["objective"])
+    assert finish(runtime, queued)["status"] == "completed"
+    assert client.opens[-1]["resume"] == thread and len(client.prompts) == 1
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tmp_path, monkeypatch, provider):
+    store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, provider)
+    moved, transcript = store.load_session(sid), store.messages(sid)
+    retry = {"from_executor": "agy-cli", "reconnect_after_turn_id": proof}
+    status, response = post(**retry)
+    assert status == 200, response
+    assert response["session"]["managed_permission"]["adapter_mode"] == "unrestricted_explicit"
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"]
+    assert Path(client.opens[-1]["cwd"]) == observed_worktree(store, moved)
+    assert len(client.opens) == 2 and not client.prompts
+    assert store.load_session(sid) == moved and store.messages(sid) == transcript
+
+    # An attached adapter is never evicted or replaced on a retry.
+    assert post(**retry)[0] == 409
+    runtime.adapters.pop(sid).close_session()
+    for fields in [
+        {"if_session_updated_at": "old"}, {"goal_instance_id": "other"}, {"managed_agent_id": "other"},
+        {"if_permission_mode": "workspace_write"}, {"confirm_unrestricted": False}, {"executor": "pi"},
+        {"reconnect_after_turn_id": "0" * 32}, {"agent_model_id": "other"}, {"agent_reasoning_effort": None},
+    ]:
+        assert post(**{**retry, **fields})[0] in (400, 409), fields
+    assert len(client.opens) == 2 and sid not in runtime.adapters
+
+    original = client.open_session
+    for native in ("different-thread", None):
+        with monkeypatch.context() as local:
+            local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": native})
+            assert post(**retry)[0] in (409, 424)
+        assert not client.live_sessions and sid not in runtime.adapters
+
+    def during_open(params):
+        result = original(params)
+        store.create_queued_turn(sid, client_turn_id="pending", message="Wait for me.")
+        return result
+
+    monkeypatch.setattr(client, "open_session", during_open)
+    assert post(**retry)[0] == 409
+    assert not client.live_sessions and sid not in runtime.adapters
+    assert post(**retry)[0] == 409
+    assert len(client.opens) == 5 and not client.prompts
+    assert store.queued_turns(sid)[0]["message"] == "Wait for me."
+    *earlier, pending = store.messages(sid)
+    assert earlier == transcript and pending["text"] == "Wait for me."
+    assert store.load_session(sid)["upstream_thread_id"] == moved["upstream_thread_id"]
+
+
+@pytest.mark.parametrize("change", ["pause", "prepared"])
+def test_reconnect_respects_even_unpublished_new_input(steward, tmp_path, monkeypatch, change):
+    store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, "sqlite")
+    before = store.load_session(sid)
+    if change == "pause":
+        store.update_session(sid, continue_goal=False)
+    else:
+        def crash(*args):
+            raise OSError("interrupted after prepare")
+
+        with monkeypatch.context() as fault:
+            fault.setattr(store, "_remember_client_turn_hint", crash)
+            with pytest.raises(OSError, match="interrupted after prepare"):
+                store.accept_managed_turn(sid, client_turn_id="new", message="Keep this input.")
+        assert store.load_session(sid) == before
+        assert store.messages(sid)[-1]["turn_id"] == proof
+        pending = store.turn_for_client(sid, "new")
+        assert pending["_acceptance"]["phase"] == "prepared"
+
+    current = store.load_session(sid)
+    assert post(from_executor="agy-cli", reconnect_after_turn_id=proof)[0] == 409
+    assert store.load_session(sid) == current and sid not in runtime.adapters
+    assert len(client.opens) == 1 and not client.prompts
+    if change == "prepared":
+        assert store.turn_for_client(sid, "new") == pending
 
 
 def test_failed_replan_projection_keeps_the_original_managed_receiver(steward, tmp_path, monkeypatch):
@@ -495,7 +608,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
 ):
     """Unprompted OAR sessions rotate on `oar_resume_cwd_unlisted`; cross-executor `.precommit-retry` failure unlocks 1 `.admission-retry`."""
     from loopx.capabilities.native_chat import managed_retry
-    from loopx.chat.session_open import _should_rotate_oar_resume_thread
+    from loopx.chat.session_open import _can_recover_empty_oar_resume, _oar_resume_cwd_failure
     from loopx.hosts.errors import CodexChatAgentError
     from loopx.hosts.oar_client import OarHostError
 
@@ -510,8 +623,16 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     unlisted_exc.__cause__ = OarHostError(
         code="oar_resume_cwd_unlisted", message="session not listed yet", failure_kind="session_missing",
     )
-    # Unprompted OAR thread rotates safely on unlisted resume.
-    assert _should_rotate_oar_resume_thread(unlisted_exc, store=store, session=moved, work_dir=worktree) is True
+    # An older executor has a completed Turn, but the new OAR thread is empty.
+    def may_recover():
+        is_cwd_error, reason = _oar_resume_cwd_failure(unlisted_exc)
+        assert is_cwd_error and reason == "not_listed"
+        return _can_recover_empty_oar_resume(
+            runtime, store.load_session(sid), selected_agent=moved["agent_id"],
+            native_resume=moved["upstream_thread_id"], accepted_turn_id=None, reason=reason,
+        )
+
+    assert may_recover() is True
 
     # Once a prompt turn has run on the current upstream_thread_id, unlisted refusal must NOT silently discard history.
     t_ran, _ = store.create_queued_turn(sid, client_turn_id="chat-1", message="hi")
@@ -523,9 +644,7 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
         upstream_turn_id="oar-turn-1",
         response={"message": "hello"},
     )
-    assert _should_rotate_oar_resume_thread(
-        unlisted_exc, store=store, session=store.load_session(sid), work_dir=worktree,
-    ) is False
+    assert may_recover() is False
 
     # Cross-executor `.precommit-retry` zero-write `host_failure` on prior host unlocks one `.admission-retry` slot.
     actor = {
@@ -622,14 +741,19 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     assert prev_turn["turn_id"] == t1["turn_id"]
 
 
-def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch, provider):
     """After handoff, a retry of a selection must honor the same reset as the first attempt."""
+    from dataclasses import replace
     from datetime import datetime, timezone
 
     from loopx.capabilities.native_chat import managed_retry as retry
+    from loopx.capabilities.turn_start import attach_turn_start_effects
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+    from tests.control_plane.test_turn_start_capability_hooks import _hook, _result
 
     store, runtime, *_ = steward
-    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
@@ -671,6 +795,23 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
     assert probe(slot + ".progress.2", op, prior) is None
+
+    # A provider reaction does not set the local write flag. Keep the real
+    # dispatch attached to the same stored failure across repeated probes.
+    for wrote in (False, True):
+        registration = _hook(lambda: _result(external_writes_performed=wrote, local_private_state_mutated=False))
+        dispatch = dispatch_turn_start_hooks([replace(
+            registration, requested_write_scope=(*registration.requested_write_scope, "provider_message_reaction"),
+        )])
+        assert dispatch["failures"] == [] and dispatch["results"][0]["external_writes_performed"] is wrote
+        failed = {**native, "effects": dict(native["effects"])}
+        attach_turn_start_effects(failed, dispatch)
+        assert failed["effects"]["state_written"] is False
+        store.update_turn(sid, turn["turn_id"], response={"native_loopx": failed})
+        for _ in range(2):
+            recorded = store.turn_for_client(sid, "managed." + op)
+            assert probe(slot, op, recorded) == (None if wrote else slot + ".quota-retry.1")
+    assert store.turn_for_client(sid, "managed." + slot + ".quota-retry.1") is None
     assert not client.prompts
 
 
@@ -722,3 +863,192 @@ def test_machine_loop_default_is_confirmed_and_snapshotted_only_for_new_codex_me
     assert store.load_session(before["session_id"])["managed_permission_mode"] == "workspace_write"
     assert "managed_permission_mode" not in store.create_session(**args, upstream_thread_id="ordinary")
     assert store.create_session(**args, **member, upstream_thread_id="after")["managed_permission_mode"] == "unrestricted_explicit"
+
+
+@pytest.mark.parametrize(("reason", "activity"), [
+    ("not_listed", "empty"),
+    ("not_listed", "unattributed"),
+    ("not_listed", "unknown-turn"),
+    ("not_listed", "current-output"),
+    ("not_listed", "completed"),
+    ("other_cwd", "empty"),
+    ("cwd_unreported", "empty"),
+    ("listing_unavailable", "empty"),
+])
+def test_handoff_resume_replaces_only_the_unprompted_current_thread(
+    steward, tmp_path, monkeypatch, reason, activity,
+):
+    """Retire only attributable history. Never replay it on the new executor."""
+    from loopx.hosts.oar_client import OarHostError
+
+    sid, client, post, *_ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    store, runtime, *_ = steward
+    prior = next(row for row in store.messages(sid) if row.get("role") == "agent" and row.get("turn_id"))
+    prior_id = {"unattributed": None, "unknown-turn": "unknown"}.get(activity, prior["turn_id"])
+    store.append_message(sid, role="agent", text="PRIOR_GENERATION_MARKER_DO_NOT_REPLAY", turn_id=prior_id)
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    current = moved["upstream_thread_id"]
+    history = moved["upstream_context_history"]
+    assert len(history) == 1 and history[0]["thread_id"] != current and history[0]["handoff_at"]
+    runtime.adapters.pop(sid).close_session()
+
+    if activity == "completed":
+        ran, _ = store.create_queued_turn(sid, client_turn_id="current-gen-turn-1", message="hi")
+        store.update_turn(sid, ran["turn_id"], status="completed", completed_at=ran["created_at"],
+                          upstream_turn_id="current-oar-turn-1", response={"message": "current answer"})
+        store.append_message(sid, role="agent", text="current answer", turn_id=ran["turn_id"])
+        store.release_active_turn(sid, ran["turn_id"])
+
+    accepted, _ = store.create_turn(sid, client_turn_id="after-handoff", message="Inspect readiness")
+    store.update_session(sid, status="busy", active_turn_id=accepted["turn_id"], last_error_code=None)
+    if activity == "current-output":
+        store.append_message(sid, role="agent", text="Partial answer", turn_id=accepted["turn_id"])
+    original_open = client.open_session
+    attempts = []
+
+    def refuse_resume(params, **kwargs):
+        attempts.append(params.get("resume"))
+        if params.get("resume"):
+            raise OarHostError("oar_resume_cwd_mismatch", "resume refused",
+                               failure_kind="session_missing", reason=reason)
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", refuse_resume)
+
+    def resume():
+        return runtime._ensure_adapter_locked(
+            store.load_session(sid), work_dir=observed_worktree(store, moved),
+            objective="Inspect readiness", accepted_turn_id=accepted["turn_id"],
+        )
+
+    if reason != "not_listed" or activity != "empty":
+        with pytest.raises(CodexChatAgentError, match="Handoff") as failed:
+            resume()
+        assert failed.value.error_code == "resume_failed"
+        assert attempts == [current] and not client.prompts
+        assert store.load_session(sid)["upstream_thread_id"] == current
+    else:
+        adapter = resume()
+        assert attempts == [current, None]
+        replacement = adapter.upstream_thread_id
+        assert replacement != current and store.load_session(sid)["upstream_thread_id"] == replacement
+        assert adapter.start_turn("Inspect readiness")["message"] == "Ready."
+        prompt, = client.prompts
+        assert client._native_ids[prompt["sessionKey"]] == replacement
+        assert "PRIOR_GENERATION_MARKER_DO_NOT_REPLAY" not in json.dumps(prompt)
+        assert "Runtime response." not in json.dumps(prompt)
+    assert store.load_session(sid)["upstream_context_history"] == history
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_only_an_unchanged_failed_read_can_reconnect_without_an_answer(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    key = "read-attempt"
+    turn = store.accept_managed_turn(sid, client_turn_id=key, message="Read the original.").turn["turn_id"]
+    store.update_turn(sid, turn, status="failed", error_code="usage_limit_exceeded",
+                      completed_at="2026-01-02T00:00:00Z", delta_count=0)
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="error", text="No response.", turn_id=turn)
+    assert post()[0] == 200
+    runtime.adapters.pop(sid).close_session()
+    moved, transcript = store.load_session(sid), store.messages(sid)
+    standard = dict(from_executor="agy-cli", reconnect_after_turn_id=turn)
+    retry = dict(**standard, failed_read_client_turn_id=key)
+    assert post(**standard)[0] == 409
+    assert post(**retry, reconnect_evidence={"status": "failed"})[0] == 400
+    assert post(failed_read_client_turn_id=key)[0] == 400
+    for change in [{"failed_read_client_turn_id": "other"}, {"failed_read_client_turn_id": None},
+                   {"reconnect_after_turn_id": "0" * 32}, {"if_session_updated_at": "old"}]:
+        assert post(**{**retry, **change})[0] in (400, 409)
+    for change in [{"error_code": "other"}, {"delta_count": 1}, {"status": "running"}, {"response": "partial"},
+                   {"completed_at": None}]:
+        original = store.load_turn(sid, turn)
+        store.update_turn(sid, turn, **change)
+        assert post(**retry)[0] in (400, 409)
+        store.update_turn(sid, turn, **{field: original.get(field) for field in change})
+    for change in [{"message": "Different request."}, {"origin": "loopx"}]:
+        with monkeypatch.context() as local:
+            load_turn = store.load_turn
+            local.setattr(store, "load_turn", lambda *args: {**load_turn(*args), **change})
+            assert post(**retry)[0] == 409
+    assert len(client.opens) == 1 and sid not in runtime.adapters
+    assert post(**retry)[0] == 200
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"]
+    assert not client.prompts and store.load_session(sid) == moved and store.messages(sid) == transcript
+    assert post(**retry)[0] == 409
+    runtime.adapters.pop(sid).close_session()
+    opening = client.open_session
+
+    def during_open(params):
+        reply = opening(params)
+        store.append_message(sid, role="user", text="Later request.", turn_id="9" * 32)
+        return reply
+
+    monkeypatch.setattr(client, "open_session", during_open)
+    assert post(**retry)[0] == 409
+    assert sid not in runtime.adapters and not client.live_sessions and not client.prompts
+    assert len(client.opens) == 3 and store.load_session(sid) == moved
+
+
+@pytest.mark.parametrize("provider,change", [
+    ("file", None), ("sqlite", None), ("sqlite", "pause"), ("sqlite", "output"), ("sqlite", "competing"),
+])
+def test_only_the_reviewed_queued_member_input_can_reconnect(steward, tmp_path, monkeypatch, provider, change):
+    from loopx.chat.ingress_common import ChatTurnPreconditionFailed, local_turn_input
+
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, provider)
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Check the revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": "other"})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    failed = store.load_session(sid)
+    queued = store.turn_for_client(sid, request["client_turn_id"])
+    assert queued["status"] == "queued" and failed["last_error_code"] == "resume_failed"
+    transcript = store.messages(sid)
+    retry = dict(request, if_session_updated_at=failed["updated_at"])
+    recover = dict(retry, resume_queued_turn_id=queued["turn_id"])
+    body = {k: recover[k] for k in ("message", "client_turn_id", "resume_queued_turn_id", "if_session_updated_at")}
+    assert local_turn_input(failed, body, local_controller=None) == (request["message"], failed["updated_at"], [])
+    for invalid in ({"resume_queued_turn_id": None}, {"resume_queued_turn_id": "bad"}, {"delivery": "queue"},
+                   {"attachments": []}, {"uploads": []}, {"client_turn_id": ""}, {"if_session_updated_at": None}):
+        with pytest.raises(ValueError):
+            local_turn_input(failed, {**body, **invalid}, local_controller=None)
+    for refused in (retry, dict(recover, client_turn_id="other"), dict(recover, message="Other"),
+                    dict(recover, resume_queued_turn_id="a" * 32), dict(recover, if_session_updated_at="old")):
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**refused)
+    assert not client.prompts and sid not in runtime.adapters
+    assert store.load_session(sid) == failed and store.messages(sid) == transcript
+    if change:
+        if change == "pause":
+            def pause_during_open(params):
+                store.update_session(sid, continue_goal=False)
+                return original(params)
+
+            monkeypatch.setattr(client, "open_session", pause_during_open)
+        elif change == "output":
+            store.append_message(sid, role="agent", text="Partial answer", turn_id=queued["turn_id"])
+        else:
+            store.create_queued_turn(sid, client_turn_id="another", message="Another question")
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+        assert not client.prompts and store.load_turn(sid, queued["turn_id"])["status"] == "queued"
+        if change == "pause":
+            assert store.load_session(sid)["continue_goal"] is False
+        return
+    accepted, created = runtime.submit_turn(**recover)
+    assert not created and accepted["turn_id"] == queued["turn_id"]
+    assert finish(runtime, accepted)["status"] == "completed"
+    with pytest.raises(ChatTurnPreconditionFailed):
+        runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+    replay, created = runtime.submit_turn(**request)
+    assert not created and replay["turn_id"] == queued["turn_id"] and replay["status"] == "completed"
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"] and len(client.prompts) == 1
+    assert [m for m in store.messages(sid) if m["role"] == "user"] == [m for m in transcript if m["role"] == "user"]

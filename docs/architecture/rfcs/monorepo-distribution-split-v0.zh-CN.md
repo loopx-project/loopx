@@ -825,6 +825,9 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    的可执行文件，探测新二进制不会重启已有服务。D1 仍待决策。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
+   默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；
+   选择 `auto` 或请求公开执行导出后，才加载既有 owner。这缩小 Core 的 Python
+   加载闭包，不代表退出 Python 编排或完成全部 D2 验收。
 3. **D3 — shim 存活期。** 负责人：发布负责人。选项：一个 minor 版本（建议）或两个。截止：M1。
 4. **D4 — 索引位置。** 本 RFC 列在"控制面内核、状态与迁移"还是"运行时、Capability 与协作集成"。建议：内核章节，因为预算测试与 `loopx-core` 边界由内核负责。
 

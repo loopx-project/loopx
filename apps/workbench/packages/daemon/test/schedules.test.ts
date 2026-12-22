@@ -75,6 +75,8 @@ let scheduler: Scheduler;
 
 interface RunJson {
   id: string;
+  turnId: string | null;
+  startedAt: string;
   status: 'running' | 'done' | 'quiet' | 'error' | 'skipped' | 'missed';
   threadId: string | null;
   message: string | null;
@@ -98,6 +100,8 @@ interface ScheduleJson {
   endAt: string | null;
   maxRuns: number | null;
   runCount: number;
+  activeRun: RunJson | null;
+  reachedLimit: 'maxRuns' | 'endAt' | null;
   lastRun: RunJson | null;
   problem: string | null;
 }
@@ -711,19 +715,126 @@ for (const admitting of [false, true]) {
   });
 }
 
-test('schedules: a previous run still going means the next one is skipped', async () => {
-  const s = await createSchedule({ ...scheduleBody, name: '慢任务' });
-  hold();
-  try {
-    await api(`/api/schedules/${s.id}/run`, { method: 'POST' });
-    const skipped = (await (await api(`/api/schedules/${s.id}/run`, { method: 'POST' })).json()) as { status: string; message?: string };
-    assert.equal(skipped.status, 'skipped');
-    assert.equal(store.getSchedule(s.id)?.runCount, 1, 'overlap skips do not count');
-  } finally {
-    release();
-  }
-  const run = await settle(s.id);
-  assert.equal(run?.status, 'done');
+async function readSchedule(id: string) {
+  const list = await (await api('/api/schedules')).json() as ScheduleJson[];
+  return list.find(s => s.id === id)!;
+}
+
+async function heldRun(t: TestContext, maxRuns: number, stopReason: 'end_turn' | 'error' | 'cancelled') {
+  const now = Date.parse('2026-01-02T08:00:00Z');
+  t.mock.timers.enable({ apis: ['Date'], now });
+  const entered = deferred(), finish = deferred(), ended = deferred();
+  const session = stubSession();
+  const prompt = t.mock.method(session, 'prompt', async () => {
+    entered.resolve();
+    await finish.promise;
+    return stopReason === 'error' ? { stopReason, error: 'build failed' } : { stopReason };
+  });
+  t.mock.method(stubAdapter, 'start', async () => session);
+  const { id } = await createSchedule({ ...scheduleBody, cron: '0 9 * * *', timezone: 'UTC', maxRuns });
+  t.after(() => { finish.resolve(); scheduler.remove(id); });
+  const runNow = async () => {
+    const response = await api(`/api/schedules/${id}/run`, { method: 'POST' });
+    assert.equal(response.status, 202);
+    return response.json() as Promise<{ status: string }>;
+  };
+  assert.deepEqual(await runNow(), { status: 'running' });
+  await entered.promise;
+  const [run] = await runsOf(id);
+  assert.equal(run.status, 'running');
+  assert.ok(run.threadId && run.turnId);
+  const unsubscribe = manager.subscribe(ev => {
+    if (ev.turnId === run.turnId && (ev.type === 'turn.done' || ev.type === 'turn.error')) ended.resolve();
+  });
+  t.after(unsubscribe);
+  // The first admission has returned. A busy skip now has a strictly later receipt.
+  t.mock.timers.setTime(now + 1000);
+  const complete = async () => {
+    finish.resolve();
+    await ended.promise;
+    assert.equal(prompt.mock.callCount(), 1);
+    assert.equal(store.listEventsOfType(run.threadId!, 'turn.started').length, 1);
+    return readSchedule(id);
+  };
+  return { id, run, runNow, complete, session };
+}
+
+for (const [reason, status] of [['end_turn', 'done'], ['error', 'error'], ['cancelled', 'skipped']] as const) {
+  test(`schedules: read back the final start through settlement (${reason})`, { timeout: 5000 }, async t => {
+    const { id, run, runNow, complete } = await heldRun(t, 1, reason);
+    const current = await readSchedule(id);
+    assert.equal(current.enabled, false);
+    assert.equal(current.nextRunAt, null);
+    assert.equal(current.runCount, 1);
+    assert.equal((await runNow()).status, 'skipped');
+    assert.deepEqual(await runsOf(id), [run], 'exhaustion rejects before recording a skip');
+    const settled = await complete();
+    assert.deepEqual(current.activeRun, run);
+    assert.deepEqual(current.lastRun, run);
+    assert.equal(current.reachedLimit, 'maxRuns');
+    assert.equal(settled.activeRun, null);
+    assert.equal(settled.runCount, 1);
+    assert.equal(settled.lastRun?.id, run.id);
+    assert.equal(settled.lastRun?.status, status);
+    assert.equal(settled.lastRun?.turnId, run.turnId);
+    assert.deepEqual(await runsOf(id), [settled.lastRun]);
+  });
+}
+
+test('schedules: a pending or refused stop does not hide the final run', { timeout: 5000 }, async t => {
+  const { id, run, complete, session } = await heldRun(t, 1, 'end_turn');
+  const stopping = deferred(), refuse = deferred();
+  t.mock.method(session, 'cancel', async () => {
+    stopping.resolve();
+    await refuse.promise;
+    throw new Error('stop refused');
+  });
+  const rejected = assert.rejects(manager.cancelTurn(run.threadId!), /stop refused/);
+  await stopping.promise;
+  const pending = await readSchedule(id);
+  refuse.resolve();
+  await rejected;
+  const resumed = await readSchedule(id);
+  await complete();
+  assert.deepEqual(pending.activeRun, run);
+  assert.deepEqual(resumed.activeRun, run);
+});
+
+test('schedules: read back a busy run independently of a newer skip', { timeout: 5000 }, async t => {
+  const { id, run, runNow, complete } = await heldRun(t, 2, 'end_turn');
+  assert.equal((await runNow()).status, 'skipped');
+  const [skip, ...older] = await runsOf(id);
+  assert.deepEqual(older, [run]);
+  assert.equal(skip.status, 'skipped');
+  assert.equal(skip.turnId, null);
+  assert.ok(skip.startedAt > run.startedAt);
+  const current = await readSchedule(id);
+  const settled = await complete();
+  assert.equal(current.runCount, 1);
+  assert.ok(current.enabled && current.nextRunAt);
+  assert.deepEqual(current.lastRun, skip);
+  assert.deepEqual(current.activeRun, run);
+  assert.equal(settled.activeRun, null);
+  assert.deepEqual(settled.lastRun, skip);
+  assert.equal(settled.runCount, 1);
+  assert.deepEqual((await runsOf(id)).map(r => [r.id, r.status]), [[skip.id, 'skipped'], [run.id, 'done']]);
+});
+
+test('schedules: a paused task and an excluded next fire are distinct from reaching the deadline', async t => {
+  const endAt = '2026-01-02T09:00:00.000Z';
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse(endAt) - 1000 });
+  const s = await createSchedule({ ...scheduleBody, cron: '0 9 * * *', timezone: 'UTC', endAt });
+  const paused = await createSchedule({ ...scheduleBody, enabled: false });
+  t.after(() => { scheduler.remove(s.id); scheduler.remove(paused.id); });
+  assert.equal(s.enabled, true);
+  assert.equal(s.nextRunAt, null);
+  t.mock.timers.setTime(Date.parse(endAt));
+  const expired = await readSchedule(s.id);
+  assert.equal(expired.enabled, false);
+  assert.equal(expired.reachedLimit, 'endAt');
+  assert.equal(s.reachedLimit, null);
+  assert.equal(paused.reachedLimit, null);
+  assert.equal(paused.activeRun, null);
 });
 
 test('schedules: history trimming preserves a running task after more than 50 skips', async () => {
@@ -833,6 +944,9 @@ for (const [result, status, message] of [
     finish.resolve();
     await ended.promise;
     assert.deepEqual(await history(), [run]);
+    const pending = await schedule();
+    assert.deepEqual(pending.lastRun, run);
+    assert.equal(pending.activeRun, null, 'an unsettled receipt alone is not a live turn');
     await hub.closeHub();
 
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 60_000 });

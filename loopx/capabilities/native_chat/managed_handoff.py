@@ -66,16 +66,24 @@ def _confirm(launch: SessionLaunch, target: Any, checkout: Path) -> None:
 def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> Path:
     try:
         require_regular_session_paths(controller.store, selection["session_id"])
+        capacity_at = None if "reconnect_after_turn_id" in selection else datetime.now(timezone.utc).isoformat()
         if (controller.closed.is_set() or row.get("session_id") != selection["session_id"]
                 or not row.get("managed_agent_id") or not row.get("managed_workspace_path")
                 or controller.store.queued_turns(selection["session_id"], strict=True, include_reserved=True,
-                                                 capacity_at=datetime.now(timezone.utc).isoformat())):
+                                                 capacity_at=capacity_at)):
             raise ValueError("the session is unavailable")
+        if "reconnect_after_turn_id" in selection and "reconnect_evidence" not in selection:
+            selection["reconnect_evidence"] = _reconnect_evidence(
+                controller.store, selection["session_id"], selection["reconnect_after_turn_id"],
+            )
         identity = registered_managed_session_identity(
             registry_path=controller.registry_path, goal_id=row["goal_id"], agent_id=row["managed_agent_id"],
             workspace=Path(row["managed_workspace_path"]), session=row, handoff=selection,
         )
         worktree = observed_worktree(controller.store, row)
+        if ("reconnect_after_turn_id" in selection
+                and identity.get("reconnect_after_turn_id") != selection["reconnect_after_turn_id"]):
+            raise ValueError("the reconnect proof was not admitted")
         if identity.get("executor") != selection["executor"]:
             raise ValueError("the receiving endpoint changed")
         workspace = Path(row["managed_workspace_path"])
@@ -84,6 +92,37 @@ def _admit(controller: Any, row: dict[str, Any], selection: dict[str, Any]) -> P
         return worktree or workspace
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ManagedHandoffConflict("Refresh the idle member and its registered checkout before handoff.") from exc
+
+
+def _reconnect_evidence(store: ChatSessionStore, sid: str, turn_id: str) -> dict[str, Any]:
+    # Forward only the stored identity, outcome and transcript boundary. Never accept these from HTTP.
+    turn = store.load_turn(sid, _opaque_id(turn_id, field="turn_id")) or {}
+    messages = store.messages(sid, strict=True)
+    return {
+        **{key: turn.get(key) for key in ("session_id", "turn_id", "client_turn_id", "status", "origin",
+                                         "completed_at", "error_code", "delta_count")},
+        "same_request": len(messages) >= 2 and isinstance(turn.get("message"), str)
+                        and messages[-2].get("text") == turn["message"],
+        "has_response": turn.get("response") is not None,
+        "tail": [{"role": m.get("role"), "turn_id": m.get("turn_id")} for m in messages[-2:]],
+        "turn_messages": sum(m.get("turn_id") == turn_id for m in messages),
+    }
+
+
+def _attach_reconnected_receiver(
+    controller: Any, source: dict[str, Any], selection: dict[str, Any], target: OarChatAdapter,
+) -> None:
+    # No session writes, ledger rotation, implicit queue replay or new thread.
+    store, sid = controller.store, source["session_id"]
+    with store._locked_session_path(sid, "reconnect_managed_handoff"):
+        if store.load_session(sid) != source or store.queued_turns(sid, strict=True, include_reserved=True):
+            raise ManagedHandoffConflict("The receiver changed during reconnection.")
+        if _reconnect_evidence(store, sid, selection["reconnect_after_turn_id"]) != selection["reconnect_evidence"]:
+            raise ManagedHandoffConflict("The handoff proof changed during reconnection.")
+        with controller.lock:
+            if sid in controller.adapters or controller.closed.is_set():
+                raise ManagedHandoffConflict("The transport changed during reconnection.")
+            controller.adapters[sid] = target
 
 
 @guard_submission
@@ -98,11 +137,13 @@ def handoff_managed_executor(
     # A permission-only request has no model, subscription or replacement thread.
     permission_fields = (fields - {"agent_model_id", "agent_reasoning_effort"}) | {"permission_only"}
     permission_only = isinstance(body, dict) and set(body) == permission_fields and body["permission_only"] is True
+    reconnect_fields = fields | {"reconnect_after_turn_id"}
+    reconnect = isinstance(body, dict) and set(body) in (reconnect_fields, reconnect_fields | {"failed_read_client_turn_id"})
     if permission_only:
         selection = {**body, "session_id": session_id}
-    elif (not isinstance(body, dict) or set(body) not in (fields, fields | {"subscription_slot"})
+    elif (not isinstance(body, dict) or (not reconnect and set(body) not in (fields, fields | {"subscription_slot"}))
             or not isinstance(body["agent_model_id"], str) or not isinstance(body["executor"], str)
-            or not isinstance(body["from_executor"], str) or body["from_executor"] == body["executor"]
+            or not isinstance(body["from_executor"], str) or (not reconnect and body["from_executor"] == body["executor"])
             or type(body["confirm_unrestricted"]) is not bool or not isinstance(body["if_permission_mode"], str)
             or ("subscription_slot" in body and not managed_subscription.valid_slot(body["subscription_slot"]))):
         raise ValueError("Select the original member and a different managed executor.")
@@ -129,13 +170,28 @@ def handoff_managed_executor(
                     )
                 except RuntimeError as exc:
                     raise ManagedHandoffConflict("The managed session changed.") from exc
+        if reconnect:
+            with controller.lock:
+                if session_id in controller.adapters:
+                    raise ManagedHandoffConflict("The receiver already has a transport.")
         launch = _launch(controller, selection)
         target = launch.open(controller, work_dir=checkout, goal_id=source["goal_id"], objective=objective,
-                             project_coordination=True, check_preparation=True, managed_read_default=True)
+                             project_coordination=True, check_preparation=True, managed_read_default=True,
+                             **({"resume_thread_id": source["upstream_thread_id"]} if reconnect else {}))
         published = None
         try:
             _confirm(launch, target, checkout)
             binding = launch.binding(controller, target)
+            if reconnect:
+                if (not isinstance(target, OarChatAdapter) or target.confirmed_native_id != source["upstream_thread_id"]
+                        or any(source.get(key) != value for key, value in binding.items())):
+                    raise ManagedHandoffConflict("The receiver did not confirm the original binding.")
+                with commit():
+                    if checkout != _admit(controller, source, selection):
+                        raise ManagedHandoffConflict("The managed checkout changed.")
+                    _attach_reconnected_receiver(controller, source, selection, target)
+                    published = source
+                return source
             if selection["executor"] == "codex":
                 binding["managed_permission_mode"] = selection["if_permission_mode"]
             cutover = _prepare_core_executor_cutover(
@@ -158,7 +214,7 @@ def handoff_managed_executor(
             if published is None:
                 with suppress(Exception):
                     target.close_session()
-            else:
+            elif not reconnect:
                 # Even a ledger IO failure cannot undo durable session publication.
                 with controller.lock:
                     previous = controller.adapters.pop(session_id, None)
@@ -196,6 +252,10 @@ def replacement_session(store: Any, row: dict[str, Any], binding: dict[str, Any]
     )
     updated = {**row, **binding, **settings, "upstream_context_history": [*history, previous],
                "last_error_code": None, "last_activity_at": now, "updated_at": now}
+    # A new executor/thread starts with no observed context usage. The previous
+    # reading (often a 92% ring from the retired model/window) must not leak onto
+    # the replacement session before the new executor reports its own.
+    updated.pop("latest_context_usage", None)
     if binding["agent_id"] != "codex":
         updated.pop("managed_permission_mode", None)
     for key in ("managed_subscription", "codex_chat_configuration"):

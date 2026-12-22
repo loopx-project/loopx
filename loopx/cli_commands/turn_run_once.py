@@ -188,7 +188,9 @@ def execute_turn_run_once(
                 except CanonicalTaskValidationUnavailable:
                     pass
                 else:
-                    tracker.allow_undeclared_progress = not read_only_host
+                    tracker.allow_undeclared_progress = (
+                        args.host in {"codex-cli", "oar", "dsh"} and not read_only_host
+                    )
                     if tracker.task_validator is not None or (tracker.observing_undeclared_task and tracker.allow_undeclared_progress):
                         task_validator = tracker.build_validator()
         if native_host_runner is None and args.agent_id and "executor_handoff_orientation" not in payload:
@@ -798,7 +800,7 @@ def execute_turn_run_once(
             runtime_root=runtime_root,
             runtime_root_arg=runtime_root_arg,
             goal_ref=goal_ref,
-            delivery_workspace_path=workspace.delivery_path,
+            workspace=workspace,
             settlement_identity=settlement_identity,
             native_task=native_host_runner is not None,
             replan_guard_scoped=replan_guard_scoped,

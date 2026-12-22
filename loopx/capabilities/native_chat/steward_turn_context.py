@@ -143,10 +143,25 @@ def steward_followup_context(
                 row["subject"] = subject
             prior.append(row)
     payload["prior_handoff_receipts"] = prior[:40]
+    if (
+        "source_monitor" in payload
+        and selected is not None
+        and selected.get("task_class") == "advancement_task"
+        and selected.get("status") == "open"
+        and selected.get("claimed_by") == actor.get("agent_id")
+        and actor.get("schema_version") == "loopx_steward_managed_actor_v0"
+    ):
+        from ..steward_memory.runtime import recall_steward_owner_preferences_for_followup
+
+        parent_sid = str(actor.get("session_id") or session_id)
+        recalled_prefs = recall_steward_owner_preferences_for_followup(
+            runtime_root=host.controller.coordination_runtime_root,
+            actor=actor,
+            load_session=lambda: host.store.load_session(parent_sid),
+        )
+        if isinstance(recalled_prefs, Mapping) and recalled_prefs.get("owner_preferences"):
+            payload["steward_owner_preferences"] = as_dict(recalled_prefs)
     return payload
-
-
-_GITHUB_PR_URL = re.compile(r"https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/\d+")
 
 
 def _receipt_subjects(
@@ -162,6 +177,8 @@ def _receipt_subjects(
     rows = [requests] if isinstance(requests, Mapping) else requests
     if not isinstance(rows, list) or len(rows) != len(receipts):
         return [None] * len(receipts)
+    from ..issue_fix.github_public import GITHUB_PULL_URL
+
     subjects: list[dict[str, object] | None] = []
     for request, receipt in zip(rows, receipts):
         request_row = as_mapping(request)
@@ -172,7 +189,7 @@ def _receipt_subjects(
         raw_inputs = brief.get("inputs")
         inputs = [item for item in raw_inputs if isinstance(item, str)] if isinstance(raw_inputs, list) else []
         text = " ".join([as_str(brief.get("purpose")), as_str(brief.get("context")), *inputs])
-        pull_requests = list(dict.fromkeys(_GITHUB_PR_URL.findall(text)))[:8]
+        pull_requests = list(dict.fromkeys(m.group() for m in GITHUB_PULL_URL.finditer(text)))[:8]
         subject: dict[str, object] = {}
         if purpose:
             subject["purpose"] = purpose[:160]
@@ -584,6 +601,8 @@ def build_steward_turn_prompt(
             # The native turn may settle its selected Todo before returning a result.
             # Retain the host-read source identity, never a model-provided identifier.
             steward_actions_state["monitor_id"] = as_mapping(followup_ctx.get("source_monitor")).get("todo_id")
+        if as_mapping(followup_ctx.get("steward_owner_preferences")).get("owner_preferences"):
+            prompt += " " + "When `steward_owner_preferences` is present in the context below, apply its `owner_preferences` to owner-facing `steward_owner_report` analysis, prioritization, and formatting without copying or leaking them into `context_handoff` briefs. "
         prompt += _STEWARD_ADVANCEMENT_INSTRUCTIONS + json.dumps(followup_ctx, ensure_ascii=False)
     if request.get("work_kind") == "scheduled_task":
         from .session_calendar_tasks import SessionCalendarTasks

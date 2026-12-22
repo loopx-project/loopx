@@ -650,13 +650,30 @@ serially:
 
 ### Stage 0: Fast Upfront Preflight (`< 5s`)
 
-Run one static & online inventory command before starting long qualification
-runs so version skew, missing signing secrets, or npm bootstrap prerequisites
-surface immediately:
+The five-second target covers local inventory. Before long qualification runs,
+include the online checks for version drift, desktop configuration and npm
+bootstrap requirements. Allow additional time for network requests.
 
 ```bash
 uv run --extra test python scripts/release_multi_surface_preflight.py --online
 ```
+
+Each invocation reads a GitHub release once per repository and tag. The Core
+packages, desktop installers and bilingual notes must coexist in that response.
+If a source is unavailable, check access and rerun the command. Pass
+`--keep-proxy` when the network requires the configured proxy. A timeout cannot
+establish that an asset is missing. Always run the required online check again
+before promotion.
+
+Before paid calls or long suites, scan the clean candidate with a fresh local
+runtime. Stop on errors, including credential-shaped test literals. Keep this
+result for Lane A only while the commit and scanned inputs remain unchanged.
+
+```bash
+uv run --extra test loopx --runtime-root "$(mktemp -d)" --format json check --scan-root .
+```
+
+付费调用和长测前先用独立临时目录检查候选，测试样例误命中也要先处理。仅当提交和扫描输入均未变化时，才把本次结果用于 Lane A。
 
 ### Stage 1: Four Concurrent Local Qualification Lanes
 
@@ -677,6 +694,10 @@ out four independent qualification lanes in parallel:
    `uv run --extra test python scripts/qualify_release_commit.py --repo-root . --output-dir .local/release-qualification --preflight-since <previous-tag> --verify-tree-repo "$LOOPX_PRIVATE_VERIFY_TREES_DIR" --verify-tree-revision "$VERIFY_TREE_REVISION" --resume`
    (using single-wave shard concurrency via `default_pytest_parallelism`), then
    settle with `uv run --extra test loopx canary release-qualification --manifest-json <release-qualification-manifest.json> --repo-root .`.
+
+   Prepare the Chat bundle before parallel lanes start. A full run checks
+   packaged Chat assets against the candidate source before any tests, even
+   with `--resume`. See [the retry instructions](#release-chat-assets).
 
    On hosts with spare capacity, run the same pinned pack command with
    `--only-verify-tree` in a separate output directory alongside pytest. Omit
@@ -756,7 +777,7 @@ before it exists on `registry.npmjs.org` (`HTTP 404` catch-22):
 
 完整发布协同 **Core CLI / PyPI 与 `stable` 分支**、**Desktop 应用与签名热更新**、**`dsh-loopx-plugin`（GitHub Release + npm + `awesome-dsh-plugin`）** 及 **双语 Release Notes 与个人飞书使用指南**，按 5 个阶段并行推进：
 
-1. **阶段 0（5 秒前置巡检）：** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，在耗时资格化前暴露版本漂移、桌面配置缺失或 npm 首包前置门禁。
+1. **阶段 0（前置巡检）** 先跑 `uv run --extra test python scripts/release_multi_surface_preflight.py --online`，核对版本、桌面配置和 npm 首包要求。5 秒是本地检查目标，联网耗时另计。每次执行按仓库和标签读取一次发布记录，安装包和说明必须同时存在。超时先核对连接再重查，依赖代理时加 `--keep-proxy`。推广前重新做线上验收。
 2. **阶段 1（本地四路并行资格化）：** 在同一冻结提交上并发执行静态/边界/文档/DSH smoke、低频模型行为门禁（`scripts/qualify-doubao-model-behavior-live.py --qualification-id <release-qual-id>`）、Wheel+Upgrade+Packaged UI（`npm --prefix deprecated/dashboard run smoke:personal-workspace-packaged`）全链路，以及 `qualify_release_commit.py` 的私仓 VerifyTree 全包验证与单波分片 pytest。按下文固定私仓提交，将九项回执汇总至 `loopx canary release-qualification`。
 3. **阶段 2（触发发布构建）** 推送核心版本标签后，发布对应的 GitHub Release。三个构建与更新工作流由 `release.published` 触发，单推标签不会启动构建。DSH 插件有变动时，单独发布插件版本并手动触发 `dsh-plugin-publish.yml`。构建期间并行准备个人飞书指南与插件目录更新。
 4. **阶段 3（npm 首包建档与 Trusted Publisher 一次性引导）：** 若 `registry.npmjs.org` 尚无包档（`404`），先开启 `auth-and-writes` 2FA，取 GitHub Release 同字节 `.tgz` 经网页 2FA 执行一次 `npm publish --access public --tag latest --ignore-scripts` 后立即 `npm logout`；再到包 Access 页添加 `GitHub Actions`（`loopx-project` / `loopx` / `dsh-plugin-publish.yml`、`Environment name` 留空、必须勾选 **`Allow npm publish`**），随后重跑 `dsh-plugin-publish.yml` 验签。
@@ -1436,6 +1457,14 @@ path, and canary route rather than as a user-facing release baseline.
   See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
   and [Workbench installation options](releases/v2.4.3.md#install-and-update).
 
+- `v2.4.4` shipped on 2026-12-21 UTC at
+  `8c69ffbe55acdce6ca5dfd199de5ecc6ba57e0ef`.
+  The tag and `stable` resolved to this commit at promotion. The nine release
+  checks included all three offline VerifyTree packs. We verified 17 release
+  assets, a fresh installation and an upgrade from `v2.4.3`.
+  See the [published release](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)
+  and [handoff and recovery guide](releases/v2.4.4.md#agent-handoff).
+
 When a new public release is promoted, add it here only after the matching tag,
 release note, stable ref, update path, and focused release canary agree.
 
@@ -1478,6 +1507,19 @@ loopx canary release-qualification \
   --repo-root .
 ```
 
+<a id="release-chat-assets"></a>
+
+**Chat assets.** When the candidate packages `web/chat/`, the full command
+runs `scripts/chat_bundle.py verify --source` before offline packs, preflight
+or shard reuse. A missing or stale bundle stops the run without installing
+dependencies. To prepare a fresh checkout before parallel lanes start, run
+`uv run --extra test python scripts/chat_bundle.py build --install`. For a
+retry in an exclusive checkout, add `--ensure-chat-bundle` to the qualification
+command to allow installation, rebuild and a second verification on failure.
+The tracked checkout must stay clean and on the same commit. Standalone
+`--only-preflight` and `--only-verify-tree` skip this check unless explicitly
+requested with `--ensure-chat-bundle`.
+
 For each named release, set `LOOPX_PRIVATE_VERIFY_TREES_DIR` to a trusted,
 clean private VerifyTree checkout and `VERIFY_TREE_REVISION` to its reviewed
 full commit SHA. Prepare the offline test dependencies and tokenizer cache.
@@ -1509,9 +1551,12 @@ L3 留出基准包，无需线上模型凭据。把 `receipt-verify-tree.json` �
 For clean full-suite release runs, `scripts/qualify_release_commit.py` runs an
 optional changed-file preflight first (`--preflight-since`), then executes
 isolated pytest shards and reduces them into `receipt-pytest.json` with no
-local paths. By default, one wave uses half the CPUs on macOS (up to 8)
-or two-thirds elsewhere (up to 12). A lower `--max-workers` also reduces
-the automatic shard count so each worker collects the suite once.
+local paths. On macOS the default wave uses half the logical CPUs, up to
+eight workers. A smaller physical core count in the fastest CPU tier
+(`hw.perflevel0.physicalcpu`) lowers that limit. If the query fails or
+returns no usable count, the half-CPU limit still applies. Other platforms
+use two-thirds of the CPUs, up to 12 workers. A lower `--max-workers`
+also reduces the automatic shard count so each worker collects the suite once.
 
 Use `--shards` to fix the partition count across retries. For example,
 `--shards 8 --max-workers 2 --resume` keeps eight groups and runs at most

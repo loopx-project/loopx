@@ -226,6 +226,7 @@ def report(
     scope=None,
     update_id=None,
     attachment_refs=None,
+    checked_output=None,
     workspace=None,
     request_revision=None,
     remaining_work=None,
@@ -254,6 +255,7 @@ def report(
                 scope=goal_scope,
                 update_id=update_id,
                 attachment_refs=attachment_refs,
+                checked_output=checked_output,
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
@@ -267,6 +269,8 @@ def report(
         raise ValueError("context return route changed during publication")
     if private_return_only:
         _check_private_return(root, route, row)
+    if checked_output is not None and (route.get("kind") != "peer" or attachment_refs):
+        raise ValueError("checked output requires a peer report without attachments")
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
@@ -294,6 +298,7 @@ def report(
             route=route,
             update_id=update_id,
             attachments=attachments,
+            checked_output=checked_output,
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,

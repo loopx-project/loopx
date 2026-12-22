@@ -3,7 +3,7 @@
 // plan reads), and the scroller's own height stays put with the view pinned to the bottom.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { startDaemon, openUi, api, launchBrowser } from '../harness.mjs';
+import { startDaemon, openConversationUi, api, launchBrowser } from '../harness.mjs';
 
 let daemon;
 let browser;
@@ -37,7 +37,7 @@ for (const [name, viewport] of [['desktop', { width: 1280, height: 900 }], ['pho
     const page = await ctx.newPage();
     page.setDefaultTimeout(15_000);
     try {
-      await openUi(page, daemon);
+      await openConversationUi(page, daemon);
       if (viewport.width < 900) await page.locator('.menu-btn').click();
       const made = await (await api(daemon, '/api/threads', { method: 'POST', body: JSON.stringify({ agent: 'pi', cwd: daemon.workdir }) })).json();
       await page.locator('.thread-row', { hasText: 'New thread' }).first().click();

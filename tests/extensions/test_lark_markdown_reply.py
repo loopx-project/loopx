@@ -5,8 +5,6 @@ import pytest
 from loopx.extensions.lark.outbound import (
     normalize_lark_outbound_text,
     safe_lark_plain_text_fallback,
-)
-from loopx.extensions.lark.ts_bridge import (
     lark_markdown_post_content, lark_markdown_preview_matches,
     lark_markdown_readback_matches, normalize_lark_markdown_emphasis,
 )

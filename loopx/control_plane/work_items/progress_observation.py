@@ -399,10 +399,16 @@ def semantic_delta_from_writeback(
     source_review = None
     stride = vision.get("stride_decision")
     review = stride.get("previous_review") if isinstance(stride, Mapping) else None
-    if runs is not None and context is not None and context.get("decision_followthrough") and isinstance(review, Mapping):
+    if runs is not None and context is not None and context.get("decision_followthrough"):
         from .replan_context_codec import replay_stride_review_evidence
 
-        source_review = replay_stride_review_evidence(context=context, review=review, runs=runs)
+        if isinstance(review, Mapping):
+            source_review = replay_stride_review_evidence(context=context, review=review, runs=runs)
+        elif (stride is None and bound_work_todo_id and isinstance(vision.get("periodic_review"), Mapping)
+              and isinstance(vision.get("path_delta"), Mapping)):
+            source_review = replay_stride_review_evidence(
+                context=context, review=vision["path_delta"], runs=novelty_runs, continuation_todo_id=bound_work_todo_id,
+            )
     try:
         result = project_replan_semantics({
             "operation": "qualify", "obligation": dict(obligation),
