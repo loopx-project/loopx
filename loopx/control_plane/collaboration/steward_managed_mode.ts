@@ -602,13 +602,11 @@ function hasWorktreeRegistration(session: JsonObject): boolean {
     && BARE_SHA256_PATTERN.test(session.managed_worktree_registration);
 }
 
-function matchesReplanAttempt(prior: JsonObject, request: JsonObject, operation: string, obligation: unknown): boolean {
-  if (obligation == null) return !operation.startsWith("replan.");
+function matchesReplanAttempt(prior: JsonObject, request: JsonObject, attempt: string, obligation: unknown): boolean {
+  if (obligation == null) return !attempt.startsWith("replan.");
   if (typeof obligation !== "string" || !obligation || request.todo_id != null) return false;
   const replan = "replan." + createHash("sha256").update(obligation).digest("hex").slice(0, 40);
   // Match the current Quota obligation, including later automatic reviews.
-  const attempt = prior.status === "failed" && operation.endsWith(".precommit-retry")
-    ? operation.slice(0, -".precommit-retry".length) : operation;
   if (attempt === replan) return true;
   const prefix = replan + ".review.", index = attempt.slice(prefix.length);
   return prior.automatic_advancement === true && attempt.startsWith(prefix)
@@ -704,6 +702,8 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   const actor = requireJsonObject(request.actor, "managed actor");
   const instance = String(request.turn_instance_id);
   const operation = instance.slice("managed-session.".length);
+  const attempt = prior?.status === "failed" && operation.endsWith(".precommit-retry")
+    ? operation.slice(0, -".precommit-retry".length) : operation;
   const oarInputRefusal = request.host === "oar" && basis.oar_prestart_refusal === true
     && result?.error_code === "input_too_large"
     && typeof prior?.upstream_turn_id === "string" && prior.upstream_turn_id.length > 0;
@@ -713,7 +713,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
       || prior.origin !== "native_loopx" || prior.loopx_execution !== true
       || prior.delta_count !== 0 || (prior.upstream_turn_id != null && !oarInputRefusal)
       || basis.cooled !== true || basis.before_start !== true
-      || !matchesReplanAttempt(prior, request, operation, basis.obligation)) return false;
+      || !matchesReplanAttempt(prior, request, attempt, basis.obligation)) return false;
   const codex = request.host === "codex-app-server";
   const sameRequest = isDeepStrictEqual(prior.loopx_request, request);
   const automatic = prior.automatic_advancement === true && basis.journal === "absent" && basis.obligation == null
@@ -877,7 +877,7 @@ function repeatedResumeFailure(
   return end !== null && next !== null && end < next && next <= stop;
 }
 
-/** One delayed retry sequence per slot, including bound work and unbound choices. */
+/** One delayed retry sequence per slot, including automatic reviews. */
 function quotaRecoveryAttempt(
   session: JsonObject,
   request: JsonObject,
@@ -903,12 +903,26 @@ function quotaRecoveryAttempt(
   const nowMs = typeof basis.now_ms === "number" && Number.isFinite(basis.now_ms) ? basis.now_ms : null;
   // Derive the next slot and backoff from the exact recorded attempt. A caller
   // cannot restart the exponential delay by submitting a smaller ordinal.
-  const attempt = /^(advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?)\.(precommit-retry(?:\.admission-retry)?|admission-retry|quota-retry\.([1-9][0-9]*))$/u.exec(operation);
-  if (!attempt || Boolean(attempt[2]) !== (request.advancement_choices !== undefined)
-      || completedMicros === null || nowMs === null) return {retry_allowed: false};
-  const [, slot, , suffix, sequence] = attempt;
-  const ordinal = Number(sequence ?? 0);
-  const quotaAttempt = suffix === "precommit-retry.admission-retry" ? 3 : ordinal + 2;
+  if (completedMicros === null || nowMs === null) return {retry_allowed: false};
+  const review = basis.obligation != null;
+  const numbered = /^(.+)\.quota-retry\.([1-9][0-9]*)$/u.exec(operation);
+  const preliminary = /^(.+?)\.(precommit-retry(?:\.admission-retry)?|admission-retry)$/u.exec(operation);
+  const slot = numbered?.[1] ?? preliminary?.[1] ?? operation;
+  const ordinal = Number(numbered?.[2] ?? 0);
+  const choices = request.advancement_choices !== undefined;
+  if (review) {
+    if (choices || preliminary || request.material_review_page_ref !== undefined
+        || basis.pre_dispatch_recovery !== true || prior.started_at !== null
+        || prior.error_code !== "resume_failed" || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
+      return {retry_allowed: false};
+    }
+  } else {
+    const task = /^advancement\.(choice\.)?[a-f0-9]{40}(?:\.progress\.[1-9][0-9]*)?$/u.exec(slot);
+    if (!task || (!numbered && !preliminary) || Boolean(task[1]) !== choices) return {retry_allowed: false};
+  }
+  // A review can fail on its first preparation. Tasks exhaust their short retries first.
+  const firstAttempt = review ? 1 : preliminary?.[2] === "precommit-retry.admission-retry" ? 3 : 2;
+  const quotaAttempt = firstAttempt + ordinal;
   if (!Number.isSafeInteger(quotaAttempt)
       || (basis.quota_attempt !== undefined && basis.quota_attempt !== quotaAttempt)) return {retry_allowed: false};
   const retryOperation = `${slot}.quota-retry.${ordinal + 1}`;
@@ -919,13 +933,13 @@ function quotaRecoveryAttempt(
       : {retry_allowed: true as const, retry_operation: retryOperation};
   };
   if (basis.pre_dispatch_recovery === true) {
-    const validTarget = request.advancement_choices !== undefined
+    const validTarget = review || choices
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
     if (!sameRequest || !validTarget || basis.journal !== "absent" || !failedBeforeDispatch(prior)) {
       return {retry_allowed: false};
     }
-    if (ordinal === 0 && (suffix !== "precommit-retry"
+    if (preliminary && (preliminary[2] !== "precommit-retry"
         || !repeatedResumeFailure(request, slot, jsonObject(basis.preparation_source), prior, completedMicros))) {
       return {retry_allowed: false};
     }

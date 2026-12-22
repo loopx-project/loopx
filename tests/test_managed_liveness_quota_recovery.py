@@ -841,6 +841,38 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
 
     assert ready["retry_operation"] == "advancement." + "c" * 40 + ".quota-retry.2"
 
+    # An automatic review has no task. Its live obligation owns the entire retry series.
+    method = "collaboration.session.managed_turn.admit"
+    for review in ("", ".review.2"):
+        slot = mr.replan_operation("current") + review
+        for index in (0, 1, 7):
+            op = slot + (f".quota-retry.{index}" if index else "")
+            due = completed_ms + min(3600, 60 * 2**index) * 1000
+            case = make_params(now_ms=due, op=op)
+            case["request"]["todo_id"] = None
+            proof = case["continuation_retry"]
+            proof.pop("quota_attempt")
+            proof["obligation"] = "current"
+            assert effect_runtime_result(method, case)["retry_operation"] == f"{slot}.quota-retry.{index + 1}"
+            early = {**proof, "now_ms": due - 1}
+            assert effect_runtime_result(method, {**case, "continuation_retry": early})["next_eligible_at_ms"] == due
+            for change in ({"obligation": "stale"}, {"obligation": None}, {"journal": "unknown"},
+                           {"pre_dispatch_recovery": False},
+                           *({"prior": {**proof["prior"], **delta}} for delta in (
+                               {"automatic_advancement": False}, {"started_at": completed_at},
+                               {"upstream_turn_id": "started"}, {"error_code": "server_restarted"},
+                           ))):
+                assert not effect_runtime_result(method, {**case, "continuation_retry": {**proof, **change}})["retry_allowed"]
+            case["request"]["todo_id"] = todo_id
+            assert not effect_runtime_result(method, case)["retry_allowed"]
+
+    for suffix in (".review.0", ".review.01", ".quota-retry.0", ".precommit-retry.quota-retry.1"):
+        case = make_params(now_ms=completed_ms + 3600_000, op=mr.replan_operation("current") + suffix)
+        case["request"]["todo_id"] = None
+        case["continuation_retry"].pop("quota_attempt")
+        case["continuation_retry"]["obligation"] = "current"
+        assert not effect_runtime_result(method, case)["retry_allowed"]
+
     # Enter the same sequence from a verified pair, never from a suffix alone.
     slot = quota_op.removesuffix(".quota-retry.1")
     pair = make_params(now_ms=completed_ms + 120_000, op=slot + ".precommit-retry")

@@ -34,6 +34,7 @@ from .steward_monitor_turns import (
     _PRE_DISPATCH_ADVANCEMENT_ERROR_CODES,
     _is_zero_effect_pre_dispatch_failed_turn,
     is_advancement_attempt_suffix,
+    numbered_retry_operations,
 )
 
 if TYPE_CHECKING:
@@ -403,6 +404,7 @@ def _retry_observation(prior: Mapping[str, Any]) -> dict[str, Any]:
 def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
     return (prior.get("response") is None
             and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and isinstance(events[-1].get("payload"), Mapping)
             and events[-1]["payload"].get("error_code") == prior.get("error_code"))
 
 
@@ -639,28 +641,34 @@ def quota_recovery_probe(
         if reset is not None:
             projected["quota_reset_seconds"] = reset
         observed["response"] = None if pre_dispatch else {"native_loopx": projected}
-        result = service.admit(request, continuation_retry={
-            "quota_recovery": True,
-            "pre_dispatch_recovery": pre_dispatch,
+        candidate, due = _delayed_retry(
+            service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
+            pre_dispatch_recovery=pre_dispatch, inspection=inspection,
             **({"preparation_source": source} if source else {}),
-            "now_ms": time.time_ns() // 1_000_000,
-            "prior": observed,
-            "journal": journal,
-            "inspection": inspection,
             **({"selection_event": projected, "selection_quota_exhausted": True} if selection_only else {}),
-        })
-        candidate = result.get("retry_operation")
-        if (result.get("retry_allowed") is True and isinstance(candidate, str)
-                and candidate.startswith(slot + ADVANCEMENT_QUOTA_RETRY_PREFIX)
-                and MANAGED_OPERATION_ID_RE.fullmatch(candidate)
-                and service.store.turn_for_client(sid, "managed." + candidate) is None):
-            return candidate
-        due_ms = result.get("next_eligible_at_ms")
-        if isinstance(due_ms, int):
-            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due_ms)
-        return None
+        )
+        if due is not None:
+            record_check(service.controller, sid, "scheduled", next_eligible_at_ms=due)
+        return candidate
 
     return probe
+
+
+def _delayed_retry(
+    service: Any, request: dict[str, Any], slot: str, observed: dict[str, Any], journal: str,
+    *, now_ms: int, **facts: Any,
+) -> tuple[str | None, int | None]:
+    result = service.admit(request, continuation_retry={
+        "quota_recovery": True, "prior": observed, "journal": journal, "now_ms": now_ms, **facts,
+    })
+    candidate = result.get("retry_operation")
+    if (result.get("retry_allowed") is True and isinstance(candidate, str)
+            and candidate.startswith(slot + ADVANCEMENT_QUOTA_RETRY_PREFIX)
+            and MANAGED_OPERATION_ID_RE.fullmatch(candidate)
+            and service.store.turn_for_client(request["actor"]["session_id"], "managed." + candidate) is None):
+        return candidate, None
+    due = result.get("next_eligible_at_ms")
+    return None, due if type(due) is int else None
 
 
 def completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
@@ -1102,6 +1110,49 @@ def replan_operation(obligation: str) -> str:
     return "replan." + hashlib.sha256(obligation.encode()).hexdigest()[:40]
 
 
+def _review_retry(
+    service: Any, actor: dict[str, Any], slot: str, prior: Mapping[str, Any], obligation: str,
+    now_ms: int, observe: Callable[[str], None], retries: set[str],
+) -> tuple[str | None, int | None, Mapping[str, Any]]:
+    """Follow contiguous preparation attempts without counting them as reviews."""
+    sid = actor["session_id"]
+    request = service._request(sid, actor["agent_id"], slot)
+    if actor != request["actor"]:
+        return None, None, prior
+    seen: set[str] = set()
+    for token in numbered_retry_operations(slot):
+        if (not prior.get("turn_id") or prior.get("session_id") != sid
+                or prior.get("loopx_request") != request or prior.get("_automatic_continuation") is not True
+                or not _is_zero_effect_pre_dispatch_failed_turn(prior) or has_steward_delivery_output(prior)):
+            break
+        existing = service.store.turn_for_client(sid, "managed." + token, observe_client=observe)
+        if existing is None:
+            # A lookup miss inspected the entire session. Only the contiguous
+            # prefix just read is expected. Other suffixes imply a gap or fork.
+            retries.difference_update(seen)
+            if retries or next(service.store.previous_reply_turns(sid, errors_only=True), None) != prior:
+                break
+            events = service.store.recovery_events(
+                sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
+            )
+            _, root = native_goal_source(service.controller, actor["goal_id"])
+            if root is None or not _preparation_failure(prior, events):
+                break
+            journal = _inspect_turn_native_journals(
+                root, actor=actor, turn=prior, attempt_turn_instance_id="managed-session." + slot,
+                primary_resume_keys=[], replan_resume_keys=[], exact_attempt=True,
+            )
+            candidate, due = _delayed_retry(
+                service, request, slot, {**_retry_observation(prior), "response": None}, journal,
+                now_ms=now_ms, obligation=obligation, pre_dispatch_recovery=True,
+            )
+            return candidate, due, prior
+        seen.add(token)
+        prior = existing
+        request = {**request, "turn_instance_id": "managed-session." + token}
+    return None, None, prior
+
+
 def next_replan_attempt(
     service: Any, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str, *, now_ms: int,
     evidence: dict[str, str] | None = None,
@@ -1143,6 +1194,13 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
+            if (previous is prior and prior.get("status") == "failed" and not candidate and evidence is None
+                    and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
+                candidate, due, previous = _review_retry(
+                    service, actor, operation, prior, obligation, now_ms, observe, retries,
+                )
+                if due is not None and not later:
+                    return None, due
             if candidate:
                 if later or any(not candidate.startswith(key + ".") for key in retries):
                     return None, None
