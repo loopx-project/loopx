@@ -37,12 +37,14 @@ class CellSummary:
     attempts: int
     accepted: int
     accepted_rate: float
-    mean_compute_s: float
-    mean_billed_usd: float
-    mean_tokens: float
+    mean_compute_s: float | None
+    mean_billed_usd: float | None
+    known_mean_billed_usd: float | None
+    mean_tokens: float | None
     mean_physical_bytes: float
     mean_logical_bytes: float
     cost_complete_count: int
+    cost_coverage_ratio: float
     over_budget_count: int
     status_counts: dict[str, int]
 
@@ -54,12 +56,14 @@ class CellSummary:
             "attempts": self.attempts,
             "accepted": self.accepted,
             "accepted_rate": round(self.accepted_rate, 4),
-            "mean_compute_s": round(self.mean_compute_s, 4),
-            "mean_billed_usd": round(self.mean_billed_usd, 6),
-            "mean_tokens": round(self.mean_tokens, 2),
+            "mean_compute_s": None if self.mean_compute_s is None else round(self.mean_compute_s, 4),
+            "mean_billed_usd": None if self.mean_billed_usd is None else round(self.mean_billed_usd, 6),
+            "known_mean_billed_usd": None if self.known_mean_billed_usd is None else round(self.known_mean_billed_usd, 6),
+            "mean_tokens": None if self.mean_tokens is None else round(self.mean_tokens, 2),
             "mean_physical_bytes": round(self.mean_physical_bytes, 1),
             "mean_logical_bytes": round(self.mean_logical_bytes, 1),
             "cost_complete_count": self.cost_complete_count,
+            "cost_coverage_ratio": round(self.cost_coverage_ratio, 4),
             "over_budget_count": self.over_budget_count,
             "status_counts": self.status_counts,
         }
@@ -99,6 +103,9 @@ def _summarize_cell(key: str, records: list[AttemptRecord]) -> CellSummary:
     n = len(records)
     policy, substrate = key.split(":", 1)
     accepted = sum(1 for r in records if r.accepted_repair)
+    complete = [r for r in records if r.costs.cost_complete]
+    complete_count = len(complete)
+    all_cost_complete = n > 0 and complete_count == n
     status_counts: dict[str, int] = {}
     for r in records:
         status_counts[r.status] = status_counts.get(r.status, 0) + 1
@@ -109,12 +116,16 @@ def _summarize_cell(key: str, records: list[AttemptRecord]) -> CellSummary:
         attempts=n,
         accepted=accepted,
         accepted_rate=(accepted / n) if n else 0.0,
-        mean_compute_s=sum(r.costs.total_compute_s for r in records) / n if n else 0.0,
-        mean_billed_usd=sum(r.costs.billed_model_cost_usd for r in records) / n if n else 0.0,
-        mean_tokens=sum(r.costs.total_tokens for r in records) / n if n else 0.0,
+        # Keep full-sample means as unknown (None) whenever cost telemetry is incomplete
+        # so missing timeout bills never depress the reported cell average.
+        mean_compute_s=(sum(r.costs.total_compute_s for r in complete) / n) if all_cost_complete else None,
+        mean_billed_usd=(sum(r.costs.billed_model_cost_usd for r in complete) / n) if all_cost_complete else None,
+        known_mean_billed_usd=(sum(r.costs.billed_model_cost_usd for r in complete) / complete_count) if complete_count else None,
+        mean_tokens=(sum(r.costs.total_tokens for r in complete) / n) if all_cost_complete else None,
         mean_physical_bytes=sum(r.costs.physical_store_bytes for r in records) / n if n else 0.0,
         mean_logical_bytes=sum(r.costs.logical_history_bytes for r in records) / n if n else 0.0,
-        cost_complete_count=sum(1 for r in records if r.costs.cost_complete),
+        cost_complete_count=complete_count,
+        cost_coverage_ratio=(complete_count / n) if n else 0.0,
         over_budget_count=sum(1 for r in records if not r.within_budget()),
         status_counts=status_counts,
     )
@@ -378,10 +389,17 @@ def render_markdown_report(report: MatrixReport) -> str:
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for key, cell in report.cells.items():
+        compute_col = "unknown" if cell["mean_compute_s"] is None else f"{cell['mean_compute_s']:.2f}"
+        if cell["mean_billed_usd"] is None:
+            known = cell.get("known_mean_billed_usd")
+            known_note = f"; known={known:.3f}" if known is not None else ""
+            cost_col = f"unknown ({cell['cost_complete_count']}/{cell['attempts']}{known_note})"
+        else:
+            cost_col = f"{cell['mean_billed_usd']:.3f}"
         lines.append(
             f"| `{key}` | {cell['attempts']} | {cell['accepted']} | "
-            f"{cell['accepted_rate']*100:.1f}% | {cell['mean_compute_s']:.2f} | "
-            f"{cell['mean_billed_usd']:.3f} | {int(cell['mean_physical_bytes']):,} |"
+            f"{cell['accepted_rate']*100:.1f}% | {compute_col} | "
+            f"{cost_col} | {int(cell['mean_physical_bytes']):,} |"
         )
     dod = report.difference_in_differences
     lines.extend(
