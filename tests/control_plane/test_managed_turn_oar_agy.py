@@ -28,8 +28,16 @@ from loopx.hosts.oar_client import OarHostError
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_private import finish, steward as steward_fixture
 from test_native_steward_turn_host import cli, configure_native_goal_check
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "managed-turn-oar-agy-runtime"):
+        yield
 
 
 class _FakeOarClient:
@@ -282,9 +290,7 @@ def test_first_native_thread_starts_in_the_admitted_peer_checkout(
     from loopx.chat.oar_observation import managed_oar_permission
     from tests.capabilities.test_managed_delivery_worktree import prepare_peer_repository
     from tests.capabilities.test_managed_launch_readback import native_post
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if executor == "agy-cli" else executor, monkeypatch)
     original_id, managed = original(steward)
     store, runtime, _, _, binding, *_ = steward
@@ -980,9 +986,7 @@ def test_managed_session_turn_executes_and_commits_on_oar(
 ) -> None:
     from loopx.configure_goal import configure_goal
     from loopx.cli_commands import turn as turn_command
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy" if endpoint == "agy-cli" else endpoint, monkeypatch)
     sid, managed = original(steward)
     storage(steward[1], provider)
@@ -1485,9 +1489,7 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
 ) -> None:
     """Automatic OAR continuation retries a pre-start input_too_large refusal once without spending duplicate quota."""
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation, managed_retry
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     sid_orig, managed = original(steward)
     storage(steward[1], provider)
@@ -1659,9 +1661,6 @@ def test_managed_oar_agy_splits_overlong_evidence_and_pins_overflow_without_mask
     """Reject unsafe work evidence and retain sanitized optional checks beyond the inline budget."""
     import hashlib
 
-    from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
-
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _install_fake_cli(tmp_path, "agy", monkeypatch)
     sid_orig, managed = original(steward)
     storage(steward[1], provider)
