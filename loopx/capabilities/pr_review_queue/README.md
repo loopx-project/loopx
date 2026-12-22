@@ -324,8 +324,27 @@ loopx --format json pr-review --repo owner/repo \
 ```
 
 The option is repeatable. A remote head mismatch fails closed. Use
-`--fresh-audit-exact-head` in addition only when an unchanged target already has
-a valid conclusion and the user explicitly requests new evidence.
+`--fresh-audit-exact-head` to explicitly request new evidence for a concluded
+or independently reviewed head.
+Open, non-draft PRs with merge conflicts follow the ordinary review and re-review queue. Merge readiness reports the conflict until it is resolved.
+
+有合并冲突的开放非草稿 PR 照常进入评审与复审。合并就绪检查会持续报告冲突，直至冲突解决。
+
+An actionable review plan can suggest a starting reasoning effort. Small, complete
+prose-only diffs under `docs/` can suggest `medium`. A high regression-risk estimate
+can suggest `xhigh`. An absent suggestion leaves the host's choice in effect.
+Inspect the exact diff for changes to policy, behavior and callers before applying
+the advice. All required review evidence and independent acceptance still apply.
+
+For a live, actionable single-commit PR rebased directly onto its target tip,
+the queue can include a `rebase_boundary_check` in its exact-head review plan.
+It links an earlier independent approval and records the Git tree IDs of both
+the bases and the resulting revisions. Both pairs must match in the local
+repository. Changes to upstream dependencies, the effective diff, or the final
+tree fall back to ordinary review, as do incomplete review history and missing
+local objects. The reviewer checks the current target, intent, threads,
+commit-sensitive behavior and environment before reusing specific evidence.
+The new head still needs its own independent verdict and validation.
 
 The live source scan keeps the list query lightweight and enriches each PR's
 nested commits, reviews, and checks with a bounded pool of concurrent
@@ -1030,15 +1049,31 @@ qualification.
 Live queue details request `headRefOid` and `baseRefOid` together with the
 computed merge fields, matching the versioned readiness read. An unversioned
 GitHub detail request can return `UNKNOWN` despite a known exact-head merge
-state, repeatedly reopening an unchanged observation. Head/base drift between
-the list and detail reads makes the source incomplete; rerun discovery before
-selecting work. A genuinely unknown state still requires fresh qualification,
-and the immediately-before-merge gate remains mandatory.
+state, repeatedly reopening an unchanged observation. When an open non-draft PR
+still returns `UNKNOWN` for `mergeStateStatus` or `mergeable`, the detail reader
+performs at most one bounded version-checked confirmation re-read; head/base
+drift between the list and detail reads makes the source incomplete, so rerun
+discovery before selecting work. If `merge_state` or `mergeability` remains
+transiently `UNKNOWN` while every other material input (head, base, review
+decision/conclusion, checks, review threads, CI policy, visual evidence, review
+profile, and any known merge field) matches a verified prior readiness
+observation, queue scheduling marks `transient_unknown_deferred` with
+`merge_readiness_confirmed=false` so the unchanged PR does not repeatedly claim
+forward review slots. Any real change (conflict, dirty state, base advance,
+check/thread change, or unobserved head) immediately re-enters qualification,
+and the explicit `--check-merge-readiness` gate continues to fail closed on
+`UNKNOWN`—never using a prior observation to declare mergeability.
 
 完整队列的详情请求同时读取 head/base OID 和合并状态；缺少版本的 GitHub
-详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。列表与详情之间的
-版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
-合并前的精确版本检查和独立授权要求保持。
+详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。若开放中的非草稿 PR
+仍返回 `UNKNOWN` 的 `mergeStateStatus` 或 `mergeable`，详情读取器会执行至多一次
+带版本校验的有界确认重读；列表与详情之间的版本漂移会使来源不完整，须重新发现后
+再选择工作。若 `merge_state` 或 `mergeability` 仍为暂态 `UNKNOWN`，而其余全部
+实质输入与已核验的先前就绪观测一致，则队列调度标记 `transient_unknown_deferred`
+并显式置 `merge_readiness_confirmed=false`，暂缓重复占坑；任何真实变化（冲突、
+`DIRTY`、基线推进、检查/线程变化或无历史观测）都会立即重新触发核验，且合并前
+的显式 `--check-merge-readiness` 门禁对 `UNKNOWN` 保持 fail-closed，绝不以旧观测
+宣告可合并。
 
 GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失败分片继续参与合并门禁。
 在精确提交上取得完整的 GitHub 检查套件证据后，同一工作流和事件的成功替代套件可以

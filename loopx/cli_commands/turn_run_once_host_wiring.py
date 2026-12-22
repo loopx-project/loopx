@@ -8,11 +8,7 @@ from functools import cache, partial
 from pathlib import Path
 from typing import Any, cast
 
-from ..capabilities.context_strategy import (
-    record_candidate_session_binding_for_epoch_reset,
-    resolve_context_strategy_config,
-    restore_session_binding_on_unsettled_epoch_reset,
-)
+from ..capabilities.context_strategy import resolve_context_strategy_config
 from ..control_plane.agents.workspace_guard import capture_delivery_workspace
 from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
@@ -370,6 +366,8 @@ def resolve_turn_execution_wiring(
     planned_turn_key = str(transaction.get("turn_key") or "")
     on_candidate_session_stored: Callable[[dict[str, Any]], None] | None = None
     if args.execute and strategy_config.get("mode") == "auto":
+        from ..capabilities.context_strategy import record_candidate_session_binding_for_epoch_reset
+
         def _record_candidate_doc(written_doc: dict[str, Any]) -> None:
             record_candidate_session_binding_for_epoch_reset(
                 runtime_root=runtime_root,
@@ -532,6 +530,8 @@ def finalize_turn_run_once_result(
             retry_failed=bool(getattr(args, "retry_failed_turn", False)),
         )
     if args.execute and wiring.strategy_config.get("mode") == "auto":
+        from ..capabilities.context_strategy import restore_session_binding_on_unsettled_epoch_reset
+
         restore_session_binding_on_unsettled_epoch_reset(
             runtime_root=runtime_root,
             goal_id=args.goal_id,
@@ -717,22 +717,15 @@ def build_turn_settlement_callbacks(
         except LockAcquireTimeoutError as timeout:
             # The index/source lock is taken before the debit writer. A
             # timeout alone says nothing about another writer or a lost reply.
-            waiter = timeout.incident.get("waiter")
-            if (not todo or not isinstance(waiter, Mapping) or waiter.get("operation") != "quota_spend_commit"
+            if (not todo or not timeout.waited_for("quota_spend_commit")
                     or effect_ref != work.effect_id + "#quota_spend"):
                 raise
-            from ..control_plane.effect_program import ReceiptBoundReplayPhase, SettlementFailureKind
             from .turn_settlement_probes import read_original_settlement
 
             original = read_original_settlement(
                 runtime_root=runtime_root, registry_path=registry_path, goal_ref=goal_ref, settlement_identity=work,
             )
-            if (original.identity.value != work or original.delivery.failure or original.writeback.failure
-                    or (original.writeback_run or {}).get("settlement_identity") != work.as_dict()
-                    or original.replay_phase is not ReceiptBoundReplayPhase.SETTLEMENT_PENDING
-                    or original.spend.failure is None
-                    or original.spend.failure.kind is not SettlementFailureKind.RECEIPT_MISSING
-                    or original.spend_run is not None or original.spend_event is not None):
+            if not original.pending_spend_for(work):
                 raise
             retry = True
         except QuotaRunIndexConflict as conflict:

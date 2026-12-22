@@ -9,6 +9,7 @@ interface Props {
   onPreview: (value: string | null | undefined) => void;
   /** Steward saves only explicit provider levels; Calli keeps its implicit default first stop. */
   includeDefault?: boolean;
+  /** Lock all pointer/keyboard changes while a handoff request is in flight. */
   disabled?: boolean;
 }
 
@@ -23,7 +24,9 @@ export function EffortSlider({ levels, value, onChange, onPreview, includeDefaul
   const maxIndex = Math.max(0, options.length - 1);
   // Where the finger is, in levels (fractional); null when not dragging.
   const [dragAt, setDragAt] = useState<number | null>(null);
-  const index = dragAt === null ? Math.max(0, Math.min(maxIndex, options.indexOf(value))) : Math.max(0, Math.min(maxIndex, Math.round(dragAt)));
+  const rawIndex = options.indexOf(value);
+  const unset = rawIndex < 0;
+  const index = dragAt === null ? Math.max(0, Math.min(maxIndex, rawIndex)) : Math.max(0, Math.min(maxIndex, Math.round(dragAt)));
   const at = dragAt ?? index;
   const label = (i: number) => options[i] === null ? t('pickers.default') : (EFFORT_LABELS[options[i]!] ?? options[i]!);
   const position = (i: number) => `${maxIndex === 0 ? 0 : i / maxIndex * 100}%`;
@@ -37,7 +40,7 @@ export function EffortSlider({ levels, value, onChange, onPreview, includeDefaul
   const clear = () => { setDragAt(null); onPreview(undefined); };
   return (
     <div
-      className={`effort-slider${options[index] === null ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}`}
+      className={`effort-slider${options[index] === null || (dragAt === null && unset) ? ' is-default' : ''}${dragAt === null ? '' : ' dragging'}${disabled ? ' is-disabled' : ''}`}
       role="slider"
       aria-disabled={disabled || undefined}
       tabIndex={disabled ? -1 : 0}
@@ -45,7 +48,7 @@ export function EffortSlider({ levels, value, onChange, onPreview, includeDefaul
       aria-valuemin={0}
       aria-valuemax={maxIndex}
       aria-valuenow={index}
-      aria-valuetext={label(index)}
+      aria-valuetext={dragAt === null && unset ? t('pickers.default') : label(index)}
       aria-orientation="horizontal"
       style={{ '--effort-position': position(at), '--effort-fraction': fraction } as CSSProperties}
       onPointerDown={(event) => {
@@ -81,7 +84,7 @@ export function EffortSlider({ levels, value, onChange, onPreview, includeDefaul
       <div className="effort-fill" />
       <div className="effort-rail">
         {options.map((option, i) => (
-          <span key={option ?? 'default'} className={`effort-dot${i <= at ? ' filled' : ''}`} style={{ left: position(i) }} title={label(i)} />
+          <span key={option ?? 'default'} className={`effort-dot${(dragAt !== null ? i <= at : (!unset && i <= at)) ? ' filled' : ''}`} style={{ left: position(i) }} title={label(i)} />
         ))}
         <span className="effort-thumb" />
       </div>

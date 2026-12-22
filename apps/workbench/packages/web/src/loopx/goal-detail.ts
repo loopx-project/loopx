@@ -160,10 +160,18 @@ function group(raw: unknown): LoopxTodoGroup {
   return { total, open, done, items, complete: items.length >= total };
 }
 
-export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+interface GoalDetailInFlight {
+  promise: Promise<LoopxGoalDetail>;
+  readonly controller: AbortController;
+  activeCallers: number;
+}
+
+const goalDetailInFlight = new Map<string, GoalDetailInFlight>();
+
+async function readGoalDetail(url: string, token: string | undefined, goalId: string, signal: AbortSignal): Promise<LoopxGoalDetail> {
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, options.hostId), { headers, signal: options.signal });
+  const response = await fetch(url, { headers, signal });
   if (response.status === 404) throw new LoopxStatusError('not-connected', 'the LoopX core is not proxied');
   if (response.status === 502) {
     const body = await response.json().catch(() => null);
@@ -175,4 +183,61 @@ export async function fetchGoalDetail(token: string | undefined, goalId: string,
   } catch (error) {
     throw new LoopxStatusError('bad-data', error instanceof Error ? error.message : String(error));
   }
+}
+
+export async function fetchGoalDetail(token: string | undefined, goalId: string, options: { hostId?: string | null; signal?: AbortSignal } = {}): Promise<LoopxGoalDetail> {
+  const { signal } = options;
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+  }
+  const url = loopxApiPath(`/api/loopx/status.json?goal_id=${encodeURIComponent(goalId)}`, options.hostId);
+  const key = JSON.stringify([url, token]);
+  let entry = goalDetailInFlight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const created: GoalDetailInFlight = {
+      controller,
+      activeCallers: 0,
+      promise: readGoalDetail(url, token, goalId, controller.signal).finally(() => {
+        if (goalDetailInFlight.get(key) === created) goalDetailInFlight.delete(key);
+      }),
+    };
+    goalDetailInFlight.set(key, created);
+    entry = created;
+  }
+
+  entry.activeCallers += 1;
+  let released = false;
+  const releaseCaller = (aborted: boolean) => {
+    if (released) return;
+    released = true;
+    entry.activeCallers -= 1;
+    if (aborted && entry.activeCallers <= 0) {
+      if (goalDetailInFlight.get(key) === entry) goalDetailInFlight.delete(key);
+      entry.controller.abort();
+    }
+  };
+
+  if (!signal) {
+    return entry.promise.finally(() => releaseCaller(false));
+  }
+  return new Promise<LoopxGoalDetail>((resolve, reject) => {
+    const onAbort = () => {
+      releaseCaller(true);
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    entry.promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        releaseCaller(false);
+        resolve(value);
+      },
+      error => {
+        signal.removeEventListener('abort', onAbort);
+        releaseCaller(false);
+        reject(error);
+      },
+    );
+  });
 }

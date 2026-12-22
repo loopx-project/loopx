@@ -9,7 +9,7 @@ from contextlib import ExitStack, nullcontext, contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock, exclusive_mutation_file_lock
+from ...file_lock import LockAcquireTimeoutError, exclusive_cross_runtime_file_lock, exclusive_mutation_file_lock
 from ..agents.agent_scope import AgentScopeFrontierAction
 from ..coordination.local_authority import (
     local_authority_is_promoted,
@@ -34,7 +34,7 @@ from ..work_items.task_lease import lease_is_active
 from ..work_items.recommendation_source_io import load_recommendation_source_goal
 
 if TYPE_CHECKING:
-    from .settlement import QuotaSettlementReadback
+    from .settlement import QuotaSettlementReadback, SettlementIdentity
 
 
 def native_preparation_workspace(path: Path) -> dict[str, str | int]:
@@ -721,6 +721,21 @@ def _todo_superseded_for_turn(
     )
 
 
+class WritebackRegistryBusy(LockAcquireTimeoutError):
+    """Only the pre-append registry acquisition can yield this contention."""
+
+    def __init__(self, error: LockAcquireTimeoutError, registry: Path, identity: SettlementIdentity):
+        super().__init__(incident=error.incident, incident_recorded=error.incident_recorded,
+                         incident_channel=error.incident_channel)
+        self.registry = registry
+        self.identity = identity
+
+    def wait_for_release(self) -> None:
+        # Outside accounting admission. Never hold this lock into the next read.
+        with exclusive_cross_runtime_file_lock(self.registry, operation="refresh-state-registry"):
+            pass
+
+
 @contextmanager
 def guard_first_writeback_execution(
     *, runtime_root: Path, registry_path: Path, goal_id: str,
@@ -796,9 +811,15 @@ def guard_first_writeback_execution(
                     source, _ = load_recommendation_source_goal(registry_path, goal_id)
                     invoked = registry_path.resolve()
                     for registry in dict.fromkeys((source, invoked)):
-                        locks.enter_context(exclusive_cross_runtime_file_lock(
-                            registry, timeout_seconds=0, operation="refresh-state-execution",
-                        ))
+                        try:
+                            locks.enter_context(exclusive_cross_runtime_file_lock(
+                                registry, timeout_seconds=0, operation="refresh-state-registry",
+                            ))
+                        except LockAcquireTimeoutError as error:
+                            identity = settlement.identity.value
+                            if identity is None or not settlement.pending_writeback_for(identity):
+                                raise
+                            raise WritebackRegistryBusy(error, registry, identity) from error
                     current_source, goal = load_recommendation_source_goal(registry_path, goal_id)
                     if current_source != source or goal is None:
                         raise RefreshTaskLeaseUnavailable("The Goal source changed before this writeback committed.")

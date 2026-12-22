@@ -658,6 +658,11 @@ class LockAcquireTimeoutError(TimeoutError):
         )
         super().__init__(f"file lock acquisition timed out ({detail})")
 
+    def waited_for(self, operation: str) -> bool:
+        """Identify the caller that timed out, independent of holder diagnostics."""
+        waiter = self.incident.get("waiter")
+        return isinstance(waiter, Mapping) and waiter.get("operation") == operation
+
     def to_payload(self) -> dict[str, object]:
         return {
             "error_code": self.code,

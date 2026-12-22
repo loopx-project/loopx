@@ -648,6 +648,7 @@ class ChatRequestHandler(
                     **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
                     if_session_updated_at=version,
+                    **({"resume_queued_turn_id": body["resume_queued_turn_id"]} if "resume_queued_turn_id" in body else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])
@@ -966,8 +967,8 @@ class ChatRequestHandler(
             message, ingress_id, attachments = ingress_common.steering_turn_input(body, local=local)
             controller = self.server.runtime_controller
             steer = controller.steer_active_turn
+            from ..capabilities.native_chat.queued_admission import steer_web_turn, steering_message_id
             if local:
-                from ..capabilities.native_chat.queued_admission import steer_web_turn
                 def disconnected() -> bool:
                     readable, _, _ = select.select([self.connection], [], [], 0)
                     return bool(readable) and not self.connection.recv(1, socket.MSG_PEEK)
@@ -999,9 +1000,9 @@ class ChatRequestHandler(
             )
             return
         self._send_json({
-            "ok": True, "schema_version": "loopx_chat_turn_steer_v1",
-            "session_id": session_id, "turn_id": turn["turn_id"],
-            "client_ingress_id": ingress_id, "status": "delivered", "created": created,
+            "ok": True, "schema_version": "loopx_chat_turn_steer_v1", "status": "delivered",
+            "session_id": session_id, "turn_id": turn["turn_id"], "created": created,
+            "client_ingress_id": ingress_id, "message_id": steering_message_id(ingress_id),
         })
 
     def _interrupt_turn(self, session_id: str, turn_id: str) -> None:
@@ -1622,8 +1623,7 @@ class ChatRequestHandler(
             GOAL_SOURCE_STRATEGIES_PATH: self._goal_source_strategies,
             GOAL_SOURCE_DOCUMENT_PATH: self._goal_source_document,
             GOAL_SOURCE_EXECUTION_PATH: self._goal_source_execution,
-            "/api/chat/todo/handoff": self._todo_handoff,
-            "/api/chat/todo/detail": self._todo_detail,
+            **self._todo_get_routes(),
             "/api/chat/completed-todos": self._completed_todos,
             "/api/chat/explore-results": self._explore_results,
             RESEARCH_ANALYSIS_PATH: self._research_analysis_read,
@@ -1713,7 +1713,7 @@ class ChatRequestHandler(
             CHAT_PROJECTION_MESSAGES_PATH: self._record_projection_exchange,
             CHAT_ACTION_PREVIEW_PATH: self._action_preview,
             "/api/chat/goal-acceptance": self._goal_acceptance_update,
-            "/api/chat/todo/handoff": lambda: self._todo_handoff(transfer=True),
+            "/api/chat/todo/handoff": lambda: self._todo_handoff(post=True),
             CHAT_TODO_DRY_RUN_PATH: lambda: self._todo(apply=False),
             CHAT_TODO_APPLY_PATH: lambda: self._todo(apply=True),
             DEFAULT_REWARD_DRY_RUN_PATH: self._handle_reward_dry_run,

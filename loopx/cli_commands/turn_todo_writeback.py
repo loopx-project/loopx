@@ -22,6 +22,7 @@ from ..control_plane.todos.list_readback import list_goal_todos
 from ..control_plane.todos.mutation_api import (
     add_goal_todo, complete_goal_todo, supersede_goal_todo, update_goal_todo,
 )
+from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver.replan_successor import (
     is_todoless_autonomous_replan_plan,
     replan_obligation_trigger_todos,
@@ -82,6 +83,8 @@ def write_turn_validated_completion(
 
 
 def _rejection_payload(exc: Exception, **extra: object) -> dict[str, Any]:
+    if isinstance(exc, StaleCanonicalQuotaSourceError):
+        return {"ok": False, "appended": False, "reason": str(exc), "reason_code": exc.code, **extra}
     if isinstance(exc, LocalCoordinationAuthorityRejection):
         diagnostics: dict[str, Any] = dict(exc.payload)
         diagnostics.setdefault("reason_code", exc.code)

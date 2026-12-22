@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {planRequestControl, planControlledRequestPublication, requestControlView} from "../../loopx/control_plane/collaboration/request_control.ts";
+import {amendmentWorkLinkGuidance, projectReceiverFollowthrough} from "../../loopx/control_plane/collaboration/inbox_receipts.ts";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 
 const brief = {schema_version: "collaboration_brief_v0", purpose: "Validate the draft", context: "Keep the original constraints",
@@ -143,4 +144,57 @@ test("every admitted large request effect keeps space for cancellation and termi
     assert.ok(Buffer.byteLength(JSON.stringify(entry), "utf8") <= 128000);
   }
   assert.ok(admitted > 0, "The workload must exercise an admitted reservation");
+});
+
+test("only a current adopted amendment can suggest a missing task link", () => {
+  const f = fixture();
+  const supplied = {agent_id: original.agent_id, request_id: original.request_id,
+    request_revision: 1, request_revision_digest: f.view().revision_digest};
+  const advice = (patch: JsonObject = {}) => projectReceiverFollowthrough({observations: [{
+    kind: "awaiting_conclusion", recorded_decision: "adopt", linked_todos: [],
+    evidence_refs: [], evidence_unavailable: false, ...patch,
+  }]}).items[0];
+  const hint = (patch: JsonObject = {}, source = supplied) => amendmentWorkLinkGuidance(f.entry(), source, advice(patch));
+  assert.equal(hint(), undefined);
+  f.reserve();
+  assert.equal(hint(), undefined);
+  const terminal = {...f.terminal("committed"), todo_id: "todo_result"};
+  f.run("settle", {operation_id: "link", reservation_digest: terminal.reservation_digest}, "receiver", {terminal});
+  const message = hint();
+  assert.ok(message);
+  for (const term of [terminal.todo_id, "own", "manager-inbox link", "link_work", "inbox_actions"]) {
+    assert.ok(message.includes(term), term);
+  }
+  assert.equal(hint({linked_todos: [{todo_id: "todo_other"}]}), message);
+  assert.equal(amendmentWorkLinkGuidance({...f.entry(), request_control: {}}, supplied, advice()), undefined);
+  for (const change of [{kind: "settled"}, {recorded_decision: null}, {recorded_decision: "reject"},
+    {evidence_unavailable: true}, {peer_input_unavailable: true},
+    {linked_todos: [{todo_id: terminal.todo_id, status: "open"}]},
+    {linked_todos: [{todo_id: "todo_other", handoff_confirmed: true}]},
+    {linked_todos: Array.from({length: 16}, (_, i) => ({todo_id: "todo_other" + i}))}]) {
+    assert.equal(hint(change), undefined);
+  }
+  for (const change of [{agent_id: "other"}, {request_id: "a-different-request"}, {request_revision_digest: "0".repeat(64)}]) {
+    assert.equal(hint({}, {...supplied, ...change}), undefined);
+  }
+  f.run("revise", {operation_id: "correct", ...f.basis(), brief: {...brief, purpose: "Check revision"}, reason: "Correction"});
+  assert.equal(hint(), undefined);
+  assert.equal(hint({}, {...supplied, request_revision: 2, request_revision_digest: f.view().revision_digest}), undefined);
+});
+
+test("cancelled and rejected amendments offer no task link", () => {
+  for (const outcome of ["committed", "rejected", "aborted"] as const) {
+    const f = fixture();
+    f.reserve();
+    const terminal = f.terminal(outcome);
+    if (outcome === "committed") {
+      terminal.todo_id = "todo_created";
+      f.run("cancel", {operation_id: "cancel", ...f.basis(), reason: "Stop this request"});
+    }
+    f.run("settle", {operation_id: "link", reservation_digest: terminal.reservation_digest}, "receiver", {terminal});
+    const row = {...original, request_revision: 1, request_revision_digest: f.view().revision_digest};
+    assert.equal(amendmentWorkLinkGuidance(f.entry(), row, {
+      step: "review_request_work", linked_todos: [], answer_owed: true,
+    }), undefined);
+  }
 });
