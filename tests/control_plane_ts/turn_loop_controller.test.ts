@@ -131,18 +131,21 @@ test("empty legacy JSON values do not grant capability or signature admission", 
   }
 });
 
-test("progress history checks every slot and binds the latest receipt to the same Todo", () => {
+function paidProgress(id: string) {
   const result_kind = "validated_progress";
   const status = "committed";
-  const make = (id: string) => ({
+  return {
     schema_version: "loopx_turn_execution_v0", result_kind, status,
     receipt: {schema_version: "loopx_turn_receipt_validation_v0", result_kind, status, ok: true,
       turn_key: id, settlement_effect_id: id, lineage: identity},
     effects: {state_written: true, quota_spent: true}, scheduler: {completed: true},
     settlement_result: {ok: true, receipts: ["validation", "durable_writeback", "quota_spend"].map(
       step_kind => ({step_kind, status, effect_id: id}))},
-  });
-  const first = make("start"), last = make("end");
+  };
+}
+
+test("progress history checks every slot and binds the latest receipt to the same Todo", () => {
+  const first = paidProgress("start"), last = paidProgress("end");
   // A hook can write local state while the task's own writeback is still unknown.
   const replay = {...first, ok: true, replayed: true, dry_run: false, execution_mode: "isolated-headless",
     quota_slot_spend_count: 1, effects: {host_invoked: false, state_written: false, quota_spent: false, scheduler_acknowledged: false}};
@@ -591,6 +594,51 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     {turn_start_capability_hook_dispatch: {...dispatch, results: [
       {local_private_state_mutated: true, external_writes_performed: true},
     ]}}]) assert.deepEqual(checkWait(window, {...bound, ...invalid}), [{}]);
+  const blockedReceipt = {...noDebit, result_kind: "replan_required", closeout_kind: "typed_blocked_writeback_no_spend"};
+  const receipts = ["validation", "durable_writeback"].map(step_kind =>
+    ({step_kind, effect_id: binding.effect_id, status: "committed"}));
+  const blocked = {...bound, result_kind: blockedReceipt.result_kind, receipt: blockedReceipt,
+    settlement_result: {ok: true, receipts}};
+  const blockedWindow = {...window, receipt: blockedReceipt};
+  const history = (execution: JsonObject, stop_observation?: JsonObject) => controllerRequest({
+    operation: "progress_history", executions: [execution], stop_observation,
+    budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
+  });
+  assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  assert.equal(history(blocked).ok, false);
+  assert.deepEqual(history(blocked, blockedWindow).value, {requires_window: true});
+  const after = (next: JsonObject, evidence?: JsonObject) => controllerRequest({
+    operation: "progress_history", executions: [blocked, next], closed_windows: {[receipt.turn_key]: evidence},
+    budget: {lineage: identity, max_turns: "3", completed_turns: "2"},
+  });
+  const progress = paidProgress("next");
+  assert.equal(after(progress).ok, false);
+  assert.ok(typeof binding.effect_id === "string");
+  assert.equal(after(paidProgress(binding.effect_id), blockedWindow).ok, false);
+  assert.deepEqual(after(progress, blockedWindow).value, {
+    latest: [controllerRequest({operation: "receipt", execution: progress}).value], exhausted: false,
+  });
+  assert.deepEqual(checkWait(blockedWindow, blocked), [{resume_todo_id: identity.todo_id}]);
+  assert.deepEqual(checkWait({...blockedWindow, observed_at_ms: due - 1}, blocked), [{...held, next_eligible_at_ms: due}]);
+  for (const patch of [{closeout_kind: "other"}, {commit_eligibility: {...noDebit.commit_eligibility, quota_spend: true}},
+    {lineage: {...identity, todo_id: "other"}}, {result_kind: "validated_progress"}]) {
+    const altered = {...blockedReceipt, ...patch};
+    const run = {...blocked, result_kind: altered.result_kind, receipt: altered};
+    const evidence = {...blockedWindow, receipt: altered};
+    assert.equal(history(run, evidence).ok, false);
+    assert.deepEqual(checkWait(evidence, run), [{}]);
+  }
+  for (const rows of [[], receipts.slice().reverse(), [...receipts, {...receipts[0], step_kind: "quota_spend"}],
+    [receipts[0], {...receipts[1], status: "pending"}], [receipts[0], {...receipts[1], effect_id: "other"}]]) {
+    const run = {...blocked, settlement_result: {ok: true, receipts: rows}};
+    assert.equal(history(run, blockedWindow).ok, false);
+    assert.deepEqual(checkWait(blockedWindow, run), [{}]);
+  }
+  for (const patch of [{quota_slot_spend_count: 1}, {replayed: true}, {host_failure: {}},
+    {effects: {...blocked.effects, quota_spent: true}}, {scheduler: {completed: false}}, {agent_selection: {}}]) {
+    assert.equal(history({...blocked, ...patch}, blockedWindow).ok, false);
+    assert.deepEqual(checkWait(blockedWindow, {...blocked, ...patch}), [{}]);
+  }
   for (const [evidence, run] of [[live, interrupted], [closed, repair]] as const) {
     assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, run), [held]);
     assert.deepEqual(checkWait(evidence, run), [{resume_todo_id: identity.todo_id}]);

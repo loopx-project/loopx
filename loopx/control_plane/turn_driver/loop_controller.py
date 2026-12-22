@@ -265,6 +265,8 @@ def _execution_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     settlement = execution.get("settlement_result")
     if isinstance(settlement, Mapping):
         facts["settlement_result"] = {k: settlement.get(k) for k in ("ok", "failure", "receipts")}
+    if "host_failure" in execution:
+        facts["host_failure"] = None  # Preserve presence without the provider response.
     facts.update(selection_facts(execution))
     facts.update(turn_start_hook_facts(execution))
     return facts
@@ -274,8 +276,6 @@ def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
     if failure is None:
         return {}
     facts = _execution_facts(failure)
-    if "host_failure" in failure:
-        facts["host_failure"] = None
     facts.update((key, failure[key]) for key in (
         "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
     ) if key in failure)
@@ -359,7 +359,7 @@ class ScheduledTurnCheck(NamedTuple):
             result["error_code"] = self.execution.get("error_code")
         if "quota_reset_seconds" in self.execution:
             result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
-        if self.execution.get("status") == "failed" and "host_failure" in self.execution and "host_failure" not in result:
+        if self.execution.get("status") == "failed" and "host_failure" in self.execution:
             result["host_failure"] = self.execution["host_failure"]
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
@@ -443,9 +443,6 @@ def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
     if "status" not in execution:
         return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
-    # Even null host failure metadata invalidates a progress receipt.
-    if "host_failure" in execution:
-        facts["host_failure"] = None
     if "todo_completion" in execution:
         facts["todo_completion"] = execution["todo_completion"]
     return facts
@@ -476,15 +473,14 @@ def resolve_validated_progress_continuation_step(
     quota_decision: Mapping[str, Any] | None = None,
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
-    on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
-    on_interrupted: Callable[[], None] | None = None,
+    on_stop: Callable[[ValidatedTurnReceipt | None], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
     closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
     """Resolve the next bounded validated_progress step via the canonical TS controller.
 
-    Every prior Turn execution is qualified in one TypeScript request via
-    ``qualifyExecution``, bounded by ``BoundedTurnBudget``, and—when a full
+    Prior executions and closed windows are checked in one TypeScript request,
+    bounded by ``BoundedTurnBudget``, and—when a full
     ``quota_decision`` is supplied—checked via ``decide_loop_disposition``. Fails closed
     (``None``) on any unqualified receipt, non-progress result, lineage mismatch, or
     exhausted budget. For alternating choices, bind one lazy decision builder
@@ -529,9 +525,9 @@ def resolve_validated_progress_continuation_step(
             builders = {expected_todo: decision_builder}
         try:
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
-            if history.get("interrupted") is True:
-                if quota_bound and on_interrupted is not None:
-                    on_interrupted()
+            if history.get("requires_window") is True:
+                if quota_bound and on_stop is not None:
+                    on_stop(None)
                 return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
