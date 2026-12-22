@@ -542,12 +542,19 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
 
     for command in published:
         launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
-        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
-        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+        result = subprocess.run([launcher, "--help"], cwd=tmp_path, env=environment,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, (command, result.stdout, result.stderr)
-        if arguments == ["--help"]:
-            assert "usage:" in result.stdout.lower(), (command, result.stdout)
+        assert "usage:" in result.stdout.lower(), (command, result.stdout)
+        if command == "loopx-lark-provider":
+            # @loopx/lark provider doctor verifies the TypeScript runtime and fails closed without Node.
+            no_node = subprocess.run([launcher, "--doctor"], cwd=tmp_path, env=environment,
+                                     capture_output=True, text=True, timeout=30)
+            assert no_node.returncode == 2, (no_node.stdout, no_node.stderr)
+            assert "TsExtensionRuntimeUnavailableError" in no_node.stderr, no_node.stderr
+            with_node = subprocess.run([launcher, "--doctor"], cwd=tmp_path, env=_environment(core_python),
+                                       capture_output=True, text=True, timeout=30)
+            assert with_node.returncode == 0, (with_node.stdout, with_node.stderr)
 
 
 def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
