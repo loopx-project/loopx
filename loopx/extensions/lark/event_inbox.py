@@ -1443,6 +1443,42 @@ def inspect_lark_event_inbox(
     return inspect_loaded_inbox(config, limit=limit, material_only=material_only)
 
 
+def event_drain_urgency(event: Mapping[str, Any]) -> int:
+    """Rank pending events so explicit bot mentions never starve behind ambient backlog.
+
+    Returns 2 for explicit bot mentions, 1 for verified direct replies to the bot
+    that do not solely mention another member, and 0 for ambient group messages.
+    """
+    if event.get("historical_context_only") is True:
+        return 0
+    target_mentions = event.get("target_mention_count")
+    if (
+        isinstance(target_mentions, int)
+        and not isinstance(target_mentions, bool)
+        and target_mentions > 0
+    ):
+        return 2
+    provider_mentions = event.get("provider_mention_count")
+    other_only_mention = (
+        isinstance(provider_mentions, int)
+        and not isinstance(provider_mentions, bool)
+        and provider_mentions > 0
+        and (
+            not isinstance(target_mentions, int)
+            or isinstance(target_mentions, bool)
+            or target_mentions == 0
+        )
+    )
+    if other_only_mention:
+        return 0
+    if event.get("addressed_to_bot") is True:
+        source = str(event.get("addressing_source") or "")
+        return 2 if source in {"provider_mention", "bot_mention", "text_mention"} else 1
+    if event.get("reply_context_verified") is True and event.get("reply_to_bot") is True:
+        return 1
+    return 0
+
+
 def inspect_loaded_inbox(
     config: Mapping[str, Any], *, limit: int, material_only: bool = False,
 ) -> dict[str, Any]:
@@ -1473,7 +1509,34 @@ def inspect_loaded_inbox(
     # Internal retention/retry callers request the entire pending set with zero.
     bound = min(requested, 100) if requested > 0 else len(pending)
     bounded: list[dict[str, Any]] = []
+    urgent_events: list[tuple[int, str, str, dict[str, Any]]] = []
+    urgent_ids: set[str] = set()
+    if not material_only and bound > 0:
+        # CaptureFiles caches ambient_attachments only when addressed_to_bot and
+        # reply_to_bot are both False, so scanning only None-cached entries keeps
+        # large ambient/alert inboxes O(1) while surfacing explicit bot mentions.
+        for created, mid, path in pending:
+            entry = files.entries.get(mid)
+            if entry is not None and entry.ambient_attachments is not None:
+                continue
+            event = reads.pop(mid, None)
+            if event is None or not files.unchanged(path):
+                event = _event_from_file(path)
+            if event is None or event["message_id"] != mid:
+                continue
+            urgency = event_drain_urgency(event)
+            if urgency > 0:
+                urgent_events.append((-urgency, created, mid, event))
+                urgent_ids.add(mid)
+            else:
+                reads[mid] = event
+        urgent_events.sort(key=lambda row: (row[0], row[1], row[2]))
+        bounded.extend(row[3] for row in urgent_events[:bound])
     for _, mid, path in pending:
+        if len(bounded) >= bound:
+            break
+        if mid in urgent_ids:
+            continue
         if material_only and not config["material_review"]["enabled"]:
             break
         event = reads.pop(mid, None)

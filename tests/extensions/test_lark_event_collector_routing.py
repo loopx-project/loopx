@@ -2493,3 +2493,197 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
     assert "reply_guidance" not in observed[1]
     assert selected == [observed[0], observed[100], observed[-1], primary[0]]
     assert len(sizes) == 2
+
+
+def test_event_drain_urgency_ranks_explicit_mentions_above_direct_replies_and_human_sidetalk():
+    from loopx.extensions.lark.event_inbox import event_drain_urgency
+
+    explicit_mention = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    direct_reply = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 0,
+        "target_mention_count": 0,
+    }
+    human_sidetalk_in_bot_thread = {
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 0,
+    }
+    ambient = {
+        "addressed_to_bot": False,
+        "reply_to_bot": False,
+        "provider_mention_count": 0,
+        "target_mention_count": 0,
+    }
+    historical = {
+        "addressed_to_bot": True,
+        "target_mention_count": 1,
+        "historical_context_only": True,
+    }
+
+    assert event_drain_urgency(explicit_mention) == 2
+    assert event_drain_urgency(direct_reply) == 1
+    assert event_drain_urgency(human_sidetalk_in_bot_thread) == 0
+    assert event_drain_urgency(ambient) == 0
+    assert event_drain_urgency(historical) == 0
+
+
+def test_single_inbox_drain_surfaces_explicit_mention_past_cached_ambient_backlog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+):
+    from loopx.extensions.lark import event_inbox
+    from loopx.extensions.lark.inbox_index import CaptureFiles
+
+    project = tmp_path / "project"
+    project.mkdir()
+    cfg_rel = _write_inbox(project, name="backlog-route", chat_id="oc_backlog001")
+    cfg_path = project / cfg_rel
+    cfg_payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": True, "drain_limit": 20}
+    cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    loaded = event_inbox.load_lark_event_inbox_config(project=project, config_path=cfg_rel)
+    inbox_dir = Path(loaded["inbox_path"])
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    (inbox_dir / ".state").mkdir(exist_ok=True)
+
+    cache_writer = CaptureFiles(inbox_dir, Path(loaded["config_file_path"]))
+    for index in range(110):
+        mid = f"om_ambient_{index:04d}"
+        payload = {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": mid,
+            "message_id": mid,
+            "route_key": "backlog-route",
+            "create_time": f"{1700000000000 + index}",
+            "content": f"ambient chatter {index}",
+            "attachment_count": 0,
+            "sender_type": "user",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 0,
+            "target_mention_count": 0,
+        }
+        target = inbox_dir / f"{mid}.json"
+        target.write_text(json.dumps(payload), encoding="utf-8")
+        cache_writer.record_write(target, payload)
+
+    urgent_id = "om_urgent_mention"
+    urgent_payload = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": urgent_id,
+        "message_id": urgent_id,
+        "route_key": "backlog-route",
+        "create_time": "1700000999999",
+        "content": "@Bot please check this thread",
+        "attachment_count": 0,
+        "sender_type": "user",
+        "addressed_to_bot": True,
+        "reply_to_bot": True,
+        "reply_context_verified": True,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    urgent_path = inbox_dir / f"{urgent_id}.json"
+    urgent_path.write_text(json.dumps(urgent_payload), encoding="utf-8")
+    cache_writer.record_write(urgent_path, urgent_payload)
+    cache_writer.save()
+
+    read_paths: list[str] = []
+    real_reader = event_inbox._event_from_file
+
+    def tracked_reader(path: Path):
+        read_paths.append(path.name)
+        return real_reader(path)
+
+    monkeypatch.setattr(event_inbox, "_event_from_file", tracked_reader)
+    drained = event_inbox.inspect_loaded_inbox(loaded, limit=5)
+    assert drained["pending_count"] == 111
+    assert drained["returned_count"] == 5
+    assert drained["items"][0]["message_id"] == urgent_id
+    assert [row["message_id"] for row in drained["items"][1:]] == [
+        "om_ambient_0000", "om_ambient_0001", "om_ambient_0002", "om_ambient_0003",
+    ]
+    # Only the 1 uncached urgent event plus 4 ambient items filling limit=5 were decoded.
+    assert len(read_paths) == 5
+
+    # material_only=True continues to exclude explicit bot mentions.
+    material = event_inbox.inspect_loaded_inbox(loaded, limit=3, material_only=True)
+    assert [row["message_id"] for row in material["items"]] == [
+        "om_ambient_0000", "om_ambient_0001", "om_ambient_0002",
+    ]
+
+
+def test_routed_drain_prioritizes_explicit_mention_across_routes_and_joined_chats():
+    from loopx.extensions.lark import routed_inbox
+
+    select = routed_inbox._select_bounded_routed_items
+    static_items = [
+        {
+            "route_key": "route-old-chatter",
+            "message_id": f"om_old_{idx:02d}",
+            "create_time": f"{100 + idx}",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+        }
+        for idx in range(25)
+    ] + [
+        {
+            "route_key": "route-human-thread",
+            "message_id": "om_sidetalk",
+            "create_time": "200",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 1,
+            "target_mention_count": 0,
+        },
+        {
+            "route_key": "route-direct-reply",
+            "message_id": "om_direct_reply",
+            "create_time": "300",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 0,
+            "target_mention_count": 0,
+        },
+        {
+            "route_key": "route-explicit-mention",
+            "message_id": "om_explicit_mention",
+            "create_time": "400",
+            "addressed_to_bot": True,
+            "reply_to_bot": True,
+            "reply_context_verified": True,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+        },
+    ]
+    joined_alert = {
+        "route_key": "joined-alert",
+        "message_id": "om_alert_00",
+        "create_time": "050",
+        "addressed_to_bot": False,
+        "reply_to_bot": False,
+        "outbound_reply_allowed": False,
+        "joined_chat_speak_policy": "read_only_alert",
+    }
+
+    selected_static_only = select(static_items, [], limit=3)
+    assert [item["message_id"] for item in selected_static_only] == [
+        "om_explicit_mention", "om_direct_reply", "om_old_00",
+    ]
+
+    selected_with_joined = select(static_items, [(joined_alert, (True, False, False))], limit=3)
+    assert [item["message_id"] for item in selected_with_joined] == [
+        "om_explicit_mention", "om_direct_reply", "om_old_00",
+    ]

@@ -20,6 +20,7 @@ from .event_inbox import (
     InboxReceiptRead,
     acknowledge_configured_inbox,
     acknowledge_inbox_batch,
+    event_drain_urgency,
     ingest_lark_event_inbox,
     inspect_loaded_inbox,
     load_lark_event_inbox_config,
@@ -165,11 +166,14 @@ def _select_bounded_routed_items(
     def chronological(item: Mapping[str, Any]) -> tuple[str, str]:
         return str(item.get("create_time") or ""), str(item["message_id"])
 
+    def drain_order(item: Mapping[str, Any]) -> tuple[int, str, str]:
+        return (-event_drain_urgency(item), *chronological(item))
+
     # Configured routes alone form a single chronological stream. No joined
     # group can compete for a slot, so a cold CLI needs no policy worker.
     if not joined_items:
-        return sorted(items, key=chronological)[:cap]
-    keys = [chronological(item) for item in items]
+        return sorted(items, key=drain_order)[:cap]
+    keys = [drain_order(item) for item in items]
     ranks = {key: i for i, key in enumerate(sorted(set(keys)))}
     rows: list[tuple[int, int | None, bool, tuple[bool, bool, bool] | None]] = []
     routes: dict[str, int] = {}
