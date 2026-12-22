@@ -28,6 +28,7 @@
 - 界面文字不写在组件里，写进 `packages/web/src/i18n/locales/`：`zh.ts` 是源语言，`en.ts`、`ja.ts` 同时补上（缺了类型检查不过）。带数值的写成函数，英文要分单复数。按钮写动作（"删除"，不写"确定"）。
 - 交给 agent 解析的协议文字（`[注释 N]`、`评论：`、`来自 X 的结果`）不翻译。
 - 改完要在真实浏览器里看过：桌面和手机，亮色和深色。没看过就说没看过。
+- 「受限但仍可点击弹说明」的控件用合法 ARIA 属性（如普通按钮用 `aria-expanded`，`role="switch"` 用 `aria-describedby`）与 `data-*`，不设 `disabled` / `aria-disabled="true"`，以免无障碍与浏览器点击断言误判不可交互。
 
 ## 代码
 
@@ -42,6 +43,8 @@
 - 测试时起的 daemon，记下 PID，只按这个 PID 或端口清理。
 
 ## 提交前
+
+- 独立 `git worktree` 内用 `npm ci --prefer-offline` 隔离依赖，不软链接其他工作树的 `apps/workbench/node_modules`。
 
 ```bash
 npm run typecheck && npm test && npm run build
