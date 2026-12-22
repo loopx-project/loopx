@@ -1,7 +1,7 @@
-import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
-import { readManagerWork, type ManagerMessage } from '../loopx/manager';
+import { readManagerWork, resolveSteeredDisplay, type ManagerMessage } from '../loopx/manager';
 import { IconChevron } from './icons';
 import { CoreWorkTimeline } from './StewardWorkSteps';
 import { HistoryMore, ResourceStatus, useWorkDuration } from './WorkTimeline';
@@ -85,6 +85,7 @@ export function storedTurnWork(
         endedAt={bounds.endedAt}
         roots={options?.roots}
         onOpenFile={options?.onOpenFile}
+        messages={list}
       />
     );
   };
@@ -102,6 +103,7 @@ export function StoredTurnWork({
   endedAt = null,
   roots,
   onOpenFile,
+  messages = [],
 }: {
   sessionId: string;
   turnId: string;
@@ -111,6 +113,7 @@ export function StoredTurnWork({
   endedAt?: string | null;
   roots?: readonly string[];
   onOpenFile?: (path: string) => Promise<void>;
+  messages?: readonly ManagerMessage[];
 }) {
   const body = useRef<HTMLDivElement>(null);
   const panelId = useId();
@@ -165,7 +168,26 @@ export function StoredTurnWork({
             : !result.steps.length ? <span className="muted">{t('loopx.workSteps.empty')}</span>
             : <>
               {result.partial && <span className="muted">{t('loopx.workSteps.partial')}</span>}
-              <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} roots={roots} onOpenFile={onOpenFile} />
+              {result.segments?.length ? (() => {
+                let remaining = visible;
+                return result.segments.map((segment, index) => {
+                  const priorRemaining = remaining;
+                  const slice = remaining > 0 ? segment.steps.slice(0, remaining) : [];
+                  remaining -= slice.length;
+                  const marker = segment.steered && priorRemaining > 0
+                    ? resolveSteeredDisplay(segment.steered, messages, [], '')
+                    : null;
+                  return <Fragment key={`seg-${index}`}>
+                    {slice.length > 0 && <CoreWorkTimeline steps={slice} live={false} roots={roots} onOpenFile={onOpenFile} />}
+                    {marker && (
+                      <div className="steward-work-steer-divider" data-work-steer-divider={marker.steerId ?? String(index)}>
+                        <span className="steward-work-steer-badge">{t('loopx.original.steeredBadge')}</span>
+                        {marker.text && <span className="steward-work-steer-text">{marker.text}</span>}
+                      </div>
+                    )}
+                  </Fragment>;
+                });
+              })() : <CoreWorkTimeline steps={result.steps.slice(0, visible)} live={false} roots={roots} onOpenFile={onOpenFile} />}
               {result.steps.length > visible && <HistoryMore onClick={() => setVisible(n => n + PAGE_SIZE)} />}
             </>)}
         </div>

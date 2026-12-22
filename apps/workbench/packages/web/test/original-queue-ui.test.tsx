@@ -29,6 +29,7 @@ function queueRow(turnId: string, text: string, revision = 0): QueueRow {
 
 function textOf(node: unknown): string {
   if (typeof node === 'string' || typeof node === 'number') return String(node);
+  if (Array.isArray(node)) return node.map(textOf).join('');
   if (!node || typeof node !== 'object') return '';
   const children = (node as { children?: unknown[] }).children;
   return Array.isArray(children) ? children.map(textOf).join('') : '';
@@ -537,4 +538,126 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
   });
   assert.ok(ui.root.findAllByProps({ 'data-queue-cancel': 'true' })
     .every(button => button.props.disabled === false));
+});
+
+test('live SSE turn.steered interleaves pre-steer, steered user bubble, post-steer steps and answer in chronological order (both modes, multi-steer, mid-turn reload)', async ctx => {
+  const React = await import('react');
+  const { act, create } = await import('react-test-renderer');
+  const { OriginalConversations } = await import('../src/components/OriginalConversations');
+  Object.assign(globalThis, { React });
+
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', {
+    configurable: true, value: new URL('http://127.0.0.1:8796/'),
+  });
+  ctx.after(() => {
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation);
+    else Reflect.deleteProperty(globalThis, 'location');
+  });
+
+  const storage = new Map<string, string>();
+  const oldStorage = Object.getOwnPropertyDescriptor(globalThis, 'sessionStorage');
+  Object.defineProperty(globalThis, 'sessionStorage', {
+    configurable: true,
+    value: {
+      getItem: (key: string) => storage.get(key) ?? null,
+      setItem: (key: string, value: string) => { storage.set(key, value); },
+      removeItem: (key: string) => { storage.delete(key); },
+    },
+  });
+  ctx.after(() => {
+    if (oldStorage) Object.defineProperty(globalThis, 'sessionStorage', oldStorage);
+    else Reflect.deleteProperty(globalThis, 'sessionStorage');
+  });
+
+  const encoder = new TextEncoder();
+  const sseFrame = (id: string, kind: string, payload: Record<string, unknown>) =>
+    encoder.encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ kind, payload })}\n\n`);
+
+  for (const mode of ['directReader', 'chronological'] as const) {
+    const session = { ...makeSession('codex'), steering: true };
+    // Simulate mid-turn reload: steer-1 is already persisted in history (without client_ingress_id),
+    // while steer-2 carries inline message text over SSE.
+    const messages = [
+      { message_id: 'msg-active', role: 'user', text: 'Initial prompt', turn_id: activeTurnId, created_at: '2026-12-20T08:58:00Z' },
+      { message_id: 'steer-1', role: 'user', text: 'First persisted steer', turn_id: activeTurnId, created_at: '2026-12-20T08:59:00Z' },
+    ];
+    const streamControllers: ReadableStreamDefaultController<Uint8Array>[] = [];
+    ctx.mock.method(globalThis, 'fetch', async (input: string | URL) => {
+      const url = String(input);
+      if (url.includes(`/turns/${activeTurnId}/events`)) {
+        return new Response(new ReadableStream<Uint8Array>({
+          start(controller) {
+            streamControllers.push(controller);
+            controller.enqueue(sseFrame('1', 'agent.phase', {
+              label: 'Pre step',
+              step: { id: 'pre-1', kind: 'command', state: 'completed', title: 'PRE_STEP_MARKER' },
+            }));
+            controller.enqueue(sseFrame('2', 'answer.delta', { text: 'PRE_ANSWER_MARKER' }));
+            controller.enqueue(sseFrame('3', 'turn.steered', { client_ingress_id: 'ing-1', message_id: 'steer-1' }));
+            controller.enqueue(sseFrame('4', 'agent.phase', {
+              label: 'Mid step',
+              step: { id: 'mid-1', kind: 'command', state: 'completed', title: 'MID_STEP_MARKER' },
+            }));
+            controller.enqueue(sseFrame('5', 'answer.delta', { text: 'MID_ANSWER_MARKER' }));
+            controller.enqueue(sseFrame('6', 'turn.steered', { client_ingress_id: 'ing-2', message: 'Second inline steer' }));
+            controller.enqueue(sseFrame('7', 'agent.phase', {
+              label: 'Post step',
+              step: { id: 'post-1', kind: 'command', state: 'running', title: 'POST_STEP_MARKER' },
+            }));
+            controller.enqueue(sseFrame('8', 'answer.delta', { text: 'POST_ANSWER_MARKER' }));
+          },
+        }), { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      if (url === queuePath) return Response.json({ ok: true, session_id: 'second', active_turn_id: activeTurnId, turns: [] });
+      if (url.includes('/native-turn?')) return Response.json({ ok: true, session_id: 'second', managed_agent_id: 'writer', available: true, continue_goal: false, reply_routes: [] });
+      if (url.includes('/api/chat/sessions?')) return Response.json({ ok: true, schema_version: 'loopx_chat_session_list_v1', goal_id: 'goal', managed_agent_id: 'writer', goal_instance_id: 'lifetime', sessions: [session] });
+      if (url.includes('/api/chat/sessions/second')) return Response.json({ ok: true, schema_version: 'loopx_chat_store_v1', session, messages, message_page: { total: messages.length, offset: 0, order: 'tail', prev_cursor: null, next_cursor: null } });
+      return Response.json({ ok: true });
+    });
+
+    let ui!: ReturnType<typeof create>;
+    const original = mode === 'chronological'
+      ? { goalId: 'goal', agentId: 'writer', instance: 'lifetime', sessionId: 'second', updatedAt: null }
+      : undefined;
+    await act(async () => {
+      ui = create(React.createElement(OriginalConversations, {
+        goalId: 'goal', agents: ['writer'], token: 'tok', directReader: true, active: true, original,
+      }));
+    });
+    const flush = () => new Promise<void>(resolve => setTimeout(resolve, 0));
+    for (let i = 0; i < 10; i += 1) {
+      await act(async () => { await flush(); });
+      if (textOf(ui.toJSON()).includes('POST_ANSWER_MARKER')) break;
+    }
+    try {
+      const rendered = textOf(ui.toJSON());
+      // Exact persisted text hydrated for steer-1 and rendered exactly ONCE (never duplicated in <ol>).
+      assert.equal(rendered.split('First persisted steer').length - 1, 1, `${mode}: steer-1 appears once`);
+      assert.equal(rendered.split('Second inline steer').length - 1, 1, `${mode}: steer-2 appears once`);
+      // Chronological order strictly preserved inside live turn segments.
+      const order = [
+        rendered.indexOf('PRE_ANSWER_MARKER'),
+        rendered.indexOf('First persisted steer'),
+        rendered.indexOf('MID_ANSWER_MARKER'),
+        rendered.indexOf('Second inline steer'),
+        rendered.indexOf('POST_ANSWER_MARKER'),
+      ];
+      assert.ok(order.every(index => index >= 0), `${mode}: all markers present: ${JSON.stringify(order)}`);
+      for (let i = 1; i < order.length; i += 1) {
+        assert.ok(order[i - 1]! < order[i]!, `${mode}: out-of-order markers ${JSON.stringify(order)}`);
+      }
+      // Steered bubbles are never nested inside .original-live-surface.
+      for (const surface of ui.root.findAllByProps({ className: 'original-live-surface' })) {
+        assert.equal(surface.findAllByProps({ 'data-original-steered': 'true' }).length, 0,
+          `${mode}: steered bubble must sit outside .original-live-surface`);
+      }
+      assert.equal(ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 2, `${mode}: two live steered bubbles`);
+      // Persisted steer-1 is removed from <ol> while owned by liveTurn.segments.
+      assert.equal(ui.root.findAllByProps({ 'data-original-steered-message': 'true' }).length, 0, `${mode}: no duplicate history steer while live`);
+    } finally {
+      for (const controller of streamControllers) { try { controller.close(); } catch { /* already closed */ } }
+      await act(async () => ui.unmount());
+    }
+  }
 });

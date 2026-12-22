@@ -95,12 +95,16 @@ export function useOriginalQueue({
     const id = payload.client_ingress_id;
     if (typeof id !== 'string' || !id) return;
     const queued = typeof payload.queued_turn_id === 'string' ? payload.queued_turn_id : undefined;
-    const stored = queued && messageForTurn(queued);
+    const messageId = typeof payload.message_id === 'string' ? payload.message_id : undefined;
+    const stored = queued
+      ? messageForTurn(queued)
+      : messageId
+        ? latest.current.messages.find(row => row.role === 'user' && row.id === messageId)
+        : undefined;
     const message = (typeof payload.message === 'string' && payload.message.trim())
       || (stored && stored.text) || latest.current.turns.find(row => row.turnId === queued)?.preview
       || t('loopx.original.steerSent');
-    inserted(target, { id, message, queuedTurnId: queued,
-      messageId: typeof payload.message_id === 'string' ? payload.message_id : undefined });
+    inserted(target, { id, message, images: stored?.images, queuedTurnId: queued, messageId });
   }
 
   async function change(turn: OriginalQueuedTurn, action: 'edit' | 'cancel' | 'steer', text?: string) {
