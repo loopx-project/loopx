@@ -1,8 +1,8 @@
 {
   "schema_version": "benchmark_golden_cases_catalog_v0",
   "catalog_id": "loopx-cross-benchmark-golden-cases",
-  "version": 2,
-  "updated_at": "2026-12-08T05:25:00Z",
+  "version": 3,
+  "updated_at": "2026-12-22T06:20:00Z",
   "title": "LoopX Cross-Benchmark Golden Cases Portfolio",
   "selection_policy": "Stratify candidate waves across multiple benchmarks, domains, and budget tiers while pairing uplift_discriminator and capability_probe tasks with regression_sentinel tasks so overhead tax, premature stopping, and idle churn remain jointly audited.",
   "privacy_classification": "public_safe",
@@ -467,9 +467,12 @@
       "selection_role": "regression_sentinel",
       "budget_tiers": [
         "short",
-        "medium"
+        "medium",
+        "long_horizon"
       ],
       "harness_signal_axes": [
+        "checkpoint_resume_fidelity",
+        "high_watermark_auto_fold",
         "tight_loop_iteration",
         "zero_overhead_tax"
       ],
@@ -478,16 +481,17 @@
         "unit": "cycles",
         "higher_is_better": false
       },
-      "rationale": "Guards against control-plane ceremony interrupting tight cycle-accurate instruction-packing loops where baseline solvers already iterate rapidly.",
+      "rationale": "Guards against control-plane ceremony interrupting tight cycle-accurate instruction-packing loops and anchors multi-depth same-checkpoint ABBA ablations (early/mid/deep) where tool-schema stripping or unsplit retries can silently invalidate high-watermark Auto Fold or active-compute budgets.",
       "historical_basis": {
         "status": "exploratory",
-        "run_count": 25,
+        "run_count": 28,
         "matched_pair_count": 0,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Scores cluster tightly (1097 to 1159), making any control-plane token or latency tax immediately visible.",
-        "limitations": "Use primarily as a no-regression latency/token-tax sentinel alongside wider-headroom discriminators.",
+        "summary": "Scores cluster tightly (1097 to 1159); 3 sealed multi-depth checkpoints (1191/1108/1098 cycles) verified 100% deterministic double clean restore, while turn-55 diagnostic resume revealed tool-schema stripping can drop context from 368,048 (77.48%) to 345,745 (72.79%) below the 75% Auto Fold high watermark.",
+        "limitations": "Use as a deterministic latency/token-tax and high-watermark Auto Fold sentinel alongside wider-headroom discriminators; formal >=8h/slot ABBA blocks remain pending local subscription headroom.",
         "evidence_refs": [
-          "doc:benchmark/edgebench/README.md"
+          "doc:benchmark/edgebench/README.md",
+          "doc:benchmark/edgebench/studies/ckpt-12h-abba-ablation/manifest.v0.json"
         ]
       }
     },
@@ -498,7 +502,8 @@
       "selection_role": "regression_sentinel",
       "budget_tiers": [
         "short",
-        "medium"
+        "medium",
+        "long_horizon"
       ],
       "harness_signal_axes": [
         "deep_iteration_continuity",
@@ -559,7 +564,8 @@
       "domain_axis": "database_internals",
       "selection_role": "regression_sentinel",
       "budget_tiers": [
-        "medium"
+        "medium",
+        "long_horizon"
       ],
       "harness_signal_axes": [
         "large_cpp_build_discipline",
@@ -590,7 +596,8 @@
       "selection_role": "uplift_discriminator",
       "budget_tiers": [
         "short",
-        "medium"
+        "medium",
+        "long_horizon"
       ],
       "harness_signal_axes": [
         "anti_premature_stop",
@@ -674,6 +681,38 @@
         "limitations": "Synthetic harness conformance gate; never substitutes for long-horizon task benchmarks (M4/M5).",
         "evidence_refs": [
           "doc:benchmark/microbench/README.md"
+        ]
+      }
+    },
+    {
+      "benchmark_id": "microbench",
+      "case_id": "m4_session_retrieval_gate",
+      "domain_axis": "session_retrieval_invariants",
+      "selection_role": "fast_gate",
+      "budget_tiers": [
+        "smoke"
+      ],
+      "harness_signal_axes": [
+        "retry_collapse",
+        "scope_isolation",
+        "session_retrieval_t_gated"
+      ],
+      "primary_metric": {
+        "name": "gate_pass_rate",
+        "unit": "ratio",
+        "higher_is_better": true
+      },
+      "rationale": "Deterministic offline Workbench TypeScript + SQLite gate verifying session retrieval scope isolation, preview caps, retry collapse, and public evidence-removal controls before multi-hour retrieval ablations.",
+      "historical_basis": {
+        "status": "empirical",
+        "run_count": 2,
+        "matched_pair_count": 2,
+        "observed_outcome_pattern": "positive_lift",
+        "summary": "Exercises Workbench TypeScript search/read_slice engines over synthetic handoff and noisy-retry fixtures plus public evidence-removal pairs with fail-closed scope rejection and character caps.",
+        "limitations": "Provider-only deterministic conformance gate; live paired model comparisons require separate multi-hour experiments.",
+        "evidence_refs": [
+          "doc:benchmark/microbench/README.md",
+          "doc:benchmark/microbench/m4_cases/README.md"
         ]
       }
     },
