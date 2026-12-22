@@ -731,6 +731,16 @@ def completed_native_execution(turn: Any) -> Mapping[str, Any] | None:
     return native if isinstance(native, Mapping) else None
 
 
+def steered_wait(store: object, turn: Mapping[str, Any]) -> bool:
+    from .steward_turn_common import delivered_live_steer
+
+    run = completed_native_execution(turn)
+    return (turn.get("_automatic_continuation") is True and run is not None
+            and run.get("status") == "stopped" and run.get("result_kind") == "wait"
+            and run.get("replayed") is False and run.get("quota_slot_spend_count") == 0
+            and delivered_live_steer(store, turn.get("session_id") or "", turn.get("turn_id") or ""))
+
+
 def automatic_advancement(turn: Mapping[str, Any]) -> bool:
     """Only older Turns lack the submission source. Keep ambiguous legacy waits closed."""
     if "_automatic_continuation" in turn:
@@ -1031,6 +1041,7 @@ def needs_settlement_journal(execution: Mapping[str, Any]) -> bool:
 def task_stop_observation(
     controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
     turn: Mapping[str, Any], execution: Mapping[str, Any],
+    *, latest: bool = False,
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
     needs_window = "status" not in execution or execution.get("result_kind") == "wait" or needs_settlement_journal(execution)
@@ -1040,6 +1051,9 @@ def task_stop_observation(
     if proof:
         from .steward_monitor_pump import _DEFAULT_POLL_INTERVAL_SECONDS
 
+        # Historical windows never need another scan of the ingress ledger.
+        if latest and steered_wait(controller.store, turn):
+            proof["delivered_live_steer"] = True
         if execution.get("result_kind") == "repair_required" and execution.get("replayed") is True:
             proof.update(_interrupted_facts(completed_native_execution(turn)))
         proof.update(_executor_window(session, turn), observed_at_ms=time.time_ns() // 1_000_000,
@@ -1477,7 +1491,7 @@ def held_choice_ids(
                 and _progress_after_wait(store, actor, tid, turn, None, controller=controller, index=index)):
             continue
         if execution.get("status") == "stopped" or execution.get("result_kind") == "repair_required":
-            proof = task_stop_observation(controller, session, owner, turn, execution)
+            proof = task_stop_observation(controller, session, owner, turn, execution, latest=True)
             stopped.append(ScheduledTurnCheck(execution, stop_observation=proof))
         elif execution.get("status") == "failed":
             stopped.append(ScheduledTurnCheck(execution))

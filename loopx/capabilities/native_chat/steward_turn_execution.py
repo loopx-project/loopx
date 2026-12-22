@@ -22,6 +22,7 @@ from .steward_turn_common import (
     as_dict_list,
     as_mapping,
     as_optional_dict,
+    delivered_live_steer,
     native_steward_client_id,
     steward_monitor_for,
 )
@@ -78,14 +79,7 @@ def _resolve_live_steered_wait_answer(
     managed_answer: str,
 ) -> str:
     """Return a safe user-visible answer for a wait Turn only after a confirmed mid-turn steer."""
-    steer_checker = getattr(store, "has_delivered_live_steer", None)
-    live_steered = False
-    if callable(steer_checker):
-        try:
-            live_steered = bool(steer_checker(session_id, turn_id))
-        except (OSError, ValueError):
-            live_steered = False
-    if not live_steered:
+    if not delivered_live_steer(store, session_id, turn_id):
         return ""
     if built.get("classification") == "no_typed_host_result":
         raw_visible = str(response.get("message") or "").strip()

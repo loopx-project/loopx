@@ -525,7 +525,7 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && turnStartHookMutation(result) !== null;
 }
 
-function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject): number | null {
+function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false): number | null {
   if (typeof proof.stop !== "string" || !proof.stop.includes("T")) return null;
   const ended = Date.parse(proof.stop);
   if (!Number.isFinite(ended)) return null;
@@ -535,10 +535,13 @@ function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObje
     if (state === "eligible" && Number(cadence.min_interval_minutes) > 0) {
       return ended + Number(cadence.min_interval_minutes) * 60_000;
     }
-    // Without an owner floor, let the regular host poll close the wait.
+    // Confirmed steering can replace only the host poll for a verified wait.
+    // The original journal, fresh nomination and configured cadence still apply.
     const interval = proof.poll_interval_ms;
     if (state === "unconfigured" && cadence.min_interval_minutes === 0
-        && typeof interval === "number" && Number.isSafeInteger(interval) && interval > 0) return ended + interval;
+        && typeof interval === "number" && Number.isSafeInteger(interval) && interval > 0) {
+      return waiting && proof.delivered_live_steer === true ? ended : ended + interval;
+    }
   } catch (error) {
     if (!(error instanceof EffectRuntimeRequestError)) throw error;
   }
@@ -1005,7 +1008,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
         && stoppedBeforeWriteback(result, proof)) return {};
     // Reconcile the original journal and require a fresh nomination. An
     // unresolved launch never grants permission to replay the original.
-    const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
+    const due = nextTaskWindow(decision, actor, proof, waiting), now = proof.observed_at_ms;
     if (due !== null && typeof now === "number" && Number.isSafeInteger(now)
         && (proof.source === proof.target || changedExecutor(proof)) && (interrupted || closed || closedTaskWindow(result, proof))) {
       return now >= due ? {resume_todo_id: todo} : {exclude_todo_id: todo, next_eligible_at_ms: due};
