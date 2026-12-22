@@ -64,6 +64,7 @@ SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,100}")
 REACTION_EMOJI_PATTERN = re.compile(r"[A-Za-z0-9_]{1,64}")
 REPLY_PLACEMENT_POLICIES = {"source_thread", "source_context"}
 REPLY_EDITORIAL_STYLES = {"concise", "bullet_points_preferred"}
+REPLY_CONTENT_FORMATS = {"text", "markdown"}
 ROUTE_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 SENDER_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 ADDRESSING_SOURCES = {"provider_mention", "verified_reply", "legacy_text"}
@@ -143,6 +144,9 @@ def load_lark_event_inbox_config(
         reply_payload.get("placement_policy") or "source_thread"
     ).strip()
     editorial_style = str(reply_payload.get("editorial_style") or "concise").strip()
+    default_content_format = str(
+        reply_payload.get("default_content_format") or "text"
+    ).strip()
     if placement_policy not in REPLY_PLACEMENT_POLICIES:
         raise ValueError(
             "lark inbox placement_policy must be source_thread or source_context"
@@ -150,6 +154,10 @@ def load_lark_event_inbox_config(
     if editorial_style not in REPLY_EDITORIAL_STYLES:
         raise ValueError(
             "lark inbox editorial_style must be concise or bullet_points_preferred"
+        )
+    if default_content_format not in REPLY_CONTENT_FORMATS:
+        raise ValueError(
+            "lark inbox default_content_format must be text or markdown"
         )
     # A reply-capable Inbox acknowledges Agent consumption by default.  Keep
     # the missing field distinct from an explicit empty value so operators can
@@ -239,6 +247,7 @@ def load_lark_event_inbox_config(
             "chat_id": chat_id,
             "placement_policy": placement_policy,
             "editorial_style": editorial_style,
+            "default_content_format": default_content_format,
             "received_reaction_emoji": received_reaction_emoji,
             "received_reaction_policy": received_reaction_policy,
             "processing_reaction_emoji": processing_reaction_emoji,
@@ -1507,6 +1516,7 @@ def inspect_loaded_inbox(
         "reply_guidance": {
             "placement_policy": config["reply"]["placement_policy"],
             "editorial_style": config["reply"]["editorial_style"],
+            "default_content_format": config["reply"]["default_content_format"],
         },
         "coverage_warning": (
             None
