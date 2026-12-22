@@ -571,6 +571,13 @@ export class Store {
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS queued_user_text (
+        thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+        id TEXT NOT NULL,
+        text TEXT NOT NULL,
+        work_mode TEXT NOT NULL CHECK (work_mode IN ('execute', 'plan')),
+        PRIMARY KEY (thread_id, id)
+      );
       CREATE TABLE IF NOT EXISTS events (
         thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
         seq INTEGER NOT NULL,
@@ -1249,6 +1256,33 @@ export class Store {
   /** Removes a thread and, through the foreign key, its event log. */
   deleteThread(id: string): void {
     this.db.prepare('DELETE FROM threads WHERE id = ?').run(id);
+  }
+
+  saveQueuedUserText(threadId: string, id: string, text: string, workMode: 'execute' | 'plan'): void {
+    this.db.prepare('INSERT INTO queued_user_text (thread_id, id, text, work_mode) VALUES (?, ?, ?, ?)')
+      .run(threadId, id, text, workMode);
+  }
+
+  listQueuedUserText() {
+    return this.db.prepare(`SELECT thread_id AS threadId, id, text, work_mode AS workMode
+      FROM queued_user_text ORDER BY rowid`).all() as Array<{
+        threadId: string; id: string; text: string; workMode: 'execute' | 'plan';
+      }>;
+  }
+
+  removeQueuedUserText(threadId: string, id: string): void {
+    this.db.prepare('DELETE FROM queued_user_text WHERE thread_id = ? AND id = ?').run(threadId, id);
+  }
+
+  /** True when the host acceptance receipt for a durable queued prompt is already in the log. */
+  hasSteeredQueuedUserText(threadId: string, id: string): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM events
+      WHERE thread_id = ? AND type = 'turn.steered' AND json_extract(data, '$.queuedId') = ? LIMIT 1`)
+      .get(threadId, id));
+  }
+
+  moveQueuedUserText(fromThreadId: string, toThreadId: string, id: string): void {
+    this.db.prepare('UPDATE queued_user_text SET thread_id = ? WHERE thread_id = ? AND id = ?').run(toThreadId, fromThreadId, id);
   }
 
   /** Active threads by default; pass `archived: true` for the archive instead. */

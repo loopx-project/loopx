@@ -2371,6 +2371,8 @@ export const zh = {
   'composer.queueTargets': (names: string) => `协作：${names}`,
   'composer.notSent': '未发出',
   'composer.queueTargetCount': (count: number) => `@${count}`,
+  'composer.queueReview': '需要确认',
+  'composer.queueRecovered': '工作台重启前未确认是否送达，请检查后重试或编辑。',
   'composer.queueFailed': (error: string) => `发送失败：${error}`,
   'composer.queued': '排队中的消息',
   'composer.queue': '排队',

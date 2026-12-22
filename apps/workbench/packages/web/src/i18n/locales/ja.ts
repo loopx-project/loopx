@@ -2369,6 +2369,8 @@ export const ja: Messages = {
   'composer.queueTargets': (names: string) => `共同作業：${names}`,
   'composer.notSent': '未送信',
   'composer.queueTargetCount': (count: number) => `@${count}`,
+  'composer.queueReview': '確認が必要',
+  'composer.queueRecovered': '再起動前に配信を確認できませんでした。確認してから再試行または編集してください。',
   'composer.queueFailed': (error: string) => `送信失敗：${error}`,
   'composer.queued': 'キュー内のメッセージ',
   'composer.queue': 'キュー',
