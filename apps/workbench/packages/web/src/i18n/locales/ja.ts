@@ -4020,6 +4020,8 @@ export const ja: Messages = {
   'turns.spendRecovered': 'クォータの消費を確認',
   'turns.recovered': '進捗を復元',
   'turns.initialWriteback': '最初の書き込みは完了しませんでした。',
+  'turns.repair_required': '修復が必要',
+  'turns.replan_required': '再計画が必要',
   'turns.verified': '検証済み',
   'turns.needs_user': '要確認',
   'turns.paused': '一時停止中',

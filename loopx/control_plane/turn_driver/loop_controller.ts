@@ -18,6 +18,7 @@ import { interpretTurnJournal } from "./turn_journal.ts";
 import {
   interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
+import { completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat } from "./turn_result.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
@@ -27,10 +28,6 @@ const object = (value: unknown): JsonObject => jsonObject(value) ?? {};
 const text = (value: unknown): string => pythonFieldText({value}, "value");
 const repr = (value: unknown): string => text([value]).slice(1, -1);
 const has = (value: JsonObject, key: string): boolean => Object.hasOwn(value, key);
-class ControllerTypeError extends EffectRuntimeRequestError {}
-function requireThat(condition: unknown, message: string): asserts condition {
-  if (!condition) throw new EffectRuntimeRequestError(message);
-}
 type Lineage = Record<"goal_id" | "agent_id" | "todo_id", string>;
 function lineage(value: unknown): Lineage {
   const raw = object(value);
@@ -49,72 +46,9 @@ function decisionLineage(decision: JsonObject): Lineage {
   return {...lineage(decision), todo_id: todo};
 }
 
-function materialEffect(execution: JsonObject, expectedEffect: string | null): string {
-  const settlement = object(execution.settlement_result);
-  requireThat(settlement.ok === true && settlement.failure == null,
-    "material Turn execution requires a successful settlement");
-  if (!Array.isArray(settlement.receipts))
-    throw new ControllerTypeError("material Turn execution is missing settlement receipts");
-  const receipts = settlement.receipts.map(object);
-  requireThat(JSON.stringify(receipts.map(item => text(item.step_kind)))
-    === JSON.stringify(["validation", "durable_writeback", "quota_spend"]),
-  "material Turn execution requires ordered validation/writeback/spend receipts");
-  const ids = new Set(receipts.map(item => text(item.effect_id)));
-  requireThat(!ids.has("") && ids.size === 1,
-    "material Turn settlement receipts must share one effect identity");
-  const effect = [...ids][0];
-  requireThat(expectedEffect && expectedEffect === effect,
-    "material Turn settlement identity does not match the transaction receipt");
-  requireThat(receipts.every(item => item.status === "committed"),
-    "material Turn settlement receipts must be committed");
-  const effects = object(execution.effects);
-  const replay = execution.replayed === true && execution.dry_run === false
-    && execution.status === "committed"
-    // Retain the historical Python numeric equality for this v0 replay marker.
-    && (execution.quota_slot_spend_count === 1 || execution.quota_slot_spend_count === true)
-    && effects.host_invoked === false && effects.state_written === false && effects.quota_spent === false;
-  requireThat(replay || effects.state_written === true && effects.quota_spent === true,
-    "material Turn execution is missing durable effect evidence");
-  requireThat(object(execution.scheduler).completed === true,
-    "material Turn execution is missing completed scheduler handoff");
-  return effect;
-}
-
-function completionOutcome(value: unknown, expectedTodo: string): JsonObject {
-  if (!jsonObject(value)) throw new ControllerTypeError("validated completion is missing its durable Todo outcome");
-  const completion = object(value);
-  const todo = text(completion.todo_id);
-  requireThat(expectedTodo && todo === expectedTodo, "validated completion is missing its durable Todo outcome");
-  const continuation = text(completion.continuation);
-  requireThat(["successor", "active_goal", "no_followup"].includes(continuation),
-    "validated completion has an invalid continuation outcome");
-  const outcome: JsonObject = {todo_id: todo, continuation};
-  if (continuation === "successor") {
-    const successors = completion.successor_todo_ids;
-    requireThat(Array.isArray(successors) && successors.length
-      && successors.every(item => typeof item === "string" && item),
-    "successor completion requires successor Todo ids");
-    outcome.successor_todo_ids = [...successors];
-  }
-  return outcome;
-}
-
 export function qualifyExecution(value: unknown, integers: JsonObject = {}, requestIdentity?: unknown): JsonObject {
   const execution = object(value);
-  requireThat(execution.schema_version === "loopx_turn_execution_v0",
-    "validated turn receipt requires schema_version=loopx_turn_execution_v0");
-  const receipt = object(execution.receipt);
-  requireThat(receipt.schema_version === "loopx_turn_receipt_validation_v0",
-    "validated turn receipt requires schema_version=loopx_turn_receipt_validation_v0");
-  requireThat(receipt.ok === true, "validated turn receipt requires ok=true");
-  const kind = text(receipt.result_kind);
-  requireThat((TURN_RESULT_KINDS as readonly string[]).includes(kind),
-    `validated turn receipt has unsupported result_kind ${repr(receipt.result_kind)}`);
-  requireThat(execution.result_kind === kind, "execution result_kind does not match its receipt");
-  const material = ["validated_completion", "validated_progress"].includes(kind)
-    || (kind === "replan_required" && (receipt.status === "committed" || execution.status === "committed"));
-  requireThat(!material || receipt.status === "committed" && execution.status === "committed",
-    `material result ${kind} requires a fully committed Turn execution and receipt`);
+  const {kind, receipt, material} = qualifyTurnResult(execution, repr);
   const identity = object(receipt.lineage);
   if (requestIdentity != null) {
     const decoded = settlementIdentityFromPlan({settlement_plan: {identity: requestIdentity}});
@@ -136,9 +70,9 @@ export function qualifyExecution(value: unknown, integers: JsonObject = {}, requ
     requireThat(kind === "host_failure", "only a host_failure receipt may carry host failure metadata");
     failure = normalizeHostFailure(execution.host_failure, integers.failure_attempt as string | null | undefined);
   }
-  if (material) effect = materialEffect(execution, effect);
+  if (material) effect = materialEffect(execution, effect, text);
   const completion = kind === "validated_completion"
-    ? completionOutcome(object(execution.todo_completion), text(identity.todo_id)) : object(execution.todo_completion);
+    ? completionOutcome(object(execution.todo_completion), text(identity.todo_id), text) : object(execution.todo_completion);
   const taskFailure = kind === "validation_failed" && has(execution, "validation_stage")
     ? taskValidationFailure({result_kind: kind, status: execution.status, receipt,
       validation: execution.validation, validation_stage: execution.validation_stage}).failure : null;
@@ -415,7 +349,7 @@ export function decideManagedStep(params: JsonObject): JsonObject {
   // caller-invented effects stand in for the original journal.
   requireThat((TURN_RESULT_KINDS as readonly unknown[]).includes(receipt.result_kind),
     `validated turn receipt has unsupported result_kind ${repr(receipt.result_kind)}`);
-  requireThat(!["validated_progress", "validated_completion"].includes(text(receipt.result_kind)),
+  requireThat(!isValidatedWork(receipt.result_kind),
     `material result ${text(receipt.result_kind)} requires a fully committed Turn execution and receipt`);
   requireThat(receipt.result_kind === "host_failure", "only a host_failure receipt may carry host failure metadata");
   const identity = lineage(receipt.lineage);
@@ -525,7 +459,7 @@ function reviewedWork(params: JsonObject): JsonObject {
       binding.binding_kind !== "autonomous_replan" || binding.turn_instance_id !== params.turn_instance_id ||
       row.goal_id !== origin.goal_id || row.agent_id !== origin.agent_id ||
       binding.effect_id !== receipt.settlement_effect_id) return {todo_ids: []};
-  materialEffect(run, text(binding.effect_id));
+  materialEffect(run, text(binding.effect_id), text);
   return {todo_ids: reviewedPathTodos(row, text(params.context))};
 }
 
