@@ -952,8 +952,32 @@ def _compute_overhead_dimension(numerator: float | None, denominator: float | No
 
 
 def _normalize_mechanism_activation(slot_result: dict[str, Any]) -> dict[str, Any]:
+    obs = slot_result.get("auto_fold_observation")
+    auto_fold_eval: dict[str, Any] | None = None
+    if isinstance(obs, dict):
+        auto_fold_eval = evaluate_auto_fold_high_watermark(
+            context_tokens=obs.get("context_tokens"),
+            context_window=obs.get("context_window"),
+            high_watermark_ratio=obs.get("high_watermark_ratio", 0.75),
+            high_watermark_tokens=obs.get("high_watermark_tokens"),
+            revert_anchor_committed=bool(obs.get("revert_anchor_committed", False)),
+            revert_anchor_trust_level=obs.get("revert_anchor_trust_level"),
+            reverted_before_turn_id=obs.get("reverted_before_turn_id"),
+            receipt_sha256=obs.get("receipt_sha256"),
+        )
     raw = slot_result.get("mechanism_activation")
     if not isinstance(raw, dict):
+        if auto_fold_eval is not None:
+            fb = [auto_fold_eval["fallback_reason"]] if auto_fold_eval["fallback_reason"] else []
+            rc = [auto_fold_eval["receipt_sha256"]] if auto_fold_eval["activated"] and auto_fold_eval["receipt_sha256"] else []
+            return {
+                "activated": auto_fold_eval["activated"],
+                "triggered_count": 1 if auto_fold_eval["activated"] else 0,
+                "watermark_crossed": auto_fold_eval["watermark_crossed"],
+                "fallback_reasons": fb,
+                "receipts": rc,
+                "auto_fold_evaluation": auto_fold_eval,
+            }
         return {
             "activated": None,
             "triggered_count": 0,
@@ -969,13 +993,25 @@ def _normalize_mechanism_activation(slot_result: dict[str, Any]) -> dict[str, An
         str(x) for x in (raw.get("fallback_reasons") or []) if isinstance(x, str) and x
     ]
     receipts = [str(x) for x in (raw.get("receipts") or []) if isinstance(x, str) and x]
-    return {
+    result: dict[str, Any] = {
         "activated": activated,
         "triggered_count": triggered_count,
         "watermark_crossed": watermark_crossed,
         "fallback_reasons": fallback_reasons,
         "receipts": receipts,
     }
+    if auto_fold_eval is not None:
+        result["auto_fold_evaluation"] = auto_fold_eval
+        if result["watermark_crossed"] is None:
+            result["watermark_crossed"] = auto_fold_eval["watermark_crossed"]
+        if not auto_fold_eval["activated"]:
+            result["activated"] = False
+            if auto_fold_eval["fallback_reason"] and auto_fold_eval["fallback_reason"] not in result["fallback_reasons"]:
+                result["fallback_reasons"].append(auto_fold_eval["fallback_reason"])
+        elif result["activated"] is None:
+            result["activated"] = True
+            result["triggered_count"] = max(result["triggered_count"], 1)
+    return result
 
 
 def summarize_ablation_results(
@@ -1361,6 +1397,7 @@ def run_ckpt_ablation(
     arm_driver: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     evidence_tier: str = "deterministic_smoke",
     min_active_compute_seconds: int | None = None,
+    subscription_snapshot: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
     driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
@@ -1372,6 +1409,11 @@ def run_ckpt_ablation(
     compute_check = enforce_local_subscription_only(
         dict(os.environ if env is None else env),
         local_subscription_only=local_subscription_only,
+    )
+    subscription_selection = (
+        select_highest_headroom_subscription(subscription_snapshot)
+        if subscription_snapshot is not None
+        else None
     )
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
     plan = build_abba_schedule(
@@ -1423,6 +1465,8 @@ def run_ckpt_ablation(
         min_active_compute_seconds=min_active_compute_seconds,
     )
     summary["compute_boundary_check"] = compute_check
+    if subscription_selection is not None:
+        summary["subscription_selection"] = subscription_selection
     (output_dir / "ablation-summary.json").write_text(
         json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
@@ -1449,10 +1493,21 @@ def main(argv: list[str] | None = None) -> int:
     p_smoke.add_argument("--arm", action="append", dest="arms", default=None)
     p_smoke.add_argument("--blocks", type=int, default=1)
     p_smoke.add_argument("--restore-mode", choices=BENCH_CKPT_RESTORE_MODES, default="managed_runtime")
+    p_smoke.add_argument("--subscription-snapshot", type=Path, default=None)
+
+    p_select = sub.add_parser("select-slot", help="Select the highest-headroom verified local Pro subscription slot from an allowance snapshot")
+    p_select.add_argument("--snapshot", type=Path, required=True)
+    p_select.add_argument("--max-age-seconds", type=float, default=120.0)
 
     args = parser.parse_args(argv)
-    arms = tuple(args.arms) if args.arms else DEFAULT_FOUR_ARM_IDS
-    if args.command == "plan":
+    if args.command == "select-slot":
+        snapshot_payload = json.loads(args.snapshot.resolve().read_text(encoding="utf-8"))
+        out = select_highest_headroom_subscription(
+            snapshot_payload,
+            max_age_seconds=args.max_age_seconds,
+        )
+    elif args.command == "plan":
+        arms = tuple(args.arms) if args.arms else DEFAULT_FOUR_ARM_IDS
         out = build_abba_schedule(
             checkpoint_sha256=args.checkpoint_sha256,
             arm_ids=arms,
@@ -1460,6 +1515,12 @@ def main(argv: list[str] | None = None) -> int:
             restore_mode=args.restore_mode,
         )
     else:
+        arms = tuple(args.arms) if args.arms else DEFAULT_FOUR_ARM_IDS
+        snapshot_payload = (
+            json.loads(args.subscription_snapshot.resolve().read_text(encoding="utf-8"))
+            if args.subscription_snapshot is not None
+            else None
+        )
         out = run_ckpt_ablation(
             checkpoint_root=args.root.resolve(),
             expected_sha256=args.expected_sha256,
@@ -1469,6 +1530,7 @@ def main(argv: list[str] | None = None) -> int:
             restore_mode=args.restore_mode,
             local_subscription_only=True,
             evidence_tier="deterministic_smoke",
+            subscription_snapshot=snapshot_payload,
         )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0

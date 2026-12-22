@@ -1024,3 +1024,85 @@ def test_formal_8h_budget_mechanism_activation_and_3d_control_overhead() -> None
     assert d3_zero["wall_seconds"]["under_5pct"] is None
     assert "wall_seconds" in d3_zero["unknown_dimensions"]
     assert d3_zero["all_three_verified_under_5pct"] is False
+
+    # Case 5: auto_fold_observation flows through summarize_ablation_results and overrides
+    # unverified activation when the watermark gate fails closed.
+    obs_rows = [
+        {
+            **_slot_row(s, active_s=28800.0, activated=None, with_3d=True),
+            "mechanism_activation": {},
+            "auto_fold_observation": (
+                {
+                    "context_tokens": 105576,
+                    "context_window": 475000,
+                    "high_watermark_ratio": 0.75,
+                    "revert_anchor_committed": True,
+                    "revert_anchor_trust_level": "tool",
+                    "receipt_sha256": "sha256:r-below",
+                }
+                if s["arm_id"] == "arm1_auto_fold"
+                else None
+            ),
+        }
+        for s in plan["slots"]
+    ]
+    obs_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=obs_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert obs_summary["abba_pairs"][0]["treatment_mechanism_activated"] is False
+    assert obs_summary["abba_pairs"][0]["formal_eligible"] is False
+    assert any(c["note"] == "treatment_mechanism_unactivated" for c in obs_summary["counterexamples"])
+
+
+def test_select_slot_cli_and_run_ckpt_ablation_subscription_wiring(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from benchmark.runtime import ckpt_ablation
+    import time
+
+    now = time.time()
+    snapshot_path = tmp_path / "allowance.json"
+    snapshot_payload = {
+        "desktop_unchanged": True,
+        "observed_at": now - 2.0,
+        "accounts": [
+            {"slot": "a", "availability": "available", "plan_type": "pro", "primary_used": 90, "secondary_used": None, "observed_at": now - 2.0},
+            {"slot": "c", "availability": "available", "plan_type": "pro", "primary_used": 20, "secondary_used": None, "observed_at": now - 2.0},
+        ],
+    }
+    snapshot_path.write_text(json.dumps(snapshot_payload), encoding="utf-8")
+
+    rc = ckpt_ablation.main(["select-slot", "--snapshot", str(snapshot_path)])
+    assert rc == 0
+    selected = json.loads(capsys.readouterr().out)
+    assert selected["slot"] == "c"
+    assert selected["remaining_percent"] == 80.0
+    assert selected["remaining_tokens"] is None
+    assert selected["billing_usd"] == "unknown"
+
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = tmp_path / "ckpt"
+    sealed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+    summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=sealed["checkpoint_sha256"],
+        output_dir=tmp_path / "ablation-out",
+        arm_ids=["arm0_baseline", "arm1_auto_fold"],
+        env={"PATH": "/usr/bin:/bin"},
+        subscription_snapshot=snapshot_payload,
+    )
+    assert summary["subscription_selection"]["slot"] == "c"
+    assert summary["subscription_selection"]["desktop_unchanged"] is True
