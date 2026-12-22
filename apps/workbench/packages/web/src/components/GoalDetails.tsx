@@ -659,7 +659,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       goal?.goalId === goalId ? <GoalAcceptance key={goalId} token={token} goal={goal} focus={focus?.acceptance} readOnly={!bound && !localOwnerAuthenticated} onAskSteward={goalStopped ? undefined : onAskSteward} /> : <p className="goal-empty" role="status">{t('loopx.goal.stateUnavailable')}</p>
     ) },
     { id: 'research', label: t('loopx.tabResearch'), open: section === 'research', body: (
-      <GoalResearch machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
+      <GoalResearch key={JSON.stringify([hostId, goalId])} machineAvailable={machineAvailable} token={token} goalId={goalId} goal={goal} />
     ) },
     { id: 'reports', label: t('loopx.tabReports'), open: reportsFocused, body: (
       <GoalReports

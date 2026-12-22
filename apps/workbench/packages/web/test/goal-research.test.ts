@@ -1619,3 +1619,53 @@ test('GoalResearchTimeline separates cross-result_id superseded findings from cu
     globalThis.fetch = saved;
   }
 });
+
+for (const higher of [true, false]) test(`recorded comparison reference preserves ranking, missing values and selection identity (${higher})`, async () => {
+  const saved = globalThis.fetch;
+  let renderer: ReactTestRenderer | undefined;
+  const calls: string[] = [];
+  const records = [5, 9, 0, null, 3].map((value, index) => makeFinding({
+    event_id: `record-${index}`, result_id: `finding-${index}`, title: `Measurement-${index}`,
+    measurements: [{ metric: 'quality', value, unit: 'points', higher_is_better: higher,
+      comparison_scope: 'fixed', input_revision: 'input', evaluation_ref: 'method',
+      candidate_ref: index === 4 ? 'candidate-0' : `candidate-${index}`, evidence_ref: 'result:synthetic' }],
+  }));
+  globalThis.fetch = async (input, init) => {
+    calls.push(String(input)); assert.equal(init?.method ?? 'GET', 'GET');
+    return Response.json({ ok: true, goal_id: 'g-res', items: records, total: records.length, next_cursor: null });
+  };
+  const text = (node: ReactTestInstance | string): string => typeof node === 'string' ? node : node.children.map(text).join('');
+  try {
+    await act(async () => { renderer = create(React.createElement(GoalResearch, { goalId: 'g-res' })); await tick(); });
+    const group = () => renderer!.root.findByProps({ className: 'goal-research-group' });
+    const row = (title: string) => group().findAllByType('tr').find(r => text(r).includes(title))!;
+    const delta = (title: string) => text(row(title).findAllByType('td')[2]);
+    const leaders = () => group().findAllByType('tr').filter(r => r.props.className === 'is-leader').map(text);
+    const beforeLeaders = leaders().map(s => s.split('Measurement')[1]);
+    const choose = async (title: string) => {
+      await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+      const option = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes(title));
+      await act(async () => option.props.onClick());
+    };
+    await choose('Measurement-0');
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    assert.equal(delta('Measurement-0'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    assert.deepEqual(leaders().map(s => s.split('Measurement')[1]), beforeLeaders);
+    await choose('Measurement-4'); // Same candidate ref, distinct immutable measurement.
+    assert.equal(delta('Measurement-1'), `${higher ? '+6' : '-6'} points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-1'), `${higher ? '+9' : '-9'} points`);
+    await choose('Measurement-0');
+    const search = renderer!.root.find(n => n.type === 'input' && n.props.type === 'search');
+    await act(async () => search.props.onChange({ target: { value: 'Measurement-1' } }));
+    assert.equal(delta('Measurement-1'), '—');
+    assert.match(text(group()), new RegExp(t('loopx.research.referenceMissingHint')));
+    await act(async () => search.props.onChange({ target: { value: '' } }));
+    assert.equal(delta('Measurement-1'), `${higher ? '+4' : '-4'} points`);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    const unknown = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes('Measurement-3'));
+    assert.equal(unknown.props.disabled, true);
+    assert.equal(calls.length, 1, 'reference and filters never fetch or write');
+  } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
+});
