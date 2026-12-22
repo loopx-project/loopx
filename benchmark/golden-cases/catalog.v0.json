@@ -487,7 +487,7 @@
         "run_count": 28,
         "matched_pair_count": 0,
         "observed_outcome_pattern": "mixed_or_neutral",
-        "summary": "Scores cluster tightly (1097 to 1159); 3 sealed multi-depth checkpoints (1191/1108/1098 cycles) verified 100% deterministic double clean restore, while turn-55 diagnostic resume revealed tool-schema stripping can drop context from 368,048 (77.48%) to 345,745 (72.79%) below the 75% Auto Fold high watermark.",
+        "summary": "Scores cluster tightly (1097 to 1159); 3 sealed multi-depth checkpoints (1108/1141/1098 cycles at turns 25/49/54) verified 100% deterministic double clean restore, while turn-55 diagnostic resume revealed tool-schema stripping can drop context from 368,048 (77.48%) to 345,745 (72.79%) below the 75% Auto Fold high watermark.",
         "limitations": "Use as a deterministic latency/token-tax and high-watermark Auto Fold sentinel alongside wider-headroom discriminators; formal >=8h/slot ABBA blocks remain pending local subscription headroom.",
         "evidence_refs": [
           "doc:benchmark/edgebench/README.md",
