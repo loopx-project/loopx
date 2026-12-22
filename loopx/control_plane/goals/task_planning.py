@@ -3,32 +3,53 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import shlex
 from pathlib import Path
 from typing import Any
 
-from ...agent_registry import require_registered_agent_id
-from ...execution_profile import execution_profile_is_fine_grained
-from ...history import load_registry
-from ...registry import find_registry_goal
-from ...control_plane.todos.list_readback import list_goal_todos
-from ..todos.todo_semantics import todo_item_is_actionable_open
-from ..todos.contract import (
-    TODO_STATUS_BLOCKED,
-    TODO_TERMINAL_STATUS_VALUES,
-    TODO_TASK_CLASS_ADVANCEMENT,
-    TODO_TASK_CLASS_BLOCKER,
-    TODO_TASK_CLASS_USER_GATE,
-)
-from ..runtime.runtime_projection_route import resolve_goal_source_runtime_route
-from .start_contract import goal_planner_contract
-from .acceptance import inspect_goal_acceptance
-from .start_goal_todo_delta import (
-    canonical_goal_has_any_todos,
-    goal_initial_batch_applicable,
-    todo_authoring_steps,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "require_registered_agent_id": ("...agent_registry", "require_registered_agent_id"),
+    "execution_profile_is_fine_grained": ("...execution_profile", "execution_profile_is_fine_grained"),
+    "load_registry": ("...history", "load_registry"),
+    "find_registry_goal": ("...registry", "find_registry_goal"),
+    "list_goal_todos": ("..todos.list_readback", "list_goal_todos"),
+    "todo_item_is_actionable_open": ("..todos.todo_semantics", "todo_item_is_actionable_open"),
+    "TODO_STATUS_BLOCKED": ("..todos.contract", "TODO_STATUS_BLOCKED"),
+    "TODO_TERMINAL_STATUS_VALUES": ("..todos.contract", "TODO_TERMINAL_STATUS_VALUES"),
+    "TODO_TASK_CLASS_ADVANCEMENT": ("..todos.contract", "TODO_TASK_CLASS_ADVANCEMENT"),
+    "TODO_TASK_CLASS_BLOCKER": ("..todos.contract", "TODO_TASK_CLASS_BLOCKER"),
+    "TODO_TASK_CLASS_USER_GATE": ("..todos.contract", "TODO_TASK_CLASS_USER_GATE"),
+    "resolve_goal_source_runtime_route": (
+        "..runtime.runtime_projection_route",
+        "resolve_goal_source_runtime_route",
+    ),
+    "goal_planner_contract": (".start_contract", "goal_planner_contract"),
+    "inspect_goal_acceptance": (".acceptance", "inspect_goal_acceptance"),
+    "canonical_goal_has_any_todos": (".start_goal_todo_delta", "canonical_goal_has_any_todos"),
+    "goal_initial_batch_applicable": (".start_goal_todo_delta", "goal_initial_batch_applicable"),
+    "todo_authoring_steps": (".start_goal_todo_delta", "todo_authoring_steps"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 TASK_PLAN_SCHEMA = "loopx_task_planning_v0"
@@ -58,19 +79,20 @@ def inspect_goal_planning_frontier(
     runtime_root_arg: str | None = None,
 ) -> dict[str, Any]:
     """Read canonical Goal Todos, blockers, and acceptance basis without mutating state."""
-    agent_id = require_registered_agent_id(
+    agent_id = _resolve("require_registered_agent_id")(
         registry_path=registry_path,
         goal_id=goal_id,
         agent_id=agent_id,
         field="agent_id",
     )
-    goal = find_registry_goal(load_registry(registry_path), goal_id)
+    goal = _resolve("find_registry_goal")(_resolve("load_registry")(registry_path), goal_id)
     if goal is None:
         raise ValueError("todo plan requires an existing Goal")
     # Read both roles explicitly: the compact lane display is not a complete frontier.
     todos = []
+    list_todos = _resolve("list_goal_todos")
     for role in ("agent", "user"):
-        listed = list_goal_todos(
+        listed = list_todos(
             registry_path=registry_path,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -79,29 +101,34 @@ def inspect_goal_planning_frontier(
             runtime_root_arg=runtime_root_arg,
         )
         todos.extend(listed["todos"])
+    advancement_class = _resolve("TODO_TASK_CLASS_ADVANCEMENT")
+    is_actionable_open = _resolve("todo_item_is_actionable_open")
     runnable = [
         t
         for t in todos
         if t.get("role") == "agent"
-        and t.get("task_class") == TODO_TASK_CLASS_ADVANCEMENT
-        and todo_item_is_actionable_open(t)
+        and t.get("task_class") == advancement_class
+        and is_actionable_open(t)
     ]
-    acceptance = inspect_goal_acceptance(
+    acceptance = _resolve("inspect_goal_acceptance")(
         registry_path=registry_path,
         goal_id=goal_id,
         agent_id=agent_id,
         runtime_root=runtime_root_arg,
         include_work_details=False,
     )
-    source_route = resolve_goal_source_runtime_route(
+    source_route = _resolve("resolve_goal_source_runtime_route")(
         registry_path=registry_path,
         goal_id=goal_id,
         runtime_root_override=runtime_root_arg,
     )
-    goal_has_existing_todos = bool(todos) or canonical_goal_has_any_todos(
+    goal_has_existing_todos = bool(todos) or _resolve("canonical_goal_has_any_todos")(
         runtime_root=Path(source_route["source_runtime_root"]),
         goal_id=goal_id,
     )
+    terminal_statuses = _resolve("TODO_TERMINAL_STATUS_VALUES")
+    blocked_status = _resolve("TODO_STATUS_BLOCKED")
+    blocking_classes = {_resolve("TODO_TASK_CLASS_BLOCKER"), _resolve("TODO_TASK_CLASS_USER_GATE")}
     return {
         "agent_id": agent_id,
         "goal": goal,
@@ -114,11 +141,11 @@ def inspect_goal_planning_frontier(
         "blocking_todo_ids": [
             t["todo_id"]
             for t in todos
-            if t.get("status") not in TODO_TERMINAL_STATUS_VALUES
+            if t.get("status") not in terminal_statuses
             and (
-                t.get("status") == TODO_STATUS_BLOCKED
+                t.get("status") == blocked_status
                 or t.get("task_class")
-                in {TODO_TASK_CLASS_BLOCKER, TODO_TASK_CLASS_USER_GATE}
+                in blocking_classes
             )
         ],
         "goal_waiting_on": goal.get("waiting_on"),
@@ -211,18 +238,18 @@ def build_task_planning_packet(
         .get("outcome_requirements", {})
         .get("outcomes", [])
     )
-    batch_applicable = goal_initial_batch_applicable(
+    batch_applicable = _resolve("goal_initial_batch_applicable")(
         has_any_todos=goal_has_existing_todos,
         outcomes=outcomes,
         goal_waiting_on=frontier["goal_waiting_on"],
         blocking_todo_ids=frontier["blocking_todo_ids"],
     )
-    fine = execution_profile_is_fine_grained(goal.get("execution_profile"))
+    fine = _resolve("execution_profile_is_fine_grained")(goal.get("execution_profile"))
     prefix = ["loopx", "--format", "json", "--registry", str(registry_path)]
     if runtime_root_arg:
         prefix += ["--runtime-root", runtime_root_arg]
     cli = shlex.join(prefix)
-    steps = todo_authoring_steps(
+    steps = _resolve("todo_authoring_steps")(
         existing_runnable_frontier=runnable,
         plan_prompt=None,
         fine_grained=fine,
@@ -258,7 +285,7 @@ def build_task_planning_packet(
         "schema_version": TASK_PLAN_SCHEMA,
         **identity,
         "input_digest": digest,
-        "planner": goal_planner_contract(fine_grained=fine),
+        "planner": _resolve("goal_planner_contract")(fine_grained=fine),
         # Planning needs declarations and revision-bound work links, not private
         # check commands or a second copy of every task's validation details.
         "goal_acceptance": goal_acceptance,

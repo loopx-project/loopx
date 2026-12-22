@@ -1,39 +1,64 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import importlib
 import json
 from typing import TYPE_CHECKING, Any, cast
-
-from .. import compact_control_plane_policy
-from ..agents.agent_scope import (
-    AgentScopeFrontierAction,
-    _attach_agent_identity_contracts,
-)
-from ..scheduler.external_evidence_observation import (
-    build_external_evidence_observation_obligation,
-)
-from ..todos.contract import normalize_todo_claimed_by
-from ..todos.quota_summary import compact_quota_todo_summary_for_payload
-from ..work_items.execution_obligation import build_execution_obligation
-from ..work_items.work_lane import work_lane_contract_is_receipt_bound_monitor_settled
-from ._supporting_projections import (
-    _attach_quota_supporting_projections,
-    _attach_truthy_fields,
-    _compact_autonomous_candidate_context,
-    _dict_field,
-    _quota_payload_context,
-)
-from .effective_action import EffectiveAction
-from .recent_runs import (
-    recent_external_monitor_observation_unchanged as _recent_external_monitor_observation_unchanged,
-)
-from .selected_todo_projection import selected_todo_projection
-from .stall_repair import stall_repair_payload
 
 if TYPE_CHECKING:
     from .should_run_packet import _QuotaDecisionRoute
     from .should_run_prepare import _QuotaDecisionPreparation
 
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "compact_control_plane_policy": ("..", "compact_control_plane_policy"),
+    "AgentScopeFrontierAction": ("..agents.agent_scope", "AgentScopeFrontierAction"),
+    "_attach_agent_identity_contracts": ("..agents.agent_scope", "_attach_agent_identity_contracts"),
+    "build_external_evidence_observation_obligation": (
+        "..scheduler.external_evidence_observation",
+        "build_external_evidence_observation_obligation",
+    ),
+    "normalize_todo_claimed_by": ("..todos.contract", "normalize_todo_claimed_by"),
+    "compact_quota_todo_summary_for_payload": (
+        "..todos.quota_summary",
+        "compact_quota_todo_summary_for_payload",
+    ),
+    "build_execution_obligation": ("..work_items.execution_obligation", "build_execution_obligation"),
+    "work_lane_contract_is_receipt_bound_monitor_settled": (
+        "..work_items.work_lane",
+        "work_lane_contract_is_receipt_bound_monitor_settled",
+    ),
+    "_attach_quota_supporting_projections": ("._supporting_projections", "_attach_quota_supporting_projections"),
+    "_attach_truthy_fields": ("._supporting_projections", "_attach_truthy_fields"),
+    "_compact_autonomous_candidate_context": ("._supporting_projections", "_compact_autonomous_candidate_context"),
+    "_dict_field": ("._supporting_projections", "_dict_field"),
+    "_quota_payload_context": ("._supporting_projections", "_quota_payload_context"),
+    "EffectiveAction": (".effective_action", "EffectiveAction"),
+    "_recent_external_monitor_observation_unchanged": (
+        ".recent_runs",
+        "recent_external_monitor_observation_unchanged",
+    ),
+    "selected_todo_projection": (".selected_todo_projection", "selected_todo_projection"),
+    "stall_repair_payload": (".stall_repair", "stall_repair_payload"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 
@@ -101,7 +126,7 @@ def settled_replay_fields() -> dict[str, Any]:
         "safe_bypass_allowed": False,
         "safe_bypass_kind": None,
         "safe_bypass_policy": None,
-        "effective_action": EffectiveAction.HEARTBEAT_SETTLED_SKIP.value,
+        "effective_action": _resolve("EffectiveAction").HEARTBEAT_SETTLED_SKIP.value,
         "actionable_by_codex": False,
         "reason": reason,
         "requires_user_action": False,
@@ -139,7 +164,7 @@ def deferred_receipt_bound_skip_fields(
         {**quota, "safe_bypass_allowed": False},
         {
             **heartbeat_recommendation,
-            "recommended_mode": EffectiveAction.QUOTA_SKIP.value,
+            "recommended_mode": _resolve("EffectiveAction").QUOTA_SKIP.value,
             "notify": "DONT_NOTIFY",
             "reason": reason,
             "spend_policy": "no quota spend for a deferred receipt-bound Todo",
@@ -155,7 +180,7 @@ def apply_settled_monitor_precedence(payload: dict[str, Any]) -> None:
     execution or a second settlement. The next Turn recomputes pending work.
     """
     lane = payload.get("work_lane_contract")
-    if not work_lane_contract_is_receipt_bound_monitor_settled(lane):
+    if not _resolve("work_lane_contract_is_receipt_bound_monitor_settled")(lane):
         return
     lane = cast(dict[str, Any], lane)
     recorded_action = payload.get("agent_lane_next_action")
@@ -176,7 +201,7 @@ def apply_settled_monitor_precedence(payload: dict[str, Any]) -> None:
     )
     if bound_action is not None:
         payload["agent_lane_next_action"] = bound_action
-    selected_todo = selected_todo_projection(
+    selected_todo = _resolve("selected_todo_projection")(
         agent_lane_next_action=bound_action,
         work_lane_contract=lane,
     )
@@ -216,7 +241,7 @@ def _execution_obligation(
     blocked_retry_wait: dict[str, Any] | None = None,
     workspace_guard: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return build_execution_obligation(
+    return _resolve("build_execution_obligation")(
         should_run=should_run,
         effective_action=effective_action,
         heartbeat_recommendation=heartbeat_recommendation,
@@ -225,7 +250,7 @@ def _execution_obligation(
         user_gate_owns_frontier=user_gate_owns_frontier,
         blocked_retry_wait=blocked_retry_wait,
         workspace_guard=workspace_guard,
-        successor_replan_mode=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
+        successor_replan_mode=_resolve("AgentScopeFrontierAction").SUCCESSOR_REPLAN_REQUIRED.value,
     )
 
 
@@ -236,7 +261,7 @@ def _resolve_external_evidence_observation(
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
     """Suppress unchanged or premature polls before choosing a delivery route."""
 
-    external_evidence_observation = build_external_evidence_observation_obligation(
+    external_evidence_observation = _resolve("build_external_evidence_observation_obligation")(
         prepared.item,
         state=state,
         agent_todo_summary=prepared.agent_todo_summary,
@@ -244,11 +269,11 @@ def _resolve_external_evidence_observation(
     )
     external_evidence_observation_recent = None
     if external_evidence_observation:
-        external_evidence_observation_recent = _recent_external_monitor_observation_unchanged(
+        external_evidence_observation_recent = _resolve("_recent_external_monitor_observation_unchanged")(
             prepared.status_payload,
             goal_id=prepared.safe_goal_id,
             agent_id=(
-                normalize_todo_claimed_by(prepared.agent_identity.get("agent_id"))
+                _resolve("normalize_todo_claimed_by")(prepared.agent_identity.get("agent_id"))
                 if isinstance(prepared.agent_identity, dict)
                 else None
             ),
@@ -263,8 +288,10 @@ def _resolve_external_evidence_observation(
 def _build_settled_quota_payload(
     prepared: _QuotaDecisionPreparation, route: _QuotaDecisionRoute,
 ) -> dict[str, Any]:
+    dict_field = _resolve("_dict_field")
+    compact_summary = _resolve("compact_quota_todo_summary_for_payload")
     payload = {
-        **_quota_payload_context(prepared, route),
+        **_resolve("_quota_payload_context")(prepared, route),
         **settled_replay_fields(),
         "goal_frontier_projection": {
             key: value for key, value in prepared.goal_frontier_projection.items()
@@ -274,36 +301,37 @@ def _build_settled_quota_payload(
     }
     if payload["safe_bypass_policy"] is None:
         payload.pop("safe_bypass_policy")
-    _attach_agent_identity_contracts(payload=payload, agent_identity=prepared.agent_identity)
-    _attach_truthy_fields(
+    _resolve("_attach_agent_identity_contracts")(payload=payload, agent_identity=prepared.agent_identity)
+    _resolve("_attach_truthy_fields")(
         payload,
         action_selection_qualification=prepared.action_selection_qualification,
         automation_prompt_upgrade=prepared.automation_prompt_upgrade,
         work_lane_contract=route.payload_work_lane_contract,
         monitor_debt_arbitration=prepared.monitor_debt_arbitration if prepared.monitor_debt_arbitration.get("active") else None,
         external_evidence_observation_recent=route.external_evidence_observation_recent,
-        control_plane=compact_control_plane_policy(prepared.item.get("control_plane")),
+        control_plane=_resolve("compact_control_plane_policy")(prepared.item.get("control_plane")),
         missing_gates=prepared.item.get("missing_gates"),
-        agent_todo_summary=compact_quota_todo_summary_for_payload(prepared.agent_todo_summary) if prepared.agent_todo_summary else None,
-        user_todo_summary=compact_quota_todo_summary_for_payload(prepared.user_todo_summary) if prepared.user_todo_summary else None,
-        bounded_research_frontier=(_dict_field(_dict_field(prepared.status_payload, "bounded_research_frontier") or {}, "public_projection")
-                                  or _dict_field(prepared.status_payload, "bounded_research_frontier")),
+        agent_todo_summary=compact_summary(prepared.agent_todo_summary) if prepared.agent_todo_summary else None,
+        user_todo_summary=compact_summary(prepared.user_todo_summary) if prepared.user_todo_summary else None,
+        bounded_research_frontier=(dict_field(dict_field(prepared.status_payload, "bounded_research_frontier") or {}, "public_projection")
+                                  or dict_field(prepared.status_payload, "bounded_research_frontier")),
     )
     if prepared.agent_scoped_user_todo_override:
         payload[str(prepared.agent_scoped_user_todo_override["kind"])] = prepared.agent_scoped_user_todo_override
-    payload.update(stall_repair_payload(prepared.stall_self_repair))
-    attention_queue = _dict_field(prepared.status_payload, "attention_queue") or {}
+    payload.update(_resolve("stall_repair_payload")(prepared.stall_self_repair))
+    attention_queue = dict_field(prepared.status_payload, "attention_queue") or {}
+    compact_candidate = _resolve("_compact_autonomous_candidate_context")
     for field in ("autonomous_backlog_candidates", "autonomous_monitor_candidates"):
-        value = _compact_autonomous_candidate_context(attention_queue.get(field), goal_id=prepared.safe_goal_id)
+        value = compact_candidate(attention_queue.get(field), goal_id=prepared.safe_goal_id)
         if value:
             payload[field] = value
-    _attach_quota_supporting_projections(
+    _resolve("_attach_quota_supporting_projections")(
         payload, status_payload=prepared.status_payload, item=prepared.item,
         project_asset=prepared.project_asset, goal_id=prepared.safe_goal_id,
         selected_recommended_action=route.selected_recommended_action, state=route.state,
         user_todo_summary=prepared.user_todo_summary, should_run=False,
         state_action_projection_warning=None, next_action_warning=None,
-        replan_obligation=None, work_lane=_dict_field(payload, "work_lane_contract"),
+        replan_obligation=None, work_lane=dict_field(payload, "work_lane_contract"),
         notify_gate=False,
     )
     # Work-mode diagnostics survive settlement, while execution authority comes

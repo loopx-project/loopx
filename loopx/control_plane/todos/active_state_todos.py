@@ -1,32 +1,64 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+import importlib
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..coordination.local_authority import (
-    CanonicalTodoSnapshot,
-    read_canonical_todos_if_promoted,
-)
-from ..goals.active_state_metadata import parse_state_frontmatter
-from ..runtime.public_safety import public_safe_compact_text
+if TYPE_CHECKING:
+    from ..coordination.local_authority import CanonicalTodoSnapshot
+    from ..work_items.recommendation_source_io import RecommendationHistory
 
-from .succession_warning import public_todo_summary
-from .resume_condition import TodoResumeRolloutEvents
-from ...agent_registry import registered_agent_ids_for_goal
-from ...materials import extract_review_materials
-from ..work_items.recommendation_source_io import (
-    RecommendationHistory, load_recommendation_source_goal, recommendation_source_context,
-    project_agent_next_actions, recommendation_runs,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "CanonicalTodoSnapshot": ("..coordination.local_authority", "CanonicalTodoSnapshot"),
+    "read_canonical_todos_if_promoted": ("..coordination.local_authority", "read_canonical_todos_if_promoted"),
+    "parse_state_frontmatter": ("..goals.active_state_metadata", "parse_state_frontmatter"),
+    "public_safe_compact_text": ("..runtime.public_safety", "public_safe_compact_text"),
+    "public_todo_summary": (".succession_warning", "public_todo_summary"),
+    "TodoResumeRolloutEvents": (".resume_condition", "TodoResumeRolloutEvents"),
+    "registered_agent_ids_for_goal": ("...agent_registry", "registered_agent_ids_for_goal"),
+    "extract_review_materials": ("...materials", "extract_review_materials"),
+    "RecommendationHistory": ("..work_items.recommendation_source_io", "RecommendationHistory"),
+    "load_recommendation_source_goal": (
+        "..work_items.recommendation_source_io",
+        "load_recommendation_source_goal",
+    ),
+    "recommendation_source_context": (
+        "..work_items.recommendation_source_io",
+        "recommendation_source_context",
+    ),
+    "project_agent_next_actions": ("..work_items.recommendation_source_io", "project_agent_next_actions"),
+    "recommendation_runs": ("..work_items.recommendation_source_io", "recommendation_runs"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 def _redacted_status_todo_fields(fields: dict[str, Any]) -> dict[str, Any]:
     redacted = dict(fields)
+    public_summary = _resolve("public_todo_summary")
+    compact_text = _resolve("public_safe_compact_text")
     for key in ("user_todos", "agent_todos"):
         group = redacted.get(key)
         if not isinstance(group, dict):
             continue
-        group_copy = public_todo_summary(group)
+        group_copy = public_summary(group)
         items: list[Any] = []
         for item in group_copy.get("items") or []:
             if not isinstance(item, dict):
@@ -43,7 +75,7 @@ def _redacted_status_todo_fields(fields: dict[str, Any]) -> dict[str, Any]:
                     material_copy = dict(material)
                     material_copy.pop("resolved_path", None)
                     if any(isinstance(value, str) and value
-                           and public_safe_compact_text(value, limit=len(value)) is None
+                           and compact_text(value, limit=len(value)) is None
                            for value in material_copy.values()):
                         continue
                     redacted_materials.append(material_copy)
@@ -84,7 +116,7 @@ def active_state_todo_fields(
     admission_goal: dict[str, Any] | None = goal
     if registry_path is not None and goal_id:
         try:
-            source_registry, source_goal = load_recommendation_source_goal(
+            source_registry, source_goal = _resolve("load_recommendation_source_goal")(
                 registry_path, goal_id, runtime_root=runtime_root,
             )
         except (OSError, ValueError):
@@ -99,11 +131,11 @@ def active_state_todo_fields(
     # not an empty Todo collection, and an unavailable provider must fail closed.
     if runtime_root is None or not goal_id:
         raise ValueError("canonical Todo status requires a runtime root and Goal identity")
-    resume_rollout_events = TodoResumeRolloutEvents(
+    resume_rollout_events = _resolve("TodoResumeRolloutEvents")(
         rollout_events or [], runtime_root=runtime_root, goal_id=goal_id,
     )
     canonical = (todo_snapshot.read(runtime_root=runtime_root, goal_id=goal_id) if todo_snapshot is not None else
-        read_canonical_todos_if_promoted(runtime_root=runtime_root, goal_id=goal_id,
+        _resolve("read_canonical_todos_if_promoted")(runtime_root=runtime_root, goal_id=goal_id,
             include_summary=True, rollout_events=resume_rollout_events))
     state_path = resolve_goal_local_path(goal.get("state_file"), goal, fallback_base=Path.cwd())
     try:
@@ -131,6 +163,7 @@ def active_state_todo_fields(
     fields["handoff_mode"] = canonical.get("handoff_mode")
     # Material existence is a local read projection, not persisted Todo state.
     # Derive it from the canonical text so stale display links cannot take over.
+    extract_materials = _resolve("extract_review_materials")
     for key in ("user_todos", "agent_todos"):
         summary = fields.get(key)
         if not isinstance(summary, dict):
@@ -138,7 +171,7 @@ def active_state_todo_fields(
         for todo in summary.get("items") or []:
             if not isinstance(todo, dict):
                 continue
-            materials = extract_review_materials(str(todo.get("text") or ""),
+            materials = extract_materials(str(todo.get("text") or ""),
                 goal=goal, state_path=state_path)
             if materials:
                 todo["review_materials"] = materials
@@ -147,8 +180,8 @@ def active_state_todo_fields(
     # field as display content; admission uses the native revision and guard.
     acceptance = (fields.get("agent_todos") or {}).get("goal_acceptance_contract")
     revised_objective = ((acceptance or {}).get("goal_objective") or {}).get("objective")
-    fields["goal_objective"] = public_safe_compact_text(
-        revised_objective or parse_state_frontmatter(state_text).get("objective"), limit=1000,
+    fields["goal_objective"] = _resolve("public_safe_compact_text")(
+        revised_objective or _resolve("parse_state_frontmatter")(state_text).get("objective"), limit=1000,
     )
     issue_meta_surface = parse_issue_meta_surface(state_text)
     if issue_meta_surface:
@@ -157,16 +190,16 @@ def active_state_todo_fields(
         fields["active_state_next_action"] = next_action_entries[0]
         fields["active_state_next_action_entries"] = next_action_entries
     if goal_id and admission_goal is not None:
-        source = recommendation_source_context(admission_goal, state_text,
+        source = _resolve("recommendation_source_context")(admission_goal, state_text,
             source_registry=source_registry, todo_fields=fields)
         fields["recommendation_context"] = source
-        sole_agent = len(registered_agent_ids_for_goal(admission_goal)) == 1
+        sole_agent = len(_resolve("registered_agent_ids_for_goal")(admission_goal)) == 1
         # Default multi-agent status needs source facts, not an RPC and full
         # journal scan per peer. Detail and sole-agent readback request routes.
         if include_agent_next_actions or sole_agent:
             # Binding uses full task facts, never a bounded display page.
-            runs = recommendation_runs(runtime_root, goal_id, retained=recommendation_history)
-            routes = project_agent_next_actions(goal, fields, source=source, runs=runs)
+            runs = _resolve("recommendation_runs")(runtime_root, goal_id, retained=recommendation_history)
+            routes = _resolve("project_agent_next_actions")(goal, fields, source=source, runs=runs)
             if sole_agent and routes:
                 fields["next_action_basis"] = routes[0]["next_action_basis"]
             if include_agent_next_actions and routes:
