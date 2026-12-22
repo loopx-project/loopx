@@ -295,6 +295,7 @@ export function createEffectRuntimeHandlers(
         return resolveCodexRoleConfiguration(request.predecessor, request.requested, request.operator_input);
       })],
     ["turn_journal.write", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({commitTurnJournal}) => commitTurnJournal)],
+    ["turn_journal.confirm", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({confirmTurnJournal}) => confirmTurnJournal)],
     ["turn_journal.controller_input", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({queueControllerInput}) => queueControllerInput)],
     ["turn_journal.controller_input.advance", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({advanceControllerInput}) => advanceControllerInput)],
     ["turn_journal.controller_input.project", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({projectControllerInput}) => projectControllerInput)],
