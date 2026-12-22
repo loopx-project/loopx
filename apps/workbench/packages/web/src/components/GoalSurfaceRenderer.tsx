@@ -189,6 +189,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [working, setWorking] = useState<AllowedSurfaceActionId | null>(null);
   const [outcome, setOutcome] = useState<{ actionId: AllowedSurfaceActionId; ok: boolean; message: string } | null>(null);
   const [confirming, setConfirming] = useState<{ actionId: AllowedSurfaceActionId; payload?: Record<string, unknown> } | null>(null);
+  const [gateResolved, setGateResolved] = useState(false);
   const panelId = useId();
   const mountedRef = useRef(true);
   const scopeRef = useRef({ hostKey, goalId });
@@ -217,6 +218,7 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     setMore(false);
     setOutcome(null);
     setConfirming(null);
+    setGateResolved(false);
   }, [hostKey, goalId]);
 
   useEffect(() => {
@@ -599,7 +601,24 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   }
 
   function wrapOverview(canvas: ReactNode) {
-    return overview && liveData && ready ? <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData}>
+    const surfaceStale = Boolean(document?.overrideStateHash && document?.stateHash && document.overrideStateHash !== document.stateHash);
+    return overview && liveData && ready ? <GoalSurfaceOverview
+      reader={overview}
+      token={token}
+      detail={ready.detail}
+      detailFailed={Boolean(ready.detailFailed)}
+      surfaceStale={surfaceStale}
+      data={liveData}
+      gateResolved={gateResolved}
+      onGateResolvedChange={setGateResolved}
+      onChanged={() => {
+        if (onChanged && liveScopeRef.current.refreshKey === refreshKey) {
+          setSnapshot(last => last?.refreshKey === refreshKey ? { ...last, actionRefreshKey: refreshKey + 1 } : last);
+        }
+        reload();
+        onChanged?.();
+      }}
+    >
       {canvas}
     </GoalSurfaceOverview> : canvas;
   }

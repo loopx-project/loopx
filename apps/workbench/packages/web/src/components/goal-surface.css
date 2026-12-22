@@ -738,8 +738,77 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-between button { margin-block: -6px; }
 .gs-focus h2 { font-size: 19px; letter-spacing: -.5px; margin: 6px 0; line-height: 1.45; }
 .gs-kpi { color: var(--goal-body); font-size: 13.5px; min-height: 23px; }
+.gs-kpi-main { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; }
 .gs-kpi .gs-spark { width: 58px; height: 21px; }
 .gs-kpi path { stroke: var(--goal-teal); stroke-width: 2.4; }
+.gs-state-chip {
+  display: inline-flex; align-items: center; padding: 1px 8px; margin-inline-start: 6px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-pill); background: var(--gs-well);
+  color: var(--gs-ink-2); font-size: 11.5px; font-weight: 550; line-height: 1.45; vertical-align: middle;
+}
+.gs-kpi-main .gs-state-chip { margin-inline-start: 0; }
+.gs-state-chip[data-state='stale'] {
+  color: var(--gs-warn-ink); border-color: color-mix(in srgb, var(--warn) 38%, var(--gs-line));
+}
+.gs-state-chip[data-state='unavailable'],
+.gs-state-chip[data-state='error'] {
+  color: var(--gs-serious-ink); border-color: color-mix(in srgb, var(--danger) 36%, var(--gs-line));
+}
+.gs-state-chip[data-state='unknown'] { border-style: dashed; }
+
+/* In-place human owner-gate decision frame: appears only on pending gate, collapses back to quiet on readback. */
+.gs-decision-frame {
+  display: grid; gap: 10px; padding: 15px 16px; min-width: 0;
+  border: 1px solid color-mix(in srgb, var(--warn) 42%, var(--gs-line));
+  border-inline-start: 3px solid var(--warn);
+  border-radius: var(--goal-radius); background: var(--gs-panel); box-shadow: var(--shadow-card);
+}
+.gs-decision-frame .gs-between strong { color: var(--gs-warn-ink); font-size: 12.5px; font-weight: 600; }
+.gs-decision-frame .gs-between strong svg { color: var(--gs-warn-ink); flex: none; }
+.gs-decision-title { margin: 0; color: var(--gs-ink); font-size: 15px; font-weight: 650; line-height: 1.4; }
+.gs-decision-reason { margin: 0; color: var(--gs-ink-2); font-size: 13.5px; line-height: 1.55; overflow-wrap: anywhere; }
+.gs-decision-violations {
+  list-style: none; margin: 0; padding: 0; display: grid; gap: 5px;
+  color: var(--gs-ink-2); font-size: 12.5px; line-height: 1.5;
+}
+.gs-decision-violations li {
+  padding-inline-start: 10px; border-inline-start: 2px solid var(--gs-line-2); overflow-wrap: anywhere;
+}
+.gs-decision-error {
+  margin: 0; padding: 8px 10px; border-radius: var(--radius-sm);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--gs-line));
+  background: var(--gs-well); color: var(--gs-serious-ink); font-size: 12.5px; line-height: 1.5;
+}
+.gs-decision-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
+.gs-decision-primary, .gs-decision-secondary, .gs-decision-open {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  min-height: 36px; padding: 0 14px; border-radius: var(--radius-sm); font: inherit; font-size: 13px; font-weight: 550; cursor: pointer;
+}
+.gs-decision-primary { border: 1px solid var(--gs-ink); background: var(--gs-ink); color: var(--gs-panel); }
+.gs-decision-primary:hover:not(:disabled) { opacity: .9; }
+.gs-decision-secondary { border: 1px solid var(--gs-line-2); background: var(--gs-panel); color: var(--gs-ink); }
+.gs-decision-secondary:hover:not(:disabled) { background: var(--gs-well); }
+.gs-decision-open {
+  margin-inline-start: auto; border: 0; padding-inline: 8px; background: transparent; color: var(--gs-ink-2); font-weight: 500;
+}
+.gs-decision-open:hover:not(:disabled) { color: var(--gs-ink); text-decoration: underline; }
+.gs-decision-actions button:disabled { opacity: .55; cursor: default; }
+.gs-decision-resolved {
+  display: flex; align-items: center; gap: 8px; margin: 0; padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--positive) 35%, var(--gs-line));
+  border-radius: var(--radius-sm); background: var(--gs-panel); color: var(--gs-ink); font-size: 13px;
+}
+.gs-decision-resolved > svg { color: var(--positive); flex: none; }
+.gs-decision-dismiss {
+  display: inline-flex; align-items: center; justify-content: center; margin-inline-start: auto;
+  width: 26px; height: 26px; border: 0; border-radius: var(--radius-sm); background: transparent; color: var(--gs-ink-2); cursor: pointer;
+}
+.gs-decision-dismiss:hover { background: var(--gs-well); color: var(--gs-ink); }
+@container gs (max-width: 440px) {
+  .gs-decision-frame { padding: 13px 14px; }
+  .gs-decision-primary, .gs-decision-secondary { flex: 1 1 auto; min-height: 40px; }
+  .gs-decision-open { margin-inline-start: auto; min-height: 36px; }
+}
 .gs-continue {
   width: 100%; min-height: 45px; border-radius: 12px; font-size: 14px; font-weight: 550;
   gap: 10px; margin-top: 14px; color: var(--gs-panel); background: var(--gs-ink);
