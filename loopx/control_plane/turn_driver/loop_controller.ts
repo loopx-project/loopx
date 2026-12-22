@@ -110,7 +110,7 @@ function progressHistory(params: JsonObject): JsonObject {
       const proof = object(final ? params.stop_observation : object(params.closed_windows)[key]);
       const effect = text(object(proof.identity).effect_id), todo = bounds.lineage.todo_id;
       requireThat(ids.length === 1 && allowed.has(todo) && !turns.has(key) && !!effect && !effects.has(effect)
-        && proof.bound_todo === todo && (interrupted ? interruptedBoundLaunch(run, bounds.lineage, proof, todo)
+        && proof.bound_todo === todo && (interrupted ? interruptedBoundAttempt(run, bounds.lineage, proof, todo)
           : closedBoundWindow(run, bounds.lineage, proof)),
       "a non-progress attempt needs its original task journal");
       if (final) return {requires_window: true};
@@ -481,15 +481,18 @@ function originalScheduledExecution(result: JsonObject, actor: JsonObject, expec
 /** Both the Chat receipt and the original journal must prove that the
  * bound task or review left no writeback, debit or scheduler effect. */
 function unspentBinding(result: JsonObject, evidence: unknown) {
-  const observed = object(evidence), inspection = object(observed.inspection);
-  const recorded = object(inspection.recorded_effects), receipt = object(result.receipt);
+  return unspentReceiptBinding(object(result.receipt), object(evidence), result.status, result.result_kind);
+}
+
+function unspentReceiptBinding(receipt: JsonObject, observed: JsonObject, status: unknown, kind: unknown) {
+  const inspection = object(observed.inspection), recorded = object(inspection.recorded_effects);
   const source = object(receipt.lineage);
   const binding = settlementIdentityFromPlan({settlement_plan: {identity: observed.identity}}).value;
   return inspection.schema_version === "loopx_turn_journal_inspection_v1"
     && inspection.journal_consistent === true && inspection.replay_legal === true
-    && inspection.journal_status === result.status && inspection.turn_key_matches === true
+    && inspection.journal_status === status && inspection.turn_key_matches === true
     && inspection.goal_matches === true && inspection.owner_matches === true
-    && (recorded.host_invoked === true || (result.result_kind === "host_failure" && recorded.host_invoked === null))
+    && (recorded.host_invoked === true || (kind === "host_failure" && recorded.host_invoked === null))
     && recorded.state_written === false
     && recorded.quota_spent === false && recorded.scheduler_acknowledged === false
     && isDeepStrictEqual(observed.receipt, receipt) && observed.turn_key === receipt.turn_key
@@ -636,22 +639,28 @@ function interruptedReview(result: JsonObject, proof: JsonObject, actor: JsonObj
     && interruptedLaunch(result, proof);
 }
 
-// This describes an unresolved invocation, never a claim that nothing ran.
-function interruptedLaunch(result: JsonObject, proof: JsonObject): boolean {
-  const inspection = object(proof.inspection), observed = object(result.journal_observation);
-  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
+// A lost response gives no authority to run the original host again.
+function lostManagedReply(result: JsonObject, proof: JsonObject): boolean {
+  const observed = object(result.journal_observation), effects = object(result.effects);
+  const hook = turnStartHookMutation(result, true);
   return proof.attempt === 1
     && object(proof.host).kind === proof.source && object(proof.host).executable === "built-in"
-    && proof.has_result === false && proof.has_attempted_effect === false && proof.settlement_matches === false
-    && proof.receipt === null && !has(proof, "host_failure") && !has(proof, "validation_stage")
-    && !has(proof, "task_validation") && isDeepStrictEqual(proof.completed_phases, [])
-    && !!text(proof.turn_key) && result.resume_turn_key === proof.turn_key && inspection.replay_legal === false
+    && proof.has_attempted_effect === false && proof.settlement_matches === false
+    && !has(proof, "host_failure") && !has(proof, "validation_stage")
+    && !!text(proof.turn_key) && result.resume_turn_key === proof.turn_key
     && result.schema_version === "loopx_turn_execution_v0" && result.ok === false && interruptedInvocation(result)
     && !has(result, "agent_selection") && !has(result, "scheduler") && !has(result, "host_failure")
     && effects.host_invoked === null && effects.quota_spent === null && effects.scheduler_acknowledged === null
     && hook !== null && effects.state_written === (hook ? true : null)
-    && observed.scope === "original_turn" && observed.status === "observed"
-    && unresolvedHostStart(observed) && unresolvedHostStart(inspection);
+    && observed.scope === "original_turn" && observed.status === "observed";
+}
+
+function interruptedLaunch(result: JsonObject, proof: JsonObject): boolean {
+  const inspection = object(proof.inspection);
+  return lostManagedReply(result, proof) && proof.has_result === false && proof.receipt === null
+    && !has(proof, "task_validation") && isDeepStrictEqual(proof.completed_phases, [])
+    && inspection.replay_legal === false && unresolvedHostStart(object(result.journal_observation))
+    && unresolvedHostStart(inspection);
 }
 
 function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
@@ -875,11 +884,29 @@ function taskBinding(actor: JsonObject, proof: JsonObject, result: JsonObject, t
   return turnStartHookMutation(result) !== null;
 }
 
-function interruptedBoundLaunch(run: JsonObject, actor: JsonObject, proof: JsonObject, todo: string): boolean {
-  return !!todo && proof.bound_todo === todo && proof.planned_todo === todo && proof.has_usage === false
-    && run.error_code === "goal_authority_unavailable"
-    && (proof.source === "codex-app-server" || proof.source === "oar")
-    && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof);
+function interruptedBoundAttempt(run: JsonObject, actor: JsonObject, proof: JsonObject, todo: string): boolean {
+  if (!todo || proof.bound_todo !== todo || proof.planned_todo !== todo || proof.has_usage !== false
+      || (proof.source !== "codex-app-server" && proof.source !== "oar")) return false;
+  if (proof.receipt === null) {
+    return run.error_code === "goal_authority_unavailable"
+      && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof);
+  }
+  // Core can finish validation after Chat lost the reply. Only a terminal,
+  // effect-free wait may reopen the task at the next normal admission.
+  const receipt = object(proof.receipt), eligible = object(receipt.commit_eligibility);
+  const validation = object(proof.task_validation), observed = object(run.journal_observation);
+  const recovery = object(observed.recovery_decision);
+  return lostManagedReply(run, proof) && proof.source === proof.target && proof.has_result === true
+    && observed.journal_consistent === true && observed.journal_status === "in_progress"
+    && recovery.action === "continue" && recovery.resume_from === "validation" && recovery.reinvoke_host === false
+    && automaticBinding(actor, proof)?.todo_id === todo
+    && receipt.schema_version === "loopx_turn_receipt_validation_v0" && receipt.ok === true
+    && receipt.status === "stopped" && receipt.result_kind === "wait" && object(receipt.lineage).todo_id === todo
+    && eligible.writeback === false && eligible.quota_spend === false && eligible.scheduler_ack === false
+    && validation.ok === true && validation.status === "not_required" && validation.validator_kind === "stop_result"
+    && isDeepStrictEqual(proof.completed_phases, ["host_execute", "typed_result", "validation"])
+    && isDeepStrictEqual(receipt.completed_phases, proof.completed_phases)
+    && unspentReceiptBinding(receipt, proof, receipt.status, receipt.result_kind)?.binding_kind === "todo";
 }
 
 // A repair or blocked replan closes only its own slot, without progress credit.
@@ -978,7 +1005,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     && result.quota_slot_spend_count === 0;
   const nominated = object(decision.selected_todo);
   const interrupted = fresh.route !== "replan_required" && !has(result, "receipt")
-    && interruptedBoundLaunch(result, actor, proof, text(nominated.todo_id));
+    && interruptedBoundAttempt(result, actor, proof, text(nominated.todo_id));
   const closed = fresh.route !== "replan_required" && closedBoundWindow(result, actor, proof);
   if (!interrupted && !closed && !originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
   const stopped = unspentStop(result, params.stop_observation);

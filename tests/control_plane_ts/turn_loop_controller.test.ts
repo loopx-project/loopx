@@ -563,6 +563,30 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       target: host, journal_host: host, source: host, host: {kind: host, executable: "built-in"}, attempt: 1,
       has_result: false, has_usage: false, has_attempted_effect: false, settlement_matches: false, completed_phases: []};
     assert.deepEqual(checkWait(evidence, launch), [{resume_todo_id: identity.todo_id}]);
+    // The original transport lost the checkpoint reply. A subsequent
+    // same-Turn recovery closed it as a wait without calling the host.
+    const phases = ["host_execute", "typed_result", "validation"];
+    const late = {...evidence, receipt: {...receipt, completed_phases: phases}, has_result: true,
+      completed_phases: phases, inspection: {...inspection, completed_phases: phases},
+      task_validation: {ok: true, status: "not_required", validator_kind: "stop_result"}};
+    const lost = {...launch, error_code: undefined,
+      journal_observation: {...launch.journal_observation, completed_phases: phases.slice(0, 2),
+        recorded_effects: zero, recovery_decision: {action: "continue", can_continue: true,
+          resume_from: "validation", reinvoke_host: false}}};
+    assert.deepEqual(checkWait(late, lost), [{resume_todo_id: identity.todo_id}]);
+    assert.deepEqual(checkWait({...late, observed_at_ms: due - 1}, lost), [{...held, next_eligible_at_ms: due}]);
+    for (const patch of [{bound_todo: "other"}, {planned_todo: "other"}, {attempt: 2}, {automatic: false},
+      {request_instance: "other"}, {task_validation: null}, {has_attempted_effect: true},
+      {receipt: {...late.receipt, result_kind: "user_action_required"}},
+      {receipt: {...late.receipt, settlement_effect_id: "other"}},
+      {receipt: {...late.receipt, commit_eligibility: {...receipt.commit_eligibility, quota_spend: true}}},
+      {inspection: {...inspection, recorded_effects: {...zero, state_written: true}}},
+      {inspection: {...inspection, journal_status: "in_progress"}}, {target: "different"}]) {
+      assert.deepEqual(checkWait({...late, ...patch}, lost), [{}]);
+    }
+    assert.deepEqual(checkWait(late, {...lost, resume_turn_key: "other"}), [{}]);
+    assert.deepEqual(checkWait(late, {...lost, effects: zero}), [{}]);
+
     assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, launch), [{...held, next_eligible_at_ms: due}]);
     for (const patch of [{receipt}, {automatic: false}, {planned_todo: "other"}, {bound_todo: "other"},
       {request_instance: "other"}, {turn_key: "other"}, {source: "other"}, {target: "other"}, {attempt: 2},
