@@ -549,6 +549,9 @@ export function heartbeatWorkRequalification(
     if (preparedLease !== null && !isDeepStrictEqual(preparedLease, previous)) {
       throw receiptIdentityConflict("review cannot change the original task lease generation or version");
     }
+    if (previous !== null && preparedLease === null && currentDetails.prepared_lease_required === true) {
+      return heartbeatLeaseTakeover(original, currentDetails, identity, previous, preparedLease);
+    }
     return replay;
   }
   if (previous !== null && (

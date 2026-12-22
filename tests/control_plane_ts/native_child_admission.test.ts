@@ -306,6 +306,7 @@ test("review-only reentry keeps a prepared Todo without qualifying delivery or t
       assert.throws(() => qualify({...prepared, ...review, prepared_lease_version: 4}), /original task lease/);
       assert.throws(() => qualify(guard), /original task lease generation/);
       assert.throws(() => qualify({...review, semantic_replan_obligation_id: "replan-0000000000000002"}), /guard/);
+      assert.throws(() => qualify({...review, prepared_lease_required: true, claim_lease_epoch: 3}), /original task lease generation/);
       assert.throws(() => qualify({...review, prepared_lease_version: 4}), /malformed lease proof/);
     }
   } finally {await rm(root, {recursive: true, force: true});}
