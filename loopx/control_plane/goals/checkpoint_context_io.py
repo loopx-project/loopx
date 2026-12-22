@@ -4,25 +4,62 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 import hashlib
+import importlib
 import json
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from ...file_lock import cross_runtime_lock_witness, exclusive_cross_runtime_file_lock
-from ...history import load_index, load_registry
-from ...paths import resolve_runtime_root
-from ...registry import atomic_write_json
-from ...runtime import validate_goal_id_path_segment
-from ..coordination.legacy_writer_fence import legacy_coordination_todo_lock_path
-from ..coordination.shadow_management import shadow_maintenance_lock_target, require_shadow_primary_write_allowed
-from ..effect_runtime import effect_runtime_result, EffectRuntimeRejected
-from ..quota.accounting_admission import quota_accounting_admission
-from ..quota.settlement import SettlementIdentity, read_heartbeat_settlement
-from ..todos.active_state_todo_parser import parse_todo_source
-from ..todos.machine_region import find_todo_source_regions
-from .active_state_metadata import split_state_frontmatter
-from .goal_frontier import latest_agent_vision_from_runs
+if TYPE_CHECKING:
+    from ..quota.settlement import SettlementIdentity
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "cross_runtime_lock_witness": ("...file_lock", "cross_runtime_lock_witness"),
+    "exclusive_cross_runtime_file_lock": ("...file_lock", "exclusive_cross_runtime_file_lock"),
+    "load_index": ("...history", "load_index"),
+    "load_registry": ("...history", "load_registry"),
+    "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
+    "atomic_write_json": ("...registry", "atomic_write_json"),
+    "validate_goal_id_path_segment": ("...runtime", "validate_goal_id_path_segment"),
+    "legacy_coordination_todo_lock_path": (
+        "..coordination.legacy_writer_fence",
+        "legacy_coordination_todo_lock_path",
+    ),
+    "shadow_maintenance_lock_target": ("..coordination.shadow_management", "shadow_maintenance_lock_target"),
+    "require_shadow_primary_write_allowed": (
+        "..coordination.shadow_management",
+        "require_shadow_primary_write_allowed",
+    ),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
+    "quota_accounting_admission": ("..quota.accounting_admission", "quota_accounting_admission"),
+    "SettlementIdentity": ("..quota.settlement", "SettlementIdentity"),
+    "read_heartbeat_settlement": ("..quota.settlement", "read_heartbeat_settlement"),
+    "parse_todo_source": ("..todos.active_state_todo_parser", "parse_todo_source"),
+    "find_todo_source_regions": ("..todos.machine_region", "find_todo_source_regions"),
+    "split_state_frontmatter": (".active_state_metadata", "split_state_frontmatter"),
+    "latest_agent_vision_from_runs": (".goal_frontier", "latest_agent_vision_from_runs"),
+}
+
+
+def _resolve_lazy(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class CheckpointReadContextRejected(ValueError):
@@ -37,8 +74,8 @@ def _checkpoint_effect(method: str, request: dict[str, object]) -> object:
         # The complete Goal prose and archived Todo basis can exceed the 2 MiB
         # RPC wire. Only this locked local checkpoint path opts into the exact,
         # digest-bound same-UID snapshot transport; default effects stay bounded.
-        return effect_runtime_result(method, request, large_local_snapshot=True)
-    except EffectRuntimeRejected as error:
+        return _resolve_lazy("effect_runtime_result")(method, request, large_local_snapshot=True)
+    except _resolve_lazy("EffectRuntimeRejected") as error:
         raise CheckpointReadContextRejected({
             "ok": False,
             "error": str(error),
@@ -94,13 +131,14 @@ def _source_guard(root: Path, goal_id: str, state_file: Path) -> Iterator[None]:
     Do not run projection sync or a new state mutation inside this guard.
     """
     with ExitStack() as locks:
+        lock_fn = _resolve_lazy("exclusive_cross_runtime_file_lock")
         for target in (
-            shadow_maintenance_lock_target(root, goal_id),
-            legacy_coordination_todo_lock_path(runtime_root=root, goal_id=goal_id),
+            _resolve_lazy("shadow_maintenance_lock_target")(root, goal_id),
+            _resolve_lazy("legacy_coordination_todo_lock_path")(runtime_root=root, goal_id=goal_id),
             state_file,
         ):
-            locks.enter_context(exclusive_cross_runtime_file_lock(target, operation="checkpoint-read-context"))
-        require_shadow_primary_write_allowed(root, goal_id)
+            locks.enter_context(lock_fn(target, operation="checkpoint-read-context"))
+        _resolve_lazy("require_shadow_primary_write_allowed")(root, goal_id)
         yield
 
 
@@ -112,14 +150,14 @@ def _local_source_facts(
     goal_ref: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     text = state_file.read_text(encoding="utf-8")
-    metadata, body = split_state_frontmatter(text)
+    metadata, body = _resolve_lazy("split_state_frontmatter")(text)
     lines = body.splitlines()
-    regions = find_todo_source_regions(lines)
+    regions = _resolve_lazy("find_todo_source_regions")(lines)
     owned = {i for region in regions for i in range(region.start, region.end)}
     prose = "\n".join(line for i, line in enumerate(lines) if i not in owned).strip()
-    active, archived, _ = parse_todo_source(text)
+    active, archived, _ = _resolve_lazy("parse_todo_source")(text)
     todos = [*active["user"], *active["agent"], *archived]
-    runs, _ = load_index(root / "goals" / identity.goal_id / "runs" / "index.jsonl")
+    runs, _ = _resolve_lazy("load_index")(root / "goals" / identity.goal_id / "runs" / "index.jsonl")
     runs = [
         run
         for run in runs
@@ -142,7 +180,7 @@ def _local_source_facts(
         "frontmatter": metadata,
         "goal_prose": prose,
         "acceptance": None,
-        "agent_vision": latest_agent_vision_from_runs(newest, goal_id=identity.goal_id, agent_id=identity.agent_id),
+        "agent_vision": _resolve_lazy("latest_agent_vision_from_runs")(newest, goal_id=identity.goal_id, agent_id=identity.agent_id),
         "source": {
             "state_file": str(state_file.resolve()),
             "runtime_root": str(root.resolve()),
@@ -168,9 +206,9 @@ def read_checkpoint_context(
     # Local import avoids a cycle with refresh-state's persistence adapter.
     from ...state_refresh import resolve_goal_state, registered_agents_for_goal
 
-    goal_id = validate_goal_id_path_segment(goal_id)
-    registry = load_registry(registry_path)
-    root = resolve_runtime_root(registry, runtime_root_override, registry_path=registry_path)
+    goal_id = _resolve_lazy("validate_goal_id_path_segment")(goal_id)
+    registry = _resolve_lazy("load_registry")(registry_path)
+    root = _resolve_lazy("resolve_runtime_root")(registry, runtime_root_override, registry_path=registry_path)
     goal, _, path = resolve_goal_state(
         registry=registry,
         goal_id=goal_id,
@@ -179,7 +217,7 @@ def read_checkpoint_context(
     )
     if agent_id not in registered_agents_for_goal(goal):
         raise ValueError("checkpoint-context requires a registered Agent")
-    with quota_accounting_admission(
+    with _resolve_lazy("quota_accounting_admission")(
         runtime_root=root,
         registry_path=registry_path,
         goal_id=goal_id,
@@ -188,7 +226,7 @@ def read_checkpoint_context(
         handoff_legacy_index=True,
     ) as source_admission:
         require_complete_checkpoint_index(root / "goals" / goal_id / "runs" / "index.jsonl")
-        readback = read_heartbeat_settlement(
+        readback = _resolve_lazy("read_heartbeat_settlement")(
             root,
             goal_id=goal_id,
             agent_id=agent_id,
@@ -218,7 +256,7 @@ def read_checkpoint_context(
             )
             raw_receipt = result.pop("receipt")
             receipt = dict(raw_receipt) if isinstance(raw_receipt, Mapping) else {}
-            atomic_write_json(_receipt_path(root, identity), receipt)
+            _resolve_lazy("atomic_write_json")(_receipt_path(root, identity), receipt)
     return {
         **result,
         "read_context_id": receipt["read_context_id"],
@@ -287,15 +325,16 @@ def commit_checkpoint_run(
     index = root / "goals" / identity.goal_id / "runs" / "index.jsonl"
     targets = (
         index,
-        shadow_maintenance_lock_target(root, identity.goal_id),
-        legacy_coordination_todo_lock_path(runtime_root=root, goal_id=identity.goal_id),
+        _resolve_lazy("shadow_maintenance_lock_target")(root, identity.goal_id),
+        _resolve_lazy("legacy_coordination_todo_lock_path")(runtime_root=root, goal_id=identity.goal_id),
         state_file,
     )
+    lock_witness = _resolve_lazy("cross_runtime_lock_witness")
     result = _checkpoint_effect("goal.checkpoint_read_context.commit", {
         "runtime_root": str(root),
         "state_file": str(state_file.resolve()),
         "identity": identity.as_dict(),
-        "locks": [cross_runtime_lock_witness(target) for target in targets],
+        "locks": [lock_witness(target) for target in targets],
         "state_sha256": _file_sha256(state_file),
         "index_sha256": _file_sha256(index),
         "facts": _local_source_facts(

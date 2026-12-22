@@ -12,24 +12,50 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from enum import StrEnum
+import importlib
 from pathlib import Path
+from typing import Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock
-from ...history import load_registry
-from ..goals.state_resolution import resolve_goal_state
-from ..coordination.local_authority import (
-    LocalCoordinationAuthorityUnavailable,
-    read_canonical_todos_if_promoted,
-    local_authority_is_promoted,
-)
-from ..effect_runtime import effect_runtime_request_scope
-from .machine_section_projection import (
-    TodoSectionProjectionError,
-    render_canonical_todo_sections,
-)
-from .completion_validation_store import load_completion_validation_declarations
-from ..runtime.document_io import atomic_write_state_text, verify_state_text_durable
-from .projection_document import recovered_todo_projection_skeleton
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "exclusive_cross_runtime_file_lock": ("...file_lock", "exclusive_cross_runtime_file_lock"),
+    "load_registry": ("...history", "load_registry"),
+    "resolve_goal_state": ("..goals.state_resolution", "resolve_goal_state"),
+    "LocalCoordinationAuthorityUnavailable": (
+        "..coordination.local_authority",
+        "LocalCoordinationAuthorityUnavailable",
+    ),
+    "read_canonical_todos_if_promoted": ("..coordination.local_authority", "read_canonical_todos_if_promoted"),
+    "local_authority_is_promoted": ("..coordination.local_authority", "local_authority_is_promoted"),
+    "effect_runtime_request_scope": ("..effect_runtime", "effect_runtime_request_scope"),
+    "TodoSectionProjectionError": (".machine_section_projection", "TodoSectionProjectionError"),
+    "render_canonical_todo_sections": (".machine_section_projection", "render_canonical_todo_sections"),
+    "load_completion_validation_declarations": (
+        ".completion_validation_store",
+        "load_completion_validation_declarations",
+    ),
+    "atomic_write_state_text": ("..runtime.document_io", "atomic_write_state_text"),
+    "verify_state_text_durable": ("..runtime.document_io", "verify_state_text_durable"),
+    "recovered_todo_projection_skeleton": (".projection_document", "recovered_todo_projection_skeleton"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 TODO_PROJECTION_DELIVERY_SCHEMA = "loopx_todo_projection_delivery_v0"
@@ -73,7 +99,6 @@ def _read_text_exact(path: Path) -> str:
         return handle.read()
 
 
-@effect_runtime_request_scope()
 def project_current_canonical_todos(
     *,
     registry_path: Path,
@@ -88,9 +113,38 @@ def project_current_canonical_todos(
     expected_store_identity: str | None = None,
 ) -> dict[str, object]:
     """Render one exact canonical head into machine-owned Markdown regions."""
+    with _resolve("effect_runtime_request_scope")():
+        return _project_current_canonical_todos_impl(
+            registry_path=registry_path,
+            runtime_root=runtime_root,
+            goal_id=goal_id,
+            expected_provider_revision=expected_provider_revision,
+            project=project,
+            state_file=state_file,
+            execute=execute,
+            registry_data=registry_data,
+            canonical_snapshot=canonical_snapshot,
+            expected_store_identity=expected_store_identity,
+        )
 
-    registry = dict(registry_data) if registry_data is not None else load_registry(registry_path)
-    goal, resolved_project, state_path = resolve_goal_state(
+
+def _project_current_canonical_todos_impl(
+    *,
+    registry_path: Path,
+    runtime_root: Path,
+    goal_id: str,
+    expected_provider_revision: str | None = None,
+    project: Path | None = None,
+    state_file: Path | None = None,
+    execute: bool = True,
+    registry_data: Mapping[str, object] | None = None,
+    canonical_snapshot: Mapping[str, object] | None = None,
+    expected_store_identity: str | None = None,
+) -> dict[str, object]:
+    """Render one exact canonical head into machine-owned Markdown regions."""
+
+    registry = dict(registry_data) if registry_data is not None else _resolve("load_registry")(registry_path)
+    goal, resolved_project, state_path = _resolve("resolve_goal_state")(
         registry=registry,
         goal_id=goal_id,
         project_override=project,
@@ -98,7 +152,8 @@ def project_current_canonical_todos(
     )
     if goal is None:
         raise ValueError(f"goal {goal_id!r} is not present in the registry")
-    with exclusive_cross_runtime_file_lock(
+    read_promoted = _resolve("read_canonical_todos_if_promoted")
+    with _resolve("exclusive_cross_runtime_file_lock")(
         state_path, operation="project_canonical_todo_sections"
     ):
         # The refresh planner can supply its complete authoritative snapshot.
@@ -107,7 +162,7 @@ def project_current_canonical_todos(
         authority_read = (
             dict(canonical_snapshot)
             if canonical_snapshot is not None
-            else read_canonical_todos_if_promoted(
+            else read_promoted(
                 runtime_root=runtime_root,
                 goal_id=goal_id,
             )
@@ -144,14 +199,14 @@ def project_current_canonical_todos(
             except FileNotFoundError:
                 recovered_missing = True
                 missing_this_attempt = True
-                source = recovered_todo_projection_skeleton(goal_id)
+                source = _resolve("recovered_todo_projection_skeleton")(goal_id)
             todos_raw = authority_read.get("todos")
             todos_list = list(todos_raw) if isinstance(todos_raw, list) else []
-            projection = render_canonical_todo_sections(
+            projection = _resolve("render_canonical_todo_sections")(
                 source,
                 todos_list,
                 provider_revision=provider_revision,
-                private_validation_declarations=load_completion_validation_declarations(
+                private_validation_declarations=_resolve("load_completion_validation_declarations")(
                     runtime_root=runtime_root,
                     goal_id=goal_id,
                     todos=todos_list,
@@ -176,17 +231,17 @@ def project_current_canonical_todos(
                     state_file=state_path,
                 )
                 if missing_this_attempt:
-                    atomic_write_state_text(state_path, projection.markdown, create_only=True)
+                    _resolve("atomic_write_state_text")(state_path, projection.markdown, create_only=True)
                 else:
-                    atomic_write_state_text(state_path, projection.markdown)
+                    _resolve("atomic_write_state_text")(state_path, projection.markdown)
                 if _read_text_exact(state_path) != projection.markdown:
                     raise RuntimeError("Todo Markdown projection readback mismatch")
             elif execute:
-                verify_state_text_durable(state_path, projection.markdown)
+                _resolve("verify_state_text_durable")(state_path, projection.markdown)
             changed = changed or projection.changed
             if not execute:
                 break
-            confirmed = read_canonical_todos_if_promoted(
+            confirmed = read_promoted(
                 runtime_root=runtime_root, goal_id=goal_id,
                 projection_readback={
                     "provider_revision": provider_revision,
@@ -262,9 +317,9 @@ def settle_canonical_todo_projection(
         return payload
     trigger_revision = payload.get("provider_revision")
     trigger_cursor = payload.get("cursor")
-    with effect_runtime_request_scope():
+    with _resolve("effect_runtime_request_scope")():
         try:
-            if only_if_promoted and not local_authority_is_promoted(runtime_root=runtime_root, goal_id=goal_id):
+            if only_if_promoted and not _resolve("local_authority_is_promoted")(runtime_root=runtime_root, goal_id=goal_id):
                 return payload
             if registry_data is not None:
                 delivery = project_current_canonical_todos(
@@ -290,9 +345,9 @@ def settle_canonical_todo_projection(
                     expected_store_identity=expected_store_identity,
                 )
         except Exception as error:  # noqa: BLE001 - canonical commit already landed
-            if isinstance(error, LocalCoordinationAuthorityUnavailable):
+            if isinstance(error, _resolve("LocalCoordinationAuthorityUnavailable")):
                 reason_code = "todo_projection_authority_unavailable"
-            elif isinstance(error, TodoSectionProjectionError):
+            elif isinstance(error, _resolve("TodoSectionProjectionError")):
                 reason_code = "todo_projection_render_rejected"
             elif isinstance(error, OSError):
                 reason_code = "todo_projection_write_unavailable"
