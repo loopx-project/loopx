@@ -1,0 +1,306 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from benchmark.runtime.abba_study_manifest import (
+    ABBA_STUDY_MANIFEST_SCHEMA_VERSION,
+    AbbaStudyManifest,
+    CheckpointPin,
+    audit_abba_study_manifest,
+    compose_abba_study_manifest,
+    render_abba_study_audit_markdown,
+)
+from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+
+
+def _h(seed: str) -> str:
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()
+
+
+def _three_diversified_pins() -> list[CheckpointPin]:
+    return [
+        CheckpointPin(
+            checkpoint_label="vliw_deep_1098",
+            task_id="vliw_kernel_optimization",
+            stage="deep_high_context",
+            checkpoint_sha256=_h("ckpt-vliw-1098"),
+            tool_schema_sha256=_h("tool-vliw"),
+            frozen_judge_digest=_h("judge-vliw"),
+        ),
+        CheckpointPin(
+            checkpoint_label="frontier_mid_01",
+            task_id="frontiercs_algo_opt",
+            stage="mid_plateau",
+            checkpoint_sha256=_h("ckpt-frontier-01"),
+            tool_schema_sha256=_h("tool-frontier"),
+            frozen_judge_digest=_h("judge-frontier"),
+        ),
+        CheckpointPin(
+            checkpoint_label="swe_deep_02",
+            task_id="swebench_pro_patch",
+            stage="deep_multi_dead_end",
+            checkpoint_sha256=_h("ckpt-swe-02"),
+            tool_schema_sha256=_h("tool-swe"),
+            frozen_judge_digest=_h("judge-swe"),
+        ),
+    ]
+
+
+def test_compose_12_group_48_slot_manifest_and_full_valid_completion() -> None:
+    manifest = compose_abba_study_manifest(
+        study_id="abba_4factor_384h_v1",
+        checkpoints=_three_diversified_pins(),
+        model_id="gpt-5.4",
+        reasoning_effort="xhigh",
+    )
+    assert manifest.schema_version == ABBA_STUDY_MANIFEST_SCHEMA_VERSION
+    assert len(manifest.groups) == 12
+    assert sum(len(g.slots) for g in manifest.groups) == 48
+
+    initial_audit = audit_abba_study_manifest(manifest)
+    assert initial_audit.total_groups == 12
+    assert initial_audit.total_slots == 48
+    assert initial_audit.completed_slots == 0
+    assert initial_audit.target_active_compute_hours == pytest.approx(384.0)
+    assert initial_audit.single_task_concentration_warning is False
+    assert initial_audit.ready_for_causal_report is False
+    assert initial_audit.violations == ()
+
+    # Mark all 48 slots completed with valid >=28,800s active compute, pinned digests, <5% 3D overhead, and ABBA order.
+    raw = manifest.to_dict()
+    epoch = 1_800_000_000.0
+    for group in raw["groups"]:
+        for slot in group["slots"]:
+            slot["status"] = "completed"
+            slot["active_compute_seconds"] = 29_100.0
+            slot["excluded_non_active_seconds"] = 2_400.0
+            slot["score"] = 1080.0 if slot["arm"] == "treatment" else 1098.0
+            slot["observed_tool_schema_sha256"] = group["tool_schema_sha256"]
+            slot["observed_frozen_judge_digest"] = group["frozen_judge_digest"]
+            slot["control_plane_wall_overhead_ratio"] = 0.018
+            slot["control_plane_context_overhead_ratio"] = 0.022
+            slot["control_plane_tool_overhead_ratio"] = 0.011
+            slot["completed_at_epoch"] = epoch
+            epoch += 36_000.0
+
+    completed_manifest = AbbaStudyManifest.from_mapping(raw)
+    done_audit = audit_abba_study_manifest(completed_manifest)
+    assert done_audit.completed_groups == 12
+    assert done_audit.valid_completed_slots == 48
+    assert done_audit.violations == ()
+    assert done_audit.ready_for_causal_report is True
+
+    md = render_abba_study_audit_markdown(done_audit)
+    assert "# ABBA Study Manifest Audit" in md
+    assert "Ready for causal report: `True`" in md
+    assert classify_private_text(md, categories=TEXT_OWNER_CATEGORIES) is None
+    assert classify_private_text(json.dumps(done_audit.to_dict()), categories=TEXT_OWNER_CATEGORIES) is None
+
+
+def test_audit_flags_under_8h_pin_drift_overhead_and_abba_order_violations() -> None:
+    manifest = compose_abba_study_manifest(
+        study_id="abba_negative_audit",
+        checkpoints=[_three_diversified_pins()[0]],
+        model_id="gpt-5.4",
+    )
+    raw = manifest.to_dict()
+    g0 = raw["groups"][0]
+    # A1: under 8h floor + tool schema drift
+    g0["slots"][0].update(
+        {
+            "status": "completed",
+            "active_compute_seconds": 14_400.0,
+            "score": 1100.0,
+            "observed_tool_schema_sha256": _h("drifted-tool"),
+            "observed_frozen_judge_digest": g0["frozen_judge_digest"],
+            "control_plane_wall_overhead_ratio": 0.02,
+            "control_plane_context_overhead_ratio": 0.02,
+            "control_plane_tool_overhead_ratio": 0.02,
+            "completed_at_epoch": 200.0,
+        }
+    )
+    # B1: overhead >= 5% and completed BEFORE A1 (order violation!)
+    g0["slots"][1].update(
+        {
+            "status": "completed",
+            "active_compute_seconds": 28_800.0,
+            "score": 1085.0,
+            "observed_tool_schema_sha256": g0["tool_schema_sha256"],
+            "observed_frozen_judge_digest": g0["frozen_judge_digest"],
+            "control_plane_wall_overhead_ratio": 0.052,
+            "control_plane_context_overhead_ratio": 0.02,
+            "control_plane_tool_overhead_ratio": 0.01,
+            "completed_at_epoch": 100.0,
+        }
+    )
+    # B2: judge digest drift + missing overhead dim
+    g0["slots"][2].update(
+        {
+            "status": "completed",
+            "active_compute_seconds": 28_800.0,
+            "score": 1082.0,
+            "observed_tool_schema_sha256": g0["tool_schema_sha256"],
+            "observed_frozen_judge_digest": _h("drifted-judge"),
+            "control_plane_wall_overhead_ratio": 0.01,
+            "control_plane_context_overhead_ratio": None,
+            "control_plane_tool_overhead_ratio": 0.01,
+            "completed_at_epoch": 300.0,
+        }
+    )
+    # A2: valid
+    g0["slots"][3].update(
+        {
+            "status": "completed",
+            "active_compute_seconds": 28_800.0,
+            "score": 1098.0,
+            "observed_tool_schema_sha256": g0["tool_schema_sha256"],
+            "observed_frozen_judge_digest": g0["frozen_judge_digest"],
+            "control_plane_wall_overhead_ratio": 0.01,
+            "control_plane_context_overhead_ratio": 0.01,
+            "control_plane_tool_overhead_ratio": 0.01,
+            "completed_at_epoch": 400.0,
+        }
+    )
+
+    audit = audit_abba_study_manifest(AbbaStudyManifest.from_mapping(raw))
+    assert audit.completed_groups == 0
+    assert audit.valid_completed_slots == 1
+    assert audit.ready_for_causal_report is False
+    assert audit.single_task_concentration_warning is True
+    vset = set(audit.violations)
+    assert f"{g0['slots'][0]['slot_id']}:under_active_hour_floor" in vset
+    assert f"{g0['slots'][0]['slot_id']}:tool_schema_mismatch" in vset
+    assert f"{g0['slots'][1]['slot_id']}:control_plane_overhead_exceeded_5pct" in vset
+    assert f"{g0['slots'][2]['slot_id']}:frozen_judge_mismatch" in vset
+    assert f"{g0['slots'][2]['slot_id']}:missing_overhead_telemetry" in vset
+    assert f"{g0['group_id']}:abba_order_violation" in vset
+
+
+def test_fail_closed_guards_reject_saturated_ckpt_paid_api_and_control_factor_drift() -> None:
+    saturated_pin = CheckpointPin(
+        checkpoint_label="grid_2154",
+        task_id="grid_saturated",
+        stage="mid_plateau",
+        checkpoint_sha256=_h("grid"),
+        tool_schema_sha256=_h("tool"),
+        frozen_judge_digest=_h("judge"),
+        paired_eligible=False,
+    )
+    with pytest.raises(ValueError, match="saturated"):
+        compose_abba_study_manifest(
+            study_id="bad_saturated",
+            checkpoints=[saturated_pin],
+            model_id="gpt-5.4",
+        )
+
+    with pytest.raises(ValueError, match="Unauthorized subscription_pool"):
+        compose_abba_study_manifest(
+            study_id="bad_paid_api",
+            checkpoints=[_three_diversified_pins()[0]],
+            model_id="gpt-5.4",
+            subscription_pool="openai_pay_per_token_api",
+        )
+
+    manifest = compose_abba_study_manifest(
+        study_id="bad_isolation",
+        checkpoints=[_three_diversified_pins()[0]],
+        model_id="gpt-5.4",
+    )
+    raw = manifest.to_dict()
+    raw["groups"][0]["slots"][1]["factor_settings"]["stride"] = "drifted_control"
+    with pytest.raises(ValueError, match="Single-factor isolation violated"):
+        AbbaStudyManifest.from_mapping(raw)
+
+
+def test_cli_compose_and_audit_with_fail_on_violations(tmp_path: Path) -> None:
+    pins_path = tmp_path / "pins.json"
+    pins_path.write_text(
+        json.dumps(
+            [
+                {
+                    "checkpoint_label": pin.checkpoint_label,
+                    "task_id": pin.task_id,
+                    "stage": pin.stage,
+                    "checkpoint_sha256": pin.checkpoint_sha256,
+                    "tool_schema_sha256": pin.tool_schema_sha256,
+                    "frozen_judge_digest": pin.frozen_judge_digest,
+                    "paired_eligible": pin.paired_eligible,
+                }
+                for pin in _three_diversified_pins()
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    compose_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "compose",
+            "--study-id",
+            "cli_abba_384h",
+            "--checkpoints-json",
+            str(pins_path),
+            "--model-id",
+            "gpt-5.4",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compose_proc.returncode == 0, compose_proc.stderr
+    manifest_dict = json.loads(compose_proc.stdout)
+    assert len(manifest_dict["groups"]) == 12
+    assert str(tmp_path) not in compose_proc.stdout
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest_dict), encoding="utf-8")
+
+    audit_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(manifest_path),
+            "--format",
+            "markdown",
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert audit_proc.returncode == 0, audit_proc.stderr
+    assert "384.00h" in audit_proc.stdout
+    assert str(tmp_path) not in audit_proc.stdout
+
+    # Corrupt a completed slot to violate 8h floor and verify exit code 2.
+    manifest_dict["groups"][0]["slots"][0]["status"] = "completed"
+    manifest_dict["groups"][0]["slots"][0]["active_compute_seconds"] = 600.0
+    manifest_path.write_text(json.dumps(manifest_dict), encoding="utf-8")
+
+    fail_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(manifest_path),
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode == 2
+    assert "under_active_hour_floor" in fail_proc.stdout
