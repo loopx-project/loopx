@@ -11,19 +11,43 @@ unconditional planning contract — fail-closed.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import importlib
 from pathlib import Path
 from typing import Any
 
-from ..coordination.local_authority import read_canonical_todo_fields_if_promoted
-from ...history import load_registry
-from ...paths import resolve_runtime_root
-from ...control_plane.todos.contract import (
-    TODO_TASK_CLASS_ADVANCEMENT,
-)
-from ...control_plane.todos.todo_semantics import todo_item_is_actionable_open
-from ...project_prompt import render_cli_command_prefix, shell_arg
-from ...registry import registry_goals
-from .acceptance import inspect_goal_acceptance
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "read_canonical_todo_fields_if_promoted": (
+        "..coordination.local_authority",
+        "read_canonical_todo_fields_if_promoted",
+    ),
+    "load_registry": ("...history", "load_registry"),
+    "resolve_runtime_root": ("...paths", "resolve_runtime_root"),
+    "TODO_TASK_CLASS_ADVANCEMENT": ("..todos.contract", "TODO_TASK_CLASS_ADVANCEMENT"),
+    "todo_item_is_actionable_open": ("..todos.todo_semantics", "todo_item_is_actionable_open"),
+    "render_cli_command_prefix": ("...project_prompt", "render_cli_command_prefix"),
+    "shell_arg": ("...project_prompt", "shell_arg"),
+    "registry_goals": ("...registry", "registry_goals"),
+    "inspect_goal_acceptance": (".acceptance", "inspect_goal_acceptance"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 GUIDED_TODO_DELTA_SCHEMA_VERSION = "loopx_guided_todo_delta_v0"
 
@@ -45,17 +69,17 @@ def _connected_goal_todos(
     registry_goal = next(
         (
             goal
-            for goal in registry_goals(registry_payload or {})
+            for goal in _resolve("registry_goals")(registry_payload or {})
             if str(goal.get("id")) == resolved_goal_id
         ),
         None,
     )
     if registry_goal is None:
         return None
-    resolved_runtime_root = resolve_runtime_root(
+    resolved_runtime_root = _resolve("resolve_runtime_root")(
         registry_payload or {}, runtime_root_arg, registry_path=registry_path,
     )
-    parsed = read_canonical_todo_fields_if_promoted(
+    parsed = _resolve("read_canonical_todo_fields_if_promoted")(
         runtime_root=resolved_runtime_root,
         goal_id=resolved_goal_id,
     )
@@ -97,12 +121,14 @@ def existing_runnable_agent_frontier(
     items = (
         agent_summary.get("items", []) if isinstance(agent_summary, dict) else []
     )
+    is_actionable_open = _resolve("todo_item_is_actionable_open")
+    advancement_class = _resolve("TODO_TASK_CLASS_ADVANCEMENT")
     runnable = [
         item
         for item in items
         if isinstance(item, dict)
-        and todo_item_is_actionable_open(item)
-        and item.get("task_class") == TODO_TASK_CLASS_ADVANCEMENT
+        and is_actionable_open(item)
+        and item.get("task_class") == advancement_class
     ]
     runnable = [
         item
@@ -123,7 +149,7 @@ def canonical_goal_has_any_todos(
     parsed = (
         parsed_todo_fields
         if parsed_todo_fields is not None
-        else read_canonical_todo_fields_if_promoted(
+        else _resolve("read_canonical_todo_fields_if_promoted")(
             runtime_root=runtime_root,
             goal_id=goal_id,
         )
@@ -178,7 +204,7 @@ def start_goal_initial_batch_applicable(
         parsed_todo_fields=parsed,
     ):
         return False
-    acceptance = inspect_goal_acceptance(
+    acceptance = _resolve("inspect_goal_acceptance")(
         registry_path=registry_path,
         goal_id=resolved_goal_id,
         runtime_root=str(resolved_runtime_root),
@@ -203,15 +229,16 @@ def _todo_add_command_template(
     agent_id: str | None,
     registry_path: Path | None = None,
 ) -> str:
+    quote_arg = _resolve("shell_arg")
     return (
-        f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)} "
-        + (f"--registry {shell_arg(str(registry_path))} " if registry_path is not None else "")
+        f"{_resolve('render_cli_command_prefix')(cli_bin=cli_bin, runtime_root=runtime_root)} "
+        + (f"--registry {quote_arg(str(registry_path))} " if registry_path is not None else "")
         + "todo add --goal-id "
-        f"{shell_arg(str(goal_id or ''))} "
+        f"{quote_arg(str(goal_id or ''))} "
         "--project . "
         "--role agent "
         + (
-            f"--claimed-by {shell_arg(str(agent_id or ''))} "
+            f"--claimed-by {quote_arg(str(agent_id or ''))} "
             if agent_id
             else "--claimed-by <agent-id> "
         )
@@ -241,12 +268,14 @@ def todo_authoring_steps(
         agent_id=agent_id,
         registry_path=registry_path,
     )
-    prefix = render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)
+    quote_arg = _resolve("shell_arg")
+    render_prefix = _resolve("render_cli_command_prefix")
+    prefix = render_prefix(cli_bin=cli_bin, runtime_root=runtime_root)
     if registry_path is not None:
-        prefix += f" --registry {shell_arg(str(registry_path))}"
+        prefix += f" --registry {quote_arg(str(registry_path))}"
     acceptance = f"{prefix} --format json goal-acceptance"
     author = agent_id or "<agent-id>"
-    route = f"--goal-id {shell_arg(str(goal_id))} --agent-id {shell_arg(author)}"
+    route = f"--goal-id {quote_arg(str(goal_id))} --agent-id {quote_arg(author)}"
     # The planner supplies intent; goal-acceptance still validates each refinement.
     requirement_authoring = {
         "inspect_command": f"{acceptance} inspect {route}",
@@ -279,10 +308,10 @@ def todo_authoring_steps(
         "id": "read_back_authored_todos",
         "kind": "operator_or_agent_actions",
         "command_template": (
-            f"{render_cli_command_prefix(cli_bin=cli_bin, runtime_root=runtime_root)} "
-            + (f"--registry {shell_arg(str(registry_path))} " if registry_path is not None else "")
-            + f"--format json todo list --goal-id {shell_arg(str(goal_id))} "
-            + (f"--agent-id {shell_arg(str(agent_id))} " if agent_id else "")
+            f"{render_prefix(cli_bin=cli_bin, runtime_root=runtime_root)} "
+            + (f"--registry {quote_arg(str(registry_path))} " if registry_path is not None else "")
+            + f"--format json todo list --goal-id {quote_arg(str(goal_id))} "
+            + (f"--agent-id {quote_arg(str(agent_id))} " if agent_id else "")
             + "--todo-id '<todo-id>'"
         ),
         "purpose": (
@@ -297,7 +326,7 @@ def todo_authoring_steps(
     )
     if not existing_runnable_frontier:
         batch_prefix = f"{prefix} --format json todo plan-batch"
-        text_arg = f" --text={shell_arg(planning_text)}" if planning_text is not None else ""
+        text_arg = f" --text={quote_arg(planning_text)}" if planning_text is not None else ""
         write_step: dict[str, Any] = {
             "id": "write_ordered_todos",
             "kind": "operator_or_agent_actions",
@@ -402,7 +431,7 @@ def _read_registry(registry_path: Path) -> tuple[dict[str, Any] | None, str | No
     if not registry_path.is_file():
         return None, "unreadable"
     try:
-        payload = load_registry(registry_path)
+        payload = _resolve("load_registry")(registry_path)
     except (OSError, ValueError):
         return None, "unreadable"
     return payload, None

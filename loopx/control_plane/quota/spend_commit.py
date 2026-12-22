@@ -1,27 +1,51 @@
 from __future__ import annotations
 
 import hashlib
+import importlib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...file_lock import exclusive_cross_runtime_file_lock
-from ..coordination.shadow_management import (
-    runtime_artifact_lock_target,
-    shadow_maintenance_lock_target,
-)
-from ..effect_program import SettlementIdentity
-from ..effect_runtime import (
-    EffectRuntimeConflict,
-    EffectRuntimeRejected,
-    effect_runtime_result,
-)
-from ..runtime.time import now_local_iso
-from ..todos.contract import normalize_todo_claimed_by
-from .accounting_admission import quota_accounting_admission
-from .decision_summary import compact_quota_decision, quota_decision_agent_id
-from .error_codes import QuotaRunIndexConflict
-from .spend_sources import DEFAULT_SLOT_SPEND_SOURCE
+if TYPE_CHECKING:
+    from ..effect_program import SettlementIdentity
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "exclusive_cross_runtime_file_lock": ("...file_lock", "exclusive_cross_runtime_file_lock"),
+    "runtime_artifact_lock_target": ("..coordination.shadow_management", "runtime_artifact_lock_target"),
+    "shadow_maintenance_lock_target": ("..coordination.shadow_management", "shadow_maintenance_lock_target"),
+    "SettlementIdentity": ("..effect_program", "SettlementIdentity"),
+    "EffectRuntimeConflict": ("..effect_runtime", "EffectRuntimeConflict"),
+    "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
+    "now_local_iso": ("..runtime.time", "now_local_iso"),
+    "normalize_todo_claimed_by": ("..todos.contract", "normalize_todo_claimed_by"),
+    "quota_accounting_admission": (".accounting_admission", "quota_accounting_admission"),
+    "compact_quota_decision": (".decision_summary", "compact_quota_decision"),
+    "quota_decision_agent_id": (".decision_summary", "quota_decision_agent_id"),
+    "QuotaRunIndexConflict": (".error_codes", "QuotaRunIndexConflict"),
+    "DEFAULT_SLOT_SPEND_SOURCE": (".spend_sources", "DEFAULT_SLOT_SPEND_SOURCE"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
+
+_DEFAULT_SLOT_SPEND_SOURCE = "heartbeat"
 
 
 QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
@@ -59,12 +83,13 @@ def _quota_spend_commit_request(
         str(preview.get("goal_id") or "").strip()
     )
     resolved_agent_id = (
-        normalize_todo_claimed_by(preview.get("agent_id"))
-        or quota_decision_agent_id(before)
+        _resolve("normalize_todo_claimed_by")(preview.get("agent_id"))
+        or _resolve("quota_decision_agent_id")(before)
     )
     request_preview = dict(preview)
     request_preview.pop("expected_index_digest", None)
     request_preview["after_recommended_action"] = after.get("recommended_action")
+    compact_decision = _resolve("compact_quota_decision")
     request = {
         "schema_version": QUOTA_SPEND_COMMIT_REQUEST_SCHEMA,
         "runtime_root": str(runtime_root) if runtime_root is not None else None,
@@ -74,8 +99,8 @@ def _quota_spend_commit_request(
         "execute": execute,
         "expected_index_digest": expected_index_digest,
         "preview": request_preview,
-        "before": compact_quota_decision(before),
-        "after": compact_quota_decision(after),
+        "before": compact_decision(before),
+        "after": compact_decision(after),
         "resolved_agent_id": resolved_agent_id,
     }
     if goal_ref is not None:
@@ -100,24 +125,25 @@ def _quota_spend_commit_result(
     params = _quota_spend_commit_request(
         preview,
         source=source,
-        generated_at=generated_at or now_local_iso(),
+        generated_at=generated_at or _resolve("now_local_iso")(),
         execute=execute,
         runtime_root=runtime_root,
         expected_index_digest=expected_index_digest,
         goal_ref=goal_ref,
         source_admission=source_admission,
     )
+    index_conflict = _resolve("QuotaRunIndexConflict")
     try:
         # The complete preview participates in the durable request digest. Keep
         # it intact when wide decision context exceeds the inline wire budget.
-        result = effect_runtime_result(
+        result = _resolve("effect_runtime_result")(
             "quota.spend.commit", params, large_local_snapshot=True,
         )
-    except EffectRuntimeConflict as exc:
-        if exc.diagnostic_code == QuotaRunIndexConflict.reason_code:
-            raise QuotaRunIndexConflict(str(exc), settlement_identity=settlement_identity) from None
+    except _resolve("EffectRuntimeConflict") as exc:
+        if exc.diagnostic_code == index_conflict.reason_code:
+            raise index_conflict(str(exc), settlement_identity=settlement_identity) from None
         raise ValueError(str(exc)) from None
-    except EffectRuntimeRejected as exc:
+    except _resolve("EffectRuntimeRejected") as exc:
         raise ValueError(str(exc)) from None
     if (
         not isinstance(result, Mapping)
@@ -126,8 +152,8 @@ def _quota_spend_commit_result(
         raise RuntimeError("TypeScript quota spend commit result shape mismatch")
     if result.get("status") == "conflict":
         reason = str(result.get("reason") or "quota spend commit conflict")
-        if result.get("reason_code") == QuotaRunIndexConflict.reason_code:
-            raise QuotaRunIndexConflict(reason, settlement_identity=settlement_identity)
+        if result.get("reason_code") == index_conflict.reason_code:
+            raise index_conflict(reason, settlement_identity=settlement_identity)
         raise ValueError(reason)
     return result
 
@@ -155,7 +181,7 @@ def replay_quota_spend_by_effect_ref(
             "replay_found": False,
             "reason": "effect_ref must be a non-empty string",
         }
-    with quota_accounting_admission(
+    with _resolve("quota_accounting_admission")(
         runtime_root=runtime_root,
         registry_path=registry_path,
         goal_id=safe_goal_id,
@@ -169,7 +195,7 @@ def replay_quota_spend_by_effect_ref(
             "runtime_root": str(runtime_root.expanduser()),
             "goal_id": safe_goal_id,
             "effect_id": normalized_effect_ref,
-            "resolved_agent_id": normalize_todo_claimed_by(agent_id),
+            "resolved_agent_id": _resolve("normalize_todo_claimed_by")(agent_id),
             "read_only": read_only,
         }
         if goal_ref is not None:
@@ -177,8 +203,8 @@ def replay_quota_spend_by_effect_ref(
         if source_admission is not None:
             request["source_admission"] = dict(source_admission)
         try:
-            result = effect_runtime_result("quota.spend.commit", request)
-        except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
+            result = _resolve("effect_runtime_result")("quota.spend.commit", request)
+        except (_resolve("EffectRuntimeConflict"), _resolve("EffectRuntimeRejected")) as exc:
             raise ValueError(str(exc)) from None
     if not isinstance(result, Mapping) or result.get("schema_version") != QUOTA_SPEND_COMMIT_RESULT_SCHEMA:
         raise RuntimeError("TypeScript quota spend replay result shape mismatch")
@@ -192,7 +218,7 @@ def build_quota_slot_spend_event(
     preview: dict[str, Any],
     *,
     self_repair_spend_actions: set[str] | frozenset[str] | None = None,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     # The argument remains source-compatible while the canonical action set is
@@ -218,7 +244,7 @@ def record_quota_slot_spend_from_preview(
     *,
     goal_id: str,
     execute: bool = False,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
     registry_path: Path | None = None,
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
@@ -246,11 +272,11 @@ def record_quota_slot_spend_from_preview(
         raise ValueError("quota spend preview index basis must be a string or null")
     if execute:
         resolved_runtime_root = runtime_root.resolve()
-        artifact_target = runtime_artifact_lock_target(
+        artifact_target = _resolve("runtime_artifact_lock_target")(
             resolved_runtime_root,
             safe_goal_id,
         )
-        maintenance_target = shadow_maintenance_lock_target(
+        maintenance_target = _resolve("shadow_maintenance_lock_target")(
             resolved_runtime_root,
             safe_goal_id,
         )
@@ -268,18 +294,20 @@ def record_quota_slot_spend_from_preview(
                 source_admission=source_admission,
             )
 
-        with exclusive_cross_runtime_file_lock(
+        file_lock = _resolve("exclusive_cross_runtime_file_lock")
+        accounting_admission = _resolve("quota_accounting_admission")
+        with file_lock(
             artifact_target,
             operation="quota_spend_runtime_artifact_guard",
         ):
             # Legacy commits have no source-lifetime guard, so maintenance must
             # precede their index lock. Exact commits retain index -> source -> M.
             if goal_ref is None:
-                with exclusive_cross_runtime_file_lock(
+                with file_lock(
                     maintenance_target,
                     operation="quota_spend_runtime_artifact_commit",
                 ):
-                    with quota_accounting_admission(
+                    with accounting_admission(
                         runtime_root=runtime_root,
                         registry_path=registry_path,
                         goal_id=safe_goal_id,
@@ -288,14 +316,14 @@ def record_quota_slot_spend_from_preview(
                     ) as source_admission:
                         result = commit(source_admission)
             else:
-                with quota_accounting_admission(
+                with accounting_admission(
                     runtime_root=runtime_root,
                     registry_path=registry_path,
                     goal_id=safe_goal_id,
                     goal_ref=goal_ref,
                     operation="quota_spend_commit",
                 ) as source_admission:
-                    with exclusive_cross_runtime_file_lock(
+                    with file_lock(
                         maintenance_target,
                         operation="quota_spend_runtime_artifact_commit",
                     ):
@@ -322,7 +350,7 @@ def verify_committed_quota_spend_from_preview(
     status_payload: Mapping[str, Any],
     *,
     goal_id: str,
-    source: str = DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
@@ -335,7 +363,7 @@ def verify_committed_quota_spend_from_preview(
     if not raw_runtime_root:
         return None
     runtime_root = Path(str(raw_runtime_root)).expanduser()
-    with quota_accounting_admission(
+    with _resolve("quota_accounting_admission")(
         runtime_root=runtime_root,
         registry_path=registry_path,
         goal_id=safe_goal_id,
@@ -346,7 +374,7 @@ def verify_committed_quota_spend_from_preview(
         params = _quota_spend_commit_request(
             preview,
             source=source,
-            generated_at=now_local_iso(),
+            generated_at=_resolve("now_local_iso")(),
             execute=True,
             runtime_root=runtime_root,
             expected_index_digest=None,
@@ -355,10 +383,10 @@ def verify_committed_quota_spend_from_preview(
         )
         params["operation"] = "verify_committed"
         try:
-            result = effect_runtime_result(
+            result = _resolve("effect_runtime_result")(
                 "quota.spend.commit", params, large_local_snapshot=True,
             )
-        except (EffectRuntimeConflict, EffectRuntimeRejected) as exc:
+        except (_resolve("EffectRuntimeConflict"), _resolve("EffectRuntimeRejected")) as exc:
             raise ValueError(str(exc)) from None
     if (
         not isinstance(result, Mapping)
