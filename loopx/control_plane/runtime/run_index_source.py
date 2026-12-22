@@ -4,7 +4,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +25,9 @@ class RunIndexSnapshot:
     # Rows that are not text at all, so even their goal and kind are unknown.
     undecodable_count: int = 0
     source_revision: RunIndexSourceRevision | None = None
+    # One record per source row in universal-newline order, without overlays.
+    # Artifact presence is always observed separately.
+    rows_preserved: bool = False
 
 
 RunIndexObserver = Callable[[str, Path, RunIndexSourceRevision, RunIndexSnapshot], None]
@@ -62,6 +67,7 @@ def read_run_index_snapshot(
 
     with stream:
         revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
+        rows_preserved = revision is not None
         for encoded_line in stream:
             digest.update(encoded_line)
             try:
@@ -89,6 +95,11 @@ def read_run_index_snapshot(
                 continue
 
             key = index_identity(item)
+            # A bare CR can expose a nested object as a separate legacy row.
+            if rows_preserved and "\r" in line and (
+                not line.endswith("\r\n") or line.count("\r") > 1
+            ):
+                rows_preserved = False
             # These are observations, never persisted index authority.
             item.pop("json_exists", None)
             item.pop("markdown_exists", None)
@@ -106,4 +117,47 @@ def read_run_index_snapshot(
         invalid_count=invalid_count,
         undecodable_count=undecodable_count,
         source_revision=revision,
+        rows_preserved=rows_preserved and revision is not None and len(records) == raw_count,
     )
+
+
+@dataclass(slots=True)
+class TurnHistorySource:
+    """One strict decode during task selection. Never store derived status or quota."""
+
+    entry: tuple[Path, RunIndexSnapshot] | None = None
+
+    def verified(self, path: Path) -> RunIndexSnapshot | None:
+        entry = self.entry
+        if entry is None or entry[0] != path:
+            return None
+        saved = entry[1]
+        if saved.source_revision is None:
+            return None
+        # A stat hit alone is not authority. Reopen under current permissions,
+        # verify the bytes and reject a revision change during verification.
+        try:
+            with path.open("rb") as stream:
+                if _run_index_revision(os.fstat(stream.fileno())) != saved.source_revision:
+                    return None
+                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                if (saved.digest == f"sha256:{digest}"
+                        and _run_index_revision(os.fstat(stream.fileno())) == saved.source_revision):
+                    return saved
+        except FileNotFoundError:
+            pass
+        return None
+
+
+turn_history_source: ContextVar[TurnHistorySource | None] = ContextVar("turn_history_source", default=None)
+
+
+@contextmanager
+def turn_history_scope() -> Iterator[None]:
+    source = TurnHistorySource()
+    token = turn_history_source.set(source)
+    try:
+        yield
+    finally:
+        source.entry = None
+        turn_history_source.reset(token)

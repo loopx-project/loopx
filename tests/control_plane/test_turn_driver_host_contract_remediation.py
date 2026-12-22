@@ -88,6 +88,7 @@ def _invalid_enum_result(turn_key: str) -> dict[str, Any]:
 def _run_stage(
     tmp_path: Path,
     host_runner: LocalChatHostRunner,
+    *, completion_lifecycle_configured: bool = False,
 ) -> tuple[dict[str, Any] | None, list[str], dict[str, Any] | None]:
     plan = _sample_plan()
     turn_key = plan["transaction"]["turn_key"]
@@ -120,7 +121,7 @@ def _run_stage(
         journal=journal,
         persist_journal=lambda _j: None,
         effects=effects,
-        completion_lifecycle_configured=False,
+        completion_lifecycle_configured=completion_lifecycle_configured,
         usage_runtime_root=tmp_path,
         usage_goal_id="goal-alpha",
     )
@@ -585,7 +586,7 @@ def test_remediation_raw_reply_matches_turn_rejects_plain_text_mismatched_key_an
 
 
 @pytest.mark.parametrize("mode", [
-    "codex", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion",
+    "codex", "completion", "oar_backend", "private_offer", "wrong_turn", "forbidden_completion",
     "initial_wrong_turn", "initial_forbidden_completion",
 ])
 def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapter(
@@ -644,7 +645,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 initial = _invalid_enum_result(key)
                 if mode == "initial_wrong_turn":
                     initial["turn_key"] = "other-turn"
-                if mode == "initial_forbidden_completion":
+                if mode in ("initial_forbidden_completion", "completion"):
                     initial["result_kind"] = "validated_completion"
                 return {"message": json.dumps(initial)}
             if len(adapter_calls) == 2:
@@ -655,7 +656,10 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 if mode == "forbidden_completion":
                     return {"message": '{"result_kind":"validated_completion"}'}
                 return {"message": '{"status":"done"}'}
-            return {"message": json.dumps(_valid_result(key))}
+            corrected = _valid_result(key)
+            if mode == "completion":
+                corrected["result_kind"] = "validated_completion"
+            return {"message": json.dumps(corrected)}
 
     req = {
         "work_kind": "native_turn",
@@ -739,17 +743,18 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 lambda _: runner(native_request, nullcontext),
                 lambda _, rejected, prompt: remediate(native_request, rejected, prompt, nullcontext),
             ),
+            completion_lifecycle_configured=mode == "completion",
         )
         if mode in ("initial_wrong_turn", "initial_forbidden_completion"):
             assert len(adapter_calls) == 1
             assert failure is not None or (remediated and remediated["result_kind"] == "wait")
             return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
-        if mode != "codex":
+        if mode not in ("codex", "completion"):
             assert remediated is None and failure is not None
             assert len(adapter_calls) == (1 if mode in ("oar_backend", "private_offer") else 3)
             return 0, json.dumps({"ok": False, "status": "failed", "result_kind": "validation_failed"})
         assert failure is None and remediated is not None
-        assert remediated["result_kind"] == "validated_progress"
+        assert remediated["result_kind"] == ("validated_completion" if mode == "completion" else "validated_progress")
         assert remediated["delivery_batch_scale"] == "implementation"
         assert remediate(native_request, remediated, "retry again", nullcontext) is None
         return (
@@ -758,7 +763,7 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
                 {
                     "ok": True,
                     "status": "committed",
-                    "result_kind": "validated_progress",
+                    "result_kind": remediated["result_kind"],
                     "effects": {"host_invoked": True, "state_written": True, "quota_spent": True},
                 }
             ),
@@ -826,13 +831,21 @@ def test_execute_steward_turn_wires_readonly_bounded_remediation_for_codex_adapt
         "loopx.capabilities.native_chat.steward_turn_execution.build_steward_turn_prompt",
         lambda *_a, **_kw: "execute task",
     )
+
+    def prepare_validation(self, request, *_a, **_kw):
+        core = self._core_task_validation(request)
+        core.validation_basis = {
+            "todo_id": "todo_rem_1",
+            "plan": {"state": "unbound", "reason": "no_declaration", "todo_id": "todo_rem_1",
+                     "source": None, "canonical_done": False, "effects": []},
+            **({"task_basis_sha256": "a" * 64} if mode == "completion" else {}),
+        }
+        monkeypatch.setattr(core, "read_source", lambda *_a, **_kw: core.validation_basis)
+        return core
+
     monkeypatch.setattr(
         "loopx.capabilities.native_chat.steward_managed_mode.ManagedSessionTurn.prepare_validation",
-        lambda self, *_a, **_kw: setattr(
-            self,
-            "validation_basis",
-            {"todo_id": "todo_rem_1", "plan": {"state": "ready", "todo_id": "todo_rem_1"}},
-        ),
+        prepare_validation,
     )
 
     def read_inbox(*, receiver: Any, **_kw: Any) -> str:

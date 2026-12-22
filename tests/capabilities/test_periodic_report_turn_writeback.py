@@ -21,7 +21,7 @@ from loopx.capabilities.periodic_report.post_writeback_hook import (
 from loopx.cli import main as cli_main
 from loopx.cli_commands import project_lifecycle_refresh_state, turn_post_writeback
 from tests.control_plane.canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from tests.control_plane.codex_checkpoint_fixture import read_cli_policy_payload
 from tests.test_loopx_turn_driver import (
@@ -33,6 +33,12 @@ from tests.test_loopx_turn_driver import (
 
 GOAL_ID = "loopx-turn-fixture"
 AGENT_ID = "codex-fixture"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "periodic-report-turn-writeback"):
+        yield
 
 
 def _run_cli(args: list[str]) -> dict[str, object]:
@@ -47,8 +53,6 @@ def _run_cli(args: list[str]) -> dict[str, object]:
 def _promoted_fixture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, provider: str,
 ) -> tuple[Path, Path, Path]:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(
         tmp_path,
         todo_metadata_extra="no_followup=true",

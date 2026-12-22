@@ -15,7 +15,7 @@ import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {isCanonicalTodoId} from "../todos/identity.ts";
 import {jsonObject, requireInteger, requireJsonObject, requireNonEmptyString, requireStringLiteral} from "../runtime_decode.ts";
 import {decideCollaborationLifecycle} from "./goal_instance_lifecycle.ts";
-import {inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
+import {amendmentWorkLinkGuidance, inspectCollaborationInboxReceipts, projectReceiverFollowthrough} from "./inbox_receipts.ts";
 import {recordControlledRequestRead} from "./request_control.ts";
 import {collaborationResultDeliveryReady, planCollaborationResult, returnMessageId} from "./result_publication.ts";
 import {confirmedTerminalReturn, terminalReturnIdentityConflict, TERMINAL_RETURN_READBACK_SUFFIX} from "./terminal_return_readback.ts";
@@ -254,7 +254,7 @@ function resultObservation(key: string, reply: JsonObject): JsonObject {
   // UTF-8 hashing must refuse unpaired surrogates rather than hash replacement bytes.
   if (/[\uD800-\uDFFF]/u.test(text)) fail("invalid reply text encoding");
   return {key, value: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref", "phase",
-    "decision", "result_key", "previous_result_key", "update_id", "attachments", "request_revision",
+    "decision", "result_key", "previous_result_key", "update_id", "attachments", "checked_output", "request_revision",
     "request_revision_digest", "recipient", "requester", "remaining_work", "return_format_version", "provider_delivery_id"].filter(field => Object.hasOwn(reply, field)).map(field => [field, reply[field]])),
   text_chars: [...text].length, text_sha256: createHash("sha256").update(text).digest("hex")};
 }
@@ -267,7 +267,8 @@ function receiptState(root: string, row: JsonObject, reads?: ResultReads): JsonO
   const conclusion = reads?.diskFiles !== undefined && !keys.includes("conclusion")
     ? {state: "absent"}
     : observe(join(folder, "conclusion.json"));
-  const observation: JsonObject = {request: Object.fromEntries(["request_id", "goal_id", "agent_id", "source_id", "goal_ref"]
+  const observation: JsonObject = {request: Object.fromEntries([
+    "request_id", "goal_id", "agent_id", "source_id", "goal_ref", "source_kind", "source_agent_id"]
     .filter(key => Object.hasOwn(row, key)).map(key => [key, row[key]])),
   route_present: present(route) || (row.source_kind === "peer" && row.recipient === undefined && peerReturnRoute(id) !== null),
   decision, conclusion};
@@ -507,7 +508,7 @@ function inspectResult(root: string, row: JsonObject, key: string, reply: JsonOb
       ? (reads?.decision ?? observe(join(root, "decisions", String(row.request_id) + ".json"))) : {};
     const inspected = planCollaborationResult({request: row, phase: reply.phase, text: reply.text,
       decision: reply.decision, update_id: reply.update_id, attachments: reply.attachments,
-      remaining_work: reply.remaining_work,
+      remaining_work: reply.remaining_work, checked_output: reply.checked_output,
       request_revision: reply.request_revision, legacy_assessment: legacy.value, results});
     return (reply.result_key ?? reply.phase) === key ? inspected : null;
   } catch (error) { if (!recordFailure(error)) throw error; return null; }
@@ -614,6 +615,7 @@ async function collectReturns(source: InboxSource, page: PeerReturnPage | null =
           brief: inspected.request_brief ?? row.brief,
           ...(Object.hasOwn(inspected, "request_revision") ? {request_revision: inspected.request_revision,
             current_request_revision: inspected.current_request_revision} : {}),
+          ...(reply.checked_output ? {checked_output: reply.checked_output} : {}),
           text: reply.text, ...(reply.remaining_work ? {remaining_work: reply.remaining_work} : {}),
           decision: reply.decision, created_at: reply.created_at});
         if (items.length > 20) break;
@@ -993,11 +995,16 @@ async function recordReads(source: InboxSource, params: JsonObject): Promise<Jso
   const followthrough = params.work_observations == null ? []
     : projectReceiverFollowthrough({observations: params.work_observations}).items;
   const receipts: (JsonObject | null)[] = [];
-  for (const raw of params.items) {
+  for (const [index, raw] of params.items.entries()) {
     const row = requireJsonObject(raw, "supplied request"), id = requestId(row.request_id);
     if (Object.entries(identity(source)).some(([key, value]) => !equal(row[key], value))) fail("context receipt scope mismatch");
-    entry(source, id);
+    const storedRequest = entry(source, id);
     lifecycle(source, "read_record", row);
+    const advice = followthrough[index];
+    if (advice) {
+      const hint = amendmentWorkLinkGuidance(storedRequest, row, advice);
+      if (hint) advice.work_link_guidance = hint;
+    }
     // A host composing an opening has not yet supplied the requests. Keep
     // the page and peer delivery contracts; admit these exact revisions later.
     if (params.defer_request_receipts === true) {
@@ -1202,6 +1209,16 @@ async function readInbox(runtime: string, root: string, params: JsonObject, file
           for (const item of returns) {
             const disposition = byKey.get(item.result_key ?? item.phase);
             if (disposition !== undefined) item.requester_disposition = disposition;
+          }
+          // Only the local Task history requests citations. Reuse the replies
+          // validated by agendaResults, never the latest request-wide evidence.
+          const todo = params.checked_output_todo_id;
+          if (typeof todo === "string" && isCanonicalTodoId(todo) && !links.unavailable
+              && Array.isArray(links.value.todo_ids) && links.value.todo_ids.includes(todo)) {
+            for (const item of returns.slice(-16)) {
+              const output = jsonObject(reads.replies.get(String(item.result_key ?? item.phase))?.checked_output);
+              if (output?.todo_id === todo) item.checked_output = output;
+            }
           }
         }
       } catch (error) {

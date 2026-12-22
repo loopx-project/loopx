@@ -793,7 +793,8 @@ export function isTerminalNoFollowup(decision) {
   const terminal = frontier?.terminal_state
   const completeness = frontier?.source_completeness
   return Boolean(
-    decision?.should_run === false &&
+    decision?.ok !== false &&
+      decision?.should_run === false &&
       decision?.effective_action === "terminal_no_followup" &&
       terminal?.schema_version === TERMINAL_STATE_SCHEMA_VERSION &&
       terminal?.kind === "no_followup" &&
@@ -801,7 +802,8 @@ export function isTerminalNoFollowup(decision) {
       terminal?.source === "validated_goal_closure" &&
       completeness?.schema_version === SOURCE_COMPLETENESS_SCHEMA_VERSION &&
       completeness?.user_todos === "valid" &&
-      completeness?.agent_todos === "valid",
+      completeness?.agent_todos === "valid" &&
+      (completeness.goal_acceptance === undefined || completeness.goal_acceptance === "accepted"),
   )
 }
 

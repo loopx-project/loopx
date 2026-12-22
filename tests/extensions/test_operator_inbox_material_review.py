@@ -933,6 +933,34 @@ def test_verify_original_material_page_requires_matching_captures_receipts_and_a
     assert not verify()["ok"]
 
 
+@pytest.mark.parametrize("purpose", ["", "progress"])
+def test_material_page_requires_final_answer_evidence_before_and_after_ack(tmp_path, purpose):
+    from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+    from loopx.extensions.lark.routed_inbox import (
+        material_review_page, material_review_page_existing_receipts, verify_material_review_page,
+    )
+
+    config = _config(tmp_path)
+    _ingest(tmp_path, config)
+    scope = {"project": tmp_path, "config_path": config}
+    page = material_review_page(**scope, limit=1)
+    item = page["items"][0]
+    args = dict(config=load_lark_event_inbox_config(**scope), message_id=item["message_id"], event_id=item["event_id"])
+    assert record_verified_reply_receipt(
+        **args, provider_receipt="sha256:" + "1" * 64, reply_message_id="om_notice", receipt_purpose=purpose,
+    )
+    with pytest.raises(ValueError, match="receipt"):
+        material_review_page_existing_receipts(**scope, page=page)
+    assert acknowledge_lark_event_inbox(**scope, message_ids=[item["message_id"]], execute=True)["ok"]
+    proof = dict(**scope, page=page, expected=page["material_review_page_ref"])
+    assert not verify_material_review_page(**proof)["ok"]
+    assert record_verified_reply_receipt(
+        **args, provider_receipt="sha256:" + "2" * 64, reply_message_id="om_answer",
+    )
+    assert verify_material_review_page(**proof)["ok"]
+
+
 def test_verify_original_material_page_accepts_verified_reply_receipt_and_ack(tmp_path: Path) -> None:
     from loopx.extensions.lark.event_inbox import acknowledge_lark_event_inbox, load_lark_event_inbox_config
     from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt

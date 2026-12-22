@@ -648,6 +648,7 @@ class ChatRequestHandler(
                     **({"uploads": uploads} if uploads else {}),
                     work_dir=cast(Path, context["project"]), objective=runtime_objective,
                     if_session_updated_at=version,
+                    **({"resume_queued_turn_id": body["resume_queued_turn_id"]} if "resume_queued_turn_id" in body else {}),
                 )
             if body.get("client_turn_id"):
                 turn_id = str(turn["turn_id"])

@@ -724,18 +724,17 @@ export function GoalTodoInspector({
               {detail.completionValidationSha256 ? (
                 <div><dt>{t('loopx.tasks.inspector.validationSha')}</dt><dd><code>{detail.completionValidationSha256.slice(0, 12)}</code></dd></div>
               ) : null}
+              {detail.completionValidationHistory.map((entry, idx) => (
+                <div key={idx}>
+                  <dt>{t('loopx.tasks.inspector.ruleChange')} <code>{entry.revision ?? t('common.unknown')}</code></dt>
+                  {entry.actorAgentId ? <dd>{t('loopx.tasks.inspector.ruleEditedBy', entry.actorAgentId)}</dd> : null}
+                  {entry.at ? <dd>{Number.isFinite(Date.parse(entry.at)) ? formatDateTime(entry.at) : entry.at}</dd> : null}
+                  {entry.sha256 && entry.sha256 !== detail.completionValidationSha256 ? (
+                    <dd><code>{entry.sha256.slice(0, 12)}</code></dd>
+                  ) : null}
+                </div>
+              ))}
             </dl>
-            {detail.completionValidationHistory.length > 0 ? (
-              <ul className="goal-todo-inspector-list">
-                {detail.completionValidationHistory.map((entry, idx) => (
-                  <li key={`${idx}:${entry.revision ?? entry.sha256 ?? idx}`}>
-                    {entry.revision ? <code>{entry.revision}</code> : null}{' '}
-                    {entry.status ?? ''}{' '}
-                    {entry.at ?? ''}
-                  </li>
-                ))}
-              </ul>
-            ) : null}
           </details>
 
           {showActions ? (

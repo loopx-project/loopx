@@ -30,7 +30,6 @@ from .control_plane.runtime.reward_rendering import (
 from .control_plane.runtime.time import chronology_key
 from .file_lock import exclusive_cross_runtime_file_lock
 from .paths import resolve_runtime_root
-from .public_safe_text import PRIVATE_TEXT_PATTERNS as SHARED_PRIVATE_TEXT_PATTERNS
 from .registry import registry_goals, resolve_state_file
 
 
@@ -40,6 +39,7 @@ _MUTATION_ADAPTERS = {
 }
 _LAZY_IMPORTS = {
     **_MUTATION_ADAPTERS,
+    "PRIVATE_TEXT_PATTERNS": "loopx.public_safe_text",
     "append_run_index_record": "loopx.history",
     "load_index": "loopx.history",
     "load_registry": "loopx.history",
@@ -88,9 +88,6 @@ def validate_goal_id(goal_id: str) -> str:
     return goal_id
 
 
-# Owned by loopx.public_safe_text so every real validator owner shares one
-# contract; re-exported here because callers already import this name.
-PRIVATE_TEXT_PATTERNS = SHARED_PRIVATE_TEXT_PATTERNS
 LOCAL_CONTROL_TEXT_PATTERNS = (
     re.compile(r"\b" + "Bear" + r"er\s+[A-Za-z0-9._~+/=-]+\b", re.I),
     re.compile(r"\b" + "Author" + r"ization\s*:", re.I),
