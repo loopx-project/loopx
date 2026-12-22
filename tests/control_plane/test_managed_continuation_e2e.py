@@ -229,6 +229,21 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     if selection_gap:
         from loopx.control_plane.turn_driver import host_candidate
 
+        if mode == "selection-gap":
+            # Start with a persisted pre-cutover opening for the legacy
+            # compaction case below. All successors use the current path.
+            from loopx.chat import coordination
+
+            prepare = coordination.prepare_turn_context
+
+            def historical_opening(controller, adapter, session, turn_id, event_sink, **kwargs):
+                monkeypatch.setattr(coordination, "prepare_turn_context", prepare)
+                event_sink("agent.phase", {"phase": "manager_context"})
+                controller.store.append_event(sid, turn_id, kind="manager.context", payload={})
+                return adapter, {}
+
+            monkeypatch.setattr(coordination, "prepare_turn_context", historical_opening)
+
         assemble = host_candidate._assemble_loopx_turn_host_request
 
         def unavailable_route(plan):
