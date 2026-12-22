@@ -4,6 +4,7 @@ This adapter provisions no work, identity, grants, host profile or scheduler.
 Context receipt, launch observation, receiver adoption and return stay separate.
 """
 
+from importlib import import_module
 from pathlib import Path
 from time import monotonic
 from collections.abc import Callable, Iterator
@@ -12,42 +13,70 @@ import logging
 
 if TYPE_CHECKING:
     from ...chat.store import ChatSessionStore
+    from ...collaboration_mcp import Delegations
 
-from ...agent_registry import load_goal_from_registry
-from ...collaboration_mcp import Delegations
-from ...control_plane.collaboration import conversation_scope
-from ...control_plane.collaboration.inbox import _root, normalize_handoff
-from ...control_plane.content_digest import BARE_SHA256_PATTERN
-from ...control_plane.collaboration.source_grant_observation import (
-    read_delegation_source_execution, source_execution_bindings,
-)
-from ...control_plane.effect_runtime import (
-    EffectRuntimeRejected, effect_runtime_request_scope, effect_runtime_result,
-)
-from ...orchestration import compact_orchestration_policy, normalize_subagent_execution_config
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "load_goal_from_registry": ("loopx.agent_registry", "load_goal_from_registry"),
+    "Delegations": ("loopx.collaboration_mcp", "Delegations"),
+    "conversation_scope": ("loopx.control_plane.collaboration", "conversation_scope"),
+    "_root": ("loopx.control_plane.collaboration.inbox", "_root"),
+    "normalize_handoff": ("loopx.control_plane.collaboration.inbox", "normalize_handoff"),
+    "BARE_SHA256_PATTERN": ("loopx.control_plane.content_digest", "BARE_SHA256_PATTERN"),
+    "read_delegation_source_execution": (
+        "loopx.control_plane.collaboration.source_grant_observation",
+        "read_delegation_source_execution",
+    ),
+    "source_execution_bindings": (
+        "loopx.control_plane.collaboration.source_grant_observation",
+        "source_execution_bindings",
+    ),
+    "EffectRuntimeRejected": ("loopx.control_plane.effect_runtime", "EffectRuntimeRejected"),
+    "effect_runtime_request_scope": ("loopx.control_plane.effect_runtime", "effect_runtime_request_scope"),
+    "effect_runtime_result": ("loopx.control_plane.effect_runtime", "effect_runtime_result"),
+    "compact_orchestration_policy": ("loopx.orchestration", "compact_orchestration_policy"),
+    "normalize_subagent_execution_config": ("loopx.orchestration", "normalize_subagent_execution_config"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _grants(root: Path, registry: Path, session: dict[str, Any], turn: dict[str, Any]) -> list[dict[str, Any]]:
-    if conversation_scope(session, origin=turn.get("origin", "unknown"))["kind"] != "external_audience":
+    if _resolve("conversation_scope")(session, origin=turn.get("origin", "unknown"))["kind"] != "external_audience":
         return []
-    result = source_execution_bindings(root, registry, session, turn)
+    result = _resolve("source_execution_bindings")(root, registry, session, turn)
     return list(result["bindings"])
 
 
-def _service(root: Path, registry: Path, grant: dict[str, Any]) -> tuple[Delegations, dict[str, Any]]:
-    goal = load_goal_from_registry(registry, grant["goal_id"])
+def _service(root: Path, registry: Path, grant: dict[str, Any]) -> "tuple[Delegations, dict[str, Any]]":
+    goal = _resolve("load_goal_from_registry")(registry, grant["goal_id"])
     if not goal:
         raise ValueError("execution Goal unavailable")
-    configured = compact_orchestration_policy(goal.get("spawn_policy")).get("execution_config")
+    configured = _resolve("compact_orchestration_policy")(goal.get("spawn_policy")).get("execution_config")
     if not configured:
         raise ValueError("Goal execution configuration unavailable")
-    relative = Path(normalize_subagent_execution_config(configured))
+    relative = Path(_resolve("normalize_subagent_execution_config")(configured))
     workspace = Path(goal["repo"]).resolve()
     config_root = workspace / ".loopx" / "config"
     config = (workspace / relative).resolve()
     if not config.is_relative_to(config_root) or not config.is_file() or config.stat().st_size > 1_000_000:
         raise ValueError("Goal execution configuration unavailable")
-    service = Delegations(root, registry, grant["goal_id"], grant["requester_agent_id"], config)
+    service = _resolve("Delegations")(root, registry, grant["goal_id"], grant["requester_agent_id"], config)
     binding = service.binding(grant["binding_id"], require_active=True)
     if binding["agent_id"] != grant["agent_id"]:
         raise ValueError("execution binding recipient changed")
@@ -56,6 +85,7 @@ def _service(root: Path, registry: Path, grant: dict[str, Any]) -> tuple[Delegat
 
 def catalog(root: Path, registry: Path, session: dict[str, Any], turn: dict[str, Any]) -> dict[str, Any]:
     """Expose only exact task choices, never commands, paths or host credentials."""
+    rejected_err = _resolve("EffectRuntimeRejected")
     try:
         rows = []
         for grant in _grants(root, registry, session, turn):
@@ -63,7 +93,7 @@ def catalog(root: Path, registry: Path, session: dict[str, Any], turn: dict[str,
             rows.append({key: grant[key] for key in ("goal_id", "agent_id", "binding_id")}
                         | {"todo_id": binding["todo_id"]})
         return {"available": True, "bindings": rows}
-    except (OSError, ValueError, KeyError, TypeError, EffectRuntimeRejected):
+    except (OSError, ValueError, KeyError, TypeError, rejected_err):
         return {"available": False, "bindings": [], "reason": "execution_bindings_unavailable"}
 
 
@@ -79,7 +109,8 @@ def dispatch(root: Path, registry: Path, *, session: dict[str, Any], turn: dict[
     selected = request.get("execution_binding_id")
     if selected is None:
         return {"submitted": False}
-    with effect_runtime_request_scope():
+    rejected_err = _resolve("EffectRuntimeRejected")
+    with _resolve("effect_runtime_request_scope")():
         try:
             if not execution_allowed():
                 raise ValueError("source Turn is no longer active")
@@ -96,7 +127,7 @@ def dispatch(root: Path, registry: Path, *, session: dict[str, Any], turn: dict[
             replayed = service.path(operation).exists()
             saved = {}
             if replayed:
-                row = read_delegation_source_execution(service, selected, operation,
+                row = _resolve("read_delegation_source_execution")(service, selected, operation,
                     source_request_id=receipt["request_id"], brief=request["brief"],
                     conversation={"session_id": session["session_id"], "turn_id": turn["turn_id"]})
                 saved = {"operation_id": operation, "todo_id": binding["todo_id"],
@@ -140,7 +171,7 @@ def dispatch(root: Path, registry: Path, *, session: dict[str, Any], turn: dict[
             return {"submitted": True, "operation_id": operation, "todo_id": binding["todo_id"],
                     "status": result["status"], "replayed": replayed,
                     **({} if replayed else {"runtime_readiness": preflight["state"]})}
-        except (OSError, ValueError, KeyError, TypeError, EffectRuntimeRejected):
+        except (OSError, ValueError, KeyError, TypeError, rejected_err):
             return {"submitted": False, "reason": "execution_binding_or_admission_unavailable"}
 
 
@@ -163,10 +194,10 @@ class QueuedSourcePump:
             return
         self.next_probe = monotonic() + 30
         if self.paths is None:
-            self.paths = (_root(self.root) / "executions").glob("*/*.json")
+            self.paths = (_resolve("_root")(self.root) / "executions").glob("*/*.json")
         # Advance the cursor past refused/unavailable rows so one request cannot
         # starve another. At most 20 local records and one full native preflight.
-        with effect_runtime_request_scope():
+        with _resolve("effect_runtime_request_scope")():
             for _ in range(20):
                 if cancelled():
                     break
@@ -188,14 +219,15 @@ class QueuedSourcePump:
         from ...control_plane.collaboration.source_chat_observation import is_source_chat_host, observe_source_chat
         from ...control_plane.turn_driver.lane_fence import turn_lane_liveness
 
+        sha_pattern = _resolve("BARE_SHA256_PATTERN")
         row = _read(path)
         identity = row.get("identity", {})
         source_id = identity.get("source_request_id") if isinstance(identity, dict) else None
         if (row.get("status") != "prepared" or not isinstance(source_id, str)
-                or not BARE_SHA256_PATTERN.fullmatch(source_id) or path.is_symlink()
-                or not BARE_SHA256_PATTERN.fullmatch(path.stem)):
+                or not sha_pattern.fullmatch(source_id) or path.is_symlink()
+                or not sha_pattern.fullmatch(path.stem)):
             return False
-        route = _read(_root(self.root) / "roundtrips" / (source_id + ".json"))
+        route = _read(_resolve("_root")(self.root) / "roundtrips" / (source_id + ".json"))
         if not is_source_chat_host(self.root, route, self.store):
             return False
         session, turn = observe_source_chat(self.root, route)
@@ -213,14 +245,14 @@ class QueuedSourcePump:
                 original = _entry(self.root, target["goal_id"], target["agent_id"], source_id, scope=scope)
             conversation = {"session_id": session["session_id"], "turn_id": turn["turn_id"]}
             def observe() -> dict[str, Any]:
-                return cast(dict[str, Any], read_delegation_source_execution(service, binding["id"], operation,
+                return cast(dict[str, Any], _resolve("read_delegation_source_execution")(service, binding["id"], operation,
                     source_request_id=source_id, brief=original["brief"], conversation=conversation))
             if observe()["status"] != "prepared":
                 return False
             # A cheap scoped observation avoids native CLI/model polling while
             # another Turn still owns this recipient's lane, or it is unknown.
             lane = turn_lane_liveness(service._lane_target(binding))
-            if effect_runtime_result("collaboration.delegation.lane_readiness", {"lane": {"state": lane["state"]}})["available"] is not True:
+            if _resolve("effect_runtime_result")("collaboration.delegation.lane_readiness", {"lane": {"state": lane["state"]}})["available"] is not True:
                 return False
             if cancelled():
                 return False
@@ -312,7 +344,7 @@ def handoff_response(
     if isinstance(response.get("context_handoff"), list):
         # Validate the entire shape before publishing the first recipient. The
         # existing single-request path rechecks live authority for every effect.
-        requests = normalize_handoff(response["context_handoff"]) or []
+        requests = _resolve("normalize_handoff")(response["context_handoff"]) or []
         answer = response.get("message")
         answer = answer if isinstance(answer, str) and answer.strip() else ""
         receipts, executions, failures, notices = [], [], [], []
