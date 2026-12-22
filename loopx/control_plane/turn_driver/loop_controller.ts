@@ -164,7 +164,22 @@ function progressHistory(params: JsonObject): JsonObject {
   const turns = new Set<string>(), effects = new Set<string>();
   let finalTodo = "";
   for (const [index, value] of runs.entries()) {
-    const run = object(value), receipt = qualifyExecution(run);
+    const run = object(value);
+    if (!has(run, "receipt")) {
+      // Keep the gap in its original slot. Only a later, independent receipt
+      // can earn progress. The last gap still needs a new scheduler decision.
+      const key = text(run.resume_turn_key), final = index === runs.length - 1;
+      const proof = object(final ? params.stop_observation : object(params.closed_windows)[key]);
+      const effect = text(object(proof.identity).effect_id);
+      requireThat(ids.length === 1 && allowed.has(bounds.lineage.todo_id) && !turns.has(key)
+        && !!effect && !effects.has(effect) && interruptedBoundLaunch(run, bounds.lineage, proof, bounds.lineage.todo_id),
+      "an interrupted task needs its original launch journal");
+      if (final) return {interrupted: true};
+      turns.add(key);
+      effects.add(effect);
+      continue;
+    }
+    const receipt = qualifyExecution(run);
     const source = lineage(receipt.lineage);
     requireThat(source.goal_id === bounds.lineage.goal_id && source.agent_id === bounds.lineage.agent_id
       && allowed.has(source.todo_id), "progress history requires receipts for bound Todos");
@@ -670,14 +685,20 @@ function failedBeforeTaskValidation(result: JsonObject, observed: JsonObject): b
 // review of the outstanding obligation can use this window. OAR scope
 // is advisory, so also require the launch trace without subsequent activity.
 function interruptedReview(result: JsonObject, proof: JsonObject, actor: JsonObject, obligation: unknown): boolean {
-  const binding = automaticBinding(actor, proof), inspection = object(proof.inspection);
-  const route = object(proof.route), observed = object(result.journal_observation);
-  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
+  const binding = automaticBinding(actor, proof), route = object(proof.route);
   return binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
     && proof.obligation === obligation && proof.delivered_obligation === obligation
     && !!text(proof.context) && proof.context === proof.delivered
-    && route.kind === "replan_required" && route.selected_todo === null && proof.attempt === 1
+    && route.kind === "replan_required" && route.selected_todo === null
     && (proof.source === "codex-app-server" || (proof.source === "oar" && proof.admitted_scope === "read_only_advisory"))
+    && interruptedLaunch(result, proof);
+}
+
+// This describes an unresolved invocation, never a claim that nothing ran.
+function interruptedLaunch(result: JsonObject, proof: JsonObject): boolean {
+  const inspection = object(proof.inspection), observed = object(result.journal_observation);
+  const effects = object(result.effects), hook = turnStartHookMutation(result, true);
+  return proof.attempt === 1
     && object(proof.host).kind === proof.source && object(proof.host).executable === "built-in"
     && proof.has_result === false && proof.has_attempted_effect === false && proof.settlement_matches === false
     && proof.receipt === null && !has(proof, "host_failure") && !has(proof, "validation_stage")
@@ -901,6 +922,13 @@ function taskBinding(actor: JsonObject, proof: JsonObject, result: JsonObject, t
   return turnStartHookMutation(result) !== null;
 }
 
+function interruptedBoundLaunch(run: JsonObject, actor: JsonObject, proof: JsonObject, todo: string): boolean {
+  return !!todo && proof.bound_todo === todo && proof.planned_todo === todo && proof.has_usage === false
+    && run.error_code === "goal_authority_unavailable"
+    && (proof.source === "codex-app-server" || proof.source === "oar")
+    && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof);
+}
+
 // A repair closes only its own slot. Its receipt never becomes progress.
 // A recovered writeback must still explain the original interrupted invocation.
 function closedBoundRepair(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
@@ -995,8 +1023,11 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     && object(receipt.commit_eligibility).quota_spend === false
     && object(receipt.commit_eligibility).scheduler_ack === false
     && result.quota_slot_spend_count === 0;
+  const nominated = object(decision.selected_todo);
+  const interrupted = fresh.route !== "replan_required" && !has(result, "receipt")
+    && interruptedBoundLaunch(result, actor, proof, text(nominated.todo_id));
   const repair = fresh.route !== "replan_required" && closedBoundRepair(result, actor, proof);
-  if (!repair && !originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
+  if (!interrupted && !repair && !originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
   const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {
     const obligation = object(decision.replan_action_packet).obligation_id;
@@ -1014,20 +1045,21 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
       context: observed.context, deliveredContext: observed.delivered,
     });
   }
-  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null || !origin.todo_id) return {};
-  const nominated = object(decision.selected_todo);
-  const chosen = selected.todo_id === origin.todo_id;
+  if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null) return {};
+  const todo = interrupted ? proof.bound_todo : origin.todo_id;
+  if (!todo) return {};
+  const chosen = selected.todo_id === todo;
   const waiting = stopped && result.result_kind === "wait" && object(receipt.commit_eligibility).scheduler_ack === false;
-  if ((repair || waiting) && nominated.todo_id === origin.todo_id && nominated.claimed_by === actor.agent_id
+  if ((interrupted || repair || waiting) && nominated.todo_id === todo && nominated.claimed_by === actor.agent_id
       && nominated.status === "open" && nominated.task_class === "advancement_task") {
     if (chosen && changedExecutor(proof) && proof.journal_host === proof.source
         && stoppedBeforeWriteback(result, proof)) return {};
-    // The next wake needs both a fresh nomination and a closed original
-    // transaction. An unchanged message or a new sibling set grants neither.
+    // Reconcile the original journal and require a fresh nomination. An
+    // unresolved launch never grants permission to replay the original.
     const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
     if (due !== null && typeof now === "number" && Number.isSafeInteger(now)
-        && (proof.source === proof.target || changedExecutor(proof)) && (repair || closedTaskWindow(result, proof))) {
-      return now >= due ? {resume_todo_id: origin.todo_id} : {exclude_todo_id: origin.todo_id, next_eligible_at_ms: due};
+        && (proof.source === proof.target || changedExecutor(proof)) && (interrupted || repair || closedTaskWindow(result, proof))) {
+      return now >= due ? {resume_todo_id: todo} : {exclude_todo_id: todo, next_eligible_at_ms: due};
     }
   }
   if (!chosen) return {};

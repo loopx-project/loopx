@@ -274,6 +274,8 @@ def _interrupted_facts(failure: Mapping[str, Any] | None) -> dict[str, Any]:
     if failure is None:
         return {}
     facts = _execution_facts(failure)
+    if "host_failure" in failure:
+        facts["host_failure"] = None
     facts.update((key, failure[key]) for key in (
         "resume_turn_key", "mode", "effects_scope", "journal_observation", "error_code",
     ) if key in failure)
@@ -341,7 +343,8 @@ class ScheduledTurnCheck(NamedTuple):
     watch_observation: Mapping[str, Any] | None = None
 
     def facts(self) -> dict[str, Any]:
-        result = _execution_facts(self.execution)
+        result = (_interrupted_facts(self.execution)["interrupted"] if "status" not in self.execution
+                  else _execution_facts(self.execution))
         check: dict[str, Any] = {"execution": result, "exhausted": self.exhausted}
         if "journal_observation" in self.execution:
             result["journal_observation"] = self.execution["journal_observation"]
@@ -437,6 +440,8 @@ _DecisionBuilder = Callable[[], Mapping[str, Any] | None]
 
 
 def _progress_facts(execution: Mapping[str, Any]) -> dict[str, Any]:
+    if "status" not in execution:
+        return _interrupted_facts(execution)["interrupted"]
     facts = _execution_facts(execution)
     # Even null host failure metadata invalidates a progress receipt.
     if "host_failure" in execution:
@@ -472,6 +477,7 @@ def resolve_validated_progress_continuation_step(
     decision_builder: _DecisionBuilder | Mapping[str, _DecisionBuilder] | None = None,
     allow_host_execution_preparation: bool = False,
     on_stop: Callable[[ValidatedTurnReceipt], None] | None = None,
+    on_interrupted: Callable[[], None] | None = None,
     stop_observation: Mapping[str, Any] | None = None,
     closed_windows: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> int | None:
@@ -523,6 +529,10 @@ def resolve_validated_progress_continuation_step(
             builders = {expected_todo: decision_builder}
         try:
             history = _controller_result("progress_history", executions=runs, budget=budget._transport(), **args)
+            if history.get("interrupted") is True:
+                if quota_bound and on_interrupted is not None:
+                    on_interrupted()
+                return None
             latest = [ValidatedTurnReceipt._from_qualified(record) for record in history["latest"]]
             receipts = {r.lineage["todo_id"]: r for r in latest}
             if (not receipts or len(latest) != len(receipts) or receipts.keys() != builders.keys()
@@ -554,6 +564,15 @@ def resolve_validated_progress_continuation_step(
     return len(prior_executions)
 
 
+def continuation_decision(decision: Mapping[str, Any]) -> Mapping[str, Any]:
+    """Use the same Turn envelope for a bound candidate and ordinary progress."""
+    from ..quota.turn_envelope import compose_turn_decision
+
+    if decision.get("schema_version") == "loopx_turn_envelope_v1" or "contract_binding" in decision:
+        return decision
+    return compose_turn_decision(dict(decision))
+
+
 def _allows_progress_continuation(
     latest_receipt: ValidatedTurnReceipt, quota_decision: Mapping[str, Any] | None, *,
     budget: BoundedTurnBudget, allow_host_execution_preparation: bool,
@@ -564,19 +583,10 @@ def _allows_progress_continuation(
     if latest_receipt.result_kind is LoopXTurnResultKind.REPLAN_REQUIRED and quota_decision is None:
         return False
     if quota_decision is not None:
-        from ..quota.turn_envelope import compose_turn_decision
         from .codex_execution_preparation import compact_execution_preparation_request
 
-        decision_for_controller: Mapping[str, Any] = quota_decision
-        if (
-            quota_decision.get("schema_version") != "loopx_turn_envelope_v1"
-            and "contract_binding" not in quota_decision
-        ):
-            try:
-                decision_for_controller = compose_turn_decision(dict(quota_decision))
-            except (ValueError, KeyError, TypeError):
-                return False
         try:
+            decision_for_controller = continuation_decision(quota_decision)
             disposition = decide_loop_disposition(
                 turn_receipt=latest_receipt,
                 quota_decision=decision_for_controller,
