@@ -4,32 +4,67 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
+from importlib import import_module
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
-from ..control_plane.goals.checkpoint_context_io import commit_checkpoint_run
-from ..control_plane.goals.goal_frontier.outcome_continuity import (
-    acceptance_gaps_from_outcome_checkpoint,
-    outcome_vision_checkpoint_from_run,
-)
-from ..control_plane.quota.codex_session_usage import (
-    book_codex_session_usage,
-    usage_booking_lock_target,
-)
-from ..control_plane.quota.settlement import SettlementIdentity
-from ..control_plane.quota.usage_collector import ingest_usage_into_run_record
-from ..control_plane.runtime.local_state_write_correctness import (
-    build_local_state_write_correctness_dry_run_packet,
-)
-from ..control_plane.runtime.runtime_projection_route import (
-    compact_runtime_projection_route,
-)
-from ..control_plane.runtime.shared_runtime_refresh_projection import (
-    build_shared_runtime_projection,
-    write_shared_runtime_projection,
-)
-from ..file_lock import exclusive_file_lock
-from ..global_registry import sync_project_registry_to_global
+if TYPE_CHECKING:
+    from ..control_plane.quota.settlement import SettlementIdentity
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "commit_checkpoint_run": ("loopx.control_plane.goals.checkpoint_context_io", "commit_checkpoint_run"),
+    "acceptance_gaps_from_outcome_checkpoint": (
+        "loopx.control_plane.goals.goal_frontier.outcome_continuity",
+        "acceptance_gaps_from_outcome_checkpoint",
+    ),
+    "outcome_vision_checkpoint_from_run": (
+        "loopx.control_plane.goals.goal_frontier.outcome_continuity",
+        "outcome_vision_checkpoint_from_run",
+    ),
+    "book_codex_session_usage": ("loopx.control_plane.quota.codex_session_usage", "book_codex_session_usage"),
+    "usage_booking_lock_target": ("loopx.control_plane.quota.codex_session_usage", "usage_booking_lock_target"),
+    "SettlementIdentity": ("loopx.control_plane.quota.settlement", "SettlementIdentity"),
+    "ingest_usage_into_run_record": (
+        "loopx.control_plane.quota.usage_collector",
+        "ingest_usage_into_run_record",
+    ),
+    "build_local_state_write_correctness_dry_run_packet": (
+        "loopx.control_plane.runtime.local_state_write_correctness",
+        "build_local_state_write_correctness_dry_run_packet",
+    ),
+    "compact_runtime_projection_route": (
+        "loopx.control_plane.runtime.runtime_projection_route",
+        "compact_runtime_projection_route",
+    ),
+    "build_shared_runtime_projection": (
+        "loopx.control_plane.runtime.shared_runtime_refresh_projection",
+        "build_shared_runtime_projection",
+    ),
+    "write_shared_runtime_projection": (
+        "loopx.control_plane.runtime.shared_runtime_refresh_projection",
+        "write_shared_runtime_projection",
+    ),
+    "exclusive_file_lock": ("loopx.file_lock", "exclusive_file_lock"),
+    "sync_project_registry_to_global": ("loopx.global_registry", "sync_project_registry_to_global"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 REPAIR_NOOP_SCHEMA_VERSION = "repair_noop_v0"
 
@@ -80,13 +115,13 @@ def attach_post_record_qualification_metadata(
     sync_global: bool,
 ) -> dict[str, object]:
     """Attach diagnostic continuity, ACK metadata, and compact projection route."""
-    outcome_checkpoint = outcome_vision_checkpoint_from_run(
+    outcome_checkpoint = _resolve("outcome_vision_checkpoint_from_run")(
         record,
         goal_id=goal_id,
         agent_id=normalized_agent_id or None,
     )
     vision_source = agent_vision or existing_agent_vision
-    outcome_gaps = acceptance_gaps_from_outcome_checkpoint(
+    outcome_gaps = _resolve("acceptance_gaps_from_outcome_checkpoint")(
         dict(vision_source) if vision_source is not None else None,
         outcome_checkpoint,
     )
@@ -167,7 +202,7 @@ def attach_post_record_qualification_metadata(
         ack_with_delta["semantic_delta"] = dict(replan_semantic_delta)
         record["autonomous_replan_ack"] = ack_with_delta
     compact_route = dict(
-        compact_runtime_projection_route(dict(runtime_projection_route))
+        _resolve("compact_runtime_projection_route")(dict(runtime_projection_route))
     )
     compact_route["projection_enabled"] = bool(sync_global)
     compact_route["projection_marker_field"] = "shared_runtime_projection"
@@ -187,25 +222,27 @@ def attach_refresh_usage_to_projections(
     dry_run: bool,
     usage_codex_session: Path | None,
     usage_measurement: Mapping[str, object] | None,
-    book_codex_session_usage_fn: BookCodexSessionUsageFn = book_codex_session_usage,
-    ingest_usage_into_run_record_fn: IngestUsageIntoRunRecordFn = ingest_usage_into_run_record,
+    book_codex_session_usage_fn: BookCodexSessionUsageFn | None = None,
+    ingest_usage_into_run_record_fn: IngestUsageIntoRunRecordFn | None = None,
 ) -> None:
     """Book Codex session or inline usage into the refresh record and payload."""
     if usage_codex_session is not None:
         if not dry_run:
             runs_dir.mkdir(parents=True, exist_ok=True)
             usage_booking_guard.enter_context(
-                exclusive_file_lock(
-                    usage_booking_lock_target(runs_dir),
+                _resolve("exclusive_file_lock")(
+                    _resolve("usage_booking_lock_target")(runs_dir),
                     agent_id=normalized_agent_id or None,
                     operation="refresh-state-usage-booking",
                 )
             )
-        book_codex_session_usage_fn(
+        book_fn = book_codex_session_usage_fn or _resolve("book_codex_session_usage")
+        book_fn(
             record, usage_codex_session, index_path, index_record=index_record
         )
     elif usage_measurement is not None:
-        ingest_usage_into_run_record_fn(
+        ingest_fn = ingest_usage_into_run_record_fn or _resolve("ingest_usage_into_run_record")
+        ingest_fn(
             record, dict(usage_measurement), index_record=index_record
         )
     record_usage = record.get("usage")
@@ -228,7 +265,7 @@ def commit_checkpoint_supplement_run(
     source_admission: Mapping[str, object] | None,
 ) -> None:
     """Commit a missing-checkpoint supplement run and reconcile projection fields."""
-    saved = commit_checkpoint_run(
+    saved = _resolve("commit_checkpoint_run")(
         runtime_root=runtime_root,
         registry_path=registry_path,
         state_file=state_file,
@@ -277,7 +314,7 @@ def build_refresh_dry_run_packet(
         )
     if shared_runtime_root:
         patch_parts.append("project compact refresh to registered shared runtime")
-    packet = build_local_state_write_correctness_dry_run_packet(
+    packet = _resolve("build_local_state_write_correctness_dry_run_packet")(
         goal_id=goal_id,
         writer_id=writer_id,
         write_class="refresh_state",
@@ -338,7 +375,7 @@ def sync_refresh_global_and_shared_projection(
         }
         return
     if sync_global:
-        global_sync = sync_project_registry_to_global(
+        global_sync = _resolve("sync_project_registry_to_global")(
             registry_path=registry_path,
             runtime_root_override=str(global_sync_runtime_root or runtime_root),
             goal_id=goal_id,
@@ -346,12 +383,12 @@ def sync_refresh_global_and_shared_projection(
         )
         payload["global_sync"] = global_sync
         if shared_runtime_root and global_sync.get("ok"):
-            projection_record, projection_index = build_shared_runtime_projection(
+            projection_record, projection_index = _resolve("build_shared_runtime_projection")(
                 record=record,
             )
             try:
                 payload["shared_runtime_projection"] = (
-                    write_shared_runtime_projection(
+                    _resolve("write_shared_runtime_projection")(
                         shared_runtime_root=shared_runtime_root,
                         goal_id=goal_id,
                         record=projection_record,

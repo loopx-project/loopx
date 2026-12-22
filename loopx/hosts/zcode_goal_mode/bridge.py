@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -11,16 +12,43 @@ import subprocess
 import sys
 from typing import Any
 
-from ...agent_registry import agent_profile_for_goal, load_goal_from_registry, registered_agent_ids_for_goal, require_registered_agent_id
-from ...control_plane.coordination.local_authority import local_authority_is_promoted
-from ...control_plane.goals.acceptance import inspect_goal_acceptance
-from ...control_plane.goals.activation import goal_is_stopped
-from ...control_plane.goals.goal_ref_validation import exact_goal_ref, require_goal_id
-from ...control_plane.runtime.goal_project_route import resolve_goal_project_route
-from ...control_plane.runtime.node_probe import node_typescript_flags
-from ...control_plane.projects.registry_codec import load_registry
-from ...host_loop_activation import normalize_agent_type
-from ...registry import registry_goals
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "agent_profile_for_goal": ("loopx.agent_registry", "agent_profile_for_goal"),
+    "load_goal_from_registry": ("loopx.agent_registry", "load_goal_from_registry"),
+    "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
+    "require_registered_agent_id": ("loopx.agent_registry", "require_registered_agent_id"),
+    "local_authority_is_promoted": (
+        "loopx.control_plane.coordination.local_authority",
+        "local_authority_is_promoted",
+    ),
+    "inspect_goal_acceptance": ("loopx.control_plane.goals.acceptance", "inspect_goal_acceptance"),
+    "goal_is_stopped": ("loopx.control_plane.goals.activation", "goal_is_stopped"),
+    "exact_goal_ref": ("loopx.control_plane.goals.goal_ref_validation", "exact_goal_ref"),
+    "require_goal_id": ("loopx.control_plane.goals.goal_ref_validation", "require_goal_id"),
+    "resolve_goal_project_route": ("loopx.control_plane.runtime.goal_project_route", "resolve_goal_project_route"),
+    "node_typescript_flags": ("loopx.control_plane.runtime.node_probe", "node_typescript_flags"),
+    "load_registry": ("loopx.control_plane.projects.registry_codec", "load_registry"),
+    "normalize_agent_type": ("loopx.host_loop_activation", "normalize_agent_type"),
+    "registry_goals": ("loopx.registry", "registry_goals"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 # The bundled provider contract is the single action vocabulary for Python and TS.
 ZCODE_GOAL_ACTIONS: tuple[str, ...] = tuple(
@@ -45,15 +73,16 @@ def _zcode_host_compatible(profile: dict[str, Any] | None) -> bool:
     if not isinstance(declared_host, str):
         return False
     try:
-        return normalize_agent_type(declared_host) == "zcode"
+        return _resolve("normalize_agent_type")(declared_host) == "zcode"
     except ValueError:
         return False
 
 
 def zcode_goal_eligible_agent_ids(goal: dict[str, Any]) -> list[str]:
     """Project registered actors compatible with this host, without probing it."""
-    return [agent_id for agent_id in registered_agent_ids_for_goal(goal)
-            if _zcode_host_compatible(agent_profile_for_goal(goal, agent_id))]
+    profile_for = _resolve("agent_profile_for_goal")
+    return [agent_id for agent_id in _resolve("registered_agent_ids_for_goal")(goal)
+            if _zcode_host_compatible(profile_for(goal, agent_id))]
 
 
 def validate_zcode_binding(
@@ -62,17 +91,17 @@ def validate_zcode_binding(
     require_active: bool = True, goal_creation_operation_id: object = _UNSET,
 ) -> dict[str, Any]:
     """Read existing authority only; never create an instance or register an agent."""
-    require_goal_id(goal_id)
-    _, canonical_project, route = resolve_goal_project_route(
+    _resolve("require_goal_id")(goal_id)
+    _, canonical_project, route = _resolve("resolve_goal_project_route")(
         registry_path=registry_path, goal_id=goal_id, project_override=project,
     )
     source_registry = Path(route["source_registry"]).resolve()
-    registry = load_registry(source_registry)
-    matches = [item for item in registry_goals(registry) if item.get("id") == goal_id]
+    registry = _resolve("load_registry")(source_registry)
+    matches = [item for item in _resolve("registry_goals")(registry) if item.get("id") == goal_id]
     if len(matches) != 1:
         raise ZCodeGoalBridgeError("Goal must be registered exactly once.", code="zcode_goal_authority_changed", status=409)
     goal = matches[0]
-    if require_active and (goal_is_stopped(goal) or goal.get("status", "active") != "active"):
+    if require_active and (_resolve("goal_is_stopped")(goal) or goal.get("status", "active") != "active"):
         raise ZCodeGoalBridgeError("The LoopX Goal is no longer active.", code="zcode_goal_authority_changed", status=409)
     # Generic Goal routing already rejects lifecycle-only source-session registries.
     # Existing exact identities remain exact; first-party legacy aliases stay compatible.
@@ -80,7 +109,7 @@ def validate_zcode_binding(
     if instance_id is not None:
         if not isinstance(instance_id, str):
             raise ZCodeGoalBridgeError("Goal instance identifier is invalid.")
-        current_ref = exact_goal_ref(goal_id, instance_id)
+        current_ref = _resolve("exact_goal_ref")(goal_id, instance_id)
         identity_scope = "exact_goal_instance"
     else:
         current_ref = {"goal_id": goal_id}
@@ -92,10 +121,10 @@ def validate_zcode_binding(
         raise ZCodeGoalBridgeError("Goal creation witness is invalid.")
     if goal_creation_operation_id is not _UNSET and goal_creation_operation_id != creation_id:
         raise ZCodeGoalBridgeError("Goal creation witness changed; inspect the current Goal before binding again.", code="zcode_goal_authority_changed", status=409)
-    normalized_agent = require_registered_agent_id(
+    normalized_agent = _resolve("require_registered_agent_id")(
         registry_path=source_registry, goal_id=goal_id, agent_id=agent_id, field="agent_id",
     )
-    profile = agent_profile_for_goal(goal, normalized_agent)
+    profile = _resolve("agent_profile_for_goal")(goal, normalized_agent)
     if not _zcode_host_compatible(profile):
         raise ZCodeGoalBridgeError("The registered Agent explicitly declares a different host.")
     if not canonical_project.is_dir():
@@ -178,7 +207,7 @@ def _goal_basis(binding: dict[str, Any]) -> dict[str, Any]:
     a stale basis is never presented as current.
     """
     registry_path = Path(binding["registry"])
-    goal = load_goal_from_registry(registry_path, binding["goal_id"])
+    goal = _resolve("load_goal_from_registry")(registry_path, binding["goal_id"])
     if goal is None:
         raise ZCodeGoalBridgeError("Goal must be registered exactly once.", code="zcode_goal_authority_changed", status=409)
     sources: list[dict[str, Any]] = []
@@ -192,9 +221,9 @@ def _goal_basis(binding: dict[str, Any]) -> dict[str, Any]:
         sources.append({"id": source_id, "revision": revision if isinstance(revision, (int, str)) and not isinstance(revision, bool) else None})
     sources.sort(key=lambda row: row["id"])
     acceptance: dict[str, Any] | None = None
-    if local_authority_is_promoted(runtime_root=Path(binding["runtime_root"]), goal_id=binding["goal_id"]):
+    if _resolve("local_authority_is_promoted")(runtime_root=Path(binding["runtime_root"]), goal_id=binding["goal_id"]):
         try:
-            observed = inspect_goal_acceptance(registry_path=registry_path, goal_id=binding["goal_id"], runtime_root=binding["runtime_root"])
+            observed = _resolve("inspect_goal_acceptance")(registry_path=registry_path, goal_id=binding["goal_id"], runtime_root=binding["runtime_root"])
         except (ValueError, TypeError, OSError, RuntimeError) as exc:
             raise ZCodeGoalBridgeError(
                 "Current Goal acceptance basis is unavailable. Read status and repair the Goal authority before starting or resuming ZCode.",
@@ -241,11 +270,11 @@ def zcode_goal_operation(
             raise ZCodeGoalBridgeError("expected_binding requires an exact supported Goal reference shape.")
         if not isinstance(expected_ref.get("goal_id"), str):
             raise ZCodeGoalBridgeError("Expected Goal id must be a string.")
-        require_goal_id(expected_ref["goal_id"])
+        _resolve("require_goal_id")(expected_ref["goal_id"])
         if "goal_instance_id" in expected_ref:
             if not isinstance(expected_ref["goal_instance_id"], str):
                 raise ZCodeGoalBridgeError("Expected Goal instance must be a string.")
-            exact_goal_ref(expected_ref["goal_id"], expected_ref["goal_instance_id"])
+            _resolve("exact_goal_ref")(expected_ref["goal_id"], expected_ref["goal_instance_id"])
         expected_creation = expected_binding["goal_creation_operation_id"]
         if expected_creation is not None and (not isinstance(expected_creation, str) or not expected_creation or len(expected_creation) > 256):
             raise ZCodeGoalBridgeError("Expected creation witness must be a bounded string or null.")
@@ -276,7 +305,7 @@ def zcode_goal_operation(
     if action in {"bind", "start", "resume"}:
         request["goal_basis"] = _goal_basis(binding)
     payload = _run_json(
-        [node, "--experimental-strip-types", *node_typescript_flags(), str(Path(__file__).with_name("cli.ts"))],
+        [node, "--experimental-strip-types", *_resolve("node_typescript_flags")(), str(Path(__file__).with_name("cli.ts"))],
         project=binding["project"],
         request=request,
     )
