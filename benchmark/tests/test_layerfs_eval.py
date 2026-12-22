@@ -208,6 +208,59 @@ def test_incomplete_cost_and_over_budget_emit_explicit_warnings() -> None:
     assert any("exceeded declared aggregate budget" in w for w in report.warnings)
 
 
+def test_missing_cost_telemetry_reports_unknown_instead_of_depressing_mean() -> None:
+    def pair(timeout_costs: SpendCostBreakdown, label: str) -> tuple[dict, str]:
+        records = [
+            AttemptRecord(
+                task_id="t1",
+                seed=0,
+                policy=ControlPolicy.NATIVE,
+                substrate=WorkspaceSubstrate.WORKTREE,
+                accepted_repair=True,
+                status="accepted",
+                branch_count=1,
+                budget_limit_usd=5.0,
+                costs=SpendCostBreakdown(billed_model_cost_usd=2.0, cost_complete=True),
+            ),
+            AttemptRecord(
+                task_id="t1",
+                seed=1,
+                policy=ControlPolicy.NATIVE,
+                substrate=WorkspaceSubstrate.WORKTREE,
+                accepted_repair=False,
+                status="timeout",
+                branch_count=1,
+                budget_limit_usd=5.0,
+                costs=timeout_costs,
+            ),
+        ]
+        rep = evaluate_matrix(records, study_label=label, budget_limit_usd=5.0, bootstrap_samples=100)
+        return rep.cells["native:worktree"], render_markdown_report(rep)
+
+    # Case 1: missing timeout bill -> unknown full-sample mean, known mean=2.0 (1/2)
+    cell_miss, md_miss = pair(SpendCostBreakdown(cost_complete=False), "missing-bill")
+    assert cell_miss["attempts"] == 2
+    assert cell_miss["accepted_rate"] == pytest.approx(0.5)
+    assert cell_miss["cost_complete_count"] == 1
+    assert cell_miss["mean_billed_usd"] is None
+    assert cell_miss["known_mean_billed_usd"] == pytest.approx(2.0)
+    assert "unknown (1/2; known=2.000)" in md_miss
+
+    # Case 2: explicit zero bill marked complete -> mean 1.000 (2/2)
+    cell_zero, md_zero = pair(SpendCostBreakdown(billed_model_cost_usd=0.0, cost_complete=True), "explicit-zero")
+    assert cell_zero["attempts"] == 2
+    assert cell_zero["accepted_rate"] == pytest.approx(0.5)
+    assert cell_zero["cost_complete_count"] == 2
+    assert cell_zero["mean_billed_usd"] == pytest.approx(1.0)
+    assert "1.000" in md_zero
+
+    # Case 3: default constructor (explicit 0.0, complete=True) remains distinguishable from missing bill
+    cell_default, md_default = pair(SpendCostBreakdown(), "default-complete")
+    assert cell_default["cost_complete_count"] == 2
+    assert cell_default["mean_billed_usd"] == pytest.approx(1.0)
+    assert "1.000" in md_default
+
+
 def test_break_even_branches_calculation() -> None:
     assert estimate_break_even_branches(
         worktree_cold_setup_s=3.0,
