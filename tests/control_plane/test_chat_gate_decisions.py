@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from test_todo_decision_scope_lifecycle import (
     AGENT_ID, GOAL_ID, PUBLISH_SCOPE, _add_target_and_gate, _write_fixture,
 )
@@ -22,8 +22,13 @@ from loopx.todos import add_goal_todo, list_goal_todos
 RESUME_STATE = {"approve": "resumed", "reject": "decision_rejected", "cancel": "decision_cancelled"}
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "chat-gate-decisions-rt-"):
+        yield
+
+
 def _goal(tmp_path: Path, monkeypatch, provider: str, handoff_mode: str = "soft_claim"):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     _, state, registry = _write_fixture(tmp_path)
     config = json.loads(registry.read_text())
     config["common_runtime_root"] = str(tmp_path / "runtime")

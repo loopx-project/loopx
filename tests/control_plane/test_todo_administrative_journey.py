@@ -9,19 +9,22 @@ import sys
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime, promoted_create_fixture
+from canonical_authority_fixture import managed_module_sqlite_runtime, promoted_create_fixture
 from loopx.cli import main as cli_main
 from loopx.control_plane.collaboration.action_store import ChatActionStore
 from loopx.chat.actions import ChatActionService
-from loopx.control_plane import effect_runtime
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.todos.mutation_api import add_goal_todo
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-admin-journey-rt-"):
+        yield
+
+
 @pytest.fixture(params=["file", "sqlite"])
-def journey(tmp_path, monkeypatch, request):
-    if request.param == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
+def journey(tmp_path, request):
     registry, runtime, state = promoted_create_fixture(
         tmp_path, provider=request.param, handoff_mode="hard_lease", registered_agents=["agent-a", "agent-b"])
     task = add_goal_todo(registry_path=registry, goal_id="goal-a", role="agent",
@@ -51,14 +54,7 @@ def journey(tmp_path, monkeypatch, request):
         assert (code == 0) is ok, (payload, stderr_buf.getvalue())
         return payload
 
-    try:
-        yield cli, todo_id, registry, runtime
-    finally:
-        if request.param == "sqlite":
-            scoped_dir = effect_runtime._runtime_dir()
-            if any(scoped_dir.glob("runtime-*.json")):
-                effect_runtime.restart_effect_runtime(wait_for_exit=True)
-            effect_runtime.close_stale_cleanup_sweeps(runtime_dir=scoped_dir)
+    yield cli, todo_id, registry, runtime
 
 
 def test_cli_copy_pause_resume_defer_without_lease_bookkeeping(journey):

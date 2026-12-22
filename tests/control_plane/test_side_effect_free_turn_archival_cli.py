@@ -6,7 +6,10 @@ import json
 
 import pytest
 
-from canonical_authority_fixture import initialize_canonical_source_fixture, isolate_sqlite_runtime
+from canonical_authority_fixture import (
+    initialize_canonical_source_fixture,
+    managed_module_sqlite_runtime,
+)
 from codex_checkpoint_fixture import read_cli_policy_payload
 from loopx.control_plane.runtime import time as runtime_time
 from loopx.entrypoint import main as cli_main
@@ -32,6 +35,12 @@ def _freeze_clock(monkeypatch, instant: datetime) -> None:
     monkeypatch.setattr(runtime_time, "datetime", FrozenDatetime)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "side-effect-free-arch-rt-"):
+        yield
+
+
 def _setup_cli_fixture(
     tmp_path,
     monkeypatch,
@@ -41,7 +50,6 @@ def _setup_cli_fixture(
     compute_slots: int | None = None,
     replan_after_effective_turns: int | None = None,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = write_legacy_fixture(tmp_path)
     config = json.loads(registry.read_text(encoding="utf-8"))
     goal = config["goals"][0]
