@@ -1,0 +1,297 @@
+"""Unit and negative-case tests for unified 4-factor ABBA preflight gate."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import pytest
+
+from benchmark.runtime.abba_preflight import (
+    FORMAL_SLOT_ACTIVE_SECONDS_MIN,
+    SCHEMA_VERSION,
+    evaluate_abba_preflight,
+    render_preflight_markdown,
+    select_best_local_pro_slot,
+)
+
+
+def _pro_pool(
+    *,
+    a_used: int = 97,
+    b_used: int = 1,
+    c_used: int | None = 20,
+    d_used: int = 100,
+) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = [
+        {
+            "slot": "a",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": a_used < 100,
+                    "limit_reached": a_used >= 100,
+                    "primary_window": {"used_percent": a_used, "reset_at": 1798344524},
+                },
+            },
+        },
+        {
+            "slot": "b",
+            "status": "ok",
+            "usage": {
+                "plan_type": "free",
+                "rate_limit": {
+                    "allowed": True,
+                    "limit_reached": False,
+                    "primary_window": {"used_percent": b_used, "reset_at": 1799489955},
+                },
+            },
+        },
+        {
+            "slot": "d",
+            "status": "ok",
+            "usage": {
+                "plan_type": "pro",
+                "rate_limit": {
+                    "allowed": d_used < 100,
+                    "limit_reached": d_used >= 100,
+                    "primary_window": {"used_percent": d_used, "reset_at": 1798358079},
+                },
+            },
+        },
+    ]
+    if c_used is None:
+        rows.append({"slot": "c", "status": "unavailable"})
+    else:
+        rows.append(
+            {
+                "slot": "c",
+                "status": "ok",
+                "usage": {
+                    "plan_type": "pro",
+                    "rate_limit": {
+                        "allowed": c_used < 100,
+                        "limit_reached": c_used >= 100,
+                        "primary_window": {"used_percent": c_used, "reset_at": 1798360000},
+                    },
+                },
+            }
+        )
+    return rows
+
+
+def _base_request(
+    *,
+    factor_name: str = "auto_fold",
+    mode: str = "formal_8h",
+    pool: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    ckpt_sha = "a" * 64
+    tool_sha = "b" * 64
+    base_cfg = {
+        "auto_fold": False,
+        "stride": 1,
+        "session_retrieval": False,
+        "turn_memory": False,
+    }
+    treat_cfg = dict(base_cfg)
+    treat_cfg[factor_name] = 4 if factor_name == "stride" else True
+
+    factor_params_by_name: dict[str, dict[str, Any]] = {
+        "auto_fold": {
+            "fold_watermark_tokens": 100_000,
+            "resume_context_tokens": 124_000,
+            "resume_tool_schema_sha256": tool_sha,
+        },
+        "stride": {
+            "base_stride_turns": 1,
+            "treatment_stride_turns": 4,
+            "max_stride_turns": 16,
+        },
+        "session_retrieval": {
+            "max_hit_chars": 240,
+            "max_search_total_chars": 2400,
+            "max_slice_chars": 4000,
+        },
+        "turn_memory": {
+            "clone_private_memory_isolated": True,
+            "baseline_memory_scope": "clone-a-memory",
+            "treatment_memory_scope": "clone-b-memory",
+        },
+    }
+
+    return {
+        "campaign_id": f"pilot-{factor_name}",
+        "factor_name": factor_name,
+        "mode": mode,
+        "checkpoint": {
+            "checkpoint_sha256": ckpt_sha,
+            "entity_archive_verified": True,
+            "double_restore_score_match": True,
+            "paired_eligible": True,
+            "frozen_judge_digest": "c" * 64,
+            "tool_schema_sha256": tool_sha,
+            "visible_history_sha256": "d" * 64,
+            "event_count": 49,
+        },
+        "baseline_arm": {
+            "checkpoint_sha256": ckpt_sha,
+            "model": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+            "budget_policy": "active_8h_per_slot",
+            "factor_config": base_cfg,
+        },
+        "treatment_arm": {
+            "checkpoint_sha256": ckpt_sha,
+            "model": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+            "budget_policy": "active_8h_per_slot",
+            "factor_config": treat_cfg,
+        },
+        "factor_params": factor_params_by_name[factor_name],
+        "budget": {
+            "slot_active_compute_seconds": FORMAL_SLOT_ACTIVE_SECONDS_MIN,
+            "excludes_non_active_time": True,
+        },
+        "compute": {
+            "compute_origin": "local_fixed_subscription",
+            "desktop_unchanged": True,
+        },
+        "pool_observations": pool if pool is not None else _pro_pool(c_used=20),
+    }
+
+
+@pytest.mark.parametrize("factor", ["auto_fold", "stride", "session_retrieval", "turn_memory"])
+def test_all_four_canonical_factors_pass_preflight_and_select_best_pro_slot(factor: str) -> None:
+    req = _base_request(factor_name=factor, pool=_pro_pool(a_used=60, b_used=1, c_used=20, d_used=100))
+    receipt = evaluate_abba_preflight(req)
+    assert receipt["schema_version"] == SCHEMA_VERSION
+    assert receipt["preflight_passed"] is True
+    assert receipt["formal_claim_eligible"] is True
+    assert receipt["execution_authority_granted"] is False
+    assert receipt["launches_runs"] is False
+    # Must select slot c (80% remaining pro), NOT slot b (99% free) and NOT slot a (40% pro).
+    assert receipt["selected_pro_slot"] == "c"
+    assert receipt["gates"]["local_subscription_pool"]["billing_usd"] == "unknown"
+    assert receipt["gates"]["local_subscription_pool"]["remaining_tokens"] is None
+
+
+def test_pool_selector_blocks_when_all_pro_slots_tight_and_never_falls_back_to_free_tier() -> None:
+    # Mirrors real observed state: slot a=97% pro, slot b=1% free, slot c=unavailable, slot d=100% pro.
+    tight_pool = _pro_pool(a_used=97, b_used=1, c_used=None, d_used=100)
+    sel = select_best_local_pro_slot(tight_pool, min_remaining_pct=40.0)
+    assert sel["selected_slot"] is None
+    assert sel["best_observed_pro_slot"] == "a"
+    assert sel["best_observed_pro_remaining_pct"] == pytest.approx(3.0)
+    assert sel["headroom_sufficient"] is False
+    assert sel["earliest_pro_reset_at"] == 1798344524
+
+    receipt = evaluate_abba_preflight(_base_request(factor_name="auto_fold", pool=tight_pool))
+    assert receipt["preflight_passed"] is False
+    assert receipt["selected_pro_slot"] is None
+    assert any("insufficient_pro_quota_headroom" in b for b in receipt["blockers"])
+
+
+def test_auto_fold_blocks_below_watermark_and_tool_schema_pruning_drift() -> None:
+    req = _base_request(factor_name="auto_fold")
+    req["factor_params"]["resume_context_tokens"] = 82_000  # below 100k watermark
+    req["factor_params"]["resume_tool_schema_sha256"] = "f" * 64  # drifted tool schema
+    receipt = evaluate_abba_preflight(req)
+    assert receipt["preflight_passed"] is False
+    assert any("auto_fold_below_watermark" in b for b in receipt["blockers"])
+    assert "tool_schema_drift_detected_before_auto_fold" in receipt["blockers"]
+
+
+def test_factor_specific_negative_gates_for_stride_retrieval_and_turn_memory() -> None:
+    # Stride identical to baseline
+    s_req = _base_request(factor_name="stride")
+    s_req["factor_params"]["treatment_stride_turns"] = 1
+    s_rec = evaluate_abba_preflight(s_req)
+    assert "stride_treatment_identical_to_baseline" in s_rec["blockers"]
+
+    # Session retrieval exceeding M4 cap
+    r_req = _base_request(factor_name="session_retrieval")
+    r_req["factor_params"]["max_search_total_chars"] = 5000
+    r_rec = evaluate_abba_preflight(r_req)
+    assert any("retrieval_search_cap_exceeds_m4" in b for b in r_rec["blockers"])
+
+    # Turn memory shared scope collision across arms
+    m_req = _base_request(factor_name="turn_memory")
+    m_req["factor_params"]["treatment_memory_scope"] = "clone-a-memory"
+    m_rec = evaluate_abba_preflight(m_req)
+    assert "turn_memory_cross_arm_scope_collision" in m_rec["blockers"]
+
+
+def test_blocks_saturated_checkpoint_sub_8h_formal_budget_external_api_and_multi_factor() -> None:
+    req = _base_request(factor_name="auto_fold")
+    req["checkpoint"]["paired_eligible"] = False
+    req["checkpoint"]["paired_ineligible_reason"] = "score_already_saturated"
+    req["treatment_arm"]["factor_config"]["stride"] = 4  # second factor mutated!
+    req["budget"]["slot_active_compute_seconds"] = 7200.0
+    req["compute"]["compute_origin"] = "external_pay_per_token_api"
+    req["compute"]["desktop_unchanged"] = False
+
+    receipt = evaluate_abba_preflight(req)
+    assert receipt["preflight_passed"] is False
+    assert "checkpoint_not_paired_eligible:score_already_saturated" in receipt["blockers"]
+    assert any("single_factor_violation" in b for b in receipt["blockers"])
+    assert any("formal_slot_active_below_8h_floor" in b for b in receipt["blockers"])
+    assert "forbidden_compute_origin:external_pay_per_token_api" in receipt["blockers"]
+    assert "desktop_unchanged_not_true" in receipt["blockers"]
+
+
+def test_cli_check_exit_codes_and_markdown_rendering(tmp_path: Path) -> None:
+    pass_req = _base_request(factor_name="session_retrieval")
+    pass_path = tmp_path / "pass.json"
+    out_path = tmp_path / "receipt.json"
+    pass_path.write_text(json.dumps(pass_req), encoding="utf-8")
+
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_preflight",
+            "check",
+            "--input",
+            str(pass_path),
+            "--format",
+            "markdown",
+            "--output-json",
+            str(out_path),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_ok.returncode == 0
+    assert "ABBA Preflight Receipt" in proc_ok.stdout
+    emitted = json.loads(out_path.read_text(encoding="utf-8"))
+    assert emitted["preflight_passed"] is True
+    assert "execution_authority_granted=False" in render_preflight_markdown(emitted)
+
+    # Tight pool must exit non-zero (fail-closed)
+    fail_req = _base_request(factor_name="auto_fold", pool=_pro_pool(a_used=97, c_used=None, d_used=100))
+    fail_path = tmp_path / "fail.json"
+    fail_path.write_text(json.dumps(fail_req), encoding="utf-8")
+    proc_fail = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_preflight",
+            "check",
+            "--input",
+            str(fail_path),
+            "--format",
+            "json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_fail.returncode == 1
+    fail_out = json.loads(proc_fail.stdout)
+    assert fail_out["preflight_passed"] is False
