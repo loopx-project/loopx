@@ -64,6 +64,73 @@ def test_conformance_a1_to_a4_pass_on_local_worktree_provider(tmp_path: Path) ->
     assert all(r.passed for r in results), results
 
 
+def test_a4_rejects_unchanged_baseline_and_empty_patch(tmp_path: Path) -> None:
+    class UnchangedBaselineProvider(InMemorySnapshotProvider):
+        def export_patch(self, base, head):  # type: ignore[override]
+            return {"src/ledger.py": FileEntry(content=b"def account(raw):\n    return 0\n", mode=0o644)}
+
+    class EmptyPatchProvider(InMemorySnapshotProvider):
+        def export_patch(self, base, head):  # type: ignore[override]
+            return {}
+
+    unchanged = {r.claim_id: r for r in run_conformance_suite(UnchangedBaselineProvider())}["A4"]
+    assert unchanged.passed is False
+    assert unchanged.evidence["oracle_passed"] == "0/6"
+
+    empty = {r.claim_id: r for r in run_conformance_suite(EmptyPatchProvider())}["A4"]
+    assert empty.passed is False
+    assert empty.evidence["oracle_passed"] == "0/6"
+
+    fixed = {r.claim_id: r for r in run_conformance_suite(LocalWorktreeProvider(tmp_path / "wt-ok"))}["A4"]
+    assert fixed.passed is True
+    assert fixed.evidence["oracle_passed"] == "6/6"
+
+
+def test_dod_rejects_duplicate_keys_regardless_of_order_and_reports_missing_cells() -> None:
+    def make_rec(seed: int, pol: ControlPolicy, sub: WorkspaceSubstrate, ok: bool, status: str) -> AttemptRecord:
+        return AttemptRecord(
+            task_id="t1",
+            seed=seed,
+            policy=pol,
+            substrate=sub,
+            accepted_repair=ok,
+            status=status,
+            branch_count=2,
+            budget_limit_usd=2.0,
+            costs=SpendCostBreakdown(billed_model_cost_usd=1.0, cost_complete=True),
+        )
+
+    base: list[AttemptRecord] = []
+    for s in range(6):
+        base.extend(
+            [
+                make_rec(s, ControlPolicy.GOVERNED, WorkspaceSubstrate.LAYERFS, True, "accepted"),
+                make_rec(s, ControlPolicy.GOVERNED, WorkspaceSubstrate.WORKTREE, False, "rejected"),
+                make_rec(s, ControlPolicy.NATIVE, WorkspaceSubstrate.LAYERFS, False, "rejected"),
+                make_rec(s, ControlPolicy.NATIVE, WorkspaceSubstrate.WORKTREE, False, "rejected"),
+            ]
+        )
+    dups = [
+        make_rec(s, ControlPolicy.GOVERNED, WorkspaceSubstrate.LAYERFS, False, "setup_failed")
+        for s in range(6)
+    ]
+
+    with pytest.raises(ValueError, match="duplicate attempt record"):
+        compute_paired_dod(base + dups)
+    with pytest.raises(ValueError, match="duplicate attempt record"):
+        compute_paired_dod(dups + base)
+
+    # Removing one cell from seed 0 leaves 5 complete pairs and explicitly reports the missing arm.
+    missing_one = [
+        r for r in base if not (r.seed == 0 and r.policy is ControlPolicy.GOVERNED and r.substrate is WorkspaceSubstrate.LAYERFS)
+    ]
+    res = compute_paired_dod(missing_one, bootstrap_samples=400, seed=1)
+    assert res.paired_count == 5
+    assert res.incomplete_pair_count == 1
+    assert res.missing_cells == ("t1#0:governed:layerfs",)
+    assert res.failed_pair_cell_count == 15
+
+
 def test_workspace_discard_does_not_gc_committed_history() -> None:
     provider = InMemorySnapshotProvider()
     base = provider.init_base({"a.txt": FileEntry(content=b"hello" * 100)})

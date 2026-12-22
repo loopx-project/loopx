@@ -73,6 +73,9 @@ class DifferenceInDifferencesResult:
     ci_95_low: float | None
     ci_95_high: float | None
     conclusion: str  # "joint_positive" | "joint_negative" | "inconclusive" | "insufficient_pairs"
+    incomplete_pair_count: int = 0
+    missing_cells: tuple[str, ...] = ()
+    failed_pair_cell_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +85,9 @@ class DifferenceInDifferencesResult:
             "ci_95_low": None if self.ci_95_low is None else round(self.ci_95_low, 4),
             "ci_95_high": None if self.ci_95_high is None else round(self.ci_95_high, 4),
             "conclusion": self.conclusion,
+            "incomplete_pair_count": self.incomplete_pair_count,
+            "missing_cells": list(self.missing_cells),
+            "failed_pair_cell_count": self.failed_pair_cell_count,
         }
 
 
@@ -120,23 +126,44 @@ def compute_paired_dod(
     bootstrap_samples: int = 1000,
     seed: int = 42,
 ) -> DifferenceInDifferencesResult:
-    """Compute paired DoD: (G-F - G-W) - (N-F - N-W) on accepted_repair outcome."""
+    """Compute paired DoD: (G-F - G-W) - (N-F - N-W) on accepted_repair outcome.
+
+    Rejects duplicate ``(task_id, seed, cell_key)`` keys deterministically so input
+    ordering can never alter the attribution conclusion, and reports missing arms
+    plus non-accepted/failed attempt denominators explicitly.
+    """
+    required_cells = (
+        "governed:layerfs",
+        "governed:worktree",
+        "native:layerfs",
+        "native:worktree",
+    )
     index: dict[tuple[str, int, str], float] = {}
+    status_by_key: dict[tuple[str, int, str], str] = {}
     for r in records:
-        index[(r.task_id, r.seed, _cell_key(r.policy, r.substrate))] = 1.0 if r.accepted_repair else 0.0
+        key = (r.task_id, r.seed, _cell_key(r.policy, r.substrate))
+        if key in index:
+            raise ValueError(f"duplicate attempt record for paired key {key!r}")
+        index[key] = 1.0 if r.accepted_repair else 0.0
+        status_by_key[key] = r.status
 
     pair_keys = sorted({(r.task_id, r.seed) for r in records})
     diffs: list[float] = []
+    incomplete_pair_count = 0
+    missing_cells: list[str] = []
+    failed_pair_cell_count = 0
     for task_id, s in pair_keys:
-        needed = (
-            (task_id, s, "governed:layerfs"),
-            (task_id, s, "governed:worktree"),
-            (task_id, s, "native:layerfs"),
-            (task_id, s, "native:worktree"),
+        needed = tuple((task_id, s, cell) for cell in required_cells)
+        missing = [f"{task_id}#{s}:{cell}" for task, sd, cell in needed if (task, sd, cell) not in index]
+        if missing:
+            incomplete_pair_count += 1
+            missing_cells.extend(missing)
+            continue
+        gf, gw, nf, nw = (index[k] for k in needed)
+        failed_pair_cell_count += sum(
+            1 for k in needed if status_by_key[k] != "accepted"
         )
-        if all(k in index for k in needed):
-            gf, gw, nf, nw = (index[k] for k in needed)
-            diffs.append((gf - gw) - (nf - nw))
+        diffs.append((gf - gw) - (nf - nw))
 
     if not diffs:
         return DifferenceInDifferencesResult(
@@ -146,6 +173,9 @@ def compute_paired_dod(
             ci_95_low=None,
             ci_95_high=None,
             conclusion="insufficient_pairs",
+            incomplete_pair_count=incomplete_pair_count,
+            missing_cells=tuple(missing_cells),
+            failed_pair_cell_count=failed_pair_cell_count,
         )
 
     mean_est = sum(diffs) / len(diffs)
@@ -170,6 +200,9 @@ def compute_paired_dod(
         ci_95_low=lo,
         ci_95_high=hi,
         conclusion=conclusion,
+        incomplete_pair_count=incomplete_pair_count,
+        missing_cells=tuple(missing_cells),
+        failed_pair_cell_count=failed_pair_cell_count,
     )
 
 
