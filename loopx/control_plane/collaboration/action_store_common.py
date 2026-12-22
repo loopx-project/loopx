@@ -266,8 +266,8 @@ def parse_utc_timestamp(value: object, *, error: str) -> datetime:
 
 
 def current_utc_now() -> str:
-    """Read `_utc_now` through `loopx.chat_action_store` so monkeypatches apply."""
-    from ... import chat_action_store as facade
+    """Read `_utc_now` through `loopx.control_plane.collaboration.action_store` so monkeypatches apply."""
+    from . import action_store as facade
 
     return facade._utc_now()
 
@@ -279,8 +279,8 @@ def store_lock(
     operation: str,
     agent_id: str | None = "loopx-chat",
 ) -> Iterator[Path]:
-    """Acquire `exclusive_file_lock` through `loopx.chat_action_store`."""
-    from ... import chat_action_store as facade
+    """Acquire `exclusive_file_lock` through `loopx.control_plane.collaboration.action_store`."""
+    from . import action_store as facade
 
     if agent_id is None:
         with facade.exclusive_file_lock(path, operation=operation) as locked:
@@ -496,7 +496,7 @@ def replay_or_reuse_preview(
 
 
 def list_proposals(
-    store: ActionStoreBackend,
+    payload: JsonDict,
     *,
     goal_id: str | None = None,
     context_kind: str | None = None,
@@ -510,7 +510,7 @@ def list_proposals(
     if status and status not in PROPOSAL_STATES:
         raise ValueError("status must be a supported typed action state")
     proposals: list[JsonDict] = []
-    for raw in store_proposals(store._read()).values():
+    for raw in store_proposals(payload).values():
         if not is_str_dict(raw) or raw.get("status") not in PROPOSAL_STATES:
             continue
         raw_context = raw.get("context")

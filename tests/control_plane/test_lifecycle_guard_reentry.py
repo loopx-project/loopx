@@ -366,3 +366,63 @@ def test_successor_replan_turn_rejects_turn_scoped_completion_and_recovers_histo
     )
     assert denied["ok"] is False
     assert "matching writeback and quota spend receipts" in str(denied.get("error") or "")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_due_deferred_supersede_settles_original_turn_without_execution_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    original_id = "todo_due_terminal_replan"
+    successor_id = "todo_successor_future_monitor"
+    turn = "turn-due-terminal-replan"
+    todo = {
+        "schema_version": "todo_item_v0", "archive_state": "active",
+        "source_section": "Agent Todo", "role": "agent", "claimed_by": AGENT,
+        "last_actor_agent_id": AGENT, "done": False,
+    }
+    call, _, _ = _fixture(
+        tmp_path, monkeypatch, provider, handoff_mode="hard_lease",
+        initial_todos=[
+            {**todo, "todo_id": original_id, "index": 1, "status": "deferred",
+             "text": "Review the published changes once the dependency is released.",
+             "task_class": "advancement_task", "priority": "P1",
+             "resume_when": "resume_at:2000-01-01T00:00:00Z"},
+            {**todo, "todo_id": successor_id, "index": 2, "status": "open",
+             "text": "Observe the future review window.", "task_class": "continuous_monitor",
+             "action_kind": "monitor", "target_key": "future-review-window", "cadence": "1h",
+             "next_due_at": "2099-01-01T00:00:00Z", "expires_at": "2099-01-02T00:00:00Z"},
+        ],
+    )
+    admitted = _guard(call, turn)
+    assert admitted["effective_action"] == "successor_replan_required"
+    assert admitted["normal_delivery_allowed"] is False
+    identity = admitted["heartbeat_receipt"]["settlement_identity"]
+    assert identity["todo_id"] == original_id
+    binding = ("--goal-id", GOAL, "--agent-id", AGENT, "--todo-id", original_id,
+               "--turn-instance-id", turn)
+    retired = call("todo", "supersede", *binding, "--successor-todo-id", successor_id,
+                   "--reason", "The original changes are already closed.")
+    assert retired["superseded"] is True and retired["settlement_identity"] == identity
+    assert retired["task_lease_fence"]["lease_fence"] == "not_required"
+    replay = call("quota", "should-run", "--codex-app", *binding)
+    assert replay["effective_action"] == "unsettled_host_turn_recovery"
+    assert replay["heartbeat_receipt"]["settlement_identity"] == identity
+    spend = ("quota", "spend-slot", *binding, "--slots", "1", "--source", "heartbeat", "--execute")
+    refused = call(*spend, expected_code=1)
+    assert refused.get("appended") is not True
+    command = shlex.split(replay["interaction_contract"]["cli_channel"]["next_cli_actions"][0])
+    index = command.index("refresh-state")
+    closeout = tuple({"<validated_progress>": "retire_finished_review_batch",
+                      "<scale>": "multi_surface",
+                      "<outcome>": "outcome_progress"}.get(arg, arg) for arg in command[index:])
+    result = call(*closeout, "--delivery-boundary", "semantic_closeout", "--vision-state", "active",
+                  "--vision-summary", "Review current open changes.",
+                  "--vision-acceptance", "Retired changes are tracked by the existing successor.",
+                  "--no-global-sync", "--suppress-external-sinks")
+    assert result["settlement_progress"]["state"] == "settled"
+    repeated = call(*spend)
+    assert repeated["appended"] is False
+    after = call("quota", "should-run", "--codex-app", *binding)
+    assert after["effective_action"] == "heartbeat_settled_skip"
+    assert after["heartbeat_receipt"]["settlement_identity"] == identity
+    assert call("todo", "list", "--goal-id", GOAL, "--todo-id", successor_id)["todo"]["status"] == "open"

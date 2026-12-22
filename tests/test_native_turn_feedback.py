@@ -1,5 +1,6 @@
 from copy import deepcopy
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,15 @@ from loopx.capabilities.native_chat.turn_feedback import (
     project_native_terminal_feedback,
     project_native_turn_feedback,
 )
-from loopx.chat_server import ChatRequestHandler
+from loopx.chat.server import ChatRequestHandler
+
+
+def test_confirmed_oversize_refusal_is_distinct_from_a_model_failure():
+    result = {"ok": False, "error_code": "input_too_large",
+              "effects": {"host_invoked": True, "state_written": False}}
+    assert incomplete_turn_feedback(result) == "请求超过执行器的输入上限，模型尚未启动。未写回任务状态。"
+    result.update(error_code="protocol_error", error="input_too_large")
+    assert "尚未启动" not in incomplete_turn_feedback(result)
 
 
 def test_failed_binding_with_unknown_effects_never_claims_saved_state():
@@ -184,64 +193,64 @@ def test_only_confirmed_same_turn_receipts_can_supersede_generated_feedback(vari
     assert (turn, rows, event) == before
 
 
-def test_session_snapshot_resolves_store_load_turn_lazily(tmp_path: Path):
+@pytest.mark.parametrize(("host", "disconnect"), [
+    ("127.0.0.1", False), ("0.0.0.0", False), ("127.0.0.1", True),
+])
+def test_session_snapshot_resolves_store_load_turn_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, host: str, disconnect: bool,
+) -> None:
+    session = {"session_id": "s1", "session_mode": "managed_runtime",
+               "agent_id": "codex", "adapter_kind": "codex_app_server"}
     sent: list[dict[str, object]] = []
     errors: list[tuple[str, int]] = []
     getattr_accesses: list[str] = []
 
     class StoreWithoutLoadTurn:
         def load_session(self, _sid: str) -> dict[str, object]:
-            return {"session_id": "s1"}
+            return dict(session)
 
         def session_snapshot(self, _sid: str, **_kwargs: object) -> dict[str, object]:
             return {
                 "ok": True,
                 "schema_version": "loopx_chat_store_v1",
-                "session": {"session_id": "s1"},
+                "session": dict(session),
                 "messages": [],
                 "active_turn": None,
             }
 
-        def __getattr__(self, name: str):
+        def __getattr__(self, name: str) -> object:
             getattr_accesses.append(name)
             raise AttributeError(name)
 
-    class Handler:
-        path = "/api/chat/sessions/s1?message_limit=200"
+    def send(payload: dict[str, object], *, status: int = 200) -> None:
+        assert status == 200
+        sent.append(payload)
+        if disconnect:
+            raise BrokenPipeError("client disconnected")
 
-        class server:
-            registry_path = tmp_path / "registry.json"
-            chat_store = StoreWithoutLoadTurn()
-
-            class private_media_history:
-                @staticmethod
-                def read(*_args: object) -> list[dict[str, object]]:
-                    return []
-
-            class runtime_controller:
-                coordination_runtime_root = tmp_path
-                project_contexts = None
-
-                @staticmethod
-                def recover_exited_turn(_sid: str, _tid: str | None = None) -> None:
-                    return None
-
-        @staticmethod
-        def _link_history_images(_sid: str, _session: object, _sel: object, rows: list[dict[str, object]]) -> list[dict[str, object]]:
-            return rows
-
-        @staticmethod
-        def _send_json(payload: dict[str, object], status: int = 200) -> None:
-            assert status == 200
-            sent.append(payload)
-
-        @staticmethod
-        def _send_error(message: str, status: int = 400, **_kwargs: object) -> None:
-            errors.append((message, status))
-
-    ChatRequestHandler._session_snapshot(Handler(), "s1")  # type: ignore[arg-type]
+    # Exercise the real history renderer and listener boundary without opening a socket.
+    handler = ChatRequestHandler.__new__(ChatRequestHandler)
+    handler.path = "/api/chat/sessions/s1?message_limit=200"
+    server = SimpleNamespace(
+        server_address=(host, 0),
+        registry_path=tmp_path / "registry.json",
+        chat_store=StoreWithoutLoadTurn(),
+        private_media_history=SimpleNamespace(read=lambda *_: []),
+        runtime_controller=SimpleNamespace(
+            coordination_runtime_root=tmp_path, project_contexts=None, recover_exited_turn=lambda *_: None,
+        ),
+    )
+    monkeypatch.setattr(handler, "headers", {}, raising=False)
+    monkeypatch.setattr(handler, "server", server, raising=False)
+    monkeypatch.setattr(handler, "_send_json", send)
+    monkeypatch.setattr(handler, "_send_error", lambda message, status=400, **_: errors.append((message, status)))
+    handler._session_snapshot("s1")
     assert errors == []
     assert len(sent) == 1
+    capabilities = {"input_images": True, "steering_images": True} if host == "127.0.0.1" else {}
+    result = sent[0]["session"]
+    assert isinstance(result, dict) and result["session_id"] == "s1"
+    assert {k: result[k] for k in ("input_images", "steering_images") if k in result} == capabilities
     assert "load_turn" not in getattr_accesses
 
 
@@ -290,3 +299,38 @@ def test_original_progress_summary_is_a_bounded_typed_host_field():
                    {"summary": None}, {"summary": {}}, {"summary": " "}, {"summary": "x" * 401},
                    {"summary": "Unprintable\x00answer"}, {"summary": str(Path("/") / "home" / "sample" / "notes")}):
         assert _original_summary({"host_result": {**host, **change}}, "same") is None
+
+
+def test_interval_wait_renders_distinct_non_failure_feedback_and_reprojects_saved_failure_copy():
+    result = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "interval_wait",
+        "error_code": "interval_wait",
+        "admission": {"admitted": False, "reason": "minimum_interval_wait"},
+        "effects": {"host_invoked": False, "state_written": False},
+    }
+    expected = "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
+    assert incomplete_turn_feedback(result) == expected
+    assert "本轮执行失败" not in incomplete_turn_feedback(result)
+
+    stale_saved = "本轮执行失败。本次调用未调用执行器，未写回任务状态。"
+    rows = [
+        {
+            "turn_id": "t-wait",
+            "session_id": "s1",
+            "role": "agent",
+            "text": stale_saved,
+            "message_id": "managed.t-wait.completed",
+        }
+    ]
+    turn = {
+        "turn_id": "t-wait",
+        "session_id": "s1",
+        "origin": "native_loopx",
+        "loopx_execution": True,
+        "status": "completed",
+        "response": {"message": stale_saved, "native_loopx": result},
+    }
+    projected = project_native_turn_feedback(rows, "s1", lambda _s, _t: turn)
+    assert projected[0]["text"] == expected

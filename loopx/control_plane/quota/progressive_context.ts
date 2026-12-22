@@ -22,7 +22,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {capturedSuggestedOutcomeIds, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedOutcomeSelection, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -922,13 +922,8 @@ export function progressiveContextPlan(request: JsonObject,
     if (source?.source === "goal_acceptance" && content?.ok !== false && content?.read_complete !== false
         && (content?.status === undefined || content.status === "loaded")
         && (source.reason === undefined || typeof source.reason === "string" && source.reason.includes(FULL_OUTCOME_READ_GUIDANCE))) {
-      const outcomeCtx = jsonObject(content?.outcome_context);
-      const ids = outcomeCtx?.suggested_outcome_ids;
-      const suggested = outcomeCtx?.coverage_complete === true && Array.isArray(ids)
-        && ids.every((id): id is string => typeof id === "string" && id.length > 0)
-        ? new Set(ids)
-        : undefined;
-      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
+      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"],
+        suggestedIds: capturedOutcomeSelection(payload, source)?.expanded});
     }
     const agenda = requiredManagerAgenda(value, agentRequiredReads);
     if (managerAgendaOpeningFields(agenda)) {
@@ -1624,9 +1619,20 @@ export function scopedOrdinaryWorkYardstick(decision: JsonObject) {
     deferredCueIndex: passingProof ? cueIndex : -1, hasQuestion: !!question};
 }
 
+// A required periodic review can share an admitted work Turn with its selected Todo.
+function hasReplanReview(decision: JsonObject): boolean {
+  if (decision.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return true;
+  const packet = jsonObject(decision.replan_action_packet);
+  const obligation = jsonObject(decision.autonomous_replan_obligation);
+  return decision.ok === true && decision.should_run === true && normalWorkReadContext(decision)
+    && obligation?.required === true && packet?.schema_version === "replan_action_packet_v0"
+    && packet.decision === "replan_required" && typeof packet.obligation_id === "string"
+    && packet.obligation_id === obligation.obligation_id;
+}
+
 export function scopedReplanMetaGoalMeasurements(decision: JsonObject) {
   const scope = boundReplanReview(decision);
-  if (!scope || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return undefined;
+  if (!scope || !hasReplanReview(decision)) return undefined;
   const question = openQuestion(scope);
   if (!question || !Array.isArray(question.entry.evidence)) return undefined;
   const explore = jsonObject(scope.review.explore_basis);
@@ -1798,12 +1804,26 @@ function managerReturnAttention(agenda: JsonObject | undefined): JsonObject | un
   return attention;
 }
 
+function requiredReplanPacket(context: JsonObject): JsonObject | undefined {
+  const replan = jsonObject(context.replan_action_packet);
+  return hasReplanReview(context) && replan?.schema_version === "replan_action_packet_v0"
+    && replan.decision === "replan_required" && replan.settlement_only !== true ? replan : undefined;
+}
+
 function selectedTurnContextPaths(context: JsonObject): Path[] {
   if (context.schema_version !== COMPLETE_TURN_DECISION_VERSION || context.ok !== true ||
-      context.should_run !== true || !normalWorkReadContext(context) ||
-      !Array.isArray(context.turn_context_contributions) || !context.turn_context_contributions.length) return [];
-  const cli = jsonObject(jsonObject(context.interaction_contract)?.cli_channel);
-  const identity = jsonObject(jsonObject(cli?.settlement_plan)?.identity);
+      context.should_run !== true) return [];
+  const interaction = jsonObject(context.interaction_contract);
+  const guidance = jsonObject(interaction?.agent_context);
+  const normal = normalWorkReadContext(context);
+  const hasInputs = normal && Array.isArray(context.turn_context_contributions)
+    && context.turn_context_contributions.length > 0;
+  if (!guidance && !hasInputs) return [];
+  const cli = jsonObject(interaction?.cli_channel);
+  // Staging defers the writer but keeps its settlement identity beside the review.
+  const review = !normal && requiredReplanPacket(context) !== undefined && cli?.spend_allowed_now === false;
+  const identity = review && cli?.settlement_plan === undefined
+    ? jsonObject(cli?.settlement_identity) : jsonObject(jsonObject(cli?.settlement_plan)?.identity);
   const receipt = jsonObject(context.heartbeat_receipt);
   const selected = jsonObject(context.selected_todo);
   const prepared = jsonObject(cli?.execution_preparation);
@@ -1814,7 +1834,15 @@ function selectedTurnContextPaths(context: JsonObject): Path[] {
       identity.agent_id !== agentId || identity.goal_id !== context.goal_id ||
       typeof identity.todo_id !== "string" || identity.todo_id !== selected?.todo_id ||
       !isDeepStrictEqual(identity, receipt?.settlement_identity)) return [];
-  return quotaTurnContextInputPaths(context, agentId);
+  const paths = hasInputs ? quotaTurnContextInputPaths(context, agentId) : [];
+  // A required review can use planning guidance while ordinary delivery stays closed.
+  const scope = jsonObject(guidance?.scope);
+  if ((normal || review) && guidance?.schema_version === "loopx_agent_context_v0" && guidance.phase === "before_plan" &&
+      guidance.authority === "guidance_only" && guidance.target === "coordinator" && guidance.delivery === "projected" &&
+      scope && scope.goal_id === identity.goal_id && scope.agent_id === agentId && scope.todo_id === identity.todo_id) {
+    paths.push(["interaction_contract", "agent_context"]);
+  }
+  return paths;
 }
 
 function initialContextReadGroups(context: JsonObject, decisionFields: readonly string[], openingBudget?: number,
@@ -1841,10 +1869,8 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
   include("peer_coordination_digest");
   // A staged replan has already replaced inline acceptance with a pinned
   // review reader. Deliver its first action and ordering without writeback.
-  const replan = object(context.replan_action_packet);
-  const replanRequired = context.effective_action === EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
-    && replan?.schema_version === "replan_action_packet_v0" && replan.decision === "replan_required"
-    && replan.settlement_only !== true;
+  const replan = requiredReplanPacket(context);
+  const replanRequired = replan !== undefined;
   const stagedReview = typeof replan?.review === "string" && replan.review.length > 0;
   const inlineReplan = replanRequired && !stagedReview && context.schema_version === "loopx_turn_envelope_v1";
   const inlineVision = inlineReplan
@@ -2043,7 +2069,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
     const outcomes = requirements?.outcomes;
     // Use the same captured relationship basis as staged review.
-    const expanded = capturedSuggestedOutcomeIds(context, sourceRow ?? {}, requirements) ?? new Set<string>();
+    const expanded = capturedOutcomeSelection(context, sourceRow ?? {})?.expanded ?? new Set<string>();
     const requirementsPath = [...source, "content", "goal_acceptance_contract", "outcome_requirements"];
     if (requirements?.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE) {
       for (const field of [

@@ -13,7 +13,7 @@ import {
   type DeliveryOutcome,
 } from "../work_items/delivery_outcome.ts";
 
-import {normalizeStrideDecision, STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_COMPACT_AXIS_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
+import {periodicReviewChoice, normalizeStrideDecision, STRIDE_DECISION_SCHEMA, COMPACT_STRIDE_DECISION_SCHEMA, RECORDED_STRIDE_SCHEMA, STRIDE_PROBE_LIMITS, STRIDE_META_GOAL_LIMITS, STRIDE_AXIS_NAMES, STRIDE_PLAN_LIMIT, STRIDE_COMPACT_AXIS_LIMIT, STRIDE_REASON_LIMIT, STRIDE_REVIEW_LIMIT} from "../work_items/stride_policy.ts";
 import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 
 export const VISION_REFRESH_REQUEST_SCHEMA = "loopx_vision_refresh_request_v0";
@@ -29,7 +29,7 @@ const GOAL_VISION_BUDGET_ERROR = "vision_budget_exceeded";
 const GOAL_VISION_TOTAL_LIMIT = 1_800;
 const GOAL_VISION_ADVANCEMENT_POLICIES = ["as_needed", "repeat_until_closed"] as const;
 const VISION_UNCHANGED_REASON_LIMIT = 240;
-const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
+export const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
 const VISION_TODO_DELTA_TEXT_LIMIT = 80;
 const VISION_BUDGET_SUGGESTION_LIMIT = 96;
 
@@ -42,7 +42,7 @@ const GOAL_VISION_FIELD_LIMITS = {
   dreaming_policy: 240,
   last_patch_summary: 240,
 } as const;
-const GOAL_VISION_DURABLE_FIELDS = [
+export const GOAL_VISION_DURABLE_FIELDS = [
   "vision_summary",
   "role_scope",
   "acceptance_summary",
@@ -799,6 +799,12 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
       !Array.isArray(pathDelta.evidence_refs) || !pathDelta.evidence_refs.length)) {
     throw new EffectRuntimeRequestError("stride_decision requires an evidence-linked path decision");
   }
+  const review = periodicReviewChoice(updatePacket.periodic_review);
+  if (review) {
+    for (const [name, value] of Object.entries(review)) {
+      strideUsage[`periodic_review.${name}`] = String(value).length;
+    }
+  }
   Object.assign(fieldUsage, strideUsage);
   const [fallbackDeclarations, fallbackUsage] = normalizeFallbackDeclarations(
     updatePacket.fallback_declarations,
@@ -891,6 +897,7 @@ function prepareVisionRefresh(request: VisionRefreshPrepareRequest): JsonObject 
     validation,
   };
   if (pathDelta !== null) agentVision.path_delta = pathDelta;
+  if (review) agentVision.periodic_review = review;
   if (strideDecision !== null) agentVision.stride_decision = strideDecision;
   if (fallbackDeclarations !== null) {
     agentVision.fallback_declarations = fallbackDeclarations;

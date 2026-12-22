@@ -11,9 +11,9 @@ from unittest.mock import Mock
 import pytest
 
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError, CodexChatTimeoutError
-from loopx.chat_runtime import ChatRuntimeController
-from loopx.chat_store import ChatSessionStore
+from loopx.chat.agent import CodexChatAgentError, CodexChatTimeoutError
+from loopx.chat.runtime import ChatRuntimeController
+from loopx.chat.store import ChatSessionStore
 from loopx.extensions.lark import managed_inbox_steering as steering
 from loopx.extensions.lark.event_inbox import ingest_lark_event_inbox
 from loopx.hosts.oar_client import OarHostError
@@ -310,6 +310,7 @@ def test_format_mention_steering_message_includes_direct_execution_and_todo_regi
         agent_scoped=True,
     )
     assert "execute requested deliverables" in text
+    assert "session permissions" in text and "Goal write scope" not in text
     assert "todo add --goal-id demo-goal --role agent --claimed-by worker-a" in text
     assert "lark-inbox reply" in text
     assert "lark-inbox ack" in text

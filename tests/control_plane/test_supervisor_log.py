@@ -7,6 +7,14 @@ import pytest
 
 from loopx.control_plane.agents import supervisor_event_log as log
 from loopx.control_plane.agents.supervisor_events import record_supervisor_proposal, record_supervisor_receipt
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "supervisor-log-runtime"):
+        yield
 
 GOAL = "supervisor-log-fixture"
 SUPERVISOR = {"enabled": True, "agent_id": "agent-a", "supervised_agents": ["agent-b"]}
@@ -88,12 +96,10 @@ def test_unicode_separators_inside_json_are_not_record_boundaries(tmp_path, sepa
 def test_supervisor_observe_50_peers_hydrates_paginated_sqlite_projection_and_retrieves_omitted(tmp_path, monkeypatch):
     from loopx.cli_runtime import main as loopx_main
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     peers = [f"agent-{index:02d}" for index in range(1, 51)]
     registry_path, runtime_root, _ = promoted_create_fixture(
         tmp_path,
@@ -314,13 +320,10 @@ def test_supervisor_observe_withholds_host_restart_advice_under_overlapping_hand
     from loopx.control_plane.agents import execution_facts as exec_facts_mod
     from loopx.control_plane.turn_driver.lane_fence import agent_lane_lock
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     peers = [f"agent-{index:02d}" for index in range(1, 9)]
     goal_id = f"goal-handoff-honest-{provider}"
     registry_path, runtime_root, _ = promoted_create_fixture(
@@ -421,13 +424,10 @@ def test_supervisor_observe_cold_path_pagination_preserves_omitted_peer_validati
     from loopx.cli_runtime import main as loopx_main
     from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     peers = [f"agent-{index:02d}" for index in range(1, fleet_size + 1)]
     goal_id = f"goal-ev-{provider}-{fleet_size}"
     registry_path, runtime_root, _ = promoted_create_fixture(
@@ -520,13 +520,10 @@ def test_supervisor_observe_pagination_detects_mid_traversal_ranking_shift_and_r
     from loopx.cli_runtime import main as loopx_main
     from loopx.rollout_event_log import append_rollout_event, build_rollout_event, rollout_event_log_path
     from tests.control_plane.canonical_authority_fixture import (
-        isolate_sqlite_runtime,
         promoted_create_fixture,
     )
 
     monkeypatch.setenv("LOOPX_USAGE_PING", "0")
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     peers = [f"agent-{index:02d}" for index in range(1, 10)]
     goal_id = f"goal-shift-{provider}"
     registry_path, runtime_root, _ = promoted_create_fixture(

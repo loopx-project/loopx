@@ -7,8 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from loopx.chat_actions import ChatActionService
-from loopx.chat_action_store import ActionConflictError, ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ActionConflictError, ChatActionStore
 from loopx.control_plane.goals import acceptance_actions
 from loopx.control_plane.testing.canary_harness import run_json_cli_result
 from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
@@ -18,8 +18,8 @@ from test_goal_acceptance_cli import acceptance_goal as acceptance_goal
 def conversation_check(acceptance_goal):
     """An admitted conversation tool over disposable, real File/SQLite owners."""
     from loopx.chat.loopx_mode import TOOL
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     project, document, cli, _ = acceptance_goal
     root, registry = project.parent / "runtime", project.parent / "registry.json"

@@ -7,7 +7,7 @@ import {compactPythonWhitespace, stripPythonWhitespace, normalizeTodoAgent} from
 import {legacyTodoPriority} from "./priority.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {normalizeTodoNoFollowup} from "./completion_state.ts";
-import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION} from "./resume_condition.ts";
+import {normalizeTodoResumeWhen, TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, todoResumeWhenMatchesWireGrammar} from "./resume_condition.ts";
 import {normalizeTodoDecisionScope} from "./decision_metadata.ts";
 import {normalizeTodoCapabilities, normalizeTodoRepository} from "./work_requirements.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
@@ -100,7 +100,10 @@ export function readResume(value: unknown): string | null {
   const known = normalizeTodoResumeWhen({schema_version: TODO_RESUME_NORMALIZE_REQUEST_SCHEMA_VERSION, resume_when: candidate});
   if (known) return known;
   const lowered = candidate.toLowerCase();
-  return !lowered.startsWith("resume_at:") && /^[a-z][a-z0-9_-]{0,31}(?::[a-z0-9_.:@-]{1,96})?$/.test(lowered) ? lowered : null;
+  // Quota and status treat any persisted wire resume_when as a gate until
+  // resume_ready. Keep historical tokens that match the contract grammar,
+  // including `#`, `/`, and targets longer than the old 96-character fallback.
+  return todoResumeWhenMatchesWireGrammar(lowered) ? lowered : null;
 }
 
 export function readScope(value: unknown): JsonObject | null {

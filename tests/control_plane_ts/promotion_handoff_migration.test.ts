@@ -120,7 +120,7 @@ test("active lease owner or scope mismatch fails the reviewed migration", () => 
 test("migration preserves standalone lease scopes without equating requirements to its grant", () => {
   for (const requiredScopes of [[], ["src/**"]]) {
     const item = {...claimedTodo(1), required_write_scopes: requiredScopes};
-    const lease = {...activeLease("todo_01"), write_scopes: ["docs/**", "src/**"]};
+    const lease: JsonObject = {...activeLease("todo_01"), write_scopes: ["docs/**", "src/**"]};
     const source = projection([item], [lease], "legacy");
     const plan = planPromotionHandoffMigration(source, "goal-a", "hard_lease", agents, observedAt);
     assert.equal(plan.ready, true, JSON.stringify(plan));

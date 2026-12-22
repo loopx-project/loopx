@@ -538,8 +538,10 @@ def test_lazy_report_and_lark_exports_preserve_original_owner_identity() -> None
     for facade, exports, package in (
         (reports, reports._EXPORTS, reports.__name__),
         (renderers, renderers._EXPORTS, renderers.__name__),
-        (lark_reports, {name: mod.lstrip(".") for name, mod in lark_reports._EXPORTS.items()},
-         lark_reports.__name__),
+        (lark_reports, {
+            name: resolve_name(mod, lark_reports.__name__)
+            for name, mod in lark_reports._EXPORTS.items()
+        }, ""),
         (lark_commands, lark_commands._LAZY_HOST_EXPORTS, ""),
         (report_requests, {
             "discover_extension_hook_adapters": "loopx.extensions.hook_adapters",
@@ -567,6 +569,17 @@ def test_inert_lark_projector_does_not_load_routes_before_activation(tmp_path) -
     completed = subprocess.run(
         [sys.executable, "-c", "\n".join((
             "import sys",
+            "from pathlib import Path",
+            "from loopx.extensions.managed_delivery import authorized_continuation_reply_routes, managed_report_delivery",
+            "root = Path(sys.argv[1])",
+            "provider = managed_report_delivery()",
+            "assert provider.resolve_managed_session_report_lark_target(registry_path=root / 'registry.json',",
+            "    runtime_root=root, goal_id='g', agent_id='a', session={}) is None",
+            "assert provider.read_managed_session_report_lark_receipt(root) is None",
+            "assert 'loopx.extensions.lark.event_inbox' not in sys.modules",
+            "assert authorized_continuation_reply_routes({'continuation_reply_route': 'updates'}) == ('updates',)",
+            "assert 'loopx.extensions.lark.conversation_interaction' not in sys.modules",
+            "assert 'loopx.extensions.lark.inbox_reply' not in sys.modules",
             "from loopx.cli_commands.lark_inbox import "
             "build_lark_operator_inbox_urgency_projector",
             "projector = build_lark_operator_inbox_urgency_projector("

@@ -4,10 +4,9 @@ import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realp
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { HttpError } from './errors.js';
+import { errorHttpStatus, HttpError } from './errors.js';
 import { replaceMessageTail, toolText, type StoredEvent } from './events.js';
 import type { Store } from './store.js';
-import type { MainWakeSignal } from './steward-main-wake.js';
 import type { StewardDispatchService, StewardTaskRecord } from './steward-dispatch.js';
 import type { GeneralSettings, ThreadManager, ThreadView } from './threads.js';
 import { isWithinWorkdirs } from './workdirs.js';
@@ -483,12 +482,12 @@ const AUTH_EXPIRED_RE =
   /oauth.{0,32}(?:expired|revoked|invalid|required|re-?login|re-?auth)|(?:expired|revoked|invalid).{0,24}(?:oauth|refresh[_ -]?token|session|credentials?)|token.{0,24}(?:expired|revoked)|invalid_grant|auth[_ -]?expired|login[_ -]?required|not logged in|please run \/login|failed to authenticate|re-?(?:login|authenticate|authorize)|7[- ]?day.{0,24}(?:oauth|auth|token|login)/i;
 
 const PERMANENT_ERROR_RE =
-  /invalid api key|\bunauthorized\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed|\b(?:400|401|403|413)\b/i;
+  /invalid api key|\b(?:unauthorized|forbidden)\b|invalid_request_error|context_window_exceeded|prompt is too long|context length|model_not_found|selected model unavailable|request was aborted|compaction_sealed/i;
 
 const USAGE_LIMIT_RE = /usage_limit|usage limit|plan_exhausted|quota exceeded|weekly limit|daily limit/i;
 
 const TRANSIENT_ERROR_RE =
-  /\b(?:408|429|500|502|503|504|529)\b|rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
+  /rate[_ -]?limit|too many requests|overloaded|server_overloaded|internal_server_error|connection error|connection lost|timed out|timeout|socket hang up|econnreset|econnrefused|fetch failed|no eligible upstream|upstream|http_connection_failed|response_stream_disconnected/i;
 
 /**
  * Rule-first turn error classification mirroring Persona Core:
@@ -501,14 +500,15 @@ export function classifyTurnError(errorText: string): TurnErrorClassification {
   if (AUTH_EXPIRED_RE.test(clean)) {
     return { kind: 'auth_expired', throttled: false, reason: clip(clean, 160) };
   }
-  if (PERMANENT_ERROR_RE.test(clean)) {
+  const status = errorHttpStatus(clean);
+  if ((status !== undefined && [400, 401, 403, 413].includes(status)) || PERMANENT_ERROR_RE.test(clean)) {
     return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
   }
   if (USAGE_LIMIT_RE.test(clean)) {
     return { kind: 'usage_limit', throttled: true, reason: clip(clean, 160) };
   }
-  if (TRANSIENT_ERROR_RE.test(clean)) {
-    const throttled = /\b429\b|rate[_ -]?limit|too many requests/i.test(clean);
+  if ((status !== undefined && [408, 429, 500, 502, 503, 504, 529].includes(status)) || TRANSIENT_ERROR_RE.test(clean)) {
+    const throttled = status === 429 || /rate[_ -]?limit|too many requests/i.test(clean);
     return { kind: 'transient', throttled, reason: clip(clean, 160) };
   }
   return { kind: 'permanent', throttled: false, reason: clip(clean, 160) };
@@ -1026,8 +1026,7 @@ export class StewardSupervisionService {
   private ticking = false;
   private reconcileGrants = false;
   private lastEnabled: boolean | null = null;
-  // Dispatch restores explicitly deferred child transitions. Retry deadlines remain in SQLite.
-  private readonly pendingRecovery = new Map<string, string>();
+  private quiescentTickStamp: string | null = null;
   // Coalesce only concurrent evidence requests. An explicit owner verdict must remain independent.
   private readonly runningReviews = new Map<string, {
     result: Promise<StewardTaskReviewRecord>;
@@ -1072,11 +1071,11 @@ export class StewardSupervisionService {
     if (this.lastEnabled === enabled) return;
     this.lastEnabled = enabled;
     this.reconcileGrants = enabled;
+    this.quiescentTickStamp = null;
     if (!enabled && !this.disposed) {
       this.opts.store.db.prepare(
         'UPDATE steward_supervision_state SET next_retry_at = NULL WHERE next_retry_at IS NOT NULL',
       ).run();
-      for (const [taskId, turnId] of this.pendingRecovery) this.releaseRecovery(taskId, turnId);
     }
     const shouldRun = !this.disposed && this.startTimer && enabled;
     if (shouldRun && !this.timer) {
@@ -1119,6 +1118,9 @@ export class StewardSupervisionService {
         closeout_turn_id TEXT,
         updated_at TEXT NOT NULL
       );
+      CREATE INDEX IF NOT EXISTS idx_steward_sup_next_retry
+        ON steward_supervision_state(next_retry_at)
+        WHERE next_retry_at IS NOT NULL;
 
       CREATE TABLE IF NOT EXISTS steward_task_supervision (
         task_id TEXT PRIMARY KEY,
@@ -1644,7 +1646,6 @@ export class StewardSupervisionService {
          WHERE thread_id = ? AND last_turn_id = ? AND next_retry_at IS NOT NULL`,
       ).run(new Date(this.now()).toISOString(), task.threadId, task.lastTurnId);
     }
-    this.releaseRecovery(task.id, task.lastTurnId);
   }
 
   /** One rule for a scope change, child dispatch and recovery after restart. */
@@ -1814,38 +1815,49 @@ export class StewardSupervisionService {
     return { task, grant };
   }
 
-  /** Admit a settled turn once. No polling or text classification in the parent relay. */
-  queueRecovery(task: StewardTaskRecord): void {
-    if (!this.isEnabled() || !task.threadId || !task.lastTurnId || task.returnRoute?.channel !== 'main_conversation') return;
-    if (task.status !== 'idle' && task.status !== 'failed') return;
-    if (task.status === 'idle' && (!this.autoReviewOnIdle || task.readonly || !task.doneWhen.length)) return;
+  /** True when a newly failed task turn is eligible for automatic transient retry before plan stop-loss trips. */
+  isTransientRetryEligible(task: StewardTaskRecord): boolean {
+    if (!this.isEnabled() || !task.threadId || !task.lastTurnId || task.status !== 'failed') return false;
+    if (!task.errorMessage || classifyTurnError(task.errorMessage).kind !== 'transient') return false;
     const thread = this.opts.manager.threadView(task.threadId);
-    if (thread.waiting || this.hasNativePendingInteraction(thread.id)) return;
-    const admission = this.checkAutomaticEffectAdmission(thread, task.status === 'idle' ? 'review' : 'retry');
-    if (admission?.task.id !== task.id || this.opts.store.latestStartedTurn(thread.id)?.turnId !== task.lastTurnId) return;
-    if (task.status === 'failed') {
-      if (!task.errorMessage || classifyTurnError(task.errorMessage).kind !== 'transient') return;
-      if ((this.getState(thread.id)?.retry_count ?? 0) >= MAX_TRANSIENT_RETRIES) return;
-    } else if (this.getTaskSup(task.id)?.last_reviewed_turn_id === task.lastTurnId) return;
-    this.pendingRecovery.set(task.id, task.lastTurnId);
-  }
-
-  hasPendingRecovery(task: StewardTaskRecord): boolean {
-    return Boolean(task.lastTurnId && this.pendingRecovery.get(task.id) === task.lastTurnId);
-  }
-
-  private notifyParent(taskId: string, signal: MainWakeSignal): void {
-    if (this.pendingRecovery.get(taskId) === signal.turnId) this.pendingRecovery.delete(taskId);
-    this.opts.dispatch.notifyMainWake(taskId, signal);
-  }
-
-  private releaseRecovery(taskId: string, turnId: string): void {
-    if (this.pendingRecovery.get(taskId) !== turnId) return;
-    this.pendingRecovery.delete(taskId);
-    const task = this.opts.dispatch.getTask(taskId);
-    if (task?.lastTurnId === turnId && (task.status === 'failed' || task.status === 'idle')) {
-      this.opts.dispatch.notifyMainWake(taskId, { reason: task.status, turnId });
+    if (thread.waiting || this.hasNativePendingInteraction(thread.id)) return false;
+    const admission = this.checkAutomaticEffectAdmission(thread, 'retry');
+    if (admission?.task.id !== task.id || this.opts.store.latestStartedTurn(thread.id)?.turnId !== task.lastTurnId) {
+      return false;
     }
+    return (this.getState(thread.id)?.retry_count ?? 0) < MAX_TRANSIENT_RETRIES;
+  }
+
+  private hasDueScheduledRetry(checkedAt: string): boolean {
+    return Boolean(
+      this.opts.store.db
+        .prepare(`SELECT 1 FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ? LIMIT 1`)
+        .get(checkedAt),
+    );
+  }
+
+  /**
+   * O(1) quiescent fingerprint over SQLite write counters and in-memory interaction/binding state
+   * so idle 30s local supervision ticks short-circuit without scanning threads or turn histories.
+   */
+  private readQuiescentTickStamp(): string {
+    const db = this.opts.store.db;
+    const tc = (db.prepare('SELECT total_changes() AS c').get() as { c?: number } | undefined)?.c ?? 0;
+    const dv = (db.prepare('PRAGMA data_version').get() as { data_version?: number } | undefined)?.data_version ?? 0;
+    const approvals = this.opts.manager.listPendingApprovals().length;
+    const inputs = this.opts.manager.inputs.listPending().length;
+    const workdirs = this.opts.manager.allowedWorkdirs.join('\0');
+    const bindingEntries = this.opts.manager.loopx?.bindings?.entries();
+    let bindingsStamp = '';
+    if (bindingEntries && bindingEntries.length > 0) {
+      const parts: string[] = [];
+      for (const [tid, b] of bindingEntries) {
+        parts.push(`${tid}:${b.goalId}:${b.goalInstanceId ?? ''}:${b.permission}`);
+      }
+      parts.sort();
+      bindingsStamp = parts.join('|');
+    }
+    return `${tc}:${dv}:${approvals}:${inputs}:${this.autoReviewOnIdle ? 1 : 0}:${workdirs}:${bindingsStamp}`;
   }
 
   hasActiveNoProgressAlert(threadId: string, turnId: string | null): boolean {
@@ -1924,8 +1936,27 @@ export class StewardSupervisionService {
       escalations: 0,
     };
     if (this.disposed || this.ticking || !this.isEnabled()) return result;
+    if (
+      !this.reconcileGrants &&
+      this.runningReviews.size === 0 &&
+      this.sendingRework.size === 0 &&
+      !this.hasDueScheduledRetry(checkedAt)
+    ) {
+      const currentStamp = this.readQuiescentTickStamp();
+      if (this.quiescentTickStamp !== null && currentStamp === this.quiescentTickStamp) {
+        return result;
+      }
+      const hasOpenThreads = Boolean(
+        this.opts.store.db
+          .prepare('SELECT 1 FROM threads WHERE archived_at IS NULL AND done_at IS NULL LIMIT 1')
+          .get(),
+      );
+      if (!hasOpenThreads) {
+        this.quiescentTickStamp = currentStamp;
+        return result;
+      }
+    }
     this.ticking = true;
-    const batch = new Map(this.pendingRecovery);
     try {
       const threads = this.opts.manager
         .listThreads({ archived: false })
@@ -1976,6 +2007,7 @@ export class StewardSupervisionService {
       }
 
       // 1. Fire any due transient continuations ONLY when global switch and per-task grant still admit `retry`.
+      let didAsyncWork = false;
       const retriedThreadIds = new Set<string>();
       const dueRows = this.opts.store.db
         .prepare(`SELECT * FROM steward_supervision_state WHERE next_retry_at IS NOT NULL AND next_retry_at <= ?`)
@@ -2011,6 +2043,7 @@ export class StewardSupervisionService {
           continue;
         }
         try {
+          didAsyncWork = true;
           row.next_retry_at = null;
           row.retry_count += 1;
           row.updated_at = checkedAt;
@@ -2099,14 +2132,6 @@ export class StewardSupervisionService {
             this.upsertState(state);
             result.noProgressDetected += 1;
             this.logEvent('no_progress_detected', loop.summary, { threadId: thread.id, turnId: latestTurnId });
-            const runningTask = this.opts.dispatch.latestTaskForThread(thread.id);
-            if (runningTask && runningTask.status === 'running') {
-              this.opts.dispatch.notifyMainWake(runningTask.id, {
-                reason: 'needs_user_no_progress',
-                turnId: latestTurnId,
-                detail: loop.summary,
-              });
-            }
           }
           if (loop && state.alert_kind === 'no_progress' && state.alert_detail !== loopDetail) {
             state.alert_summary = loop.summary;
@@ -2169,17 +2194,9 @@ export class StewardSupervisionService {
                 threadId: thread.id,
                 turnId: latestTurnId,
               });
-              const haltedSiblings = admitted.task.planId
-                ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
-                : [];
-              this.notifyParent(admitted.task.id, {
-                reason: 'failed',
-                turnId: latestTurnId,
-                detail: state.alert_summary,
-                replanNeeded: true,
-                replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'transient_retries_exhausted',
-                ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
-              });
+              if (admitted.task.planId) {
+                this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason);
+              }
             }
           } else {
             const alertKind =
@@ -2232,22 +2249,9 @@ export class StewardSupervisionService {
                   }
                 }
               }
-              const haltedSiblings =
-                alertKind === 'permanent_error' && admitted.task.planId
-                  ? this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason)
-                  : [];
-              this.notifyParent(admitted.task.id, {
-                reason: 'failed',
-                turnId: latestTurnId,
-                detail: state.alert_summary,
-                replanNeeded: alertKind === 'permanent_error',
-                ...(alertKind === 'permanent_error'
-                  ? {
-                      replanTrigger: haltedSiblings.length > 0 ? 'cascading_plan_failures' : 'permanent_error',
-                      ...(haltedSiblings.length > 0 ? { haltedSiblingTaskIds: haltedSiblings } : {}),
-                    }
-                  : {}),
-              });
+              if (alertKind === 'permanent_error' && admitted.task.planId) {
+                this.opts.dispatch.tripPlanStopLoss(admitted.task.planId, admitted.task.id, cls.reason);
+              }
             }
           }
           continue;
@@ -2288,7 +2292,6 @@ export class StewardSupervisionService {
         }
 
         // Check for verbatim free-text user question (suppressed when native interaction exists or closeoutWaitsOnNobody).
-        let detectedQuestion: VerifiedFreeTextQuestion | null = null;
         if (
           !thread.waiting &&
           !this.hasNativePendingInteraction(thread.id) &&
@@ -2298,7 +2301,6 @@ export class StewardSupervisionService {
         ) {
           const verifiedQ = extractVerifiedFreeTextQuestion(turnInfo.replyText, closeout);
           if (verifiedQ) {
-            detectedQuestion = verifiedQ;
             state.question_turn_id = latestTurnId;
             state.question_text = verifiedQ.question;
             state.question_options_json = JSON.stringify(verifiedQ.options);
@@ -2314,18 +2316,6 @@ export class StewardSupervisionService {
         if (dirty) {
           state.updated_at = checkedAt;
           this.upsertState(state);
-        }
-
-        if (detectedQuestion) {
-          const idleTask = this.opts.dispatch.latestTaskForThread(thread.id);
-          if (idleTask && idleTask.status === 'idle') {
-            this.notifyParent(idleTask.id, {
-              reason: 'needs_user_question',
-              turnId: latestTurnId,
-              question: detectedQuestion.question,
-              options: detectedQuestion.options,
-            });
-          }
         }
 
         // 2e. Auto-review idle writable steward tasks with `doneWhen` criteria ONLY when granted.
@@ -2348,10 +2338,9 @@ export class StewardSupervisionService {
             if (!alreadyReviewedTurn && !alreadySettled) {
               // A review already requested by the owner must not count as another automatic action.
               if (this.runningReviews.has(this.reviewKey(task, latestTurnId, (taskSup?.rework_count ?? 0) + 1))) {
-                // Let its verdict notify the parent. On failure the next tick can retry.
-                batch.delete(task.id);
                 continue;
               }
+              didAsyncWork = true;
               const review = await this.reviewTask(task.id, { automatic: true });
               result.reviewsRun += 1;
               if (review.verdict === 'rework') result.reworksSent += 1;
@@ -2361,18 +2350,21 @@ export class StewardSupervisionService {
         }
       }
 
+      const hasRunningNonGoalThread = threads.some(
+        (t) => !t.doneAt && !t.archivedAt && (t.status === 'running' || this.opts.store.getThread(t.id)?.status === 'running'),
+      );
+      this.quiescentTickStamp =
+        !didAsyncWork &&
+        !this.reconcileGrants &&
+        this.runningReviews.size === 0 &&
+        this.sendingRework.size === 0 &&
+        !hasRunningNonGoalThread
+          ? this.readQuiescentTickStamp()
+          : null;
+
       return result;
     } finally {
       this.ticking = false;
-      // Settled during an await belongs to the next tick. A cancelled or skipped action
-      // still owes the original parent its result unless a richer outcome already took over.
-      for (const [taskId, turnId] of batch) {
-        if (this.pendingRecovery.get(taskId) !== turnId) continue;
-        const task = this.opts.dispatch.getTask(taskId);
-        const state = task?.threadId && task.status === 'failed' ? this.getState(task.threadId) : null;
-        if (state?.last_turn_id === turnId && state.next_retry_at) continue;
-        this.releaseRecovery(taskId, turnId);
-      }
     }
   }
 
@@ -2590,6 +2582,7 @@ export class StewardSupervisionService {
       }
     }
 
+    let dispatched: { summary: string; commit: () => void; checkResponse: () => void } | null = null;
     let commitOwnerAcceptance: (() => void) | null = null;
     if (verdict === 'rework') {
       if (task.readonly) throw new HttpError(409, 'readonly_task');
@@ -2606,12 +2599,6 @@ export class StewardSupervisionService {
           taskId: task.id,
           threadId,
           turnId: latestTurnId,
-        });
-        this.notifyParent(task.id, {
-          reason: 'needs_user_escalated',
-          turnId: latestTurnId,
-          reviewSummary: sup.last_summary,
-          findings,
         });
       } else {
         const reworkPrompt = this.buildReworkMessage(task, round, findings, summary);
@@ -2634,12 +2621,6 @@ export class StewardSupervisionService {
             taskId: task.id,
             threadId,
             turnId: latestTurnId,
-          });
-          this.notifyParent(task.id, {
-            reason: 'idle',
-            turnId: latestTurnId,
-            reviewSummary: sup.last_summary,
-            findings,
           });
         } else {
           const assertReworkActive = () => {
@@ -2665,21 +2646,31 @@ export class StewardSupervisionService {
               message: reworkPrompt,
               expectedLastTurnId: latestTurnId,
             }, assertReworkActive, task);
-            assertReworkActive();
-            this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
-            sup.rework_count = round;
-            sup.escalated_at = null;
-            sup.review_status = 'rework_requested';
-            sup.last_reviewed_turn_id = latestTurnId;
-            sup.last_summary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
-            sup.last_findings_json = JSON.stringify(findings);
-            sup.updated_at = nowIso;
-            this.upsertTaskSup(sup);
-            this.logEvent('review_rework_sent', sup.last_summary, {
-              taskId: task.id,
-              threadId,
-              turnId: sent.turnId ?? latestTurnId,
-            });
+            // Admission ran immediately before turn.started. A later parent rebind must
+            // block the response without erasing the already dispatched round.
+            if (!sent.turnId || this.opts.store.latestStartedTurn(threadId)?.turnId !== sent.turnId) {
+              assertReworkActive();
+            }
+            const reworkSummary = `第 ${round}/${MAX_REVIEW_REWORK_ROUNDS} 轮自动打回：${summary}`;
+            const commit = () => {
+              if (this.isTaskReviewInactive(task.id)) throw new HttpError(409, 'task_review_inactive');
+              this.assertTaskReviewLifecycle(task.id);
+              this.opts.dispatch.markTaskReworkRunning(task.id, sent.turnId ?? latestTurnId);
+              sup.rework_count = round;
+              sup.escalated_at = null;
+              sup.review_status = 'rework_requested';
+              sup.last_summary = reworkSummary;
+              sup.last_reviewed_turn_id = latestTurnId;
+              sup.last_findings_json = JSON.stringify(findings);
+              sup.updated_at = nowIso;
+              this.upsertTaskSup(sup);
+              this.logEvent('review_rework_sent', reworkSummary, {
+                taskId: task.id,
+                threadId,
+                turnId: sent.turnId ?? latestTurnId,
+              });
+            };
+            dispatched = { summary: reworkSummary, commit, checkResponse: assertReworkActive };
           } catch (err) {
             assertReworkActive();
             // 409 user_intervened: owner already replied; do not overwrite or escalate silently.
@@ -2716,11 +2707,6 @@ export class StewardSupervisionService {
         threadId,
         turnId: latestTurnId,
       });
-      this.notifyParent(task.id, {
-        reason: 'idle',
-        turnId: latestTurnId,
-        reviewSummary: sup.last_summary,
-      });
     } else {
       // Accepted by explicit owner/Steward verdict or independent Reviewer: complete task and write steward_accepted memory.
       const acceptSummary = summary || '验收通过';
@@ -2751,7 +2737,7 @@ export class StewardSupervisionService {
       verdict,
       blockingCount: findings.filter((f) => f.severity === 'blocking').length,
       findings,
-      summary: sup.last_summary ?? summary,
+      summary: dispatched?.summary ?? sup.last_summary ?? summary,
       gitEvidence,
       closeout,
       reviewerThreadId,
@@ -2796,6 +2782,13 @@ export class StewardSupervisionService {
           catch { console.warn('Steward accepted task memory projection failed', task.id); }
         }
       }
+    } else if (dispatched) {
+      const { commit, checkResponse } = dispatched;
+      this.opts.store.transaction(() => {
+        commit();
+        persistReviewRecord();
+      });
+      checkResponse();
     } else persistReviewRecord();
 
     return reviewRecord;
@@ -3014,13 +3007,19 @@ export class StewardSupervisionService {
       Boolean(task && this.opts.dispatch.isTaskParentClosed(task));
   }
 
-  private assertTaskReviewActive(taskId: string): void {
+  private assertTaskReviewLifecycle(taskId: string): StewardTaskRecord {
     const task = this.opts.dispatch.getTask(taskId);
     if (!task) throw new HttpError(404, 'task_not_found');
     if (task.supervisionFenced || task.promotedGoalId !== null ||
       (task.threadId && this.opts.dispatch.isThreadFenced(task.threadId))) throw new HttpError(409, 'task_supervision_fenced');
     if (this.getTaskSup(taskId)?.review_status === 'dismissed_by_owner') throw new HttpError(409, 'task_review_dismissed');
     if (this.isTaskReviewInactive(taskId)) throw new HttpError(409, 'task_review_inactive');
+    return task;
+  }
+
+  private assertTaskReviewActive(taskId: string): void {
+    const task = this.assertTaskReviewLifecycle(taskId);
+    this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
   }
 
   /** Check the displayed report before any owner action, including rework budget changes. */

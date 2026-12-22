@@ -1,15 +1,17 @@
 import type { JsonObject } from "../effect_program.ts";
 import { createHash } from "node:crypto";
+import { CAPABILITY_DISCOVERY_GUIDANCE } from "../capabilities/goal_capability_organization.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
-import { optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
-import { AUTONOMOUS_VISION_CHANGE_RULE, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
+import { jsonObject, optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
+import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
+import { AUTONOMOUS_VISION_CHANGE_RULE, GOAL_VISION_DURABLE_FIELDS, VISION_TODO_DELTA_ENTRY_LIMIT, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
 import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 import { TODO_COMPLETION_RECOVERIES } from "../todos/completion_state.ts";
-import { id as todoId, readResume, taskClass } from "../todos/read_codec.ts";
+import { id as todoId, pythonJson, readResume, taskClass } from "../todos/read_codec.ts";
 import { indexInferredSuccessors } from "../todos/succession.ts";
 import { readBlockedReviewRevision, UNCONDITIONED_BLOCKED_BACKLOG } from "../todos/backlog_hygiene.ts";
-import {isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
+import {periodicReviewChoice, isLiveStrideDecisionSchema, normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "./stride_policy.ts";
 import { projectProgressDelta } from "./progress_delta.ts";
 
 const PROGRESS_OUTCOMES = [
@@ -43,9 +45,85 @@ export const GOAL_OUTCOME_UNCOVERED_TRIGGER = "goal_outcome_uncovered";
 // same scalar receipt can retain a mixed review after its work links change.
 const SCALAR_REVIEW_KINDS = new Set([GOAL_OUTCOME_UNCOVERED_TRIGGER, "vision_acceptance_gap", "monitor_no_change_streak"]);
 const RECONSTRUCTIBLE_REVIEW_KINDS = new Set([
-  ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG,
+  ...SCALAR_REVIEW_KINDS, "periodic_review_due", UNCONDITIONED_BLOCKED_BACKLOG, "executor_handoff_replan_required",
 ]);
 const INCOMING_DELEGATION_REVIEW_KIND = "unlinked_incoming_delegation";
+export const EXECUTOR_HANDOFF_REPLAN_KIND = "executor_handoff_replan_required";
+
+export function readHandoffReviewFrontierRevision(kind: unknown, value: unknown): string | null {
+  return kind === EXECUTOR_HANDOFF_REPLAN_KIND && typeof value === "string" && BARE_SHA256_PATTERN.test(value)
+    ? value : null;
+}
+
+// A revision belongs to a particular transfer, including a return to the same
+// executor. All IO (host alias resolution, journals and publication) stays local.
+function projectExecutorHandoff(request: JsonObject): JsonObject {
+  const ledger = requireJsonObject(request.ledger, "executor handoff ledger");
+  const current = jsonObject(ledger.active_executor);
+  const pending = object(ledger.pending_cutover);
+  const acknowledged = Array.isArray(ledger.acknowledged_revisions) ? ledger.acknowledged_revisions : [];
+  const revision = readHandoffReviewFrontierRevision(EXECUTOR_HANDOFF_REPLAN_KIND, pending.frontier_revision);
+  if (request.event === "pending") {
+    return {review: pending.replan_required === true && revision && !acknowledged.includes(revision)
+      ? {agent_id: ledger.agent_id, frontier_revision: revision} : null};
+  }
+
+  const receiver = requireJsonObject(request.receiver, "executor handoff receiver");
+  const target = requireNonEmptyString(receiver.executor_id, "executor_id");
+  const session = receiver.native_session_id;
+  const at = requireNonEmptyString(receiver.bound_at, "bound_at");
+  const changes: JsonObject = {};
+  if (request.event === "observe") {
+    // A late result may neither rebind the receiver nor retire a later review.
+    if (current && current.executor_id !== target) return {changes};
+    if (!current) changes.active_executor = receiver;
+    const committed = request.turn_committed === true;
+    if ((request.work_attempted === true || committed) && ledger.has_prior_work !== true) {
+      changes.has_prior_work = true;
+    }
+    if (!committed || pending.to_executor !== target || !revision) return {changes};
+    if (pending.replan_required === true && !(Array.isArray(request.triggers) && request.triggers.some(item => {
+      const trigger = object(item);
+      return readHandoffReviewFrontierRevision(trigger.kind, trigger.frontier_revision) === revision;
+    }))) return {changes};
+    changes.acknowledged_revisions = (acknowledged.includes(revision)
+      ? acknowledged : [...acknowledged, revision]).slice(-16);
+    changes.pending_cutover = null;
+    return {changes};
+  }
+
+  // A bounded history can establish prior work, never erase a durable positive.
+  const priorWork = ledger.has_prior_work === true || request.prior_work === true;
+  if (request.event === "ensure") {
+    if (!current?.executor_id) return {changes: {active_executor: receiver, has_prior_work: priorWork}};
+    if (current.executor_id === target) {
+      if (session && session !== current.native_session_id) {
+        changes.active_executor = {...current, native_session_id: session};
+        if (pending.to_executor === target) changes.pending_cutover = {...pending, native_session_id: session};
+      }
+      return {changes};
+    }
+  } else if (request.event !== "cutover") {
+    throw new EffectRuntimeRequestError("unknown executor handoff event");
+  }
+
+  const source = (request.event === "cutover" && request.source_executor) || current?.executor_id;
+  const from = source || "attached_handoff";
+  // Preserve the v0 compact ASCII tuple, including non-ASCII native session IDs.
+  const key = [ledger.goal_id, ledger.agent_id, from, target, session || "", at];
+  const history = Array.isArray(ledger.cutover_history) ? [...ledger.cutover_history] : [];
+  if (source && source !== target) history.push({from_executor: source, to_executor: target, cutover_at: at});
+  return {changes: {
+    active_executor: {...receiver, host: receiver.host || target.split(":", 1)[0]},
+    has_prior_work: priorWork, cutover_history: history.slice(-16),
+    pending_cutover: {
+      frontier_revision: createHash("sha256").update(pythonJson(key)).digest("hex"),
+      from_executor: from, to_executor: target, cutover_at: at, native_session_id: session,
+      prior_transcript_path: request.prior_transcript_path ?? pending.prior_transcript_path ?? null,
+      orientation_acknowledged: false, replan_required: request.explicit_replan === true || priorWork,
+    },
+  }};
+}
 
 export function readDelegationReviewFrontierRevision(kind: unknown, value: unknown): string | null {
   if (kind !== INCOMING_DELEGATION_REVIEW_KIND || typeof value !== "string" ||
@@ -78,6 +156,7 @@ const REPLAN_PLANNING_GUIDANCE = [
     "actual work and evidence, even with open Todos. Choose useful eligible work and its full marginal cost; " +
     "Todo order and provisional agent-created candidate rules are revisable. " +
     "A due review can keep the path or reorder or replace unfinished work. It never forces a pivot. " +
+    `If a method is missing, ${CAPABILITY_DISCOVERY_GUIDANCE} ` +
     "Do not shrink requested goals or relax frozen acceptance, priorities, authority, budget or stops; " +
     "do not rewrite criteria after failure. Documents, peers and planning grant no authority.",
   "Claim achieved only with current authoritative evidence for every requirement. " +
@@ -87,6 +166,7 @@ const REPLAN_PLANNING_GUIDANCE = [
     "An empty Todo queue is not a scope limit. Otherwise explain why no such step remains; " +
     "do not invent work or consume budget merely to stay active.",
   "Use existing Vision/path_delta for evidence, judgment and justified no-change. " +
+    "If responsibilities may change, check agent-directory --goal-id <goal> --agent-id <self> --routing-for <action-kind>. " +
     "Use goal-acceptance prepare-objective or native prepare_goal_objective for direct user changes to this Goal's purpose or lasting duties. " +
     "Keep commitments. Reconcile its Todos. Explicit new Goals use creation. Distinguish scope conflicts, evidence gaps and stale display. " +
     "Reuse pending proposals and inline facts. Read only missing context. No polls or per-Turn revision receipts. " +
@@ -158,6 +238,9 @@ export function parseReceiptReviewCheckpoints(kind: unknown, value: unknown): Js
   if (kind === UNCONDITIONED_BLOCKED_BACKLOG && readBlockedReviewRevision(value)) {
     return [{kind, frontier_revision: value}];
   }
+  if (readHandoffReviewFrontierRevision(kind, value) !== null) {
+    return [{kind, frontier_revision: value}];
+  }
   return null;
 }
 
@@ -187,6 +270,36 @@ function isExternalReview(obligation: JsonObject): boolean {
 // cannot opt an obligation out of the review.
 const STRIDE_REVIEW_TRIGGERS = new Set(["periodic_review_due", "typed_progress_repeat",
   "no_progress_streak", "repeated_action_loop", "external_progress_review_drift"]);
+function onlyPeriodic(obligation: JsonObject): boolean {
+  const kinds = triggerKinds(obligation);
+  return kinds.length === 1 && kinds[0] === "periodic_review_due" &&
+    (obligation.trigger_count === undefined && obligation.omitted_trigger_kind_counts === undefined ||
+      hasCompleteReceiptTriggers(obligation));
+}
+
+// Compare the prepared durable Vision, never mutable evidence IDs, counters,
+// path narration or patch summaries. History refs keep their original meaning.
+export function retainedVision(vision: JsonObject): JsonObject | null {
+  const patch = object(vision.vision_patch);
+  const entries = strings(vision.todo_delta);
+  if (!patch.acceptance_summary || !["continue", "no_change"].includes(String(object(vision.path_delta).outcome)) ||
+      !entries.length || entries.length > VISION_TODO_DELTA_ENTRY_LIMIT ||
+      !entries.every(entry => /^retain\s*:\s*[a-z0-9][a-z0-9._:-]{0,127}$/i.test(entry))) return null;
+  return {todo_ids: entries.map(entry => entry.slice(entry.indexOf(":") + 1).trim()),
+    vision_digest: canonicalAuthoritySha256(GOAL_VISION_DURABLE_FIELDS.map(key => patch[key] ?? null))};
+}
+
+// Full-history replay can qualify a source citation outside the display cap.
+function citesRetainedWork(ids: string[], follow: JsonObject, stride: JsonObject | null, replay: unknown): boolean {
+  const citations = strings(object(stride?.previous_review).evidence_refs);
+  const rows = object(replay).citations;
+  if (Array.isArray(rows)) return rows.some(row => object(row).declared_work === true &&
+    strings(object(row).linked_todo_ids).some(id => ids.includes(id)));
+  return Array.isArray(follow.planned_work) && follow.planned_work.map(object).some(row =>
+    ids.includes(String(row.todo_id)) && [...strings(row.observation_refs), ...strings(row.ordinary_evidence_refs)]
+      .some(ref => citations.includes(ref)));
+}
+
 function requiresStrideDecision(obligation: JsonObject): boolean {
   return triggerKinds(obligation).some(kind => STRIDE_REVIEW_TRIGGERS.has(kind));
 }
@@ -508,7 +621,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
   const checkpointStop = reviewContractStop ?? (reviewStop && reviewStop.length <= 240 &&
       reviewStop !== AUTONOMOUS_REPLAN_DIGEST_COMPATIBILITY_STOP_CONDITION ? reviewStop : null);
   if (request.guard_scoped &&
-      checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null) &&
+      checkpoints !== null && (checkpoints.length > 1 || reviewStop !== null || reviewKind === EXECUTOR_HANDOFF_REPLAN_KIND) &&
       checkpointStop !== null && typeof request.agent_id === "string" && request.agent_id.trim()) {
     return {obligation: {schema_version: "autonomous_replan_obligation_v0",
       required: true, obligation_id: selected, agent_id: request.agent_id,
@@ -521,7 +634,7 @@ function preserveReceiptBoundObligation(request: JsonObject): JsonObject {
   // A newer request or revision may produce the same kind and stop clause.
   // Its frontier must never be borrowed to close this admitted review.
   if (request.guard_scoped && current !== null && reviewKind !== INCOMING_DELEGATION_REVIEW_KIND &&
-      reviewKind !== UNCONDITIONED_BLOCKED_BACKLOG &&
+      reviewKind !== UNCONDITIONED_BLOCKED_BACKLOG && reviewKind !== EXECUTOR_HANDOFF_REPLAN_KIND &&
       currentReviewKind === reviewKind &&
       currentStop !== null && (currentStop === reviewStop ||
         (BARE_SHA256_PATTERN.test(reviewDigest) &&
@@ -596,6 +709,7 @@ export function requiredSemanticOutcomes(obligation: JsonObject): SemanticOutcom
   // Explicit capability/acceptance outcome restrictions above still apply.
   return requiresStrideDecision(obligation) || kinds.some(kind => kind === "long_todo_chain" ||
     kind === "periodic_review_due" || kind === "workspace_guard_stall" ||
+    kind === EXECUTOR_HANDOFF_REPLAN_KIND ||
     kind === UNCONDITIONED_BLOCKED_BACKLOG || EXTERNAL_REVIEW_TRIGGERS.has(kind))
     ? ["fresh_vision_path_outcome", ...PROGRESS_OUTCOMES] : [...PROGRESS_OUTCOMES];
 }
@@ -769,6 +883,7 @@ export function projectReplanWriteback(value: unknown): JsonObject {
 
 export function projectReplanSemantics(value: unknown): JsonObject {
   const request = requireJsonObject(value, "work_item.replan_semantics params");
+  if (request.operation === "executor_handoff") return projectExecutorHandoff(request);
   if (request.operation === "lifecycle_source") return lifecycleSource(request);
   if (request.operation === "lifecycle_obligation") {
     const obligation = lifecycleObligation(request);
@@ -781,7 +896,8 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (request.operation === "receipt_bound_successor_review") {
     const review = object(request.receipt_review);
     if (review.kind !== "vision_acceptance_gap" &&
-        !(review.kind === INCOMING_DELEGATION_REVIEW_KIND && review.trigger_checkpoints !== undefined)) {
+        !(review.kind === INCOMING_DELEGATION_REVIEW_KIND && review.trigger_checkpoints !== undefined) &&
+        !(review.kind === EXECUTOR_HANDOFF_REPLAN_KIND && review.trigger_checkpoints !== undefined)) {
       return {obligation: null};
     }
     return preserveReceiptBoundObligation({selected_obligation_id: request.selected_obligation_id,
@@ -795,8 +911,10 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     const delegationCheckpoints = packDelegationReviewCheckpoints(triggers);
     const kind = delegationCheckpoints === null ? receiptReviewKind(obligation) : INCOMING_DELEGATION_REVIEW_KIND;
     const blockedRevision = kind === UNCONDITIONED_BLOCKED_BACKLOG ? object(triggers[0]).frontier_revision : null;
+    const handoffRevision = kind === EXECUTOR_HANDOFF_REPLAN_KIND ? object(triggers[0]).frontier_revision : null;
     const checkpoints = typeof blockedRevision === "string" && readBlockedReviewRevision(blockedRevision)
-      ? blockedRevision : delegationCheckpoints;
+      ? blockedRevision
+      : readHandoffReviewFrontierRevision(kind, handoffRevision) ?? delegationCheckpoints;
     // A simple review stores only its kind and complete stop contract. Other
     // mixed, restricted, lifecycle and capability obligations must retain
     // source-specific evidence and discharge rules through their own owners.
@@ -804,6 +922,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       obligation.required === true && kind !== null &&
       hasCompleteReceiptTriggers(obligation) &&
       (kind !== INCOMING_DELEGATION_REVIEW_KIND || checkpoints !== null) &&
+      (kind !== EXECUTOR_HANDOFF_REPLAN_KIND || checkpoints !== null) &&
       typeof request.agent_id === "string" && request.agent_id.trim() &&
       obligation.agent_id === request.agent_id &&
       obligation.resolution_mode == null && obligation.capability_guard == null &&
@@ -823,6 +942,13 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   }
   const required = requiredSemanticOutcomes(obligation);
   const externalReview = isExternalReview(obligation);
+  const context = object(obligation.replan_context);
+  const follow = object(context.decision_followthrough);
+  const prior = object(follow.periodic_retention);
+  const priorIds = triggerKinds(obligation).includes("periodic_review_due") ? strings(prior.todo_ids) : [];
+  const retentionRule = "Before retaining the same work again, compare closeout, a bounded next step and other runnable work. " +
+    "Use stride_decision.previous_review to cite subsequent work on the retained Todo when available. " +
+    "Keep missing results unknown. Continuing with evidence is allowed.";
   if (request.operation === "requirements") {
     const strideControl = strideControlContract(object(obligation.replan_context), obligation.obligation_id);
     const writeback = writebackProjection(required, externalReview);
@@ -839,15 +965,31 @@ export function projectReplanSemantics(value: unknown): JsonObject {
             "Write back and spend with the original settlement_plan identity, not a later obligation.",
         }};
     }
+    const offerChoice = request.normal_delivery_allowed === true && onlyPeriodic(obligation) &&
+      Boolean(strideControl.reference_context_id);
     if (requiresStrideDecision(obligation)) {
       const contract = object(writeback.writeback_contract);
       writeback.cli_semantic_args = VISION_CLI_ARGS;
       writeback.writeback_contract = {...contract,
         preferred_input: "evidence_linked_vision_path",
-        required_fields: [...new Set([...strings(contract.required_fields), "agent_vision.stride_decision"])],
+        required_fields: [...strings(contract.required_fields).filter(field => field !== "agent_vision.stride_decision"),
+          offerChoice ? "agent_vision.periodic_review" : "agent_vision.stride_decision"],
         path_outcomes: [...FRESH_PATH_DISPOSITIONS, "stop"],
-        rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
-          String(contract.rule ?? "")};
+        ...(priorIds.length ? {repeat_retention: {todo_ids: priorIds, rule: retentionRule}} : {}),
+        ...(offerChoice ? {
+          periodic_review: {reference_context_id: strideControl.reference_context_id,
+            reference_obligation_id: obligation.obligation_id, options: [true, false]},
+          rule: "Choose once in agent_vision.periodic_review. Copy both reference IDs from stride_control. " +
+            (priorIds.length ? "Use review=true for repeat retention. " : "") +
+            "review=false: retain this active Todo with evidence-linked path_delta continue/no_change and omit stride_decision. " +
+            "Even with other plan entries, after continue/no_change on this Todo cite its subsequent progress evidence_ref from " +
+            "decision_followthrough (ordinary_work.evidence or advanced observations) in path_delta.evidence_refs. " +
+            "If uncertain, choose review=true. " +
+            "review=true: review now with stride_decision even if retaining the route. Keep all gates and settle this Turn once.",
+        } : {
+          rule: "This cadence or observed-stall review must record a current evidence-linked stride_decision before any typed progress, successor, blocker or terminal outcome can settle it. " +
+            String(contract.rule ?? ""),
+        })};
     }
     return {required_any_of: required, planning_guidance: REPLAN_PLANNING_GUIDANCE,
       stride_control: strideControl,
@@ -862,11 +1004,21 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const vision = object(request.agent_vision);
   const patch = object(vision.vision_patch);
   const path = object(vision.path_delta);
-  const context = object(obligation.replan_context);
   const [strideDecision] = normalizeStrideDecision(vision.stride_decision);
   const hasMetaGoal = strideDecision?.meta_goal != null;
   const selectedComparison = object(strideDecision?.explore_review).selected_candidate != null;
-  const requiredStrideReview = requiresStrideDecision(obligation);
+  const choice = periodicReviewChoice(vision.periodic_review);
+  const retained = request.bound_work_todo_id;
+  if (choice && (!onlyPeriodic(obligation) || typeof retained !== "string" || !retained ||
+      choice.reference_obligation_id !== obligation.obligation_id ||
+      choice.reference_context_id !== context.context_id)) {
+    throw new EffectRuntimeRequestError("periodic_review requires the current periodic-only Todo guard and review context");
+  }
+  const continueWork = choice?.review === false;
+  const retention = priorIds.length ? retainedVision(vision) : null;
+  const repeatedIds = retention && retention.vision_digest === prior.vision_digest
+    ? strings(retention.todo_ids).filter(id => priorIds.includes(id)) : [];
+  const requiredStrideReview = !continueWork && requiresStrideDecision(obligation);
   const pathOutcome = String(path.outcome ?? "").trim();
   const evidenceLinkedPath = Boolean(String(patch.acceptance_summary ?? "").trim() &&
     (FRESH_PATH_DISPOSITIONS.has(pathOutcome) || pathOutcome === "stop") && strings(path.evidence_refs).length);
@@ -879,14 +1031,31 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // reviews and evidence-driven replans keep their own settlement rules.
   const emptyAdvancementFrontier = freshPath && request.open_runnable_advancement_count === 0 &&
     triggerKinds(obligation).some(kind => kind === "periodic_review_due" || kind === "long_todo_chain");
+  const runnableCount = request.open_runnable_advancement_count;
+  if (continueWork && (strideDecision || !freshPath || request.runnable_bound_todo_id !== retained ||
+      typeof runnableCount !== "number" || !Number.isSafeInteger(runnableCount) || runnableCount < 1 ||
+      !["continue", "no_change"].includes(pathOutcome) || vision.state !== "active" ||
+      !strings(vision.todo_delta).includes("retain:" + retained))) {
+    throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
+  }
+  // Missing provenance is a recoverable review decision, not malformed input.
+  const previous = object(object(context.decision_followthrough).previous_decision);
+  const replay = object(request.stride_review_evidence);
+  const unsupportedRepeat = continueWork && previous.todo_id === retained &&
+    ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
+    (replay.previous_decision_ref !== previous.evidence_ref || replay.continuation_todo_id !== retained ||
+     typeof replay.evidence_ref !== "string" || !strings(path.evidence_refs).includes(replay.evidence_ref));
   const independentStride = isLiveStrideDecisionSchema(strideDecision?.schema_version);
-  const missingStride = (freshPath || requiredStrideReview) &&
+  const missingStride = unsupportedRepeat || !continueWork && (freshPath || requiredStrideReview) &&
     (!strideDecision || !independentStride);
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
     strideDecision.reference_obligation_id !== obligation.obligation_id;
   const reviewContextChanged = !!strideDecision
     && (requiredStrideReview || selectedComparison || hasMetaGoal) && strideDecision.reference_context_id !== context.context_id;
+  const observed = strings(prior.observed_todo_ids).filter(id => repeatedIds.includes(id));
+  const repeatWithoutReview = (continueWork && repeatedIds.length > 0) ||
+    (observed.length > 0 && !citesRetainedWork(observed, follow, strideDecision, request.stride_review_evidence));
   const reviewMismatch = strideDecision
     ? reviewContextChanged
       ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
@@ -919,11 +1088,12 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   if (freshPath && !missingStride && !staleStride && !reviewMismatch && !outcomes.includes("fresh_vision_path_outcome")) {
     outcomes.push("fresh_vision_path_outcome");
   }
-  if (repeatsClosedStage || emptyAdvancementFrontier || staleStride || missingStride || reviewMismatch) {
+  if (repeatWithoutReview || repeatsClosedStage || emptyAdvancementFrontier || staleStride || missingStride || reviewMismatch) {
     outcomes = outcomes.filter(outcome => outcome !== "fresh_vision_path_outcome");
   }
-  const satisfying = inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
+  const satisfying = repeatWithoutReview || inconsistentTerminal || ((requiredStrideReview || hasMetaGoal) && (missingStride || missingStridePath || staleStride || reviewMismatch))
     || (selectedComparison && (staleStride || reviewMismatch))
+    || unsupportedRepeat
     ? [] : outcomes.filter(outcome => required.includes(outcome as SemanticOutcome));
   const emptyFrontierRefused = emptyAdvancementFrontier && !satisfying.length && !inconsistentTerminal;
   const replayRefused = (replayed || knownBlocker) && !satisfying.length && !inconsistentTerminal;
@@ -931,6 +1101,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   return {
     schema_version: "replan_semantic_delta_v0", accepted: satisfying.length > 0,
     outcomes, satisfying_outcomes: satisfying, required_any_of: required,
+    ...(choice && satisfying.length ? {periodic_review: choice} : {}),
     observation_fingerprint: observation.observation_fingerprint ?? null,
     // The write-time owner already resolved this complete basis. Return it on
     // a same-obligation mismatch instead of asking the consumer to guess a new
@@ -949,10 +1120,12 @@ export function projectReplanSemantics(value: unknown): JsonObject {
       },
     } : {}),
     reason: satisfying.length ? "writeback changes an outcome accepted by this obligation source"
+      : unsupportedRepeat ? "Repeated periodic_review=false requires a subsequent progress evidence_ref for this Todo in path_delta.evidence_refs. Use review=true with stride_decision to reassess without switching tasks."
       : missingStride ? "enabled stride review requires agent_vision.stride_decision with independent axes/reasons and minimum_evidence from the delivered control contract"
       : missingStridePath ? "due stride review requires an evidence-linked Vision path, including a supported terminal stop"
       : staleStride ? "stride decision must reference the admitted replan obligation; reassess against its evidence"
       : reviewMismatch ? reviewMismatch
+      : repeatWithoutReview ? retentionRule
       : repeatsClosedStage ? "The previous stage is already closed. Establish the next bounded vision or record an evidenced lane disposition."
       : emptyFrontierRefused ? "The current agent has no runnable advancement Todo. Create a runnable successor, record a new concrete blocker, or verify terminal coverage before closing this replan."
       : inconsistentTerminal ? "coverage-backed no-follow-up requires agent_vision.state=no_followup and path_delta.outcome=stop"
@@ -961,10 +1134,12 @@ export function projectReplanSemantics(value: unknown): JsonObject {
         : "external progress review does not accept a typed observation already claimed in the obligation window")
       : identityRefused ? "external progress review accepts a new surface, hypothesis or probe family only with evidence ids absent from the evaluated baseline and every claim in the obligation window"
       : "writeback does not satisfy this obligation's typed outcomes",
-    ...(missingStride && !satisfying.length ? {reason_code: "stride_decision_required"}
+    ...(unsupportedRepeat ? {reason_code: "periodic_retention_requires_review"}
+      : missingStride && !satisfying.length ? {reason_code: "stride_decision_required"}
       : missingStridePath && !satisfying.length ? {reason_code: "stride_path_evidence_required"}
       : staleStride && !satisfying.length ? {reason_code: "stride_reference_obligation_mismatch"}
       : reviewMismatch && !satisfying.length ? {reason_code: "stride_review_basis_mismatch"}
+      : repeatWithoutReview ? {reason_code: "periodic_retention_requires_review"}
       : emptyFrontierRefused ? {reason_code: "replan_empty_frontier_requires_actionable_transition"}
       : inconsistentTerminal ? {reason_code: "no_followup_vision_path_inconsistent"}
       : replayRefused ? {reason_code: "progress_observation_replayed"}

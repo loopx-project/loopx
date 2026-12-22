@@ -37,6 +37,10 @@ export function isSubagentRefreshTool(tool: unknown): boolean {
   return typeof tool === 'string' && SUBAGENT_REFRESH_TOOLS.has(tool);
 }
 
+export function isAsyncSubagentHost(agent: string): boolean {
+  return agent === 'agy' || agent.startsWith('agy:') || agent === 'codex' || agent.startsWith('codex:');
+}
+
 export function sanitizeSubagentLabel(value: unknown, limit: number): string | undefined {
   if (typeof value !== 'string' || !Number.isFinite(limit) || limit <= 0) return undefined;
   const text = value.trim().replace(/\s+/g, ' ');
@@ -61,7 +65,9 @@ export function conversationIdOf(output: unknown): string | undefined {
     }
     const created = /^Created the following subagent:\s*([\s\S]+)$/.exec(text.trim());
     if (created) {
-      try { output = JSON.parse(created[1]!); } catch { return; }
+      // AGY can append this protocol notice outside the JSON. Never search arbitrary prose for an id.
+      const payload = created[1]!.replace(/\r?\nThe subagent will send you a message when it has completed its task or requires guidance\. There is no need to poll for its response\.$/, '');
+      try { output = JSON.parse(payload); } catch { return; }
     } else {
       const field = /^[ \t]*conversationId:[ \t]*([A-Za-z0-9._:-]{6,128})[ \t]*$/m.exec(text);
       if (field) return field[1];

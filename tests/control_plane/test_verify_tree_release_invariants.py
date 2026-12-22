@@ -25,8 +25,8 @@ from typing import Any
 
 import pytest
 
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
 from loopx.control_plane.coordination.local_authority import (
     LocalCoordinationAuthorityRejection,
     read_canonical_todos_if_promoted,
@@ -63,7 +63,7 @@ from tests.capabilities.test_pr_wait_observation import _invoke_turn
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
     initialize_canonical_source_fixture,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
     read_fixture_todos,
     run_json_cli_inprocess,
 )
@@ -73,21 +73,24 @@ from tests.test_loopx_turn_driver import _write_live_fixture
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.fixture(autouse=True)
-def _cleanup_effect_runtime():
-    yield
-    restart_effect_runtime(wait_for_exit=True)
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    """Share the worker's Effect process, never a case's registry or authority."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "verify-tree-release"):
+        # A stdio process can predate this module's SQLite settings.
+        restart_effect_runtime(wait_for_exit=True)
+        try:
+            yield
+        finally:
+            restart_effect_runtime(wait_for_exit=True)
 
 
 def _setup_canonical_todo_workspace(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     *,
     provider: str,
     handoff_mode: str = "soft_claim",
 ) -> tuple[Path, Path, Path]:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"
     state = project / ".codex/goals/goal-verify/ACTIVE_GOAL_STATE.md"
@@ -164,10 +167,9 @@ def _canonical_records(registry: Path) -> dict[str, dict[str, Any]]:
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_metric_evidence_requires_the_current_owner_threshold(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
-    registry, runtime, _ = _setup_canonical_todo_workspace(tmp_path, monkeypatch, provider=provider)
+    registry, runtime, _ = _setup_canonical_todo_workspace(tmp_path, provider=provider)
     project = tmp_path / "project"
     report = project / "metric.json"
     report.write_text(json.dumps({"control_plane_tax_ratio": "0.04"}), encoding="utf-8")
@@ -259,11 +261,10 @@ def test_verify_tree_metric_evidence_requires_the_current_owner_threshold(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_boundary_text_validation_preserves_canonical_state(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     registry, runtime, state = _setup_canonical_todo_workspace(
-        tmp_path, monkeypatch, provider=provider
+        tmp_path, provider=provider
     )
     assert normalize_new_todo("  Verify\u2003tree   task  ") == "Verify tree task"
     with pytest.raises(ValueError, match="todo text must not be empty"):
@@ -316,11 +317,10 @@ def test_verify_tree_boundary_text_validation_preserves_canonical_state(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_stale_lease_generation_isolation(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     registry, runtime, state = _setup_canonical_todo_workspace(
-        tmp_path, monkeypatch, provider=provider, handoff_mode="hard_lease"
+        tmp_path, provider=provider, handoff_mode="hard_lease"
     )
     acquired = acquire_task_lease(
         registry_path=registry,
@@ -484,10 +484,8 @@ def test_verify_tree_stale_lease_generation_isolation(
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_verify_tree_basis_consistency_fold_guard_keeps_raw_on_mismatch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     todo_id = "todo_fold"
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider, todo_id=todo_id)
     goal_id, agent_id = "loopx-turn-fixture", "codex-fixture"
@@ -704,7 +702,6 @@ def _settlement_turn(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> tuple[list[str], Path, Path, Path]:
     """Use the same Codex adapter and independent artifact check for normal and interrupted settlement."""
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
     executable, invocations = _fake_codex(tmp_path)
     output_stmt = 'result.update(json.loads(os.environ.get("FAKE_CODEX_RESULT_FIELDS", "{}")))'
@@ -924,14 +921,11 @@ def test_verify_tree_spend_commit_survives_failed_receipt_repair(
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     """Invariant 5: presentation caps must never drop a peer's ready deferred todo."""
     from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = fixture(tmp_path)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
 
@@ -983,14 +977,11 @@ def test_verify_tree_multi_agent_deferred_resume_not_starved_by_display_limit(
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_unclaimed_cross_peer_blocked_successor_does_not_park_other_agents(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     """Invariant 6: unclaimed deferred work waiting on peer B must not park peer A."""
     from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, cli, fixture
 
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = fixture(tmp_path)
     prefix = state.read_text(encoding="utf-8").split("## Agent Todo")[0]
     state.write_text(
@@ -1299,7 +1290,7 @@ if (failure === "checkout") {
             str(repository), commit, failure or "",
         ],
         cwd=REPO_ROOT,
-        env={**os.environ, "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
+        env={**os.environ, "LC_ALL": "C", "TMPDIR": str(scratch), "TEMP": str(scratch), "TMP": str(scratch),
              "GIT_INDEX_FILE": str(tmp_path / "other-index")},
         capture_output=True,
         text=True,
@@ -1316,15 +1307,11 @@ if (failure === "checkout") {
 @pytest.mark.parametrize("provider", ["file", "sqlite"], ids=["file", "sqlite"])
 def test_verify_tree_workspace_guard_replan_precedence_and_bounce_escalation(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     provider: str,
 ) -> None:
     """Invariant 8: workspace_guard never silences replanning, and consecutive bounces trip workspace_guard_stall."""
     from loopx.control_plane.quota.decision_summary import resolve_quota_run_decision
     from tests.control_plane.test_dated_vision_wait_cli import AGENT, GOAL, fixture
-
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
 
     # Direct precedence check: workspace_guard never suppresses autonomous_replan_required
     # while keeping normal_delivery_allowed, recovery_delivery_allowed, and workspace_repair_allowed False.

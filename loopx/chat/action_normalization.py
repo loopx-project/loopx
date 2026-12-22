@@ -76,7 +76,7 @@ class ChatActionNormalizationMixin:
     def _resolve_configured_workspace_subpath(
         self, parameters: Mapping[str, object], workspace_ref: str
     ) -> tuple[Path, dict[str, object]] | None:
-        from ..chat_actions import ProtectedActionGate, goal_workspace_ref
+        from .actions import ProtectedActionGate, goal_workspace_ref
 
         if parameters.get("open_session") is not False:
             return None
@@ -126,9 +126,9 @@ class ChatActionNormalizationMixin:
     def _normalize(
         self, action_kind: str, parameters: Mapping[str, Any]
     ) -> dict[str, Any]:
-        # Imported lazily to retain the compatibility helpers in chat_actions
+        # Imported lazily to retain the compatibility helpers in chat.actions
         # without introducing a module initialization cycle.
-        from ..chat_actions import (
+        from .actions import (
             ProtectedActionGate,
             _digest,
             _normalize_cadence,
@@ -501,6 +501,7 @@ class ChatActionNormalizationMixin:
                     "clear_priority",
                     "status",
                     "note",
+                    "evidence",
                     "agent_id",
                     "endpoint_id",
                     "operation",
@@ -525,11 +526,12 @@ class ChatActionNormalizationMixin:
                 "block",
                 "defer",
                 "complete",
+                "supersede",
                 "successor",
                 "archive",
             }:
                 raise ValueError(
-                    "todo.update operation must be edit, reassign, block, defer, complete, successor, or archive"
+                    "todo.update operation must be edit, reassign, block, defer, complete, supersede, successor, or archive"
                 )
             result["operation"] = operation
             if values.get("role") is not None:
@@ -562,6 +564,10 @@ class ChatActionNormalizationMixin:
                 result["status"] = status
             if values.get("note"):
                 result["note"] = _text(values["note"], field="note", limit=600)
+            if values.get("evidence"):
+                if operation != "complete":
+                    raise ValueError("todo.update evidence requires operation=complete")
+                result["evidence"] = _text(values["evidence"], field="evidence", limit=600)
             if "priority" in values:
                 result["priority"] = values["priority"]
             if values.get("endpoint_id"):
@@ -608,6 +614,7 @@ class ChatActionNormalizationMixin:
             required_by_operation = {
                 "reassign": "agent_id",
                 "defer": "resume_when",
+                "supersede": "successor_todo_ids",
                 "successor": "successor_todo_ids",
             }
             required = required_by_operation.get(operation)
@@ -1008,6 +1015,7 @@ class ChatActionNormalizationMixin:
                     "session_id",
                     "endpoint_id",
                     "signal_scope",
+                    "claim_operation_id",
                 },
             )
             goal_id = _opaque(values.get("goal_id"), field="goal_id")
@@ -1058,6 +1066,11 @@ class ChatActionNormalizationMixin:
                 raise ValueError(
                     "monitor edit requires target, target_key, cadence, stop_condition, or signal_scope"
                 )
+            if "claim_operation_id" in values:
+                claim = values["claim_operation_id"]
+                if operation != "edit" or not isinstance(claim, str):
+                    raise ValueError("claim_operation_id requires a monitor edit and an opaque claim reference")
+                result["claim_operation_id"] = _opaque(claim, field="claim_operation_id")
             return result
         if action_kind == "pr.merge":
             values = self._allowed_parameters(

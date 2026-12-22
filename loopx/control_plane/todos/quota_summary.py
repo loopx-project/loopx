@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from copy import deepcopy
 from typing import cast
 
 from ..goals.goal_vision_policy import COMPLETED_TODO_CHAIN_REPLAN_THRESHOLD
+from ..runtime.json_clone import clone_json_value
 from ..runtime.time import now_utc
 from .frontier_deadline import todo_summary_frontier_deadline
 from .quota_selection import (
@@ -262,11 +262,8 @@ def compact_quota_todo_summary_for_payload(summary: PayloadView) -> Payload:
     compact: Payload = {}
     compacted_lanes: dict[str, dict[str, int]] = {}
     for key, value in summary.items():
-        if key == "advancement_frontier_revision_index":
-            # Decision input is complete by construction, but it is not an
-            # agent-facing diagnostic surface.
-            continue
-        if key in {"source_completeness", "closure_intent"}:
+        # Keep internal decision inputs out of the public summary.
+        if key in {"advancement_frontier_revision_index", "advancement_choice", "source_completeness", "closure_intent"}:
             continue
         if isinstance(value, list):
             limit = QUOTA_PAYLOAD_LANE_LIMITS.get(key, QUOTA_PAYLOAD_VISIBILITY_LANE_LIMIT)
@@ -503,14 +500,11 @@ def select_quota_todo_summaries(
 
 def select_quota_todo_summaries_with_terminal(
     user_source: object, agent_source: object, *, agent_identity: PayloadView | None,
+    bound_work_todo_id: str | None = None,
     consume_backlog_hygiene: bool = False,
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, list[Payload]]:
-    """Read two summaries and complete Agent terminal rows in one transaction.
-
-    Reuse the typed quota and display owners while requesting only consumed
-    views. Ordinary quota retains its own full displays and prepared wait facts.
-    """
+    """Read both summaries and the full Agent terminal view in one typed transaction."""
     from .quota_selection import _decode_quota_summary_wire
 
     sources: list[tuple[str, Payload]] = [
@@ -526,9 +520,11 @@ def select_quota_todo_summaries_with_terminal(
             display_view_names=["terminal"] if role == "agent" else None,
         )
         if role == "agent":
-            attach_backlog_hygiene_request(
+            summary_request = attach_backlog_hygiene_request(
                 request, consume_backlog_hygiene=consume_backlog_hygiene,
             )
+            if summary_request is not None and bound_work_todo_id:
+                summary_request["bound_work_todo_id"] = bound_work_todo_id
         requests.append(request)
     summaries: dict[str, Payload] = {}
     terminal: list[Payload] = []
@@ -553,7 +549,8 @@ def select_quota_todo_contexts(
     user_canonical: object, user_asset: object, agent_canonical: object, agent_asset: object,
     *, agent_identity: PayloadView | None, available_capabilities: object,
     reuse_fresh_canonical_snapshot: bool = False, consume_vision_wait_basis: bool = True,
-    include_execution_holds: bool = False,
+    include_execution_holds: bool = False, monitor_history: PayloadView | None = None,
+    progress_todo_ids: Sequence[str] = (),
     consume_backlog_hygiene: bool = False, hygiene_ack_sources: Sequence[PayloadView] = (),
     backlog_hygiene_out: Payload | None = None,
 ) -> tuple[Payload | None, Payload | None, dict[str, list[Payload]], list[Payload]]:
@@ -573,10 +570,14 @@ def select_quota_todo_contexts(
             available_capabilities=available_capabilities, resolve_capacity=True,
             summary_kind=kind, consume_display_views=role == "agent", include_source_reference=not authority_checks,
         )
+        if role == "agent" and monitor_history:
+            cast(Payload, request["selection"])["monitor_history"] = monitor_history
         summary_req = attach_backlog_hygiene_request(
             request, consume_backlog_hygiene=role == "agent" and consume_backlog_hygiene,
             hygiene_ack_sources=hygiene_ack_sources,
         )
+        if role == "agent" and progress_todo_ids:
+            cast(Payload, request["selection"])["progress_todo_ids"] = progress_todo_ids
         if summary_req is not None:
             if role == "agent" and include_execution_holds and (authority_checks or "source_reference" in summary_req):
                 summary_req["include_execution_holds"] = True
@@ -681,5 +682,5 @@ def select_task_orchestration_authority_items(
         return selected
     if fallback_source_items is not None:
         # Preserve the independent mutable display returned by the old call.
-        return deepcopy(fallback_source_items)
+        return clone_json_value(fallback_source_items)
     return select_quota_todo_source_items(canonical_value, project_asset_value)

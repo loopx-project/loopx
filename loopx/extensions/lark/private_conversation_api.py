@@ -112,6 +112,8 @@ class PrivateConversationRequestMixin:
             return
 
         def diagnostics(row: dict[str, Any]) -> dict[str, Any]:
+            from .private_voice import steward_voice_health
+
             transport = self.server.lark_private_conversations
             binding_id = row["binding_id"]
             owner = row.get("audience", "owner") == "owner"
@@ -123,6 +125,7 @@ class PrivateConversationRequestMixin:
                     **({"ingress": transport.ingress.health(binding_id)}
                        if owner and row["transport_ref"] in lark_profiles and hasattr(transport, "ingress") else {}),
                     **({"owner_attention": transport.owner_attention.health(binding_id)} if steward else {}),
+                    **({"steward_voice": steward_voice_health(row["transport_ref"])} if steward else {}),
                     **({"managed_steward": transport.managed_steward.health(binding_id)}
                        if steward and (row["executor_endpoint_id"] == "codex" or row.get("managed_actor"))
                        and hasattr(transport, "managed_steward") else {}),
@@ -144,18 +147,6 @@ class PrivateConversationRequestMixin:
                 for row in bindings.stop_recoveries(current)],
         }
         send(payload if diagnostic_read else {**selection, **payload})
-
-    def _app_steward(self) -> None:
-        from .conversation_identity import LarkOwnerIdentityUnavailable
-        try:
-            target = self.server.runtime_controller.project_contexts.conversation_bindings.app_steward_target()
-        except LarkOwnerIdentityUnavailable as exc:
-            self._send_error(str(exc), status=409, error_code="lark_owner_identity_unavailable")
-            return
-        except (ValueError, KeyError, OSError, RuntimeError):
-            self._send_error("The selected original steward is unavailable. Check its connection in Settings and retry.", status=409)
-            return
-        self._send_json({"ok": True, **target})
 
     def _select_app_steward(self) -> None:
         try:

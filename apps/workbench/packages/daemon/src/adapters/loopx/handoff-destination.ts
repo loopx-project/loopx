@@ -6,14 +6,14 @@ export function modelValue(value: unknown): value is string {
 }
 
 // Ordered Core permission vocabulary, shared by the attached reader and managed session.
-const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
+export const modes = ['read_only', 'workspace_write', 'unrestricted_explicit'] as const;
 export type PermissionMode = typeof modes[number];
 
 export function knownPermission(mode: unknown): mode is PermissionMode {
   return modes.some(value => value === mode);
 }
 
-function permissions(row: Row) {
+export function permissions(row: Row) {
   const supported = row.managed_handoff_permissions;
   if (!Array.isArray(supported) || !supported.length || !supported.every(knownPermission)) return;
   const ordered = modes.filter(value => supported.includes(value));
@@ -38,6 +38,7 @@ export interface HandoffDestination {
   subscriptions: boolean;
   currentPermission: PermissionMode;
   permissionMode: PermissionMode;
+  permissions?: PermissionMode[];
   reviewed: boolean;
   lowersPermission: boolean;
 }
@@ -45,6 +46,8 @@ export interface HandoffDestination {
 function nativeDestination(row: Row) {
   if (row.agent_id === 'codex') return row.source === 'builtin' && row.adapter_kind === 'codex_app_server'
     && row.trust_scope === 'read_only' && row.managed_unrestricted_available !== true;
+  if (row.agent_id === 'claude-code') return row.source === 'builtin' && row.adapter_kind === 'claude_code_cli'
+    && row.trust_scope === 'read_only' && row.oar_runtime_id === 'claude';
   return row.source === 'builtin_oar' && row.adapter_kind === 'oar_runtime' && row.trust_scope === 'unrestricted_native'
     && modelValue(row.agent_id) && row.oar_runtime_id === (row.agent_id === 'agy-cli' ? 'antigravity' : row.agent_id);
 }
@@ -71,9 +74,12 @@ export function handoffDestinations(from: string, adapters: unknown, requiredMod
     if (row.managed_handoff_supported !== true || id === from || !modelValue(id) || !nativeDestination(row)
       || rows.filter(other => other.agent_id === id).length !== 1) continue;
     const levels = permissions(row);
-    const permissionMode = levels && choose(currentPermission, levels);
+    const codex = id === 'codex' && levels?.includes('workspace_write');
+    // Never carry an unrestricted OAR grant over to a different provider.
+    const permissionMode = codex && currentPermission === 'unrestricted_explicit'
+      ? 'workspace_write' : levels && choose(currentPermission, levels);
     if (!permissionMode) continue;
-    const reviewed = row.source === 'builtin_oar';
+    const reviewed = row.source === 'builtin_oar' || row.agent_id === 'claude-code';
     const unrestricted = permissionMode === 'unrestricted_explicit';
     if (unrestricted && !reviewed) continue;
     const supported = row.managed_session_supported === true && row.tool_calls === true;
@@ -82,10 +88,17 @@ export function handoffDestinations(from: string, adapters: unknown, requiredMod
       : row.available === true);
     destinations.push({ from, id, label: modelValue(row.display_name) ? row.display_name : id,
       available, supported, currentPermission, permissionMode, unrestricted, reviewed,
+      ...(codex && levels && levels.length > 1 ? { permissions: levels } : {}),
       lowersPermission: modes.indexOf(currentPermission) > modes.indexOf(permissionMode),
       subscriptions: !reviewed && row.managed_subscription_supported === true });
   }
   return destinations;
+}
+
+export function permissionRequest(goalId: string, instance: string | null, member: string, updatedAt: string, mode: PermissionMode) {
+  return { goal_id: goalId, goal_instance_id: instance, managed_agent_id: member, if_session_updated_at: updatedAt,
+    from_executor: 'codex', executor: 'codex', permission_only: true, if_permission_mode: mode,
+    confirm_unrestricted: mode === 'unrestricted_explicit' };
 }
 
 export interface TransferSelection {
@@ -94,6 +107,11 @@ export interface TransferSelection {
   effort: string | null;
   permissionMode: PermissionMode;
   confirmUnrestricted: boolean;
+}
+
+/** Shared admission states from Core's continuation preflight. */
+export function preparedContinuationState(state: unknown) {
+  return state === 'eligible' || state === 'waiting' || state === 'scheduled';
 }
 
 export function transferRequest(

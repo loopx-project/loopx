@@ -43,13 +43,14 @@ PayloadView = Mapping[str, object]
 # The endpoint an operator selects to run the steward on the managed executor,
 # and the endpoint the channel runs when nothing is selected. Neither name is
 # "default" beyond that: the shipped default is stated once, in the channel
-# resolution in ``loopx.chat_manager``, so a reader cannot mistake the pair for
+# resolution in ``loopx.chat.manager``, so a reader cannot mistake the pair for
 # two competing defaults. The vocabulary lives here, beside the namespace that
 # validates it, so reading machine configuration never loads the chat layer;
-# ``loopx.chat_manager`` re-exports every name unchanged.
+# ``loopx.chat.manager`` re-exports every name unchanged.
 MANAGER_ENDPOINT_MANAGED = MANAGED_TURN_HOST
 MANAGER_ENDPOINT_INDIVIDUAL = "codex"
 MANAGER_ENDPOINT_ANTIGRAVITY = "antigravity"
+MANAGER_ENDPOINT_AGY_CLI = "agy-cli"
 # Executor kinds name where this channel's model work is billed and bounded
 # rather than which adapter is launched, and they use the same vocabulary as the
 # governed Turn surface: an individual executor runs on one person's own CLI
@@ -61,6 +62,7 @@ MANAGER_EXECUTOR_KIND_MANAGED = EXECUTOR_KIND_MANAGED
 MANAGER_ENDPOINT_KINDS = {
     MANAGER_ENDPOINT_INDIVIDUAL: MANAGER_EXECUTOR_KIND_INDIVIDUAL,
     MANAGER_ENDPOINT_ANTIGRAVITY: MANAGER_EXECUTOR_KIND_INDIVIDUAL,
+    MANAGER_ENDPOINT_AGY_CLI: MANAGER_EXECUTOR_KIND_INDIVIDUAL,
     # The managed host is billed to the operator's own endpoint, not to one
     # person's CLI login, so it is reached only by selecting it.
     MANAGER_ENDPOINT_MANAGED: MANAGER_EXECUTOR_KIND_MANAGED,

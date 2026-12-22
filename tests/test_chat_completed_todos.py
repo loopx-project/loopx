@@ -12,7 +12,7 @@ from loopx.chat.completed_todos import (
     _verify_goal_result_page,
     completed_todo_rows,
 )
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from loopx.control_plane.todos.contract import encode_metadata_value
 from tests.control_plane.canonical_authority_fixture import (
     advance_canonical_fixture_authority,
@@ -334,10 +334,81 @@ def test_chat_history_routes_sort_mixed_timestamps_and_keep_frozen_pages(
             assert [row["todo_id"] for row in fresh["items"]] == ["todo_new", "todo_later"], route
             if route == "goal-results":
                 assert page["unavailable_count"] == second["unavailable_count"] == fresh["unavailable_count"] == 0
+        _check_routed_reports(server, goal_id, registry, tmp_path, result_file, monkeypatch)
     finally:
         server.shutdown()
         server.server_close()
         worker.join()
+
+
+def _check_routed_reports(server, goal_id, registry, tmp_path, result_file, monkeypatch):
+    from loopx.control_plane.todos import completion_result
+    from loopx.global_registry import sync_project_registry_to_global
+
+    directory = tmp_path / "directory"
+    assert sync_project_registry_to_global(
+        registry_path=registry, runtime_root_override=str(directory), goal_id=goal_id,
+    )["ok"]
+    index = directory / "registry.global.json"
+    server.registry_path = index
+    server.runtime_root_override = str(tmp_path / "separate-chat")
+    endpoint = f"http://127.0.0.1:{server.server_port}/api/chat/goal-results"
+    listing = f"{endpoint}?goal_id={goal_id}"
+    detail = f"{endpoint}/todo_new?goal_id={goal_id}"
+
+    def get(url):
+        with urlopen(url, timeout=20) as response:
+            assert response.headers["Cache-Control"] == "no-store"
+            return json.load(response)
+
+    def refused(url, status):
+        with pytest.raises(HTTPError) as error:
+            get(url)
+        assert error.value.code == status
+        assert b"Synthetic result" not in error.value.read()
+
+    page = get(listing)
+    assert page["total"] == 4 and page["items"][0]["todo_id"] == "todo_new"
+    next_page = listing + "&cursor=" + page["next_cursor"]
+    assert len(get(next_page)["items"]) == 2
+    selected = detail + "&source_identity=" + page["source_identity"]
+    assert get(selected)["text"] == result_file.read_text()
+    refused(selected + "&source_identity=other", 409)
+    refused(detail + "&source_identity=", 409)
+    with pytest.raises(HTTPError) as denied:
+        get(Request(listing, headers={"Origin": "https://unrelated.example"}))
+    assert denied.value.code == 403
+
+    # Same Goal, Todo, producer and bytes. Only the registered source changes.
+    original = index.read_bytes()
+    other = tmp_path / "other.json"
+    other.write_bytes(registry.read_bytes())
+    routed = json.loads(original)
+    routed["goals"][0]["source_registry"] = str(other)
+    changed = json.dumps(routed).encode()
+    index.write_bytes(changed)
+    assert get(listing)["source_identity"] != page["source_identity"]
+    refused(next_page, 409)
+    refused(selected, 409)
+
+    read = completion_result.read_completion_result
+
+    def change_after_verification(**kwargs):
+        result = read(**kwargs)
+        index.write_bytes(changed)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(completion_result, "read_completion_result", change_after_verification)
+        for url, code in [(listing, 400), (selected, 409)]:
+            index.write_bytes(original)
+            refused(url, code)
+            assert index.read_bytes() == changed
+    other.unlink()
+    refused(listing, 400)
+    refused(detail, 409)
+    index.write_bytes(original)
+    assert get(selected)["text"] == result_file.read_text()
 
 
 @pytest.mark.parametrize("count", [85, 4087])

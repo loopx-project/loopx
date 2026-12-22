@@ -257,7 +257,8 @@ def test_replan_authoring_example_links_actual_subsequent_work(tmp_path, monkeyp
         assert rc == 0, (stage, guard.get("error"), guard.get("reason"))
         if stage == "review":
             channel = guard["interaction_contract"]["agent_channel"]
-            assert channel["must_attempt"] and not channel["delivery_allowed"]
+            assert channel["must_attempt"] and channel["delivery_allowed"]
+            assert guard["heartbeat_receipt"]["settlement_identity"]["todo_id"] == TODO_ID
             # The CLI may deliver authoring inline or stage the same bounded read.
             staged = guard["replan_action_packet"]
             if "writeback" in staged:
@@ -285,8 +286,7 @@ def test_replan_authoring_example_links_actual_subsequent_work(tmp_path, monkeyp
             )
             path = tmp_path / "linked-vision.json"
             path.write_text(json.dumps(vision))
-            # Consume the replan-only binding, rather than inventing a Todo
-            # delivery admission for a periodic review.
+            # Follow the generated writeback for the selected Todo and its periodic review.
             args = shlex.split(writeback["next_cli_actions"][0])
             args = args[args.index("refresh-state"):]
             args[args.index("--agent-vision-json") + 1] = str(path)

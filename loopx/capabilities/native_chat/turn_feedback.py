@@ -8,8 +8,8 @@ from typing import TYPE_CHECKING
 from ...hosts.errors import UNSUPPORTED_MODEL_ERROR_CODE
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
-    from ...chat_store import ChatSessionStore
+    from ...chat.runtime import ChatRuntimeController
+    from ...chat.store import ChatSessionStore
     from .managed_progress import ProgressReadback
 
 LEGACY_FALLBACK = "本轮任务尚未完成；执行状态已保留。"
@@ -25,6 +25,11 @@ _UNSUPPORTED_MODEL_NEXT_STEP = "请为该执行器换一个当前账户可用的
 def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     kind = result.get("result_kind")
     unsupported_model = result.get("error_code") == UNSUPPORTED_MODEL_ERROR_CODE
+    refused = result.get("error_code") == "input_too_large"
+    if result.get("error_code") == "agent_workspace_repair":
+        return "任务需要匹配的独立工作树，本轮未启动任务执行。请检查任务仓库和工作目录。"
+    if result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait":
+        return "尚未到达自动续跑的最小运行间隔，本轮未启动执行器。"
     if result.get("status") == "stopped" and kind == "wait":
         return "本轮等待后续执行条件。"
     if result.get("status") == "stopped" and kind == "user_action_required":
@@ -35,6 +40,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         not result.get("error_code") and result.get("error") == _LEGACY_LINEAGE_ERROR
     ):
         summary = "本轮执行失败。无法将宿主请求绑定到目标、员工、任务和对应动作。"
+    elif refused:
+        summary = "请求超过执行器的输入上限，模型尚未启动。"
     elif unsupported_model:
         summary = "本轮执行失败。" + _UNSUPPORTED_MODEL_CAUSE
     elif result.get("ok") is False:
@@ -45,7 +52,8 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
     facts = []
     if isinstance(effects, Mapping):
         if effects.get("host_invoked") is True:
-            facts.append("已调用执行器")
+            if not refused:
+                facts.append("已调用执行器")
         elif effects.get("host_invoked") is False:
             facts.append("未调用执行器")
         if effects.get("state_written") is True:
@@ -53,12 +61,12 @@ def incomplete_turn_feedback(result: Mapping[str, object]) -> str:
         elif effects.get("state_written") is False:
             facts.append("未写回任务状态")
     if facts:
-        summary += "本次调用" + "，".join(facts) + "。"
+        summary += ("" if refused else "本次调用") + "，".join(facts) + "。"
     journal = result.get("journal_observation")
     if isinstance(journal, Mapping) and journal.get("status") == "unavailable":
         summary += "原回合的执行日志不可用。"
     if not facts:
-        summary += "无法确认执行器调用和任务写回情况。"
+        summary += "无法确认任务写回情况。" if refused else "无法确认执行器调用和任务写回情况。"
     return summary + (_UNSUPPORTED_MODEL_NEXT_STEP if unsupported_model else "")
 
 
@@ -136,9 +144,10 @@ def _feedback(
             or result.get("status") == "committed"):
         return {}
     original = incomplete_turn_feedback(result)
-    if text not in (LEGACY_FALLBACK, original):
+    is_interval_wait = result.get("status") == "interval_wait" or result.get("error_code") == "interval_wait"
+    if text not in (LEGACY_FALLBACK, original) and not (is_interval_wait and text in _FAILURE_COPIES):
         return {}
-    if store is not None and result.get("ok") is False:
+    if store is not None and result.get("ok") is False and not is_interval_wait:
         progress = _recovered(turn, store, controller)
         if progress:
             feedback = _recovery_feedback(result)
@@ -148,7 +157,7 @@ def _feedback(
                 if summary:
                     return {**feedback, "text": f"{summary}\n\n{feedback['text']}", "progress_summary": summary}
             return feedback
-    return {"text": original} if text == LEGACY_FALLBACK else {}
+    return {"text": original} if (text == LEGACY_FALLBACK or (is_interval_wait and text != original)) else {}
 
 
 def project_native_turn_feedback(

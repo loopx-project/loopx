@@ -170,6 +170,7 @@ CONSUMER_MODULES = (
     "loopx.capabilities.benchmark_toolkit.study_projection",
     "loopx.capabilities.benchmark_toolkit.trajectory_assessment_store",
     "loopx.capabilities.content_ops.item_lifecycle",
+    "loopx.capabilities.content_ops.queue_inventory",
     "loopx.capabilities.deep_research.runtime",
     "loopx.capabilities.issue_fix.cli",
     "loopx.capabilities.issue_fix.outcome_projection",
@@ -193,6 +194,7 @@ CONSUMER_MODULES = (
     "loopx.chat.action_normalization",
     "loopx.chat.goal_lifecycle_actions",
     "loopx.chat.result_files_api",
+    "loopx.chat.steward_uploads",
     "loopx.capabilities.manager_context.chat_history",
     "loopx.cli_commands.context_delivery_retention_scan",
     "loopx.cli_commands.quota_capture",
@@ -233,6 +235,7 @@ CONSUMER_MODULES = (
     "loopx.control_plane.turn_driver.codex_sessions",
     "loopx.control_plane.turn_driver.decision_capture",
     "loopx.control_plane.turn_driver.epoch_prefetch",
+    "loopx.control_plane.turn_driver.host_candidate",
     "loopx.control_plane.turn_driver.host_recovery",
     "loopx.control_plane.turn_driver.oar_turn_host",
     "loopx.control_plane.turn_driver.operation_requests",
@@ -1868,6 +1871,17 @@ def test_chat_bundle_source_digest_uses_the_owner_bare_shape() -> None:
     from loopx.presentation import chat_bundle
 
     assert chat_bundle.BARE_SHA256_PATTERN is BARE_SHA256_PATTERN
+
+
+def test_content_ops_queue_inventory_normalizer_uses_owner_digest_shapes() -> None:
+    from loopx.capabilities.content_ops import queue_inventory
+
+    assert queue_inventory.BARE_SHA256_PATTERN is BARE_SHA256_PATTERN
+    assert queue_inventory.ENVELOPED_SHA256_PATTERN is ENVELOPED_SHA256_PATTERN
+    assert queue_inventory._normalize_digest_field(HEX64, "content_digest") == ENVELOPED
+    assert queue_inventory._normalize_digest_field(ENVELOPED.upper(), "content_digest") == ENVELOPED
+    with pytest.raises(ValueError, match="content_digest must use"):
+        queue_inventory._normalize_digest_field(HEX64[:-1], "content_digest")
 
 
 @pytest.mark.parametrize("digest", (*BARE_ACCEPTS, *BARE_REJECTS))

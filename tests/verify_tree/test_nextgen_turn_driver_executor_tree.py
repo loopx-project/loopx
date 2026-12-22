@@ -23,7 +23,7 @@ Covers these Turn Driver & Executor invariants:
 - VT-TURN-DRIVER-06: Delegated `task-lease` renewal version advancement, stale
   expected-version rejection, release invalidation, foreign claim fencing and
   historical replay after same-owner reacquisition on File and SQLite.
-- VT-TURN-DRIVER-07: Managed session scope, independent checkout delivery,
+- VT-TURN-DRIVER-07: Loop access independent of coordination scope, isolated checkout delivery,
   command-validated completion, peer returns after settlement and idempotent replay on SQLite and files.
 - VT-TURN-DRIVER-08: Selection respects an owner interval and distinguishes
   its reservation from task writeback. Quota keeps waiting Todos open and
@@ -40,6 +40,7 @@ assertions so the exact suite can run unchanged against a next-gen rewrite
 from __future__ import annotations
 
 from contextlib import contextmanager
+from hashlib import sha256
 import http.client
 import json
 import os
@@ -344,8 +345,7 @@ def _add_and_claim_todo(
         agent_id,
         "--claimed-by",
         agent_id,
-        "--task-lease-idempotency-key",
-        lease_key or f"lease-{todo_id}",
+        *(["--task-lease-idempotency-key", lease_key] if lease_key is not None else []),
         cwd=cwd,
         home_dir=home_dir,
     )
@@ -615,7 +615,6 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
         goal_id=goal_id,
         agent_id=agent_id,
         text="Deliver verified progress through the turn driver lifecycle.",
-        lease_key="vt-td-01-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -629,6 +628,7 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
         goal_id,
         "--agent-id",
         agent_id,
+        "--todo-id", todo_id,
         "--host",
         "generic-cli",
         "--available-capability",
@@ -674,6 +674,7 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     # 2. Preview (without --execute) never invokes host, validator, or quota spend.
     rc_prev, preview, p_prev = _run_json(
         *common_run,
+        "--todo-id", todo_id,
         "--turn-instance-id",
         "vt-td-01-turn-1",
         cwd=project_dir,
@@ -689,6 +690,7 @@ def test_vt_turn_driver_01_full_lifecycle_admission_writeback_settlement_and_rep
     # 3. Full `--execute` runs host + independent validator, writes state, commits journal, and debits 1 slot.
     rc_exec, executed, p_exec = _run_json(
         *common_run,
+        "--todo-id", todo_id,
         "--turn-instance-id",
         "vt-td-01-turn-1",
         "--execute",
@@ -763,7 +765,6 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify OAR session credential redaction hygiene and tool scope.",
-        lease_key="vt-td-02-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -787,6 +788,7 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id,
         "--agent-id",
         agent_id,
+        "--todo-id", todo_id,
         "--host",
         "codex-cli",
         "--codex-bin",
@@ -820,6 +822,7 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id,
         "--agent-id",
         agent_id,
+        "--todo-id", todo_id,
         "--host",
         "codex-cli",
         "--dsh-context-pages",
@@ -845,6 +848,7 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id,
         "--agent-id",
         agent_id,
+        "--todo-id", todo_id,
         "--host",
         "codex-cli",
         "--codex-bin",
@@ -890,6 +894,7 @@ def test_vt_turn_driver_02_oar_session_credential_redaction_prefix_and_tool_scop
         goal_id,
         "--agent-id",
         agent_id,
+        "--todo-id", todo_id,
         "--host",
         "codex-cli",
         "--codex-bin",
@@ -954,12 +959,11 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
     project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
         tmp_path, goal_id=goal_id, agents=(agent_id,)
     )
-    _todo_id, _lease = _add_and_claim_todo(
+    todo_id, _lease = _add_and_claim_todo(
         base_args,
         goal_id=goal_id,
         agent_id=agent_id,
         text="Verify fail-closed fault handling and clean retry recovery.",
-        lease_key="vt-td-03-lease",
         cwd=project_dir,
         home_dir=home_dir,
     )
@@ -995,6 +999,7 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
     # 1. Malformed host result schema fails closed at host_result_contract with 0 writeback / 0 spend.
     rc_bad, bad_out, _ = _run_json(
         *run_base,
+        "--todo-id", todo_id,
         "--turn-instance-id",
         "vt-td-03-malformed",
         cwd=project_dir,
@@ -1011,6 +1016,7 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
     # 2. Timeout fails closed with typed host failure and 0 writeback / 0 spend.
     rc_to, to_out, _ = _run_json(
         *run_base,
+        "--todo-id", todo_id,
         "--turn-instance-id",
         "vt-td-03-timeout",
         "--timeout-seconds",
@@ -1032,6 +1038,7 @@ def test_vt_turn_driver_03_host_failure_malformed_schema_timeout_and_recovery(
     # 3. Host crash fails closed with 0 spend; retrying the SAME turn-instance-id with --retry-failed-turn recovers once.
     rc_crash, crash_out, _ = _run_json(
         *run_base,
+        "--todo-id", todo_id,
         "--turn-instance-id",
         "vt-td-03-recover",
         cwd=project_dir,
@@ -1083,6 +1090,14 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         check=True,
     )
 
+    # Give the linked checkout a different HEAD so a receipt from the primary fails.
+    subprocess.run(
+        ["git", "-c", "user.name=LoopX VerifyTree", "-c", "user.email=verifytree@example.invalid",
+         "commit", "--quiet", "--allow-empty", "-m", "Peer revision"],
+        cwd=linked_worktree, check=True,
+    )
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=linked_worktree, text=True).strip()
+
     todo_1, _lease_1 = _add_and_claim_todo(
         base_args,
         goal_id=goal_id,
@@ -1116,6 +1131,9 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
     assert not any(choice["effects"].values()) and "selected_todo" not in choice
 
     # 1. Worktree boundary isolation: canonical checkout blocks delivery; linked worktree permits execution.
+    # A nested working directory must inherit the isolation of its own checkout.
+    for checkout in (project_dir, linked_worktree):
+        (checkout / "nested").mkdir(exist_ok=True)
     rc_canon, canon_plan, p_canon = _run_json(
         *base_args,
         "turn",
@@ -1132,7 +1150,7 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         "filesystem_read",
         "--turn-instance-id",
         "vt-td-04-wt-check",
-        cwd=project_dir,
+        cwd=project_dir / "nested",
         home_dir=home_dir,
     )
     assert rc_canon == 0, (canon_plan, p_canon.stderr)
@@ -1155,7 +1173,7 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
         "filesystem_read",
         "--turn-instance-id",
         "vt-td-04-wt-check",
-        cwd=linked_worktree,
+        cwd=linked_worktree / "nested",
         home_dir=home_dir,
     )
     assert rc_wt == 0, (wt_plan, p_wt.stderr)
@@ -1254,6 +1272,17 @@ def test_vt_turn_driver_04_lease_fencing_worktree_isolation_and_stop_preemption(
     assert len(json.loads(host_log.read_text(encoding="utf-8"))) == 1
     assert len(_spend_run_rows(runtime_root, goal_id)) == 1
 
+    (workspace,) = (
+        row["delivery_workspace"]
+        for row in _read_run_index(runtime_root, goal_id)
+        if row.get("delivery_workspace")
+    )
+    repository = "git:github.com/example/verifytree-turn-driver-fixture"
+    assert workspace["workspace_kind"] == "independent_git_worktree"
+    assert workspace["task_repository"] == repository
+    assert workspace["workspace_revision_digest"] == sha256(f"{repository}\0{revision}".encode()).hexdigest()
+    assert str(linked_worktree) not in json.dumps(workspace)
+
     # 4. Stop-signal preemption immediately stops subsequent turn plans and executions with 0 host calls.
     rc_stop, stop_out, p_stop = _run_json(
         *base_args,
@@ -1308,22 +1337,24 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         project_dir, home_dir, _registry, runtime_root, base_args = _bootstrap_goal(
             root, goal_id=goal_id, agents=(agent_id,), provider=provider
         )
+        step_1_id = f"vt-td-05-{provider}-step-1"
         todo_1, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Complete step one and emit a verified semantic-unit fold.",
-            lease_key=f"vt-td-05-{provider}-lease-1",
+            lease_key=step_1_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P0",
         )
+        step_2_id = f"vt-td-05-{provider}-step-2"
         todo_2, _ = _add_and_claim_todo(
             base_args,
             goal_id=goal_id,
             agent_id=agent_id,
             text="Continue step two under KeepRaw when no inline savings apply.",
-            lease_key=f"vt-td-05-{provider}-lease-2",
+            lease_key=step_2_id,
             cwd=project_dir,
             home_dir=home_dir,
             priority="P1",
@@ -1337,7 +1368,7 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         next_obs.write_text("VT_NEXT_OBS_READY=true\n", encoding="utf-8")
 
         parent_prefix = {"goal_policy": "preserve VerifyTree parent KV prefix", "repo": "loopx"}
-        bloat_suffix = "exploratory grep output for step one " * 600
+        bloat_suffix = "exploratory grep output for step one " * 1100
         step1_exploratory = [
             {"todo_id": todo_1, "step": idx, "output": f"verbose exploratory grep line {idx} " * 40}
             for idx in range(6)
@@ -1396,13 +1427,27 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
             "exploratory_context": step1_exploratory,
             "baseline_text": bloat_suffix,
             "obs_next_cmd": {"command": ["cat", str(next_obs)], "max_output_bytes": 4096},
-            "min_net_savings_tokens": 64,
+            "workload_class": "long_horizon",
         }
+        # Reject uneconomic long runs before starting the host or spending a slot.
+        for field, value in (("min_net_savings_tokens", 4095), ("cold_prefill_amortization_tokens", 0)):
+            code, result, proc = _run_json(
+                *common_codex,
+                "--todo-id", todo_1,
+                "--turn-instance-id", f"vt-td-05-{provider}-step-1",
+                "--semantic-unit-fold-json", json.dumps({**fold_step1, field: value}),
+                cwd=project_dir,
+                home_dir=home_dir,
+            )
+            assert code != 0 and field in (json.dumps(result) + proc.stderr), (code, proc.stderr)
+            assert not capture_log.exists() and not val_log.exists()
+            assert not _spend_run_rows(runtime_root, goal_id)
+
         rc_s1, s1_out, p_s1 = _run_json(
             *common_codex,
             "--todo-id", todo_1,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-1",
+            step_1_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step1),
             cwd=project_dir,
@@ -1414,7 +1459,14 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         )
         assert rc_s1 == 0, (s1_out, p_s1.stderr)
         assert s1_out["status"] == "committed"
-        assert s1_out["semantic_unit_fold"]["operator"] == "FoldToReceipt", s1_out["semantic_unit_fold"]
+        fold = s1_out["semantic_unit_fold"]
+        assert fold["operator"] == "FoldToReceipt", fold
+        assert fold["min_net_savings_tokens"] == 4096
+        assert fold["cold_prefill_amortization_tokens"] > 0
+        net = fold["baseline_tokens"] - fold["replacement_tokens"]
+        assert fold["net_savings_tokens"] == net
+        assert fold["amortized_net_savings_tokens"] == net - fold["cold_prefill_amortization_tokens"]
+        assert fold["amortized_net_savings_tokens"] >= 4096
 
         # Step 2: Same agent session continues onto todo_2 without inline covered copy (surface_op=replace)
         #         -> must stay KeepRaw with zero phantom savings.
@@ -1428,8 +1480,9 @@ def test_vt_turn_driver_05_multi_step_continuation_fold_keepraw_and_storage_pari
         }
         rc_s2, s2_out, p_s2 = _run_json(
             *common_codex,
+            "--todo-id", todo_2,
             "--turn-instance-id",
-            f"vt-td-05-{provider}-step-2",
+            step_2_id,
             "--semantic-unit-fold-json",
             json.dumps(fold_step2),
             cwd=project_dir,
@@ -1631,9 +1684,8 @@ for line in sys.stdin:
                 if "automatic_todo_ids" in item.get("text", ""):
                     offered = json.loads(item["text"].split("\n", 1)[1])["automatic_todo_ids"]
         with Path(__file__).with_suffix(".jsonl").open("a") as out:
-            note = "permit ordinary in-scope edits" in json.dumps(params["input"])
             print(json.dumps(dict(policy=policy, cwd=str(cwd), thread=params["threadId"],
-                                  approval=params["approvalPolicy"], note=note,
+                                  approval=params["approvalPolicy"],
                                   roots=params.get("runtimeWorkspaceRoots"), offered=offered)), file=out)
         key = "turn-" + str(request["id"])
         event = {"threadId": thread, "turn": {"id": key}}
@@ -1863,14 +1915,14 @@ def _managed_chat(root, home, base):
 
 @pytest.mark.skipif(os.name == "nt", reason="executable script fixture needs a POSIX shebang")
 @pytest.mark.parametrize("provider", ["sqlite", "file"])
-@pytest.mark.parametrize("scope", ["repository", "subtree", "dirty", "replan"])
-def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scope: str) -> None:
-    """An owner grant follows a verified checkout. Narrow grants cannot expand."""
+@pytest.mark.parametrize("scenario", ["repository", "subtree", "read_only", "dirty", "replan"])
+def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider: str, scenario: str) -> None:
+    """Loop access controls the checkout even when the coordination scope differs."""
     goal_id, owner = "managed-verification", "vt-worker"
     root = tmp_path.resolve()
-    project, home, _, _, base = _bootstrap_goal(
+    project, home, _, runtime, base = _bootstrap_goal(
         root, goal_id=goal_id, agents=(owner, "peer"), init_git=True, provider=provider,
-        write_scopes=(str(root / "project" / "**") if scope != "subtree" else "docs/**",),
+        write_scopes=(str(root / "project" / "**") if scenario != "subtree" else "docs/**",),
     )
     subprocess.run(["git", "update-ref", "refs/remotes/origin/main", "HEAD"], cwd=project, check=True)
     source = project / "README.md"
@@ -1884,22 +1936,34 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         "--execute", cwd=project, home_dir=home,
     )
     assert code == 0 and todo["ok"], todo
-    if scope == "replan":
+    if scenario == "replan":
         code, configured, _ = _run_json(
             *base, "configure-goal", "--goal-id", goal_id, "--execution-replan-after-turns", "1",
             "--execute", cwd=project, home_dir=home,
         )
         assert code == 0 and configured["ok"], configured
     with _managed_chat(root, home, base) as (request, trace):
-        if scope == "dirty":
+        if scenario == "dirty":
             trace.with_suffix(".dirty").touch()
         opened = request("", {"goal_id": goal_id, "managed_agent_id": owner, "agent_id": "codex", "mode": "new"})
-        sid = opened["session"]["session_id"]
+        session = opened["session"]
+        sid = session["session_id"]
+        assert session["managed_permission"]["required_mode"] == "workspace_write"
         route = f"/{sid}/native-turn"
         checked = request(route, {"agent_id": owner, "prepare_continuation": True})
         assert checked["continuation"]["independent_worktree"] and not trace.exists(), checked
-        if scope in ("repository", "dirty", "replan"):
-            if scope == "replan":
+        if scenario == "read_only":
+            # Bind the permission change to the member version after checkout registration.
+            session = request(f"/{sid}")["session"]
+            changed = request(f"/{sid}/managed-handoff", {
+                "goal_id": goal_id, "goal_instance_id": session["goal_instance_id"], "managed_agent_id": owner,
+                "if_session_updated_at": session["updated_at"], "from_executor": "codex", "executor": "codex",
+                "permission_only": True, "if_permission_mode": "read_only", "confirm_unrestricted": False,
+            })
+            assert changed["session"]["session_id"] == sid
+            assert changed["session"]["managed_permission"]["required_mode"] == "read_only"
+        if scenario in ("repository", "dirty", "replan"):
+            if scenario == "replan":
                 trace.with_suffix(".partial").touch()
             brief = root / "brief.json"
             brief.write_text(json.dumps({
@@ -1915,8 +1979,8 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and receipt["ok"], receipt
             trace.with_suffix(".request").write_text(receipt["request_id"])
             trace.with_suffix(".cli").write_text(json.dumps(_cli_executable()))
-        if scope in ("repository", "dirty"):
-            if scope == "repository":
+        if scenario in ("repository", "dirty"):
+            if scenario == "repository":
                 brief.write_text(json.dumps({**json.loads(brief.read_text()),
                     "context": "Read the introduction and review the evidence. " * 114 + "Check the closing line."}))
             code, asked, _ = _run_json(
@@ -1953,27 +2017,33 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
         assert checkout.is_relative_to(root) and checkout != project
         assert source.read_text() == "local change\n"
         assert record["thread"] == "verify-session" and record["approval"] == "never"
-        assert record["note"] is (scope in {"repository", "dirty", "replan"})
         result = turn["response"]["native_loopx"]
-        if scope == "dirty":
-            assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
-            assert result["validation"]["ok"] and not result["effects"]["quota_spent"]
-            assert not result["effects"]["state_written"]
-            assert (checkout / "README.md").read_text() == "checked\n"
-        elif scope in ("repository", "replan"):
-            assert record["roots"] == [str(checkout)]
-            assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
-            assert result["effects"]["state_written"] is True and "task_read_only" not in result
-            assert record["policy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
-                                        "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
-            assert (checkout / "README.md").read_text() == "checked\n"
-        else:
+        charges = _spend_run_rows(runtime, goal_id)
+        if scenario == "read_only":
+            assert record["policy"] == {"type": "readOnly", "networkAccess": False}
+            assert record["roots"] is None
             assert result["result_kind"] == "wait" and result["task_read_only"] is True
             assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
-            assert record["policy"] == {"type": "readOnly", "networkAccess": False}
+            assert not charges
             assert (checkout / "README.md").read_text() == "VerifyTree turn driver fixture.\n"
+            return
 
-        if scope in ("repository", "dirty", "replan"):
+        assert record["roots"] == [str(checkout)]
+        assert record["policy"] == {"type": "workspaceWrite", "writableRoots": [str(checkout)],
+                                    "networkAccess": False, "excludeTmpdirEnvVar": True, "excludeSlashTmp": True}
+        assert (checkout / "README.md").read_text() == "checked\n"
+        assert result["validation"]["ok"]
+        if scenario == "dirty":
+            assert result["status"] == "failed" and result["result_kind"] == "writeback_failed", result
+            assert not result["effects"]["state_written"] and not result["effects"]["quota_spent"]
+            assert not charges
+        else:
+            assert result["status"] == "committed" and result["result_kind"] == "validated_completion", result
+            assert result["effects"]["state_written"] is True and "task_read_only" not in result
+            assert result["effects"]["quota_spent"] is True
+            assert [row["todo_id"] for row in charges] == [todo["todo_id"]]
+
+        if scenario in ("repository", "dirty", "replan"):
             # The original peer sees the result exactly once on replay. A failed
             # integration must not publish even a model-reported completion.
             code, inbox, _ = _run_json(
@@ -1983,13 +2053,13 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
             assert code == 0 and inbox["ok"], inbox
             returned = inbox.get("peer_returns", {"items": []})
             returns = [(item["request_id"], item["text"]) for item in returned["items"]]
-            if scope != "dirty":
+            if scenario != "dirty":
                 assert returns == [(receipt["request_id"], "Verified the introduction.")]
-                if scope == "replan":
+                if scenario == "replan":
                     assert returned["items"][0]["remaining_work"]["summary"] == "Check the follow-up."
                 assert result["receiver_followthrough"] == {
                     "decisions": 1, "linked": 1, "queued": 1, "unconfirmed": 0,
-                    **({"consumed": 1} if scope == "repository" else {}),
+                    **({"consumed": 1} if scenario == "repository" else {}),
                 }
             else:
                 assert returns == [] and "receiver_followthrough" not in result
@@ -2001,15 +2071,15 @@ def test_vt_turn_driver_07_managed_workspace_execution(tmp_path: Path, provider:
                 item, = original["items"]
                 assert item["inbox_state"] == "pending" and not item.get("recorded_decision")
             assert "The current check covers the request." not in json.dumps(turn["response"])
-        if scope in ("repository", "dirty"):
+        if scenario in ("repository", "dirty"):
             assert "read_token" not in json.dumps(turn["response"])
             code, check, _ = _run_json(*base, "manager-inbox", "read", "--goal-id", goal_id,
                                         "--agent-id", owner, cwd=project, home_dir=home)
             assert code == 0 and check["ok"], check
             pending = [r["request_id"] for r in check.get("peer_returns", {}).get("items", [])]
-            assert pending == ([asked["request_id"]] if scope == "dirty" else [])
+            assert pending == ([asked["request_id"]] if scenario == "dirty" else [])
 
-        if scope == "replan":
+        if scenario == "replan":
             code, successor, _ = _run_json(
                 *base, "todo", "add", "--goal-id", goal_id, "--role", "agent", "--claimed-by", owner,
                 "--text", "Recheck the introduction.", "--action-kind", "validate",

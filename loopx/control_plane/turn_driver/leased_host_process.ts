@@ -7,11 +7,15 @@ import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {runHostProcess, type HostProcessRequest, type HostProcessResult, type HostProcessOutput,
   type HostProcessSpawned} from "./host_process.ts";
 
+export const DEFAULT_MAX_LEASE_PROOF_INTERVAL_MS = 30_000;
+export const MIN_LEASE_PROOF_INTERVAL_MS = 100;
+
 export interface DelegatedHostLease {
   lease: LeaseRecord;
   renew_argv: string[];
   read_argv: string[];
   ttl_seconds: number;
+  max_proof_interval_ms?: number;
 }
 
 type LeaseFailureReason = "owner_cancelled" | "execution_proof_rejected" | "lease_inactive"
@@ -44,7 +48,26 @@ export function decodeDelegatedHostLease(raw: unknown): DelegatedHostLease {
     }
     return list as string[];
   };
-  return {lease, renew_argv: argv("renew_argv"), read_argv: argv("read_argv"), ttl_seconds: normalizeTtl(value.ttl_seconds)};
+  let maxProofIntervalMs: number | undefined;
+  if (value.max_proof_interval_ms !== undefined) {
+    const rawInterval = value.max_proof_interval_ms;
+    if (
+      typeof rawInterval !== "number" ||
+      !Number.isSafeInteger(rawInterval) ||
+      rawInterval < MIN_LEASE_PROOF_INTERVAL_MS ||
+      rawInterval > DEFAULT_MAX_LEASE_PROOF_INTERVAL_MS
+    ) {
+      throw new TypeError("invalid delegated lease proof interval");
+    }
+    maxProofIntervalMs = rawInterval;
+  }
+  return {
+    lease,
+    renew_argv: argv("renew_argv"),
+    read_argv: argv("read_argv"),
+    ttl_seconds: normalizeTtl(value.ttl_seconds),
+    ...(maxProofIntervalMs !== undefined ? {max_proof_interval_ms: maxProofIntervalMs} : {}),
+  };
 }
 
 export async function runLeasedHostProcess(request: HostProcessRequest, context: DelegatedHostLease,
@@ -131,6 +154,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
     // Admission or a periodic proof can cross the lease midpoint.
     // Do not spend half the remaining recovery window waiting again. After
     // renewal keep the bounded cadence even for second-rounded short leases.
+    const maxProofIntervalMs = context.max_proof_interval_ms ?? DEFAULT_MAX_LEASE_PROOF_INTERVAL_MS;
     const halfRemaining = Math.floor(remaining / 2);
     const untilMidpoint = Math.ceil(remaining - context.ttl_seconds * 500);
     renewalTimer = setTimeout(() => {
@@ -160,7 +184,7 @@ export async function runLeasedHostProcess(request: HostProcessRequest, context:
           schedule(renew);
         } catch (error) { reject(error, "renewal"); }
       })();
-    }, Math.max(1, Math.min(30_000, halfRemaining, afterRenewal ? halfRemaining : untilMidpoint)));
+    }, Math.max(1, Math.min(maxProofIntervalMs, halfRemaining, afterRenewal ? halfRemaining : untilMidpoint)));
   };
   try {
     // No Host input or process launch precedes current execution readback.

@@ -53,17 +53,21 @@ def _confirms_foreign_peer_link(
     peer_agent_id: str,
     thread_link: str,
     host_surface: str | None,
+    runtime_root: Path | None = None,
 ) -> bool:
     from ..thread_agent_binding import (
         ANTIGRAVITY_THREAD_HOST_SURFACES,
         CODEX_THREAD_HOST_SURFACES,
+        MANAGED_RUNTIME_THREAD_HOST_SURFACES,
         ThreadBindingRequestError,
         resolve_registry_thread_agent_binding,
     )
 
     # Route selection compares the raw surface. Binding lookup normalizes it.
     if host_surface is not None and host_surface not in (
-        CODEX_THREAD_HOST_SURFACES | ANTIGRAVITY_THREAD_HOST_SURFACES
+        CODEX_THREAD_HOST_SURFACES
+        | ANTIGRAVITY_THREAD_HOST_SURFACES
+        | MANAGED_RUNTIME_THREAD_HOST_SURFACES
     ):
         return False
     try:
@@ -71,6 +75,7 @@ def _confirms_foreign_peer_link(
             registry_path=registry_path,
             thread_link=thread_link,
             host_surface=host_surface,
+            runtime_root=runtime_root,
         )
     except ThreadBindingRequestError:
         return False
@@ -324,6 +329,9 @@ def register_manager_inbox(subparsers, add_format):
     parser.add_argument("--reply-text")
     parser.add_argument("--remaining-work", help="For report: accepted work still owed after this partial conclusion; pair with --resume-when. No Todo or execution is created.")
     parser.add_argument("--resume-when", help="For report: concrete continuation condition for --remaining-work; descriptive only, not a scheduler rule.")
+    parser.add_argument("--checked-output", action="append", nargs=5,
+                        metavar=("TODO", "OPERATION", "CRITERION", "REF", "SHA256"),
+                        help="Peer report only. Cite one linked completion's checked relative output and hex digest. Sends no file.")
     parser.add_argument("--attachment-ref", action="append", default=[],
                         help="For report: explicit relative file in the registered Goal workspace; bound-owner App only, at most four files.")
     parser.add_argument("--update-id", help="For report: stable identity for a later conclusion; retry the same id and text.")
@@ -337,7 +345,8 @@ def register_manager_inbox(subparsers, add_format):
     native_location.add_argument("--codex-context-root", help="For read: native session root supplied by the guard.")
     parser.add_argument("--disposition", choices=("accepted", "deferred", "rejected"),
                         help="For acknowledge-return: whether this Turn used, deferred, or rejected the peer result.")
-    parser.add_argument("--related-todo-id", action="append", default=[])
+    parser.add_argument("--related-todo-id", action="append", default=[],
+                        help="For link: associate existing work. For status: filter by one explicitly linked Todo.")
     parser.add_argument("--evidence-id", action="append", default=[])
     parser.add_argument("--escalate-after-seconds", type=int, help="For reconciliation: flag cases at or beyond this age in seconds.")
     parser.add_argument(
@@ -410,6 +419,9 @@ def _native_opening(args, registry_path, runtime_root, *, session, confirmation,
 def handle_manager_inbox(args, registry_path, runtime_root):
     fmt = getattr(args, "subcommand_format", None) or getattr(args, "format", None)
     try:
+        outputs = getattr(args, "checked_output", None)
+        if outputs and (len(outputs) != 1 or args.manager_inbox_action != "report"):
+            raise ValueError("--checked-output is only supported once for report")
         context_directory = getattr(args, "codex_context_dir", None)
         context_root = getattr(args, "codex_context_root", None)
         if args.manager_inbox_action != "read" and (context_directory is not None or context_root is not None):
@@ -581,6 +593,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     agent_id=args.peer_agent_id,
                     thread_link=args.peer_thread_link,
                     host_surface=args.peer_host_surface,
+                    runtime_root=runtime_root,
                 )
                 if route["status"] != "resolved":
                     if (
@@ -592,6 +605,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                             peer_agent_id=args.peer_agent_id,
                             thread_link=args.peer_thread_link,
                             host_surface=args.peer_host_surface,
+                            runtime_root=runtime_root,
                         )
                     ):
                         raise _same_goal_peer_refusal(
@@ -693,6 +707,8 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                 args.reply_text or "",
                 update_id=getattr(args, "update_id", None),
                 attachment_refs=getattr(args, "attachment_ref", None),
+                checked_output=dict(zip(("todo_id", "operation_id", "criterion_id", "ref", "sha256"),
+                                        outputs[0], strict=True)) if outputs else None,
                 request_revision=getattr(args, "request_revision", None),
                 remaining_work={"summary": remainder, "resume_when": resume} if remainder is not None else None,
                 workspace=Path.cwd(),
@@ -725,6 +741,10 @@ def handle_manager_inbox(args, registry_path, runtime_root):
         elif args.manager_inbox_action == "status":
             from ..capabilities.manager_context.tracking import followthrough_page, query
 
+            related = getattr(args, "related_todo_id", [])
+            if len(related) > 1:
+                raise ValueError("status accepts one --related-todo-id")
+
             result = {
                 "ok": True,
                 **query(
@@ -734,6 +754,7 @@ def handle_manager_inbox(args, registry_path, runtime_root):
                     owner_scope=True,
                     request_id=args.request_id,
                     agent_id=args.agent_id,
+                    related_todo_id=related[0] if related else None,
                     offset=args.offset,
                     limit=args.limit,
                 ),

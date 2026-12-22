@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { canonicalHash } from "../../loopx/control_plane/quota/turn_envelope_codec.ts";
 
 import { evaluateTurnEnvelope } from "../../loopx/control_plane/quota/turn_envelope.ts";
 import { LIVE_STRIDE_STRATEGY, strideControlContract } from "../../loopx/control_plane/work_items/stride_policy.ts";
@@ -30,7 +31,8 @@ function applyChanges(source: Record<string, unknown>, projection: Record<string
   return result;
 }
 
-function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = []): Record<string, unknown> {
+function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources: Record<string, unknown>[] = [],
+  extra: Record<string, unknown> = {}): Record<string, unknown> {
   const todo = {
     schema_version: "todo_item_v0",
     todo_id: "todo_primary_01",
@@ -154,10 +156,54 @@ function makeHeavyDecision(sourcePayload: string, todoNote: string, extraSources
   };
   return evaluateTurnEnvelope({
     operation: "compose_complete",
-    payload: raw,
+    payload: {...raw, ...extra},
     scheduler_execution_args: "",
   }) as Record<string, unknown>;
 }
+
+test("captured execution keeps candidate controls and retrieves only sibling prose on demand", () => {
+  const pointer = "/capability_gate/runnable_candidates";
+  const sibling = {schema_version: "todo_item_v0", todo_id: "sibling", title: "Other work", note: "review",
+    text: "long sibling detail ".repeat(150), priority: "P1", claimed_by: "peer",
+    continuation_hint: {next: "check"}, required_capabilities: ["build"], unknown_control: {stop: true}};
+  const selected = {...sibling, todo_id: "todo_primary_01", text: "current task", note: "pending proof"};
+  const gate = {schema_version: "capability_gate_v0", action: "run", runnable_count: 2,
+    runnable_candidates: [sibling, selected], blocked_candidates: [{todo_id: "blocked", text: sibling.text + "!"}],
+    repair_missing: ["publish"]};
+  const project = (overrides: Record<string, unknown> = {}, readable = true, extra: Record<string, unknown> = {}) => {
+    const original = {...gate, ...overrides};
+    const decision = makeHeavyDecision("origin", "scope", [], {capability_gate: structuredClone(original), ...extra});
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision,
+      complete_host_request: {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "1".repeat(64),
+        source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash},
+      original_context_readable: readable, include_model_context: true});
+    assert.deepEqual(decision.capability_gate, original);
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    return {gate: view.capability_gate, original,
+      digest: (result.model_context_section_digests as Record<string, string> | undefined)?.[pointer]};
+  };
+  const thin = project();
+  const {title, text, note, ...controls} = sibling;
+  assert.deepEqual(thin.gate, {...gate, runnable_candidates: [controls, selected],
+    runnable_candidate_prose_pointer: pointer});
+  assert.equal(thin.digest, canonicalHash(gate.runnable_candidates).slice(7, 23));
+  assert.notEqual(thin.digest, project({runnable_candidates: [{...sibling, note: "changed"}, selected]}).digest);
+  const paused = makeHeavyDecision("origin", "scope").interaction_contract as {agent_channel: {delivery_allowed: boolean}};
+  paused.agent_channel.delivery_allowed = false;
+  for (const full of [
+    project({}, false), project({action: "blocked"}), project({runnable_count: 3}),
+    project({runnable_candidates: [{...sibling, text: "short"}, selected]}),
+    project({runnable_candidates: [{...sibling, note: {stop: true}}, selected]}),
+    project({runnable_candidates: [sibling, {...selected, todo_id: "elsewhere"}]}),
+    project({blocked_candidates: [sibling]}), project({runnable_candidate_prose_pointer: "existing"}),
+    project({runnable_candidates: [{...sibling, todo_id: " "}, selected]}),
+    project({}, true, {interaction_contract: paused}),
+    project({}, true, {selected_todo: null}), project({}, true, {replan_action_packet: {}}),
+  ]) {
+    assert.deepEqual(full.gate, full.original);
+    assert.equal(full.digest, undefined);
+  }
+});
 
 test("a captured Turn reuses Quota's current requirements and keeps history selectable without bulk reads", () => {
   const outcomes = Array.from({length: 32}, (_, index) => ({
@@ -167,9 +213,13 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
     sources: [{ref: "fixture-" + index, summary: "A long supporting note. ".repeat(480)}],
     requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
   }));
-  const source = {source: "goal_acceptance", content: {status: "loaded",
-    outcome_context: {coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
-    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", outcomes}}}};
+  const source = {source: "goal_acceptance", ordering: "before_work", content: {status: "loaded",
+    provider_revision: "live", decision_read_from_provider: true, legacy_fallback_used: false,
+    outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "fixture-thin-goal",
+      agent_id: "worker-a", todo_id: "todo_primary_01", provider_revision: "live", outcome_revision: 1,
+      coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
+    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0",
+      revision: 1, current_lifetime: true, outcomes}}}};
   const project = (other: string, readable = true) => {
     const decision = makeHeavyDecision(other, "scope", [source]);
     const digest = (decision.contract_binding as Record<string, string>).content_hash;
@@ -202,7 +252,28 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
   assert.equal((view.context_details as Record<string, string>).sha256, "d".repeat(64));
   assert.ok(JSON.stringify(view).length < 90_000);
   assert.ok(project("Conservative coverage. ".repeat(8100)).work.sources);
-  assert.equal(project("oversize ".repeat(31000)).work.sources_offloaded, true);
+  const indexed = () => {
+    const {work} = project("oversize ".repeat(31000));
+    assert.equal(work.sources_offloaded, true);
+    return (Reflect.get(work, "source_index") as Record<string, unknown>[])[3];
+  };
+  const selectors = String(indexed().before_work_select).split("--select ").map(value => value.trim());
+  const rows = base + "/3/content/goal_acceptance_contract/outcome_requirements/outcomes";
+  assert.ok(selectors.includes(rows + "/0"));
+  assert.ok(!selectors.includes(rows + "/1") && !selectors.includes(rows));
+  source.content.provider_revision = "newer";
+  const fallback = indexed();
+  assert.equal(fallback.before_work_select, undefined);
+  assert.equal(fallback.pointer, base + "/3");
+  source.content.provider_revision = "live";
+  source.content.outcome_context.suggested_outcome_ids = outcomes.map(row => row.id);
+  assert.equal(indexed().before_work_select, undefined);
+  source.content.outcome_context.suggested_outcome_ids = ["outcome-0"];
+  for (const key of ["future/constraint", "x".repeat(9000)]) {
+    Reflect.set(source.content, key, true);
+    assert.equal(indexed().before_work_select, undefined);
+    Reflect.deleteProperty(source.content, key);
+  }
   assert.deepEqual(project("Current goal", false).work.sources?.[3], source);
   // A partial or absent navigation map cannot prove the other criteria irrelevant.
   for (const coverage of [false, undefined]) {
@@ -330,6 +401,29 @@ test("captured host opening carries quota's original unread pointer and the curr
   assert.deepEqual(boundary.checkpointed_boundary_authority.active_write_scope, ["**"]);
 });
 
+
+test("replan exposes the peer watch count even when Quota samples the items", () => {
+  const raw = makeHeavyDecision("goal", "todo");
+  for (const key of ["schema_version", "contract_binding", "selected_todo"]) delete raw[key];
+  raw.effective_action = "autonomous_replan_required";
+  raw.replan_action_packet = {schema_version: "replan_action_packet_v0", decision: "replan_required",
+    obligation_id: "watch-review"};
+  const signal = {count: 7, items: [{claimed_by: "observer", todo_id: "todo_watch"}]};
+  const summary = raw.agent_todo_summary as Record<string, unknown>;
+  const project = (count: unknown, readable = true) => {
+    summary.stale_peer_watches = {...signal, count};
+    const decision = evaluateTurnEnvelope({operation: "compose_complete", payload: raw, scheduler_execution_args: ""});
+    const header = {schema_version: "loopx_turn_host_request_v1", turn_key: "sha256:" + "2".repeat(64),
+      source_decision_hash: (decision.contract_binding as Record<string, string>).content_hash};
+    const result = evaluateTurnEnvelope({operation: "host_context", payload: decision, complete_host_request: header,
+      original_context_readable: readable, include_model_context: true});
+    const view = applyChanges(decision, result.model_context_changes as Record<string, unknown>);
+    return (view.agent_todo_summary as Record<string, unknown>).stale_peer_watches;
+  };
+  assert.deepEqual(project(7), {count: 7, diagnostic_only: true, pointer: "/agent_todo_summary/stale_peer_watches"});
+  assert.deepEqual(project(7, false), signal);
+  for (const count of [0, -1, "7", 0.5]) assert.equal(project(count), undefined);
+});
 
 test("projectThinCapturedModelContext offloads todo_backlog_hygiene on normal captured turns and retains inline on replan turns", () => {
   const hygiene = {
@@ -485,7 +579,8 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
     }
     const review = (view.autonomous_replan_obligation as Obj).replan_context as Obj;
     return {view: view.replan_action_packet as Obj, digests: result.model_context_section_digests as Obj,
-      core: review.core_goal as Obj, sources: channel(view).sources as Obj[],
+      core: review?.core_goal as Obj, sources: channel(view).sources as Obj[],
+      obligation: view.autonomous_replan_obligation as Obj, readers: detail.replan_action_packet as Obj,
       stage: (stage: string, outcome_ref?: string) => evaluateTurnEnvelope({operation: "replan_view", payload: decision,
         stage, source_hash, captured_decision_path: path, ...(outcome_ref ? {outcome_ref} : {})})};
   };
@@ -540,6 +635,28 @@ test("only a journal-bound pair of readers can replace duplicate replan instruct
   assert.deepEqual(indexed.stage("acceptance", workRef).outcome, other);
   const directory = indexed.stage("review").acceptance_index as Obj;
   assert.deepEqual(new Set((directory.outcomes as Obj[]).map(row => row.outcome_ref)), new Set([coreRef, workRef]));
+  // A large UTF-8 review must not ride along with its mandatory reader.
+  // Losing either bound stage must put the inline facts back.
+  const large = {...fixture.context, evidence: [{evidence_ref: "e2", summary: "验".repeat(12_000)}]};
+  const heavy = {...fixture, context: large};
+  const bound = {...packet, stride_control: strideControlContract(large, obligation_id)};
+  const compact = project(bound, undefined, true, heavy);
+  assert.deepEqual(compact.obligation, {schema_version: "autonomous_replan_obligation_v0",
+    required: true, obligation_id, context_read: compact.readers.review});
+  assert.match(String(compact.digests["/autonomous_replan_obligation/replan_context"]), /^[a-f0-9]{16}$/);
+  assert.deepEqual(compact.stage("review").evidence, [{evidence_ref: "e2"}]);
+  assert.equal(compact.digests["/autonomous_replan_obligation/replan_context"], canonicalHash(large).slice(7, 23));
+  assert.deepEqual(compact.stage("acceptance", coreRef).outcome, outcome);
+  assert.deepEqual(compact.stage("writeback").stride_control, indexed.stage("writeback").stride_control);
+  for (const fallback of [
+    project(bound, undefined, false, heavy),
+    project(bound, readers => {delete readers.writeback;}, true, heavy),
+    project(bound, readers => {readers.review = String(readers.review).replace(path, "other");}, true, heavy),
+    project({...bound, stride_control: {...bound.stride_control, extra_rule: true}}, undefined, true, heavy),
+  ]) {
+    assert.deepEqual((fallback.obligation.replan_context as Obj).evidence, large.evidence);
+    assert.equal(fallback.obligation.context_read, undefined);
+  }
   const bad = project(staged, readers => {delete readers.writeback;}, true, fixture);
   assert.equal(bad.core.outcome_requirements_index, undefined);
   assert.equal((bad.sources[0].content as Obj).outcome_requirements_index, undefined);

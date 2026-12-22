@@ -32,6 +32,7 @@ from .ingress_queue import (
 )
 from .ingress_receipts import (
     create_ingress_receipt as _create_ingress_receipt,
+    has_delivered_live_steer as _has_delivered_live_steer,
     loopx_ingress as _loopx_ingress,
     steering_delivery_lock as _steering_delivery_lock,
     strict_ingress_receipt as _strict_ingress_receipt,
@@ -184,8 +185,10 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     ) -> dict[str, object]:
         return _matched_discovered_turn(session_id, client_id, path, fresh)
 
-    def turn_for_client(self, session_id: str, client_turn_id: str) -> dict[str, object] | None:
-        return _turn_for_client(self, session_id, client_turn_id)
+    def turn_for_client(
+        self, session_id: str, client_turn_id: str, *, observe_client: Callable[[str], None] | None = None,
+    ) -> dict[str, object] | None:
+        return _turn_for_client(self, session_id, client_turn_id, observe_client=observe_client)
 
     def runtime_activation_lock(self) -> AbstractContextManager[Path]:
         return chat_runtime_activation_lock(self.root.parent)
@@ -267,11 +270,13 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
         client_turn_id: str,
         message: str,
         attachments: Sequence[Mapping[str, object]] | None = None,
+        uploads: Sequence[Mapping[str, object]] | None = None,
         goal_instance_id: str | None = None,
         ttl_seconds: int | None = SESSION_QUEUE_TTL_SECONDS,
         origin: str = "external",
         external_agent_target: Mapping[str, object] | None = None,
         collaboration_request: Mapping[str, object] | None = None,
+        managed_instruction: Mapping[str, object] | None = None,
         validate_session: Callable[[Mapping[str, object]], None] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one follow-up without replacing the active Turn."""
@@ -281,11 +286,13 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             goal_instance_id=goal_instance_id,
             ttl_seconds=ttl_seconds,
             origin=origin,
             external_agent_target=external_agent_target,
             collaboration_request=collaboration_request,
+            managed_instruction=managed_instruction,
             validate_session=validate_session,
             max_pending=as_int(SESSION_QUEUE_MAX_PENDING, 20),
             lock_fn=exclusive_file_lock,
@@ -352,3 +359,7 @@ class ChatIngressStore(TurnDiscoveryCacheMixin):
     def loopx_ingress(self, session_id: str) -> list[dict[str, object]]:
         """Read the existing ingress ledger; no second queue or delivery truth."""
         return _loopx_ingress(self, session_id)
+
+    def has_delivered_live_steer(self, session_id: str, turn_id: str) -> bool:
+        """Return True when this Turn received a delivered live-steering ingress."""
+        return _has_delivered_live_steer(self, session_id, turn_id)

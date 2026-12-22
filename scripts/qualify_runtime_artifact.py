@@ -163,7 +163,7 @@ def qualify(directory: Path) -> dict:
         assert source_record["ref"] == manifest["channel"]
         # Every preserved skill reference and TS input is supplied by the same
         # committed archive; validate the exact Chat bundle through its owner.
-        subprocess.run([sys.executable, str(release / "scripts/chat_bundle.py"), "verify", "--source"],
+        subprocess.run([sys.executable, str(release / "scripts/chat_bundle.py"), "verify"],
             env=env, check=True, stdout=subprocess.DEVNULL)
         bundle = json.loads((release / "loopx/web/chat/bundle-manifest.json").read_text())
         assert bundle["source_revision"] == manifest["source_revision"]
@@ -173,7 +173,7 @@ import hashlib
 import json
 import threading
 from urllib.request import urlopen
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler, default_chat_assets_dir
 assets = default_chat_assets_dir()
 manifest = json.loads((assets / 'bundle-manifest.json').read_text())
 server = ChatHTTPServer(('127.0.0.1', 0), ChatRequestHandler)

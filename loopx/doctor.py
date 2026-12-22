@@ -43,11 +43,9 @@ from .capabilities.project_skill_delivery import discover_project_scoped_skill_i
 from .registry_writability import probe_registry_write_path
 from .release_manifest import load_release_manifest, release_runtime_identity, release_version_tag
 from .skill_install_readback import (
-    ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
     PACKAGED_HOST_SKILL_IDS,
-    configured_host_skills_dir,
+    REQUIRED_HOST_SKILL_IDS,
     inspect_skill_install_readback,
-    skill_install_doctor_checks,
 )
 
 
@@ -736,15 +734,6 @@ def collect_doctor(
         and agent_type_uses_host_managed_skills(canonical_agent_type)
     )
     installed_skills_required = not host_managed_skill_delivery
-    host_skill_install_readback = (
-        inspect_skill_install_readback(
-            skills_dir=configured_host_skills_dir(os.environ),
-            required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
-            source_root=Path(__file__).resolve().parents[1],
-        )
-        if canonical_agent_type == "ark-managed-agent"
-        else None
-    )
     loopx_path = resolve_command_path("loopx")
     invocation_path, module_owns_route = doctor_invocation_path()
     loopx_canary_path = resolve_command_path("loopx-canary")
@@ -941,8 +930,6 @@ def collect_doctor(
             )
             else "repair_recommended"
         )
-    elif host_skill_install_readback:
-        skill_delivery_status = str(host_skill_install_readback["status"])
     else:
         skill_delivery_status = "external_readback_required"
     skill_delivery = {
@@ -954,11 +941,7 @@ def collect_doctor(
                 else "loopx_surface_installer"
             )
             if installed_skills_required
-            else (
-                "loopx_install_script"
-                if canonical_agent_type == "ark-managed-agent"
-                else "custom_agent_host"
-            )
+            else "custom_agent_host"
         ),
         "mode": "surface_managed" if installed_skills_required else "host_managed",
         "codex_skills_root_applicable": installed_skills_required
@@ -970,11 +953,6 @@ def collect_doctor(
         **(
             {"repair_command": zcode_skill_repair_command}
             if zcode_skill_repair_command else {}
-        ),
-        **(
-            {"filesystem_readback": host_skill_install_readback}
-            if host_skill_install_readback
-            else {}
         ),
     }
     default_global_registry = global_registry_path(selected_runtime_root)
@@ -1159,7 +1137,6 @@ def collect_doctor(
                 else ",".join(globally_visible_project_skills)
             ),
         },
-        *skill_install_doctor_checks(host_skill_install_readback),
         {
             "id": "local_state_route_unambiguous",
             "required": True,
@@ -1223,7 +1200,10 @@ def collect_doctor(
         })
     if deep_validation:
         checks.extend(deep_validation["checks"])
-    from .release_candidate import collect_companion_distribution_diagnostics
+    from .release_candidate import collect_companion_distribution_diagnostics, progress_review_api_check
+
+    if deep:
+        checks.append(progress_review_api_check())
 
     runtime_identity = release_runtime_identity()
     companions, companion_checks, companion_fix = collect_companion_distribution_diagnostics(
@@ -1296,15 +1276,8 @@ def collect_doctor(
         "globally_visible_project_skills": globally_visible_project_skills,
         "checks": checks,
         "fix": (
-            "Set `LOOPX_SKILLS_DIR=<PROJECT_WORKSPACE>/.agents/skills` and rerun "
-            f"`{local_install_command(repo_root)}`; then rerun doctor "
-            "with the same environment. Filesystem readback proves materialization; "
-            "the host must still report its runtime loaded-skill readback."
-            if canonical_agent_type == "ark-managed-agent"
-            else (
-                "Do not infer custom-host skill delivery from `~/.codex/skills`; "
-                "verify the host-managed loaded-skill readback from `loopx agent-onboard`."
-            )
+            "Do not infer custom-host skill delivery from `~/.codex/skills`; "
+            "verify the host-managed loaded-skill readback from `loopx agent-onboard`."
             if canonical_agent_type
             and agent_type_uses_host_managed_skills(canonical_agent_type)
             else (
@@ -1380,7 +1353,7 @@ def collect_doctor(
         legacy_agy_home = agy_home()
         agy_workflow_readback = inspect_skill_install_readback(
             skills_dir=agy_cfg_home / "skills",
-            required_skill_ids=ARK_MANAGED_AGENT_REQUIRED_SKILL_IDS,
+            required_skill_ids=REQUIRED_HOST_SKILL_IDS,
             source_root=repo_root,
         )
         agy_facades = inspect_skill_facades(
@@ -1469,14 +1442,6 @@ def collect_doctor(
         )
     if deep_validation:
         payload["release_candidate"] = deep_validation
-    from .control_plane.agents.write_scope_doctor import build_autonomous_write_scope_doctor_check
-
-    write_scope_check = build_autonomous_write_scope_doctor_check(
-        registry_path=registry_path,
-        runtime_root=selected_runtime_root,
-    )
-    if write_scope_check is not None:
-        checks.append(write_scope_check)
     from .control_plane.agents.lark_inbox_binding_doctor import (
         build_lark_inbox_binding_doctor_check,
     )

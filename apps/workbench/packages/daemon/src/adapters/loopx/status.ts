@@ -28,6 +28,15 @@ export interface LoopxCli {
   command: string[];
   cwd?: string;
   registry?: string;
+  runtimeRoot?: string;
+}
+
+export function cliSourceArgs(cli: LoopxCli): string[] {
+  const option = (flag: string, value: string) => value.startsWith('-') ? [`${flag}=${value}`] : [flag, value];
+  return [
+    ...(cli.registry ? option('--registry', cli.registry) : []),
+    ...(cli.runtimeRoot ? option('--runtime-root', cli.runtimeRoot) : []),
+  ];
 }
 
 export class ControllerProfileContextConflict extends Error {
@@ -35,6 +44,7 @@ export class ControllerProfileContextConflict extends Error {
 }
 
 export const OAR_MANAGED_WORKBENCH_RUNTIMES = {
+  claude: 'claude',
   pi: 'pi',
   opencode: 'opencode',
   agy: 'antigravity',
@@ -72,7 +82,7 @@ export function previewControllerProfile(
 ): Promise<{ iterationContext: 'fresh'; operatorInput: boolean; workSelected: boolean; fingerprint?: string }> {
   if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
   const [exe, ...prefix] = cli.command;
-  const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once', ...roleArguments(input)];
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'turn', 'run-once', ...roleArguments(input)];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, timeout: 20000, maxBuffer: 256 * 1024,
       env: { ...process.env, ...(codexHome ? { CODEX_HOME: codexHome } : {}), LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
@@ -131,7 +141,7 @@ export function startControllerRole(
 ): Promise<'review_changed' | null> {
   if (!cli.registry) return Promise.reject(new Error('controller_profile_unavailable'));
   const [exe, ...prefix] = cli.command;
-  const args = [...prefix, '--registry', cli.registry, '--format', 'json', 'turn', 'run-once',
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'turn', 'run-once',
     ...roleArguments(input),
     ...(fingerprint ? ['--expect-role-launch-fingerprint', fingerprint] : []),
     '--execute'];
@@ -159,7 +169,7 @@ export function readControllerLaunch(cli: LoopxCli, input: ControllerProfileInpu
   if (!cli.registry || !input.instance) return Promise.resolve(null);
   const [exe, ...prefix] = cli.command;
   return new Promise<{ turnKey: string; status: string } | null>(resolve => {
-    execFile(exe, [...prefix, '--registry', cli.registry!, '--format', 'json', 'turn', 'inspect-journal',
+    execFile(exe, [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'turn', 'inspect-journal',
       '--goal-id', input.goalId, '--agent-id', input.agentId, '--turn-instance-id', input.instance!],
     { cwd: cli.cwd, timeout: 10000, maxBuffer: 512 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } },
     (error, stdout) => {
@@ -186,7 +196,7 @@ export function submitControllerInput(
 ) {
   if (!cli.registry) return Promise.reject(new Error('controller_input_unavailable'));
   const [exe, ...prefix] = cli.command;
-  const args = [...prefix, '--registry', cli.registry, '--format', 'json',
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json',
     'turn', 'submit-controller-input', '--goal-id', goalId, '--agent-id', agentId, '--turn-key', turnKey,
     '--match-codex-controller-session', controllerSessionId, '--worker-sequence', String(input.workerSequence),
     '--operation-id', input.operationId, '--execute'];
@@ -263,7 +273,7 @@ export function readControllerTurn(
 ) {
   if (!cli.registry) return Promise.reject(new Error('original_turn_unavailable'));
   const [exe, ...prefix] = cli.command;
-  const args = [...prefix, '--registry', cli.registry, '--format', 'json',
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json',
     'turn', 'inspect-journal',
     ...(subject ? ['--goal-id', subject.goalId, '--agent-id', subject.agentId,
       ...(subject.turnInstanceId === undefined ? ['--turn-key', subject.turnKey] : ['--turn-instance-id', subject.turnInstanceId])] : []),
@@ -353,7 +363,8 @@ export function cliFromEnv(env: NodeJS.ProcessEnv = process.env): LoopxCli {
   const command = (env.LOOPX_WORKBENCH_LOOPX_CMD || env.LOOCHAT_LOOPX_CMD || 'loopx').split(/\s+/).filter(Boolean);
   const cwd = env.LOOPX_WORKBENCH_LOOPX_CWD || env.LOOCHAT_LOOPX_CWD;
   const registry = env.LOOPX_WORKBENCH_LOOPX_REGISTRY || env.LOOCHAT_LOOPX_REGISTRY;
-  return { command, ...(cwd ? { cwd } : {}), ...(registry ? { registry } : {}) };
+  const runtimeRoot = env.LOOPX_WORKBENCH_LOOPX_RUNTIME_ROOT || env.LOOCHAT_LOOPX_RUNTIME_ROOT;
+  return { command, ...(cwd ? { cwd } : {}), ...(registry ? { registry } : {}), ...(runtimeRoot ? { runtimeRoot } : {}) };
 }
 
 function group(todos: any): TodoGroup {
@@ -402,7 +413,7 @@ export function projectGoalState(payload: any, goalId: string): GoalState {
 
 export function readGoalState(goalId: string, cli: LoopxCli = cliFromEnv(), timeoutMs = 20000): Promise<GoalState> {
   const [exe, ...prefix] = cli.command;
-  const args = [...prefix, ...(cli.registry ? ['--registry', cli.registry] : []), '--format', 'json', 'status', '--goal-id', goalId, '--limit', '1'];
+  const args = [...prefix, ...cliSourceArgs(cli), '--format', 'json', 'status', '--goal-id', goalId, '--limit', '1'];
   return new Promise((resolve, reject) => {
     execFile(exe, args, { cwd: cli.cwd, timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024, env: { ...process.env, LOOPX_USAGE_PING: '0' } }, (err, stdout) => {
       // status may exit nonzero for unrelated contract warnings; only a valid scoped payload counts.

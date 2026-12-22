@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
 from loopx.chat import CHAT_REVIEW_CLOSE_TAG, CHAT_REVIEW_OPEN_TAG  # noqa: E402
-from loopx.chat_manager import (  # noqa: E402
+from loopx.chat.manager import (  # noqa: E402
     MANAGER_AGENT_GOAL_ID,
     MANAGER_AGENT_OBJECTIVE,
     MANAGER_ENDPOINT_ENV_VAR,
@@ -38,8 +38,8 @@ from loopx.chat_manager import (  # noqa: E402
     open_manager_session,
 )
 from loopx.chat.dsh import STEWARD_SEGMENT_ENV  # noqa: E402
-from loopx.chat_runtime import ChatRuntimeController  # noqa: E402
-from loopx.chat_store import ChatSessionStore  # noqa: E402
+from loopx.chat.runtime import ChatRuntimeController  # noqa: E402
+from loopx.chat.store import ChatSessionStore  # noqa: E402
 from loopx.capabilities.machine_configuration.builtins import build_builtin_machine_configuration_registry  # noqa: E402
 from loopx.capabilities.machine_configuration.store import configure_machine_configuration  # noqa: E402
 

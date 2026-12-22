@@ -6,7 +6,7 @@
 
 **从一个目标开始，让长程 Agent 工作可验证。**
 
-可以留在熟悉的 Agent 会话里工作，也可以把执行交给 LoopX。在 **[Workbench 工作台](apps/workbench/README.md)** 跟进对话、处理审批、查看目标的交付证据。<br>
+在 **[LoopX Workbench](#用-workbench-跟进一个目标)**（*实验性 / Experimental*）里，你可以同时跟进 Codex、Claude Code 等多个 Agent 的工作。打开目标，查看最新进展，确认待审批的操作，核对交付报告里的证据。<br>
 <sub>面向 7×24 常驻在线 Agent 的开源、Harness 中立控制面——连接 Codex、Claude Code、DeepSeek Harness 等运行时，从个人本地 SQLite 平滑延伸到多 Agent 团队协作。</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.zh-CN.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -27,7 +27,9 @@ https://github.com/user-attachments/assets/eeb95ecd-6e5b-43d7-a8aa-b3d1b4449423
 
 ## 从一个目标开始
 
-**1. 安装一次 LoopX。** 需要 Python 3.11+ 和 Node.js 24.21.0+（Node.js 24 LTS）。
+**已安装桌面版？** 打开 **LoopX.app**，默认进入处于实验性阶段（*Experimental*）的 [Workbench](docs/guides/getting-started.md#open-workbench)。选择已有目标，打开主对话，就能查看 Agent 最近做了什么，或补充一条要求。[查看示例](#用-workbench-跟进一个目标)
+
+**用已有 Agent 开始。** 安装 LoopX 和技能需要 Python 3.11+ 和 Node.js 24.21.0+（Node.js 24 LTS）。
 
 ```bash
 python3 -m pip install --upgrade loopx && loopx workflow-skills --install
@@ -35,7 +37,17 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [其他安装方式与升级说明](docs/guides/installing-loopx.md)
 
-**2. 选择由谁运行会话。** [Workbench](docs/guides/getting-started.md#open-workbench) 是桌面端默认工作台。也可以直接使用原来的 Agent 或命令行。
+重启 Agent 宿主，打开项目，再发送一个自然语言目标：
+
+```text
+$loopx 优化这个项目最慢的流程，对比方案并验证性能提升
+```
+
+Claude Code 使用 `/loopx <复杂任务>`，其他运行时见[宿主接入](#从你已经在用的-agent-启动)。也可以[跟着教程试一次](#试用-loopx)。
+
+**从命令行打开 Workbench（Experimental）。** LoopX Workbench 当前处于 **experimental（实验性）** 阶段，仍在快速迭代，部分交互与多宿主衔接还存在已知问题；追求稳定工作流时可直接通过 CLI 与原有 Agent 宿主使用 LoopX。在 macOS 或 Linux 上通过 pip 安装 LoopX 后，先用 `--no-service` [单独安装 Workbench](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)。运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接，选择刚才的目标。
+
+**谁来继续执行？** 两种方式都可以在 Workbench 里跟进，也可以只用原来的 Agent 或命令行。
 
 | 你想怎么工作 | 选择哪种方式 |
 | --- | --- |
@@ -43,18 +55,6 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 | 交给 LoopX 启动和监督执行 | **受管式 Managed · LoopX Turn**。LoopX 调用已配置的运行时，核验结果并记录本轮结论。[试跑一轮](docs/product/runtimes/codex-cli/loopx-turn-codex-cli-quickstart.md) |
 
 两种方式共用同一套目标、待办、额度规则和证据。打开工作台不会改变会话归属。本机 Codex App 或 Antigravity 会话已在 Core 明确绑定且空闲时，可从会话旁的更多操作中选择[交接给 LoopX 托管](apps/workbench/docs/install-agent.md#将已挂接的-agent-交给-loopx-托管)。
-
-在 macOS 或 Linux 上用 pip 安装后，先[单独安装 Workbench](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)，再运行 `loopx workbench start --with-core` 打开目标工作台。
-
-**在已有 Agent 里试一个任务。** 重启 Agent 宿主，打开项目，再发送一个自然语言目标：
-
-```text
-$loopx 优化这个项目最慢的流程，对比方案并验证性能提升
-```
-
-LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code 使用
-`/loopx <复杂任务>`；其他运行时见[宿主接入](#从你已经在用的-agent-启动)。
-想跟着教程试一次？[选择一个入门任务](#试用-loopx)。
 
 ## 📰 最新动态
 
@@ -64,9 +64,9 @@ LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code �
      not news. Keep both languages aligned, newest first, using verified publication
      dates (UTC). -->
 
-- **2026-12-15 · [LoopX 2.4.3 与 Workbench 一起发布](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)** — [打开托管会话](https://github.com/loopx-project/loopx/pull/11386)就能看到最新消息，[切换执行器](https://github.com/loopx-project/loopx/pull/11383)时保留草稿。桌面版已包含 Workbench。只装了 CLI 的用户可[单独安装 Workbench](docs/product/releases/v2.4.3.md#安装与升级)。
+- **2026-12-21 · [用 LoopX 2.4.4 交接未完成的工作](https://github.com/loopx-project/loopx/releases/tag/v2.4.4)** — 回归测试跑到一半，模型额度用完了？在 Workbench 打开这名成员，核对接手方的待办和权限，换个执行器，再回到同一目标查看下一轮结果。[查看交接步骤](docs/product/releases/v2.4.4.md#agent-handoff-1)
+- **2026-12-15 · 🖥️ LoopX Workbench（Experimental）** — 在这个处于实验性阶段的开源工作台里，集中管理多个 Agent 的对话、待办和审批。你可以在目标主对话里补充要求、审阅 Agent 提议的操作，再从待办查看交付报告。[打开托管会话](https://github.com/loopx-project/loopx/pull/11386)就能看到最新消息，[切换执行器](https://github.com/loopx-project/loopx/pull/11383)时也能保留草稿。[CLI 用户单独安装](docs/product/releases/v2.4.3.md#安装与升级) · [启动 Workbench](apps/workbench/README.md#统一启动命令) · [2.4.2](https://github.com/loopx-project/loopx/releases/tag/v2.4.2) → [2.4.3](https://github.com/loopx-project/loopx/releases/tag/v2.4.3)
 - **2026-12-07 · 🌳 [用 Verify Tree 把用户目标和验收测试连起来](docs/architecture/rfcs/ledger/verify-tree-v0/2026-12-06-unified-ts-tree-and-domain-pack-architecture.zh-CN.md)** — 如果额度已扣，但回执丢了，重试会再扣一次吗？[看这条测试](https://github.com/loopx-project/loopx/blob/c995763a0876e1a33d8169069a21b89535b38a7c/tests/verify_tree/test_nextgen_quota_settlement_tree.py#L631-L650)如何重发同一请求，验证同一轮只扣一次额度。
-- **2026-12-06 · 🖥️ [LoopX 2.4.2 发布，Workbench 接入目标主对话](https://github.com/loopx-project/loopx/releases/tag/v2.4.2)** — 在目标主对话里审阅 Agent 提交的操作，跟进同一条待办，查看交付报告。[启动 Workbench](apps/workbench/README.md#统一启动命令)。
 - **2026-11-01 · 📘 [面向 7×24 Agent 的渐进式上下文交付](https://loopx-project.github.io/loopx/blog/zh/context-delivery/)** — 受 Compaction 周期约束的结构化差分与按需视图在 213 次模型唤醒中将单层渐进载荷降至原文 `32.5%`，112 次同周期续跑的叠加首读入口降至 `3.0%` 正文 / `5.0%` 含封装，同时保留压缩失配时原子回切完整基线的能力。
 - **2026-10-25 · 🤝 [长程 Agent 研究：欢迎学术与企业合作者](https://loopx-project.github.io/loopx/blog/zh/edgebench-feedback-and-memory/)** — 探索**等预算下的长期效果突破**：围绕 EdgeBench 和真实长程任务，研究反馈、重规划与可复现评测，同时核对效果与完整成本。欢迎学术与企业团队合作。[交流合作](https://github.com/loopx-project/loopx/discussions)。
 - **2026-10-20 · 🚀 [LoopX 2.0](https://github.com/loopx-project/loopx/releases/tag/v2.0.0)** — 共享 TypeScript 控制面与长程研究工作台。[迁移指南](docs/product/releases/v2.0.0.md#中文指南) · [重构历程](https://loopx-project.github.io/loopx/blog/zh/typescript-control-plane-refactor/)。
@@ -80,8 +80,7 @@ LoopX 会按需把它变成可见的任务、决策门和证据。Claude Code �
 
 ## 为什么需要 LoopX
 
-第一次有用动作之前，你不需要先学会 LoopX 内部机制。默认路径是目标优先：
-描述结果，让 Agent 准备计划；只有决策或调试需要时，再查看背后的机制。
+昨天让 Agent 优化测试，今天回来看到一句“已完成”。它改了哪里？测试还覆盖原来的场景吗？究竟快了多少？[在 Workbench 里核对这次交付](#用-workbench-跟进一个目标)。
 
 一个 Agent 可以在单次会话里完成任务。长程工作更难：目标会变化，用户决策会出现，
 证据会过期，多个 Agent 会交接。定时器能让任务继续运行，却不能保证仍在做有用的工作。
@@ -169,12 +168,36 @@ LoopX 把这套**开源、Harness 中立**的控制面直接做成可运行基�
 
 ## 看看 LoopX 如何工作
 
-<a href="https://github.com/user-attachments/assets/543af0b1-c3d4-4cfb-aedd-a68563a20601"><img src="docs/assets/personal-workspace/research-workbench-hero.zh-CN.webp" alt="LoopX 2.0，面向企业、研究机构与超级个体的长程研究工作台；应用画框内保留真实研究历史与来源范围，状态条按原计数校正比例" width="960"></a><br>
-<sub><a href="https://github.com/user-attachments/assets/543af0b1-c3d4-4cfb-aedd-a68563a20601">观看研究工作台影片 · 86秒</a> · <a href="docs/assets/personal-workspace/loopx-research-films.zh-CN.md">双语文字稿、字幕与来源</a>。App 实录、合成示例与机制示意分别标注。</sub>
+### 用 Workbench 跟进一个目标
+
+> **实验性阶段说明（Experimental）**：[LoopX Workbench](apps/workbench/README.md) 当前处于 **experimental（实验性）** 阶段，仍在密集迭代，部分会话衔接与界面交互尚存在问题。打开或关闭 Workbench 不会改动 LoopX Core 的权威状态或原有 Agent 会话，你随时可以切回 CLI 或原宿主继续工作；遇到问题欢迎提交 [Issue](https://github.com/loopx-project/loopx/issues)。
+
+假设你让 Agent 给项目提速，它发现最耗时的是跑测试。你可以在 [Workbench](apps/workbench/README.md) 里这样跟进：
+
+1. **补充要求。** 在目标主对话里写下“保留全部测试用例，用同一台机器对比修改前后的耗时”。
+2. **审阅方案。** 查看 Agent 的执行步骤。如果有操作需要批准，先检查它打算改什么，再决定是否同意。
+3. **核对交付。** 打开这条待办的交付报告，检查测试结果和前后耗时。如果只有优化后的数字，就在原对话里要求补测原版本。
+
+### [启动与管理 Workbench](apps/workbench/README.md#统一启动命令)
+
+`loopx workbench` 命令需要 macOS 或 Linux 和 Node.js 24.21.0+。
+本机有 npm 时，`scripts/install-local.sh` 会在安装 CLI 时一并构建工作台。
+如果用 pip 安装了 LoopX，请先用 `--no-service` [单独安装工作台](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)。
+
+要打开 Goal，运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接。
+工作台会复用已运行的 Core，也可以自行启动一个。只启动工作台用 `loopx workbench start`。
+用 `loopx workbench status` 检查连接。等 Agent 空闲后，运行 `loopx workbench stop`
+可以保留历史，并且只关闭由这个工作台启动的 Core。
+
+用 `loopx workbench start --autostart` 开启登录自启，用
+`loopx workbench stop --disable-autostart` 取消。
 
 <a id="research-workbench"></a>
 
 ### 让研究接得下去
+
+<a href="https://github.com/user-attachments/assets/543af0b1-c3d4-4cfb-aedd-a68563a20601"><img src="docs/assets/personal-workspace/research-workbench-hero.zh-CN.webp" alt="LoopX 2.0，面向企业、研究机构与超级个体的长程研究工作台；应用画框内保留真实研究历史与来源范围，状态条按原计数校正比例" width="960"></a><br>
+<sub><a href="https://github.com/user-attachments/assets/543af0b1-c3d4-4cfb-aedd-a68563a20601">观看研究工作台影片 · 86秒</a> · <a href="docs/assets/personal-workspace/loopx-research-films.zh-CN.md">双语文字稿、字幕与来源</a>。App 实录、合成示例与机制示意分别标注。</sub>
 
 打开 Goal 查看任务归属、Agent 与已记录的 Explore 历史。通过 **深度分析 / Deep analysis**
 检查已登记轨迹的引用、原生结果读回，以及单独测量的成本。研究页还可展示有来源的
@@ -205,20 +228,7 @@ LoopX 将这些长程控制状态汇入 Personal Workspace。你可以在一个�
 - 通过 typed preview、显式确认与 receipt 审阅受保护变更；浏览器只负责投影，
   LoopX state 始终是权威事实源。
 
-[Workbench 工作台](apps/workbench/README.md#统一启动命令) 把 Agent 对话、审批和待办放在一起。
-`loopx workbench` 命令需要 macOS 或 Linux 和 Node.js 24.21.0+。
-本机有 npm 时，`scripts/install-local.sh` 会在安装 CLI 时一并构建工作台。
-如果用 pip 安装了 LoopX，请先用 `--no-service` [单独安装工作台](apps/workbench/docs/install-agent.md#用-loopx-cli-管理-workbench)。
-
-要打开 Goal，运行 `loopx workbench start --with-core`，打开命令输出的私密登录链接。
-工作台会复用已运行的 Core，也可以自行启动一个。只启动工作台用 `loopx workbench start`。
-用 `loopx workbench status` 检查连接。等 Agent 空闲后，运行 `loopx workbench stop`
-可以保留历史，并且只关闭由这个工作台启动的 Core。
-
-用 `loopx workbench start --autostart` 开启登录自启，用
-`loopx workbench stop --disable-autostart` 取消。
-
-如需旧版浏览器 / PWA 工作区，运行 `loopx dashboard`。也可从
+`loopx dashboard` 已弃用并默认引导使用 `loopx workbench start --with-core`（仅在临时应急回退时显式传入 `--legacy`）。也可从
 [最新 Release](https://github.com/loopx-project/loopx/releases/latest) 下载桌面预览版，
 复用同一组 loopback 服务与 Goal 状态。Apple Silicon macOS 支持签名 App 更新，
 将桌面壳与内置运行时配套升级，并提供修复与恢复入口；需要 Python 3.11+，
@@ -254,7 +264,7 @@ Windows 暂不支持应用内回滚和修复。安装程序未使用 Authenticod
 
 ### 从你已经在用的 Agent 启动
 
-完成上面的[两步启动](#快速开始)后，在打开了你项目的会话里使用对应入口：
+完成上面的[快速上手](#快速开始)后，在打开了你项目的会话里使用对应入口：
 
 | 宿主 | 启动并确认续跑 |
 | --- | --- |
@@ -518,7 +528,8 @@ Capability 仍须应用自己的 policy 和 authority check，再提出 typed tr
 | Goal state 与 status | 跟踪 active state、todo、claim、gate、evidence、run history 和首屏关注点。 | `loopx status`、`loopx diagnose`、`loopx review-packet` |
 | Quota 与 interaction contract | 决定一轮应该执行、提问、等待、自修复还是静默。 | `loopx quota should-run`、[Quota Allocation](docs/quota-allocation.md) |
 | Agent runtime bridge | 让 Codex App、Codex CLI、Claude Code 和 generic worker 服从同一 guard。 | `loopx heartbeat-prompt`、`loopx codex-cli-bootstrap-message`、`loopx worker-bridge` |
-| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx serve-status`、[Dashboard](deprecated/dashboard/README.md) |
+| Operator surface | 呈现紧凑状态，但不让浏览器成为状态事实源。 | `loopx workbench start --with-core`、`loopx serve-status`、[旧版 Dashboard](deprecated/dashboard/README.md) |
+| Session dash 静态快照 | 从 Core 状态投影导出一次性自包含 HTML 或 JSON 进度快照（实时轮询 `loopx dash` 已收敛至 Workbench）。 | `loopx dash generate`、[Session Dash 设计](docs/product/surfaces/session-dash-panel-design.md) |
 | External projection | 把 todo / gate 投影到协作表面，同时保持 LoopX 权威。 | `loopx lark-kanban`、[Lark Kanban adapter](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | Domain capability | 打包 Issue Fix、内容运营、value connector、ML 实验、benchmark 与 Explore 等可重复泳道。 | `loopx issue-fix`、`loopx content-ops`、`loopx value-connectors`、`loopx ml-experiment`、`loopx benchmark`、[Explore](loopx/capabilities/explore/README.md) |
 | 实验性上下文学习 | 通过 ignored、默认关闭的项目配置，为明确注册的 agent 试用 provider-neutral Reward Memory；OpenViking 是 provider 之一。 | `loopx reward-memory experiment-status`、[Reward Memory 中文架构](loopx/capabilities/reward_memory/README.zh-CN.md) |
@@ -832,6 +843,8 @@ benchmark 证据、operator surface 与 IM integration、shared-goal 跨 host �
 - **开始第一次贡献：** 从 [Contributor Tasks](docs/development/contributor-tasks.md)
   选择公开任务，也可以直接提交独立完整的修复。
   [贡献指南](CONTRIBUTING.md)介绍环境搭建、验证与 PR 流程；较大改动请先讨论。
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) 评测长程任务中的会话检索。
+  和你的 Agent 一起[贡献合成轨迹或挑战现有题目](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)，真实会话留在本机。
 - **加入交流：**[Discord](https://discord.gg/XmGgQyCFZd) ·
   [飞书开发群](docs/assets/loopx-lark-developer-group.png) ·
   [微信](docs/assets/loopx-wechat-contact.png)。

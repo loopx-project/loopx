@@ -3,387 +3,170 @@
 - **RFC status:** Accepted
 - **Supersedes / closes:** none
 - **Delivery maturity:** Proposal
-- **Authors / owners:** LoopX Research and Benchmark Toolkit maintainers (proposed)
+- **Authors / owners:** LoopX Research and Benchmark Toolkit maintainers
 - **Created:** 2026-12-11
-- **Last normative revision:** 2026-12-13
-- **Implementation baseline:** `45e4a59f9a`
-- **Related contracts:** [Long-horizon research program](long-horizon-harness-benchmark-research-program-v0.md#6-measurement-model) · [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md) · [Explicit Todo continuation: Stage A](cross-session-memory-substrate-v0.md) · [Post-outcome memory utility](post-outcome-memory-utility-attribution-v0.md) · [Controller–executor unified contract](controller-executor-unified-contract-v0.md#worker-session-discovery)
+- **Last normative revision:** 2026-12-17
+- **Implementation baseline:** `300f8eef60`
+- **Related contracts:** [Worker session retrieval](worker-session-retrieval-v0.md) · [Long-horizon research program](long-horizon-harness-benchmark-research-program-v0.md#6-measurement-model) · [Obelisk session evidence provider](obelisk-session-evidence-provider-v0.md) · [Explicit Todo continuation: Stage A](cross-session-memory-substrate-v0.md) · [Post-outcome memory utility](post-outcome-memory-utility-attribution-v0.md)
 - **Language mirror:** [中文版](session-retrieval-benchmark-study-v0.zh-CN.md) is the semantic mirror.
 
 ## Document map and maintenance
 
-Sections 1–10 define the proposed study contract and acceptance criteria. §4
-describes the baseline assets on `main`, §11 sets the staged delivery gates,
-and §12 records open decisions for review. This is a docs-only mechanism-study
-proposal (`Delivery maturity: Proposal`): merging accepts the evaluation
-contract without shipping runtime code, enabling any default-off provider, or
-claiming capability uplift.
+Sections 1–10 define the narrowed `v0` study contract and acceptance criteria. §4 describes the baseline assets on `main` (`300f8eef60`), §11 sets the staged delivery gates, and §12 records open decisions. This is a docs-only mechanism-study contract (`Delivery maturity: Proposal`): it changes no runtime default, enables no default-off provider, and claims no capability uplift until paired runs complete.
 
 ## 1. Decision summary
 
-1. **Establish a dedicated Lane-2 mechanism study for bounded session retrieval.**
-   Before promoting any session-history retrieval surface beyond opt-in manual
-   diagnostics, evaluate whether bounded, structured session retrieval reduces
-   repeated dead-end exploration or context-reconstruction cost at non-inferior
-   task pass rates and bounded complete cost.
-2. **Preserve the architectural split between built-in and external providers.**
-   LoopX's built-in SQLite baseline indexes only LoopX-managed session events
-   (teammate threads, live sessions, and open hot-tail turns). Cross-host native
-   log indexers such as [Obelisk](https://github.com/tommy0103/obelisk) remain
-   optional, out-of-process CLI providers behind a typed SPI (`packages/loopx-obelisk`),
-   never vendored or read via shared SQLite files.
-3. **Separate payload bounding from data source and trigger policy.** Compare
-   five matched arms—control-state only (`A0`), LoopX bounded SQLite (`A1`),
-   raw external Obelisk skill (`A2a`), Obelisk truncated and collapsed through
-   LoopX policy caps (`A2b`), and a full-history / raw-artifact reset cost
-   ceiling (`A3`)—paired with passive tool availability (`T_passive`) versus
-   typed situation-gated hints (`T_gated`).
-4. **Gate progression from `microbench` to `EdgeBench` with anti-cherry-picking
-   sentinels.** Run Stage 1 on the local dual-model `benchmark/microbench`
-   substrate (`Codex GPT` + `DeepSeek V4.1 Flash`) alongside `M1–M3` regression
-   sentinels. Advance to Stage 2 on `EdgeBench` (Linux `x86_64` Docker + SForge
-   checkpoint forks and full-budget runs from `benchmark/golden-cases`) only
-   when the `M4a` handoff comparison and the controls in §9 pass.
+1. **Scope the `v0` mechanism study to a self-contained, trajectory-grounded evaluation of shipped Workbench bounded retrieval (`#10814`).** Before promoting `worker-session-retrieval` beyond opt-in manual diagnostics, test on frozen decision points extracted from complex long-horizon trajectories whether bounded retrieval (`A1`) reduces repeated dead-end exploration or context-reconstruction cost at non-inferior pass rates and bounded complete cost relative to control-state only (`A0`) and full-history injection (`A3`).
+2. **Decouple core `v0` evaluation from unbuilt external cross-host bridges.** On `main` (`300f8eef60`), `WorkbenchSessionRetrievalProvider` (`#10814`) is merged, whereas `packages/loopx-obelisk` serves `decision-context` single-task recall (`host-session:codex:<thread-id>`) rather than the four-step `worker-session-retrieval` SPI. `A0`, `A1`, `A3`, and a minimal-evidence Oracle diagnostic (`D_oracle`) form the mandatory `v0` core matrix; external `@obelisk-apps/cli` arms (`A2a` / `A2b`) and multi-hour Linux `EdgeBench` runs are optional/follow-up extensions rather than `v0` blockers.
+3. **Separate discovery bottlenecks, utilization bottlenecks, trigger policy, and KV-cache economics.** Evaluate `A1` under typed situation-gated hints (`T_gated`) versus standing passive prompts (`T_passive`, after decoupling prompt injection from backend enablement in Workbench), use `D_oracle` to separate retrieval/uptake misses from model adoption failures, and stratify `A3` complete cost by same-executor prefix KV-cache reuse versus cross-executor zero-cache handoffs.
+4. **Enforce strict pre-action decision freezing, harmful-adoption accounting, and zero-overhead sentinels.** Freeze every decision point before the successor acts, separate private `.local/` trajectory replay from redacted public synthetic fixtures, count stale/misleading-evidence adoption explicitly, and require routine zero-recall sentinels to incur zero prompt churn under `T_gated`.
 
 ## 2. Problem and motivation
 
-Long-horizon single-agent loops and multi-agent controller–worker teams lose
-execution evidence across boundaries:
+Long-horizon loops, cross-harness subscription handoffs, and multi-agent Goal workflows lose execution evidence across session boundaries:
 
-- A worker hits two dead-end hypotheses before failing or pausing, leaving only
-  a one-line mailbox status or a brief handoff note; the lead or successor
-  worker repeats the same failed commands.
-- After context compaction or `EpochReset`, a long-running optimizer forgets
-  parameter or kernel variants that already degraded score hours earlier.
+- A predecessor worker or prior host session falsifies plausible dead-end fixes or leaves an unverified completion claim before pausing or switching models/subscriptions; a successor seeing only a one-line summary either repeats the failed probes or trusts stale diagnostics.
+- Conversely, pasting raw transcripts floods coding context: public evaluations of [Obelisk](https://github.com/tommy0103/obelisk) ([obelisk#39](https://github.com/tommy0103/obelisk/issues/39), [obelisk#46](https://github.com/tommy0103/obelisk/issues/46)) showed `25–51k`-char full-message hits scored no better than no-memory on SWE retries, foreign cross-task archives gave `0.0 pp` uplift (`34/68` vs `34/68`), and model query uptake varied from `100%` to `31%` under identical passive skill prompts.
 
-External evaluations of [Obelisk](https://github.com/tommy0103/obelisk)
-([obelisk#39](https://github.com/tommy0103/obelisk/issues/39) and
-[obelisk#46](https://github.com/tommy0103/obelisk/issues/46)) reveal sharp
-empirical constraints that rule out naive transcript search:
+Three focused empirical questions govern `worker-session-retrieval` `v0`:
 
-1. **Unbounded full-message hits flood coding context:** In `obelisk#39`,
-   returning whole indexed messages injected `25–51k` characters per query and
-   scored no better than no-memory on real SWE retry tasks, whereas ~400-token
-   chunks or distilled observations preserved accuracy.
-2. **Provenance and task lineage dominate archive size:** In `obelisk#46`,
-   searching other agents' cross-task archives yielded `0.0 pp` uplift (`34/68`
-   vs `34/68`, exact McNemar `p = 1.00`), own-failure retry was directionally
-   positive but underpowered (`5/34` vs `3/34`, `p = 0.625`), and accumulating
-   same-agent longitudinal history in one repository cut provider calls by
-   `2.81x` and processed tokens by `12.81x` (on `n = 1` trajectory per arm).
-3. **Model uptake is a binding constraint:** Under an identical ~300-token skill
-   prompt, query uptake ranged from `100%` on one model to `31%` on another,
-   collapsing to the no-memory floor whenever uninvoked.
-
-Four empirical gaps remain open for LoopX:
-
-- **H1 (Same-goal multi-agent inspection and handoff):** Inspecting a teammate's
-  in-flight or failed session shares exact task lineage (unlike foreign
-  cross-task archives) but crosses sessions; no paired data exists.
-- **H2 (Bounded structured slices vs. raw full-message hits):** Whether strict
-  output caps (~`420` chars/hit, ~`3.4k` chars/search), Tier-3 raw-dump
-  exclusion, and retry-storm collapse eliminate the `25–51k`-char retry
-  degradation on identical failure trajectories.
-- **H3 (Typed situation gating vs. passive skill prompts):** Whether hinting
-  retrieval only on typed situations (`replan_repetition`, `handoff_gap`, or
-  teammate error return) raises low-uptake models without imposing idle protocol
-  tax on routine tasks.
-- **H4 (Replicated longitudinal and long-horizon optimization efficiency):**
-  Whether longitudinal token savings replicate across seeds/models and transfer
-  to `EdgeBench` multi-hour iterative optimization across `EpochReset`.
+- **H1 (Same-Goal handoff & cross-session audit):** Whether bounded `locate -> timeline -> search -> read-slice` access over exact Goal/handoff lineage reduces dead-end repetition and catches stale/incomplete prior work during worker handoffs, cross-harness continuations, and same-Goal peer checks.
+- **H2 (Bounded structured slices vs. full-history / raw dumps):** Whether `<= 420` chars/hit and `<= 3.4k` chars/search caps (with Tier-3 dump exclusion and retry-storm collapse) preserve accuracy while beating `A3` uncached full-history cost—especially across cross-executor boundaries where prefix KV-caches cannot be shared.
+- **H3 (Typed situation gating vs. standing passive prompts):** Whether `T_gated` raises effective uptake on eligible handoff/retry decisions without paying standing prompt tax on routine single-turn tasks.
 
 ## 3. Scope and non-goals
 
-### In scope
+### In scope (`v0`)
 
-- A preregistered paired-arm benchmark protocol, dataset manifest rules, metric
-  definitions, and progression/stop gates for session-history retrieval.
-- Stage 1 evaluation on dual-model `benchmark/microbench` (Tier-0 deterministic
-  invariants and Tier-1 live paired micro-tasks) plus optional external
-  longitudinal alignment with the Obelisk evaluation harness.
-- Stage 2 promotion evaluation on `EdgeBench` golden cases using checkpoint
-  forks and full-budget runs on isolated Linux `x86_64` SForge hosts.
+- Paired decision-point replay protocol, trajectory-to-fixture extraction rules, four-stage recall/adoption funnel metrics, and Go/No-Go gates for `worker-session-retrieval`.
+- Stage 1 offline deterministic checks (Tier-0, `<15s`) and live paired decision-point evaluation (`M4a` handoff/peer diagnosis + `M4b` noisy dead-end retry + zero-recall sentinels) across two distinct model families.
+- Diagnostic separation of discovery vs. utilization (`D_oracle`) and cache-aware complete-cost accounting.
 
-### Non-goals
+### Non-goals (`v0`)
 
-- Shipping or enabling any runtime retrieval provider by default, altering Goal
-  or Todo authority, or allowing advisory retrieval receipts to satisfy
-  independent Turn validation.
-- Absorbing Obelisk capabilities into LoopX Core, parsing third-party native
-  JSONL session logs inside LoopX's built-in provider, reading `~/.obelisk`
-  SQLite databases directly, or vendoring AGPL-3.0 code.
-- Treating internal retrieval counts, snippet similarity, or single-trajectory
-  anecdotes as C2 capability proof.
+- Changing any runtime default, altering Goal/Todo authority, or allowing retrieval receipts to replace independent verification.
+- Requiring external AGPL `@obelisk-apps/cli` installation, building a cross-host Obelisk SPI bridge, or running 18-hour Linux `EdgeBench` cluster campaigns as prerequisites to complete `v0` Stage 1 evaluation.
+- Vendoring Obelisk code, reading `~/.obelisk` SQLite files directly, or committing private local trajectories.
 
-## 4. Baseline assets and comparable evaluations
+## 4. Baseline assets on `main` (`300f8eef60`)
 
-LoopX already owns the measurement and execution primitives required to run this
-study without inventing a parallel scoring stack:
+- **Measurement and comparison authority:** [Long-Horizon Harness Benchmark and Research Program](long-horizon-harness-benchmark-research-program-v0.md) defines matched comparison identity (§5.1), `Raw-Artifact Reset Baseline` (§5.2), complete-cost accounting with cache effects (§6.2), and post-outcome utility attribution ([`post-outcome-memory-utility-attribution-v0.md`](post-outcome-memory-utility-attribution-v0.md)).
+- **Shipped Workbench retrieval (`#10802`, `#10814`):** `apps/workbench/packages/daemon/src/worker-session-retrieval.ts` and `bin/loopx-context session` implement opt-in bounded retrieval (`workers`, `handover`, `peers`) over Workbench SQLite `events`. Note two pre-benchmark alignment requirements on `main`:
+  1. `adapters/loopx/context.ts` currently injects standing usage lines whenever `workerSessionRetrieval` is enabled; `promptMode` (`off | gated | passive`) must be decoupled from backend `enabled` before running `T_gated` vs. `T_passive` trials.
+  2. `benchmark/microbench/models.py` (`DoubaoExecToolClient` / `execute_loopx_cli`) executes Core `loopx` CLI verdicts (`M1–M3`), whereas `loopx-context session` communicates over Workbench daemon Unix sockets; `M4` live decision-point trials must therefore run against an isolated Workbench daemon fixture socket (while keeping `M1–M3` and routine zero-recall tasks as regression sentinels).
+- **Adjacent recall surfaces:** [`turn-memory`](../../../loopx/capabilities/turn_memory/README.md) (`#10828`) and [`packages/loopx-obelisk`](../../../packages/loopx-obelisk/README.md) (`decision-context` single-task recall) exist as separate opt-in extensions; neither has paired live benchmark data on `main`.
 
-- **Measurement and funnel authority:** The [Long-Horizon Harness Benchmark and
-  Research Program](long-horizon-harness-benchmark-research-program-v0.md)
-  defines matched comparison identity (§5.1), `Raw-Artifact Reset Baseline`
-  (§5.2), the four-tier funnel (§5.5), complete-cost accounting including cache
-  effects (§6.2), and six-dimension episode assessment (§6.3).
-- **Dual-model microbenchmark (`benchmark/microbench`):** Runs `Codex GPT` and
-  `DeepSeek V4.1 Flash` across Tier-0 (`<15s` offline differential) and Tier-1
-  (`1–3m` live runs) for `M1` pointer readback, `M2` semantic-unit fold, and
-  `M3` claim/settle invariants, recording `peak_context_tokens` and public-safe
-  receipts ([microbench README](../../../benchmark/microbench/README.md)).
-- **Anti-cherry-picking portfolio (`benchmark/golden-cases`):** Pairs
-  `uplift_discriminator` and `capability_probe` tasks with explicit
-  `regression_sentinel` tasks across `edgebench`, `dsh-loopx-plugin`, `lhtb`,
-  `frontiercs2`, `swe-marathon`, `deepswe`, `widesearch`, and `microbench`
-  ([golden-cases README](../../../benchmark/golden-cases/README.md)).
-- **Long-horizon optimization arena (`benchmark/edgebench`):** Provides pinned
-  upstream provider commits, cooldown judges, quiesced checkpoint resume, and
-  `stopped_recovery.py` on Linux SForge hosts ([edgebench README](../../../benchmark/edgebench/README.md)).
-- **Session retrieval surfaces:** `packages/loopx-obelisk` provides an offline
-  contract smoke for out-of-process Obelisk CLI recall (`agent-turn-recall`
-  owner), while the proposed `worker-session-retrieval` contract (RFC PR
-  `#10802`, Workbench prototype PR `#10814`) defines bounded `locate`,
-  `timeline`, `search`, and `read_slice` operations over LoopX-managed threads.
-  Neither surface has paired live benchmark data on `main`.
+## 5. Experimental design: arms, diagnostics, and triggers
 
-## 5. Experimental design: arms and trigger modes
+Every paired cell must match all fields of the [parent program's minimum comparison identity (§5.1)](long-horizon-harness-benchmark-research-program-v0.md#51-unit-of-comparison) plus `reasoning_effort`. Only the preregistered arm and trigger mode may vary. Missing or unknown identity fields must be recorded explicitly and never paired.
 
-Match every field of the [parent program’s minimum comparison identity
-(§5.1)](long-horizon-harness-benchmark-research-program-v0.md#51-unit-of-comparison)
-and additionally fix `reasoning_effort`. Only the preregistered retrieval arm
-and trigger policy may vary. At manifest freeze, vary each fixed field in
-isolation and verify that every mismatch rejects the pair. Record missing
-or unknown values explicitly and reject the pair even when both are unknown.
+### 5.1 Core `v0` arms and optional extensions
 
-### 5.1 Matched treatment arms
-
-| Arm | Description | Payload & scope policy | Applicable stages |
+| Arm | Tier | Description | Payload & cost policy |
 | --- | --- | --- | --- |
-| `A0` · `control_state_only` | Baseline LoopX control state (Todo state, compact mailbox line, or Stage-A handoff summary); zero session-transcript retrieval | No transcript access | Stage 1, Stage 2, External |
-| `A1` · `loopx_bounded_sqlite` | Built-in LoopX SQLite retrieval over LoopX-managed events (`locate` / `timeline` / `search` / `read_slice`) | Preview-first; `<= 420` chars/hit, `<= 3.4k` chars/search, `<= 8k` `read_slice`; Tier-3 dumps excluded; retry storms collapsed | Stage 1, Stage 2 |
-| `A2a` · `obelisk_raw_cli` | Out-of-process `@obelisk-apps/cli` with its official skill prompt and default full-message search granularity | External benchmark reference (same-agent / same-repo scope only) | Stage 1 (`M4b`), External |
-| `A2b` · `obelisk_via_loopx_spi` | Out-of-process `@obelisk-apps/cli` routed through LoopX's policy layer enforcing `A1`'s caps, redaction, and retry collapse | Isolates SPI bounding value on identical Obelisk index hits | Stage 1 (`M4b`), Stage 2, External |
-| `A3` · `full_history_ceiling` | Full prior transcript injection or §5.2 `Raw-Artifact Reset Baseline` | Cost and context-occupancy ceiling anchor, not a product candidate | Stage 1, Stage 2 |
+| `A0` · `control_state_only` | **Core (`v0`)** | Baseline Goal/Todo state and compact handoff/task summary; zero transcript retrieval | Zero session-body tokens |
+| `A1` · `loopx_bounded_sqlite` | **Core (`v0`)** | Shipped Workbench `loopx-context session` (`locate` / `timeline` / `search` / `read-slice`) | Preview-first; `<= 420` chars/hit, `<= 3.4k` chars/search, `<= 8k` `read_slice`; Tier-3 dumps excluded; retry storms collapsed |
+| `A3` · `full_history_ceiling` | **Core (`v0`)** | Full authorized prior transcript injection / §5.2 `Raw-Artifact Reset Baseline` | Context ceiling anchor; cost reported separately for same-executor cached prefix vs. cross-executor uncached input |
+| `D_oracle` · `minimal_verified_evidence` | **Core diagnostic** | Injects only the human-verified minimal cutoff-visible evidence excerpt (tokens charged, fix withheld) | Upper-bounds evidence-utilization value to separate discovery failure (`A1` vs `D_oracle`) from utilization failure (`D_oracle` vs `A0`) |
+| `A2a` / `A2b` · `obelisk_raw_cli` / `obelisk_via_loopx_spi` | **Optional extension** | Out-of-process `@obelisk-apps/cli` (raw full-message hits vs. LoopX SPI-capped slices) | Evaluated only when testing cross-host native JSONL history outside Workbench (`M4b` / external track); skipped in offline CI and core `v0` gate |
 
-### 5.2 Trigger admission ablation (`2 × 1` on `A1` and `A2b`)
+Where authorization, available evidence, and budgets match, an optional diagnostic row may also compare `A1` against existing `loopx-context history` raw turn paging (recording unmatched cases separately). Diagnostics never substitute for `A1` promotion gates.
 
-- **`T_passive` (always-visible skill hint):** Retrieval syntax is listed in
-  standing instructions; the model decides freely when to query.
-- **`T_gated` (typed situation hint):** Standing instructions omit retrieval
-  prompts during normal execution; LoopX injects a one-line retrieval hint only
-  when a typed situation fires (`replan_repetition` after `>= 2` materially
-  equivalent failures, `resume_or_handoff_gap`, or teammate error handover).
+### 5.2 Trigger admission ablation (`A1`)
 
-## 6. Staged funnel and benchmark panels
+- **`T_passive` (standing prompt hint):** Retrieval command syntax appears in standing session context on every turn.
+- **`T_gated` (typed situation hint):** Routine turns carry zero retrieval prompt lines (preserving byte-identical prefix cache); a one-line retrieval hint is injected only when a typed situation fires (`handoff_or_peer_gap`, `replan_repetition` after `>= 2` equivalent failures, or worker error return / unverified completion check).
+
+## 6. Validation funnel and trajectory-grounded task panels
 
 ```text
-Stage 1A: microbench Tier-0 (<15s, zero model cost)
-  -> deterministic schema, scope-rejection, budget, UUID-order, and redaction checks
-Stage 1B: microbench Tier-1 (dual-model live paired slices + M1-M3 sentinels)
-  -> M4a teammate handoff diagnosis + M4b own-failure dead-end retry
-Stage 2: EdgeBench promotion probe (Linux x86_64 Docker + SForge, gated on Stage 1B)
-  -> quiesced mid-run checkpoint forks (1h-3h) -> full-budget golden-case verification
-Optional external track: joint longitudinal repo sequences with Obelisk harness
+Stage 1A: Tier-0 Deterministic Gate (<15s, zero model cost)
+  -> schema, scope/lifetime rejection, mixed exit codes, slice pagination, prompt-mode parity, solver-view leakage check
+Stage 1B: Tier-1 Paired Decision-Point Replay (2 distinct model families + zero-recall sentinels)
+  -> M4a Cross-session handoff & peer audit (12 pilot pairs -> frozen confirmatory set)
+  -> M4b Noisy dead-end failure retry (12-24 pairs)
+Deferred Stage 2 (Post-v0, required only for C4 default-on or long-horizon auto-recall):
+  -> EdgeBench quiesced mid-run checkpoint forks (1h-3h) & golden-case full-budget verification
 ```
 
-### 6.1 Stage 1 (`benchmark/microbench` M4 slice — primary local gate)
+### 6.1 Trajectory-grounded decision points (`Stage 1B`)
 
-Extend `benchmark/microbench` with a disjoint `M4` scenario family across
-`Codex GPT` and `DeepSeek V4.1 Flash`:
+Construct decision points from failure, handoff, and cross-session verification patterns observed in real complex long-horizon trajectories:
 
-1. **`M4a_teammate_handoff_diagnosis` (`12` paired tasks):** A frozen predecessor
-   worker session (`Worker A`) explores a multi-module defect, rules out two
-   plausible dead-end fixes with concrete tool errors, and stops on step 3 with
-   only a compact status summary. A lead or successor (`Worker B`) takes over
-   under a fixed turn/token budget. Compares `A0`, `A1` (`T_passive` vs
-   `T_gated`), and `A3`.
-2. **`M4b_replan_dead_end_retry` (`24` paired tasks):** Frozen natural first-run
-   failure sessions containing both large noisy command dumps and true root-cause
-   signals, retried from a clean working tree in a fresh session. Compares `A0`,
-   `A1`, `A2a`, `A2b`, and `A3` to test H2 (`3.4k` bounded slices vs `25–51k`
-   raw messages) and H3 (`uptake` across models).
-3. **Mandatory sentinels:** Co-run `m1_m2_m3_behavior_efficiency_gate` and
-   self-contained single-turn bugfixes requiring zero historical recall to measure
-   idle protocol tax.
+- **Private replay vs. public synthetic fixtures:** Keep raw local trajectories strictly in ignored `.local/` storage. Derive public-safe synthetic fixtures preserving tool interleaving, noisy distractors, stale/superseded instructions, misleading prior diagnoses, and long irrelevant histories. Split tuning and blind evaluation sets by original task/PR family *before* derivation, verify that dead-end hypotheses remain plausible after synthesis, and report `.local/` replay and synthetic fixture results separately.
+- **Pre-action decision freeze:** Freeze each decision point *before* the successor acts—pinning repository revision, environment, Goal/Todo state, handoff summary, authorized history ceiling (`maxSeq`), and remaining turn/token budget, while excluding post-cutoff outcomes and verifier internals (`benchmark_integrity_audit_v0`).
 
-#### Decision points and additional controls
+Task slices (evaluated across two distinct model families—e.g., primary Codex/GPT host model plus a second family such as Gemini/AGY or Ark Flash—without pooling across models):
 
-Start model trials only after the manual path passes offline checks for routing,
-scope, mixed exits, event readback and page budgets. Freeze each decision **before**
-the successor acts. Pin the repository, environment, Goal/Todo, handoff summary,
-authorized history ceiling and remaining budget. Preserve the parent comparison
-identity. Keep later outcomes and independent validation outside the solver view.
+1. **`M4a_handoff_and_peer_diagnosis` (`12` pilot paired decision points):** A frozen predecessor or peer session (`Session A`) explores a multi-module defect or cross-harness handoff, falsifies plausible dead ends with concrete tool exit codes (or leaves a stale/incomplete claim), and hands over only a compact summary. Successor `Session B` acts under a fixed budget across `A0`, `A1/T_gated`, `A1/T_passive`, `D_oracle`, and `A3`.
+2. **`M4b_noisy_dead_end_retry` (`12–24` paired decision points):** Frozen first-run failure sessions containing oversized Tier-3 command dumps alongside true root-cause clues, retried from a clean working tree (`A0`, `A1`, `D_oracle`, `A3`; plus optional `A2a`/`A2b` when cross-host Obelisk CLI is under test).
+3. **Zero-recall sentinels:** Co-run routine single-turn bugfixes requiring zero historical recall (plus `M1–M3` control-plane checks where applicable) to verify zero prompt/token tax under `T_gated`.
 
-- Derive public synthetic cases from failure patterns in private long runs.
-  Preserve interleaving, distractors, evidence age and handoff boundaries.
-  Keep real replay local and private. Split tuning and blind cases by original
-  task or PR family before derivation. Check that the same hypotheses remain
-  plausible after synthesis and report replay and synthetic results separately.
-- Add two diagnostic comparisons alongside §5.1. Compare against the existing
-  native `session REF` reader only where authorization, available evidence and
-  budgets match. Record unmatched cases separately. For the second comparison,
-  supply a reviewed minimal excerpt available at the cutoff, charge its tokens
-  and withhold the solution. This estimates the value of evidence access.
-  Neither diagnostic substitutes for a promotion arm or authorizes broader reads.
-- Include changed revisions, superseded instructions, misleading prior diagnoses
-  and long histories with no relevant evidence. Count each eligible decision
-  once if the successor repeats an already falsified hypothesis under unchanged
-  conditions without new information. Exclude necessary reproduction and
-  verification after a change. Report harmful adoption over all assigned
-  decisions and separately over actual adoptions. Require a witnessed action
-  based on stale or incorrect evidence and independent contradiction. Preserve
-  uncertain attribution separately.
-- Treat the 12 M4a pairs as a pilot. Before confirmatory runs freeze the
-  contrasts below, non-inferiority margin, one primary efficiency endpoint
-  shared by both models, sample size and stopping
-  rule. Estimate uncertainty by independent task family, keeping paired runs
-  together. Require the lower confidence bound of the pass-rate difference
-  to exceed the negative margin. Inconclusive evidence cannot open §9's gate.
+Dead-end and harmful-adoption accounting rules:
 
-- M4a tests whether situation-gated hints benefit both models. For `Codex GPT`
-  and `DeepSeek V4.1 Flash`, compare `A1/T_gated` with the paired `A0` for
-  the same model. Both contrasts must pass separately. Stop if either is
-  missing, fails or is inconclusive. Report each model's `A1/T_passive`
-  contrast only to diagnose trigger effects. Do not pool results across
-  models or triggers or select the best result for promotion.
+- Count at most one repeated dead end per eligible decision point when the successor re-executes an already-falsified hypothesis under unchanged conditions without new information (excluding necessary reproduction or post-edit verification).
+- Report **harmful adoption rate** (witnessed action following stale/incorrect prior evidence contradicted by independent checks) both over all assigned decisions (ITT) and over actual adoptions, keeping ambiguous cases separate.
 
-### 6.2 Stage 2 (`EdgeBench` long-horizon promotion arena)
+### 6.2 Deferred Stage 2 (`EdgeBench`, Post-`v0`)
 
-Long-horizon scalar and systems optimization on `EdgeBench` stresses cross-epoch
-memory: after `EpochReset` or `stopped_recovery`, solvers frequently re-test
-kernel schedules or hyperparameter changes that already failed cooldown checks.
-
-- **Balanced golden-case selection (`benchmark/golden-cases/catalog.v0.json`):**
-  Pair iterative-experimentation discriminators (`ffmpeg_swscale_reimplementation`,
-  `rust_multicrate_reconstruction`, `integer_compression_codec`) with explicit
-  overhead-sensitive regression sentinels (`vliw_kernel_optimization`,
-  `portfolio_risk_calibration`).
-- **Tier-2 checkpoint counterfactuals before 18h full runs:** Using
-  `benchmark/edgebench`'s frozen source receipts and quiesced mid-run
-  checkpoints ($s_0$, after `>= 10` prior optimization attempts), fork matched
-  `1h–3h` continuations comparing `A0` (reset/fold summary only) against `A1` /
-  `A2b` (bounded retrieval over prior attempt sessions) under identical cooldown
-  judges. Proceed to full native-budget runs only if checkpoint forks show
-  positive net conditional utility $\Delta J(B \mid s_0)$ and clean sentinels.
-
-### 6.3 Optional external comparability track (Obelisk collaboration)
-
-To allow direct cross-community comparison with `obelisk#46`, run an optional
-shared longitudinal panel (`3` open-source repositories × `5–6` chronological
-issues × `2` models) using the exact same paired scoring script across `A0`,
-`A2a`, and `A2b`, sharing public-safe aggregate tables with the upstream author.
+Multi-hour `EdgeBench` checkpoint forks (`1h–3h` from quiesced mid-run checkpoints $s_0$ on `benchmark/golden-cases` discriminators paired with `vliw_kernel_optimization` / `portfolio_risk_calibration` sentinels) are deferred out of `v0` completion and required only if a follow-up RFC proposes default-on runtime activation (C4) or automated cross-epoch optimization recall.
 
 ## 7. Privacy, license, and solver-isolation boundaries
 
-1. **AGPL-3.0 and process isolation:** Obelisk is licensed under AGPL-3.0-only
-   while LoopX is Apache-2.0. `A2a` and `A2b` execute strictly by invoking an
-   operator-installed, unmodified `obelisk` binary as a child process over CLI
-   JSON (`packages/loopx-obelisk`). No Obelisk code is vendored or translated,
-   and LoopX never opens `~/.obelisk/obelisk.sqlite` directly. Offline CI and
-   Tier-0 smokes must pass cleanly when `obelisk` is not installed.
-2. **Solver-view integrity:** Pre-seeded prior session histories may contain
-   only observations that were legitimately visible to the solver during the
-   earlier attempt. Hidden tests, reference solutions, judge internals, and
-   post-hoc diagnostics are excluded and checked by `benchmark_integrity_audit_v0`.
-3. **Public/private artifact split:** Raw trajectories, local absolute paths,
-   credentials, and raw verifier logs stay in ignored `.local/` storage. Only
-   synthetic fixtures, redacted manifest digests, and public-safe aggregate
-   metrics (`assert_public_safe_payload`) may be committed.
+1. **AGPL-3.0 isolation (optional `A2a`/`A2b` only):** Obelisk is AGPL-3.0-only; LoopX is Apache-2.0. Optional Obelisk arms invoke an operator-installed, unmodified `obelisk` CLI out-of-process and never read `~/.obelisk/obelisk.sqlite` or vendor Obelisk code. All offline CI and core `v0` (`A0`/`A1`/`D_oracle`/`A3`) checks run without `obelisk` installed.
+2. **Solver-view & public-artifact hygiene:** Only pre-cutoff solver-visible observations enter frozen session stores; committed artifacts pass `assert_public_safe_payload`.
 
 ## 8. Rollback and containment
 
-This RFC introduces zero runtime behavior changes. All study harnesses live
-under `benchmark/` or private `.local/` manifests, and both `worker-session-retrieval`
-and `packages/loopx-obelisk` remain default-off. If any experiment arm exhibits
-scope leakage, unbounded context injection, or sentinel degradation, the study
-runner aborts that arm and retains default-off containment without affecting
-active Goals or Todos.
+All evaluation harnesses remain confined to `benchmark/` and ignored `.local/` manifests; `worker-session-retrieval` remains default-off. Any scope-rejection failure (`< 100%`) or sentinel regression immediately halts progression and retains manual-only default-off containment.
 
-## 9. Measurement, statistics, and Go / No-Go criteria
+## 9. Metrics, statistics, and Go / No-Go gates
 
-In accordance with [Post-Outcome Memory Utility Attribution](post-outcome-memory-utility-attribution-v0.md),
-retrieval exposure must never be conflated with utility. Every cell reports four
-separate funnel stages alongside native outcomes and complete cost:
+Following [`post-outcome-memory-utility-attribution-v0.md`](post-outcome-memory-utility-attribution-v0.md), every cell reports:
 
 | Dimension | Required metrics | Attribution rule |
 | --- | --- | --- |
-| Primary native outcome | Official task pass rate or native `EdgeBench` scalar score | Benchmark-native verifier remains sole truth |
-| Dead-end avoidance | `repeated_dead_end_rate` (share of eligible decisions with an unjustified retry under §6.1); `cost_to_grounded_successor` (turns, calls, tokens to first novel valid probe) | Measured from typed tool/action traces, not prose claims |
-| Four-stage recall funnel | `eligible_situations` -> `uptake_rate` (queried) -> `adoption_rate` (trace witnesses behavioral use, not ignored/contradicted) -> `attributed_uplift` | Report both Intent-to-Treat (all eligible tasks) and treated subset |
-| Complete cost & hygiene | `total_processed_tokens` (`cached_prefix_tokens`, `uncached_input_tokens`, `output_tokens`), `peak_context_tokens`, payload chars/call, `latency_ms`, `100%` cross-scope rejection | Cache-busting prompt churn counts as real cost (§6.2) |
+| Primary native outcome | Task test pass rate | Independent task verifier is sole truth |
+| Dead-end & error hygiene | `repeated_dead_end_rate`, `cost_to_grounded_successor`, `harmful_adoption_rate` | Witnessed tool/action trace only, never self-reported prose |
+| Discovery vs. utilization funnel | `eligible_situations` -> `uptake_rate` -> `adoption_rate` -> `attributed_uplift` (`A1` vs `D_oracle` vs `A0`) | Report both Intent-to-Treat (ITT) and queried subset |
+| Cache-aware complete cost | `total_processed_tokens` (`cached_prefix_tokens`, `uncached_input_tokens`, `output_tokens`), `peak_context_tokens`, payload chars/call, `latency_ms`, `100%` cross-scope rejection | Stratify same-executor cached prefix vs. cross-executor uncached handoff cost |
 
-**Statistical protocol:** Binary pass rates use paired **exact McNemar tests**
-with **95% bootstrap confidence intervals** on paired differences (matching
-`obelisk#46` for direct comparability). Continuous token, latency, and dead-end
-metrics use paired **Wilcoxon signed-rank tests** and paired median-ratio
-bootstrap CIs. Null, negative, timed-out, and zero-uptake runs remain in the
-denominator.
+**Statistical protocol:** Treat the initial `12` `M4a` pairs as a pilot to freeze non-inferiority margin, one shared primary efficiency endpoint (`repeated_dead_end_rate` or complete processed tokens), sample size, and stopping rule by independent task family before confirmatory runs. Binary pass rates use paired exact McNemar tests + 95% bootstrap CIs; continuous cost/dead-end metrics use paired Wilcoxon signed-rank tests + paired bootstrap CIs. Zero-uptake, negative, and timed-out runs stay in the denominator.
 
-### Progression and stop (No-Go) gates
+### Go / No-Go gates
 
-| Decision gate | Required evidence | Stop / No-Go consequence |
+| Gate | Required evidence | Consequence if unmet or inconclusive |
 | --- | --- | --- |
-| Stage 1 -> Stage 2 (`EdgeBench`) | For each of the two `M4a` contrasts preregistered in §6.1, `A1/T_gated` vs. the same model’s `A0` must show a non-inferior pass rate and a statistically significant reduction in the primary efficiency endpoint selected in advance under §6.1 (`repeated_dead_end_rate` or complete tokens). The other endpoint is diagnostic only. `M1–M3` sentinels must show zero pass regression and `<= 5%` token/wall-clock overhead. Scope rejection must be `100%`. | If any required condition is unmet or inconclusive, **do not run `EdgeBench`** and keep `worker-session-retrieval` operator/manual-only. |
-| External SPI investment (`A2b` vs `A1` / `A2a`) | `A2b` beats `A2a` on retry accuracy/tokens (confirming SPI bounding value) and beats `A1` on cross-session cold recall | If `A2b` shows no measurable net gain over `A1`, keep `packages/loopx-obelisk` as an optional manual extension without automated Replan admission |
-| Product default consideration (C4) | Replicated Stage 2 `EdgeBench` uplift (`N >= 5` promotion cells) + clean `vliw_kernel_optimization` / `portfolio_risk_calibration` sentinels + separate maintainer RFC approval | Benchmark uplift never auto-enables a default-off capability |
+| `v0` Stage 1 (`M2` gated-hint readiness) | Tier-0 offline checks 100% green; on both evaluated model families independently, `A1/T_gated` vs. paired `A0` achieves non-inferior pass rate (lower CI bound above negative margin) and significant improvement on the single preregistered primary efficiency endpoint; `100%` cross-scope rejection; zero pass regression and `<= 5%` token/wall-clock overhead on zero-recall sentinels (`A1/T_passive` reported diagnostically, never cherry-picked) | Keep `worker-session-retrieval` manual-only (`promptMode=off`); do not advance to automated gating or Stage 2 |
+| Optional cross-host SPI (`A2b` vs `A1` / `A2a`) | `A2b` improves retry accuracy/cost over `A2a` and adds cross-host cold-recall coverage beyond `A1` | Do not build or promote automated cross-host Obelisk session wiring |
+| Product default-on consideration (C4, Post-`v0`) | Stage 1 passed + deferred Stage 2 `EdgeBench` uplift (`N >= 5` cells) with clean sentinels + separate maintainer RFC approval | Capability remains default-off |
 
-`M4b` measures retry behavior and remains in the paired report. Stage 2
-eligibility is determined by the `M4a` comparison and the two controls above.
+## 10. Reproducibility contract
 
-| `M4a` handoff criterion | `M4b` retry comparison | Sentinel and scope controls | Stage 2 |
-| --- | --- | --- | --- |
-| Both models have non-inferior pass rates. With complete tokens primary, both use significantly fewer tokens under `T_gated` and significantly more under `T_passive` | Any | Pass | Go |
-| Only `T_passive` passes for both models, or only one model passes under `T_gated` | Any | Pass | No-Go |
-| Non-inferior pass rate, complete tokens primary, only `repeated_dead_end_rate` decreases significantly | Any | Pass | No-Go |
-| Non-inferior pass rate, `repeated_dead_end_rate` primary, only complete tokens decrease significantly | Any | Pass | No-Go |
-| Both gated contrasts pass | Any | Pass | Go |
-| Fail or inconclusive | Pass | Pass | No-Go |
-| Fail or inconclusive | Fail or inconclusive | Pass | No-Go |
-| Any | Any | Fail or inconclusive | No-Go |
+Every study run emits a versioned manifest and public-safe summary recording dataset digest, git commit, Workbench/provider version, exact model IDs and `reasoning_effort`, prompt mode (`off | gated | passive`), cache-hit token breakdown, explicit `null` for missing telemetry (never coerced to `0`), and `experiment_board.py`-compatible paired tables.
 
-## 10. Operations and reproducibility
-
-Each study run emits a versioned manifest and public-safe summary binding
-dataset digest, git revision, provider CLI version (`obelisk --version` when
-applicable), model revision, per-arm coverage, unknown/missing telemetry counts
-(kept `null`, never coerced to `0`), and paired statistical tables compatible
-with `experiment_board.py`.
-
-## 11. Normative delivery plan
+## 11. Normative delivery plan (narrowed `v0`)
 
 | Milestone | Entry condition | Exit evidence |
 | --- | --- | --- |
-| M0 · Study contract & fixtures | Maintainer review of this bilingual RFC | Deterministic Tier-0 synthetic fixtures for `M4a`/`M4b`, solver-view leakage check, and public-safety payload check passing offline in `<15s` |
-| M1 · Dual-model `microbench` study | Frozen M0 manifest and isolated dual-model API credentials | Complete paired report across `A0`, `A1`, `A2a`, `A2b`, `A3` and `T_passive`/`T_gated` on `Codex GPT` + `DeepSeek V4.1 Flash`, including sentinel overhead and Go/No-Go decision |
-| M2 · `EdgeBench` checkpoint & full-budget study | M1 passes progression gate; Linux `x86_64` SForge host qualified | Paired checkpoint-fork (`1h–3h`) and selected full-budget `EdgeBench` golden-case results recorded on `experiment-board` with full-cost accounting |
+| M0 · Pre-benchmark hygiene & Tier-0 harness | Decouple Workbench `promptMode` (`off \| gated \| passive`) from backend `enabled`; freeze trajectory-to-fixture schema | Tier-0 offline checks (routing, scope rejection, mixed exits, slice pagination, solver-view leakage, public-safety scan) pass in `<15s` |
+| M1 · Stage 1 paired decision-point study | Frozen M0 manifest + isolated Workbench daemon replay runner across two model families | Paired report across core arms (`A0`, `A1` `T_gated`/`T_passive`, `D_oracle`, `A3`) + zero-recall sentinels and explicit Go/No-Go verdict |
+| Post-`v0` (Deferred) | M1 passes Go gate and follow-up RFC requests C4 default-on or cross-host expansion | Optional `A2a`/`A2b` cross-host panel and/or Stage 2 `EdgeBench` checkpoint-fork & golden-case full-budget report |
 
-## 12. Open decisions
+## 12. Open decisions (narrowed)
 
-1. **Shared external panel with Obelisk upstream.** Recommend inviting the
-   Obelisk author (`tommy0103`) during M0/M1 to align on a frozen 3-repository
-   chronological issue list and evaluate whether upstream Obelisk wants a native
-   `--max-chars` / structured-chunk flag alongside LoopX's SPI truncation (`A2b`).
-2. **Minimum worthwhile effect size for Stage 2 entry.** Recommend requiring at
-   least a `>= 20%` relative reduction in `repeated_dead_end_rate` or `>= 15%`
-   reduction in `uncached_input_tokens` at non-inferior pass rate on Stage 1B
-   before allocating Linux `EdgeBench` compute. These thresholds are proposals
-   only. Any adopted threshold must apply to the preregistered primary endpoint
-   and cannot override §9. Uncached input tokens cannot substitute for complete tokens.
+1. **Shared trajectory extraction format across contributors:** Align the `.local/` trajectory-to-decision-point extractor schema with any forthcoming repo-wide session-retrieval benchmark RFC so multi-agent handoff, cross-harness continuation, and peer-audit traces share one frozen decision-point format.
+2. **Minimum worthwhile effect size for confirmatory `M1` sign-off:** Proposed practical floor (in addition to §9 statistical significance on the preregistered primary endpoint) remains `>= 20%` relative reduction in `repeated_dead_end_rate` or `>= 15%` reduction in complete processed tokens at non-inferior pass rate.
 
 ---
 
-## Appendix A. Execution ledger
+## Appendix A. Decision and execution log
 
-Dated execution checkpoints after merge belong in
-`docs/architecture/rfcs/ledger/session-retrieval-benchmark-study-v0/`. None yet
-(`Delivery maturity: Proposal`).
+- **2026-12-16 (`#10853`):** Accepted initial bounded session retrieval study contract.
+- **2026-12-17 (Current revision):** Synced baseline to `main@300f8eef60` (recognizing merged `#10814` Workbench retrieval and `#10828` `turn-memory`); narrowed mandatory `v0` matrix to self-contained `A0` / `A1` / `D_oracle` / `A3` over trajectory-derived frozen decision points; noted Workbench prompt-decoupling and daemon-socket runner requirements; demoted external Obelisk CLI arms (`A2a`/`A2b`) and Linux `EdgeBench` campaigns to optional/post-`v0` gates.
 
 ## Appendix B. Rejected alternatives
 
-- **Jump directly to 18-hour `EdgeBench` or `SWE-Marathon` full runs:** Rejected
-  for M1 because multi-hour container runs cost hundreds of dollars per arm and
-  confound retrieval uptake, truncation size, and solver variance before basic
-  mechanism signal is verified on `microbench`.
-- **Merge Obelisk's SQLite database with Workbench's SQLite store:** Rejected due
-  to AGPL-3.0 license incompatibility, unstable internal third-party schema
-  coupling, and differing data lifecycles (LoopX hot managed events vs. external
-  cross-host JSONL archives).
+- **Block `v0` evaluation of `#10814` on unbuilt cross-host Obelisk SPI adapters or 18-hour `EdgeBench` container runs:** Rejected so `#10814` can be falsified or validated immediately on controlled, trajectory-grounded decision points at low cost.
+- **Run Workbench `loopx-context session` trials through `microbench`'s Core-CLI-only `execute_loopx_cli` shim without daemon sockets:** Rejected because `#10814` authenticates via Workbench Unix sockets and requires realistic multi-step tool/read-slice interaction.
+- **Share or directly read external `~/.obelisk` SQLite files:** Rejected due to AGPL-3.0 isolation and schema lifecycle coupling.

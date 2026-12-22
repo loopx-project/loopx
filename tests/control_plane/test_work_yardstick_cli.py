@@ -216,7 +216,7 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     assert guard["schema_version"] == "loopx_turn_envelope_v1"
     identity = guard["heartbeat_receipt"]["settlement_identity"]
     assert identity["todo_id"] == TODO_ID and identity["turn_instance_id"] == turn
-    assert guard["effective_action"] == "autonomous_replan_required"
+    assert guard["effective_action"] == "normal_run" and guard["normal_delivery_allowed"]
     assert guard[obligation]["obligation_id"] == unbound[obligation]["obligation_id"]
     explore = guard[obligation]["replan_context"]["explore_basis"]
     assert explore["revision"] == unbound_explore["revision"]
@@ -247,14 +247,15 @@ def test_bound_benchmark_replan_opening_shows_scoped_reversal(tmp_path, monkeypa
     # The reversal must fit on page one in BOTH the packed native wire
     # format and the flat CLI format. Compare the exact row actually sent.
     wire = {row["pointer"]: entry for row, entry in zip(rows, json.loads(content)["selections"], strict=True)}
-    basis = f"/{obligation}/replan_context/explore_basis/work_yardsticks/0/"
+    # After selection the ordinary work graph delivers the complete cue on page one.
+    [pointer] = [key for key in values if key.endswith("/content/graph/work_yardsticks/0")]
+    assert values[pointer]["todo_id"] == TODO_ID
+    assert json.dumps(wire[pointer], ensure_ascii=False, separators=(",", ":")) in chunks[0]
     for field, expected in (("proxy_order_reversed", True), ("comparison_candidate_ref", "candidate:a"),
                             ("source_finding_id", declaration["finding_id"]),
                             ("proxy_comparison_scope", profiles["proxy"]["comparison_scope"]),
                             ("comparison_finding_ids", finding_ids)):
-        pointer = basis + field
-        assert values[pointer] == staged_cue[field] == expected
-        assert json.dumps(wire[pointer], ensure_ascii=False, separators=(",", ":")) in chunks[0]
+        assert values[pointer][field] == staged_cue[field] == expected
     assert values["/goal_boundary"]["write_scope"] == scope
     assert _spend_run_count(runtime) == 1
 
@@ -359,7 +360,7 @@ def test_work_finding_receipt_reuses_question_and_compares_before_next_guard(tmp
     from threading import Thread
     from urllib.request import urlopen
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     project, runtime, path = setup(tmp_path, active=True)
     turn = "compare-in-this-turn"

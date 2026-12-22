@@ -16,7 +16,7 @@ from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtim
 from ...presentation.answer_instruction import conversation_answer_instruction
 
 if TYPE_CHECKING:
-    from ...chat_store import ChatSessionStore
+    from ...chat.store import ChatSessionStore
 
 
 PROJECT_CONVERSATION_OBJECTIVE = (
@@ -184,7 +184,7 @@ class ChatProjectContexts:
         if isinstance(steward, dict):
             if self.conversation_bindings is None:
                 raise ValueError("bound steward authority is unavailable")
-            selected = self.conversation_bindings.session_context(steward, session=session)
+            selected = self.conversation_bindings.steward_runtime_context(steward, session=session)
             return self.runtime_context(session, selected)
         saved = session.get("project_context")
         if not isinstance(saved, dict) or session.get("goal_id") is not None:
@@ -203,7 +203,7 @@ class ChatProjectContexts:
         if session.get("steward_context") is not None:
             if session.get("goal_id") != "loopx-manager" or session.get("channel_id") != selected["channel_id"]:
                 raise ValueError("steward audience mismatch")
-            from ...chat_manager import MANAGER_AGENT_OBJECTIVE
+            from ...chat.manager import MANAGER_AGENT_OBJECTIVE
             return {"project": Path(selected["context"]["workspace_path"]), "objective": MANAGER_AGENT_OBJECTIVE,
                     "title": "Steward"}
         if session.get("goal_id") is not None or session.get("channel_id") != selected["channel_id"]:

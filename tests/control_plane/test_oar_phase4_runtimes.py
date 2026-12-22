@@ -21,7 +21,7 @@ from loopx.chat.endpoint_catalog import (
     oar_chat_endpoints,
 )
 from loopx.chat.oar_chat_adapter import OarChatAdapter
-from loopx.chat_agent import CodexChatAgentError
+from loopx.chat.agent import CodexChatAgentError
 from loopx.cli_commands.turn_registration import (
     PLANNED_TURN_HOST_CHOICES,
     RUN_ONCE_TURN_HOST_CHOICES,
@@ -433,8 +433,8 @@ def test_registered_chat_endpoint_keeps_its_command_when_oar_cli_appears(
 ) -> None:
     import sys
     from loopx.chat.endpoints import AgentEndpointRegistry
-    from loopx.chat_runtime import ChatRuntimeController
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.runtime import ChatRuntimeController
+    from loopx.chat.store import ChatSessionStore
 
     store = ChatSessionStore(tmp_path / "chat")
     registry = AgentEndpointRegistry(store.root)
@@ -740,6 +740,7 @@ def test_oar_chat_healthcheck_detects_a_removed_native_session(tmp_path: Path) -
 
 @pytest.mark.parametrize(("code", "can_reuse"), [
     ("runtime_exited", False), ("session_released", False), ("session_not_found", False), ("disposed", False), ("busy", True),
+    ("unsupported", True),
 ])
 def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, can_reuse: bool) -> None:
     class RejectedClient:
@@ -747,7 +748,8 @@ def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, c
             return {"session_key": "known", "native_session_id": "native"}
 
         def prompt_stream(self, *_args, **_kwargs):
-            return {"kind": "rejected", "code": code}
+            return {"kind": "rejected", "code": code, "reason": "input_too_large",
+                    **({"failure": "input_too_large"} if code == "unsupported" else {})}
 
         def session_telemetry(self, key, *, status_only, timeout):
             assert key == "known" and status_only and timeout == 5.0
@@ -755,8 +757,9 @@ def test_oar_chat_terminal_rejection_prevents_reuse(tmp_path: Path, code: str, c
 
     adapter = OarChatAdapter.start(runtime_id="scripted", display_name="Fixture", work_dir=tmp_path,
                                    oar_client=RejectedClient())
-    with pytest.raises(CodexChatAgentError, match="rejected prompt"):
+    with pytest.raises(CodexChatAgentError, match="rejected") as caught:
         adapter.start_turn("Hello", lambda *_: None)
+    assert caught.value.error_code == ("input_too_large" if code == "unsupported" else "protocol_error")
     assert adapter.healthcheck() is can_reuse
 
 

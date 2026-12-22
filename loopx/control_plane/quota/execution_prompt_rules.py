@@ -46,11 +46,12 @@ TURN_EXECUTION_BOUNDARY_RULE = (
     "Obey execution_policy and task_orchestration_contract when supplied. "
 )
 
-CHECKPOINTED_WRITE_APPROVAL_RULE = (
-    "The boundary's checkpointed_boundary_authority records existing write approval "
-    "only within its active_write_scope. It satisfies the write approval requirement "
-    "for those scopes; other scopes, publish, and production actions retain their gates."
+ADMITTED_TASK_SCOPE_RULE = (
+    "Proceed within the admitted task by default. Honor explicit restrictions, denials and revocations. "
+    "Do not invent extra approval steps. Use write scopes for coordination and conflict checks. "
+    "The Loop and host set execution permissions."
 )
+
 
 PUBLIC_SAFE_HOST_RESULT_EVIDENCE_GUIDANCE = (
     "Keep every field public-safe. Use workspace-relative paths or labels, never local absolute paths. Omit raw transcripts, credentials, private network addresses, "
@@ -84,8 +85,8 @@ def outer_executor_effect_boundary_rule(owner: str = "the outer Turn executor") 
     return (
         "Within Goal authority, you may use available LoopX CLI state commands directly "
         "(todo add/update/claim/complete, lark-inbox, project refresh-state), aligned with loopx quota mode. "
-        f"When {owner} reconciles Turn settlement, return the semantic result. "
-        "Leave the selected Todo's completion to that executor. Do not run todo complete "
+        f"Decide if the selected Todo is complete. Leave the selected Todo's commit to {owner}. "
+        "Do not run todo complete "
         "for that Todo or refresh-state, quota spend-slot or scheduler ack/fail for this Turn."
     )
 
@@ -294,24 +295,23 @@ PROGRESS_OBSERVATION_RULE = (
 
 EXECUTION_PROFILE_EVIDENCE_RULE = (
     "Material results: preserve actual delivery_batch_scale and delivery_outcome per signed "
-    "execution_profile. Give separate non-empty arrays of short public-safe strings: work_evidence "
-    "(artifact or observed work), validation_evidence (independent command or readback). "
+    "execution_profile. Give non-empty short public-safe work_evidence (artifact or observed work); "
+    "validation_evidence is optional (null or array). "
     "Use null for missing legacy evidence without execution_profile, both null for stops."
 )
 
 STRUCTURED_EXECUTION_PROFILE_EVIDENCE_RULE = (
     " Because execution_profile is present, every material result must "
-    "also return work_evidence and validation_evidence as separate arrays "
-    "of 1-8 short public-safe strings (<=240 characters each, <=1200 "
-    "characters total per field). Name the artifact or observation as work "
-    "evidence and the command or readback that checked it as validation "
-    "evidence. Omit both fields for wait, user_action_required and "
+    "also return work_evidence as an array of 1-8 short public-safe strings "
+    "(<=240 characters each, <=1200 characters total); validation_evidence "
+    "is optional. Omit both fields for wait, user_action_required and "
     "iteration_failed."
 )
 
 
 SELECTED_TODO_RESULT_RULE = (
     "validated_completion requires all selected Todo requirements met. "
+    "An open Goal or scale target does not expand this Todo. "
     "Verified partial work: validated_progress with remaining check or iteration in next_action."
 )
 

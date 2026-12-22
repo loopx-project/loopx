@@ -12,9 +12,9 @@ import pytest
 
 from canonical_authority_fixture import isolate_sqlite_runtime
 from loopx.todos import add_goal_todo
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_actions import ChatActionService
-from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.actions import ChatActionService
+from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 from test_native_todo_planning_update import fixture, records
 
 

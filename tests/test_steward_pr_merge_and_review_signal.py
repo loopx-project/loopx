@@ -261,7 +261,8 @@ def _graphql_node(row: dict[str, Any], *, contexts: list[dict[str, Any]] | None 
     copied = dict(row)
     default_contexts = copied.pop("statusCheckRollup", [])
     rollup_contexts = contexts if contexts is not None else default_contexts
-    copied["reviews"] = {"nodes": copied.get("reviews") or []}
+    copied["reviews"] = {"nodes": copied.get("reviews") or [], "pageInfo": {"hasPreviousPage": False}}
+    copied["latestReviews"] = {"nodes": [], "pageInfo": {"hasNextPage": False}}
     copied["commits"] = {
         "nodes": [
             {
@@ -388,6 +389,38 @@ def test_observe_github_repository_prs_rejects_incomplete_coverage(coverage) -> 
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(next(pages)), stderr="")
 
     assert observe_github_repository_prs("org/repo", runner=run) == {
+        "status": "unavailable", "repository": "org/repo",
+    }
+
+
+@pytest.mark.parametrize("diagnostic", [None, "invalid UTF-8 string", "unexpected end of JSON input"])
+def test_pr_page_decoding_failure_retries_only_that_cursor_and_never_uses_partial_results(diagnostic) -> None:
+    attempts = []
+
+    def runner(cmd, **_kwargs):
+        query = next(arg for arg in cmd if arg.startswith("query="))
+        cursor = next((arg for arg in cmd if arg.startswith("cursor=")), None)
+        size = int(re.search(r"first:\s*(\d+),", query).group(1))
+        attempts.append((size, cursor))
+        if cursor and size == 50:
+            if diagnostic is None:
+                raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
+        page = _graphql_page([_graphql_node(_sample_pr(number=22 if cursor else 11))],
+                             has_next_page=not cursor, end_cursor=None if cursor else "next")
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+    observed = observe_github_repository_prs("org/repo", runner=runner)
+    assert observed["status"] == "ok"
+    assert [item["number"] for item in observed["items"]] == [11, 22]
+    assert attempts == [(50, None), (50, "cursor=next"), (25, "cursor=next")]
+
+    def broken(cmd, **_kwargs):
+        if diagnostic is None:
+            raise UnicodeDecodeError("utf-8", bytes([255]), 0, 1, "invalid start byte")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr=diagnostic + "\n")
+
+    assert observe_github_repository_prs("org/repo", runner=broken) == {
         "status": "unavailable", "repository": "org/repo",
     }
 
@@ -729,7 +762,8 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             return subprocess.CompletedProcess(cmd, 0, stdout="merged\n", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    from types import SimpleNamespace
+    monkeypatch.setattr("loopx.chat.actions.subprocess", SimpleNamespace(run=fake_gh, CalledProcessError=subprocess.CalledProcessError, TimeoutExpired=subprocess.TimeoutExpired))
 
     def response_from_prompt(_adapter, message, *_args, **_kwargs):
         prompt = _turn_prompt(message, runtime_profile="trusted_owner")
@@ -749,7 +783,7 @@ def test_steward_protected_merge_confirm_and_private_chat_report(
             "gate": None,
         }
 
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", response_from_prompt)
     mode_text = "管理员合并（admin bypass）" if admin_bypass else "常规合并"
     intent = "自合并" if admin_bypass else "解决冲突、评审并合并"
     event = provider.event("steward-app", "ask-merge", f"{intent} https://github.com/org/repo/pull/42")
@@ -858,7 +892,8 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
             return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
         raise AssertionError(cmd)
 
-    monkeypatch.setattr("loopx.chat_actions.subprocess.run", fake_gh)
+    from types import SimpleNamespace
+    monkeypatch.setattr("loopx.chat.actions.subprocess", SimpleNamespace(run=fake_gh, CalledProcessError=subprocess.CalledProcessError, TimeoutExpired=subprocess.TimeoutExpired))
 
     response = {
         "schema_version": "loopx_chat_agent_response_v0",
@@ -869,7 +904,7 @@ def test_steward_protected_merge_head_drift_and_crash_recovery(steward, tmp_path
         },
         "gate": None,
     }
-    monkeypatch.setattr("loopx.chat_runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
     transport.admit("steward-app", provider.event("steward-app", "drift-req", "合并 42"))
     assert finish(runtime, transport.core.pending()[0])["status"] == "completed"
     transport.reconcile()
@@ -1824,6 +1859,19 @@ def test_steward_monitor_gates_backfill_and_preserves_non_age_hashes(
     assert obs_age["scoped_repository_items"][0]["stalled_bucket"] == "awaiting_maintainer_reply"
     assert "--next-agent-todo" in succ_age
 
+    mixed_scope = {
+        **no_age_scope,
+        "pr_filter": {
+            "author_mode": "exclude", "authors": ["maintainer"], "exclude_drafts": True,
+            "min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 24, "NONE": 48},
+        },
+    }
+    mixed = _create_monitor("steward-mixed-age-backfill", mixed_scope)
+    obs_mixed, succ_mixed, cmds_mixed = _collect_with_gh(mixed, _age_backfill_runner)
+    assert len(cmds_mixed) == 2 and any("before=c20" in cmd for cmd in cmds_mixed)
+    assert obs_mixed["scoped_repository_items"] == obs_age["scoped_repository_items"]
+    assert "--next-agent-todo" in succ_mixed
+
     # And backfill failure on age-filtered monitor fails closed (RuntimeError -> no hash overwrite).
     age_todo_with_hash = {**age_todo, "result_hash": obs_age["result_hash"]}
     with pytest.raises(RuntimeError, match="temporarily unavailable"):
@@ -1867,6 +1915,59 @@ def test_observe_github_repository_prs_query_expansion_and_contexts_truncation()
     assert observed["status"] == "ok"
     checks = observed["items"][0]["checks_summary"]
     assert checks == {"total": 50, "pass_count": 49, "fail_count": 1, "pending_count": 0, "truncated": True}
+
+
+def test_unknown_review_connections_hold_the_previous_observation_across_pages() -> None:
+    first, second = (_graphql_node(_sample_pr(number=n)) for n in (42, 55))
+    scope = {
+        "schema_version": "steward_signal_monitor_scope_v0",
+        "include_portfolio": False,
+        "include_inbox": False,
+        "pr_filter": {"min_stalled_hours_by_verdict": {"REQUEST_CHANGES": 2, "NONE": 24}},
+    }
+
+    def observe(last=None, previous=None):
+        def runner(cmd, **_kwargs):
+            if "cursor=second" in cmd:
+                page = _graphql_page([last])
+            else:
+                page = _graphql_page([first], has_next_page=last is not None, end_cursor="second")
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(page), stderr="")
+
+        snapshot = observe_github_repository_prs("org/repo", runner=runner, backfill_comments=True)
+        assert snapshot["status"] == "ok"
+        assert len(snapshot["items"]) == (1 if last is None else 2)
+        return ChatConversationBindings._core(
+            "collaboration.steward.monitor.signal_observation",
+            {
+                "signal_scope": scope,
+                "repository_snapshot": snapshot,
+                "observed_at": "2030-01-02T09:00:00Z",
+                "previous_hash": previous,
+            },
+        )
+
+    initial = observe()
+    assert [item["number"] for item in initial["scoped_repository_items"]] == [42]
+    previous = initial["result_hash"]
+    for gap in (
+        {"reviews": None, "latestReviews": None},
+        {"reviews": None},
+        {"latestReviews": None},
+        {"reviews": {"nodes": []}},
+        {"reviews": {"nodes": [None], "pageInfo": {"hasPreviousPage": False}}},
+        {"latestReviews": {"nodes": [], "pageInfo": {"hasNextPage": 0}}},
+        {"latestReviews": {"nodes": None, "pageInfo": {"hasNextPage": False}}},
+    ):
+        held = observe({**second, **gap}, previous)
+        assert held["observation_incomplete"] is True, gap
+        assert held["material_change"] is False
+        assert held["result_hash"] == previous
+
+    complete = observe(second, previous)
+    assert complete["observation_incomplete"] is False
+    assert complete["material_change"] is True
+    assert [item["number"] for item in complete["scoped_repository_items"]] == [42, 55]
 
 
 def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evicted_reviews() -> None:
@@ -1953,6 +2054,18 @@ def test_observe_github_repository_prs_merges_latest_reviews_and_backfills_evict
     )
     assert failed_observed["items"][0]["reviews_coverage_incomplete"] is True
     assert failed_observed["items"][0]["review_summary"]["reviews_coverage_incomplete"] is True
+
+    # A malformed older page cannot discharge the initial evidence gap.
+    def incomplete_backfill(cmd, **kwargs):
+        completed = backfill_runner(cmd, **kwargs)
+        if "before=rev-cur-20" in cmd:
+            payload = json.loads(completed.stdout)
+            del payload["data"]["repository"]["pullRequest"]["reviews"]["pageInfo"]["hasPreviousPage"]
+            completed.stdout = json.dumps(payload)
+        return completed
+
+    missing_page = observe_github_repository_prs("org/repo", runner=incomplete_backfill)
+    assert missing_page["items"][0]["reviews_coverage_incomplete"] is True
 
     # Overflowing latestReviews (>20 distinct formal reviewers) also marks coverage incomplete.
     overflow_node = json.loads(json.dumps(node))
@@ -2567,3 +2680,100 @@ def test_observe_github_repository_prs_retries_transient_transport_errors_and_fa
             "repository": "example/repo-a",
         }
         assert perm_calls == 1
+
+
+@pytest.mark.parametrize(("scenario", "delivery", "expected"), [
+    ("ready", "fresh", "待确认受保护合并：https://github.com/org/repo/pull/42"),
+    ("ambiguous", "fresh", "无法仅凭 PR #42 确定仓库"),
+    ("conflict", "fresh", "PR #42 has merge conflicts"),
+    ("unreviewed", "fresh", "lacks a verified exact-head APPROVE review"),
+    ("unavailable", "fresh", "当前宿主的确认入口不可用"),
+    ("ready", "legacy", "待确认受保护合并：https://github.com/org/repo/pull/42"),
+    ("conflict", "legacy", "PR #42 has merge conflicts"),
+    ("conflict", "started", "PR #42 has merge conflicts"),
+    ("conflict", "unmatched", "无法核对旧合并预览的宿主结果"),
+])
+def test_steward_delivers_host_merge_preview_outcome(
+    steward, tmp_path, monkeypatch, scenario, delivery, expected,  # noqa: F811
+):
+    _, runtime, provider, transport, _, _, _ = _steward_with_repo(steward, tmp_path)
+    actions = transport.core.actions
+    if scenario == "ambiguous":
+        registry = json.loads(runtime.registry_path.read_text())
+        registry["goals"][0]["github_repository"] = "git:github.com/org/another"
+        runtime.registry_path.write_text(json.dumps(registry))
+    if scenario == "unavailable":
+        transport.core.actions = None
+
+    inspections = []
+
+    def inspect_pr(repository, number, *, runner):
+        inspections.append((repository, number))
+        assert (repository, number) == ("org/repo", 42)
+        assert scenario not in {"ambiguous", "unavailable"}
+        return {
+            "state": "OPEN", "headRefOid": "a" * 40, "baseRefName": "main",
+            "mergeable": "CONFLICTING" if scenario == "conflict" else "MERGEABLE",
+            "review_summary": {
+                "effective_verdict": "APPROVE" if scenario == "ready" else None,
+                "exact_head_reviews": [{"id": "review-42", "formal_github_verdict": "APPROVE"}],
+            },
+        }
+
+    monkeypatch.setattr("loopx.capabilities.native_chat.steward_pr_merge.inspect_github_pull_request", inspect_pr)
+    premature = "我已生成合并预览，请发送 /confirm guessed-id。"
+    response = {
+        "schema_version": "loopx_chat_agent_response_v0", "message": premature, "proposals": [],
+        "protected_action": {"operation": "merge", "target": "42", "admin_bypass": True, "summary": "合并 PR 42"},
+        "gate": None,
+    }
+    monkeypatch.setattr("loopx.chat.runtime.CodexAppServerAdapter.start_turn", lambda *_a, **_kw: response)
+    event = provider.event("steward-app", "merge-by-number", "42 自合并")
+    transport.admit("steward-app", event)
+    row, = transport.core.pending()
+    assert finish(runtime, row)["status"] == "completed"
+    if delivery != "fresh":
+        request_ref = row["request_ref"]
+        native_path = transport.core.root / f"{request_ref}.json"
+        delivery_path = transport.root / f"{request_ref}.json"
+        host_reply = transport.core.todo_confirmation_reply(request_ref, response)
+        original_previews = actions.store.list()
+        legacy_reply = f"{premature}\n\n{host_reply}"
+        if delivery == "unmatched":
+            legacy_reply = "旧缓存来源无法确认：" + legacy_reply
+        native = json.loads(native_path.read_text())
+        original_created_at = native["todo_confirmation_created_at"]
+        native.pop("todo_confirmation_reply_host_only", None)
+        native["todo_confirmation_reply"] = legacy_reply
+        native_path.write_text(json.dumps(native))
+        if delivery == "started":
+            saved = json.loads(delivery_path.read_text())
+            saved["deliveries"]["terminal"] = {"started": True, "text": legacy_reply}
+            delivery_path.write_text(json.dumps(saved))
+    transport.reconcile()
+    if delivery != "fresh":
+        recovered = json.loads(native_path.read_text())
+        assert recovered["todo_confirmation_created_at"] == original_created_at
+        assert actions.store.list() == original_previews
+        assert inspections == [("org/repo", 42)]
+        if delivery == "started":
+            terminal = json.loads(delivery_path.read_text())["deliveries"]["terminal"]
+            assert terminal == {
+                "started": True, "text": legacy_reply, "blocker": "provider_delivery_receipt_unknown",
+            }
+            assert recovered["todo_confirmation_reply"] == legacy_reply
+            assert not any(expected in text for _, text in provider.writes)
+            return
+    replies = [text for profile, text in provider.writes if profile == "steward-app"]
+    assert all(premature not in text for text in replies)
+    terminal, = [text for text in replies if expected in text]
+    if scenario == "ready":
+        preview, = actions.store.list()
+        assert preview["status"] == "preview_ready"
+        assert f"/confirm {preview['proposal_id']}" in terminal
+    else:
+        assert not actions.store.list()
+        assert "/confirm" not in terminal
+    transport.admit("steward-app", event)
+    transport.reconcile()
+    assert replies == [text for profile, text in provider.writes if profile == "steward-app"]

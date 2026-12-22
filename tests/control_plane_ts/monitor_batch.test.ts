@@ -102,7 +102,7 @@ function replay(input: MonitorBatchInput, receipt = historicalReceipt(input)):
 
 test("historical receipt replay returns no mutations and ignores current source state", () => {
   const input = request();
-  const result = replay({...input, registered_agents: [], todos: [null]});
+  const result = replay({...input, registered_agents: [], todos: [null as unknown as JsonObject]});
   const writeback = canonicalAuthorityObject(
     result.writeback,
     "historical replay writeback",

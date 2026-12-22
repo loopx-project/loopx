@@ -14,6 +14,7 @@ from .readiness_observation import (
     observation_matches_material_state,
     readiness_material_fingerprint,
     readiness_material_state,
+    transient_unknown_merge_fields,
 )
 
 
@@ -37,6 +38,8 @@ def review_action_kind(
         return None
     if state == "OPEN" and cross_model_review_needed:
         return "rereview_pull_request_exact_head"
+    if state == "MERGED" and cross_model_review_needed:
+        return "audit_merged_pull_request_exact_head"
     conclusion = item.get("review_conclusion")
     conclusion = conclusion if isinstance(conclusion, Mapping) else {}
     if conclusion.get("valid") is True:
@@ -100,6 +103,7 @@ def materialize_review_execution(
     item: Mapping[str, Any],
     *,
     fresh_audit_exact_heads: set[str],
+    rebase_comparison: Mapping[str, Any] | None = None,
     readiness_observations: Mapping[str, Mapping[str, Any]] | None = None,
     repository: str | None = None,
     review_threads: Mapping[str, Any] | None = None,
@@ -145,15 +149,41 @@ def materialize_review_execution(
                 wait_for_ci=item.get("wait_for_ci") is not False,
             )
             matched = observation_matches_material_state(observed, material_state)
+            deferred_unknown_fields = (
+                () if matched else transient_unknown_merge_fields(observed, material_state)
+            )
+            if matched:
+                obs_state = "observed_unchanged"
+            elif deferred_unknown_fields:
+                obs_state = "transient_unknown_deferred"
+            else:
+                obs_state = "material_transition"
+            prior_material = observed.get("material_state")
+            prior_known_merge_state = (
+                str(prior_material.get("merge_state") or "").strip().upper()
+                if isinstance(prior_material, Mapping)
+                else ""
+            )
             readiness_observation = {
                 "schema_version": "pull_request_merge_readiness_queue_match_v0",
-                "observation_state": (
-                    "observed_unchanged" if matched else "material_transition"
-                ),
+                "observation_state": obs_state,
                 "material_fingerprint": readiness_material_fingerprint(material_state),
                 "previous_material_fingerprint": observed.get("material_fingerprint"),
+                **(
+                    {
+                        "transient_unknown_fields": list(deferred_unknown_fields),
+                        "merge_readiness_confirmed": False,
+                        **(
+                            {"prior_known_merge_state": prior_known_merge_state}
+                            if prior_known_merge_state and prior_known_merge_state != "UNKNOWN"
+                            else {}
+                        ),
+                    }
+                    if deferred_unknown_fields
+                    else {}
+                ),
             }
-            if matched:
+            if matched or deferred_unknown_fields:
                 action_kind = None
     if fresh_audit_requested:
         if action_kind not in {None, "qualify_pull_request_merge_readiness"}:
@@ -178,6 +208,15 @@ def materialize_review_execution(
             instruction = "Draft PR: read back submission state and any recorded conclusion."
         elif str(item.get("state") or "").upper() == "CLOSED":
             instruction = "This PR is closed: read back lifecycle state and any recorded conclusion."
+        elif (
+            isinstance(readiness_observation, Mapping)
+            and readiness_observation.get("observation_state") == "transient_unknown_deferred"
+        ):
+            instruction = (
+                "GitHub merge state/mergeability is transiently UNKNOWN while all other readiness "
+                "inputs match the prior observation; deferred from queue re-qualification without "
+                "confirming merge readiness—run --check-merge-readiness before any merge"
+            )
         elif conclusion.get("valid") is True:
             instruction = "Read back the existing exact-head conclusion."
         elif _independently_reviewed(item):
@@ -216,6 +255,24 @@ def materialize_review_execution(
             "Refresh the exact target with the same review settings before publication and use the "
             "integration evidence only while the merge comparison matches."
         )
+    plan = build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount)
+    patch_command = f"gh pr diff {number}{repo_flag} --patch"
+    evidence_read = patch_command
+    comparison_guidance = ""
+    readback_fields = "headRefOid,updatedAt"
+    if rebase_comparison and action_kind == "review_pull_request_exact_head" and not fresh_audit_requested:
+        plan["rebase_boundary_check"] = dict(rebase_comparison) | {"full_diff_command": patch_command}
+        review_id = rebase_comparison["prior_review_id"]
+        repo_path = item_repository if item_repository else "{owner}/{repo}"
+        evidence_read = f"gh api 'repos/{repo_path}/pulls/{number}/reviews/{review_id}'"
+        readback_fields = "headRefOid,baseRefOid,reviewDecision,updatedAt"
+        comparison_guidance = (
+            " Read the previous approval and confirm its ID, approved state and commit. "
+            "Verify the original and current target, intent, outstanding threads, "
+            "commit-sensitive behavior and environment. Reuse only corroborated evidence; "
+            "if it is missing or any boundary changed, execute rebase_boundary_check.full_diff_command "
+            "and the ordinary full review. Publish a fresh independent verdict on this head."
+        )
     return result | {
         "review_goal": (
             "Run a fresh exact-head audit despite the valid prior conclusion. "
@@ -225,14 +282,15 @@ def materialize_review_execution(
             else ""
         ) + "Follow review_execution_contract.decision_procedure: establish the goal and "
         "specification first, then execute this exact-head review_plan and its evidence commands."
-        + merge_guidance,
+        + merge_guidance
+        + comparison_guidance,
         "evidence_commands": [
             f"gh pr view {number}{repo_flag} --json title,body,files,commits,headRefOid,updatedAt" + (",statusCheckRollup" if item.get("wait_for_ci", True) else ""),
             f"gh pr diff {number}{repo_flag} --name-only",
-            f"gh pr diff {number}{repo_flag} --patch",
+            evidence_read,
             *merge_evidence,
-            f"gh pr view {number}{repo_flag} --json headRefOid,updatedAt",
+            f"gh pr view {number}{repo_flag} --json {readback_fields}",
         ],
-        "review_plan": build_review_plan(actionable_item, private_verify_tree_mount=private_verify_tree_mount),
+        "review_plan": plan,
         "review_template": build_review_template(actionable_item),
     }

@@ -44,7 +44,7 @@ def _revoke(root):
     path.write_text(json.dumps(settings))
 
 
-def _install(root: Path, *, permissions=("recall", "capture")) -> Path:
+def _install(root: Path, *, permissions=("recall", "capture"), delay_seconds: float = 15) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     script = root / "sample-provider"
     log = root / "observations.jsonl"
@@ -77,7 +77,7 @@ elif mode == "delay":
 elif mode == "error":
     raise RuntimeError("sensitive test error")
 print(json.dumps(out))
-""")
+    """.replace("time.sleep(15)", f"time.sleep({delay_seconds!r})"))
     script.chmod(0o700)
     manifest = root / "extension.toml"
     grants = json.dumps([f"turn_memory.{name}" for name in permissions])
@@ -320,7 +320,7 @@ def test_managed_turn_bound_context_reaches_host_and_capture_follows_settlement(
 
 @pytest.mark.parametrize("revoke_during_read", [False, True])
 def test_direct_chat_captures_only_the_committed_visible_exchange(tmp_path, monkeypatch, revoke_during_read):
-    from loopx.chat_store import ChatSessionStore
+    from loopx.chat.store import ChatSessionStore
 
     log = _install(tmp_path)
     _consent(tmp_path, "demo", "worker", recall=False, capture=["direct_chat"])
@@ -423,3 +423,76 @@ def test_lark_captures_only_the_bound_delivered_mention(tmp_path, monkeypatch, r
     assert all(r["content"]["outbound"] == "Sample verified" for r in requests)
     assert "img_v3_" not in str(requests)
     assert "unrelated" not in str(requests)
+
+
+def test_turn_memory_recall_respects_bounded_five_second_timeout_ceiling(tmp_path, monkeypatch):
+    """Recall allows up to 5s (bounded by manifest timeout_seconds) for real semantic search."""
+    from loopx.capabilities.agent_turn_recall import turn_memory as tm_dispatch
+    from loopx.extensions import runtime as ext_runtime
+    from loopx.extensions import runtime_bindings as ext_bindings
+
+    root = tmp_path / "runtime"
+    root.mkdir()
+    _install(root, permissions=("recall", "capture"))
+    _consent(root, "demo", "worker", recall=True, capture=["managed_turn"])
+    binding = configured_binding(root, "demo", "worker", "recall")
+    assert binding is not None
+
+    observed_timeouts: list[float] = []
+    real_resolve = ext_bindings.resolve_optional_capability_binding
+
+    def _fake_exec(runtime_binding, *, request, environment):
+        observed_timeouts.append(float(runtime_binding["timeout_seconds"]))
+        return {
+            "ok": True,
+            "schema_version": "turn_memory_provider_v1",
+            "operation": request["operation"],
+            "request_id": request["request_id"],
+            "items": [],
+        }
+
+    monkeypatch.setattr(ext_runtime, "execute_extension_runtime_binding", _fake_exec)
+
+    # Manifest declares timeout_seconds=10 -> capped at RECALL_TIMEOUT_SECONDS (5).
+    res_default = tm_dispatch.dispatch(
+        binding, turn_id="t1", session_id="s1", content={"selected_todo": {"text": "check recall"}}
+    )
+    assert res_default["status"] == "empty"
+    assert observed_timeouts == [5.0]
+
+    # Tighter manifest timeout (3s) is still respected without inflating above manifest limit.
+    def _tighter_resolve(*args, **kwargs):
+        from dataclasses import replace
+
+        res = real_resolve(*args, **kwargs)
+        assert res.binding is not None
+        return replace(res, binding={**dict(res.binding), "timeout_seconds": 3})
+
+    monkeypatch.setattr(ext_bindings, "resolve_optional_capability_binding", _tighter_resolve)
+    res_tight = tm_dispatch.dispatch(
+        binding, turn_id="t2", session_id="s1", content={"selected_todo": {"text": "check tight"}}
+    )
+    assert res_tight["status"] == "empty"
+    assert observed_timeouts == [5.0, 3.0]
+
+
+def test_third_party_subprocess_recall_crosses_old_two_second_cap_within_five_second_limit(
+    tmp_path,
+):
+    """A real third-party subprocess sleeping 2.3s succeeds under the 5s ceiling (manifest=10s)."""
+    root = tmp_path / "runtime"
+    root.mkdir()
+    log = _install(root, permissions=("recall", "capture"), delay_seconds=2.3)
+    _consent(root, "demo", "worker", recall=True, capture=["managed_turn"])
+    log.with_name("mode").write_text("delay", encoding="utf-8")
+
+    binding = configured_binding(root, "demo", "worker", "recall")
+    assert binding is not None
+    recalled = hooks.observe(
+        binding,
+        turn_id="slow-subprocess-1",
+        session_id="slow-subprocess-1",
+        content={"selected_todo": {"text": "verify 2.3s third-party subprocess"}},
+    )
+    assert recalled["status"] == "recalled"
+    assert recalled["items"][0]["text"] == "Use the previous validation receipt."

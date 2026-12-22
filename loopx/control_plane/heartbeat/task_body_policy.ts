@@ -358,7 +358,7 @@ export function renderBriefHeartbeatTaskBody(params: TaskBodyRenderParams): stri
   return renderTemplate(templates.heartbeat_brief, {
     goal_id: params.goal_id,
     active_state: params.active_state,
-    compact_prompt_command: params.compact_prompt_command ?? "",
+    compact_prompt_command: commandSpan(params.compact_prompt_command ?? ""),
     scope_block: scopeBlock,
     cli_preflight: params.cli_preflight ?? "",
     turn_bootstrap: turnBootstrap,
@@ -393,7 +393,7 @@ export function renderCompactHeartbeatTaskBody(params: TaskBodyRenderParams): st
   return renderTemplate(templates.heartbeat_compact, {
     goal_id: params.goal_id,
     active_state: params.active_state,
-    expanded_prompt_command: params.expanded_prompt_command ?? "",
+    expanded_prompt_command: commandSpan(params.expanded_prompt_command ?? ""),
     scope_block: scopeBlock,
     cli_preflight: params.cli_preflight ?? "",
     turn_bootstrap: turnBootstrap,
@@ -479,21 +479,6 @@ export function renderTraexVisibleGoalTaskBody(params: TaskBodyRenderParams): st
     agent_scope_instruction: params.agent_scope_instruction ?? "",
     host_wait_rule: "",
     work_rule: replaceAllLiteral(rules.scope_bounded_work_rule, "Heartbeat/", "Scheduled/"),
-  });
-}
-
-export function renderArkManagedAgentGoalTaskBody(params: TaskBodyRenderParams): string {
-  return renderGoalTaskBody({
-    goal_id: params.goal_id,
-    active_state: params.active_state,
-    host_preamble: templates.ark_managed_agent_goal_host_preamble,
-    completion_subject: "Goal",
-    pr_review_pre_quota_command: params.pr_review_pre_quota_command ?? "",
-    quota_guard_command: params.quota_guard_command,
-    material_queue_rule: params.material_queue_rule ?? "",
-    permission_rule: params.permission_rule ?? "",
-    agent_scope_instruction: params.agent_scope_instruction ?? "",
-    host_wait_rule: "",
   });
 }
 
@@ -597,6 +582,18 @@ export function renderObservedAppWake(
   });
 }
 
+function backtickFence(text: string, minimum: number): string {
+  let width = minimum;
+  for (const run of text.matchAll(/`+/g)) width = Math.max(width, run[0].length + 1);
+  return "`".repeat(width);
+}
+
+function commandSpan(text: string): string {
+  const fence = backtickFence(text, 1);
+  const pad = text.startsWith("`") || text.endsWith("`") ? " " : "";
+  return fence + pad + text + pad + fence;
+}
+
 export function renderHeartbeatGeneratorInputsMarkdown(payload: JsonObject): string {
   const rawBudget = payload.interface_budget;
   const interfaceBudget: JsonObject = isPlainObject(rawBudget) ? rawBudget : {};
@@ -630,15 +627,15 @@ export function renderHeartbeatGeneratorInputsMarkdown(payload: JsonObject): str
     `- agent_scopes: \`${pyStr(payload.agent_scopes)}\``,
   ];
   if (payload.thin === true) {
-    lines.push(`- thin_prompt_command: \`${pyStr(payload.thin_prompt_command)}\``);
+    lines.push(`- thin_prompt_command: ${commandSpan(pyStr(payload.thin_prompt_command))}`);
   } else if (payload.brief === true) {
-    lines.push(`- brief_prompt_command: \`${pyStr(payload.brief_prompt_command)}\``);
+    lines.push(`- brief_prompt_command: ${commandSpan(pyStr(payload.brief_prompt_command))}`);
   } else {
     lines.push(
-      `- expanded_prompt_command: \`${pyStr(payload.expanded_prompt_command)}\``,
-      `- compact_prompt_command: \`${pyStr(payload.compact_prompt_command)}\``,
-      `- brief_prompt_command: \`${pyStr(payload.brief_prompt_command)}\``,
-      `- thin_prompt_command: \`${pyStr(payload.thin_prompt_command)}\``,
+      `- expanded_prompt_command: ${commandSpan(pyStr(payload.expanded_prompt_command))}`,
+      `- compact_prompt_command: ${commandSpan(pyStr(payload.compact_prompt_command))}`,
+      `- brief_prompt_command: ${commandSpan(pyStr(payload.brief_prompt_command))}`,
+      `- thin_prompt_command: ${commandSpan(pyStr(payload.thin_prompt_command))}`,
     );
   }
   const taskBody = payload.task_body;
@@ -702,14 +699,15 @@ export function renderHeartbeatPromptMarkdown(payload: JsonObject): string {
   const taskBodyText = Object.prototype.hasOwnProperty.call(payload, "task_body")
     ? pyStr(payload.task_body)
     : "";
+  const fence = backtickFence(taskBodyText, 4);
   if (payload.visible_goal_host === "traex-cli") {
     return `# Visible TraeX Goal Prompt
 
 Paste this task body into the visible TraeX \`/goal\` task.
 
-\`\`\`\`text
+${fence}text
 ${taskBodyText}
-\`\`\`\`
+${fence}
 
 ${renderHeartbeatGeneratorInputsMarkdown(payload)}`;
   }
@@ -734,9 +732,9 @@ ${renderHeartbeatGeneratorInputsMarkdown(payload)}`;
 
 Copy this ${style}task body into a ${hostLabel} heartbeat automation.
 
-\`\`\`\`text
+${fence}text
 ${taskBodyText}
-\`\`\`\`
+${fence}
 
 ${renderHeartbeatGeneratorInputsMarkdown(payload)}`;
 }
@@ -829,10 +827,6 @@ export function evaluateHeartbeatTaskBody(params: JsonObject): JsonObject {
           work_rule: optionalStrParam(request.work_rule),
           captured_context: request.captured_context === true,
         }),
-      };
-    case "render_ark_managed_agent_goal_task_body":
-      return {
-        result: renderArkManagedAgentGoalTaskBody(decodeTaskBodyRenderParams(request)),
       };
     case "render_thin_heartbeat_task_body":
       return {result: renderThinHeartbeatTaskBody(decodeTaskBodyRenderParams(request))};

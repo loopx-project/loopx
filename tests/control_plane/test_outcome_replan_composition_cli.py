@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _bind_selected_replan_guard,
     _initialize_fixture_authority, _projected_cli_args, _run_cli,
@@ -18,12 +18,16 @@ from tests.control_plane.test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "outcome-replan-composition"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_invalid_complete_vision_leaves_fixture_untouched_before_history_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     vision = project / "invalid-vision.json"
@@ -99,8 +103,6 @@ def _review_packet(control: dict | None) -> dict:
 def test_batched_review_previews_post_refinement_basis_and_recovers_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     registered = json.loads(registry.read_text())
     registered["goals"][0].update(status="active")

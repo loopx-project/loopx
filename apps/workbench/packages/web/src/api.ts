@@ -1,3 +1,4 @@
+import type { LarkBotEventConflict } from '@loopx/lark';
 import type { GoalInlineTurnsResponse, GateDecision, GateOutcome } from './loopx/goal-loop-turn';
 import type { GoalBinding, GoalPermission } from './loopx/launch';
 import { parseGoalDetail, type LoopxGoalDetail } from './loopx/goal-detail';
@@ -8,11 +9,21 @@ import type { LoopDiscoveryStatus } from './loopx/discovery';
 import type { GoalDraftInput, GoalDraftResult } from './loopx/goal-draft';
 import type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation } from '../../daemon/src/git';
 export type { GitStatus, GitLog, GitCommitFiles, GitDiff, GitOperation, GitFile, GitCommit } from '../../daemon/src/git';
-import type { ObservedHostSubagent } from '../../daemon/src/subagent-tool';
+import type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 export type { ObservedHostSubagent, ObservedHostSubagentStatus } from '../../daemon/src/subagent-tool';
 import type { ExtensionState, Permission, ExtensionPackagePreview, ExtensionConfiguration, ExtensionDetection, WorkProjection, ProgressReport } from '@calli/extension-api';
 export type WorkMode = 'execute' | 'plan';
 export type AutoArchiveDays = 1 | 3 | 7 | 15 | 30 | null;
+export interface SubagentHistoryResponse {
+  threadId: string;
+  parentTitle?: string;
+  conversationId: string;
+  subagent: ObservedHostSubagent;
+  events: StoredEvent[];
+  truncated: boolean;
+  unavailable?: string;
+}
+
 export interface GeneralSettings {
   /** Shared startup preference stored by the daemon. */
   startupPage: 'new-thread' | 'recent-thread';
@@ -1042,6 +1053,9 @@ export interface Schedule {
   description: string;
   nextRunAt: string | null;
   lastRun: ScheduleRun | null;
+  /** A later skip may be the latest receipt while a previous run is still active. */
+  activeRun?: ScheduleRun | null;
+  reachedLimit?: 'maxRuns' | 'endAt' | null;
   /** Why this cannot run as-is: a broken expression, a gone agent, a gone thread. */
   problem: string | null;
   createdAt: string;
@@ -1210,12 +1224,27 @@ export interface PersonalPlan {
 export interface LastPersonalBrief { text: string; sentAt: string }
 export interface BriefSettings { enabled: boolean; morning: string; evening: string }
 export interface LarkChannelSettings {
-  enabled: boolean; people: Array<{ id: string; name: string; role?: string }>; chats: Array<{ id: string; name: string }>;
-  intervalMin: number; workHours?: { start: number; end: number; timeZone: string };
+  enabled: boolean;
+  profile?: string;
+  people: Array<{ id: string; name: string; role?: string }>;
+  chats: Array<{ id: string; name: string }>;
+  intervalMin: number;
+  workHours?: { start: number; end: number; timeZone: string };
   /** Missing on older hubs: the configured event list is unknown. */
   events?: string[];
 }
-export interface LarkChannelStatus { cli: boolean; realtime?: LarkRealtime; topicErrors?: Array<{ ref: string; error: string }>; loggedIn: boolean; lastRunAt: string | null; nextRunAt: string | null; lastError: string | null; lastSignals: number }
+export interface LarkChannelStatus {
+  cli: boolean;
+  realtime?: LarkRealtime;
+  topicErrors?: Array<{ ref: string; error: string }>;
+  loggedIn: boolean;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
+  lastRunAt: string | null;
+  nextRunAt: string | null;
+  lastError: string | null;
+  lastSignals: number;
+}
 export type LarkRealtime = 'off' | 'connecting' | 'live' | 'busy-elsewhere' | 'console-off' | 'unavailable' | 'error';
 export interface SignalSource {
   type: string;
@@ -1280,6 +1309,7 @@ export interface PushSettings {
   enabled: boolean;
   recipient: string;
   baseUrl: string;
+  profile?: string;
   waiting: boolean;
   failure: boolean;
   notice: boolean;
@@ -1287,7 +1317,7 @@ export interface PushSettings {
   quietHours?: PushQuietHours;
 }
 export interface PushRecord { key: string; at: string; kind: string; title: string; result: 'queued' | 'sent' | 'failed' | 'dropped'; reason: string | null }
-export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; records: PushRecord[]; dropped: number }
+export interface PushStatus { cli: boolean; botReady: boolean; recipient: string; reason: string | null; profile?: string | null; records: PushRecord[]; dropped: number }
 /** A push that quiet hours kept back. `released` marks one a digest has already carried; it stays listed until cleared. */
 export interface PushHeld { key: string; at: string; kind: string; threadId: string | null; title: string; summary: string; released: boolean }
 export interface PushHeldList { held: PushHeld[]; count: number }
@@ -1302,6 +1332,8 @@ export interface FeishuStatus {
   configured: boolean;
   botReady: boolean;
   realtime: FeishuRealtime;
+  profile?: string | null;
+  botConflict?: LarkBotEventConflict | null;
   /** Why the channel is not ready, when it is not: `cli_missing` or `bot_not_ready`. */
   reason: string | null;
   /** The open_id of whoever messaged the bot while no owner was bound: offered as the owner to confirm. */
@@ -1548,6 +1580,8 @@ export interface AgentInfo {
     streamBridge?: StreamBridgeCapability;
     effortLevels: string[];
     images: boolean;
+    /** The adapter can accept guidance without stopping the current turn. */
+    steering?: boolean;
     deleteSession: boolean;
     /** Can list its past sessions and replay them, so they can be imported. */
     history: boolean;
@@ -2070,6 +2104,15 @@ export class Api {
     }
   }
 
+  async subagentHistory(threadId: string, conversationId: string, signal?: AbortSignal): Promise<SubagentHistoryResponse> {
+    return this.request(
+      'GET',
+      `/api/threads/${encodeURIComponent(threadId)}/subagents/${encodeURIComponent(conversationId)}/history`,
+      undefined,
+      { signal },
+    );
+  }
+
   sections(): Promise<Section[]> {
     return this.request('GET', '/api/sections');
   }
@@ -2306,6 +2349,19 @@ export class Api {
     return this.request('GET', '/api/personal/router');
   }
   personalProfile(): Promise<{ text: string; updatedAt: string | null; path: string; isTemplate: boolean; rev: number }> { return this.request('GET', '/api/personal/profile'); }
+  personalPaths(paths: string[]): Promise<Array<{ path: string; kind: PathKind }>> {
+    const answer = this.request<{ paths: Array<{ path: string; kind: PathKind }> }>('POST', '/api/personal/paths', { paths });
+    return answer.then(res => res.paths);
+  }
+  personalText(path: string): Promise<TextFile> {
+    return this.request('GET', `/api/personal/text?path=${encodeURIComponent(path)}`);
+  }
+  async personalFile(path: string): Promise<Blob> {
+    const res = await fetch(this.url(`/api/personal/files?path=${encodeURIComponent(path)}`), { headers: this.headers() });
+    if (res.status === 401) throw await authError(res);
+    if (!res.ok) throw new ApiError(`HTTP ${res.status}`, {}, res.status);
+    return res.blob();
+  }
   savePersonalProfile(text: string, rev?: number): Promise<{ text: string; updatedAt: string; path: string; isTemplate: boolean; rev: number }> {
     return this.request('PUT', '/api/personal/profile', rev === undefined ? { text } : { text, rev });
   }

@@ -926,7 +926,13 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                     "coexistence do not justify a second contract or state owner. "
                     "A no_existing_candidate verdict requires a bounded negative "
                     "search with its scope and limitations, not an empty candidate "
-                    "list. Similar code alone is not duplication: preserve distinct "
+                    "list. Mandatory [P1] REQUEST_CHANGES veto applies even when all "
+                    "tests pass if the PR creates a parallel controller, state machine, "
+                    "registry or schema beside an existing canonical owner, reinvents an "
+                    "in-flight open PR module (in_flight_overlaps), or retains indefinite "
+                    "dual-language Strangler-Fig fallbacks without deleting superseded "
+                    "code or naming a concrete exit gate. Similar code alone is not "
+                    "duplication: preserve distinct "
                     "invariants or compatibility boundaries when evidence justifies "
                     "separation. After base integration or head changes, repeat the "
                     "comparison rather than inheriting an earlier approval. Missing "
@@ -1261,7 +1267,10 @@ def build_review_execution_contract(*, wait_for_ci: bool = True) -> dict[str, An
                     "receipt recovery with a need to preserve every request version. "
                     "Correctness, green CI, and resolution of earlier review findings "
                     "are necessary but do not prove positive value. Treat "
-                    "`disproportionate` and `not_yet_proven` as blocking; request the "
+                    "`disproportionate` and `not_yet_proven` as blocking ([P1] "
+                    "REQUEST_CHANGES), including when production LOC can be cut by "
+                    ">=30%-40% by reusing existing canonical structures or when tests "
+                    "copy-paste boilerplate instead of sharing fixtures; request the "
                     "smallest viable fix, deletion, split, or hold. On every materially "
                     "expanded re-review, reset this assessment from the original problem "
                     "instead of treating reviewer-requested additions as progress toward "
@@ -1660,6 +1669,7 @@ def build_review_plan(
     )
     plan: dict[str, Any] = {
         "schema_version": "pull_request_review_plan_v1",
+        "suggested_reasoning_effort": _as_mapping(item.get("main_regression_analysis")).get("suggested_reasoning_effort"),
         "contract_ref": "agent_response_contract.review_execution_contract",
         "target": {
             **({"repository": item_repository} if item_repository else {}),
@@ -1777,6 +1787,7 @@ def build_agent_response_contract(*, wait_for_ci: bool = True) -> dict[str, Any]
             "Receive incoming review requests through decision_procedure.establish_goal before selecting the capability-ranked actionable review_sequence; request-scoped exact-head selection may override ordering only, while Todo or monitor prose must not replace the stable policy.",
             "Before evidence commands, obey pull_requests[].review_action_kind. A null action stays in pull_requests inventory but is excluded from review_sequence, carries no execution artifacts, and remains readback-only; generic re-review wording selects the PR but does not force duplicate evidence for an already concluded or merged no-action row.",
             "Execute each non-null pull_requests[].review_plan against the shared review_execution_contract before drafting prose.",
+            "Use suggested_reasoning_effort only as starting guidance. Inspect the exact diff for behavioral or policy changes. A reviewer may use medium effort for a verified type-only cleanup or forwarding shim after checking its callers and compatibility. Preserve required evidence, independent review, and the actual runtime-reported effort.",
             "Do not infer verified evidence from title, labels, changed-file counts, metadata_risk_hint, or green CI alone.",
             ("Observe available CI alongside repository-native validation. APPROVE does not require every CI job to finish or succeed when independent current evidence covers the changed invariants; pending CI is a separate merge-readiness hold. Keep missing decisive coverage and material current failures blocking, and apply validation_matrix's evidence_scope to history." if wait_for_ci else "Do not fetch, poll, or wait for CI for review or merge readiness. repository_required_checks means repository-native local validation; attribute base-equivalent failures and keep missing affected-invariant evidence blocking."),
             "Recheck the exact remote head before verdict and publication.",

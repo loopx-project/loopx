@@ -60,6 +60,27 @@ def _proposal_json(
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
 
+def test_configuration_discovery_defers_execution_and_preserves_exports() -> None:
+    probe = '''import sys
+from loopx.capabilities import context_strategy as strategy
+assert strategy.resolve_context_strategy_config() == {"mode": "off", "enabled": False}
+assert strategy.resolve_context_strategy_config(cli_mode="auto") == {"mode": "auto", "enabled": True}
+assert "loopx.capabilities.context_strategy.turn_hooks" not in sys.modules
+assert set(strategy.__all__) <= set(dir(strategy))
+from loopx.capabilities.context_strategy import turn_hooks
+for name in strategy.__all__:
+    assert getattr(strategy, name) is getattr(turn_hooks, name), name
+try:
+    strategy.missing_context_strategy_export
+except AttributeError:
+    pass
+else:
+    raise AssertionError("unknown capability export was accepted")
+'''
+    observed = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=30)
+    assert observed.returncode == 0, observed.stderr
+
+
 def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> None:
     registry = tmp_path / "registry.json"
     registry.write_text(
@@ -108,6 +129,9 @@ def test_default_off_and_explicit_off_override_goal_policy(tmp_path: Path) -> No
 
 
 def test_lifecycle_only_registry_cannot_supply_runtime_context_strategy(tmp_path: Path) -> None:
+    from argparse import Namespace
+    from loopx.cli_commands.turn_host_request import resolve_turn_plan_configs
+
     registry = tmp_path / "registry.json"
     auto = {"mode": "auto"}
     source = {
@@ -119,6 +143,12 @@ def test_lifecycle_only_registry_cannot_supply_runtime_context_strategy(tmp_path
     assert resolve_context_strategy_config(
         registry_path=registry, goal_id="g1", decision={"context_strategy": auto}
     ) == {"mode": "off", "enabled": False}
+    args = Namespace(goal_id="g1")
+    strategy, config = resolve_turn_plan_configs(args, registry, {"context_strategy": auto})
+    assert strategy["mode"] == "off" and not config["active"]
+    # Missing optional policy still permits the ordinary decision fallback.
+    fallback, _ = resolve_turn_plan_configs(args, tmp_path / "absent.json", {"context_strategy": auto})
+    assert fallback["mode"] == "auto"
 
 
 def test_parse_proposal_zero_extra_call_variants() -> None:

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from hashlib import sha256
 from pathlib import Path
+import os
+import re
 import subprocess
 
 from ...agent_registry import registered_agent_ids_for_goal
@@ -39,11 +41,11 @@ def _is_same_or_child_path(path: Path, root: Path) -> bool:
     return current == target or target in current.parents
 
 
-def _git_command_output(path: Path, *args: str) -> str | None:
+def _git_command(path: Path, *args: str) -> subprocess.CompletedProcess[str] | None:
     from ...extensions.process_runtime import no_console_creationflags
 
     try:
-        result = subprocess.run(
+        return subprocess.run(
             ["git", "-C", str(path), *args],
             check=False,
             stdout=subprocess.PIPE,
@@ -55,9 +57,13 @@ def _git_command_output(path: Path, *args: str) -> str | None:
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if result.returncode != 0:
+
+
+def _git_command_output(path: Path, *args: str) -> str | None:
+    result = _git_command(path, *args)
+    if result is None or result.returncode != 0:
         return None
-    output = result.stdout.strip()
+    output = result.stdout.removesuffix("\n")
     return output or None
 
 
@@ -72,55 +78,59 @@ def _git_worktree_root(path: Path) -> Path | None:
     return root if _is_same_or_child_path(path, root) else None
 
 
+class _GitWorktree(NamedTuple):
+    root: Path
+    common: Path
+    linked: bool
+    revision: str | None
+
+
+def _git_worktree_facts(path: Path, *, include_head: bool = False) -> _GitWorktree | None:
+    """Observe one checkout in a single process. Relative Git paths follow -C."""
+    # --revs-only omits an unborn HEAD while keeping the directory records.
+    revision_args = ("--revs-only", "HEAD") if include_head else ()
+    output = _git_command_output(path, "rev-parse", "--show-toplevel", "--git-common-dir", "--git-dir", *revision_args)
+    fields = output.split("\n") if output else []
+    if len(fields) not in (3, 4) or not all(fields) or not Path(fields[0]).is_absolute():
+        return None
+    revision = fields[3] if len(fields) == 4 else None
+    if revision is not None and (
+        not include_head or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", revision)
+    ):
+        return None
+    try:
+        root, common, git_dir = ((path / field).resolve(strict=True) for field in fields[:3])
+        if not path.resolve(strict=True).is_relative_to(root):
+            return None
+    except (OSError, ValueError, RuntimeError):
+        return None
+    return _GitWorktree(root, common, git_dir != common, revision)
+
+
 def _git_common_dir(root: Path) -> Path | None:
-    """Read from the root resolved in this observation, never a cached root."""
-    output = _git_command_output(root, "rev-parse", "--git-common-dir")
-    if not output:
-        return None
-    common = Path(output).expanduser()
-    if not common.is_absolute():
-        common = root / common
+    facts = _git_worktree_facts(root)
+    return facts.common if facts else None
+
+
+def _git_origin(path: Path) -> tuple[str | None, bool]:
+    """Return identity and proven absence. Only Git's missing-key result permits fallback."""
+    result = _git_command(path, "config", "--get", "remote.origin.url")
+    if result is None or result.returncode != 0:
+        return None, result is not None and result.returncode == 1
     try:
-        return common.resolve()
-    except OSError:
-        return None
-
-
-def _git_dir(root: Path) -> Path | None:
-    """Read from the root resolved in this observation, never a cached root."""
-    output = _git_command_output(root, "rev-parse", "--git-dir")
-    if not output:
-        return None
-    git_dir = Path(output).expanduser()
-    if not git_dir.is_absolute():
-        git_dir = root / git_dir
-    try:
-        return git_dir.resolve()
-    except OSError:
-        return None
-
-
-def _git_repository_identity(path: Path) -> str | None:
-    remote = _git_command_output(path, "config", "--get", "remote.origin.url")
-    if not remote:
-        return None
-    try:
-        return normalize_repository_identity(remote)
+        return normalize_repository_identity(result.stdout), False
     except ValueError:
-        return None
+        return None, False
 
 
 def linked_goal_repository(goal: Path, candidate: Path) -> str | None:
     """Match the registered project in this Git checkout, including its subdirectory."""
-    target, delivery = _git_worktree_root(goal), _git_worktree_root(candidate)
-    if target is None or delivery is None or target == delivery:
+    target, delivery = _git_worktree_facts(goal), _git_worktree_facts(candidate)
+    if not target or not delivery or target.root == delivery.root or target.common != delivery.common:
         return None
-    common = _git_common_dir(target)
-    if not common or common != _git_common_dir(delivery):
+    if goal.resolve().relative_to(target.root) != candidate.resolve().relative_to(delivery.root):
         return None
-    if goal.resolve().relative_to(target) != candidate.resolve().relative_to(delivery):
-        return None
-    return _git_repository_identity(target)
+    return _git_origin(target.root)[0]
 
 
 def _capture_local_goal_workspace(
@@ -151,21 +161,14 @@ def _capture_local_goal_workspace(
     )
 
 
-def _git_origin_is_absent(path: Path) -> bool:
-    """Only Git's missing-key result permits local fallback; errors do not."""
-    from ...extensions.process_runtime import no_console_creationflags
-
+def _has_git_marker(path: Path, project: Path | None) -> bool:
+    """Check the registered subtree without inheriting a containing checkout."""
     try:
-        result = subprocess.run(
-            ["git", "-C", str(path), "config", "--get", "remote.origin.url"],
-            check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=1.5,
-            creationflags=no_console_creationflags(),
-            env=workspace_git_environment(),
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return False
-    return result.returncode == 1
+        current = path.resolve()
+        root = project.expanduser().resolve() if project else current
+    except (OSError, RuntimeError, ValueError):
+        return True
+    return any(os.path.lexists(base / ".git") for base in (current, *current.parents) if base.is_relative_to(root))
 
 
 def capture_delivery_workspace(
@@ -185,54 +188,41 @@ def capture_delivery_workspace(
     """
 
     path = current_path or Path.cwd()
-    current_root = _git_worktree_root(path)
-    if current_root is None:
+    # Keep plain directories on the root-only probe. A Git marker or a discovered
+    # parent checkout requires a valid layout before any local fallback.
+    if local_goal_id and not _has_git_marker(path, local_project_root) and _git_worktree_root(path) is None:
         return _capture_local_goal_workspace(
             path, local_goal_id=local_goal_id, local_project_root=local_project_root,
             peer_independent_worktree_required=peer_independent_worktree_required,
             repository_source=repository_source,
         )
-    # Resolve the root once per observation; keep layout, origin and HEAD reads
-    # fresh. Re-querying the same root inside both layout helpers adds two
-    # subprocess waits without making this multi-command snapshot atomic.
-    current_common = _git_common_dir(current_root)
-    current_git_dir = _git_dir(current_root)
-    task_repository = _git_repository_identity(path)
-    workspace_revision = _git_command_output(path, "rev-parse", "HEAD")
+    facts = _git_worktree_facts(path, include_head=True)
+    if facts is None:
+        return None
+    task_repository, origin_absent = _git_origin(path)
     if (
-        task_repository is None
-        and current_common is not None
-        and current_git_dir == current_common
+        origin_absent
+        and not facts.linked
         and local_project_root is not None
-        and current_root == local_project_root.expanduser().resolve()
-        and _git_origin_is_absent(path)
+        and facts.root == local_project_root.expanduser().resolve()
     ):
         return _capture_local_goal_workspace(
             path, local_goal_id=local_goal_id, local_project_root=local_project_root,
             peer_independent_worktree_required=peer_independent_worktree_required,
             repository_source=repository_source,
         )
-    if (
-        not task_repository
-        or current_common is None
-        or current_git_dir is None
-    ):
+    if not task_repository:
         return None
     workspace_revision_digest = (
-        sha256(f"{task_repository}\0{workspace_revision}".encode()).hexdigest()
-        if workspace_revision is not None
+        sha256(f"{task_repository}\0{facts.revision}".encode()).hexdigest()
+        if facts.revision is not None
         else None
-    )
-    workspace_kind = (
-        "independent_git_worktree"
-        if current_git_dir != current_common
-        else "canonical_checkout"
     )
     return build_delivery_workspace_snapshot(
         workspace_identity=task_repository,
         identity_kind="git_repository",
         repository_source=repository_source or "current_git_origin",
-        workspace_kind=workspace_kind,
+        workspace_kind="independent_git_worktree" if facts.linked else "canonical_checkout",
         peer_independent_worktree_required=peer_independent_worktree_required,
         workspace_revision_digest=workspace_revision_digest,
     )
@@ -444,8 +434,6 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     """Identify possible repository work. Only a current workspace guard authorizes repair."""
     if str(candidate.get("task_class") or "").strip().lower() == "continuous_monitor":
         return False
-    if isinstance(candidate.get("task_repository"), str) and candidate["task_repository"].strip():
-        return True
     if candidate.get("required_write_scopes"):
         return True
     action_kind = str(candidate.get("action_kind") or "").strip().lower()
@@ -453,8 +441,9 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
         tuple(f"{prefix}_" for prefix in PEER_WRITE_ACTION_KINDS)
     ):
         return True
+    repository = candidate.get("task_repository")
     if candidate.get("task_class") != "advancement_task" or not candidate.get("todo_id"):
-        return False
+        return bool(isinstance(repository, str) and repository.strip())
     # Missing write declarations do not exempt accountable progress from
     # settlement. Use the same typed exceptions as refresh, including checks.
     from ..quota.settlement_workspace_causality import (
@@ -463,10 +452,12 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     )
 
     contract = build_delivery_workspace_causality(candidate)
-    if not contract or contract["requirement"] == "not_required":
+    if not contract:
+        return bool(repository)
+    if contract["requirement"] == "not_required":
         return False
     return not uses_registered_verification_workspace(
-        contract, task_repository=None, explicit_peer_worktree_requirement=None,
+        contract, task_repository=repository, explicit_peer_worktree_requirement=None,
     )
 
 
@@ -524,6 +515,16 @@ def workspace_guard_missing_task_repository(
     )
 
 
+def repository_execution_holds(
+    goal: dict[str, Any], agent_id: str, candidates: list[dict[str, Any]], workspace: Path,
+) -> set[str]:
+    """Narrow a fresh offer without changing ownership, history or settlement recovery."""
+    identity = {"agent_id": agent_id, "registered_agents": registered_agent_ids_for_goal(goal)}
+    return {row["todo_id"] for row in candidates if build_agent_workspace_guard(
+        goal, identity, selected_todo=row, current_path=workspace,
+    )}
+
+
 def build_agent_workspace_guard(
     goal: dict[str, Any],
     agent_identity: dict[str, Any] | None,
@@ -578,21 +579,12 @@ def build_agent_workspace_guard(
     repository_source = "goal.repo"
     if task_repository:
         repository_source = "selected_todo.task_repository"
-        current_root = _git_worktree_root(current_path)
-        current_common = _git_common_dir(current_root) if current_root else None
-        current_git_dir = _git_dir(current_root) if current_root else None
-        current_repository = (
-            _git_repository_identity(current_path) if current_root else None
-        )
-        if current_root is None:
+        current = _git_worktree_facts(current_path)
+        if current is None:
             current_workspace = "not_git_worktree"
-        elif current_repository != task_repository:
+        elif _git_origin(current_path)[0] != task_repository:
             current_workspace = "foreign_git_worktree"
-        elif (
-            current_common is None
-            or current_git_dir is None
-            or current_git_dir == current_common
-        ):
+        elif not current.linked:
             current_workspace = "canonical_checkout"
     else:
         repo_value = goal.get("repo") or goal.get("project") or goal.get("root")
@@ -601,21 +593,19 @@ def build_agent_workspace_guard(
         repo_path = Path(str(repo_value)).expanduser()
         if not repo_path.is_absolute():
             return None
-        current_root = _git_worktree_root(current_path)
-        if current_root is None:
+        current = _git_worktree_facts(current_path)
+        if current is None:
             current_workspace = (
                 "canonical_checkout" if _is_same_or_child_path(current_path, repo_path)
                 else "not_git_worktree"
             )
         else:
-            canonical_root = _git_worktree_root(repo_path) or repo_path
+            canonical = current if current_path == repo_path else _git_worktree_facts(repo_path)
             # An independent linked worktree can live below the Goal checkout.
-            if current_root == canonical_root:
+            if canonical and current.root == canonical.root:
                 current_workspace = "canonical_checkout"
-            else:
-                canonical_common = _git_common_dir(canonical_root)
-                if canonical_common is None or _git_common_dir(current_root) != canonical_common:
-                    current_workspace = "foreign_git_worktree"
+            elif not canonical or current.common != canonical.common:
+                current_workspace = "foreign_git_worktree"
     if not current_workspace:
         return None
     required_action = (

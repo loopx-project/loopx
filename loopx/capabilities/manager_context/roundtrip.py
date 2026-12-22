@@ -156,7 +156,7 @@ def _route(root, row, *, scope=None):
             raise ValueError("exact context return route unavailable")
         # Legacy opt-in only when the receiver actually publishes a reply. Recover
         # exact trusted Chat receipts, never infer a destination from Goal alone.
-        from ...chat_store import ChatSessionStore
+        from ...chat.store import ChatSessionStore
 
         store = ChatSessionStore(root)
         matches = []
@@ -226,6 +226,7 @@ def report(
     scope=None,
     update_id=None,
     attachment_refs=None,
+    checked_output=None,
     workspace=None,
     request_revision=None,
     remaining_work=None,
@@ -254,6 +255,7 @@ def report(
                 scope=goal_scope,
                 update_id=update_id,
                 attachment_refs=attachment_refs,
+                checked_output=checked_output,
                 workspace=workspace,
                 request_revision=request_revision,
                 remaining_work=remaining_work,
@@ -267,6 +269,8 @@ def report(
         raise ValueError("context return route changed during publication")
     if private_return_only:
         _check_private_return(root, route, row)
+    if checked_output is not None and (route.get("kind") != "peer" or attachment_refs):
+        raise ValueError("checked output requires a peer report without attachments")
     if route.get("kind") == "peer" and phase != "conclusion":
         raise ValueError("peer replies require a conclusion; report a concrete result or blocker")
     audience_text = text + ("\n" + json.dumps(remaining_work, ensure_ascii=False) if remaining_work is not None else "")
@@ -294,6 +298,7 @@ def report(
             route=route,
             update_id=update_id,
             attachments=attachments,
+            checked_output=checked_output,
             request_revision=request_revision,
             remaining_work=remaining_work,
             expected_previous_result_key=expected_previous_result_key,
@@ -528,7 +533,7 @@ def project_chat_session_snapshot(root, store, session_id, *, registry,
         snapshot["report_message_id"] = report_message_id
         snapshot["active_turn"] = None
     elif turn is not None:
-        from ...chat_store import TERMINAL_TURN_STATES
+        from ...chat.store import TERMINAL_TURN_STATES
 
         status = turn["status"]
         snapshot["selected_turn"] = {"turn_id": turn_id, "status": status, "terminal": status in TERMINAL_TURN_STATES}

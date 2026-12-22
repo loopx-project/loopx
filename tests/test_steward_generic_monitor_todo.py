@@ -20,9 +20,16 @@ from loopx.control_plane.todos.list_readback import list_goal_todos
 from test_native_steward_managed_mode import original, storage
 from test_native_steward_monitor import edit_local_watch, local_watch_row
 from test_native_steward_private import finish, steward as steward_fixture
-from tests.control_plane.canonical_authority_fixture import isolate_sqlite_runtime
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
 steward = steward_fixture
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    """Share one disposable SQLite-enabled Effect runtime across this module."""
+    with managed_module_sqlite_runtime(tmp_path_factory, "steward-generic-monitor-todo-runtime"):
+        yield
 
 
 def _register_peer_goal(runtime, workspace: Path, goal_id: str = "peer-project", agent_id: str = "peer-builder") -> None:
@@ -109,7 +116,6 @@ def _enable_monitor(monitor, binding, enable_plan):
 def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     steward, tmp_path, monkeypatch, pause_before_delivery,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, workspace = steward
     _register_peer_goal(runtime, workspace, goal_id="peer-project", agent_id="peer-builder")
     sid, managed = original(steward)
@@ -251,7 +257,7 @@ def test_generic_signal_monitor_triggers_handoff_and_deduped_user_actions(
     _configure_codex_response(runtime, sid, triage_response)
 
     if pause_before_delivery:
-        from loopx import chat_runtime
+        from loopx.chat import runtime as chat_runtime
 
         publish = chat_runtime.apply_context_handoff
 
@@ -367,7 +373,6 @@ def _exact_head_approval():
 def test_scoped_signal_monitor_queues_aggregated_owner_report_without_user_todos(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -617,7 +622,6 @@ def _failed_validation(*, result_kind, receipt):
 def test_scoped_signal_monitor_overlong_work_evidence_commits_and_precommit_retry_unwedges_once(
     steward, tmp_path, monkeypatch, replan_committed,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -883,7 +887,6 @@ def test_resolve_advancement_turn_id_handles_selection_deferral_and_precommit_re
 def test_scoped_signal_monitor_settles_autonomous_replan_inline_and_commits_followup(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1084,12 +1087,11 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
 ) -> None:
     import contextlib
     from loopx.capabilities.native_chat.antigravity_adapter import AntigravityAdapter
-    from loopx.chat_manager import steward_machine_defaults
+    from loopx.chat.manager import steward_machine_defaults
     from loopx.configure_goal import configure_goal
     from test_chat_manager_model_adoption import configure
     import loopx.capabilities.native_chat.steward_monitor as monitor_mod
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1367,11 +1369,10 @@ def test_scoped_signal_monitor_antigravity_inline_replan_isolates_native_result(
     assert recorded_isolated_flags and all(flag is True for flag in recorded_isolated_flags)
 
 
-@pytest.mark.parametrize("conflict_at", ["held", "acquire", "update", "release"])
+@pytest.mark.parametrize("conflict_at", ["held", "acquire", "update", "release", "replaced"])
 def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     steward, tmp_path, monkeypatch, conflict_at,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, _, transport, binding, _, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")
@@ -1521,6 +1522,42 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
     # Use the real lease owner at each boundary of the child transition.
     native = monitor_mod.native_command
     route = ["--goal-id", actor["goal_id"], "--todo-id", adv_todo["todo_id"]]
+    if conflict_at == "replaced":
+        # An earlier poll checked A. Before it can acquire the lease another poll
+        # advances the same Todo to B, whose host result is unknown after restart.
+        acquire = monitor._acquire
+        newer = {}
+        source = {"todo_id": monitor_todo_id}
+
+        def acquire_after_replacement(*args):
+            monkeypatch.setattr(monitor, "_acquire", acquire)
+            assert monitor._rearm_exhausted_followup_if_needed(actor, source, "fast-poll")
+            newer.update(_current_followup())
+            new_attempt = advancement_turn_id(newer)
+            assert new_attempt != base_token
+            interrupted = store.accept_managed_turn(
+                sid, client_turn_id=native_steward_client_id(actor, new_attempt),
+                message="Advance the same follow-up.", origin="native_loopx", loopx_execution=True,
+                loopx_request={**failed_turn["loopx_request"], "turn_instance_id": new_attempt},
+            ).turn
+            store.update_turn(sid, interrupted["turn_id"], status="failed", error_code="server_restarted",
+                              completed_at=aged_completed)
+            store.release_active_turn(sid, interrupted["turn_id"], last_activity_at=aged_completed,
+                                      last_error_code="server_restarted")
+            assert not monitor._rearm_exhausted_followup_if_needed(actor, source, "fresh-poll")
+            assert resolve_advancement_turn_id(store, actor, newer) is None
+            return acquire(*args)
+
+        monkeypatch.setattr(monitor, "_acquire", acquire_after_replacement)
+        assert not monitor._rearm_exhausted_followup_if_needed(actor, source, "slow-poll")
+        current = _current_followup()
+        assert current["note"] == newer["note"]
+        assert advancement_turn_id(current) == advancement_turn_id(newer)
+        assert resolve_advancement_turn_id(store, actor, current) is None
+        held = acquire(actor, current, "verify-release")["lease"]
+        monitor._release(actor, current, held)
+        return
+
     held = None
     if conflict_at == "held":
         held = monitor._acquire(actor, adv_todo, "busy-followup")["lease"]
@@ -1612,7 +1649,6 @@ def test_exhausted_zero_write_monitor_followup_rearms_on_next_due_poll(
 def test_signal_monitor_followup_rebinds_model_context_after_new_authorized_goal_without_user_message(
     steward, tmp_path, monkeypatch,
 ) -> None:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     store, runtime, provider, transport, binding, capture, _ = steward
     sid, managed = original(steward)
     storage(runtime, "sqlite")

@@ -17,6 +17,7 @@ import {
   configureLarkStewardPresets,
   isStewardMonitorCadence,
   parsePrivateConnections,
+  readBridgeDiagnostics,
   type LarkBridgeSnapshot,
 } from '../src/loopx/lark-bridge';
 import { LoopxLarkBridgeSettings } from '../src/components/LoopxLarkBridgeSettings';
@@ -1080,7 +1081,14 @@ test('StewardOverview bridge strip links to notifications and shows only the nex
       });
       return textOf(renderer!.root.findByProps({ 'data-testid': 'steward-bridge-strip' }));
     };
-    const legacyPaused = await render(await fetchLarkBridgeSnapshot('tok'));
+    const paused = await fetchLarkBridgeSnapshot('tok');
+    for (const invalid of [42, '  ', false]) {
+      assert.throws(() => parsePrivateConnections({ revision: 1, connections: [], app_steward_binding_id: invalid }));
+    }
+    const stale = await render({ ...paused, appStewardBindingId: 'missing' });
+    assert.equal(stale.includes(t('loopx.bridge.stripOwnerNotifyOn')), false);
+    assert.equal(byTestId(renderer!.root, 'steward-bridge-owner-notify').length, 0);
+    const legacyPaused = await render(paused);
     const notifyChip = renderer!.root.find((n) => n.props['data-testid'] === 'steward-bridge-owner-notify');
     assert.ok(textOf(notifyChip).includes(t('loopx.bridge.stripOwnerNotifyOn')));
     notifyChip.props.onClick();
@@ -1324,6 +1332,84 @@ test('refresh inside the project editor reloads a replaced binding without writi
     assert.equal(writes, 0);
   } finally {
     renderer?.unmount();
+    globalThis.fetch = saved;
+  }
+});
+
+test('parsePrivateConnections and readBridgeDiagnostics project secret-free stewardVoice diagnostics on Steward bindings only', async () => {
+  const saved = globalThis.fetch;
+  try {
+    const settingsOnly = parsePrivateConnections({
+      revision: 7,
+      app_steward_binding_id: 'bind-steward',
+      connections: [
+        {
+          binding_id: 'bind-steward',
+          app_ref: 'personal-steward',
+          context_kind: 'steward',
+          project_ref: 'proj-steward',
+          project_title: 'Steward Workspace',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'portfolio_read',
+          audience: 'owner',
+        },
+        {
+          binding_id: 'bind-project',
+          app_ref: 'personal-assistant',
+          context_kind: 'project',
+          project_ref: 'proj-notes',
+          project_title: 'Notes',
+          context_available: true,
+          executor_endpoint_id: 'codex',
+          grant: 'workspace_read',
+          audience: 'owner',
+        },
+      ],
+    });
+    assert.equal(settingsOnly.connections[0]!.stewardVoice, null);
+    assert.equal(settingsOnly.connections[1]!.stewardVoice, null);
+
+    globalThis.fetch = async (path) => {
+      assert.match(String(path), /private-conversations\?view=diagnostics&revision=7$/);
+      return Response.json({
+        ok: true,
+        revision: 7,
+        connections: [
+          {
+            binding_id: 'bind-steward',
+            listener_status: 'listening',
+            pending_count: 0,
+            recovery_count: 0,
+            steward_voice: {
+              enabled: true,
+              provider: 'doubao',
+              profile_matched: true,
+              credential_configured: true,
+              ready: true,
+            },
+          },
+          {
+            binding_id: 'bind-project',
+            listener_status: 'listening',
+            pending_count: 0,
+            recovery_count: 0,
+          },
+        ],
+        stop_recoveries: [],
+      });
+    };
+
+    const merged = await readBridgeDiagnostics('tok', settingsOnly);
+    assert.deepEqual(merged.connections[0]!.stewardVoice, {
+      enabled: true,
+      provider: 'doubao',
+      profileMatched: true,
+      credentialConfigured: true,
+      ready: true,
+    });
+    assert.equal(merged.connections[1]!.stewardVoice, null);
+  } finally {
     globalThis.fetch = saved;
   }
 });

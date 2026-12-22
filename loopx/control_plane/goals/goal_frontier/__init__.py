@@ -13,16 +13,13 @@ from ...runtime.time import now_utc_iso
 # Refs #4447: the todo contract owns this vocabulary; import it instead of
 # restating the literal in every module that classifies a Todo.
 from ...todos.contract import (
-    TODO_TASK_CLASS_ADVANCEMENT,
-    TODO_TASK_CLASS_MONITOR,
+    TODO_TASK_CLASS_ADVANCEMENT, TODO_TASK_CLASS_MONITOR,
     normalize_todo_replan_obligation_id as normalize_todo_replan_obligation_id,
 )
 from ...todos.succession_warning import todo_succession_gap_items
 from ...todos.todo_semantics import (
-    todo_advancement_frontier_counts,
-    todo_item_is_watch_only_monitor,
-    todo_scoped_runnable_advancement_count,
-    todo_summary_open_task_counts,
+    todo_advancement_frontier_counts, todo_item_is_watch_only_monitor,
+    todo_scoped_runnable_advancement_count, todo_summary_open_task_counts,
 )
 from ...todos.user_gate import open_todo_count as _open_todo_count
 from ...work_items.autonomous_replan_ack import (
@@ -30,11 +27,8 @@ from ...work_items.autonomous_replan_ack import (
 )
 from ...work_items.autonomous_replan_policy import AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION
 from ...work_items.autonomous_replan_obligation import (
-    MONITOR_NO_CHANGE_STREAK_THRESHOLD,
-    build_autonomous_replan_obligation_payload,
-    ensure_replan_novelty_policy,
-    todo_lifecycle_settlement_obligation,
-    with_replan_novelty_guidance,
+    MONITOR_NO_CHANGE_STREAK_THRESHOLD, build_autonomous_replan_obligation_payload,
+    ensure_replan_novelty_policy, todo_lifecycle_settlement_obligation, with_replan_novelty_guidance,
 )
 from ...work_items.lifecycle_recovery import attach_receipt_replan_context
 from ...work_items.replan_history_codec import project_replan_history
@@ -49,12 +43,13 @@ from ..goal_vision_state import goal_vision_state_is_closed
 from ..goal_vision_wait import build_goal_vision_wait_state
 from . import outcome_continuity
 from .acceptance import (
-    incoming_delegation_gap,
     GOAL_ACCEPTANCE_HOLD_TRIGGERS,
     VISION_PROFILE_MISSING_TRIGGER as VISION_PROFILE_MISSING_TRIGGER,
     acceptance_gaps_from_agent_profile_requirement as acceptance_gaps_from_agent_profile_requirement,
     acceptance_gaps_from_held_goal_binding,
     acceptance_gaps_from_outcomes,
+    executor_handoff_replan_obligation,
+    incoming_delegation_gap,
     project_legacy_acceptance_hold_ack,
 )
 from .ack_policy import (
@@ -77,11 +72,7 @@ from .fallback_source import (
     declared_fallback_gap_from_agent_vision,
     parse_fallback_declarations,  # noqa: F401
 )
-from .long_todo_chain import (
-    LongTodoChainAckDecision,
-    LongTodoChainObservation,
-    evaluate_long_todo_chain,
-)
+from .long_todo_chain import LongTodoChainAckDecision, LongTodoChainObservation, evaluate_long_todo_chain
 from .projection import (
     AUTONOMOUS_REPLAN_DECISION_SCHEMA_VERSION as AUTONOMOUS_REPLAN_DECISION_SCHEMA_VERSION,
     AUTONOMOUS_REPLAN_REQUIRED_MODE as AUTONOMOUS_REPLAN_REQUIRED_MODE,
@@ -105,8 +96,9 @@ from .replan_rules import (
     FRONTIER_EXHAUSTED_MONITOR_TRIGGER as FRONTIER_EXHAUSTED_MONITOR_TRIGGER,
     TODO_SUCCESSION_GAP_TRIGGER as TODO_SUCCESSION_GAP_TRIGGER,
     GoalFrontierReplanFacts,
-    build_rule_replan_obligation,
-    select_goal_frontier_replan_rule,
+    build_rule_replan_obligation as build_rule_replan_obligation,
+    evaluate_goal_frontier_replan_obligation,
+    select_goal_frontier_replan_rule as select_goal_frontier_replan_rule,
 )
 from .semantic_history import (
     _latest_runs_for_goal,
@@ -521,7 +513,8 @@ def derive_goal_frontier_replan_obligation_from_summaries(
         current_transition_replan_ack=current_transition_replan_ack,
     )
     summary_map = _as_dict(agent_todo_summary)
-    replan_rule = select_goal_frontier_replan_rule(
+    future_schedule_present = _monitor_only_lane_has_future_schedule(agent_todo_summary)
+    return evaluate_goal_frontier_replan_obligation(
         GoalFrontierReplanFacts(
             existing_replan_required=autonomous_replan_is_required(existing_replan_obligation),
             blocking_handoff_gate_count=_blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id),
@@ -554,17 +547,12 @@ def derive_goal_frontier_replan_obligation_from_summaries(
             monitor_count=agent_counts.get("monitor", 0),
             monitor_due_count=safe_non_negative_int(summary_map.get("monitor_due_count")),
             monitor_schedule_gap_count=safe_non_negative_int(summary_map.get("monitor_schedule_gap_count")),
-            future_monitor_schedule_present=_monitor_only_lane_has_future_schedule(agent_todo_summary),
+            future_monitor_schedule_present=future_schedule_present,
             monitor_lane_semantically_valid=monitor_lane_semantically_valid,
-        )
-    )
-    if not replan_rule.derives_obligation:
-        return None
-    return build_rule_replan_obligation(
-        replan_rule.rule,
+        ),
         agent_id=agent_id,
         agent_counts=agent_counts,
-        future_schedule_present=_monitor_only_lane_has_future_schedule(agent_todo_summary),
+        future_schedule_present=future_schedule_present,
         compact_acceptance_gaps=compact_acceptance_gaps,
         succession_gap_items=succession_gap_items,
         long_chain_observation=long_chain_observation,
@@ -889,6 +877,13 @@ def build_goal_frontier_projection_context_from_status(
         monitor_lane_semantically_valid=not goal_vision_state_is_closed(_as_dict(latest_agent_vision).get("state")),
         capability_obligation=_opt_dict(bounded_research.get("obligation")),
     )
+    if (
+        frontier_replan_obligation is None and replan_obligation is None
+        and goal_status == "active" and agent_id
+        and not _blocking_user_open_count(user_todo_summary)
+        and not _blocking_handoff_gate_count(agent_todo_summary, agent_id=agent_id)
+    ):
+        frontier_replan_obligation = executor_handoff_replan_obligation(status_payload, agent_id=agent_id)
     if (
         frontier_replan_obligation is None and replan_obligation is None
         and goal_status == "active" and agent_id and agent_todo_source_items

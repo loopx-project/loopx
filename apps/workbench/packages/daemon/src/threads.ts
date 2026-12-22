@@ -13,7 +13,15 @@ import { LoopGoalDraft } from './loop-goal-draft.js';
 import { AutoHandover, type AutoHandoverView, type HandoverTarget, type SettledOutcome } from './auto-handover.js';
 import { QuotaResume, type ResumeView } from './quota-resume.js';
 import type { VoiceTransport } from './voice-sessions.js';
-import type { ObservedHostSubagent } from './subagent-tool.js';
+import {
+  conversationIdOf,
+  isAsyncSubagentHost,
+  projectSubagentTool,
+  sanitizeSubagentLabel,
+  type ObservedHostSubagent,
+  type ObservedHostSubagentStatus,
+  type ProjectedSubagentTool,
+} from './subagent-tool.js';
 import { VoiceConversation } from './voice-conversation.js';
 import { turnOutcome } from './lifecycle.js';
 import { UserInputs, type InputSubmission } from './user-input.js';
@@ -76,6 +84,7 @@ import {
   type StoredEvent,
   type TurnChannel,
 } from './events.js';
+import { keepsThreadActive } from './scheduler.js';
 import type { ForkKind, SearchHit, SectionRecord, Store, ThreadRecord, ThreadWorktree, TodoProposal, TodoRecord, TodoUrgency } from './store.js';
 import { readBrief, type ThreadBrief } from './brief.js';
 import { subscribedSignal, urgencyOf, type WorkerSignal } from './store.js';
@@ -1628,6 +1637,156 @@ export class ThreadManager {
     return (await adapter.observeSubagents(thread.agentSessionId, thread.cwd)).rows;
   }
 
+  private storedThreadSubagents(threadId: string): ProjectedSubagentTool[] {
+    const calls = new Map<string, ProjectedSubagentTool>();
+    for (const ev of this.store.listEvents(threadId)) {
+      if (!ev.turnId) continue;
+      if (ev.type === 'tool.start' || ev.type === 'tool.update' || ev.type === 'tool.end') {
+        const key = `${ev.turnId}:${String(ev.data.id ?? '')}`;
+        const prev = calls.get(key);
+        const next = projectSubagentTool(ev.type, ev.data, ev.ts, prev);
+        if (next && (!prev || prev.status === 'in_progress')) calls.set(key, next);
+      }
+    }
+    return [...calls.values()];
+  }
+
+  /**
+   * Read-only, fail-closed transcript preview for an observed subagent of `id`.
+   * Rejects malformed/traversal ids (400) and any conversationId not observed on `id` (404).
+   */
+  async threadSubagentHistory(id: string, conversationId: string): Promise<{
+    threadId: string;
+    parentTitle: string;
+    conversationId: string;
+    subagent: ObservedHostSubagent;
+    events: StoredEvent[];
+    truncated: boolean;
+    unavailable?: string;
+  }> {
+    if (
+      typeof conversationId !== 'string'
+      || !conversationId
+      || conversationId === '.'
+      || conversationId === '..'
+      || conversationId.includes('..')
+      || /[\\/\0]/.test(conversationId)
+      || !/^[A-Za-z0-9._:-]{6,128}$/.test(conversationId)
+    ) {
+      throw new HttpError(400, 'invalid subagent conversation id');
+    }
+    const thread = this.getThread(id);
+    const observed = await this.threadSubagents(id);
+    let subagent = observed.find(row => row.conversationId === conversationId);
+    if (!subagent) {
+      const projected = this.storedThreadSubagents(id).find(row => conversationIdOf(row) === conversationId);
+      if (projected) {
+        const status: ObservedHostSubagentStatus =
+          projected.status === 'failed' || projected.status === 'cancelled'
+            ? projected.status
+            : projected.status === 'completed' && !isAsyncSubagentHost(thread.agent)
+              ? 'completed'
+              : 'running';
+        const role = sanitizeSubagentLabel(projected.role, 80);
+        const typeName = sanitizeSubagentLabel(projected.typeName, 40);
+        subagent = {
+          callId: projected.callId,
+          conversationId,
+          ...(role ? { role } : {}),
+          ...(typeName ? { typeName } : {}),
+          status,
+          ...(projected.startedAt ? { startedAt: projected.startedAt } : {}),
+          ...(projected.updatedAt ? { updatedAt: projected.updatedAt } : {}),
+        };
+      }
+    }
+    if (!subagent) {
+      throw new HttpError(404, 'subagent not found for thread');
+    }
+    const adapter = this.adapters.get(thread.agent);
+    if (!adapter?.readSubagentHistory) {
+      return {
+        threadId: id,
+        parentTitle: thread.title,
+        conversationId,
+        subagent,
+        events: [],
+        truncated: false,
+        unavailable: 'unsupported_host',
+      };
+    }
+    const history = await adapter.readSubagentHistory(conversationId, thread.cwd, {
+      threadId: id,
+      running: subagent.status === 'running',
+    });
+    return {
+      threadId: id,
+      parentTitle: thread.title,
+      conversationId,
+      subagent,
+      events: history.events,
+      truncated: history.truncated,
+      ...(history.unavailable ? { unavailable: history.unavailable } : {}),
+    };
+  }
+
+  async threadSubagentHistoryQuery(
+    id: string,
+    query: { callId?: string | null; conversationId?: string | null },
+  ) {
+    const reqCallId = typeof query.callId === 'string' && query.callId.trim() ? query.callId.trim() : null;
+    const rawConvId = typeof query.conversationId === 'string' && query.conversationId.trim() ? query.conversationId.trim() : null;
+    if (!reqCallId && !rawConvId) {
+      throw new HttpError(400, 'callId or conversationId is required');
+    }
+    if (rawConvId) {
+      const result = await this.threadSubagentHistory(id, rawConvId);
+      if (reqCallId && result.subagent.callId && result.subagent.callId !== reqCallId) {
+        throw new HttpError(404, 'subagent not found for thread');
+      }
+      return result;
+    }
+    const thread = this.getThread(id);
+    const observed = await this.threadSubagents(id);
+    const matchedObserved = observed.find(row => row.callId === reqCallId);
+    const matchedProjected = this.storedThreadSubagents(id).find(row => row.callId === reqCallId);
+    if (!matchedObserved && !matchedProjected) {
+      throw new HttpError(404, 'subagent not found for thread');
+    }
+    const resolvedConvId = matchedObserved?.conversationId ?? (matchedProjected ? conversationIdOf(matchedProjected) ?? null : null);
+    if (resolvedConvId) {
+      return this.threadSubagentHistory(id, resolvedConvId);
+    }
+    const projectedStatus: ObservedHostSubagentStatus =
+      matchedProjected?.status === 'failed' || matchedProjected?.status === 'cancelled'
+        ? matchedProjected.status
+        : matchedProjected?.status === 'completed' && !isAsyncSubagentHost(thread.agent)
+          ? 'completed'
+          : 'running';
+    const role = sanitizeSubagentLabel(matchedObserved?.role ?? matchedProjected?.role, 80);
+    const typeName = sanitizeSubagentLabel(matchedObserved?.typeName ?? matchedProjected?.typeName, 40);
+    return {
+      threadId: id,
+      parentTitle: thread.title,
+      conversationId: null,
+      subagent: {
+        callId: matchedObserved?.callId ?? matchedProjected?.callId ?? reqCallId!,
+        ...(role ? { role } : {}),
+        ...(typeName ? { typeName } : {}),
+        status: matchedObserved?.status ?? projectedStatus,
+        ...(matchedObserved?.startedAt ?? matchedProjected?.startedAt
+          ? { startedAt: matchedObserved?.startedAt ?? matchedProjected?.startedAt }
+          : {}),
+        ...(matchedObserved?.updatedAt ?? matchedProjected?.updatedAt
+          ? { updatedAt: matchedObserved?.updatedAt ?? matchedProjected?.updatedAt }
+          : {}),
+      },
+      events: [],
+      truncated: false,
+      unavailable: 'transcript_not_found',
+    };
+  }
+
   // A sidebar poll must not queue a second scan behind a multi-GB native
   // transcript, even when another tab asks for the same threads in a new order.
   private readonly subagentReads = new Map<string, SubagentRead>();
@@ -1835,8 +1994,8 @@ export class ThreadManager {
       if (thread.pinned || thread.unread || thread.status === 'running') continue;
       if (this.view(thread).waiting) continue;
       try {
-        await this.updateThread(thread.id, { archived: true });
-        archived++;
+        const updated = await this.updateThread(thread.id, { archived: true }, { sweepAt: now });
+        if (updated.archivedAt) archived++;
       } catch (error) {
         if (error instanceof HttpError && error.status === 409) continue;
         throw error;
@@ -1884,7 +2043,7 @@ export class ThreadManager {
       autoHandover: this.autoHandover.view(id).enabled };
   }
 
-  /** Keep schedule definitions, their runs, and global defaults. Retire only this source. */
+  /** Retire only this source. Keep unrelated conversations and global defaults. */
   async stopHandoffContinuation(id: string): Promise<void> {
     if (!this.loopx?.handoffLocked?.(id) || !this.handoffIdle(id)) throw new HttpError(409, 'handoff_busy', { code: 'handoff_busy' });
     const session = this.sessions.get(id);
@@ -1900,7 +2059,7 @@ export class ThreadManager {
     }
     const schedules = this.boundSchedules(id);
     this.store.transaction(() => {
-      for (const task of schedules) this.store.updateSchedule(task.id, { enabled: false });
+      for (const task of schedules) this.store.deleteSchedule(task.id);
       this.quotaResume.drop(id);
       if (this.autoHandover.view(id).override !== false) this.autoHandover.setOverride(id, false);
     });
@@ -2598,8 +2757,19 @@ export class ThreadManager {
       /** Short purpose tag for a forked sub-conversation. */
       forkTag?: string | null;
     },
+    /** Internal conditional archives only. Manual archives have no guard. */
+    archiveIf?: { quietTurnId: string } | { sweepAt: Date },
   ): Promise<ThreadView> {
     const thread = this.getThread(id);
+    const canArchive = () => {
+      if (!archiveIf) return true;
+      const current = this.getThread(id);
+      if ('quietTurnId' in archiveIf) return this.canArchiveQuietTurn(current, archiveIf.quietTurnId);
+      if (current.archivedAt) throw new HttpError(409, 'thread already archived');
+      if (current.status === 'running') return false;
+      return current.doneAt !== null
+        || !this.store.enabledBoundSchedules(id).some(s => keepsThreadActive(s, archiveIf.sweepAt, this.adapters));
+    };
     const rememberChoice = updates.rememberModelChoice === true &&
       (updates.model !== undefined || updates.effort !== undefined || updates.speed !== undefined);
     if (rememberChoice && updates.model !== undefined) {
@@ -2663,6 +2833,7 @@ export class ThreadManager {
       patch.sectionId = updates.sectionId;
     }
     if (updates.archived !== undefined) {
+      if (updates.archived && !canArchive()) return this.threadView(id);
       if (updates.archived && this.running.has(id)) {
         throw new HttpError(409, 'stop the running turn before archiving this thread');
       }
@@ -2735,6 +2906,8 @@ export class ThreadManager {
     if (patch.speed !== undefined) {
       await this.applyLive(thread, 'speed', s => s.setSpeed?.(patch.speed as string | null) ?? Promise.resolve(false));
     }
+    // Closing a session can yield. Recheck conditional archives immediately before the write.
+    if (updates.archived && !canArchive()) return this.threadView(id);
     this.store.updateThread(id, patch as any);
     if (rememberChoice) {
       const chosen = this.getThread(id);
@@ -2744,6 +2917,15 @@ export class ThreadManager {
     if (patch.title !== undefined && patch.title !== thread.title) this.store.setTitleBy(id, 'user');
     this.emitThreadEvent(id, null, 'thread.updated', {});
     return this.threadView(id);
+  }
+
+  private canArchiveQuietTurn(thread: ThreadRecord, turnId: string): boolean {
+    const { id } = thread;
+    // The thread may look idle while a queued or newly submitted message is being admitted.
+    return thread.status === 'idle' && !thread.unread && !thread.archivedAt
+      && !this.running.has(id) && !this.startingTurns.has(id) && !this.sessionStarts.has(id)
+      && !this.queues.get(id)?.length && !this.dispatchingQueues.has(id)
+      && this.store.latestStartedTurn(id)?.turnId === turnId && !this.store.hasBoundSchedule(id);
   }
 
   /**
@@ -3210,10 +3392,12 @@ export class ThreadManager {
     forkGroup?: string | null;
     forkKind?: ForkKind | null;
     forkTag?: string | null;
-  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover']): Promise<ThreadView> {
+  }, inheritedWorktree?: ThreadWorktree | null, handover?: ThreadRecord['handover'],
+    // Server-only. A caller preparing files before a durable operation needs the final paths.
+    id = randomUUID(),
+  ): Promise<ThreadView> {
     const adapter = this.adapters.get(input.agent);
     if (!adapter) throw new HttpError(400, `unknown agent: ${input.agent}`);
-    const id = randomUUID();
     let cwd: string;
     if (input.scratch === true) {
       if (!this.dirs.scratchRoot) throw new HttpError(400, 'this hub has no scratch area for threads outside a project');
@@ -4180,6 +4364,11 @@ export class ThreadManager {
     });
   }
 
+  /** Observation only. A pending stop can still be refused by the session. */
+  isTurnRunning(threadId: string, turnId: string): boolean {
+    return this.running.get(threadId)?.turnId === turnId;
+  }
+
   /** A cancelled round cannot authorize new work while its process is still stopping. */
   activeTurnId(threadId: string): string | null {
     const run = this.running.get(threadId);
@@ -4729,7 +4918,7 @@ export class ThreadManager {
     const { id } = thread;
     const current = this.store.getThread(id);
     const goal = this.loopx?.binding(id);
-    if (!goal || goal.goalMissing || goal.firstMessage || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
+    if (!goal || goal.goalMissing || (goal.basis !== 'core' && goal.basis !== 'workbench')) return null;
     if (!current || current.status !== 'idle' || current.archivedAt || current.doneAt || current.workMode === 'plan') return null;
     if (!current.hubTurnAt || current.hubTurnAt !== thread.hubTurnAt || (current.externalAt && current.externalAt > current.hubTurnAt)) return null;
     if (current.agent !== thread.agent || this.adapters.get(thread.agent) !== adapter || current.agentSessionId !== thread.agentSessionId) return null;

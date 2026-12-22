@@ -10,7 +10,7 @@ from ...control_plane.collaboration import conversation_scope
 from . import project_context as project_context_policy
 
 if TYPE_CHECKING:
-    from ...chat_runtime import ChatRuntimeController
+    from ...chat.runtime import ChatRuntimeController
 
 
 def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
@@ -26,12 +26,14 @@ def unbound_input_source_denial(session: dict[str, Any]) -> str | None:
 def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, message: str,
                  attachments: list[dict[str, Any]] | None, work_dir: Path | None, objective: str,
                  origin: str, external_agent_target: dict[str, Any] | None,
+                 uploads: list[dict[str, Any]] | None = None,
                  validate_session: Callable[[Mapping[str, object]], None] | None = None) -> tuple[dict[str, Any], bool]:
     session = controller.store.load_session(session_id)
     if session is None or session.get("status") == "closed":
         raise KeyError("chat session was not found")
     from ...chat.attachments import require_text_document_route
-    from ...chat_store import CHAT_SESSION_MODE_ATTACHED
+    from ...chat.steward_uploads import local_owner_steward
+    from ...chat.store import CHAT_SESSION_MODE_ATTACHED
 
     require_text_document_route(session, attachments, origin=origin)
     bound = session.get("steward_context") or session.get("project_context") or {}
@@ -43,7 +45,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
         return _enqueue_bound(controller, session, client_turn_id, message, attachments, origin)
     if work_dir is None:
         raise ValueError("the conversation's runtime context is required")
-    if session.get("steward_context") is not None:
+    if session.get("steward_context") is not None and not local_owner_steward(session):
         if origin not in {"lark", "external"}:
             raise ValueError("bound steward Chat requires its external source admission")
         controller.project_contexts.session_context(session)
@@ -75,6 +77,7 @@ def enqueue_turn(controller: Any, *, session_id: str, client_turn_id: str, messa
             client_turn_id=client_turn_id,
             message=message,
             attachments=attachments,
+            uploads=uploads,
             origin=origin,
             validate_session=validate_session,
         )
@@ -104,7 +107,8 @@ def bound_steward_web_steering_context(controller: "ChatRuntimeController",
 
     # Reuse the local Web source grant. Keep its binding fence through the
     # exact-Turn receipt and native delivery, including concurrent revocation.
-    with bindings.input_context(saved, origin="web", session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin="web", session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session_id)
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")
@@ -177,7 +181,7 @@ def steer_queued_turn(
         active = controller.store.load_turn(session_id, str(session.get("active_turn_id") or "")) if session.get("active_turn_id") else None
 
         images, fingerprints = [], []
-        if local_web and turn.get("attachments") and supports_steering_images(session):
+        if local_web and turn.get("attachments") and supports_steering_images(session, controller):
             try:
                 images, fingerprints = steering_images(turn["attachments"])
             except ValueError:
@@ -217,6 +221,8 @@ def deliver_native_mention(
     controller, *, session_id: str, ingress_id: str, target_turn_id: str | None,
     binding_matches: bool, text_only: bool, may_deliver_new: bool,
     steering_text: str, queued_text: str, origin: str,
+    live_steering_supported: bool = True,
+    queue_attachments_supported: bool = True,
 ) -> dict[str, Any]:
     """Project Chat receipts through the shared mention ingress rule."""
     from ...control_plane.chat_turn_acceptance import plan_native_mention_ingress
@@ -230,6 +236,8 @@ def deliver_native_mention(
         message = queued_text if (receipt or {}).get("mode") == "session_queue" else steering_text
         return plan_native_mention_ingress(
             mentioned=True, binding_matches=binding_matches, text_only=text_only, may_deliver_new=may_deliver_new,
+            live_steering_supported=live_steering_supported,
+            queue_attachments_supported=queue_attachments_supported,
             target_turn_id=target_turn_id, queued_turn_exists=queued_turn_exists,
             receipt=({key: receipt.get(key) for key in ("mode", "status", "expected_turn_id", "active_turn_id", "error_code")}
                      if receipt is not None else None),
@@ -265,6 +273,11 @@ def deliver_native_mention(
         return {"action": "unresolved"}
 
 
+def steering_message_id(ingress_id: str) -> str:
+    """Transcript identity for a direct insertion, shared by the event and HTTP receipt."""
+    return "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
+
+
 def record_steering_delivery(
     store, *, session_id: str, turn_id: str, ingress_id: str,
     message: str, queued_turn_id: str | None, origin: str | None,
@@ -280,9 +293,8 @@ def record_steering_delivery(
     if delivery_mode is not None:
         payload["delivery_mode"] = delivery_mode
     if queued_turn_id is None:
-        message_id = "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
-        if attachments:
-            payload["message_id"] = message_id
+        message_id = steering_message_id(ingress_id)
+        payload["message_id"] = message_id
         store.append_message(session_id, role="user", text=message, turn_id=turn_id, origin=origin,
                              message_id=message_id, attachments=attachments)
     else:
@@ -376,7 +388,7 @@ def reconcile_steering_delivery(controller, session, receipt, *, attachments=Non
     """Read native evidence for the saved operation without sending its input."""
     from .codex_adapter import CodexAppServerAdapter
     from ...chat.oar_chat_adapter import OarChatAdapter
-    from ...chat_store import CHAT_SESSION_MODE_MANAGED
+    from ...chat.store import CHAT_SESSION_MODE_MANAGED
     from ...control_plane.effect_runtime import effect_runtime_request_scope, effect_runtime_result
 
     capture = receipt.get("native_steering")
@@ -495,7 +507,8 @@ def _enqueue_bound(controller: Any, session: dict[str, Any], client_turn_id: str
     if bindings is None:
         raise ValueError("bound conversation authority is unavailable")
     saved = session.get("steward_context") or session["project_context"]
-    with bindings.input_context(saved, origin=origin, session=session, store=controller.store) as selected:
+    with bindings.input_context(saved, origin=origin, session=session, store=controller.store,
+                                local_turn=True) as selected:
         fresh = controller.store.load_session(session["session_id"])
         if fresh is None or fresh.get("status") == "closed":
             raise KeyError("chat session was not found")

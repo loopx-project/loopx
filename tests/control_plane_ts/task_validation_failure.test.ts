@@ -8,7 +8,7 @@ const failure = {result_kind: "validation_failed", status: "failed", validation_
   validation: {schema_version: "loopx_turn_task_validation_v0", ok: false, status: "failed",
     recovery_kind: "replan_required", validator_kind: "independent", summary: "Declared postcondition absent", errors: []}};
 test("independent failure retains its scope, original identity and replan direction", () => {
-  assert.equal(taskValidationFailure(failure).failure?.recovery_kind, "replan_required");
+  assert.equal((taskValidationFailure(failure).failure as Record<string, unknown> | null)?.recovery_kind, "replan_required");
   assert.equal(taskValidationFailure({...failure, validation_stage: undefined}).failure, null);
   assert.equal(taskValidationFailure({...failure, validation_stage: "host_result_contract"}).failure, null);
   for (const patch of [{ok: true}, {status: "passed"}, {recovery_kind: "wait"}])

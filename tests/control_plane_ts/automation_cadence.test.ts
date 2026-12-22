@@ -234,10 +234,14 @@ test("confirmation rejects a reservation replaced before its locked read", async
 
   const realReadFile = fs.readFile;
   let cadenceReads = 0;
-  const read = t.mock.method(fs, "readFile", async (...args) => {
-    if (String(args[0]) === path && cadenceReads++ === 0) return staleSnapshot;
-    return realReadFile(...args);
-  });
+  const read = t.mock.method(
+    fs,
+    "readFile",
+    (async (...args: Parameters<typeof fs.readFile>) => {
+      if (String(args[0]) === path && cadenceReads++ === 0) return staleSnapshot;
+      return realReadFile(...args);
+    }) as typeof fs.readFile,
+  );
   syncBuiltinESMExports();
   t.after(() => {
     read.mock.restore();

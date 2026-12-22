@@ -241,8 +241,13 @@ number keeps the same concurrency lane when the merged close event changes
 `github.ref` to the base branch. Closed events skip classification and the final
 gate; open PRs retain the same required jobs and cancellation failures.
 
-A trusted `pull_request_target` cleanup in **CI Maintenance** handles closed and
-synchronize events. Closed events cancel remaining runs of Python Tests, using
+Same-repository `pull_request` cleanup in **CI Maintenance** handles closed and
+synchronize events without `pull_request_target`, while read-only diff-base
+inspection runs for both same-repository and external fork PRs (external fork PR
+qualification lanes still retire via `Python Tests` per-PR concurrency plus a
+read-only PR state/head freshness guard at the start of `changes` that skips
+closed or superseded delayed runs before checkout and qualification because
+fork `pull_request` tokens are read-only). Closed events cancel remaining runs of Python Tests, using
 job-local `actions: write` without checking out PR code.
 It verifies the current closed PR, source repository/branch and close time;
 it preserves reopened PRs, another open PR on that branch, newer runs at a
@@ -257,8 +262,8 @@ it releases obsolete capacity rather than reserving release capacity or
 providing a GitHub shared-pool priority guarantee.
 
 PR 关闭或合并后，以 PR 编号维持原并发 lane，关闭事件跳过分类与最终门；开放
-PR 的必需检查及取消失败规则不变。来自目标分支的可信 `pull_request_target`
-CI Maintenance 清理任务处理 closed 与 synchronize 事件（更新规则见下方共享分片说明），
+PR 的必需检查及取消失败规则不变。基于 `pull_request` 的
+CI Maintenance 为本仓与外部 Fork PR 执行只读基线检查，并在本仓 PR 的 closed 与 synchronize 事件上执行旧运行清理（外部 Fork PR 因只读令牌限制交由 `Python Tests` 并发组与 `changes` 首步只读 PR 状态/head 新鲜度校验共同跳过已关闭或过时的迟到运行；更新规则见下方共享分片说明），
 仅自身持有 `actions: write`，不检出 PR 代码。它核验当前关闭
 状态、源仓库/分支与关闭时间，保留重开的 PR、同源分支上的其他开放 PR、不同 head 的更新
 运行及其他仓库；确切关闭 head 的延迟运行即使在关闭后创建也可清理，缺少 PR 关联时
@@ -818,17 +823,16 @@ active users and recoverable dependency definitions. Keep this an explicit maint
 launched from Python and control-plane test drivers. New source files in these
 owners need no per-file compiler registration. All TypeScript tests under
 `tests/control_plane_ts/` and examples under `examples/coordination/` are included
-by default. The explicit legacy test exclusions in `tsconfig.control-plane.json`
-remain outside this typecheck until their existing errors are fixed; the coverage
-test bounds that list and checks its ordering, uniqueness and paths.
+by default with zero legacy exclusions; `tests/control_plane_ts/tsconfig_coverage.test.ts`
+enforces that `tsconfig.control-plane.json` keeps the exclude list empty.
 `npm run test:control-plane` separately discovers and executes
 `tests/control_plane_ts/*.test.ts`.
 
 `npm run typecheck:control-plane` 按既有目录发现全部控制面与 ZCode TypeScript
 源码，包含 Python 启动的独立桥接入口和控制面测试驱动；新增源码无需逐个登记。
 `tests/control_plane_ts/` 下的全部 TypeScript 测试及 `examples/coordination/`
-下的示例默认纳入类型检查。`tsconfig.control-plane.json` 中显式排除的历史测试，
-仍需修复已有类型错误后再纳入；覆盖测试约束该列表的数量上限、排序、唯一性和路径。
+下的示例默认全部纳入类型检查且不再保留历史排除项；`tests/control_plane_ts/tsconfig_coverage.test.ts`
+约束 `tsconfig.control-plane.json` 的排除列表保持为空。
 `npm run test:control-plane` 另行发现并运行 `tests/control_plane_ts/*.test.ts`。
 
 Run from the repository or dedicated worktree root with `uv`. The project's

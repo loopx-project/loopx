@@ -1,7 +1,7 @@
 # Synthetic research team
 
-A local coordinator organizes two local DSH Agents and two cloud Ark Agents
-to analyze a filing and its correction. An Ark reviewer adopts a local
+A local coordinator organizes local DSH Agents and Codex Agents
+to analyze a filing and its correction. A reviewer adopts an
 analyst's result, independently checks it, and returns evidence for the local
 coordinator's combined report. There is no `phase` argument or script that
 selects the next business step. The model chooses questions and delegation order
@@ -9,24 +9,21 @@ through the [shared local delegation interface](../../docs/reference/local-deleg
 
 This composition example prepares an isolated synthetic Goal, roster and
 worktrees, then starts one local DSH coordinator Turn. Each member uses existing
-Todo, Turn and TS acceptance owners. Ark is an [optional execution provider](../../packages/loopx-ark-turn/README.md).
+Todo, Turn and TS acceptance owners.
 The example supplies domain inputs, validators and operator bindings; it does
 not implement a separate scheduler or task database.
 
 ## Run
 
-From a matching source checkout, install both optional providers into the same
-interpreter. Node 24.21 or later qualifies the File/SQLite example.
+From a matching source checkout, install the optional DeepSeek Harness extra
+into the same interpreter. Node 24.21 or later qualifies the File/SQLite example.
 
 ```bash
 uv sync --extra test --extra deepseek-harness
-uv pip install --python .venv/bin/python -e packages/loopx-ark-turn
 ```
 
-Set `ARK_API_KEY`, `ARK_MODEL_ID` and `ARK_ENVIRONMENT_ID` in the process
-environment. DSH reuses the machine operator credential; `DEEPSEEK_API_KEY`
-is an explicit environment override. The Ark Environment must already belong to the operator;
-this launcher never creates or deletes it. The local model defaults to the
+DSH reuses the machine operator credential; `DEEPSEEK_API_KEY`
+is an explicit environment override. The local model defaults to the
 managed profile `deepseek-flash@high` (DeepSeek-V4.1-Flash); select another
 profile with `--dsh-model`.
 
@@ -34,13 +31,11 @@ Choose a **new private disposable directory**. Never point this example at an
 active Goal or research workspace. The canonical Goal quota governs admission;
 this version no longer has the old demo-only two-attempt counter. Each binding
 has a finite deadline, and rejected attempts may still incur provider usage.
-The local lead and nested cloud coordinator have up to 20 minutes each; other
-members have five-minute host budgets, including cleanup. These are per-binding
-limits, not a fleet-wide currency cap.
+These are per-binding limits, not a fleet-wide currency cap.
 
 ```bash
 uv run --no-sync --extra test python examples/managed-research-team/research_team.py \
-  run "$DEMO_ROOT" --model "$ARK_MODEL_ID" --environment-id "$ARK_ENVIRONMENT_ID"
+  run "$DEMO_ROOT"
 
 uv run --no-sync --extra test python examples/managed-research-team/research_team.py \
   validate-report "$DEMO_ROOT"
@@ -61,42 +56,40 @@ uv run --no-sync --extra test loopx \
   --format json goal-acceptance verify --goal-id synthetic-managed-research --execute
 ```
 
-## Configure a Luna / DSH / Ark team
+## Configure a Luna / DSH team
 
-Use `--team-size LUNA DSH ARK` to select positive counts for all three member
+Use `--team-size LUNA DSH` to select positive counts for both member
 runtimes. Counts exclude the coordinator. For example, this single command
 prepares the isolated Goal and starts a DSH coordinator with one member per
 runtime:
 
 ```bash
 uv run --no-sync --extra test python examples/managed-research-team/research_team.py \
-  run "$DEMO_ROOT" --team-size 1 1 1 \
-  --model "$ARK_MODEL_ID" --environment-id "$ARK_ENVIRONMENT_ID"
+  run "$DEMO_ROOT" --team-size 1 1
 ```
 
 Codex members use independent `gpt-5.6-luna@max` Turns and the machine's existing
 Codex login. Install `codex` on `PATH` first. DSH uses the machine operator
 credential or an explicit process environment override; no credential is
-copied into the Goal. Ark uses the selected model and existing Environment.
+copied into the Goal.
 This does not advertise a different DSH model version than the one the provider
 actually serves. A generated binding is configuration, not a successful login
 or model-availability check. `run` makes real, billable provider calls.
 
 Luna members analyze the initial filing. DSH members consume an accepted Luna
-artifact and analyze the correction; Ark members check an accepted DSH
-artifact. Predecessors are assigned round-robin within this sample graph. The
+artifact and analyze the correction. Predecessors are assigned round-robin within this sample graph. The
 coordinator chooses execution order and questions through the existing
 collaboration tools. The report must adopt **every** configured member,
 including an extra Luna member without a downstream consumer. Missing canonical
 completion or a changed artifact prevents report acceptance. Repeating the
 same analysis with more models does not create independent source families.
 
-`--team-size 2 1 1` creates four member tasks. The same option works with
+`--team-size 2 1` creates three member tasks. The same option works with
 `prepare` and `prepare-chat`, which make **no model calls**. It cannot be combined
 with `--topology`; omitting it preserves the existing local-led four-member
 example. Zero/negative counts are rejected before creating a directory. More
 members increase spend and can exhaust the isolated Goal's quota or lead's
-20-minute deadline; this option is not a capacity or cost guarantee.
+deadline; this option is not a capacity or cost guarantee.
 
 Read `project/team.json`, `delegation-config.json` and canonical Todo state to
 inspect the generated roster. The `validate-report` and acceptance commands
@@ -113,9 +106,9 @@ does not stop already running members; retain their receipts and use the
 individual provider's execution controls. Removing bindings prevents new
 admission but does not cancel accepted work.
 
-中文：`--team-size 1 1 1` 表示一名 Luna max、一名 DSH、一名 Ark 成员，协调员
+中文：`--team-size 1 1` 表示一名 Luna max、一名 DSH 成员，协调员
 另计。`run` 准备隔离团队并发起真实模型执行；`prepare`/`prepare-chat` 只准备。
-可改为 `2 1 1` 等正整数；每名成员都必须通过独立验收并被最终报告采用，不能用
+可改为 `2 1` 等正整数；每名成员都必须通过独立验收并被最终报告采用，不能用
 人数或注册成功代替协作证据。凭证复用机器配置，Goal 只持有分工和授权。此处是
 明确标注的合成财报验收场景，真实投研、可视化一键启动、团队级停止和宣传影片
 仍需分别验证。暂停协调员不会取消成员；运行中断时先恢复原执行，勿重复拉起。
@@ -127,7 +120,7 @@ without launching the DSH lead. Use the same provider setup above:
 
 ```bash
 uv run --no-sync --extra test python examples/managed-research-team/research_team.py \
-  prepare-chat "$DEMO_ROOT" --model "$ARK_MODEL_ID" --environment-id "$ARK_ENVIRONMENT_ID"
+  prepare-chat "$DEMO_ROOT"
 
 export LOOPX_RESEARCH_DEMO_ROOT="$DEMO_ROOT"
 uv run --no-sync --extra test loopx \
@@ -146,7 +139,7 @@ for the next native turn or explicitly select inbox/steer.
 This route returns the report in the conversation; all configured member tasks have
 independent canonical acceptance. It does **not** write `lead/report.json` or
 complete `todo_lead-report`. The `validate-report` command above applies to the
-DSH/Ark lead route, which has an explicitly bound report-writing tool. Both
+DSH lead route, which has an explicitly bound report-writing tool. Both
 routes keep the overall Goal active. Read the member Todos with the canonical
 command above; do not infer report acceptance from a native completion label.
 
@@ -166,7 +159,7 @@ session. Keep the provider setup above, including the existing Environment:
 
 ```bash
 uv run --no-sync --extra test python examples/managed-research-team/research_team.py \
-  prepare "$DEMO_ROOT" --model "$ARK_MODEL_ID" --environment-id "$ARK_ENVIRONMENT_ID"
+  prepare "$DEMO_ROOT"
 export LOOPX_RESEARCH_DEMO_ROOT="$DEMO_ROOT"
 
 uv run --no-sync --extra test loopx --registry "$DEMO_ROOT/registry.json" \
@@ -205,9 +198,9 @@ impersonate any existing production Agent.
 The primary `local-led` profile has four independently accepted member tasks:
 
 - The local lead delegates initial-filing analysis to local DSH `local-analyst`.
-- Ark `cloud-reviewer` independently verifies that completed artifact and adopts
+- Codex `cloud-reviewer` independently verifies that completed artifact and adopts
   its exact hash. Starting early cannot bypass the prerequisite's acceptance.
-- Ark `cloud-analyst` receives the corrected-filing task and itself delegates
+- Codex `cloud-analyst` receives the corrected-filing task and itself delegates
   independent review to local DSH `local-reviewer`, preserving the parent
   request. It waits for acceptance and adopts the returned artifact.
 - The local lead reads all four accepted artifacts, resolves the revision and
@@ -219,8 +212,8 @@ bounded `list_execution_bindings`, `start_delegation`, `wait_delegation`,
 `read_delegation` and `resume_delegation` operations. Members independently
 `assess_request`; a read, message or tool ACK cannot complete a task.
 
-The optional `--topology cloud-led` profile retains Ark-to-DSH coordination as
-an additional route. It does not substitute for the primary local-led path.
+The optional `--topology cloud-led` profile keeps all four members on DSH.
+It does not substitute for the primary local-led path.
 
 ## Independent acceptance
 
@@ -252,35 +245,16 @@ changed inputs, stale work or modified output.
 
 ## Recovery and validation
 
-A delegated worker runs independently of the requesting MCP conversation. A
-new connection reads its original operation id. Repeating that operation or
-resuming a live worker cannot start a concurrent duplicate. After process loss,
-recovery uses the original Turn journal. Ark observes its original cloud session
-and input; acknowledged tool effects are not repeated. While the host is absent,
-cloud computation can continue until it needs a local tool, then waits.
-Unknown creation/input acknowledgements or interrupted tool side effects require
-explicit reconciliation. Reconnecting does not reset the original deadline.
-
 Durable tests use the production CLI, File/SQLite authority, TS acceptance and
 real stdio MCP, with explicit model substitutes where appropriate. They cover
 missing adoption, conflicting operation ids, ungranted actors, concurrent
 resume, stale/changed artifacts, prerequisite completion and preserved peer
-conclusions. Provider tests restore actual execution checkpoints and verify no
-new input or acknowledged tool effect. TS acceptance also runs on isolated real
+conclusions. TS acceptance also runs on isolated real
 PostgreSQL; no model calls occur in CI.
 
 ```bash
-uv run --no-sync --extra test python -m pytest -q \
-  packages/loopx-ark-turn/tests tests/test_collaboration_mcp.py
+uv run --no-sync --extra test python -m pytest -q tests/test_collaboration_mcp.py
 ```
-
-Real execution qualification uses the public Ark SDK and DSH with synthetic
-materials. A process-loss drill kills the owned worker/Turn/provider process
-group after the input ACK, observes cloud `requires_action`, then resumes the
-same operation to canonical completion. It confirms one provider receipt, the
-same Session and input, and cleanup of owned resources. This evidence is
-separate from mocked provider tests and does not establish market-research
-quality, arbitrary team scale or attached persistent Codex-task integration.
 
 ## Boundaries and cleanup
 
@@ -288,13 +262,8 @@ The operator owns Agent registration, bindings, workspaces, executables,
 credentials and validators. The model cannot grant new execution authority.
 Leaf DSH tools receive no provider credentials. The local lead forwards the
 credentials needed for its authorized execution bindings by environment
-reference; Ark's local tool process receives the DSH credential only when it
-must launch that local member. Ark credentials never enter cloud tool inputs or
-results. MCP servers need trusted local OS isolation.
+reference. MCP servers need trusted local OS isolation.
 
-On normal completion Ark deletes its owned Session and Agent and confirms
-absence. Retain private receipts after interruption and use the adapter's
-cleanup command for known resources. The Environment remains operator-owned.
 Disable admission by removing grants or the explicit execution configuration;
 stop/reconcile existing workers before deleting the disposable runtime.
 
@@ -306,15 +275,14 @@ monitor changes here.
 
 ## 中文操作与能力说明
 
-主路径由本地 DSH 协调员带领两个本地 DSH 和两个云端 Ark 成员。初始披露走“本地
-分析 → 云端独立核验”；修订披露由云端分析员继续委派本地核验员，采用其结果后
-返回。最后由本地主 Agent 综合四份带哈希的已验收产物。一次启动之后由模型决定
-问题、并发顺序、修正与汇总，不输入 `phase`，也没有示例专用业务调度器。
+主路径由本地 DSH 协调员带领本地 DSH 与 Codex 成员。初始披露走“分析 → 独立核验”；
+修订披露由分析员继续委派本地核验员，采用其结果后返回。最后由本地主 Agent 综合四份
+带哈希的已验收产物。一次启动之后由模型决定问题、并发顺序、修正与汇总，不输入
+`phase`，也没有示例专用业务调度器。
 
 成员必须先自行记录采用请求，再经过 Turn 验证、普通 Todo 完成入口的重新验证和
-TS 提交。主 Agent 断开后，已启动的委派仍可继续；整组本地进程中断后，使用原操作
-ID 接回原 Turn 和云端 Session。云端需要本地工具时会等待，不能据此宣称完全离线
-自主运行。副作用是否已发生不明时保留记录并核对，绝不自动重复执行。
+TS 提交。主 Agent 断开后，已启动的委派仍可继续；副作用是否已发生不明时保留记录并
+核对，绝不自动重复执行。
 
 依次运行上面的安装、`run`、`validate-report` 和 canonical readback 命令。所有数据
 是合成投研材料，归一化自由现金流应为 40 → 25、变化 −15，不支持跨期间增长判断。

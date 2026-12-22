@@ -68,7 +68,7 @@ from loopx.capabilities.native_chat.steward_monitor_turns import (
     StewardTodoRecord,
 )
 from loopx.capabilities.native_chat.steward_turn import native_steward_client_id
-from loopx.chat_store import ChatSessionStore, _atomic_write_json
+from loopx.chat.store import ChatSessionStore, _atomic_write_json
 from loopx.control_plane.runtime.effect_client_errors import EffectRuntimeRejected
 from loopx.control_plane.todos import provider_create
 from loopx.control_plane.todos.list_readback import list_goal_todos
@@ -549,7 +549,12 @@ def test_advancement_retry_exhaustion_and_lookup_cache_efficiency(tmp_path: Path
     todo = MappingProxyType({"todo_id": "todo-adv-1", "status": "open", "task_class": "advancement_task",
                              "target_key": f"{FOLLOWUP_TARGET_PREFIX}mon-1", "updated_at": "2026-11-26T00:00:00+00:00"})
     base_token = advancement_turn_id(todo)
-    assert monitor_turn_id({"todo_id": "m1", "next_due_at": "2026-11-26T00:00:00+00:00"}).startswith("monitor.")
+    # Persisted attempts created before a restart must still resolve to the same keys.
+    scheduled = {"todo_id": "m1", "next_due_at": "2026-11-26T00:00:00+00:00", "created_at": "stamp"}
+    assert monitor_turn_id(scheduled) == "monitor.a82351be85cd79923f191974d6d1fcd85b958d3a"
+    assert advancement_turn_id(scheduled) == "advancement.3bfdb4f0a23cd733b78d1fb1c7ae8c72440d70e2"
+    rearmed = {**scheduled, "note": "rearm-followup:second"}
+    assert advancement_turn_id(rearmed) == "advancement.df444915ac05e14644786236e8c915be9ed185ba"
 
     def _record(token: str, completed_at: str, response: dict[str, object]) -> None:
         turn, _ = store.create_turn(str(fg["session_id"]), client_turn_id=native_steward_client_id(actor, token),
@@ -942,7 +947,8 @@ def test_collect_signal_monitor_key_presence_and_quiet_zero_todo_reads(
     monkeypatch.setattr(monitor, "_release", lambda *_a, **_kw: None)
     monkeypatch.setattr(steward_monitor, "native_command", fake_native_command)
     open_todos[-1] = {
-        "todo_id": "followup-1", "target_key": f"{FOLLOWUP_TARGET_PREFIX}todo-sig-1", "status": "open", "note": ""
+        "todo_id": "followup-1", "target_key": f"{FOLLOWUP_TARGET_PREFIX}todo-sig-1", "status": "open", "note": "",
+        "task_class": "advancement_task", "claimed_by": actor["agent_id"], "unblocks_todo_id": "todo-sig-1",
     }
     assert monitor._rearm_exhausted_followup_if_needed(actor, todo, "poll-seam-1") is True
     assert any("--note" in cmd and "rearm-followup:poll-seam-1" in cmd for cmd in seen_rearm_cmds)

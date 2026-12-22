@@ -19,16 +19,29 @@ from ..control_plane.runtime.status_projection_cache import (
     resolve_status_projection_cache_runtime_root,
 )
 from .anti_entropy.turn_context import anti_entropy_context_registration
-from .context_strategy.turn_hooks import (
-    context_strategy_settlement_registration,
-    context_strategy_turn_registration,
-    resolve_context_strategy_config,
-)
+from .context_strategy import resolve_context_strategy_config
 from .reward_memory.turn_hooks import (
     memory_context_registration,
     memory_settlement_registration,
 )
-from .turn_execution_config import resolve_turn_execution_config_for_goal
+from .turn_execution_config import read_turn_goal_policy, resolve_turn_execution_config_for_goal
+
+
+def _resolve_hook_configs(
+    registry_path: Path, goal_id: str, decision: Mapping[str, Any] | None,
+    strategy: Mapping[str, Any] | None, research: Mapping[str, Any] | None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Resolve missing hook settings from one policy read per phase."""
+    if isinstance(strategy, Mapping) and isinstance(research, Mapping):
+        return dict(strategy), dict(research)
+    policy = read_turn_goal_policy(registry_path, goal_id)
+    if not isinstance(strategy, Mapping):
+        strategy = resolve_context_strategy_config(
+            goal_policy=policy or {}, decision=decision if policy is not None else None,
+        )
+    if not isinstance(research, Mapping):
+        research = resolve_turn_execution_config_for_goal(goal_policy=policy or {}).get("research_mode")
+    return dict(strategy), dict(research) if isinstance(research, Mapping) else {}
 
 
 def attach_turn_context(
@@ -43,22 +56,8 @@ def attach_turn_context(
     context_strategy_config: Mapping[str, Any] | None = None,
     research_mode_config: Mapping[str, Any] | None = None,
 ) -> None:
-    resolved_strategy = (
-        dict(context_strategy_config)
-        if isinstance(context_strategy_config, Mapping)
-        else resolve_context_strategy_config(
-            registry_path=registry_path, goal_id=goal_id, decision=decision,
-        )
-    )
-    resolved_research = (
-        dict(research_mode_config)
-        if isinstance(research_mode_config, Mapping)
-        else (
-            resolve_turn_execution_config_for_goal(
-                registry_path=registry_path, goal_id=goal_id,
-            ).get("research_mode")
-            or {}
-        )
+    resolved_strategy, resolved_research = _resolve_hook_configs(
+        registry_path, goal_id, decision, context_strategy_config, research_mode_config,
     )
     memory = memory_context_registration(
         payload,
@@ -93,9 +92,7 @@ def attach_turn_context(
         if tm_hook is not None:
             registrations.append(tm_hook)
     resolved_runtime_root: Path | None = None
-    if resolved_strategy.get("mode") == "auto" or (
-        isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
-    ):
+    if resolved_strategy.get("mode") == "auto" or resolved_research.get("enabled") is True:
         resolved_runtime_root = (
             runtime_root
             if runtime_root is not None
@@ -104,6 +101,8 @@ def attach_turn_context(
             )
         )
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
+        from .context_strategy import context_strategy_turn_registration
+
         context_strategy = context_strategy_turn_registration(
             payload,
             runtime_root=resolved_runtime_root,
@@ -113,11 +112,7 @@ def attach_turn_context(
         )
         if context_strategy.readback_slots:
             registrations.append(context_strategy)
-    if (
-        isinstance(resolved_research, Mapping)
-        and resolved_research.get("enabled") is True
-        and resolved_runtime_root is not None
-    ):
+    if resolved_research.get("enabled") is True and resolved_runtime_root is not None:
         from .explore.turn_research_hooks import research_mode_turn_registration
 
         research_hook = research_mode_turn_registration(
@@ -143,24 +138,10 @@ def configured_post_settlement(
     context_strategy_config: Mapping[str, Any] | None = None,
     research_mode_config: Mapping[str, Any] | None = None,
 ) -> PostSettlement | None:
-    resolved_strategy = (
-        dict(context_strategy_config)
-        if isinstance(context_strategy_config, Mapping)
-        else resolve_context_strategy_config(
-            registry_path=registry_path,
-            goal_id=goal_id,
-            decision=payload.get("work_contract") if isinstance(payload.get("work_contract"), Mapping) else None,
-        )
-    )
-    resolved_research = (
-        dict(research_mode_config)
-        if isinstance(research_mode_config, Mapping)
-        else (
-            resolve_turn_execution_config_for_goal(
-                registry_path=registry_path, goal_id=goal_id,
-            ).get("research_mode")
-            or {}
-        )
+    contract = payload.get("work_contract")
+    resolved_strategy, resolved_research = _resolve_hook_configs(
+        registry_path, goal_id, contract if isinstance(contract, Mapping) else None,
+        context_strategy_config, research_mode_config,
     )
     registrations: list[PostSettlementHookRegistration] = []
     memory_reg = memory_settlement_registration(
@@ -183,9 +164,7 @@ def configured_post_settlement(
         if tm_reg is not None:
             registrations.append(tm_reg)
     resolved_runtime_root: Path | None = None
-    if resolved_strategy.get("mode") == "auto" or (
-        isinstance(resolved_research, Mapping) and resolved_research.get("enabled") is True
-    ):
+    if resolved_strategy.get("mode") == "auto" or resolved_research.get("enabled") is True:
         resolved_runtime_root = (
             runtime_root
             if runtime_root is not None
@@ -194,6 +173,8 @@ def configured_post_settlement(
             )
         )
     if resolved_strategy.get("mode") == "auto" and resolved_runtime_root is not None:
+        from .context_strategy import context_strategy_settlement_registration
+
         strategy_reg = context_strategy_settlement_registration(
             payload,
             runtime_root=resolved_runtime_root,
@@ -204,11 +185,7 @@ def configured_post_settlement(
         )
         if strategy_reg is not None:
             registrations.append(strategy_reg)
-    if (
-        isinstance(resolved_research, Mapping)
-        and resolved_research.get("enabled") is True
-        and resolved_runtime_root is not None
-    ):
+    if resolved_research.get("enabled") is True and resolved_runtime_root is not None:
         from .explore.turn_research_hooks import research_mode_settlement_registration
 
         research_reg = research_mode_settlement_registration(

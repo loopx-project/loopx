@@ -19,12 +19,27 @@ from .managed_retry import (
     replan_operation,
 )
 from .steward_commands import native_goal_source
-from .steward_monitor_turns import ADVANCEMENT_ATTEMPT_SUFFIXES
+from .steward_monitor_turns import is_advancement_attempt_suffix
 
 # Historical sessions wrote .progress.7 followed by a hashed revision.
 # This is a decoder for those receipts, not a limit on current work.
 _LEGACY_LENGTH = 8
 _LAST = f"{ADVANCEMENT_PROGRESS_STEP_PREFIX}{_LEGACY_LENGTH - 1}"
+
+
+def owns_replan(actor: dict[str, Any], turn: dict[str, Any], obligation: str) -> bool:
+    client = turn.get("client_turn_id")
+    if not isinstance(client, str):
+        return False
+    operation = replan_operation(obligation)
+    # A replan may itself have been retried after a quiet wait.
+    prefix = "managed." + operation + ".review."
+    if client.startswith(prefix):
+        attempt = client[len(prefix):].split(".", 1)[0]
+        if not attempt.isascii() or not attempt.isdigit() or attempt.startswith("0"):
+            return False
+        operation += ".review." + attempt
+    return bool(_owned_execution(actor, turn, operation, None))
 
 
 def _reviewed_work(
@@ -47,18 +62,9 @@ def _reviewed_work(
         return set()
     receipt = journal["receipt"]
     obligation = receipt["lineage"].get("replan_obligation_id")
-    client = turn["client_turn_id"]
-    if not isinstance(obligation, str) or not isinstance(client, str):
+    if not isinstance(obligation, str):
         return set()
-    operation = replan_operation(obligation)
-    # A replan may itself have been retried after a quiet wait.
-    prefix = "managed." + operation + ".review."
-    if client.startswith(prefix):
-        attempt = client[len(prefix):].split(".", 1)[0]
-        if not attempt.isascii() or not attempt.isdigit() or attempt.startswith("0"):
-            return set()
-        operation += ".review." + attempt
-    if key != receipt.get("turn_key") or not _owned_execution(actor, turn, operation, None):
+    if key != receipt.get("turn_key") or not owns_replan(actor, turn, obligation):
         return set()
     if interrupted:
         from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
@@ -140,7 +146,9 @@ def _legacy_successor(revision: str) -> str:
 
 
 def _last_slot(ref: Mapping[str, Any]) -> bool:
-    return any(ref["client"].endswith(_LAST + suffix) for suffix in ADVANCEMENT_ATTEMPT_SUFFIXES)
+    client = str(ref["client"])
+    _, marker, suffix = client.partition(_LAST)
+    return bool(marker) and is_advancement_attempt_suffix(suffix)
 
 
 def persisted_revisions(

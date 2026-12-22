@@ -79,6 +79,37 @@ def test_mode_default_context_preserves_explicit_fresh_and_transport_opt_ins(tmp
     assert agent._worker_env(cwd="/task")["LOOPX_ITERATION_CONTEXT"] == expected
 
 
+@pytest.mark.parametrize(("first", "second"), [
+    (Execution(mode="plain"), Execution(mode="turn", validation_command=("true",))),
+    (Execution(mode="native-goal"), Execution(mode="loopx-goal")),
+    (Execution(context_delivery="off"), Execution(mode="turn", validation_command=("true",))),
+    (Execution(), Execution(context="fresh")),
+    (Execution(mode="turn", validation_command=("true",)),
+     Execution(mode="turn", validation_command=("true",), context_strategy_mode="auto")),
+])
+def test_trial_home_rejects_cross_arm_history_before_changing_skills(tmp_path, first, second):
+    args = settings(tmp_path, execution=first)
+    prepare_codex_home(**args)
+    home = args["home"]
+    (home / "sessions").mkdir()
+    history = home / "sessions" / "old.jsonl"
+    history.write_text("history\n")
+    with pytest.raises(ValueError, match="settings changed"):
+        prepare_codex_home(**(args | {"execution": second}))
+    assert (home / "skills").exists() == first.uses_loopx
+    prepare_codex_home(**(args | {"api_key": "rotated"}))
+    assert history.read_text() == "history\n"
+
+
+def test_trial_home_cannot_adopt_sessions_without_settings(tmp_path):
+    args = settings(tmp_path)
+    (args["home"] / "sessions").mkdir(parents=True)
+    (args["home"] / "sessions" / "old.jsonl").write_text("history\n")
+    with pytest.raises(ValueError, match="settings"):
+        prepare_codex_home(**args)
+    assert not (args["home"] / "config.toml").exists()
+
+
 def test_trial_home_preserves_sessions_and_fixes_nonconversation_inputs(tmp_path):
     args = settings(tmp_path)
     prepare_codex_home(**args)
@@ -136,19 +167,20 @@ def test_catalog_staging_validates_host_bytes_but_renders_fixed_guest_path(tmp_p
         prepare_codex_home(**args)
 
 
-def worker_env(tmp_path):
+def worker_env(tmp_path, *, session_text="{}\n"):
     task = tmp_path / "task.md"
     task.write_text("Synthetic task.\n")
     binary = tmp_path / "codex"
     binary.write_text(
         f"#!{sys.executable}\n"
-        + """
+        f"session_text = {session_text!r}\n"
+        """
 import json, os, pathlib, sys
 home = pathlib.Path(os.environ["CODEX_HOME"])
 sessions = home / "sessions"
 sessions.mkdir(exist_ok=True)
 number = len(list(sessions.iterdir()))
-(sessions / f"session-{number}.jsonl").write_text("{}\\n")
+(sessions / f"session-{number}.jsonl").write_text(session_text)
 print(json.dumps({"argv": sys.argv[1:], "home": str(home)}))
 sys.stdin.read()
 """
@@ -193,10 +225,18 @@ def test_non_heartbeat_wakes_do_not_import_checkpoint_control_plane(tmp_path, mo
     assert receipt.get("error_kind") is None and "checkpoint" not in receipt
 
 
+def test_native_transport_compatibility_preserves_protocol_identity():
+    from loopx.control_plane.turn_driver import codex_stdio as legacy
+    from loopx.extensions import codex_stdio
+
+    assert legacy.NativeGoalProtocolError is codex_stdio.NativeGoalProtocolError
+    assert legacy.StdioNativeGoalTransport is codex_stdio.StdioNativeGoalTransport
+    assert legacy.native_checkpoint_reader is codex_stdio.native_checkpoint_reader
+
+
 def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp_path):
     # Non-LoopX workers receive only NATIVE_GOAL_SOURCE_PATHS from `git archive`;
-    # a new loopx-internal import in native_codex_goal.py must be staged too,
-    # or a native-goal trial dies with ModuleNotFoundError before the model runs.
+    # the native transport must be self-contained without a Turn driver.
     from benchmark.runtime.codex import write_native_model_route
     from benchmark.runtime.source import NATIVE_GOAL_SOURCE_PATHS, archive_source
     repo = Path(__file__).resolve().parents[2]
@@ -206,6 +246,7 @@ def test_native_goal_staged_source_is_importable_without_loopx_control_plane(tmp
     staged = tmp_path / "staged"
     staged.mkdir()
     subprocess.run(["tar", "-xf", str(archive), "-C", str(staged)], check=True)
+    assert not (staged / "loopx" / "control_plane").exists()
     route = write_native_model_route(staged / "benchmark/runtime", {
         "MODEL_NAME": "gpt-5", "REASONING_EFFORT": "high",
     })
@@ -296,6 +337,40 @@ def test_native_goal_rounds_graceful_deadline_and_opt_in_continuation():
     # A non-complete terminal status stops without continuation.
     clock[0] = 0
     assert native_goal_rounds(lambda s, t: "cancelled", budget_seconds=1000, continue_after_complete=True, clock=lambda: clock[0]) == (1, "cancelled")
+
+
+def test_rejected_arm_does_not_export_previous_sessions(tmp_path):
+    env = worker_env(tmp_path)
+    assert run_once(env)["ok"]
+    second = env | {
+        "LOOPX_EXECUTION_MODE": "turn",
+        "LOOPX_VALIDATION_COMMAND_JSON": '["true"]',
+        "LOOPX_SHARED_SKILLS": str(tmp_path / "installed-skills"),
+        "LOOPX_WAKE_LOG_DIR": str(tmp_path / "second" / "wakes"),
+    }
+    (tmp_path / "installed-skills").mkdir()
+    with pytest.raises(ValueError, match="settings changed"):
+        run_once(second)
+    assert not (tmp_path / "second" / "sessions").exists()
+    assert (tmp_path / "logs" / "sessions" / "session-0.jsonl").is_file()
+
+
+@pytest.mark.parametrize("existing_owner", [True, False])
+def test_trial_log_cannot_merge_or_replace_another_home(tmp_path, existing_owner):
+    env = worker_env(tmp_path)
+    history = tmp_path / "logs/sessions/session-0.jsonl"
+    if existing_owner:
+        assert run_once(env)["ok"]
+    else:
+        history.parent.mkdir(parents=True)
+    history.write_text("original")
+    other = tmp_path / "other-home"
+    with pytest.raises(ValueError, match="session log"):
+        run_once(env | {"LOOPX_CODEX_HOME": str(other)})
+    assert not (other / "sessions").exists()
+    assert history.read_text() == "original"
+    receipts = [json.loads(path.read_bytes()) for path in (tmp_path / "logs/wakes").glob("*/receipt.json")]
+    assert sum(row.get("session_log_unverified") is True for row in receipts) == 1
 
 
 def test_fresh_wakes_share_environment_without_resuming_or_duplicate_session_copies(
@@ -843,7 +918,7 @@ for line in sys.stdin:
 
 
 def test_official_stop_discovery_preserves_a_protocol_rejection(tmp_path):
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError
 
     env = worker_env(tmp_path)
     binary = Path(env["CODEX_BIN"])
@@ -868,8 +943,8 @@ print(json.dumps({"id": request["id"], "error": {"code": -32603, "message": "rej
 @pytest.mark.parametrize("case", ["ok", "timeout_initialize", "timeout_hooks_list", "protocol_error", "expired"])
 def test_official_stop_hook_supports_split_pinned_two_arg_transport(tmp_path, monkeypatch, case):
     from collections.abc import Mapping
-    from loopx.control_plane.turn_driver import codex_stdio
-    from loopx.control_plane.turn_driver.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
+    from loopx.extensions import codex_stdio
+    from loopx.extensions.codex_stdio import NativeGoalProtocolError, StdioNativeGoalTransport
 
     class LegacyTwoArgTransport(StdioNativeGoalTransport):
         def request(self, method: str, params: Mapping[str, object]) -> Mapping[str, object]:
@@ -1767,7 +1842,7 @@ def test_context_setup_preserves_unsafe_or_unowned_inputs(tmp_path, kind):
 def test_context_discovery_keeps_solver_configuration_and_unrelated_hooks(tmp_path, monkeypatch, provider, mutation):
     from contextlib import contextmanager
     from benchmark.runtime.context_delivery import prepare_context_delivery
-    from loopx.control_plane.turn_driver.codex_stdio import StdioNativeGoalTransport
+    from loopx.extensions.codex_stdio import StdioNativeGoalTransport
 
     home = tmp_path / "home"
     home.mkdir()

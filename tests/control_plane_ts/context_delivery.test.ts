@@ -4,7 +4,7 @@ import test from "node:test";
 import type {JsonObject} from "../../loopx/control_plane/effect_program.ts";
 import {compactTodoContextSource, encodeContextDelivery, fileNavigationPaths, prepareContextDelivery,
   restoreContextDelivery} from "../../loopx/control_plane/quota/context_delivery.ts";
-import {prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
+import {initialContextReadPointers, prepareProgressiveContextDelivery} from "../../loopx/control_plane/quota/progressive_context.ts";
 import {evaluateTurnEnvelope} from "../../loopx/control_plane/quota/turn_envelope.ts";
 import {NATIVE_CONTEXT_BASIS, updateNativeContextLifecycle} from "../../loopx/control_plane/quota/native_context_lifecycle.ts";
 
@@ -1010,7 +1010,7 @@ test("quota and Turn use one codec but cannot borrow another surface's baseline"
 
 
 test("legacy quota fields are bound by the existing adapter, never caller data", () => {
-  const value = {...packet(), heartbeat_recommendation: {reason: long}};
+  const value: JsonObject = {...packet(), heartbeat_recommendation: {reason: long}};
   const baseline = evaluateTurnEnvelope({operation: "context_delivery", context: value,
     scope, capture_id: "capture-a", surface: "quota_packet"});
   const request = {context: value, scope, capture_id: "capture-b", surface: "quota_packet", baseline,
@@ -1026,6 +1026,79 @@ test("legacy quota fields are bound by the existing adapter, never caller data",
   assert.deepEqual(restored.context, value);
   // A direct codec call has no legacy binding and conservatively refreshes it.
   assert.deepEqual(inline(prepareContextDelivery(request), ["heartbeat_recommendation"]), value.heartbeat_recommendation);
+});
+
+test("file comparisons cannot inherit another lifetime of the same Goal", () => {
+  const original = {goal_id: scope.goal_id, goal_instance_id: "ginst_" + "a".repeat(32)};
+  const replacement = {...original, goal_instance_id: "ginst_" + "b".repeat(32)};
+  for (const surface of ["quota_packet", "complete_turn", "managed_model_input"]) {
+    const capture = (ref: unknown, id: string) => {
+      const fields = ref === undefined ? {} : {goal_ref: ref};
+      const context = surface === "managed_model_input"
+        ? {instructions: long, request: {...fields, task_context: {goal_id: scope.goal_id}}}
+        : {...fields, goal_id: scope.goal_id, body: long};
+      return {surface, scope, context, capture_id: id};
+    };
+    if (surface === "managed_model_input") {
+      const baseline = prepareContextDelivery(capture(original, "first"));
+      const context = {instructions: long, request: {goal_ref: original, task_context: {goal_ref: replacement}}};
+      const conflict = prepareContextDelivery({context, surface, scope, baseline, capture_id: "second",
+        continuity: {basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+      assert.equal(conflict.mode, "full");
+    }
+    for (const [before, after, mode] of [
+      [original, original, "delta"], [original, replacement, "full"],
+      [original, undefined, "full"], [undefined, replacement, "full"],
+      [{goal_id: "goal"}, {goal_id: "goal"}, "full"],
+      [{...original, goal_id: "other"}, {...original, goal_id: "other"}, "full"],
+    ]) {
+      const baseline = prepareContextDelivery(capture(before, "prior"));
+      const next = capture(after, "current");
+      const delivery = prepareContextDelivery({...next, baseline, continuity: {
+        basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+      assert.equal(delivery.mode, mode, surface);
+      const current = prepareContextDelivery(next);
+      const restored = restoreContextDelivery({baseline, delivery, current});
+      assert.equal(restored.mode, mode);
+      assert.deepEqual(restored.context, next.context);
+    }
+  }
+});
+
+test("an identical foreign source cannot seed or reuse a scoped file delta", () => {
+  const owner = {goal_id: scope.goal_id, agent_id: scope.agent_id};
+  const foreign = {...owner, agent_id: "elsewhere"};
+  for (const [surface, context] of [
+    ["quota_packet", {...owner, agent_identity: foreign, body: long}],
+    ["complete_turn", {...owner, goal_id: "elsewhere", body: long}],
+    ["managed_model_input", {instructions: long, request: {task_context: {agent_identity: foreign}}}],
+    ["managed_model_input", {instructions: long, request: {task_context: {}, detail_ref: {captured_decision: foreign}}}],
+  ] as const) {
+    const request = {scope, surface, context};
+    const baseline = prepareContextDelivery({...request, capture_id: "first"});
+    const current = prepareContextDelivery({...request, capture_id: "second"});
+    const delivery = prepareContextDelivery({...request, capture_id: "second", baseline,
+      continuity: {basis: "captured_file", target: baseline.target, capture_bytes_verified: true}});
+    assert.equal(delivery.mode, "full", surface);
+    const old = {schema_version: baseline.schema_version, mode: "delta", continuity_basis: "captured_file",
+      base: baseline.target, target: current.target, ancestry: 1, changes: null};
+    const restored = restoreContextDelivery({baseline, delivery: old, current});
+    assert.equal(restored.reason, "automatic_full_recovery");
+    assert.deepEqual(restored.context, context);
+  }
+});
+
+test("recovery of an old cross-instance delta returns only the current full file", () => {
+  const capture = (id: string) => prepareContextDelivery({scope, surface: "quota_packet", capture_id: id,
+    context: {goal_ref: {goal_id: scope.goal_id, goal_instance_id: "ginst_" + id.repeat(32)}, body: long}});
+  const baseline = capture("a"), current = capture("b");
+  // A valid, reconstructible pre-fix wire with both original digests.
+  const delivery = {schema_version: baseline.schema_version, mode: "delta", continuity_basis: "captured_file",
+    base: baseline.target, target: current.target, ancestry: 1,
+    changes: {changed: {goal_ref: {changed: {goal_instance_id: {value: "ginst_" + "b".repeat(32)}}}}}};
+  const restored = restoreContextDelivery({baseline, delivery, current});
+  assert.equal(restored.reason, "automatic_full_recovery");
+  assert.deepEqual(restored.context, current.context);
 });
 
 test("verified file deltas inherit unchanged controls within an epoch without retained-input claims", () => {
@@ -1237,8 +1310,22 @@ test("oversized acceptance is a required read, including when relevance is unkno
     assert.deepEqual(wire, prepareContextDelivery(request));
     return initial_read_plan;
   }
-  assert.deepEqual(plan(source), {required_outcomes: [{index: 0, selector:
-    "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes"}]});
+  const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/"
+    + "content/goal_acceptance_contract/outcome_requirements/outcomes";
+  const fallback = plan(source) as {required_outcomes: JsonObject[]};
+  const [read] = fallback.required_outcomes;
+  assert.equal(read.index, 0);
+  assert.equal(read.selector, selector);
+  assert.ok(String(read.instruction).includes("--select " + selector + ")"));
+  const moderateOutcomes = [{id: "required", objective: "核".repeat(5_000)}];
+  const combinedRequirements = {schema_version: "loopx_goal_outcomes_v0",
+    outcomes: moderateOutcomes, acceptance_gaps: ["未完成项".repeat(5_000)]};
+  assert.deepEqual(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: combinedRequirements,
+  }}}), fallback);
+  assert.equal(plan({...source, content: {...source.content, goal_acceptance_contract: {
+    outcome_requirements: {...combinedRequirements, outcomes: [{id: "small", objective: "核".repeat(500)}]},
+  }}}), undefined);
   assert.equal(plan(source, false), undefined);
   for (const overrides of [{source: "selected_todo"}, {ordering: "optional"},
     {content: {...source.content, read_complete: false}}]) assert.equal(plan({...source, ...overrides}), undefined);
@@ -1277,4 +1364,56 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   assert.deepEqual(restoreContextDelivery({delivery: delta, baseline, current: full}).context, current);
   const forged = {...delta, changes: {}};
   assert.equal(restoreContextDelivery({delivery: forged, baseline, current: full}).mode, "full");
+});
+
+test("managed opening uses the attached outcome selection only on the current task and provider", () => {
+  const rows = ["one", "two"].map(id => ({id, objective: "criterion ".repeat(7000)}));
+  const nav = {schema_version: "outcome_context_navigation_v1", goal_id: "goal", agent_id: "agent",
+    todo_id: "work", coverage_complete: true, suggested_outcome_ids: ["two"], provider_revision: "p", outcome_revision: 7};
+  const unbound = {...nav, coverage_complete: false, limitations: ["selected_work_unbound"],
+    suggested_outcome_ids: ["one", "two"]};
+  function plan(navigation: unknown, overrides = {}, outcomes: JsonObject[] = rows) {
+    const source = {source: "goal_acceptance", ordering: "before_work", content: {status: "loaded",
+      decision_read_from_provider: true, legacy_fallback_used: false, provider_revision: "p",
+      outcome_context: navigation, goal_acceptance_contract: {outcome_requirements: {
+        schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 7, outcomes}}}};
+    const task = {goal_id: "goal", agent_identity: {agent_id: "agent"}, selected_todo: {todo_id: "work"},
+      effective_action: "normal_run", normal_delivery_allowed: true, vision_continuation_audit: {required: true},
+      interaction_contract: {schema_version: "loopx_interaction_contract_v0", agent_channel: {delivery_allowed: true, work_context: {sources: [source]}}}, ...overrides};
+    const context = {instructions: "Verify", request: {task_context: task}};
+    const result = prepareContextDelivery({scope, context, surface: "managed_model_input",
+      capture_id: "current", include_initial_read_plan: true});
+    const reads = (result.initial_read_plan as JsonObject).required_outcomes as JsonObject[];
+    const read = reads[0];
+    if (read.inline) {
+      const attached = initialContextReadPointers(task, []);
+      const path = "/interaction_contract/agent_channel/work_context/sources/0/content/goal_acceptance_contract/outcome_requirements/outcomes/";
+      outcomes.forEach((_, i) => assert.equal(String(read.instruction).includes("--select /request/task_context" + path + i),
+        attached.includes(path + i), "both hosts must choose the same original row"));
+    }
+    return read;
+  }
+  const linked = plan(nav);
+  const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/"
+    + "content/goal_acceptance_contract/outcome_requirements/outcomes";
+  assert.deepEqual(linked.inline, []);
+  const small = {id: "two", requirements: [{description: "Verify"}]};
+  assert.deepEqual(plan(nav, {}, [rows[0], small]).inline, [1]);
+  assert.deepEqual(plan({...nav, suggested_outcome_ids: ["two", "one"]}, {}, [rows[0], small]).inline, []);
+  assert.deepEqual(plan(nav, {}, [rows[0], {id: "two", summary_only: true}]).inline, []);
+  assert.ok(String(linked.instruction).includes(selector + "/1"));
+  assert.ok(!String(linked.instruction).includes(selector + "/0"));
+  assert.ok(String(plan(unbound).instruction).includes('["one","two"]'));
+  for (const fallback of [
+    plan(null), plan({...nav, provider_revision: "old"}), plan({...nav, outcome_revision: 6}),
+    plan({...nav, todo_id: "other"}), plan({...nav, agent_id: "other"}), plan({...nav, goal_id: "other"}),
+    plan({...nav, suggested_outcome_ids: ["missing"]}), plan({...unbound, suggested_outcome_ids: ["one"]}),
+    plan({...unbound, limitations: ["goal_wide_acceptance"]}), plan(nav, {}, [rows[1], rows[1]]),
+    plan(nav, {replan_action_packet: {}}), plan(nav, {selected_todo_is_goal_completion: true}),
+    plan(nav, {normal_delivery_allowed: false}),
+    plan(nav, {}, [{id: "bad id"}, rows[1], rows[0]]),
+  ]) {
+    assert.equal(fallback.selector, selector);
+    assert.ok(String(fallback.instruction).includes("read all outcomes"));
+  }
 });

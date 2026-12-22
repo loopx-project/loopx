@@ -12,11 +12,6 @@ from .contract import MachineConfigurationNamespace, MachineConfigurationRegistr
 # and a reader loads only the namespaces it resolves.
 _BUILTIN_NAMESPACES = (
     (
-        "ark_managed_agent",
-        "loopx.capabilities.machine_configuration.ark_managed_agent",
-        "ark_managed_agent_machine_configuration_namespace",
-    ),
-    (
         "context_delivery",
         "loopx.capabilities.machine_configuration.context_delivery",
         "context_delivery_machine_configuration_namespace",
@@ -25,6 +20,11 @@ _BUILTIN_NAMESPACES = (
         "explore_harness",
         "loopx.capabilities.explore.machine_defaults",
         "explore_machine_configuration_namespace",
+    ),
+    (
+        "managed_loop",
+        "loopx.capabilities.native_chat.machine_defaults",
+        "managed_loop_defaults_namespace",
     ),
     (
         "codex_chat",
@@ -83,7 +83,7 @@ _BUILTIN_NAMESPACES = (
     ),
     (
         "verify_tree_packs",
-        "loopx.capabilities.machine_configuration.verify_tree_packs",
+        "loopx.capabilities.machine_configuration.verify_tree_config",
         "verify_tree_packs_machine_configuration_namespace",
     ),
 )

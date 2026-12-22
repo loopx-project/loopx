@@ -4,9 +4,44 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+import re
 from typing import Any
 
+from ...hosts.errors import CodexChatAgentError, UNSUPPORTED_MODEL_ERROR_CODE
 from .session_recovery import build_host_recovery_record, native_session_digest, require_host_recovery_kind
+
+
+QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600
+QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000
+_QUOTA_RESET_DURATION_RE = re.compile(
+    r"(?:resets?\s+(?:in|after)|retry[\s-]+after:?|try\s+again\s+in)\s+"
+    r"(?=\d)(?:(?P<h>\d{1,3})h\s*)?(?:(?P<m>\d{1,3})m\s*)?(?:(?P<s>\d{1,5})s)?\b",
+    re.IGNORECASE,
+)
+
+
+def extract_quota_reset_seconds(
+    text: str | None,
+    *,
+    min_seconds: int = QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS,
+    max_seconds: int = QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS,
+) -> int | None:
+    """Extract a clamped numeric quota reset duration without leaking provider prose."""
+    if not text:
+        return None
+    match = _QUOTA_RESET_DURATION_RE.search(text)
+    if match is None:
+        return None
+    if not any(match.group(unit) for unit in ("h", "m", "s")):
+        return None
+    parsed = (
+        int(match.group("h") or 0) * 3600
+        + int(match.group("m") or 0) * 60
+        + int(match.group("s") or 0)
+    )
+    if parsed <= 0:
+        return None
+    return max(min_seconds, min(max_seconds, parsed))
 
 
 PRE_DISPATCH_RE_RAISED_LAUNCH_CODES = frozenset(
@@ -30,6 +65,7 @@ HOST_FAILURE_KINDS = frozenset(
 )
 _NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
     {
+        UNSUPPORTED_MODEL_ERROR_CODE,
         "interrupted",
         "oar_abort_unconfirmed",
         "oar_session_busy",
@@ -38,8 +74,6 @@ _NON_RETRYABLE_OUTER_ERROR_CODES = frozenset(
 )
 _CHAT_ERROR_CODE_FAILURE_KINDS: dict[str, str] = {
     "agent_endpoint_unavailable": "contract_rejected",
-    "ark_ma_not_configured": "contract_rejected",
-    "ark_ma_transport_not_configured": "contract_rejected",
     "hard_timeout": "executor_timeout",
     "idle_timeout": "executor_timeout",
     "native_goal_adapter_mismatch": "contract_rejected",
@@ -53,42 +87,12 @@ _KNOWN_CHAT_ERROR_CODES = frozenset(
     | frozenset(_CHAT_ERROR_CODE_FAILURE_KINDS)
     | frozenset(
         {
-            "ark_ma_empty_response",
-            "ark_ma_session_error",
-            "ark_ma_turn_failed",
             "host_gate",
+            "input_too_large",
             "runtime_error",
         }
     )
 )
-_ARK_MA_TERMINAL_ERROR_FAILURE_KINDS: dict[str, str] = {
-    "auth_failed": "auth_failed",
-    "authentication_error": "auth_failed",
-    "bad_gateway": "provider_overloaded",
-    "billing_error": "quota_exhausted",
-    "capacity_exhausted": "provider_capacity",
-    "deadline_exceeded": "executor_timeout",
-    "forbidden": "auth_failed",
-    "gateway_timeout": "executor_timeout",
-    "insufficient_quota": "quota_exhausted",
-    "internal_server_error": "provider_overloaded",
-    "model_request_failed_error": "provider_overloaded",
-    "overloaded_error": "provider_overloaded",
-    "permission_error": "auth_failed",
-    "provider_capacity": "provider_capacity",
-    "provider_overloaded": "provider_overloaded",
-    "quota_exhausted": "quota_exhausted",
-    "rate_limit_error": "rate_limited",
-    "rate_limited": "rate_limited",
-    "request_timeout": "executor_timeout",
-    "service_unavailable": "provider_overloaded",
-    "session_closed": "session_missing",
-    "session_not_found": "session_missing",
-    "timeout_error": "executor_timeout",
-    "too_many_requests": "rate_limited",
-    "unauthorized": "auth_failed",
-    "upstream_error": "provider_overloaded",
-}
 class BuiltInHostError(RuntimeError):
     """A public-safe built-in host failure classification."""
 
@@ -298,66 +302,47 @@ def project_host_failure(journal: Mapping[str, Any]) -> dict[str, Any]:
     )
 
 
-def _causal_failure_kind(exc: BaseException) -> str | None:
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    for _ in range(4):
-        if current is None or id(current) in seen:
-            break
-        seen.add(id(current))
-        candidate = getattr(current, "failure_kind", None)
-        if isinstance(candidate, str) and candidate in HOST_FAILURE_KINDS and candidate != "unknown":
-            return candidate
-        next_exc = current.__cause__ if current.__cause__ is not None else current.__context__
-        current = next_exc if isinstance(next_exc, BaseException) else None
-    return None
-
-
-def classify_host_runner_exception(exc: BaseException) -> tuple[str, str]:
-    """Classify a host-runner exception into a public-safe (reason, failure_kind) pair."""
-    if isinstance(exc, BuiltInHostError):
-        return exc.reason, exc.failure_kind
-    exc_name = type(exc).__name__
+def host_runner_exception_observation(exc: Exception) -> dict[str, Any]:
+    """Project a runner failure without copying provider messages or unlisted codes."""
     raw_code = getattr(exc, "error_code", None)
     normalized_code = raw_code.strip().lower() if isinstance(raw_code, str) else ""
     safe_code = normalized_code if normalized_code in _KNOWN_CHAT_ERROR_CODES else None
-    reason = f"{exc_name}:{safe_code}" if safe_code is not None else exc_name
+    exc_name = type(exc).__name__
+    observation = {
+        "ok": False,
+        "reason": f"{exc_name}:{safe_code}" if safe_code is not None else exc_name,
+        "returncode": None,
+        "failure_kind": _host_runner_failure_kind(exc, safe_code),
+    }
+    if isinstance(exc, CodexChatAgentError) and safe_code is not None:
+        observation["error_code"] = safe_code
+    if isinstance(exc, CodexChatAgentError) and observation["failure_kind"] == "quota_exhausted":
+        reset_seconds = extract_quota_reset_seconds(str(exc))
+        if reset_seconds is None and exc.__cause__ is not None:
+            reset_seconds = extract_quota_reset_seconds(str(exc.__cause__))
+        if reset_seconds is not None:
+            observation["quota_reset_seconds"] = reset_seconds
+    return observation
 
+
+def _host_runner_failure_kind(exc: Exception, safe_code: str | None) -> str:
     if safe_code in _NON_RETRYABLE_OUTER_ERROR_CODES:
-        return reason, "unknown"
-
-    if safe_code == "ark_ma_session_error":
-        native_info = getattr(exc, "native_error_info", None)
-        raw_terminal = (
-            native_info.get("terminal_error_type")
-            if isinstance(native_info, Mapping)
-            else None
-        )
-        if isinstance(raw_terminal, str):
-            terminal_token = raw_terminal.strip().lower()
-            mapped_terminal = _ARK_MA_TERMINAL_ERROR_FAILURE_KINDS.get(terminal_token)
-            if mapped_terminal is not None:
-                return f"{exc_name}:{safe_code}:{terminal_token}", mapped_terminal
-        return reason, "unknown"
+        return "unknown"
 
     if safe_code is not None and safe_code in HOST_FAILURE_KINDS:
-        return reason, safe_code
+        return safe_code
 
     direct_kind = getattr(exc, "failure_kind", None)
     if isinstance(direct_kind, str) and direct_kind in HOST_FAILURE_KINDS and direct_kind != "unknown":
-        return reason, direct_kind
+        return direct_kind
 
     is_timeout = (
         isinstance(exc, TimeoutError)
-        or exc_name == "CodexChatTimeoutError"
+        or type(exc).__name__ == "CodexChatTimeoutError"
         or getattr(exc, "native_routing_timeout", False) is True
     )
     if is_timeout:
-        return reason, "executor_timeout"
+        return "executor_timeout"
     if safe_code is not None and safe_code in _CHAT_ERROR_CODE_FAILURE_KINDS:
-        return reason, _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
-    if safe_code == "ark_ma_turn_failed":
-        causal_kind = _causal_failure_kind(exc)
-        if causal_kind is not None:
-            return reason, causal_kind
-    return reason, "unknown"
+        return _CHAT_ERROR_CODE_FAILURE_KINDS[safe_code]
+    return "unknown"

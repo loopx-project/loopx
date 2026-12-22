@@ -9,6 +9,7 @@ measurement, and Turn/Hook integration while re-exporting those IO primitives.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from functools import partial
 import hashlib
 import json
 import os
@@ -214,18 +215,10 @@ def _conflict_keep_raw_receipt(
     return evaluate_epoch_prefetch_swap(
         epoch_prefetch=epoch_prefetch,
         context_epoch=context_epoch,
-        reclaimed_turns=0,
-        dropped_failures=0,
         failure_facts=failure_facts,
         open_obligations=open_obligations,
         source_ref=source_ref,
-        exit_code=None,
-        timed_out=False,
-        truncated=False,
-        raw_bytes_read=0,
-        prefetched_output="",
         baseline_bytes=baseline_bytes,
-        latency_ms=0,
         error_observation="Prefetch aborted atomically to KeepRaw (file_sqlite_state_conflict).",
     )
 
@@ -249,8 +242,10 @@ def _evaluate_swap_with_token_gate(
     error_observation: str | None,
     require_token_gate: bool,
     token_counter: Callable[[str], int] | None,
+    continuation_text: str | None,
 ) -> dict[str, Any]:
-    evaluated = evaluate_epoch_prefetch_swap(
+    evaluate = partial(
+        evaluate_epoch_prefetch_swap,
         epoch_prefetch=epoch_prefetch,
         context_epoch=context_epoch,
         reclaimed_turns=reclaimed_turns,
@@ -267,14 +262,22 @@ def _evaluate_swap_with_token_gate(
         latency_ms=latency_ms,
         error_observation=error_observation,
     )
-    if evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
+    evaluated = evaluate()
+    hydrated = evaluated.get("hydrated_text")
+    if evaluated.get("fallback_reason") == "token_estimation_unavailable":
+        # Long runs withhold the swap until this candidate is measured.
+        hydrated = evaluated["header"] + ("\n" + prefetched_output if prefetched_output else "")
+    elif evaluated.get("operator") != "EpochReset" or (source_ref is None and not require_token_gate):
         return evaluated
     encoding_name = str(epoch_prefetch.get("tokenizer_encoding") or DEFAULT_TOKENIZER_ENCODING)
     measured_source = _measure_source_tokens(
         read_verified_prefetch_source(source_ref), encoding_name=encoding_name, token_counter=token_counter,
     )
+    delivered = str(hydrated or "")
+    if continuation_text is not None:
+        delivered = _epoch_hook_context(delivered, continuation_text, evaluated["trust_level"])
     measured_hydrated = count_verifiable_tokens(
-        str(evaluated.get("hydrated_text") or ""),
+        delivered,
         encoding_name=encoding_name,
         token_counter=token_counter,
     )
@@ -283,28 +286,16 @@ def _evaluate_swap_with_token_gate(
         if measured_hydrated is not None
         else (measured_source[2] if measured_source is not None else None)
     )
-    gated = evaluate_epoch_prefetch_swap(
-        epoch_prefetch=epoch_prefetch,
-        context_epoch=context_epoch,
-        reclaimed_turns=reclaimed_turns,
-        dropped_failures=dropped_failures,
-        failure_facts=failure_facts,
-        open_obligations=open_obligations,
-        source_ref=source_ref,
-        exit_code=exit_code,
-        timed_out=timed_out,
-        truncated=truncated,
-        raw_bytes_read=raw_bytes_read,
-        prefetched_output=prefetched_output,
+    gated = evaluate(
         baseline_bytes=measured_source[0] if measured_source is not None else baseline_bytes,
         baseline_tokens=measured_source[1] if measured_source is not None else None,
         hydrated_tokens=measured_hydrated[0] if measured_hydrated is not None else None,
         tokenizer=tokenizer_meta,
         require_token_gate=True,
-        latency_ms=latency_ms,
-        error_observation=error_observation,
     )
     if measured_source is not None and gated.get("operator") == "EpochReset":
+        if gated.get("hydrated_text") != hydrated:
+            return evaluated
         return {**gated, "baseline_tokens_verified": True}
     return gated
 
@@ -328,6 +319,7 @@ def resolve_or_execute_epoch_prefetch(
     allow_execute: bool = True,
     require_token_gate: bool = False,
     token_counter: Callable[[str], int] | None = None,
+    continuation_text: str | None = None,
 ) -> dict[str, Any] | None:
     """Resolve once-only Stage-then-Swap EpochReset prefetch or fail closed to KeepRaw.
 
@@ -354,6 +346,28 @@ def resolve_or_execute_epoch_prefetch(
         source_sha256=source_sha256,
     )
     file_path = file_store_dir / f"{key_hash}.json"
+
+    def evaluate(probe: Mapping[str, Any]) -> dict[str, Any]:
+        return _evaluate_swap_with_token_gate(
+            epoch_prefetch=epoch_prefetch,
+            context_epoch=context_epoch,
+            reclaimed_turns=probe.get("reclaimed_turns", reclaimed_turns),
+            dropped_failures=max(dropped_failures, probe.get("dropped_failures", 0)),
+            failure_facts=[*probe.get("preserved_failure_facts", ()), *failure_facts],
+            open_obligations=[*probe.get("preserved_open_obligations", ()), *open_obligations],
+            source_ref=source_ref,
+            exit_code=probe.get("exit_code"),
+            timed_out=bool(probe.get("timed_out")),
+            truncated=bool(probe.get("truncated")),
+            raw_bytes_read=int(probe.get("raw_bytes_read") or 0),
+            prefetched_output=str(probe.get("prefetched_output") or ""),
+            baseline_bytes=baseline_bytes,
+            latency_ms=int(probe.get("latency_ms") or 0),
+            error_observation=probe.get("error_observation"),
+            require_token_gate=require_token_gate,
+            token_counter=token_counter,
+            continuation_text=continuation_text if plan.get("require_token_gate") else None,
+        )
 
     with exclusive_file_lock(file_path, operation="epoch_prefetch_resolve"):
         lookup = lookup_or_heal_epoch_prefetch_record(
@@ -386,8 +400,12 @@ def resolve_or_execute_epoch_prefetch(
                 },
             }
         if lookup.record is not None:
+            record = lookup.record
+            # Reuse the observation, without executing it or changing the stored receipt.
+            if allow_execute and plan.get("require_token_gate") and record.get("operator") == "EpochReset":
+                record = evaluate(record)
             return {
-                **lookup.record,
+                **record,
                 "replayed": True,
                 "executed": False,
                 "persistence": {
@@ -402,22 +420,7 @@ def resolve_or_execute_epoch_prefetch(
             return None
 
         if not plan.get("eligible"):
-            evaluated = evaluate_epoch_prefetch_swap(
-                epoch_prefetch=epoch_prefetch,
-                context_epoch=context_epoch,
-                reclaimed_turns=reclaimed_turns,
-                dropped_failures=dropped_failures,
-                failure_facts=failure_facts,
-                open_obligations=open_obligations,
-                source_ref=source_ref,
-                exit_code=None,
-                timed_out=False,
-                truncated=False,
-                raw_bytes_read=0,
-                prefetched_output="",
-                baseline_bytes=baseline_bytes,
-                latency_ms=0,
-            )
+            evaluated = evaluate({})
             executed = False
         else:
             argv = [str(part) for part in safety.get("argv", [])]
@@ -428,25 +431,7 @@ def resolve_or_execute_epoch_prefetch(
                 max_output_bytes=int(plan["max_output_bytes"]),
                 cwd=cwd,
             )
-            evaluated = _evaluate_swap_with_token_gate(
-                epoch_prefetch=epoch_prefetch,
-                context_epoch=context_epoch,
-                reclaimed_turns=reclaimed_turns,
-                dropped_failures=dropped_failures,
-                failure_facts=failure_facts,
-                open_obligations=open_obligations,
-                source_ref=source_ref,
-                exit_code=probe.get("exit_code"),
-                timed_out=bool(probe.get("timed_out")),
-                truncated=bool(probe.get("truncated")),
-                raw_bytes_read=int(probe.get("raw_bytes_read") or 0),
-                prefetched_output=str(probe.get("prefetched_output") or ""),
-                baseline_bytes=baseline_bytes,
-                latency_ms=int(probe.get("latency_ms") or 0),
-                error_observation=probe.get("error_observation"),
-                require_token_gate=require_token_gate,
-                token_counter=token_counter,
-            )
+            evaluated = evaluate(probe)
             executed = probe.get("executed") is not False
 
         # Persist in BOTH File and SQLite before returning so crash/replay is strictly once-only.
@@ -1476,9 +1461,10 @@ def resolve_codex_context_epoch_prefetch_hook(
             baseline_bytes=baseline_bytes,
             cwd=event.get("cwd"),
             existing_inline_record=current_state.get("epoch_prefetch"),
+            continuation_text=continuation_text,
             require_token_gate=True,
         )
-        if receipt is not None:
+        if receipt is not None and not receipt.get("replayed"):
             current_state["epoch_prefetch"] = receipt
             save_state_fn(root, current_state)
     if receipt is None:
@@ -1488,6 +1474,13 @@ def resolve_codex_context_epoch_prefetch_hook(
         receipt,
         continuation_text=continuation_text,
         raw_recovery_text=raw_recovery_text,
+    )
+
+
+def _epoch_hook_context(hydrated: str, continuation: str, trust: str) -> str:
+    return (
+        f"LoopX model-context baseline swapped via Stage-then-Swap EpochReset (trust={trust}).\n"
+        f"{hydrated}\nOriginal saved capture remains available at: {continuation}"
     )
 
 
@@ -1512,13 +1505,7 @@ def _format_epoch_prefetch_hook_output(
         "receipt_sha256": receipt["receipt_sha256"],
     }
     if receipt["operator"] == "EpochReset" and isinstance(receipt.get("hydrated_text"), str):
-        additional_context = (
-            "LoopX model-context baseline swapped via Stage-then-Swap EpochReset "
-            f"(trust={receipt['trust_level']}).\n"
-            + receipt["hydrated_text"]
-            + "\nOriginal saved capture remains available at: "
-            + continuation_text
-        )
+        additional_context = _epoch_hook_context(receipt["hydrated_text"], continuation_text, receipt["trust_level"])
     else:
         facts = json.dumps(receipt.get("preserved_failure_facts", []), ensure_ascii=False, sort_keys=True)
         obligations = json.dumps(receipt.get("preserved_open_obligations", []), ensure_ascii=False, sort_keys=True)

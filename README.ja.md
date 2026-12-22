@@ -6,7 +6,7 @@
 
 **1 つのゴールから始めましょう。長時間にわたるエージェントの作業を検証可能に保ちます。**
 
-今の Agent セッションで作業を続けることも、LoopX に実行を任せることもできます。**[Workbench](apps/workbench/README.md)** で会話を追い、承認を行い、ゴールの達成を裏付ける証拠を確認できます。<br>
+今の Agent セッションで作業を続けることも、LoopX に実行を任せることもできます。**[Workbench](apps/workbench/README.md)**（*Experimental / 実験的段階*）で会話を追い、承認を行い、ゴールの達成を裏付ける証拠を確認できます。<br>
 <sub>Codex、Claude Code、DeepSeek Harness などのランタイムにまたがる 24 時間 365 日常駐エージェントのための、オープンでハーネス非依存のコントロールプレーンです。ローカルの SQLite ワークフローからマルチエージェントチームまでスケールします。</sub>
 
 [![Release](https://img.shields.io/github/v/release/loopx-project/loopx?color=brightgreen)](https://github.com/loopx-project/loopx/releases/latest) [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE) [![TypeScript core](https://img.shields.io/badge/core-TypeScript-3178C6?logo=typescript&logoColor=white)](docs/architecture/rfcs/typescript-control-plane-migration-v0.md) [![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](pyproject.toml)
@@ -32,7 +32,7 @@ python3 -m pip install --upgrade loopx && loopx workflow-skills --install
 
 [インストールオプションとアップグレード](docs/guides/installing-loopx.md)
 
-**2. セッションを誰が動かすか選びます。** [Workbench](docs/guides/getting-started.md#open-workbench) はデスクトップ版の既定の画面です。既存の Agent や CLI からも作業できます。
+**2. セッションを誰が動かすか選びます。** [Workbench](docs/guides/getting-started.md#open-workbench)（現在 **experimental / 実験的段階**）はデスクトップ版の既定の画面です。現在も活発に改善中で一部に既知の課題が残っていますが、Core の権威状態は変わらず、いつでも既存の Agent や CLI から安定して作業できます。
 
 | やりたいこと | 実行方式 |
 | --- | --- |
@@ -231,7 +231,7 @@ Manager のグループ会話では、LoopX はメッセージの可視性とタ
 扱います。バイリンガルの [Lark Manager のコンテキストと権限の
 契約](docs/reference/protocols/lark-manager-context-authority-v0.md)をご覧ください。
 
-従来のブラウザー/PWA 画面には `loopx dashboard` を使います。ネイティブのデスクトップ版
+`loopx dashboard` は非推奨となり、デフォルトで `loopx workbench start --with-core` を案内します（一時的な緊急フォールバックには `--legacy` を明示します）。ネイティブのデスクトップ版
 プレビューを[現在のリリース](https://github.com/loopx-project/loopx/releases/latest)からダウンロードすることもできます。
 これらは同じループバックサービスとゴールの状態を再利用します。Apple Silicon の macOS では、
 シェルと同梱のランタイムを組み合わせる署名付きのアプリ更新に加え、修復と
@@ -560,8 +560,8 @@ LoopX はアーキテクチャを明示的に保つことで、エージェン�
 | ゴールの状態とステータス | アクティブな状態、todo、claim、ゲート、エビデンス、実行履歴、最初の画面で注意すべき点を追跡します。 | `loopx status`、`loopx diagnose`、`loopx review-packet` |
 | クォータとインタラクションの契約 | ターンで納品するか、尋ねるか、待つか、自己修復するか、静かにしているかを決定します。 | `loopx quota should-run`、[クォータの割り当て](docs/quota-allocation.md) |
 | Agent ランタイムのブリッジ | Codex App、Codex CLI、Claude Code、汎用ワーカーを同じガードにそろえます。 | `loopx heartbeat-prompt`、`loopx codex-cli-bootstrap-message`、`loopx worker-bridge` |
-| オペレーター向け画面 | ブラウザーを状態の権威にすることなく、コンパクトなステータスを表示します。 | `loopx serve-status`、[ダッシュボード](deprecated/dashboard/README.md) |
-| セッションダッシュ | セッション、そのゴール、各ゴールのステータス/todo の進捗といったフリート全体の進捗を、結果の統計とともに追跡するライブの単一ページパネルを起動します。その場で自動更新されます。 | `loopx dash`、[セッションダッシュの設計](docs/product/surfaces/session-dash-panel-design.md) |
+| オペレーター向け画面 | ブラウザーを状態の権威にすることなく、コンパクトなステータスを表示します。 | `loopx workbench start --with-core`、`loopx serve-status`、[旧ダッシュボード](deprecated/dashboard/README.md) |
+| セッションダッシュ静的スナップショット | Core のステータス投影から単発の自己完結 HTML または JSON スナップショットを出力します（ライブポーリング `loopx dash` は Workbench に統合されました）。 | `loopx dash generate`、[セッションダッシュの設計](docs/product/surfaces/session-dash-panel-design.md) |
 | 外部への投影 | LoopX を権威として保ったまま、todo とゲートをコラボレーション画面に投影します。 | `loopx lark-kanban`、[Lark Kanban アダプター](docs/integrations/lark-kanban-control-plane-adapter.md) |
 | ドメインケイパビリティ | Issue 修正、コンテンツ運用、価値コネクターの計画、ML 実験のアドバイス、ベンチマークのエビデンス、Explore など、繰り返し可能な作業レーンをパッケージ化します。 | `loopx issue-fix`、`loopx content-ops`、`loopx value-connectors`、`loopx ml-experiment`、`loopx benchmark`、[Explore](loopx/capabilities/explore/README.md) |
 | 実験的なコンテキスト学習 | 名前付きの登録済みエージェントが、無視される・デフォルトでオフのプロジェクト設定を通じて、プロバイダー非依存の Reward Memory を試せるようにします。OpenViking はプロバイダーの選択肢の 1 つであり、グローバルな依存関係ではありません。 | `loopx reward-memory experiment-status`、[Reward Memory のアーキテクチャ](loopx/capabilities/reward_memory/README.md) |
@@ -912,6 +912,8 @@ Workspace は、いずれもその共有のコントロール状態の上に構�
 - **最初のコントリビューションをする：** [コントリビューター向けタスク](docs/development/contributor-tasks.md)から
   公開タスクを選ぶか、自己完結した修正を持ち込んでください。[コントリビューションガイド](CONTRIBUTING.md)では、セットアップ、
   検証、PR のプロセスを説明しています。大きな変更は議論から始めてください。
+- [**LoopX-SessionBench**](https://github.com/loopx-project/LoopX-SessionBench) では、長期タスクでのセッション検索を評価します。
+  生の履歴は手元に保管し、エージェントと一緒に[合成した履歴を投稿するか、既存の問題を検証してください](https://github.com/loopx-project/LoopX-SessionBench/blob/main/CONTRIBUTING.md)。
 - **会話に参加する：** [Discord](https://discord.gg/XmGgQyCFZd) ·
   [Lark](docs/assets/loopx-lark-developer-group.png) ·
   [WeChat](docs/assets/loopx-wechat-contact.png)。

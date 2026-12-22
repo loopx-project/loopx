@@ -6,20 +6,18 @@ import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { AttachmentStore } from '../src/attachments.js';
 import { createHttpServer } from '../src/http.js';
-import { DEFAULT_MAX_RUNS, LoopGoalDraft, type GoalDraftResult } from '../src/loop-goal-draft.js';
+import { LoopGoalDraft, type GoalDraftResult } from '../src/loop-goal-draft.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 
 const starter = {
   cwd: null,
   draft: { title: '监控产品线上反馈', objective: '持续监控当前产品的线上反馈，从已授权的数据源收集用户问题与建议。', completion: '每轮给出新增反馈与原始出处。', boundary: '只读取已授权的数据。' },
-  schedule: { cron: '0 10 * * 1-5', prompt: '检查上次观察以来的产品反馈。', maxRuns: 20, endAt: null },
   source: { template: 'feedback' },
 };
 const candidate = {
   ...starter,
   draft: { title: 'demo-project · 上线效果追踪', objective: `持续跟进demo-project · 上线效果追踪，根据新证据调整下一步。`, completion: '交付可核对的结果与证据。', boundary: '只读采集与分析。' },
-  schedule: { cron: '0 10 * * *', prompt: '只读检查上线后的指标。', maxRuns: null, endAt: null },
   source: { candidate: { id: 'c-1', category: 'launch', evidence: '最近 20 条 Git 提交中包含交付或修复活动' } },
 };
 const modelReply = (patch: Record<string, unknown> = {}) => JSON.stringify({
@@ -51,9 +49,7 @@ test('goal draft: malformed bodies are refused before any model is asked', async
   const draft = f.drafts({ ask: async () => { assert.fail('no model is asked for an invalid body'); } });
   try {
     for (const body of [null, [], 'text', {}, { draft: {} }, { ...starter, draft: { ...starter.draft, objective: '  ' } }, { ...starter, draft: { ...starter.draft, title: 7 } },
-      { ...starter, schedule: { ...starter.schedule, cron: 'every day' } }, { ...starter, schedule: { ...starter.schedule, cron: '0 10' } }, { ...starter, schedule: { ...starter.schedule, maxRuns: 0 } },
-      { ...starter, schedule: { ...starter.schedule, maxRuns: 1.5 } }, { ...starter, schedule: { ...starter.schedule, maxRuns: 1001 } }, { ...starter, schedule: { ...starter.schedule, endAt: 'soon' } },
-      { ...starter, schedule: { ...starter.schedule, endAt: '2027-02-30T00:00:00Z' } }, { ...starter, schedule: { ...starter.schedule, prompt: '' } }, { ...starter, source: {} }, { ...starter, source: { candidate: { evidence: 'no id' } } },
+      { ...starter, source: {} }, { ...starter, source: { candidate: { evidence: 'no id' } } },
       { ...starter, source: { template: 'x', candidate: { id: 'c', evidence: 'e'.repeat(301) } } }, { ...starter, cwd: 7 }, { ...starter, cwd: '/definitely/not/here' }]) {
       await assert.rejects(draft.draft(body), (error: Error & { status?: number }) => error.status === 400, JSON.stringify(body));
     }
@@ -63,21 +59,15 @@ test('goal draft: malformed bodies are refused before any model is asked', async
   } finally { await f.close(); }
 });
 
-test('goal draft: without a configured agent the static draft comes back as sent, and never unbounded', async () => {
+test('goal draft: without a configured agent the static draft comes back as sent, without a timer', async () => {
   const f = fixture();
   const draft = f.drafts({ ask: async () => { assert.fail('no agent configured, so no question'); } });
   try {
-    const bounded = await draft.draft(starter);
-    assert.deepEqual(bounded, { ...starter.draft, schedule: starter.schedule, generatedBy: 'rules' });
-    const unbounded = await draft.draft(candidate);
-    assert.equal(unbounded.generatedBy, 'rules');
-    assert.equal(unbounded.title, candidate.draft.title); assert.equal(unbounded.objective, candidate.draft.objective);
-    assert.deepEqual(unbounded.schedule, { ...candidate.schedule, maxRuns: DEFAULT_MAX_RUNS }, 'a cadence without a stop condition gets the default run cap');
-    // The page bounds a cadence before the click and sends that: a cap that came with the request is never replaced by the default.
-    const weekly = { ...candidate, schedule: { cron: '0 18 * * 4', prompt: '只读整理周报草稿。', maxRuns: 8, endAt: null } };
-    assert.deepEqual((await draft.draft(weekly)).schedule, weekly.schedule, 'the cap the card showed comes back as sent');
-    const until = await draft.draft({ ...candidate, schedule: { ...candidate.schedule, maxRuns: null, endAt: '2027-01-01T18:00:00+08:00' } });
-    assert.deepEqual(until.schedule, { ...candidate.schedule, endAt: '2027-01-01T10:00:00.000Z' }, 'an end time is kept and normalized');
+    const starterResult = await draft.draft(starter);
+    assert.deepEqual(starterResult, { ...starter.draft, generatedBy: 'rules' });
+    const candidateResult = await draft.draft(candidate);
+    assert.equal(candidateResult.generatedBy, 'rules');
+    assert.equal(candidateResult.title, candidate.draft.title); assert.equal(candidateResult.objective, candidate.draft.objective);
     assert.equal(f.store.hubSetting('loopDiscovery', null), null, 'nothing is written to the settings');
     for (const malformed of [null, [], 'codex']) {
       f.store.saveHubSetting('loopDiscovery', malformed);
@@ -86,7 +76,7 @@ test('goal draft: without a configured agent the static draft comes back as sent
   } finally { await f.close(); }
 });
 
-test('goal draft: the configured agent makes the texts concrete with the evidence and the workspace, and may correct the cadence', async () => {
+test('goal draft: the configured agent makes the texts concrete with the evidence and the workspace', async () => {
   const f = fixture();
   writeFileSync(join(f.cwd, 'README.md'), `# demo-project\n\nWorkbench UI for LoopX.\n${'detail line\n'.repeat(80)}`);
   f.store.saveHubSetting('loopDiscovery', { agent: 'writer', model: 'model-small' });
@@ -94,7 +84,7 @@ test('goal draft: the configured agent makes the texts concrete with the evidenc
   try {
     const result = await draft.draft({ ...candidate, cwd: f.cwd });
     assert.deepEqual(result, { title: candidate.draft.title, objective: '针对 demo-project，持续核对近期发布后的错误与反馈。', completion: '每轮列出样本数、异常与原链接。', boundary: '只读；不改代码、不发布。',
-      schedule: { cron: '0 10 * * *', prompt: '只读检查 demo-project 上线后的指标。', maxRuns: 7, endAt: null }, generatedBy: 'model' });
+      generatedBy: 'model' });
     assert.equal(f.asks.length, 1);
     assert.equal(f.asks[0].agent, 'writer'); assert.equal(f.asks[0].model, 'model-small'); assert.ok(f.asks[0].signal, 'the question can be cancelled');
     const prompt = f.asks[0].prompt;
@@ -103,11 +93,8 @@ test('goal draft: the configured agent makes the texts concrete with the evidenc
     assert.match(prompt, /Workbench UI for LoopX\./, 'the README head is the workspace context');
     assert.ok(!prompt.includes('detail line\ndetail line\ndetail line\ndetail line\ndetail line\ndetail line\ndetail line\ndetail line'), 'only the head of a long README is read');
     assert.match(prompt, /持续跟进demo-project · 上线效果追踪/, 'the static draft is the baseline');
-    assert.match(prompt, /"maxRuns":null/, 'the cadence as sent is the baseline');
-    assert.deepEqual(Object.keys(result).sort(), ['boundary', 'completion', 'generatedBy', 'objective', 'schedule', 'title'], 'no evidence or source comes back');
-    // A confirmed cadence comes back as sent, and an end time replaces a run cap.
-    const confirmed = await f.drafts({ ask: f.onAsk(modelReply({ schedule: { cron: '0 10 * * 1-5', prompt: '检查反馈。', maxRuns: null, endAt: '2027-03-01T00:00:00Z' } }), f.asks) }).draft(starter);
-    assert.deepEqual(confirmed.schedule, { cron: '0 10 * * 1-5', prompt: '检查反馈。', maxRuns: null, endAt: '2027-03-01T00:00:00.000Z' });
+    assert.doesNotMatch(prompt, /cron|maxRuns|schedule/);
+    assert.deepEqual(Object.keys(result).sort(), ['boundary', 'completion', 'generatedBy', 'objective', 'title'], 'no evidence or source comes back');
     const template = await f.drafts({ ask: f.onAsk(modelReply(), f.asks) }).draft(starter);
     assert.match(f.asks.at(-1)!.prompt, /"template":"feedback"/);
     assert.equal(template.generatedBy, 'model');
@@ -125,29 +112,16 @@ test('goal draft: a model that fails, times out or overreaches hands back the st
       const result = await f.drafts({ ask: f.onAsk(reply, asks), modelTimeoutMs: timeoutMs }).draft(candidate);
       assert.equal(result.generatedBy, 'rules', reply.slice(0, 40));
       assert.equal(result.objective, candidate.draft.objective);
-      assert.deepEqual(result.schedule, { ...candidate.schedule, maxRuns: DEFAULT_MAX_RUNS });
     }
     const slow = await f.drafts({ ask: () => new Promise(() => {}), modelTimeoutMs: 20 }).draft(candidate);
     assert.equal(slow.generatedBy, 'rules', 'a model that never answers is abandoned');
-    // Usable texts with an unusable cadence keep the texts and the cadence as sent.
-    for (const schedule of [{ cron: '* * * * *', prompt: '每分钟', maxRuns: 5 }, { cron: '*/5 * * * *', prompt: '每五分钟', maxRuns: 5 }, { cron: '0 10 * * *', prompt: 'ok', maxRuns: 1000 },
-      { cron: '0 10 * * *', prompt: '', maxRuns: 5 }, { cron: 'nope', prompt: 'x', maxRuns: 5 }, { cron: '0 10 * * *', prompt: 'ok', maxRuns: 5, endAt: 'soon' }, { cron: '0 10 * * *', prompt: 'ok', maxRuns: 5, endAt: '2027-02-30T00:00:00Z' }]) {
-      const result = await f.drafts({ ask: f.onAsk(modelReply({ schedule }), asks) }).draft(candidate);
-      assert.equal(result.generatedBy, 'model', JSON.stringify(schedule));
-      assert.equal(result.objective, '针对 demo-project，持续核对近期发布后的错误与反馈。');
-      assert.deepEqual(result.schedule, { ...candidate.schedule, maxRuns: DEFAULT_MAX_RUNS }, JSON.stringify(schedule));
-    }
-    // A usable cadence without a stop condition is kept and given the stop condition that was sent (the daemon's default only when none was).
-    for (const input of [candidate, starter]) {
-      const capped = await f.drafts({ ask: f.onAsk(modelReply({ schedule: { cron: '0 10 * * *', prompt: 'ok', maxRuns: null, endAt: null } }), asks) }).draft(input);
-      assert.deepEqual(capped.schedule, { cron: '0 10 * * *', prompt: 'ok', maxRuns: DEFAULT_MAX_RUNS, endAt: null }, 'an unbounded proposal gets the default cap');
-    }
-    // The cap the card showed is the cap that is enabled: a weekly candidate arrives with 8, and a proposal without a stop keeps 8.
-    const weekly = { ...candidate, schedule: { cron: '0 18 * * 4', prompt: '只读整理周报草稿。', maxRuns: 8, endAt: null } };
-    const inherited = await f.drafts({ ask: f.onAsk(modelReply({ schedule: { cron: '0 18 * * 4', prompt: '只读整理周报。', maxRuns: null, endAt: null } }), asks) }).draft(weekly);
-    assert.equal(inherited.generatedBy, 'model');
-    assert.deepEqual(inherited.schedule, { cron: '0 18 * * 4', prompt: '只读整理周报。', maxRuns: 8, endAt: null }, 'an unbounded proposal inherits the cap that was sent, not the default');
-    assert.equal(asks.length, 15, 'every path asked exactly once');
+    const legacy = await f.drafts({ ask: f.onAsk(modelReply(), asks) }).draft({
+      ...candidate, schedule: { cron: '* * * * *', prompt: 'must not be forwarded' },
+    });
+    assert.equal(legacy.generatedBy, 'model');
+    assert.ok(!('schedule' in legacy));
+    assert.doesNotMatch(asks.at(-1)!.prompt, /must not be forwarded/);
+    assert.equal(asks.length, 6, 'each of the five invalid drafts and the legacy request asked once');
   } finally { await f.close(); }
 });
 

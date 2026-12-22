@@ -19,6 +19,9 @@ test("MetricNode.measure_argv enforces Asymmetric Autonomous Evolution Law (init
   const base = bootstrapAcceptanceTree({
     goal_id: "measure-guard",
     objective: "Minimize retrieval latency < 15ms",
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   const mid = base.metrics[0]!.id;
   assert.equal(base.metrics[0]!.measure_argv, undefined);
@@ -75,6 +78,17 @@ test("No-Harm Gate projectAcceptanceTreeTurnGuidance stays silent during healthy
   const tree0 = bootstrapAcceptanceTree({
     goal_id: "no-harm-guidance",
     objective: "Optimize query latency <= 20ms",
+    gates: [
+      { id: "gate.correctness_invariants", title: "Functional invariants pass" },
+      {
+        id: "gate.target_threshold",
+        title: "Latency <= 20ms",
+        threshold: { operator: "<=", value: 20, unit: "ms" },
+      },
+    ],
+    metrics: [
+      { id: "metric.latency", metric: "latency_ms", unit: "ms", higher_is_better: false },
+    ],
   });
   // Cold-start: silent
   assert.equal(projectAcceptanceTreeTurnGuidance(tree0), null);

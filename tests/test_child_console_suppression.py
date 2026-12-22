@@ -40,7 +40,7 @@ from loopx.control_plane.state_recovery_io import _audit_owners as audit_owners
 from loopx.control_plane.status import goal_source as goal_source_module
 from loopx.control_plane.todos import completion_validation as completion_module
 from loopx.control_plane.turn_driver import codex_execution_preparation as preparation_module
-from loopx.control_plane.turn_driver import codex_stdio as codex_stdio_module
+from loopx.extensions import codex_stdio as codex_stdio_module
 from loopx.control_plane.turn_driver import command_validation as command_validation_module
 from loopx.control_plane.turn_driver import host_process_transport as host_transport_module
 import loopx.extensions.process_runtime as process_runtime_module
@@ -402,7 +402,7 @@ def test_workspace_guard_git_probes_pass_no_console_creationflags(
     if probe == "output":
         assert workspace_guard_module._git_command_output(tmp_path, "rev-parse", "HEAD") is None
     else:
-        assert workspace_guard_module._git_origin_is_absent(tmp_path) is True
+        assert workspace_guard_module._git_origin(tmp_path) == (None, True)
     assert captured.kwargs is not None
     assert captured.kwargs["creationflags"] == no_console_creationflags()
 

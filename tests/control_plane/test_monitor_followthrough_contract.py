@@ -750,3 +750,87 @@ def test_todo_help_distinguishes_assignment_from_lifecycle_actor() -> None:
     assert "assignment target" in claimed_by.help
     assert "not the lifecycle actor" in claimed_by.help
     assert "attribute the lifecycle actor" in agent_id.help
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_overdue_lower_priority_poll_returns_to_original_work(tmp_path, provider):
+    from test_replan_context_evidence import _settled_pair
+    from test_replan_context_order import _append_runs
+
+    registry, runtime, _ = _write_fixture(tmp_path, provider=provider)
+    work = add_goal_todo(
+        registry_path=registry, goal_id=GOAL_ID, role="agent", claimed_by=AGENT_ID,
+        text="[P1] Validate the original result.", task_class="advancement_task",
+    )
+    monitor = add_goal_todo(
+        registry_path=registry, goal_id=GOAL_ID, role="agent", claimed_by=AGENT_ID,
+        text="[P2] Inspect the dependency.", task_class="continuous_monitor",
+        monitor_metadata={"target_key": "public:release", "cadence": "1h",
+                          "next_due_at": "2000-01-01T00:00:00Z", "expires_at": "2099-01-01T00:00:00Z"},
+    )
+    index = runtime / "goals" / GOAL_ID / "runs/index.jsonl"
+    index.parent.mkdir(parents=True, exist_ok=True)
+    row, _ = _settled_pair(goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=work["todo_id"])
+    _append_runs(index, dict(row, delivery_outcome="outcome_progress"))
+    args, guard = _check_monitor_turn("2026-08-21T10:48:02.405Z", registry, runtime)
+    assert guard["selected_todo"]["todo_id"] == monitor["todo_id"]
+    assert "overdue_monitor_turn" in guard["work_lane_contract"]["reason_codes"]
+    poll = run_json_cli(
+        "quota", "monitor-poll", *args[2:], "--todo-id", monitor["todo_id"],
+        "--target-key", "public:release", "--result-hash", "unchanged", "--execute",
+        registry_path=registry, runtime_root=runtime,
+    )
+    assert poll["turn_continuation"]["current_turn_settled"] is True
+    replay = run_json_cli(*args, registry_path=registry, runtime_root=runtime)
+    assert replay["effective_action"] == "heartbeat_settled_skip"
+    _, following = _check_monitor_turn("2026-08-21T10:50:02.405Z", registry, runtime)
+    assert following["selected_todo"]["todo_id"] == work["todo_id"]
+    kinds = [json.loads(line)["classification"] for line in index.read_text().splitlines()]
+    assert kinds.count("quota_monitor_poll") == 1 and "quota_slot_spent" not in kinds
+
+
+def test_age_only_changes_an_unbound_repeat_offer_and_peer_watch_is_diagnostic():
+    from loopx.control_plane.testing.quota_fixtures import quota_status_payload
+
+    peer = "codex-main-control"
+    common = dict(role="agent", status="open", claimed_by=AGENT_ID)
+    work = dict(common, index=1, text="[P1] Verify result.", priority="P1",
+                task_class="advancement_task", todo_id="todo_verify")
+    poll = dict(common, index=2, text="[P2] Poll source.", priority="P2", task_class="continuous_monitor",
+                todo_id="todo_poll", action_kind="monitor", schedule=None, next_due_at="2000-01-01T00:00:00Z")
+    watch = dict(poll, index=3, todo_id="todo_watch", watch_only=True, claimed_by=peer)
+    delivery = dict(agent_id=AGENT_ID, classification="validated_progress", todo_id="todo_verify",
+                    delivery_outcome="outcome_progress", generated_at="2026-01-01T00:00:00Z")
+
+    def decide(history, *, advance=work, monitor=poll, other=watch, **options):
+        status = quota_status_payload(
+            goal_id=GOAL_ID, status="active", recommended_action="Verify result.",
+            agent_todo_items=[advance, monitor, other], latest_runs=history,
+            coordination={"registered_agents": [AGENT_ID, peer]},
+        )
+        return build_quota_should_run(status, goal_id=GOAL_ID, agent_id=AGENT_ID, **options)
+
+    initial = decide([])
+    assert initial["selected_todo"]["todo_id"] == "todo_verify"
+    assert initial["agent_todo_summary"]["monitor_due_count"] == 1
+    alert = initial["agent_todo_summary"]["stale_peer_watches"]
+    assert alert["count"] == 1 and alert["items"][0]["todo_id"] == "todo_watch"
+    assert decide([delivery])["selected_todo"]["todo_id"] == "todo_poll"
+    checked = {"agent_id": AGENT_ID, "classification": "quota_monitor_poll",
+               "generated_at": "2026-01-01T01:00:00Z", "monitor_event": {"todo_id": "todo_poll"}}
+    for guard in (
+        decide([dict(delivery, agent_id=peer)]),
+        decide([dict(delivery, generated_at="1999-12-31T23:59:59Z")]),
+        decide([delivery, checked]),
+        decide([delivery], requested_action_todo_id="todo_verify"),
+        decide([delivery], advance=dict(work, priority="P0", text="[P0] Verify result.")),
+        decide([delivery], monitor=dict(poll, watch_only=True)),
+        decide([delivery], monitor=dict(poll, required_capabilities=["network"]), available_capabilities=[]),
+        decide([delivery], monitor=dict(poll, expires_at="2001-01-01T00:00:00Z")),
+        decide([delivery], monitor=dict(poll, last_checked_at="2026-01-01T00:00:00Z")),
+        decide([delivery], monitor=dict(poll, action_kind="private_material")),
+    ):
+        assert guard["selected_todo"]["todo_id"] == "todo_verify"
+    for other in (dict(watch, last_checked_at="2026-01-01T00:00:00Z"),
+                  dict(watch, next_due_at="2099-01-01T00:00:00Z")):
+        assert "stale_peer_watches" not in decide([], other=other)["agent_todo_summary"]

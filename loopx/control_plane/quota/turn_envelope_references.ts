@@ -19,10 +19,10 @@ import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  capturedHostReader, capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+  capturedHostReader, capturedOutcomeSelection, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
 } from "./turn_envelope_scoping.ts";
 import {
-  CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalValue,
+  CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalJsonString,
   cliVisionAuditView,
   compactFields, completeSourceHash, decisionSourceHash, integer, isNonEmptyFilePath,
   object, pickNonNull, pickOwn, scalarString, shellQuote, text, textList,
@@ -83,7 +83,7 @@ export function referenceReplanAuthoring(payload: JsonObject,
   const authoring = object(contract.vision_authoring);
   const steps = object(object(object(payload.interaction_contract).cli_channel).settlement_plan).ordered_steps;
   if (!Object.keys(authoring).length || !Array.isArray(steps)) return payload;
-  const encoded = JSON.stringify(canonicalValue(authoring));
+  const encoded = canonicalJsonString(authoring);
   const source = identity(authoring, ["replan_action_packet", "writeback_contract", "vision_authoring"]);
   const index = steps.findIndex((value, index) => {
     const step = object(value);
@@ -307,7 +307,7 @@ export function referenceGoalAcceptance(payload: JsonObject,
     const encoded = identity(value, [...parentPath, field]);
     const owner = owners.get(encoded);
     if (!owner) owners.set(encoded, path);
-    else if (Buffer.byteLength(JSON.stringify(canonicalValue(value)), "utf8") > Buffer.byteLength(owner, "utf8") + 8) {
+    else if (Buffer.byteLength(canonicalJsonString(value), "utf8") > Buffer.byteLength(owner, "utf8") + 8) {
       const target = writableParent(parentPath);
       delete target[field];
       target[`${field}_ref`] = owner;
@@ -328,7 +328,7 @@ export function referenceGoalAcceptance(payload: JsonObject,
     const encoded = identity(requirements, [...parentPath, field, "outcome_requirements"]);
     const owner = reqOwners.get(encoded);
     if (!owner) reqOwners.set(encoded, reqPath);
-    else if (Buffer.byteLength(JSON.stringify(canonicalValue(requirements)), "utf8")
+    else if (Buffer.byteLength(canonicalJsonString(requirements), "utf8")
         > Buffer.byteLength(owner, "utf8") + 24) {
       const target = writableParent([...parentPath, field]);
       delete target.outcome_requirements;
@@ -448,7 +448,7 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   const owner = owners[0]!;
   const content = object(owner.content), contract = object(content.goal_acceptance_contract);
   const requirements = object(contract.outcome_requirements);
-  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements, agentGapReview);
+  const scope = capturedOutcomeSelection(payload, owner, agentGapReview)?.expanded;
   const limitations = object(content.outcome_context).limitations;
   const ownerOutcomes = requirements.outcomes;
   if (!scope?.size || !Array.isArray(limitations) || limitations.length !== 0 ||
@@ -494,7 +494,7 @@ function capturedOutcomeIndex(outcomes: ReadonlyMap<string, JsonObject>, precisi
         ...(Object.hasOwn(requirement, "agent_review") ? {agent_review: review === null
           ? requirement.agent_review : pickOwn(review, ["conclusion", "basis_current", "independently_verified"])} : {}),
       };
-      const key = JSON.stringify(canonicalValue(state));
+      const key = canonicalJsonString(state);
       const group = states.get(key);
       if (group) (group.requirement_ids as unknown[]).push(requirement.id);
       else states.set(key, {requirement_ids: [requirement.id], ...state});
@@ -605,7 +605,7 @@ export function requireVisionAuditReferences(payload: JsonObject): void {
       const expected = audit.projection_view === "cli_channel" && path[1] === "cli_channel" && cliVisionAuditView(owner)
         ? CLI_VISION_AUDIT_REFERENCE : visionAuditReference(owner);
       if (!Object.keys(owner).length ||
-          JSON.stringify(canonicalValue(audit)) !== JSON.stringify(canonicalValue(expected))) {
+          canonicalJsonString(audit) !== canonicalJsonString(expected)) {
         throw new EffectRuntimeRequestError("Vision audit reference must match its complete inline root owner without conflicting facts");
       }
     }
@@ -618,7 +618,7 @@ export function referenceVisionContinuation(payload: JsonObject,
   requireVisionAuditReferences(payload);
   const owner = object(payload.vision_continuation_audit);
   if (!Object.keys(owner).length) return payload;
-  const encoded = JSON.stringify(canonicalValue(owner)), reference = visionAuditReference(owner);
+  const encoded = canonicalJsonString(owner), reference = visionAuditReference(owner);
   const smallerThanRoot = Buffer.byteLength(JSON.stringify(reference)) < Buffer.byteLength(encoded);
   const cliView = shareCliView ? cliVisionAuditView(owner) : undefined;
   // A short audit is cheaper inline.
@@ -1320,11 +1320,25 @@ function projectReplanView(
   return retain(review, packet, ["planning_guidance"]);
 }
 
-/** Review carries decision_value_review and writeback carries the authoring
- * fields. Keep planning guidance, followthrough and Explore data inline. */
+// Both the Quota entry and managed Turn keep the admission, triggers and
+// stops. The bound review owns the planning facts, including acceptance.
+function stagedObligation(obligation: JsonObject, review: unknown): JsonObject {
+  const {replan_context: _context, ...entry} = obligation;
+  return {...entry, context_read: review};
+}
+
+function needsInlineReplan(source: JsonObject): boolean {
+  const question = scopedReplanMetaGoalMeasurements(source);
+  return Boolean(scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult);
+}
+
+/** Bind both stages before moving any data out of a host request. */
 export function stagedHostReplanIndex(
   decision: JsonObject, view: JsonObject, request: JsonObject, precision?: ReplanReadPrecision,
-): ((parent: JsonObject, field: string, source: JsonObject) => JsonObject) | null {
+): {
+  index: (parent: JsonObject, field: string, source: JsonObject) => JsonObject;
+  staged?: JsonObject;
+} | null {
   if (decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED) return null;
   const header = object(request.complete_host_request);
   const reader = capturedHostReader(header, request.model_context_reader_argv);
@@ -1353,8 +1367,10 @@ export function stagedHostReplanIndex(
   const sources = object(object(object(view.interaction_contract).agent_channel).work_context).sources;
   if (bound(object(context.core_goal), "acceptance_contract") ||
       (Array.isArray(sources) && sources.some(row => row?.source === "goal_acceptance"
-        && bound(object(row.content), "goal_acceptance_contract")))) return parent => parent;
-  return replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
+        && bound(object(row.content), "goal_acceptance_contract")))) return {index: parent => parent};
+  const index = replanGoalContext(decision, reads, undefined, precision).indexInlineAcceptance;
+  if (needsInlineReplan(decision) || Object.hasOwn(obligation, "context_read")) return {index};
+  return {index, staged: stagedObligation(obligation, reads.review)};
 }
 
 export function replanActionPacket(payload: JsonObject, reads = replanReadCommands(payload)): JsonObject | null {
@@ -1431,8 +1447,7 @@ export function requiredReads(interaction: JsonObject, payload: JsonObject): Jso
 export function replanCliView(payload: JsonObject, identity: ReplanValueIdentity = canonicalHash,
     reads = replanReadCommands(payload), precision?: ReplanReadPrecision): JsonObject {
   if (!reads) return payload;
-  const obligation = {...object(payload.autonomous_replan_obligation)};
-  delete obligation.replan_context;
+  const obligation = stagedObligation(object(payload.autonomous_replan_obligation), reads.review);
   const interaction = object(payload.interaction_contract), agent = object(interaction.agent_channel);
   const cli = object(interaction.cli_channel);
   // Defer only authoring/settlement format, not admission or stop facts.
@@ -1494,7 +1509,7 @@ export function replanCliView(payload: JsonObject, identity: ReplanValueIdentity
     ...(indexedSummary !== summary ? {agent_todo_summary: indexedSummary} : {}),
     interaction_contract: {...interaction, cli_channel: deferredReplanWriteback(cli), agent_channel: {...agent,
       work_context: workContextView}},
-    autonomous_replan_obligation: {...obligation, context_read: reads.review},
+    autonomous_replan_obligation: obligation,
     replan_action_packet: replanActionPacket(payload, reads)};
 }
 
@@ -1511,8 +1526,7 @@ export function nativeReplanPresentation(request: JsonObject): JsonObject | unde
           Object.hasOwn(source, "contract_binding"))) return undefined;
   }
   // Preserve a bound reversal in the opening, before candidate choice.
-  const question = scopedReplanMetaGoalMeasurements(source);
-  if (scopedReplanYardstickComparison(source) || question?.hasCue || question?.hasResult) return undefined;
+  if (needsInlineReplan(source)) return undefined;
   const packet = object(source.replan_action_packet);
   const review = object(object(source.autonomous_replan_obligation).replan_context);
   // Existing staged files are presentation inputs. Do not derive a new source

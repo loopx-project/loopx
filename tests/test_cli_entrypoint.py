@@ -1182,7 +1182,7 @@ assert (chat.host, chat.port) == ("127.0.0.1", 8767)
 assert (dashboard.host, dashboard.port) == (chat.host, chat.port)
 assert release.canary_command == "release-qualification"
 assert release.manifest_json.name == "receipt.json"
-assert "loopx.chat_server" not in sys.modules
+assert "loopx.chat.server" not in sys.modules
 assert "loopx.control_plane.testing.release_commit_qualification" not in sys.modules
 """
     )
@@ -1252,7 +1252,7 @@ def test_selected_routes_defer_heavy_subsystems(tmp_path: Path) -> None:
         ],
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_server",
+            "loopx.chat.server",
             "loopx.dashboard_launcher",
             "loopx.cli_commands.benchmark_dispatch",
             "loopx.capabilities.issue_fix.workflow_plan",
@@ -1361,9 +1361,9 @@ def test_heartbeat_chain_routes_leave_unselected_capabilities_unloaded(
         cases,
         forbidden_modules=(
             "loopx.cli",
-            "loopx.chat_manager",
-            "loopx.chat_agent",
-            "loopx.chat_store",
+            "loopx.chat.manager",
+            "loopx.chat.agent",
+            "loopx.chat.store",
             "loopx.capabilities.issue_fix.pr_wait_reconcile",
             "loopx.capabilities.explore.result_log",
             "loopx.capabilities.progress_review.receipt",
@@ -1873,6 +1873,11 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
     assert ("loopx preset list" in paths) is ready
 
     for argv, detail in [
+        (["--bad-global", "performance-diagnosis", "inspect", "--profile-json", "missing"], "--bad-global"),
+        (["--format=json", "--bad-global", "version"], "--bad-global"),
+        (["-", "version"], "invalid choice"),
+        (["-1", "version"], "invalid choice"),
+        (["--format", "yaml", "--bad-global", "version"], "invalid choice"),
         (["--registry"], "expected one argument"),
         (["performance-diagnosis", "unknown"], "invalid choice"),
         (["performance-diagnosis", "inspect"], "--profile-json"),
@@ -1883,6 +1888,7 @@ def test_split_cli_uses_the_same_gate_for_discovery_and_dispatch(
         assert invalid.value.code == 2
         error = capsys.readouterr().err
         assert detail in error and "unavailable in the standalone core" not in error
+        assert "choose from )" not in error
         if argv == ["--registry"]:
             assert "{}" not in error
             assert "COMMAND" in error.upper()

@@ -31,8 +31,8 @@ from loopx.capabilities.manager_context.roundtrip import (
     report,
     reply_status,
 )
-from loopx.chat_action_store import ChatActionStore
-from loopx.chat_store import ChatSessionStore
+from loopx.control_plane.collaboration.action_store import ChatActionStore
+from loopx.chat.store import ChatSessionStore
 from loopx.control_plane.collaboration import conversation_scope
 
 
@@ -84,7 +84,7 @@ def private_snapshot(frozen_private_reply, tmp_path):
     from types import SimpleNamespace
     from urllib.parse import urlencode
 
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     store, session, *_ = frozen_private_reply
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)
@@ -1432,7 +1432,7 @@ def test_return_commit_refreshes_session_hint_without_rewriting_original_message
             view = project_chat_return_deliveries(root, sid, queued["messages"], source_store=store)
             assert view[-1]["return_delivery"]["status"] == "queued"
             stamp = (datetime.now(timezone.utc) + timedelta(minutes=idx + 1)).isoformat().replace("+00:00", "Z")
-            monkeypatch.setattr("loopx.chat_store.utc_now", lambda stamp=stamp: stamp)
+            monkeypatch.setattr("loopx.chat.store.utc_now", lambda stamp=stamp: stamp)
             return {"ok": outcome == "delivered", "reply_verified": outcome == "delivered",
                     "external_write_performed": outcome == "explicit_unverified"}
 
@@ -1989,7 +1989,7 @@ def test_existing_return_files_project_without_resending_or_rewriting(returned_f
 def returned_file_http(returned_file_history):
     import http.client
     from types import SimpleNamespace
-    from loopx.chat_server import ChatHTTPServer, ChatRequestHandler
+    from loopx.chat.server import ChatHTTPServer, ChatRequestHandler
 
     root, registry, store, session, *_ = returned_file_history
     server = ChatHTTPServer(("127.0.0.1", 0), ChatRequestHandler)

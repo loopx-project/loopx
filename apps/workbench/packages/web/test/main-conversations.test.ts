@@ -47,7 +47,7 @@ test('Goal picker offers the localized permission boundary and only enables supp
     id, available: id !== 'full_access', sandboxed: id === 'workspace_auto', isDefault: id === 'workspace_auto',
   })) };
   try {
-    for (const [locale, fullLabel] of [['zh', '完全访问（无沙盒）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
+    for (const [locale, fullLabel] of [['zh', '完全访问（无沙箱）'], ['en', 'Full access (no sandbox)'], ['ja', '完全アクセス（サンドボックスなし）']] as const) {
       setLocale(locale);
       assert.equal(defaultGoalPermission(capability), 'workspace_auto');
       assert.equal(permissionCopy('full_access', capability).label, fullLabel);
@@ -1151,8 +1151,9 @@ test('dispatch dock separates host calls from Core, discloses gaps, and opens on
   assert.ok(rows().every(row => row.findAll(node => node.props.className === 'wb-dock-item-main').length === 1));
   const row = (state: string) => rows().find(item => item.props['data-dispatch-state'] === state)!;
   assert.equal(row('read').findAllByProps({ className: 'sidebar-ws-dot is-running is-live' }).length, 0);
+  // A host call without conversationId still has a resolved parent-thread destination.
   assert.equal(rows().find(item => item.props['data-dispatch-source'] === 'host_subagent' &&
-    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 0);
+    item.props['data-dispatch-state'] === 'running')!.findAllByType('button').length, 1);
   assert.doesNotMatch(JSON.stringify(view.toJSON()), /\/home\//);
   row('dispatched').findByType('button').props.onClick();
   click('wb-pill-in-progress');
@@ -1360,4 +1361,40 @@ test('Core managed sessions join the In Progress and Completed dock pills and op
   assert.equal(failedRow.findByProps({ className: 'wb-dispatch-state is-error' }).children[0], t('mainConv.dock.status.failed'));
   assert.equal(failedRow.findByProps({ className: 'wb-managed-chip is-error' }).children.join(''), '∞');
   dock.unmount();
+});
+
+test('new local Loop permissions require owner scope, explicit executor coverage and an available mode', async ctx => {
+  const { defaultGoalPermission, fetchGoalCapabilities } = await import('../src/loopx/launch.js');
+  const agents = ['codex', 'claude', 'agy', 'pi'].map(agent => ({ agent, available: true,
+    managedLaunch: agent === 'codex' ? { fullAccess: true, maxLength: 12, detailOverhead: 1 } : undefined,
+    permissions: [{ id: 'workspace_auto', available: true, isDefault: true }, { id: 'full_access', available: agent !== 'pi' }] }));
+  let localOwner = true;
+  let scope: unknown;
+  let confirmed = true;
+  let reads = 0;
+  ctx.mock.method(globalThis, 'fetch', async (url: string) => {
+    if (url.endsWith('/capabilities')) return Response.json({ agents, localOwner });
+    reads++;
+    return Response.json({ revision: 'v1', machine_configuration: { namespaces: { managed_loop: {
+      schema_version: 'managed_loop_defaults_v1', permission_mode: 'unrestricted_explicit',
+      confirm_unrestricted: confirmed, all_supported_executors: scope,
+    } } } });
+  });
+  const choices = async () => (await fetchGoalCapabilities('test')).map(cap => defaultGoalPermission(cap));
+  const fallback = agents.map(() => 'workspace_auto');
+  const [legacy] = await fetchGoalCapabilities('test');
+  assert.equal(defaultGoalPermission(legacy), 'workspace_auto');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'start', hasMedia: false }), 'full_access');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'start', hasMedia: true }), 'workspace_auto');
+  assert.equal(defaultGoalPermission(legacy, { objective: 'too long for auto-continue', hasMedia: false }), 'workspace_auto');
+  scope = 'true';
+  assert.deepEqual(await choices(), fallback);
+  scope = true;
+  assert.deepEqual(await choices(), ['full_access', 'full_access', 'full_access', 'workspace_auto']);
+  confirmed = false;
+  assert.deepEqual(await choices(), fallback);
+  localOwner = false;
+  confirmed = true;
+  assert.deepEqual(await choices(), fallback);
+  assert.equal(reads, 4);
 });

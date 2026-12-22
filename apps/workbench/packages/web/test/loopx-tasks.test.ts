@@ -5,21 +5,26 @@ import {
   applyTodoMutation,
   buildFallbackWorkMap,
   buildTodoMutationPayload,
+  classifyTodoDispatchError,
   classifyTodoScopeError,
   DEFAULT_BROWSE,
   defaultTodoActorAgent,
+  dispatchGoalTodoOneClick,
   dryRunGoalTodo,
   fetchCompletedGoalTodos,
   fetchGoalTodoDetail,
+  fetchGoalTaskSessions,
   isUserGateTask,
   knownAgents,
   laneTasks,
   owners,
   parseDeliveryWorkMap,
   parseGoalTasks,
+  parseGoalTodoDetail,
   previewTodoMutation,
   TodoApiError,
 } from '../src/loopx/tasks.js';
+import { setLoopxHostId } from '../src/loopx/host-url.js';
 
 const todo = (id: string, over: Record<string, unknown> = {}) => ({ todo_id: id, text: `[P2] task ${id}`, title: `task ${id}`, status: 'open', done: false, priority: 'P2', claimed_by: 'codex', task_class: 'advancement_task', archive_state: 'active', updated_at: '2026-11-16T01:00:00Z', ...over });
 const payload = (agent: unknown[], user: unknown[], counts: { agent?: Record<string, number>; user?: Record<string, number> } = {}) => ({
@@ -317,4 +322,143 @@ test('parseGoalTasks prefers Goal coordination.registered_agents and honors agen
   assert.equal(classifyTodoScopeError("Todo is already claimed by another agent"), 'owner_mismatch');
   assert.equal(classifyTodoScopeError("Todo update requires an active execution lease for this hard_lease Goal"), 'lease_required');
   assert.equal(classifyTodoScopeError('network timeout'), null);
+});
+
+
+const dispatchProposal = (id: string, over: Record<string, unknown> = {}) => ({
+  proposal_id: id,
+  action_kind: 'todo.create',
+  summary: 'Dispatch task',
+  status: 'previewed',
+  context: { kind: 'goal', goal_id: 'g' },
+  normalized_parameters: { goal_id: 'g', text: 'Ship independent task', agent_id: 'worker-a', start_execution: true },
+  ...over,
+});
+
+test('start_execution dispatch uses typed preview/apply and parses exact task session receipts', async () => {
+  const saved = globalThis.fetch;
+  const calls: { url: string; body: any }[] = [];
+  setLoopxHostId('host-a');
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) : null;
+    calls.push({ url, body });
+    if (url.endsWith('/api/actions/preview')) {
+      return Response.json({ proposal: dispatchProposal('p-start') }, { status: 201 });
+    }
+    if (url.endsWith('/api/actions/p-start/apply')) {
+      return Response.json({
+        proposal: dispatchProposal('p-start', {
+          status: 'applied',
+          receipt: {
+            outcome: 'task_execution_started',
+            resource_ids: { goal_id: 'g', todo_id: 'todo-1', session_id: 'session-1', turn_id: 'turn-1' },
+          },
+        }),
+        turn: { turn_id: 'turn-1', status: 'queued' },
+      }, { status: 202 });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  try {
+    const result = await dispatchGoalTodoOneClick('tok', {
+      goalId: 'g', text: 'Ship independent task', agentId: 'worker-a', priority: 'P1',
+    }, { isCurrentGoal: () => true });
+    assert.equal(result.receipt?.todoId, 'todo-1');
+    assert.equal(result.receipt?.sessionId, 'session-1');
+    assert.equal(result.receipt?.turnId, 'turn-1');
+    assert.equal(result.receipt?.turnStatus, 'queued');
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].body.normalized_parameters.start_execution, true);
+    assert.equal(calls[0].body.normalized_parameters.agent_id, 'worker-a');
+    assert.equal(calls[0].body.normalized_parameters.priority, 'P1');
+    assert.equal('role' in calls[0].body.normalized_parameters, false);
+    assert.match(calls[0].url, /\/api\/hosts\/host-a\/proxy\/loopx\/api\/actions\/preview$/);
+    assert.match(calls[1].url, /\/api\/hosts\/host-a\/proxy\/loopx\/api\/actions\/p-start\/apply$/);
+  } finally {
+    globalThis.fetch = saved;
+    setLoopxHostId(null);
+  }
+});
+
+test('dispatch fails closed on host or Goal change between preview and apply', async () => {
+  const saved = globalThis.fetch;
+  let applies = 0;
+  let switchHostDuringPreview = false;
+  let currentGoal = 'g';
+  setLoopxHostId('host-a');
+  globalThis.fetch = async (input, init) => {
+    const url = String(input);
+    if (url.endsWith('/api/actions/preview')) {
+      if (switchHostDuringPreview) setLoopxHostId('host-b');
+      else currentGoal = 'other';
+      return Response.json({ proposal: dispatchProposal('p-switch') }, { status: 201 });
+    }
+    if (url.endsWith('/api/actions/p-switch/apply')) {
+      applies++;
+      return Response.json({ proposal: dispatchProposal('p-switch', { status: 'applied' }) });
+    }
+    throw new Error(`Unexpected request: ${url}`);
+  };
+  try {
+    switchHostDuringPreview = true;
+    await assert.rejects(
+      dispatchGoalTodoOneClick('tok', { goalId: 'g', text: 'Ship', agentId: 'worker-a' }, { isCurrentGoal: () => true }),
+      (error: unknown) => error instanceof TodoApiError && error.code === 'host_changed',
+    );
+    assert.equal(applies, 0, 'a host switch after preview must prevent apply');
+
+    setLoopxHostId('host-a');
+    switchHostDuringPreview = false;
+    await assert.rejects(
+      dispatchGoalTodoOneClick('tok', { goalId: 'g', text: 'Ship', agentId: 'worker-a' }, { isCurrentGoal: () => currentGoal === 'g' }),
+      (error: unknown) => error instanceof TodoApiError && error.code === 'goal_changed',
+    );
+    assert.equal(applies, 0, 'a Goal switch after preview must prevent apply');
+  } finally {
+    globalThis.fetch = saved;
+    setLoopxHostId(null);
+  }
+});
+
+test('dispatch failures distinguish quota, lease, stopped Goal and stale conflicts', () => {
+  assert.equal(classifyTodoDispatchError(new TodoApiError(429, 'quota_exceeded', 'Task quota exhausted')), 'quota');
+  assert.equal(classifyTodoDispatchError(new TodoApiError(409, 'invalid_action_apply', 'The reviewed Task execution requires an active execution lease')), 'lease');
+  assert.equal(classifyTodoDispatchError(new TodoApiError(400, 'invalid_action_apply', 'Goal is no longer active')), 'goal_stopped');
+  assert.equal(classifyTodoDispatchError(new TodoApiError(409, 'action_stale', 'regenerate preview')), 'stale');
+  assert.equal(classifyTodoDispatchError(new TodoApiError(409, 'action_conflict', 'already applying')), 'unknown');
+});
+
+test('Goal task session index accepts only exact task channels for the scoped Goal', async () => {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({
+    ok: true,
+    schema_version: 'loopx_chat_session_list_v1',
+    sessions: [
+      { session_id: 's1', goal_id: 'g', channel_id: 'task.todo-1', agent_id: 'worker-a', status: 'ready', active_turn_id: 'turn-1', updated_at: '2026-12-18T01:00:00Z' },
+      { session_id: 's2', goal_id: 'g', channel_id: 'goal.g', agent_id: 'worker-a', status: 'ready' },
+    ],
+  });
+  try {
+    const sessions = await fetchGoalTaskSessions('tok', 'g');
+    assert.equal(sessions.length, 1);
+    assert.deepEqual([sessions[0]!.todoId, sessions[0]!.sessionId, sessions[0]!.activeTurnId], ['todo-1', 's1', 'turn-1']);
+  } finally {
+    globalThis.fetch = saved;
+  }
+});
+
+test('validation rule versions distinguish zero, missing values and historical labels', () => {
+  const detail = (value: unknown) => parseGoalTodoDetail(todo('a', { completion_validation_revision: value }));
+  assert.equal(detail(0).completionValidationRevision, '0');
+  assert.equal(detail('rev-2').completionValidationRevision, 'rev-2');
+  for (const value of [undefined, null, false, -1, 1.5, Number.MAX_SAFE_INTEGER + 1, ' ']) {
+    assert.equal(detail(value).completionValidationRevision, null);
+  }
+  const legacy = parseGoalTodoDetail(todo('a', { completion_validation_revision_history: [
+    { completion_validation_revision: 'rev-2', sha256: 'a'.repeat(64), recorded_at: 'yesterday' },
+  ] }));
+  assert.deepEqual(legacy.completionValidationHistory, [
+    { revision: 'rev-2', sha256: 'a'.repeat(64), at: 'yesterday', actorAgentId: null },
+  ]);
 });

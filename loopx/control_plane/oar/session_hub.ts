@@ -843,6 +843,8 @@ function serializePromptRun(
       ...base,
       code: run.code,
       reason: run.reason,
+      ...(run.result.kind === "rejected" && run.result.failure === "input_too_large"
+        ? {failure: run.result.failure} : {}),
       loopx_failure: null,
     };
   }
@@ -1309,7 +1311,7 @@ export class OarSessionHub {
         runtime_id: runtime.id,
         native_session_id: session.id,
         placement: session.placement,
-        capabilities: session.capabilities,
+        capabilities: { ...session.capabilities, steer: typeof session.steer === "function" },
         mcp_attached: mcpAttached,
         security_boundary: built.securityBoundary,
         model: session.model().value,
@@ -1677,7 +1679,12 @@ export class OarSessionHub {
       }
     }
     // Temporary local files must be consumed by the named active Turn, never queued.
-    if (params.images?.length && (!params.requireSteer || !params.expectedTurnId || entry.runtimeId !== "codex")) {
+    const verifiedImageSteerRuntime =
+      entry.runtimeId === "codex" ||
+      (["antigravity", "pi", "opencode"].includes(entry.runtimeId) &&
+        entry.session.capabilities.images === true &&
+        typeof entry.session.steer === "function");
+    if (params.images?.length && (!params.requireSteer || !params.expectedTurnId || !verifiedImageSteerRuntime)) {
       throw new EffectRuntimeRequestError("Images require live Codex steering", "invalid_request");
     }
     let result: Awaited<ReturnType<Session["steerOrQueue"]>>;

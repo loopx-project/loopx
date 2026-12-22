@@ -4,6 +4,14 @@ This is LoopX's workspace for active benchmark practice, narrow runner
 examples, and explicitly identified immutable experiment archives. Its authority is the
 [Long-Horizon Harness Benchmark and Research Program v0](../docs/architecture/rfcs/long-horizon-harness-benchmark-research-program-v0.md).
 
+## Contribute to [LoopX-SessionBench](https://github.com/loopx-project/LoopX-SessionBench)
+
+[Propose a task](https://github.com/loopx-project/LoopX-SessionBench/issues/new?template=task.yml), [build it with your agent](https://github.com/loopx-project/LoopX-SessionBench/blob/main/skills/loopx-sessionbench/SKILL.md) or [challenge an existing case](https://github.com/loopx-project/LoopX-SessionBench/blob/main/REVIEWING.md). Each public long-history task lives in one directory in the benchmark repository. Keep real sessions and private evaluations local.
+
+This checkout owns the [Workbench provider probes](microbench/m4_cases/README.md) and the [paired study protocol](../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md). Their offline checks need no external dataset.
+
+## Workspace rules
+
 The workspace follows three rules:
 
 1. benchmark-native task, runner, verifier, and score semantics remain
