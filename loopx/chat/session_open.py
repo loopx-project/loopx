@@ -1375,13 +1375,9 @@ class ChatSessionLifecycleMixin:
         refresh_oar_model = resume_trusted_steward_oar and model_allocation is not None and not quota_route
         last_model = session.get("agent_model_id")
         requested_model = last_model
-        if refresh_oar_model:
-            # The last observed model is not a session pin.
+        if refresh_oar_model or resume_unrestricted_oar:
+            # A previous observation is not a selection to reapply on resume.
             requested_model = session.get("requested_agent_model_id")
-        elif resume_unrestricted_oar:
-            # A previous handshake may have recorded a provider fallback.
-            # Restore an explicit choice before considering the last observation.
-            requested_model = session.get("requested_agent_model_id") or last_model
         elif session["agent_id"] == "codex":
             # Codex resolves trusted project defaults on resume. Older private
             # project Sessions recorded an observed model without a model choice.
@@ -1667,9 +1663,6 @@ class ChatSessionLifecycleMixin:
                     expected_model = (agent_config or {}).get("model")
                     expected_effort = (agent_config or {}).get("reasoning_effort")
                 observed_settings = self._observed_model_settings(adapter, expected_effort, expected_model)
-                if resume_unrestricted_oar and not expected_model and isinstance(adapter, OarChatAdapter):
-                    # The last observation was a handshake hint, not a session pin.
-                    adapter.requested_model = None
                 if session.get("upstream_mode") == CODEX_GOAL_CHAT_MODE:
                     if not isinstance(adapter, CodexAppServerAdapter):
                         raise CodexChatAgentError("Native Goal continuation requires a Codex adapter.",

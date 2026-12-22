@@ -74,7 +74,9 @@ import {
 } from "./runtime_loader.ts";
 import type { ScriptedTurnSpec } from "./scripted_test_runtime.ts";
 import {
+  assertLiveSelection,
   buildLoopxSessionOptions,
+  resumeReadbackOptions,
   type LoopxPermissionMode,
 } from "./session_policy.ts";
 import { oarRecordPage, remainingOarRecordBytes } from "./session_wire.ts";
@@ -1247,8 +1249,17 @@ export class OarSessionHub {
       }
 
       openSignal.throwIfAborted();
-      const session = await runtime.session(effectiveInstallation, built.sessionOptions);
-      openedSession = session;
+      const options = built.sessionOptions;
+      let readbackOnly = false;
+      try {
+        openedSession = await runtime.session(effectiveInstallation, options);
+      } catch (error) {
+        const resume = resumeReadbackOptions(runtime.id, options, error);
+        openSignal.throwIfAborted();
+        openedSession = await runtime.session(effectiveInstallation, resume);
+        readbackOnly = true;
+      }
+      const session = openedSession;
       openSignal.throwIfAborted();
       if (params.resume !== undefined && !params.fork && session.id !== params.resume) {
         throw new EffectRuntimeRequestError(
@@ -1259,6 +1270,7 @@ export class OarSessionHub {
       if (params.fork && session.id === params.resume) {
         throw new EffectRuntimeRequestError("OAR did not fork a distinct native session", "oar_unsupported_session_option");
       }
+      if (readbackOnly) assertLiveSelection(session, options.model, options.effort);
       if (runtime.id === "codex") assertCodexResumePermissions(params, session);
       if (dshBudgetOverlay !== null && params.maxTokens !== undefined) {
         verifyDshMaxTokensOverlayApplied(dshBudgetOverlay, params.maxTokens);
@@ -1441,13 +1453,7 @@ export class OarSessionHub {
     }
     // A provider can push a configuration update after the caller's status
     // check. Compare again before claiming a Turn or issuing its tool grant.
-    if ((params.expectedModel !== undefined && entry.session.model().value !== params.expectedModel)
-        || (params.expectedEffort !== undefined && entry.session.effort().value !== params.expectedEffort)) {
-      throw new EffectRuntimeRequestError(
-        "OAR could not confirm the requested model or reasoning effort before dispatch",
-        "oar_model_confirmation_failed",
-      );
-    }
+    assertLiveSelection(entry.session, params.expectedModel, params.expectedEffort);
     entry.lastActivityMs = Date.now();
     const turnAbort = new AbortController();
     const turnId = (params.turnId ?? `oar-turn-${randomUUID().replaceAll("-", "").slice(0, 12)}`).trim();
