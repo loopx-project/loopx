@@ -386,6 +386,26 @@ def _refused_launch_facts(
         return None
 
 
+def _retry_observation(prior: Mapping[str, Any]) -> dict[str, Any]:
+    # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
+    observed = {key: prior.get(key) for key in (
+        "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
+        "delta_count", "upstream_turn_id", "created_at", "started_at", "first_event_at", "error_code", "completed_at",
+    )}
+    observed["has_error"] = prior.get("error") is not None
+    # Retaining an ambiguous wait and authorizing a retry require
+    # different evidence. Do not infer automatic origin from a caller ID.
+    if "_automatic_continuation" in prior:
+        observed["automatic_advancement"] = prior["_automatic_continuation"] is True
+    return observed
+
+
+def _preparation_failure(prior: Mapping[str, Any], events: list[Any]) -> bool:
+    return (prior.get("response") is None
+            and [e.get("kind") for e in events] == ["turn.queued", "turn.failed"]
+            and events[-1]["payload"].get("error_code") == prior.get("error_code"))
+
+
 def recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None,
     watch: dict[str, Any] | None = None, choices: dict[str, str] | None = None,
@@ -460,9 +480,7 @@ def recovery_probe(
         )
         # A missing/extra event or any upstream start leaves the original attempt in place.
         if preparing:
-            kinds = [e.get("kind") for e in events]
-            if (prior.get("response") is not None or kinds != ["turn.queued", "turn.failed"]
-                    or events[-1]["payload"].get("error_code") != prior.get("error_code")):
+            if not _preparation_failure(prior, events):
                 return False
         elif (not (oar_input_refused or _only_selection_or_preparation(events, native, interrupted=interrupted))
               or (not selection_only and (interrupted or not _zero_write_hook_rows(native)
@@ -516,16 +534,7 @@ def recovery_probe(
                 except (OSError, ValueError):
                     # Rotation, a partial write or a read timeout leaves dispatch unknown.
                     idle_thread = None
-        # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
-        observed = {key: prior.get(key) for key in (
-            "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
-        )}
-        observed["has_error"] = prior.get("error") is not None
-        # Retaining an ambiguous wait and authorizing a retry require
-        # different evidence. Do not infer automatic origin from a caller ID.
-        if "_automatic_continuation" in prior:
-            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
+        observed = _retry_observation(prior)
         projected = {k: native[k] for k in (
             "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
             "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
@@ -562,17 +571,14 @@ def recovery_probe(
 def quota_recovery_probe(
     service: Any, actor: dict[str, Any], *, todo_id: str | None = None, choices: dict[str, str] | None = None,
 ) -> QuotaRecover:
-    """Observe a zero-write quota_exhausted turn and defer retry admission + backoff to TS."""
+    """Collect original attempts for delayed recovery. Core owns eligibility and backoff."""
     def probe(slot: str, operation: str, prior: Mapping[str, Any]) -> str | None:
         from .managed_goal_continuation import record_check
 
         sid = actor["session_id"]
         if has_steward_delivery_output(prior) or not prior.get("turn_id") or not prior.get("completed_at"):
             return None
-        pre_dispatch = (
-            ADVANCEMENT_QUOTA_RETRY_PREFIX in operation
-            and _is_zero_effect_pre_dispatch_failed_turn(prior)
-        )
+        pre_dispatch = _is_zero_effect_pre_dispatch_failed_turn(prior)
         native = completed_native_execution(prior)
         if not pre_dispatch and (not native or not _is_quota_exhausted_native(native)):
             return None
@@ -585,19 +591,28 @@ def quota_recovery_probe(
         _, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return None
-        observed = {k: prior.get(k) for k in (
-            "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
-            "delta_count", "upstream_turn_id", "started_at", "first_event_at", "error_code", "completed_at",
-        )}
-        observed["has_error"] = prior.get("error") is not None
-        if "_automatic_continuation" in prior:
-            observed["automatic_advancement"] = prior["_automatic_continuation"] is True
+        observed = _retry_observation(prior)
+        source = None
+        if pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
+            # A subsequent direct reply owns the gap. Never resurrect an older
+            # failure or infer a pair from a missing/truncated message tail.
+            tail = service.store.previous_reply_turns(sid, errors_only=True)
+            if next(tail, None) != prior or not (first := next(tail, None)):
+                return None
+            for failed in (first, prior):
+                events = service.store.recovery_events(
+                    sid, failed["turn_id"], compaction_revision=failed.get("event_compaction_revision"),
+                )
+                if not _preparation_failure(failed, events):
+                    return None
+            source = {**_retry_observation(first), "response": None}
         selection_only = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
         native = native or {}
         key = native.get("resume_turn_key")
         journal = _inspect_turn_native_journals(
+            # Check both the slot and its retry in one journal lookup.
             root, actor=actor, turn=prior,
-            attempt_turn_instance_id=request["turn_instance_id"],
+            attempt_turn_instance_id="managed-session." + slot if source else request["turn_instance_id"],
             primary_resume_keys=[key] if isinstance(key, str) and key else [],
             replan_resume_keys=[], exact_attempt=True,
         )
@@ -627,6 +642,7 @@ def quota_recovery_probe(
         result = service.admit(request, continuation_retry={
             "quota_recovery": True,
             "pre_dispatch_recovery": pre_dispatch,
+            **({"preparation_source": source} if source else {}),
             "now_ms": time.time_ns() // 1_000_000,
             "prior": observed,
             "journal": journal,
