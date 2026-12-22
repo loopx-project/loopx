@@ -148,6 +148,10 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
         content = sources[read["index"]]["content"]
         requirements = content["goal_acceptance_contract"]["outcome_requirements"]
         count = len(requirements.pop("outcomes"))
+        if "instruction" in read:
+            requirements["read_command"] = recovery["command"]
+            requirements["read_instruction"] = read["instruction"]
+            continue
         requirements["read_before_work_command"] = command + read["selector"]
         requirements["read_instruction"] = (
             f"Read all {count} outcomes before work. Follow next_command through EOF. "
@@ -231,12 +235,12 @@ def managed_session_model_delivery(
                 f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
             )
             required = (prepared.initial_read_plan or {}).get("required_outcomes")
-            if required:
-                selectors = ", ".join("--select " + read["selector"] for read in required)
-                warm_header = warm_header.rstrip() + (
-                    " Before work, recover any missing required outcomes with recovery.command "
-                    f"({selectors}). Follow next_command through EOF. Stop dependent work if unavailable.\n"
+            for read in required or ():
+                instruction = read.get("instruction") or (
+                    "Before work, recover any missing required outcomes "
+                    f"(--select {read['selector']}). Follow next_command through EOF. Stop dependent work if unavailable."
                 )
+                warm_header = warm_header.rstrip() + f" Use recovery.command. {instruction}\n"
             # Compare a delta against the same pinned opening as a cold start.
             # A changed pointer list can dwarf that opening on its own.
             full = _managed_opening(prepared, instructions, packet, full)

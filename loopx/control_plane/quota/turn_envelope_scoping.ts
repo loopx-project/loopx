@@ -153,9 +153,10 @@ function exploreColdReadCommand(options: {
   return parts.join(" ");
 }
 
-function isNonReplanTurn(payload: JsonObject): boolean {
+function isNonReplanTurn(payload: JsonObject, opening = false): boolean {
   if (payload.replan_action_packet != null || payload.autonomous_replan_obligation != null) return false;
-  if (object(payload.vision_continuation_audit).required === true) return false;
+  // A mandatory closeout audit does not itself turn ordinary work into a review.
+  if (!opening && object(payload.vision_continuation_audit).required === true) return false;
   if (object(payload.goal_frontier_projection).replan_required === true) return false;
   if (payload.selected_todo_is_goal_completion === true) return false;
   if (object(payload.vision_checkpoint).required === true) return false;
@@ -379,8 +380,8 @@ function replaceInlineOutcomeRequirements(
 
 /** Bind navigation to the captured provider, revision and work scope.
  * Only a caller with a separately verified Agent review may use null Todo scope. */
-export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
-    requirements: JsonObject | undefined, agentScopedReview = false): Set<string> | null {
+function capturedOutcomeIds(payload: JsonObject, source: JsonObject,
+    requirements: JsonObject | undefined, agentScopedReview: boolean): Set<string> | null {
   const content = object(source.content);
   const navigation = object(content.outcome_context);
   const identityAgent = object(payload.agent_identity).agent_id;
@@ -392,7 +393,7 @@ export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObj
     && content.status === "loaded" && content.decision_read_from_provider === true
     && content.legacy_fallback_used === false && content.read_complete !== false
     && requirements?.schema_version === GOAL_OUTCOMES_SCHEMA && requirements.current_lifetime === true
-    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA && navigation.coverage_complete === true
+    && navigation.schema_version === OUTCOME_CONTEXT_NAVIGATION_SCHEMA
     && typeof payload.goal_id === "string" && navigation.goal_id === payload.goal_id
     && typeof agentId === "string" && agentId.length > 0 && navigation.agent_id === agentId
     && (payload.agent_id == null || identityAgent === undefined || payload.agent_id === identityAgent)
@@ -401,10 +402,40 @@ export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObj
       : typeof todoId === "string" && navigation.todo_id === todoId)
     && navigation.outcome_revision === requirements.revision
     && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
-    && Array.isArray(outcomes) && Array.isArray(suggested)
-    && suggested.every(id => typeof id === "string"
-      && outcomes.filter(value => object(value).id === id).length === 1);
-  return applicable ? new Set(suggested as string[]) : null;
+    && Array.isArray(outcomes) && Array.isArray(suggested);
+  if (!applicable) return null;
+  const counts = new Map<unknown, number>();
+  for (const row of outcomes) {
+    const id = object(row).id;
+    counts.set(id, (counts.get(id) ?? 0) + 1);
+  }
+  return suggested.every(id => typeof id === "string" && counts.get(id) === 1)
+    ? new Set(suggested as string[]) : null;
+}
+
+export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
+    requirements: JsonObject | undefined, agentScopedReview = false): Set<string> | null {
+  return object(object(source.content).outcome_context).coverage_complete === true
+    ? capturedOutcomeIds(payload, source, requirements, agentScopedReview) : null;
+}
+
+/** An unbound task widens provider suggestions to every outcome. The first
+ * read keeps their index, just as attached readers do. This never narrows
+ * the underlying contract or establishes independence for a review. */
+export function managedOpeningOutcomeIds(task: JsonObject, source: JsonObject,
+    requirements: JsonObject): Set<string> | null {
+  const interaction = object(task.interaction_contract);
+  if (task.effective_action !== EffectiveAction.NORMAL_RUN || task.normal_delivery_allowed !== true
+      || object(interaction.agent_channel).delivery_allowed !== true
+      || !isNonReplanTurn(task, true) || !Number.isSafeInteger(requirements.revision)
+      || !nonEmptyString(object(task.selected_todo).todo_id) || !nonEmptyString(object(source.content).provider_revision))
+    return null;
+  const nav = object(object(source.content).outcome_context);
+  if (nav.coverage_complete !== false) return capturedSuggestedOutcomeIds(task, source, requirements);
+  if (!isDeepStrictEqual(nav.limitations, ["selected_work_unbound"]) || !Array.isArray(requirements.outcomes))
+    return null;
+  const ids = capturedOutcomeIds(task, source, requirements, false);
+  return ids && ids.size === requirements.outcomes.length ? new Set() : null;
 }
 
 export function scopeTurnGoalAcceptance(

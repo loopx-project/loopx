@@ -1361,3 +1361,37 @@ test("managed file delta restores exactly and keeps unchanged execution controls
   const forged = {...delta, changes: {}};
   assert.equal(restoreContextDelivery({delivery: forged, baseline, current: full}).mode, "full");
 });
+
+test("managed opening uses the attached outcome selection only on the current task and provider", () => {
+  const rows = ["one", "two"].map(id => ({id, objective: "criterion ".repeat(4000)}));
+  const nav = {schema_version: "outcome_context_navigation_v1", goal_id: "goal", agent_id: "agent",
+    todo_id: "work", coverage_complete: true, suggested_outcome_ids: ["two"], provider_revision: "p", outcome_revision: 7};
+  const unbound = {...nav, coverage_complete: false, limitations: ["selected_work_unbound"],
+    suggested_outcome_ids: ["one", "two"]};
+  function plan(navigation: unknown, overrides = {}, outcomes = rows) {
+    const source = {source: "goal_acceptance", ordering: "before_work", content: {status: "loaded",
+      decision_read_from_provider: true, legacy_fallback_used: false, provider_revision: "p",
+      outcome_context: navigation, goal_acceptance_contract: {outcome_requirements: {
+        schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 7, outcomes}}}};
+    const task = {goal_id: "goal", agent_identity: {agent_id: "agent"}, selected_todo: {todo_id: "work"},
+      effective_action: "normal_run", normal_delivery_allowed: true, vision_continuation_audit: {required: true},
+      interaction_contract: {agent_channel: {delivery_allowed: true, work_context: {sources: [source]}}}, ...overrides};
+    const context = {instructions: "Verify", request: {task_context: task}};
+    const result = prepareContextDelivery({scope, context, surface: "managed_model_input",
+      capture_id: "current", include_initial_read_plan: true});
+    const reads = (result.initial_read_plan as JsonObject).required_outcomes as JsonObject[];
+    return reads[0];
+  }
+  const linked = plan(nav);
+  assert.ok(String(linked.instruction).includes(linked.selector + "/1"));
+  assert.ok(!String(linked.instruction).includes(linked.selector + "/0"));
+  assert.ok(String(plan(unbound).instruction).includes('["one","two"]'));
+  for (const fallback of [
+    plan(null), plan({...nav, provider_revision: "old"}), plan({...nav, outcome_revision: 6}),
+    plan({...nav, todo_id: "other"}), plan({...nav, agent_id: "other"}), plan({...nav, goal_id: "other"}),
+    plan({...nav, suggested_outcome_ids: ["missing"]}), plan({...unbound, suggested_outcome_ids: ["one"]}),
+    plan({...unbound, limitations: ["goal_wide_acceptance"]}), plan(nav, {}, [rows[1], rows[1]]),
+    plan(nav, {replan_action_packet: {}}), plan(nav, {selected_todo_is_goal_completion: true}),
+    plan(nav, {normal_delivery_allowed: false}),
+  ]) assert.deepEqual(fallback, {index: 0, selector: linked.selector});
+});
