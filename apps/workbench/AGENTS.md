@@ -26,7 +26,7 @@
 - 界面文字不写在组件里，写进 `packages/web/src/i18n/locales/`：`zh.ts` 是源语言，`en.ts`、`ja.ts` 同时补上（缺了类型检查不过）。带数值的写成函数，英文要分单复数。按钮写动作（"删除"，不写"确定"）。
 - 交给 agent 解析的协议文字（`[注释 N]`、`评论：`、`来自 X 的结果`）不翻译。
 - 改完要在真实浏览器里看过：桌面和手机，亮色和深色。没看过就说没看过。
-- 「受限但仍可点击弹说明」的控件用 `aria-expanded` + `data-*`，不设 `disabled` / `aria-disabled="true"`，以免无障碍与浏览器点击断言误判不可交互。
+- 「受限但仍可点击弹说明」的控件用合法 ARIA 属性（如普通按钮用 `aria-expanded`，`role="switch"` 用 `aria-describedby`）与 `data-*`，不设 `disabled` / `aria-disabled="true"`，以免无障碍与浏览器点击断言误判不可交互。
 
 ## 代码
 
