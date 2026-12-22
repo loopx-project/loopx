@@ -1,0 +1,1087 @@
+#!/usr/bin/env python3
+"""Deterministic dual-backend micro-evaluation for Issue #11955 scheduling & replanning.
+
+Exercises real LoopX CLI (File + SQLite canonical authority) and TypeScript
+control-plane entrypoints inside disposable temporary directories with zero LLM
+tokens, zero network access, and public-safe JSON/Markdown reporting.
+
+Usage:
+    uv run --extra test python examples/evaluations/long_horizon_scheduling_11955_microeval.py \
+        --backends file,sqlite --format json
+"""
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
+import json
+import os
+from pathlib import Path
+import shlex
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from loopx.control_plane.effect_runtime import (  # noqa: E402
+    effect_runtime_request_scope,
+)
+from loopx.control_plane.runtime.run_context_retention import (  # noqa: E402
+    latest_runs_with_agent_context,
+)
+from loopx.control_plane.status.autonomous_replan_projection import (  # noqa: E402
+    autonomous_replan_periodic_review_from_runs,
+)
+from loopx.control_plane.todos.quota_selection import (  # noqa: E402
+    project_quota_planning,
+)
+from loopx.control_plane.turn_driver.decision_capture import (  # noqa: E402
+    prepare_turn_decision_capture,
+)
+from loopx.control_plane.turn_driver.executor import (  # noqa: E402
+    build_loopx_turn_host_request,
+)
+from loopx.control_plane.turn_driver.host_candidate import (  # noqa: E402
+    extract_turn_authority,
+)
+from loopx.history import (  # noqa: E402
+    append_run_index_record,
+    reserve_unique_run_paths,
+)
+from loopx.status import collect_status  # noqa: E402
+
+SCHEMA_VERSION = "long_horizon_scheduling_11955_microeval_v0"
+GOAL_ID = "microeval-11955-goal"
+AGENT_ID = "agent-primary"
+PEER_AGENT_ID = "agent-peer"
+
+
+@dataclass
+class ScenarioResult:
+    scenario_id: str
+    category: str
+    backend: str
+    baseline_required: bool
+    target_pr: str | None
+    status: str  # "passed" | "baseline_gap" | "failed"
+    elapsed_ms: float
+    mis_interruptions: int
+    unchanged_poll_quota_spend: int
+    overdue_surfaced: bool
+    replay_idempotent: bool | None
+    detail: str
+
+
+def _run_cli(
+    registry: Path,
+    runtime_root: Path,
+    *args: str,
+    cwd: Path,
+) -> tuple[int, dict[str, Any]]:
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(REPO_ROOT),
+        "LOOPX_USAGE_PING": "0",
+        "GIT_CEILING_DIRECTORIES": str(cwd.parent.resolve()),
+    }
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--registry",
+            str(registry),
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            *args,
+        ],
+        cwd=cwd,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    raw = proc.stdout.strip()
+    if not raw:
+        return proc.returncode, {"stderr": proc.stderr.strip()[:400]}
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return proc.returncode, parsed
+        return proc.returncode, {"payload": parsed}
+    except json.JSONDecodeError:
+        return proc.returncode, {"raw_stdout": raw[:400], "stderr": proc.stderr.strip()[:400]}
+
+
+def _init_goal(
+    root: Path,
+    *,
+    provider: str,
+) -> tuple[Path, Path, Path]:
+    project = root / "project"
+    runtime_root = root / "runtime"
+    project.mkdir(parents=True, exist_ok=True)
+    (runtime_root / "machine").mkdir(parents=True, exist_ok=True)
+    (runtime_root / "machine" / "configuration.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_machine_configuration_v0",
+                "namespaces": {
+                    "goal_storage": {
+                        "schema_version": "loopx_goal_storage_defaults_v1",
+                        "new_goal_provider": provider,
+                        "canonical_creation": True,
+                        "new_goal_handoff_mode": "hard_lease",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    registry = project / ".loopx" / "registry.json"
+    rc, boot = _run_cli(
+        registry,
+        runtime_root,
+        "bootstrap",
+        "--project",
+        str(project),
+        "--goal-id",
+        GOAL_ID,
+        "--objective",
+        "Verify #11955 scheduling, monitor catch-up, and zero-spend replay invariants.",
+        "--no-global-sync",
+        cwd=project,
+    )
+    if rc != 0:
+        raise RuntimeError(f"bootstrap failed ({provider}): {boot}")
+    rc, cfg = _run_cli(
+        registry,
+        runtime_root,
+        "configure-goal",
+        "--goal-id",
+        GOAL_ID,
+        "--registered-agent",
+        AGENT_ID,
+        "--registered-agent",
+        PEER_AGENT_ID,
+        "--agent-model",
+        "peer_v1",
+        "--write-scope",
+        "**",
+        "--execute",
+        cwd=project,
+    )
+    if rc != 0:
+        raise RuntimeError(f"configure-goal failed ({provider}): {cfg}")
+    return project, runtime_root, registry
+
+
+def _add_todo(
+    registry: Path,
+    runtime_root: Path,
+    project: Path,
+    *,
+    priority: str,
+    text: str,
+    claimed_by: str = AGENT_ID,
+    task_class: str = "advancement_task",
+    action_kind: str = "implement",
+    target_key: str | None = None,
+    cadence: str | None = None,
+    next_due_at: str | None = None,
+    expires_at: str | None = None,
+    required_capabilities: tuple[str, ...] = (),
+) -> str:
+    args: list[str] = [
+        "todo",
+        "add",
+        "--goal-id",
+        GOAL_ID,
+        "--role",
+        "agent",
+        "--priority",
+        priority,
+        "--text",
+        text,
+        "--claimed-by",
+        claimed_by,
+        "--task-class",
+        task_class,
+        "--action-kind",
+        action_kind,
+        "--execute",
+    ]
+    if target_key:
+        args.extend(["--target-key", target_key])
+    if cadence:
+        args.extend(["--cadence", cadence])
+    if next_due_at:
+        args.extend(["--next-due-at", next_due_at])
+    if task_class == "continuous_monitor":
+        args.extend(["--expires-at", expires_at or "2099-12-31T23:59:59Z"])
+    for cap in required_capabilities:
+        args.extend(["--required-capability", cap])
+    rc, added = _run_cli(registry, runtime_root, *args, cwd=project)
+    if rc != 0:
+        raise RuntimeError(f"todo add failed: {added}")
+    todo_id = str(added.get("todo_id") or "")
+    if not todo_id:
+        raise RuntimeError(f"todo add returned no todo_id: {added}")
+    return todo_id
+
+
+def _claim_todo(
+    registry: Path,
+    runtime_root: Path,
+    project: Path,
+    *,
+    todo_id: str,
+    agent_id: str = AGENT_ID,
+) -> None:
+    rc, claimed = _run_cli(
+        registry,
+        runtime_root,
+        "todo",
+        "claim",
+        "--goal-id",
+        GOAL_ID,
+        "--todo-id",
+        todo_id,
+        "--agent-id",
+        agent_id,
+        "--claimed-by",
+        agent_id,
+        cwd=project,
+    )
+    if rc != 0:
+        raise RuntimeError(f"todo claim failed: {claimed}")
+
+
+def _extract_projected_poll_args(command: str, *, turn_instance_id: str) -> list[str]:
+    tokens = shlex.split(command)
+    # Strip leading binary and global flags up to "quota".
+    quota_idx = tokens.index("quota")
+    args = tokens[quota_idx:]
+    if "--turn-instance-id" not in args:
+        args.extend(["--turn-instance-id", turn_instance_id])
+    return args
+
+
+def _count_runs(runtime_root: Path, *, classification: str | None = None, spent_only: bool = False) -> int:
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    if not runs_dir.exists():
+        return 0
+    total = 0
+    for path in sorted(runs_dir.glob("*.json")):
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if classification is not None and payload.get("classification") != classification:
+            continue
+        if spent_only and payload.get("classification") != "quota_slot_spent":
+            continue
+        total += 1
+    return total
+
+
+def _scenario_overdue_auxiliary_monitor(root: Path, *, provider: str, legacy: bool) -> ScenarioResult:
+    started = time.perf_counter()
+    scenario_id = (
+        f"{provider}_legacy_next_due_only_monitor_replay"
+        if legacy
+        else f"{provider}_overdue_auxiliary_monitor_replay"
+    )
+    project, runtime_root, registry = _init_goal(root, provider=provider)
+    adv_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P0",
+        text="Primary long-horizon engineering task",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=adv_id)
+    mon_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P2",
+        text="Observe overdue external signal",
+        task_class="continuous_monitor",
+        action_kind="observe",
+        target_key="microeval-signal",
+        cadence=None if legacy else "5m",
+        next_due_at="2001-01-01T00:00:00Z",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=mon_id)
+    turn_id = f"turn-microeval-{'legacy' if legacy else 'recurring'}-{provider}"
+    guard_args = (
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        turn_id,
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+    )
+    rc, before = _run_cli(registry, runtime_root, *guard_args, cwd=project)
+    selected_id = (before.get("selected_todo") or {}).get("todo_id")
+    mis_interruptions = 0 if selected_id == adv_id else 1
+    aux = ((before.get("interaction_contract") or {}).get("cli_channel") or {}).get(
+        "auxiliary_monitor_poll"
+    ) or {}
+    overdue_surfaced = aux.get("selected_todo_id") == mon_id and aux.get("availability") == "ready"
+    replay_ok = False
+    spend_count = _count_runs(runtime_root, spent_only=True)
+    detail = "ok"
+    ok = rc == 0 and mis_interruptions == 0 and overdue_surfaced and aux.get("preempts_advancement") is False
+    if ok:
+        poll_args = _extract_projected_poll_args(str(aux["command"]), turn_instance_id=turn_id)
+        if "--result-hash" in poll_args:
+            poll_args[poll_args.index("--result-hash") + 1] = "stable-microeval-hash"
+        if legacy:
+            poll_args.extend(["--next-due-at", "2099-01-01T00:00:00Z"])
+        rc1, poll1 = _run_cli(registry, runtime_root, *poll_args, cwd=project)
+        rc2, poll2 = _run_cli(registry, runtime_root, *poll_args, cwd=project)
+        rc_list, listed = _run_cli(
+            registry, runtime_root, "todo", "list", "--goal-id", GOAL_ID, "--role", "agent", cwd=project
+        )
+        saved: dict[str, Any] = next(
+            (item for item in listed.get("todos", []) if isinstance(item, dict) and item.get("todo_id") == mon_id),
+            {},
+        )
+        spend_count = _count_runs(runtime_root, spent_only=True)
+        replay_ok = (
+            rc1 == 0
+            and rc2 == 0
+            and poll1.get("replayed") is False
+            and poll2.get("replayed") is True
+            and poll1.get("material_change") is False
+            and spend_count == 0
+            and rc_list == 0
+            and saved.get("result_hash") == "stable-microeval-hash"
+        )
+        if replay_ok and legacy:
+            replay_ok = not saved.get("cadence") and saved.get("next_due_at") == "2099-01-01T00:00:00Z"
+        elif replay_ok and not legacy:
+            due = datetime.fromisoformat(str(saved["next_due_at"]))
+            checked = datetime.fromisoformat(str(saved["last_checked_at"]))
+            replay_ok = saved.get("cadence") == "5m" and (due - checked) == timedelta(minutes=5)
+        ok = replay_ok
+        if not ok:
+            detail = f"poll_or_readback_mismatch rc=({rc1},{rc2},{rc_list}) spend={spend_count}"
+    else:
+        detail = f"guard_mismatch rc={rc} selected={selected_id} aux_todo={aux.get('selected_todo_id')}"
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    return ScenarioResult(
+        scenario_id=scenario_id,
+        category="legacy_monitor_replay" if legacy else "overdue_monitor_replay",
+        backend=provider,
+        baseline_required=True,
+        target_pr=None,
+        status="passed" if ok else "failed",
+        elapsed_ms=elapsed_ms,
+        mis_interruptions=mis_interruptions,
+        unchanged_poll_quota_spend=spend_count,
+        overdue_surfaced=overdue_surfaced,
+        replay_idempotent=replay_ok,
+        detail=detail,
+    )
+
+
+def _scenario_restricted_monitor_denial(root: Path, *, provider: str) -> ScenarioResult:
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider=provider)
+    adv_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P0",
+        text="Protected P0 engineering task",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=adv_id)
+    _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P0",
+        text="Private restricted monitor",
+        task_class="continuous_monitor",
+        action_kind="private_review",
+        target_key="restricted-monitor",
+        cadence="5m",
+        next_due_at="2001-01-01T00:00:00Z",
+        required_capabilities=("restricted_private_tool",),
+    )
+    rc, guard = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        f"turn-microeval-denial-{provider}",
+        cwd=project,
+    )
+    selected_id = (guard.get("selected_todo") or {}).get("todo_id")
+    lane = (guard.get("work_lane_contract") or {}).get("lane")
+    aux = (guard.get("work_lane_contract") or {}).get("auxiliary_monitor_poll")
+    spend_count = _count_runs(runtime_root, spent_only=True)
+    mis_interruptions = 0 if (selected_id == adv_id and lane == "advancement_task") else 1
+    ok = rc == 0 and mis_interruptions == 0 and aux is None and spend_count == 0
+    return ScenarioResult(
+        scenario_id=f"{provider}_restricted_monitor_denial_p0_protection",
+        category="denial_and_p0_protection",
+        backend=provider,
+        baseline_required=True,
+        target_pr=None,
+        status="passed" if ok else "failed",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=mis_interruptions,
+        unchanged_poll_quota_spend=spend_count,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail="ok" if ok else f"rc={rc} selected={selected_id} lane={lane} aux={bool(aux)}",
+    )
+
+
+def _scenario_material_signal_and_managed_host(root: Path, *, provider: str) -> ScenarioResult:
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider=provider)
+    adv_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P0",
+        text="Primary task under managed host",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=adv_id)
+    mon_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P2",
+        text="Monitor external signal transition",
+        task_class="continuous_monitor",
+        action_kind="observe",
+        target_key="material-signal",
+        cadence="5m",
+        next_due_at="2001-01-01T00:00:00Z",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=mon_id)
+    host_dir = root / "isolated-host"
+    host_dir.mkdir(parents=True, exist_ok=True)
+    host_script = (
+        "import json, sys\n"
+        "req = json.load(sys.stdin)\n"
+        "wc = req['work_contract']\n"
+        "ch = wc['interaction_contract']\n"
+        "agent_aux = ch['agent_channel'].get('auxiliary_monitor_poll') or {}\n"
+        "cli_aux = ch['cli_channel'].get('auxiliary_monitor_poll') or {}\n"
+        f"assert wc['selected_todo']['todo_id'] == {adv_id!r}\n"
+        f"assert agent_aux.get('selected_todo_id') == {mon_id!r}\n"
+        "assert cli_aux.get('availability') == 'turn_binding_required' and 'command' not in cli_aux\n"
+        "json.dump({'schema_version': 'loopx_turn_result_v0', 'turn_key': req['turn_key'], "
+        "'completed_phases': ['host_execute', 'typed_result'], 'result_kind': 'wait', "
+        "'classification': 'microeval_wait', 'summary': 'Observed auxiliary signal.', "
+        "'recommended_action': 'Hold wait.', 'next_action': 'Hold wait.'}, sys.stdout)\n"
+    )
+    rc_host, host_res = _run_cli(
+        registry,
+        runtime_root,
+        "turn",
+        "run-once",
+        "--host",
+        "generic-cli",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        f"turn-microeval-managed-{provider}",
+        "--project",
+        str(host_dir),
+        "--host-adapter-request-schema",
+        "loopx_turn_host_request_v1",
+        "--host-adapter-command-json",
+        json.dumps([sys.executable, "-c", host_script]),
+        "--validation-command-json",
+        json.dumps([sys.executable, "-c", "import json,sys; json.load(sys.stdin)"]),
+        "--no-global-sync",
+        "--execute",
+        cwd=project,
+    )
+    # Now trigger a material external signal via heartbeat monitor-poll.
+    turn_poll = f"turn-microeval-signal-{provider}"
+    rc_g, guard = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        turn_poll,
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+        cwd=project,
+    )
+    aux = ((guard.get("interaction_contract") or {}).get("cli_channel") or {}).get(
+        "auxiliary_monitor_poll"
+    ) or {}
+    signal_ok = False
+    if rc_g == 0 and aux.get("material_change_command"):
+        poll_args = _extract_projected_poll_args(
+            str(aux["material_change_command"]), turn_instance_id=turn_poll
+        )
+        if "--result-hash" in poll_args:
+            poll_args[poll_args.index("--result-hash") + 1] = "signal-changed-v2"
+        rc_p, poll = _run_cli(registry, runtime_root, *poll_args, cwd=project)
+        signal_ok = rc_p == 0 and poll.get("material_change") is True
+    spend_count = _count_runs(runtime_root, spent_only=True)
+    managed_ok = rc_host == 0 and host_res.get("result_kind") == "wait"
+    ok = managed_ok and signal_ok and spend_count == 0
+    return ScenarioResult(
+        scenario_id=f"{provider}_material_signal_and_managed_host",
+        category="new_signal_and_managed_host",
+        backend=provider,
+        baseline_required=True,
+        target_pr=None,
+        status="passed" if ok else "failed",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0 if managed_ok else 1,
+        unchanged_poll_quota_spend=spend_count,
+        overdue_surfaced=bool(aux.get("selected_todo_id") == mon_id),
+        replay_idempotent=None,
+        detail="ok" if ok else f"managed_ok={managed_ok} signal_ok={signal_ok} spend={spend_count}",
+    )
+
+
+def _scenario_ts_restricted_preemption_skip() -> ScenarioResult:
+    started = time.perf_counter()
+    work = {
+        "todo_id": "todo_p1_work",
+        "priority": "P1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "action_kind": "implement",
+        "claimed_by": AGENT_ID,
+        "text": "[P1] Active advancement work",
+    }
+    restricted = {
+        "todo_id": "todo_restricted_p0",
+        "priority": "P0",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "action_kind": "private_material",
+        "claimed_by": AGENT_ID,
+        "next_due_at": "2026-09-20T00:00:00Z",
+        "cadence": "30m",
+        "text": "[P0] Restricted private monitor",
+    }
+    eligible = {
+        "todo_id": "todo_eligible_p2",
+        "priority": "P2",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "action_kind": "monitor",
+        "claimed_by": AGENT_ID,
+        "next_due_at": "2026-09-20T00:00:00Z",
+        "cadence": "30m",
+        "text": "[P2] Eligible public monitor",
+    }
+    with effect_runtime_request_scope():
+        result = project_quota_planning(
+            {"open_count": 3, "monitor_writeback": {"supported": True}},
+            all_open_items=[work, restricted, eligible],
+            source_open_count=3,
+            agent_identity={"agent_id": AGENT_ID},
+            filter_user_gate_blocks_agent=False,
+            available_capabilities=["network", "external_evidence_poll"],
+            current_time="2026-09-20T02:00:00Z",
+        )
+    due_items = (result.get("lanes") or {}).get("non_watch_only_monitor_due_items") or []
+    first_id = due_items[0].get("todo_id") if due_items else None
+    passed = first_id == "todo_eligible_p2"
+    return ScenarioResult(
+        scenario_id="ts_restricted_p0_monitor_preemption_skip",
+        category="ts_preemption_ranking",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#12042",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=passed,
+        replay_idempotent=None,
+        detail=f"first_due={first_id}",
+    )
+
+
+def _scenario_ts_thin_turn_due_visibility(root: Path) -> ScenarioResult:
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider="sqlite")
+    adv_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P1",
+        text="Primary advancement task for thin projection",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=adv_id)
+    rc_add, _ = _run_cli(
+        registry,
+        runtime_root,
+        "todo",
+        "add",
+        "--goal-id",
+        GOAL_ID,
+        "--role",
+        "agent",
+        "--priority",
+        "P2",
+        "--text",
+        "Overdue watch_only legacy monitor",
+        "--claimed-by",
+        AGENT_ID,
+        "--task-class",
+        "continuous_monitor",
+        "--action-kind",
+        "monitor",
+        "--target-key",
+        "thin-legacy-watch",
+        "--next-due-at",
+        "2001-01-01T00:00:00Z",
+        "--watch-only",
+        "--execute",
+        cwd=project,
+    )
+    if rc_add != 0:
+        raise RuntimeError("failed to add watch_only monitor for thin projection check")
+    rc_plan, plan = _run_cli(
+        registry,
+        runtime_root,
+        "turn",
+        "plan",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        "turn-microeval-thin-vis",
+        "--host",
+        "generic-cli",
+        "--execution-mode",
+        "isolated-headless",
+        "--include-transaction-detail",
+        cwd=project,
+    )
+    if rc_plan != 0:
+        raise RuntimeError(f"turn plan failed: {plan}")
+    captured = prepare_turn_decision_capture(
+        plan,
+        journal_path=root / "journal.json",
+        decision=plan["work_contract"],
+        existing_journal=False,
+    )
+    model = extract_turn_authority(build_loopx_turn_host_request(captured))["_model_input"]
+    summary = (model.get("task_context") or {}).get("agent_todo_summary") or {}
+    passed = (
+        summary.get("monitor_due_count") == 1
+        and summary.get("watch_only_monitor_due_count") == 1
+    )
+    return ScenarioResult(
+        scenario_id="ts_thin_turn_due_and_legacy_monitor_visibility",
+        category="ts_thin_visibility",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#12045",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=passed,
+        replay_idempotent=None,
+        detail=f"thin_due={summary.get('monitor_due_count')} thin_watch={summary.get('watch_only_monitor_due_count')}",
+    )
+
+
+def _scenario_ts_multi_window_streak() -> ScenarioResult:
+    started = time.perf_counter()
+    runs: list[dict[str, Any]] = []
+    # Two consecutive windows of 6 advancement runs on the same todo_id separated by one replan ACK.
+    for i in range(6):
+        runs.append(
+            {
+                "generated_at": f"2026-12-22T01:0{i}:00+00:00",
+                "classification": "validated_progress",
+                "todo_id": "todo_streak_1",
+                "agent_id": AGENT_ID,
+                "turn_instance_id": f"turn-w1-{i}",
+                "delivery_outcome": "outcome_progress",
+                "settlement_identity": {
+                    "todo_id": "todo_streak_1",
+                    "agent_id": AGENT_ID,
+                    "turn_instance_id": f"turn-w1-{i}",
+                },
+            }
+        )
+    runs.append(
+        {
+            "generated_at": "2026-12-22T01:10:00+00:00",
+            "classification": "replan_noop",
+            "agent_id": AGENT_ID,
+            "turn_instance_id": "turn-replan-1",
+            "autonomous_replan_ack": {
+                "recorded": True,
+                "obligation_id": "replan-window-1",
+                "agent_id": AGENT_ID,
+                "semantic_delta": {"accepted": True},
+            },
+        }
+    )
+    for i in range(6):
+        runs.append(
+            {
+                "generated_at": f"2026-12-22T02:0{i}:00+00:00",
+                "classification": "validated_progress",
+                "todo_id": "todo_streak_1",
+                "agent_id": AGENT_ID,
+                "turn_instance_id": f"turn-w2-{i}",
+                "delivery_outcome": "outcome_progress",
+                "settlement_identity": {
+                    "todo_id": "todo_streak_1",
+                    "agent_id": AGENT_ID,
+                    "turn_instance_id": f"turn-w2-{i}",
+                },
+            }
+        )
+    runs.reverse()  # newest first
+    review = autonomous_replan_periodic_review_from_runs(runs, agent_todos=None) or {}
+    triggers = review.get("triggers") if isinstance(review.get("triggers"), list) else []
+    trigger: dict[str, Any] = triggers[0] if triggers and isinstance(triggers[0], dict) else {}
+    passed = (
+        trigger.get("single_todo_consecutive_turns", 0) >= 12
+        and trigger.get("single_todo_review_windows", 0) >= 2
+    )
+    return ScenarioResult(
+        scenario_id="ts_multi_window_single_todo_streak_detection",
+        category="ts_single_todo_streak",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#12108",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=(
+            f"turns={trigger.get('single_todo_consecutive_turns')} "
+            f"windows={trigger.get('single_todo_review_windows')}"
+        ),
+    )
+
+
+def _scenario_ts_quiet_monitor_flood_isolation() -> ScenarioResult:
+    started = time.perf_counter()
+    runs: list[dict[str, Any]] = []
+    for i in range(6):
+        runs.append(
+            {
+                "generated_at": f"2026-12-22T01:0{i}:00+00:00",
+                "classification": "validated_progress",
+                "todo_id": "todo_flood_adv",
+                "agent_id": AGENT_ID,
+                "turn_instance_id": f"turn-adv-{i}",
+                "delivery_outcome": "outcome_progress",
+            }
+        )
+    for i in range(22):
+        runs.append(
+            {
+                "generated_at": f"2026-12-22T02:{i:02d}:00+00:00",
+                "classification": "quota_monitor_poll",
+                "todo_id": "todo_quiet_mon",
+                "agent_id": AGENT_ID,
+                "monitor_event": {
+                    "todo_id": "todo_quiet_mon",
+                    "target_key": "quiet-watch",
+                    "material_change": False,
+                    "monitor_mode": "auxiliary",
+                },
+            }
+        )
+    retained = latest_runs_with_agent_context(
+        list(reversed(runs)),
+        limit=6,
+        agent_lane_id=AGENT_ID,
+    )
+    adv_count = sum(
+        1 for row in retained if row.get("classification") == "validated_progress" and row.get("todo_id") == "todo_flood_adv"
+    )
+    passed = adv_count == 6
+    return ScenarioResult(
+        scenario_id="ts_quiet_monitor_poll_flood_isolation",
+        category="ts_poll_flood_isolation",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#12112",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=f"retained_adv={adv_count}/6",
+    )
+
+
+def _scenario_sqlite_multi_agent_lane_history_isolation(root: Path) -> ScenarioResult:
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider="sqlite")
+    _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P1",
+        text="Agent primary isolated history task",
+    )
+    index_path = runtime_root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    index_path.parent.mkdir(parents=True, exist_ok=True)
+    # 6 agent-primary advancement runs, 1 quiet monitor poll with monitor_event,
+    # followed by 10 newer agent-peer runs that would evict primary runs without lane filtering.
+    records: list[dict[str, Any]] = []
+    for i in range(6):
+        records.append(
+            {
+                "generated_at": f"2026-12-22T01:0{i}:00+00:00",
+                "classification": "validated_progress",
+                "agent_id": AGENT_ID,
+                "todo_id": "todo_primary_lane",
+                "turn_instance_id": f"turn-primary-{i}",
+                "delivery_outcome": "outcome_progress",
+            }
+        )
+    records.append(
+        {
+            "generated_at": "2026-12-22T01:10:00+00:00",
+            "classification": "quota_monitor_poll",
+            "agent_id": AGENT_ID,
+            "todo_id": "todo_primary_mon",
+            "monitor_event": {
+                "todo_id": "todo_primary_mon",
+                "target_key": "lane-watch",
+                "material_change": False,
+                "monitor_mode": "auxiliary",
+            },
+        }
+    )
+    for i in range(10):
+        records.append(
+            {
+                "generated_at": f"2026-12-22T02:{i:02d}:00+00:00",
+                "classification": "validated_progress",
+                "agent_id": PEER_AGENT_ID,
+                "todo_id": "todo_peer_noise",
+                "turn_instance_id": f"turn-peer-{i}",
+                "delivery_outcome": "outcome_progress",
+            }
+        )
+    for row in records:
+        artifact, report_path = reserve_unique_run_paths(index_path.parent, str(row["generated_at"]))
+        stored = {**row, "json_path": str(artifact), "markdown_path": str(report_path)}
+        artifact.write_text(json.dumps(stored), encoding="utf-8")
+        append_run_index_record(index_path, stored)
+    with effect_runtime_request_scope():
+        status = collect_status(
+            registry_path=registry,
+            runtime_root_override=str(runtime_root),
+            limit=6,
+            goal_id=GOAL_ID,
+            agent_lane_id=AGENT_ID,
+            include_presentation_projections=False,
+        )
+    raw_history = status.get("run_history")
+    history_map: dict[str, Any] = raw_history if isinstance(raw_history, dict) else {}
+    raw_goals = history_map.get("goals")
+    goals: list[Any] = raw_goals if isinstance(raw_goals, list) else []
+    goal_row: dict[str, Any] = next(
+        (g for g in goals if isinstance(g, dict) and g.get("id") == GOAL_ID),
+        {},
+    )
+    raw_latest = goal_row.get("latest_runs")
+    latest_runs: list[Any] = raw_latest if isinstance(raw_latest, list) else []
+    primary_adv = [
+        r for r in latest_runs if isinstance(r, dict) and r.get("agent_id") == AGENT_ID and r.get("classification") == "validated_progress"
+    ]
+    poll_with_event = [
+        r
+        for r in latest_runs
+        if isinstance(r, dict)
+        and r.get("classification") == "quota_monitor_poll"
+        and isinstance(r.get("monitor_event"), dict)
+        and r["monitor_event"].get("material_change") is False
+    ]
+    passed = len(primary_adv) >= 5 and len(poll_with_event) == 1
+    return ScenarioResult(
+        scenario_id="sqlite_multi_agent_lane_history_isolation",
+        category="multi_agent_history_isolation",
+        backend="sqlite",
+        baseline_required=False,
+        target_pr="#12115",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=f"primary_adv={len(primary_adv)} poll_event={len(poll_with_event)}",
+    )
+
+
+def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str, Any]:
+    started = time.perf_counter()
+    results: list[ScenarioResult] = []
+    with tempfile.TemporaryDirectory(prefix="loopx-11955-microeval-") as tmp:
+        base = Path(tmp)
+        for provider in backends:
+            results.append(
+                _scenario_overdue_auxiliary_monitor(
+                    base / f"{provider}-recurring", provider=provider, legacy=False
+                )
+            )
+            results.append(
+                _scenario_overdue_auxiliary_monitor(
+                    base / f"{provider}-legacy", provider=provider, legacy=True
+                )
+            )
+            results.append(
+                _scenario_restricted_monitor_denial(base / f"{provider}-denial", provider=provider)
+            )
+            results.append(
+                _scenario_material_signal_and_managed_host(
+                    base / f"{provider}-signal", provider=provider
+                )
+            )
+        results.append(_scenario_ts_restricted_preemption_skip())
+        results.append(_scenario_ts_thin_turn_due_visibility(base / "ts-thin-vis"))
+        results.append(_scenario_ts_multi_window_streak())
+        results.append(_scenario_ts_quiet_monitor_flood_isolation())
+        results.append(
+            _scenario_sqlite_multi_agent_lane_history_isolation(base / "sqlite-lane-isolation")
+        )
+
+    passed = sum(1 for r in results if r.status == "passed")
+    baseline_gaps = sum(1 for r in results if r.status == "baseline_gap")
+    failed = sum(1 for r in results if r.status == "failed")
+    replay_checks = [r.replay_idempotent for r in results if r.replay_idempotent is not None]
+    elapsed_list = [r.elapsed_ms for r in results]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "backends_verified": list(backends),
+        "token_cost_note": "deterministic_offline_zero_llm_tokens",
+        "summary": {
+            "total_count": len(results),
+            "passed_count": passed,
+            "baseline_gap_count": baseline_gaps,
+            "failed_count": failed,
+            "total_mis_interruptions": sum(r.mis_interruptions for r in results),
+            "total_unchanged_poll_quota_spend": sum(r.unchanged_poll_quota_spend for r in results),
+            "replay_idempotency_passed": bool(replay_checks) and all(replay_checks),
+            "total_elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
+            "median_scenario_ms": round(statistics.median(elapsed_list), 2) if elapsed_list else 0.0,
+        },
+        "scenarios": [asdict(r) for r in results],
+    }
+
+
+def render_markdown(report: dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        "# Issue #11955 Deterministic Micro-Evaluation",
+        "",
+        f"- Backends: `{', '.join(report['backends_verified'])}`",
+        f"- Passed: `{s['passed_count']}/{s['total_count']}` "
+        f"(baseline gaps: `{s['baseline_gap_count']}`, failed: `{s['failed_count']}`)",
+        f"- P0/Restricted Mis-Interruptions: `{s['total_mis_interruptions']}`",
+        f"- Unchanged-Poll Quota Spend: `{s['total_unchanged_poll_quota_spend']}`",
+        f"- Replay Idempotency: `{s['replay_idempotency_passed']}`",
+        f"- Wall Time: `{s['total_elapsed_ms']} ms` (median `{s['median_scenario_ms']} ms`)",
+        f"- Token Cost: `{report['token_cost_note']}`",
+        "",
+        "| Scenario | Backend | Status | Target PR | Elapsed (ms) | Detail |",
+        "|---|---|---|---|---:|---|",
+    ]
+    for row in report["scenarios"]:
+        lines.append(
+            f"| `{row['scenario_id']}` | `{row['backend']}` | `{row['status']}` | "
+            f"`{row['target_pr'] or 'main'}` | {row['elapsed_ms']} | `{row['detail']}` |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Deterministic dual-backend micro-eval for Issue #11955.")
+    parser.add_argument("--backends", default="file,sqlite", help="Comma-separated storage backends (file,sqlite).")
+    parser.add_argument("--format", choices=("json", "markdown"), default="json")
+    parser.add_argument(
+        "--require-all-pass",
+        action="store_true",
+        help="Exit non-zero if any scenario is baseline_gap or failed.",
+    )
+    parser.add_argument("--output-json", type=Path, default=None, help="Optional path to write JSON report.")
+    args = parser.parse_args(argv)
+    backends = tuple(b.strip() for b in args.backends.split(",") if b.strip())
+    if not backends or any(b not in {"file", "sqlite"} for b in backends):
+        parser.error("--backends must be a non-empty subset of file,sqlite")
+    report = run_microeval(backends=backends)
+    if args.output_json is not None:
+        args.output_json.parent.mkdir(parents=True, exist_ok=True)
+        args.output_json.write_text(json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if args.format == "markdown":
+        sys.stdout.write(render_markdown(report))
+    else:
+        sys.stdout.write(json.dumps(report, indent=2, ensure_ascii=False) + "\n")
+    summary = report["summary"]
+    if summary["failed_count"] > 0:
+        return 1
+    if args.require_all_pass and summary["baseline_gap_count"] > 0:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
