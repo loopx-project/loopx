@@ -1,0 +1,332 @@
+"""Tests for bench_ckpt tool-schema fingerprint, frozen-judge digest, and saturation guards."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+from typing import Any
+
+import pytest
+
+from benchmark.runtime.bench_ckpt import (
+    assert_resume_tool_schema_match,
+    compute_frozen_judge_digest,
+    extract_tool_schema_fingerprint,
+    pack_bench_ckpt,
+    qualify_local_bench_ckpt,
+    restore_bench_ckpt,
+    verify_bench_ckpt,
+)
+
+
+def _build_fixture(
+    tmp_path: Path,
+    *,
+    score_value: float = 1108.0,
+    include_rollout_tools: bool = True,
+) -> dict[str, Any]:
+    root = tmp_path.resolve()
+    ws = root / "src-workspace"
+    ext = root / "src-external"
+    loopx_dir = root / "src-loopx"
+    ws.mkdir()
+    ext.mkdir()
+    loopx_dir.mkdir()
+
+    # Non-summary code workspace + independent local judge script inside external_state
+    (ws / "kernel.py").write_text(
+        f"SCORE = {score_value}\n", encoding="utf-8"
+    )
+    judge_script = ext / "judge.py"
+    judge_script.write_text(
+        "import json, pathlib, sys\n"
+        "ws = pathlib.Path(sys.argv[1])\n"
+        "ns = {}\n"
+        "exec((ws / 'kernel.py').read_text(encoding='utf-8'), ns)\n"
+        "print(json.dumps({'score': float(ns['SCORE']), 'passed': True, 'metrics': {'cycles': float(ns['SCORE'])}}))\n",
+        encoding="utf-8",
+    )
+
+    tools_decl = [
+        {"name": "exec_command", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}}},
+        {"name": "apply_patch", "parameters": {"type": "object", "properties": {"input": {"type": "string"}}}},
+    ]
+    rollout = root / "rollout.jsonl"
+    events: list[dict[str, Any]] = [
+        {
+            "seq": 1,
+            "turn_id": "turn-1",
+            "type": "session_meta",
+            "payload": {"tools": tools_decl} if include_rollout_tools else {},
+        },
+        {"seq": 2, "turn_id": "turn-2", "type": "assistant", "text": "kernel step"},
+        {"seq": 3, "turn_id": "turn-3", "type": "assistant", "text": "future leak"},
+    ]
+    rollout.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+
+    # Minimal valid loopx_state ledger files (todos.json, quota.json, cooldown.json)
+    (loopx_dir / "todos.json").write_text(
+        json.dumps({"items": [{"id": "todo-1", "status": "open"}]}), encoding="utf-8"
+    )
+    (loopx_dir / "quota.json").write_text(
+        json.dumps({"settled_effect_ids": ["eff-pre-ckpt-001"]}), encoding="utf-8"
+    )
+    (loopx_dir / "cooldown.json").write_text(
+        json.dumps({"next_eligible_at_ms": 0}), encoding="utf-8"
+    )
+
+    return {
+        "workspace": ws,
+        "external_state": ext,
+        "loopx_state": loopx_dir,
+        "rollout": rollout,
+        "scorer_argv": [sys.executable, str(judge_script), str(ws)],
+        "tools_decl": tools_decl,
+        "judge_script": judge_script,
+    }
+
+
+def test_pack_verify_qualify_seals_tool_schema_frozen_judge_and_paired_eligibility(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1108.0, include_rollout_tools=True)
+    ckpt_dir = tmp_path.resolve() / "sealed-vliw-1108"
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="vliw_kernel_optimization",
+        stage="mid",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        elapsed_wall_seconds=12_000.0,
+        active_compute_seconds=9_500.0,
+        effective_turns=25,
+        max_possible_score=1000.0,
+        score_polarity="lower_is_better",
+    )
+    assert packed["tool_schema_sha256"] is not None
+    assert packed["tool_names"] == ["apply_patch", "exec_command"]
+    assert packed["frozen_judge_digest"] is not None
+    assert len(packed["frozen_judge_digest"]) == 64
+    assert packed["paired_eligible"] is True
+    assert packed["paired_ineligible_reason"] is None
+    assert packed["active_compute_seconds"] == pytest.approx(9_500.0)
+
+    verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    assert verified["tool_schema_sha256"] == packed["tool_schema_sha256"]
+    assert verified["frozen_judge_digest"] == packed["frozen_judge_digest"]
+    assert verified["paired_eligible"] is True
+
+    # Double clean restore + dual-mode qualification with matching resume tool schema (even reordered!)
+    reordered_tools = list(reversed(fx["tools_decl"]))
+    qual = qualify_local_bench_ckpt(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=tmp_path.resolve() / "qual-out",
+        resume_tool_schema=reordered_tools,
+    )
+    assert qual["passed"] is True
+    assert qual["tool_schema_verified"] is True
+    assert qual["frozen_judge_verified"] is True
+    assert qual["frozen_judge_digest"] == packed["frozen_judge_digest"]
+    assert qual["paired_eligible"] is True
+
+
+def test_restore_fails_closed_on_tool_schema_pruning_drift(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1098.0, include_rollout_tools=True)
+    ckpt_dir = tmp_path.resolve() / "sealed-vliw-1098"
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="vliw_kernel_optimization",
+        stage="deep",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+    )
+
+    # Simulate VLIW turn-55 tool-schema pruning (apply_patch dropped on resume)
+    pruned_tools = [fx["tools_decl"][0]]
+    with pytest.raises(ValueError, match="tool_schema_drift_detected"):
+        restore_bench_ckpt(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            destination=tmp_path.resolve() / "restore-pruned",
+            resume_tool_schema=pruned_tools,
+        )
+
+    # Direct helper check when checkpoint lacks tool schema stays non-fatal/unverified
+    no_fp = assert_resume_tool_schema_match(None, pruned_tools)
+    assert no_fp["checked"] is False
+    assert no_fp["matched"] is None
+
+
+def test_saturated_checkpoint_marks_paired_ineligible_and_rejects_active_gt_wall(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=2154.0, include_rollout_tools=False)
+    ckpt_dir = tmp_path.resolve() / "sealed-grid-saturated"
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_saturated_50_50",
+        stage="deep",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        max_possible_score=2154.0,
+        score_polarity="higher_is_better",
+    )
+    assert packed["paired_eligible"] is False
+    assert packed["paired_ineligible_reason"] == "score_already_saturated"
+    assert packed["active_compute_seconds"] is None
+    assert packed["tool_schema_sha256"] is None
+
+    # Active compute > elapsed wall seconds must fail closed
+    with pytest.raises(ValueError, match="active_compute_seconds cannot exceed elapsed_wall_seconds"):
+        pack_bench_ckpt(
+            destination=tmp_path.resolve() / "bad-clock",
+            task_id="bad_clock",
+            stage="early",
+            workspace=fx["workspace"],
+            external_state=fx["external_state"],
+            rollout_path=fx["rollout"],
+            turn_id="turn-2",
+            seq=2,
+            loopx_state=fx["loopx_state"],
+            scorer_argv=fx["scorer_argv"],
+            elapsed_wall_seconds=100.0,
+            active_compute_seconds=200.0,
+        )
+
+
+def test_frozen_judge_digest_is_relocation_invariant_and_detects_one_byte_mutation(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1141.0)
+    ws_a = fx["workspace"]
+    ext_a = fx["external_state"]
+    tpl = ["@PYTHON", "@EXTERNAL_STATE/judge.py", "@WORKSPACE"]
+    d1 = compute_frozen_judge_digest(
+        scorer_template_argv=tpl,
+        scorer_argv=[sys.executable, str(ext_a / "judge.py"), str(ws_a)],
+        workspace=ws_a,
+        external_state=ext_a,
+    )
+
+    # Relocate to a completely different directory -> digest MUST be identical
+    ws_b = tmp_path.resolve() / "relocated-ws"
+    ext_b = tmp_path.resolve() / "relocated-ext"
+    ws_b.mkdir()
+    ext_b.mkdir()
+    (ws_b / "kernel.py").write_text((ws_a / "kernel.py").read_text(encoding="utf-8"), encoding="utf-8")
+    (ext_b / "judge.py").write_text((ext_a / "judge.py").read_text(encoding="utf-8"), encoding="utf-8")
+    d2 = compute_frozen_judge_digest(
+        scorer_template_argv=tpl,
+        scorer_argv=[sys.executable, str(ext_b / "judge.py"), str(ws_b)],
+        workspace=ws_b,
+        external_state=ext_b,
+    )
+    assert d1 == d2
+
+    # Mutate judge.py by 1 comment -> digest MUST change
+    (ext_b / "judge.py").write_text(
+        (ext_b / "judge.py").read_text(encoding="utf-8") + "# drift\n", encoding="utf-8"
+    )
+    d3 = compute_frozen_judge_digest(
+        scorer_template_argv=tpl,
+        scorer_argv=[sys.executable, str(ext_b / "judge.py"), str(ws_b)],
+        workspace=ws_b,
+        external_state=ext_b,
+    )
+    assert d3 != d1
+
+
+def test_extract_tool_schema_fingerprint_prefers_latest_event_and_explicit_override() -> None:
+    events = [
+        {"seq": 1, "turn_id": "t1", "payload": {"tools": [{"name": "a"}]}},
+        {"seq": 2, "turn_id": "t2", "payload": {"tools": [{"name": "a"}, {"name": "b"}]}},
+    ]
+    fp_prefix = extract_tool_schema_fingerprint(events)
+    assert fp_prefix["source"] == "rollout_prefix"
+    assert fp_prefix["tool_names"] == ["a", "b"]
+    assert fp_prefix["tool_count"] == 2
+
+    fp_explicit = extract_tool_schema_fingerprint(events, explicit_tool_schema=[{"name": "c"}])
+    assert fp_explicit["source"] == "explicit"
+    assert fp_explicit["tool_names"] == ["c"]
+    assert fp_explicit["tool_schema_sha256"] != fp_prefix["tool_schema_sha256"]
+
+
+def test_cli_pack_verify_qualify_roundtrip_with_new_flags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from benchmark.runtime.bench_ckpt import main
+
+    fx = _build_fixture(tmp_path, score_value=1108.0, include_rollout_tools=False)
+    ckpt_dir = tmp_path.resolve() / "cli-sealed"
+    rc = main(
+        [
+            "pack",
+            "--destination",
+            str(ckpt_dir),
+            "--task-id",
+            "vliw_cli_test",
+            "--stage",
+            "mid",
+            "--workspace",
+            str(fx["workspace"]),
+            "--external-state",
+            str(fx["external_state"]),
+            "--rollout-path",
+            str(fx["rollout"]),
+            "--turn-id",
+            "turn-2",
+            "--seq",
+            "2",
+            "--loopx-state",
+            str(fx["loopx_state"]),
+            "--scorer-argv-json",
+            json.dumps(fx["scorer_argv"]),
+            "--elapsed-wall-seconds",
+            "10000",
+            "--active-compute-seconds",
+            "8500",
+            "--max-possible-score",
+            "950",
+            "--score-polarity",
+            "lower_is_better",
+            "--tool-schema-json",
+            json.dumps(fx["tools_decl"]),
+        ]
+    )
+    assert rc == 0
+    packed = json.loads(capsys.readouterr().out)
+    assert packed["paired_eligible"] is True
+    assert packed["active_compute_seconds"] == pytest.approx(8500.0)
+    assert packed["tool_schema_sha256"] is not None
+    assert packed["frozen_judge_digest"] is not None
+
+    rc_q = main(
+        [
+            "qualify",
+            "--root",
+            str(ckpt_dir),
+            "--expected-sha256",
+            packed["checkpoint_sha256"],
+            "--output",
+            str(tmp_path.resolve() / "cli-qual"),
+            "--resume-tool-schema-json",
+            json.dumps(fx["tools_decl"]),
+        ]
+    )
+    assert rc_q == 0
+    qual = json.loads(capsys.readouterr().out)
+    assert qual["passed"] is True
+    assert qual["tool_schema_verified"] is True
+    assert qual["frozen_judge_verified"] is True

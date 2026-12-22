@@ -8,6 +8,7 @@ summary-only archives lacking real workspace files or native rollout prefixes.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from contextlib import contextmanager
 import fcntl
 import hashlib
@@ -30,6 +31,7 @@ from loopx.control_plane.effect_runtime import effect_runtime_result
 BENCH_CKPT_SCHEMA = "bench_ckpt_manifest_v0"
 BENCH_CKPT_QUALIFICATION_SCHEMA = "bench_ckpt_qualification_v0"
 BENCH_CKPT_RESTORE_MODES = ("managed_runtime", "attached_worktree")
+_SCORE_POLARITIES = frozenset({"higher_is_better", "lower_is_better"})
 _SUMMARY_ONLY_EXTENSIONS = {".json", ".md", ".txt", ".csv"}
 _SUMMARY_ONLY_NAMES = {"evidence.json", "summary.json", "metrics.json", "receipt.json", "readme.md"}
 _SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
@@ -67,6 +69,183 @@ def _sha256_file(path: Path) -> str:
 def _canonical_sha256(payload: Any) -> str:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _normalize_tool_schema_entries(raw: Any) -> list[dict[str, Any]] | None:
+    """Normalize tool schema declarations into a deterministic sorted list of dicts."""
+    if raw is None:
+        return None
+    entries: list[dict[str, Any]] = []
+    if isinstance(raw, list):
+        if not raw:
+            return []
+        for idx, item in enumerate(raw):
+            if isinstance(item, dict):
+                name = (
+                    item.get("name")
+                    or (item.get("function", {}) if isinstance(item.get("function"), dict) else {}).get("name")
+                    or f"tool_{idx}"
+                )
+                entries.append({"name": str(name), "spec": item})
+            elif isinstance(item, str) and item.strip():
+                entries.append({"name": item.strip(), "spec": {"name": item.strip()}})
+            else:
+                raise ValueError(f"Unsupported tool schema list item at index {idx}")
+    elif isinstance(raw, dict):
+        if "tools" in raw and isinstance(raw["tools"], list):
+            return _normalize_tool_schema_entries(raw["tools"])
+        for name, spec in raw.items():
+            entries.append({"name": str(name), "spec": spec})
+    else:
+        raise ValueError("tool_schema must be a list or dict when provided")
+    entries.sort(key=lambda item: (item["name"], json.dumps(item["spec"], sort_keys=True, ensure_ascii=True)))
+    return entries
+
+
+def extract_tool_schema_fingerprint(
+    prefix_events: list[dict[str, Any]],
+    *,
+    explicit_tool_schema: Any = None,
+) -> dict[str, Any]:
+    """Extract canonical tool-schema SHA-256 from explicit input or rollout prefix."""
+    source = "absent"
+    normalized = _normalize_tool_schema_entries(explicit_tool_schema)
+    if normalized is not None:
+        source = "explicit"
+    else:
+        for ev in reversed(prefix_events):
+            if not isinstance(ev, dict):
+                continue
+            candidates: list[Any] = [ev.get("tools"), ev.get("tool_schemas")]
+            for nested_key in ("payload", "session_meta", "turn_context"):
+                nested = ev.get(nested_key)
+                if isinstance(nested, dict):
+                    candidates.extend([nested.get("tools"), nested.get("tool_schemas")])
+            found = next((c for c in candidates if isinstance(c, (list, dict)) and len(c) > 0), None)
+            if found is not None:
+                normalized = _normalize_tool_schema_entries(found)
+                source = "rollout_prefix"
+                break
+
+    if normalized is None:
+        return {
+            "present": False,
+            "source": "absent",
+            "tool_names": [],
+            "tool_count": 0,
+            "tool_schema_sha256": None,
+        }
+    tool_names = [entry["name"] for entry in normalized]
+    return {
+        "present": True,
+        "source": source,
+        "tool_names": tool_names,
+        "tool_count": len(normalized),
+        "tool_schema_sha256": _canonical_sha256(normalized),
+    }
+
+
+def assert_resume_tool_schema_match(
+    expected_sha256: str | None,
+    resume_tool_schema: Any,
+) -> dict[str, Any]:
+    """Fail closed if a resume session's tool schema drifts from the sealed checkpoint."""
+    if expected_sha256 is None:
+        return {
+            "checked": False,
+            "matched": None,
+            "expected_tool_schema_sha256": None,
+            "observed_tool_schema_sha256": None,
+            "reason": "checkpoint_has_no_tool_schema_fingerprint",
+        }
+    observed = extract_tool_schema_fingerprint([], explicit_tool_schema=resume_tool_schema)
+    obs_sha = observed["tool_schema_sha256"]
+    if obs_sha != expected_sha256:
+        raise ValueError(
+            "tool_schema_drift_detected: "
+            f"expected={expected_sha256} observed={obs_sha!r} "
+            f"(observed_tools={observed['tool_names']})"
+        )
+    return {
+        "checked": True,
+        "matched": True,
+        "expected_tool_schema_sha256": expected_sha256,
+        "observed_tool_schema_sha256": obs_sha,
+        "tool_count": observed["tool_count"],
+    }
+
+
+def compute_frozen_judge_digest(
+    *,
+    scorer_template_argv: list[str],
+    scorer_argv: list[str],
+    workspace: Path,
+    external_state: Path,
+) -> str:
+    """Compute a path-relocation-invariant SHA-256 over scorer template and local judge files."""
+    if len(scorer_template_argv) != len(scorer_argv):
+        raise ValueError("scorer_template_argv and scorer_argv must have equal length")
+    ws_root = workspace.resolve(strict=True)
+    ext_root = external_state.resolve(strict=True)
+    file_hashes: list[dict[str, Any]] = []
+    for idx, (tpl_tok, raw_tok) in enumerate(zip(scorer_template_argv, scorer_argv, strict=True)):
+        if idx == 0:
+            # Executable token (e.g. @PYTHON or /usr/bin/env) is already captured in scorer_template_argv.
+            continue
+        cand = Path(raw_tok)
+        if not cand.is_absolute():
+            ws_cand = ws_root / cand
+            ext_cand = ext_root / cand
+            if ws_cand.is_file() and not ws_cand.is_symlink():
+                cand = ws_cand
+            elif ext_cand.is_file() and not ext_cand.is_symlink():
+                cand = ext_cand
+        if cand.is_file() and not cand.is_symlink():
+            file_hashes.append(
+                {
+                    "index": idx,
+                    "template_token": tpl_tok,
+                    "file_sha256": _sha256_file(cand),
+                }
+            )
+    return _canonical_sha256(
+        {
+            "schema_version": "bench_ckpt_frozen_judge_v0",
+            "scorer_template_argv": scorer_template_argv,
+            "referenced_files": file_hashes,
+        }
+    )
+
+
+def _evaluate_paired_eligibility(
+    score: float,
+    *,
+    max_possible_score: float | None,
+    score_polarity: str,
+) -> dict[str, Any]:
+    if score_polarity not in _SCORE_POLARITIES:
+        raise ValueError(f"score_polarity must be one of {sorted(_SCORE_POLARITIES)}")
+    if max_possible_score is None:
+        return {
+            "paired_eligible": True,
+            "paired_ineligible_reason": None,
+            "max_possible_score": None,
+            "score_polarity": score_polarity,
+        }
+    if isinstance(max_possible_score, bool) or not isinstance(max_possible_score, (int, float)) or not math.isfinite(float(max_possible_score)):
+        raise ValueError("max_possible_score must be a finite number when provided")
+    bound = float(max_possible_score)
+    saturated = (
+        score >= bound - 1e-12
+        if score_polarity == "higher_is_better"
+        else score <= bound + 1e-12
+    )
+    return {
+        "paired_eligible": not saturated,
+        "paired_ineligible_reason": "score_already_saturated" if saturated else None,
+        "max_possible_score": bound,
+        "score_polarity": score_polarity,
+    }
 
 
 def _validate_non_summary_workspace(workspace: Path) -> dict[str, Any]:
@@ -501,8 +680,12 @@ def pack_bench_ckpt(
     scorer_argv: list[str],
     dead_end_fingerprints: list[str] | None = None,
     elapsed_wall_seconds: float = 0.0,
+    active_compute_seconds: float | None = None,
     effective_turns: int = 0,
     scorer_timeout_seconds: float = 120.0,
+    tool_schema: Any = None,
+    max_possible_score: float | None = None,
+    score_polarity: str = "higher_is_better",
     extra_metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Pack and seal a self-contained entity benchmark checkpoint in one command."""
@@ -510,6 +693,16 @@ def pack_bench_ckpt(
         raise ValueError("task_id must be a valid non-empty identifier")
     if not isinstance(stage, str) or not _SAFE_TOKEN_RE.fullmatch(stage):
         raise ValueError("stage must be a valid non-empty identifier")
+    if active_compute_seconds is not None:
+        if (
+            isinstance(active_compute_seconds, bool)
+            or not isinstance(active_compute_seconds, (int, float))
+            or not math.isfinite(float(active_compute_seconds))
+            or float(active_compute_seconds) < 0.0
+        ):
+            raise ValueError("active_compute_seconds must be a finite non-negative number")
+        if float(elapsed_wall_seconds) > 0.0 and float(active_compute_seconds) > float(elapsed_wall_seconds) + 1e-6:
+            raise ValueError("active_compute_seconds cannot exceed elapsed_wall_seconds")
     destination = _physical(destination, must_exist=False)
     workspace = _physical(workspace, must_exist=True)
     external_state = _physical(external_state, must_exist=True)
@@ -520,15 +713,29 @@ def pack_bench_ckpt(
     prefix_events, visible_history_sha256 = extract_visible_history_prefix(
         rollout_path, turn_id=turn_id, seq=seq
     )
+    tool_schema_fp = extract_tool_schema_fingerprint(
+        prefix_events, explicit_tool_schema=tool_schema
+    )
     _check_session_copies(external_state, visible_history_sha256)
     scorer_template = _relative_scorer_argv(
         scorer_argv, workspace=workspace, external_state=external_state
+    )
+    frozen_judge_digest = compute_frozen_judge_digest(
+        scorer_template_argv=scorer_template,
+        scorer_argv=scorer_argv,
+        workspace=workspace,
+        external_state=external_state,
     )
     score_receipt = _run_independent_scorer(
         scorer_argv,
         workspace=workspace,
         external_state=external_state,
         timeout_seconds=scorer_timeout_seconds,
+    )
+    paired_eligibility = _evaluate_paired_eligibility(
+        float(score_receipt["score"]),
+        max_possible_score=max_possible_score,
+        score_polarity=score_polarity,
     )
     normalized_dead_ends = sorted(
         {str(fp).strip() for fp in (dead_end_fingerprints or []) if str(fp).strip()}
@@ -551,6 +758,10 @@ def pack_bench_ckpt(
             "rollout_filename": "rollout-prefix.jsonl",
             "rollout_sha256": _sha256_file(frozen_rollout),
             "visible_history_sha256": visible_history_sha256,
+            "tool_schema_sha256": tool_schema_fp["tool_schema_sha256"],
+            "tool_schema_source": tool_schema_fp["source"],
+            "tool_names": tool_schema_fp["tool_names"],
+            "tool_count": tool_schema_fp["tool_count"],
         }
         (session_dir / "session-prefix-meta.json").write_text(
             json.dumps(session_meta, indent=2, sort_keys=True) + "\n", encoding="utf-8"
@@ -563,6 +774,7 @@ def pack_bench_ckpt(
             "task_id": task_id,
             "stage": stage,
             "scorer_template_argv": scorer_template,
+            "frozen_judge_digest": frozen_judge_digest,
             "score": score_receipt["score"],
             "metrics": score_receipt["metrics"],
             "passed": score_receipt["passed"],
@@ -598,8 +810,12 @@ def pack_bench_ckpt(
             "native_session": session_meta,
             "loopx_state": loopx_summary,
             "score_receipt": receipt_payload,
+            "paired_eligibility": paired_eligibility,
             "dead_end_fingerprints": normalized_dead_ends,
             "elapsed_wall_seconds": float(elapsed_wall_seconds),
+            "active_compute_seconds": (
+                float(active_compute_seconds) if active_compute_seconds is not None else None
+            ),
             "effective_turns": int(effective_turns),
             **({"extra_metadata": extra_metadata} if extra_metadata else {}),
         }
@@ -626,7 +842,15 @@ def pack_bench_ckpt(
         "turn_id": turn_id,
         "seq": seq,
         "visible_history_sha256": visible_history_sha256,
+        "tool_schema_sha256": tool_schema_fp["tool_schema_sha256"],
+        "tool_names": tool_schema_fp["tool_names"],
+        "frozen_judge_digest": frozen_judge_digest,
         "score": score_receipt["score"],
+        "paired_eligible": paired_eligibility["paired_eligible"],
+        "paired_ineligible_reason": paired_eligibility["paired_ineligible_reason"],
+        "active_compute_seconds": (
+            float(active_compute_seconds) if active_compute_seconds is not None else None
+        ),
         "dead_end_count": len(normalized_dead_ends),
         "settled_effect_count": len(loopx_summary["settled_effect_ids"]),
     }
@@ -687,10 +911,40 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
     score_receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
     if score_receipt != metadata.get("score_receipt"):
         raise ValueError("Materialized score-receipt.json differs from point_metadata.score_receipt")
-    _materialize_scorer_argv(
-        list(score_receipt.get("scorer_template_argv", [])),
+    scorer_template = list(score_receipt.get("scorer_template_argv", []))
+    materialized_scorer = _materialize_scorer_argv(
+        scorer_template,
         workspace=root / "components" / "workspace",
         external_state=root / "components" / "external_state",
+    )
+    sealed_judge_digest = score_receipt.get("frozen_judge_digest")
+    if isinstance(sealed_judge_digest, str) and sealed_judge_digest:
+        observed_judge_digest = compute_frozen_judge_digest(
+            scorer_template_argv=scorer_template,
+            scorer_argv=materialized_scorer,
+            workspace=root / "components" / "workspace",
+            external_state=root / "components" / "external_state",
+        )
+        if observed_judge_digest != sealed_judge_digest:
+            raise ValueError(
+                f"frozen_judge_drift_detected: expected={sealed_judge_digest} observed={observed_judge_digest}"
+            )
+    else:
+        sealed_judge_digest = None
+
+    sealed_tool_sha = session_meta.get("tool_schema_sha256")
+    if session_meta.get("tool_schema_source") == "rollout_prefix":
+        observed_tool_fp = extract_tool_schema_fingerprint(prefix)
+        if observed_tool_fp["tool_schema_sha256"] != sealed_tool_sha:
+            raise ValueError(
+                f"tool_schema_drift_detected: sealed={sealed_tool_sha!r} "
+                f"observed={observed_tool_fp['tool_schema_sha256']!r}"
+            )
+
+    paired_elig = metadata.get("paired_eligibility")
+    paired_eligible = paired_elig.get("paired_eligible", True) if isinstance(paired_elig, dict) else True
+    paired_ineligible_reason = (
+        paired_elig.get("paired_ineligible_reason") if isinstance(paired_elig, dict) else None
     )
 
     return {
@@ -703,7 +957,15 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
         "turn_id": session_meta["turn_id"],
         "seq": session_meta["seq"],
         "visible_history_sha256": observed_history_sha,
+        "tool_schema_sha256": sealed_tool_sha if isinstance(sealed_tool_sha, str) else None,
+        "tool_names": list(session_meta.get("tool_names", []))
+        if isinstance(session_meta.get("tool_names"), list)
+        else [],
+        "frozen_judge_digest": sealed_judge_digest,
         "score": float(score_receipt["score"]),
+        "paired_eligible": bool(paired_eligible),
+        "paired_ineligible_reason": paired_ineligible_reason,
+        "active_compute_seconds": metadata.get("active_compute_seconds"),
         "workspace_file_count": ws_summary["file_count"],
         "settled_effect_ids": loopx_summary["settled_effect_ids"],
         "dead_end_fingerprints": list(metadata.get("dead_end_fingerprints", [])),
@@ -712,7 +974,7 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
 
 
 @contextmanager
-def clone_exclusive_lock(clone_root: Path):
+def clone_exclusive_lock(clone_root: Path) -> Iterator[Path]:
     """Acquire a clone-private non-blocking exclusive lock; never share across clones."""
     lock_path = _physical(clone_root, must_exist=True) / "clone.lock"
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
@@ -750,6 +1012,7 @@ def restore_bench_ckpt(
     mode: str = "managed_runtime",
     clone_id: str | None = None,
     scorer_timeout_seconds: float = 120.0,
+    resume_tool_schema: Any = None,
 ) -> dict[str, Any]:
     """Materialize an isolated clean restore clone and verify exact score parity."""
     if mode not in BENCH_CKPT_RESTORE_MODES:
@@ -757,6 +1020,17 @@ def restore_bench_ckpt(
     checkpoint_root = _physical(checkpoint_root, must_exist=True)
     destination = _physical(destination, must_exist=False)
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
+    tool_schema_check = (
+        assert_resume_tool_schema_match(verified["tool_schema_sha256"], resume_tool_schema)
+        if resume_tool_schema is not None
+        else {
+            "checked": False,
+            "matched": None,
+            "expected_tool_schema_sha256": verified["tool_schema_sha256"],
+            "observed_tool_schema_sha256": None,
+            "reason": "resume_tool_schema_not_supplied",
+        }
+    )
 
     destination.mkdir(mode=0o700)
     materialized = destination / "materialized"
@@ -807,6 +1081,8 @@ def restore_bench_ckpt(
         "source_turn_id": verified["turn_id"],
         "source_seq": verified["seq"],
         "visible_history_sha256": verified["visible_history_sha256"],
+        "tool_schema_sha256": verified["tool_schema_sha256"],
+        "frozen_judge_digest": verified["frozen_judge_digest"],
         "isolated_lock_file": "clone.lock",
         "isolated_runtime_dir": "loopx_state",
         "isolated_workspace_dir": "workspace",
@@ -817,11 +1093,25 @@ def restore_bench_ckpt(
     binding_path.chmod(0o600)
 
     score_receipt = verified["manifest"]["point_metadata"]["score_receipt"]
+    scorer_template = list(score_receipt["scorer_template_argv"])
     scorer_argv = _materialize_scorer_argv(
-        list(score_receipt["scorer_template_argv"]),
+        scorer_template,
         workspace=workspace_dst,
         external_state=external_dst,
     )
+    restored_judge_digest: str | None = None
+    if verified["frozen_judge_digest"] is not None:
+        restored_judge_digest = compute_frozen_judge_digest(
+            scorer_template_argv=scorer_template,
+            scorer_argv=scorer_argv,
+            workspace=workspace_dst,
+            external_state=external_dst,
+        )
+        if restored_judge_digest != verified["frozen_judge_digest"]:
+            raise ValueError(
+                f"frozen_judge_drift_detected: expected={verified['frozen_judge_digest']} "
+                f"observed={restored_judge_digest}"
+            )
     with clone_exclusive_lock(destination):
         restored_score = _run_independent_scorer(
             scorer_argv,
@@ -848,6 +1138,11 @@ def restore_bench_ckpt(
         "native_session": str(session_dst),
         "checkpoint_sha256": expected_sha256,
         "visible_history_sha256": verified["visible_history_sha256"],
+        "tool_schema_sha256": verified["tool_schema_sha256"],
+        "tool_schema_check": tool_schema_check,
+        "frozen_judge_digest": restored_judge_digest,
+        "paired_eligible": verified["paired_eligible"],
+        "paired_ineligible_reason": verified["paired_ineligible_reason"],
         "expected_score": expected_score,
         "restored_score": restored_score["score"],
         "score_exact_match": True,
@@ -861,6 +1156,7 @@ def qualify_local_bench_ckpt(
     expected_sha256: str,
     output_dir: Path,
     scorer_timeout_seconds: float = 120.0,
+    resume_tool_schema: Any = None,
 ) -> dict[str, Any]:
     """Double independent clean restore + dual-mode Managed/Attached isolation proof."""
     checkpoint_root = _physical(checkpoint_root, must_exist=True)
@@ -880,6 +1176,7 @@ def qualify_local_bench_ckpt(
         mode="managed_runtime",
         clone_id="qualify-managed-a",
         scorer_timeout_seconds=scorer_timeout_seconds,
+        resume_tool_schema=resume_tool_schema,
     )
     restore_b = restore_bench_ckpt(
         checkpoint_root=checkpoint_root,
@@ -888,6 +1185,7 @@ def qualify_local_bench_ckpt(
         mode="attached_worktree",
         clone_id="qualify-attached-b",
         scorer_timeout_seconds=scorer_timeout_seconds,
+        resume_tool_schema=resume_tool_schema,
     )
 
     # Prove simultaneous dual-mode lock isolation + mutation isolation.
@@ -935,6 +1233,21 @@ def qualify_local_bench_ckpt(
         "turn_id": verified["turn_id"],
         "seq": verified["seq"],
         "visible_history_sha256": verified["visible_history_sha256"],
+        "tool_schema_sha256": verified["tool_schema_sha256"],
+        "tool_schema_verified": bool(
+            restore_a["tool_schema_check"]["matched"] is True
+            and restore_b["tool_schema_check"]["matched"] is True
+        )
+        if resume_tool_schema is not None and verified["tool_schema_sha256"] is not None
+        else None,
+        "frozen_judge_digest": verified["frozen_judge_digest"],
+        "frozen_judge_verified": (
+            verified["frozen_judge_digest"] is not None
+            and restore_a["frozen_judge_digest"] == restore_b["frozen_judge_digest"] == verified["frozen_judge_digest"]
+        ),
+        "paired_eligible": verified["paired_eligible"],
+        "paired_ineligible_reason": verified["paired_ineligible_reason"],
+        "active_compute_seconds": verified["active_compute_seconds"],
         "captured_score": float(verified["score"]),
         "restore_a_score": restore_a["restored_score"],
         "restore_b_score": restore_b["restored_score"],
@@ -969,7 +1282,11 @@ def main(argv: list[str] | None = None) -> int:
     p_pack.add_argument("--scorer-argv-json", type=json.loads, required=True)
     p_pack.add_argument("--dead-end-fingerprint", action="append", default=[])
     p_pack.add_argument("--elapsed-wall-seconds", type=float, default=0.0)
+    p_pack.add_argument("--active-compute-seconds", type=float, default=None)
     p_pack.add_argument("--effective-turns", type=int, default=0)
+    p_pack.add_argument("--tool-schema-json", type=json.loads, default=None)
+    p_pack.add_argument("--max-possible-score", type=float, default=None)
+    p_pack.add_argument("--score-polarity", choices=sorted(_SCORE_POLARITIES), default="higher_is_better")
 
     p_verify = sub.add_parser("verify", help="Verify entity completeness and SHA-256 manifest")
     p_verify.add_argument("--root", type=Path, required=True)
@@ -981,11 +1298,13 @@ def main(argv: list[str] | None = None) -> int:
     p_restore.add_argument("--destination", type=Path, required=True)
     p_restore.add_argument("--mode", choices=BENCH_CKPT_RESTORE_MODES, default="managed_runtime")
     p_restore.add_argument("--clone-id", default=None)
+    p_restore.add_argument("--resume-tool-schema-json", type=json.loads, default=None)
 
     p_qual = sub.add_parser("qualify", help="Double clean restore + dual-mode isolation qualification")
     p_qual.add_argument("--root", type=Path, required=True)
     p_qual.add_argument("--expected-sha256", required=True)
     p_qual.add_argument("--output", type=Path, required=True)
+    p_qual.add_argument("--resume-tool-schema-json", type=json.loads, default=None)
 
     args = parser.parse_args(argv)
     if args.command == "pack":
@@ -1002,7 +1321,11 @@ def main(argv: list[str] | None = None) -> int:
             scorer_argv=args.scorer_argv_json,
             dead_end_fingerprints=args.dead_end_fingerprint,
             elapsed_wall_seconds=args.elapsed_wall_seconds,
+            active_compute_seconds=args.active_compute_seconds,
             effective_turns=args.effective_turns,
+            tool_schema=args.tool_schema_json,
+            max_possible_score=args.max_possible_score,
+            score_polarity=args.score_polarity,
         )
     elif args.command == "verify":
         out = verify_bench_ckpt(args.root.resolve(), expected_sha256=args.expected_sha256)
@@ -1014,12 +1337,14 @@ def main(argv: list[str] | None = None) -> int:
             destination=args.destination.resolve(),
             mode=args.mode,
             clone_id=args.clone_id,
+            resume_tool_schema=args.resume_tool_schema_json,
         )
     else:
         out = qualify_local_bench_ckpt(
             checkpoint_root=args.root.resolve(),
             expected_sha256=args.expected_sha256,
             output_dir=args.output.resolve(),
+            resume_tool_schema=args.resume_tool_schema_json,
         )
     print(json.dumps(out, indent=2, sort_keys=True))
     return 0
