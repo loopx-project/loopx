@@ -1051,7 +1051,7 @@ def _journal_observation(
                 return None
             facts.update(planned_todo=selected.get("todo_id"), has_usage=journal.get("host_attempt_usage", {}) != {},
                          settlement_matches="settlement_result" in journal)
-        if watch or review or bound_gap:
+        if watch or review or bound_gap or execution.get("result_kind") == "host_failure":
             facts.update(
                 host=journal["host"],
                 attempt=journal["host_attempt_count"],

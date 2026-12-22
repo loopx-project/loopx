@@ -540,6 +540,7 @@ def _handle_turn_command_scoped(
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
+                    automatic_todo_ids=native_task_selector.automatic_ids if native_task_selector else (),
                 )
 
             from .turn_action_selection import resolve_fresh_turn

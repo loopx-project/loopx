@@ -21,7 +21,7 @@ import {
 import {
   blockedReplanWriteback, completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat,
 } from "./turn_result.ts";
-import { normalizeHostFailure } from "./host_failure.ts";
+import { hostFailureRecordRequest, normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
   type LoopXTurnRouteValue, type LoopDispositionValue } from "./turn_contract_generated.ts";
@@ -825,8 +825,18 @@ function directProgress(params: JsonObject): boolean {
   }
   const receipt = object(previous.receipt), eligibility = object(receipt.commit_eligibility);
   const actor = object(params.actor), later = object(next.receipt);
+  // A later independent commit can retire a failed selection, never retry
+  // the timed-out host or count the old attempt as progress.
+  const failure = object(previous.host_failure), observed = object(params.stop_observation);
+  const exhausted = previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted";
+  const timedOut = failure.kind === "executor_timeout" && previous.error_code == null
+    && previous.mode === "run_once" && object(previous.host).kind === params.source
+    && object(previous.host).executable === "built-in" && previous.resume_turn_key === receipt.turn_key
+    && typeof observed.attempt === "number" && Number.isSafeInteger(observed.attempt) && observed.attempt > 0
+    && isDeepStrictEqual(failure, hostFailureRecordRequest({kind: failure.kind, attempt_text: String(observed.attempt)}))
+    && failedBeforeTaskValidation(previous, observed);
   return params.indexed === true && previous.status === "failed" && previous.result_kind === "host_failure"
-    && previous.error_code === "quota_exhausted" && object(previous.host_failure).kind === "quota_exhausted"
+    && (exhausted || timedOut)
     && previous.quota_slot_spend_count === 0 && previous.settlement_result == null
     && (effects.state_written === true || effects.state_written === false)
     && eligibility.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false

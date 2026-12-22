@@ -440,7 +440,6 @@ def _resolve_managed_advancement_operation_id(
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None, wake_decision: Mapping[str, Any] | None = None,
-    renewed: set[str] | None = None,
     controller: Any = None, index: ManagedHistory | None = None,
 ) -> str | None:
     """Delegate bounded validated_progress continuation to control_plane.turn_driver.loop_controller."""
@@ -449,7 +448,7 @@ def _resolve_managed_advancement_operation_id(
         decision_for=lambda _, turn: quota_decision if quota_decision is not None else (
             decision_builder(turn) if decision_builder is not None else None
         ), max_turns=max_turns, on_wait=on_wait, on_limit=on_limit, recover=recover,
-        quota_recover=quota_recover, controller=controller, index=index, wake_decision=wake_decision, renewed=renewed,
+        quota_recover=quota_recover, controller=controller, index=index, wake_decision=wake_decision,
     )
 
 
@@ -485,7 +484,6 @@ def _next_advancement(
     recover: Recover | None = None,
     quota_recover: QuotaRecover | None = None,
     max_turns: int | None = None, wake_decision: Mapping[str, Any] | None = None,
-    renewed: set[str] | None = None,
     drift_facts: Mapping[str, Any] | None = None,
 ) -> str | None:
     """One bounded attempt chain per revision. A suggestion is never an execution receipt."""
@@ -683,10 +681,8 @@ def _next_advancement(
                     continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
                 if followup and followup[0].get("resume_todo_id") == final_todo:
-                    # A bound repair restores eligibility. It must not jump
-                    # ahead of a choice the agent already made.
-                    if renewed is not None and receipt and receipt.status == "stopped":
-                        renewed.add(final_todo)
+                    # A reopened bound task is eligible again. Only an
+                    # earlier explicit choice can restore a selection.
                     due = True
                     return
                 if followup:
@@ -1073,9 +1069,9 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         return None
     # A previous choice stays stopped even when the remaining portfolio
     # no longer requires an explicit selection.
-    renewed: set[str] = set()
+    resumed_choices: set[str] = set()
     held = held_choice_ids(
-        service.store, session_row, actor, guard, revisions, controller=service.controller, index=index, renewed=renewed,
+        service.store, session_row, actor, guard, revisions, controller=service.controller, index=index, renewed=resumed_choices,
     )
     if held:
         latest_due = quota_cooldown_due_ms(history[0]) if history else None
@@ -1111,11 +1107,11 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             recover=recovery_probe(service, actor, todo_id=tid),
             quota_recover=quota_recovery_probe(service, actor, todo_id=tid),
             decision_builder=partial(decision_for, tid), controller=service.controller, index=index,
-            wake_decision=guard, renewed=renewed,
+            wake_decision=guard,
         )
         if not candidate:
             continue
-        if not select or tid in renewed or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
+        if not select or tid in resumed_choices or ADVANCEMENT_QUOTA_RETRY_PREFIX in candidate:
             offers = {tid: candidate}
             break
         offers[tid] = candidate
