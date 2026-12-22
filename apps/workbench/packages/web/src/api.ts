@@ -2201,8 +2201,12 @@ export class Api {
       note ? { decision, note } : { decision },
     );
   }
-  stewardInterruptAgent(threadId: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
-    return this.request('POST', `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`, {});
+  stewardInterruptAgent(threadId: string, expectedAlertId?: string): Promise<{ threadId: string; wasRunning: boolean; dequeuedTaskId: string | null; droppedQueued: number; taskId: string | null }> {
+    return this.request(
+      'POST',
+      `/api/steward/agents/${encodeURIComponent(threadId)}/interrupt`,
+      expectedAlertId !== undefined ? { expectedAlertId } : {},
+    );
   }
   stewardAckConcern(concernId: string): Promise<StewardConcernRecord> {
     return this.request('POST', `/api/steward/concerns/${encodeURIComponent(concernId)}/ack`, {});
@@ -2224,12 +2228,12 @@ export class Api {
   }
   stewardDismissAlert(
     threadId: string,
-    opts?: { resumeAuthFence?: boolean },
+    opts: { expectedAlertId: string; resumeAuthFence?: boolean },
   ): Promise<{ threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null }> {
     return this.request(
       'POST',
       `/api/steward/supervision/alerts/${encodeURIComponent(threadId)}/dismiss`,
-      opts?.resumeAuthFence ? { resumeAuthFence: true } : {},
+      opts,
     );
   }
   stewardDismissCoreAction(proposalId: string): Promise<{ proposalId: string; dismissed: boolean; dismissedAt: string }> {

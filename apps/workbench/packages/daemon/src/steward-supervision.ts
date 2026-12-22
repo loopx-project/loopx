@@ -1014,6 +1014,10 @@ function normalizeSupervisionActions(input?: readonly unknown[]): StewardSupervi
  * Autonomous rule-first Supervision, Worker Closeout, Independent Reviewer (<=2 rework rounds),
  * and Local Project Memory service for Workbench Steward (Slice 3).
  */
+function supervisionAlertId(row: Pick<SupervisionStateRow, 'thread_id' | 'alert_kind' | 'alert_turn_id'>): string {
+  return `alert:${row.thread_id}:${row.alert_kind ?? 'alert'}:${row.alert_turn_id ?? 'cur'}`;
+}
+
 export class StewardSupervisionService {
   readonly memory: StewardProjectMemoryStore;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -2945,58 +2949,92 @@ export class StewardSupervisionService {
     return { threadId, dismissed: true };
   }
 
+  private currentAlert(threadId: string, expectedAlertId?: string): SupervisionStateRow {
+    const state = this.getState(threadId);
+    if (!state?.alert_kind) throw new HttpError(404, 'supervision_alert_not_found');
+    // Older clients may still dismiss ordinary warnings by thread. Account actions must
+    // identify the exact alert, including between a new turn starting and the next tick.
+    if (expectedAlertId === undefined && (state.alert_kind === 'auth_expired' || state.alert_kind === 'usage_limit')) {
+      throw new HttpError(400, 'expected_alert_id_required');
+    }
+    if (expectedAlertId !== undefined && (
+      expectedAlertId !== supervisionAlertId(state) ||
+      state.alert_turn_id !== this.opts.store.latestStartedTurn(threadId)?.turnId ||
+      this.opts.dispatch.isThreadFenced(threadId)
+    )) {
+      throw new HttpError(409, 'supervision_alert_changed');
+    }
+    return state;
+  }
+
+  assertInterruptAlert(threadIdRaw: string, expectedAlertId: string): void {
+    const threadId = (threadIdRaw ?? '').trim();
+    const state = this.currentAlert(threadId, expectedAlertId);
+    if (state.alert_kind !== 'no_progress' || this.opts.store.getThread(threadId)?.status !== 'running') {
+      throw new HttpError(409, 'supervision_alert_changed');
+    }
+  }
+
   dismissAlert(
     threadIdRaw: string,
-    opts: { resumeAuthFence?: boolean } = {},
+    opts: { expectedAlertId?: string; resumeAuthFence?: boolean } = {},
   ): { threadId: string; dismissed: boolean; resumedLoopScopeKey?: string | null } {
     const threadId = (threadIdRaw ?? '').trim();
-    const state = this.getState(threadId);
-    if (!state || !state.alert_kind) throw new HttpError(404, 'supervision_alert_not_found');
-    const previousKind = state.alert_kind;
-    state.alert_dismissed_turn_id = state.alert_turn_id ?? state.last_turn_id;
-    state.alert_kind = null;
-    state.alert_turn_id = null;
-    state.alert_summary = null;
-    state.alert_detail = null;
-    state.updated_at = new Date(this.now()).toISOString();
-    this.upsertState(state);
+    return this.opts.store.transaction(() => {
+      const state = this.currentAlert(threadId, opts.expectedAlertId);
+      const previousKind = state.alert_kind!;
+      const turnId = state.alert_turn_id;
+      if (opts.resumeAuthFence && previousKind !== 'auth_expired' && previousKind !== 'usage_limit') {
+        throw new HttpError(409, 'supervision_alert_changed');
+      }
+      state.alert_dismissed_turn_id = turnId ?? state.last_turn_id;
+      state.alert_kind = null;
+      state.alert_turn_id = null;
+      state.alert_summary = null;
+      state.alert_detail = null;
+      state.updated_at = new Date(this.now()).toISOString();
+      this.upsertState(state);
 
-    let resumedLoopScopeKey: string | null = null;
-    if (opts.resumeAuthFence && (previousKind === 'auth_expired' || previousKind === 'usage_limit')) {
-      const task = this.opts.dispatch.latestTaskForThread(threadId);
-      if (task?.returnRoute?.channel === 'main_conversation') {
-        try {
-          this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
-        } catch {
-          return { threadId, dismissed: true, resumedLoopScopeKey: null };
-        }
-        const loopScope = {
-          goalId: task.returnRoute.goalId ?? null,
-          parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
-        };
-        const scope = this.opts.dispatch.resolveMainScope(loopScope);
-        const policy = this.readLoopPolicy(scope);
-        // Only lift a fence automatically created by the matching auth/quota error; never override an owner revoke.
-        if (policy && !policy.enabled && policy.pausedReason === previousKind &&
-            (!scope.goalInstanceId || policy.scopeKey === this.loopPolicyKey(scope))) {
-          const nowIso = new Date(this.now()).toISOString();
-          this.opts.store.db
-            .prepare(
-              `UPDATE steward_loop_supervision_policy
-               SET auto_grant = 1, paused_reason = NULL, updated_at = ?
-               WHERE scope_key = ?`,
-            )
-            .run(nowIso, policy.scopeKey);
-          this.logEvent(
-            'loop_supervision_resumed',
-            `账号恢复后已解除 ${previousKind} 暂停围栏（${policy.scopeKey}）`,
-            { taskId: task.id, threadId },
-          );
-          resumedLoopScopeKey = policy.scopeKey;
+      let resumedLoopScopeKey: string | null = null;
+      if (opts.resumeAuthFence && opts.expectedAlertId && (previousKind === 'auth_expired' || previousKind === 'usage_limit')) {
+        const task = this.opts.dispatch.latestTaskForThread(threadId);
+        if (task?.returnRoute?.channel === 'main_conversation') {
+          let routeValid = true;
+          try {
+            this.opts.dispatch.assertMainRouteBinding(task.returnRoute);
+          } catch {
+            routeValid = false;
+          }
+          if (routeValid) {
+            const loopScope = {
+              goalId: task.returnRoute.goalId ?? null,
+              parentThreadId: task.returnRoute.parentThreadId ?? task.returnRoute.originId ?? null,
+            };
+            const scope = this.opts.dispatch.resolveMainScope(loopScope);
+            const policy = this.readLoopPolicy(scope);
+            // Only lift a fence automatically created by the matching auth/quota error; never override an owner revoke.
+            if (policy && !policy.enabled && policy.pausedReason === previousKind &&
+                (!scope.goalInstanceId || policy.scopeKey === this.loopPolicyKey(scope))) {
+              const nowIso = new Date(this.now()).toISOString();
+              this.opts.store.db
+                .prepare(
+                  `UPDATE steward_loop_supervision_policy
+                   SET auto_grant = 1, paused_reason = NULL, updated_at = ?
+                   WHERE scope_key = ?`,
+                )
+                .run(nowIso, policy.scopeKey);
+              this.logEvent(
+                'loop_supervision_resumed',
+                `账号恢复后已解除 ${previousKind} 暂停围栏（${policy.scopeKey}）`,
+                { taskId: task.id, threadId, turnId },
+              );
+              resumedLoopScopeKey = policy.scopeKey;
+            }
+          }
         }
       }
-    }
-    return { threadId, dismissed: true, ...(resumedLoopScopeKey ? { resumedLoopScopeKey } : {}) };
+      return { threadId, dismissed: true, ...(resumedLoopScopeKey ? { resumedLoopScopeKey } : {}) };
+    });
   }
 
   /** Shared read/automatic-effect exit rule; dismissal never means acceptance. */
@@ -3166,7 +3204,7 @@ export class StewardSupervisionService {
           ? this.opts.manager.agentLoginInfo(thread.agent)
           : null;
       out.push({
-        id: `alert:${row.thread_id}:${row.alert_turn_id ?? 'cur'}`,
+        id: supervisionAlertId(row),
         alertKind: row.alert_kind as StewardSupervisionAlert['alertKind'],
         threadId: row.thread_id,
         threadTitle: thread.title,
