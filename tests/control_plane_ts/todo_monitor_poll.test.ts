@@ -370,6 +370,39 @@ test("current leased Monitor atomically observes and creates work without renewi
 });
 
 
+test("timezone-less monitor observation stamps successor clocks in UTC", async () => {
+  const previousTz = process.env.TZ;
+  process.env.TZ = "Asia/Shanghai";
+  try {
+    const observe = async (generatedAt: string) => {
+      const {store, request} = await seeded();
+      const result = await executeCoordinationMonitorPoll(store, {
+        ...request, observation: {...request.observation, generated_at: generatedAt},
+      });
+      assert.equal(result.status, "applied", JSON.stringify(result));
+      const after = await store.loadAuthority();
+      assert.equal(after.status, "loaded");
+      if (after.status !== "loaded") throw new Error("authority unavailable");
+      const todos = after.head.todos as JsonObject[];
+      const monitor = todos.find(todo => todo.todo_id === "todo_monitor")!;
+      const successor = todos.find(todo => todo.todo_id !== monitor.todo_id)!;
+      return {monitor, successor};
+    };
+    const naive = await observe("2026-09-01T12:00:00");
+    assert.equal(naive.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(naive.successor.updated_at, "2026-09-01T12:00:00Z");
+    const offset = await observe("2026-09-01T20:00:00+08:00");
+    assert.equal(offset.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(offset.successor.updated_at, "2026-09-01T12:00:00Z");
+    const utc = await observe("2026-09-01T12:00:00Z");
+    assert.equal(utc.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(utc.successor.updated_at, "2026-09-01T12:00:00Z");
+  } finally {
+    if (previousTz === undefined) delete process.env.TZ;
+    else process.env.TZ = previousTz;
+  }
+});
+
 test("guarded canonical requests require the versioned receiver contract", async () => {
   const {pollLocalCoordinationMonitor} = await import("../../loopx/control_plane/coordination/local_authority_runtime.ts");
   const oldSchema = await pollLocalCoordinationMonitor({schema_version: "loopx_coordination_monitor_poll_request_v2",
