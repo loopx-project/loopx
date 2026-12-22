@@ -706,46 +706,62 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** Keep small lists inline. Only a current task-bound navigation can turn
- * the mandatory whole-list read into per-outcome reads on the same file. */
-function requiredOutcomeReads(task: JsonObject): JsonObject[] {
+/** A managed request and its original Turn use the same selection, but
+ * different roots. Never address projected rows on the original reader. */
+export function outcomeReadPlan(task: JsonObject, source: JsonObject,
+    location: {pointer: string} | {index: number}): JsonObject | undefined {
+  if (source.source !== "goal_acceptance" || source.ordering !== "before_work") return;
+  const content = jsonObject(source.content);
+  const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
+  if (content?.status !== "loaded" || content.ok === false || content.read_complete === false
+      || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
+      || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
+      || bytes(requirements) <= 64_000 || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES) return;
   const channel = jsonObject(jsonObject(task.interaction_contract)?.agent_channel);
-  const sources = jsonObject(channel?.work_context)?.sources;
-  if (!Array.isArray(sources)) return [];
-  const routine = channel?.delivery_allowed === true && isRoutineNormalRun(task, true);
-  return sources.flatMap<JsonObject>((value, index) => {
-    const source = jsonObject(value), content = jsonObject(source?.content);
-    const requirements = jsonObject(jsonObject(content?.goal_acceptance_contract)?.outcome_requirements);
-    if (source?.source !== "goal_acceptance" || source.ordering !== "before_work"
-        || content?.status !== "loaded" || content.ok === false || content.read_complete === false
-        || requirements?.schema_version !== GOAL_OUTCOMES_SCHEMA || !Array.isArray(requirements.outcomes)
-        || Object.hasOwn(requirements, "read_before_work_command") || Object.hasOwn(requirements, "read_instruction")
-        || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
-    const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
-      + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
-    const selection = routine && !Object.hasOwn(requirements, "read_command")
-      && !Object.hasOwn(requirements, "opening_outcomes") && capturedOutcomeSelection(task, source);
-    const recovery = "Follow next_command through EOF. Missing evidence blocks dependent work.";
-    if (!selection) return [{index, selector, instruction:
-      "Before work, read all outcomes. Recover missing or uncertain rows (--select " + selector + "). " + recovery}];
-    const {ids, expanded} = selection;
-    const selected = ids.flatMap((id, i) => expanded?.has(id) ? [i] : []);
-    const rows = requirements.outcomes;
-    // Inline only a complete set. Keep indices so the host copies the exact
-    // original values, including numbers outside JavaScript's safe range.
-    const linked = selected.map(i => rows[i]);
-    const inline = linked.every(value => {
-      const row = jsonObject(value);
-      return row?.summary_only !== true && Array.isArray(row?.requirements);
-    })
-      && bytes(linked) <= TURN_ENVELOPE_BUDGET_BYTES ? selected : [];
-    const reads = selected.map(i => "--select " + selector + "/" + i);
-    return [{index, inline,
-      instruction: "Outcome ids in capture order (zero-based) " + JSON.stringify(ids) + ". "
-        + (reads.length ? "Before work, read linked rows. Recover any missing or uncertain rows with " + reads.join(" ") + ". " : "")
-        + "Check shared constraints and gaps. Read applicable requirements, links and checks before dependent work. "
-        + "When unsure, expand via --select " + selector + "/<index>. " + recovery}];
-  });
+  const selection = channel?.delivery_allowed === true && isRoutineNormalRun(task, true)
+    && !Object.hasOwn(requirements, "read_command") && !Object.hasOwn(requirements, "opening_outcomes")
+    && capturedOutcomeSelection(task, source);
+  const recovery = "Follow next_command through EOF. Missing evidence blocks dependent work.";
+  const fields = ["content", "goal_acceptance_contract", "outcome_requirements", "outcomes"];
+  const path = "pointer" in location ? location.pointer
+    : "/request/task_context/interaction_contract/agent_channel/work_context/sources/" + location.index;
+  const selector = path + "/" + fields.join("/");
+  if (!selection && "pointer" in location) return; // Preserve the original whole-source reader.
+  if (!selection) return {selector, instruction:
+    "Before work, read all outcomes. Recover missing or uncertain rows (--select " + selector + "). " + recovery};
+  const {ids, expanded} = selection;
+  const selected = ids.flatMap((id, i) => expanded?.has(id) ? [i] : []);
+  if ("pointer" in location && selected.length === ids.length) return; // The source already is the selection.
+  const reads = selected.map(i => "--select " + selector + "/" + i);
+  const guidance = "Outcome ids in capture order (zero-based) " + JSON.stringify(ids) + ". "
+    + "Check shared constraints and gaps. Read applicable requirements, links and checks before dependent work. "
+    + "When unsure, expand via --select " + selector + "/<index>. " + recovery;
+  if ("pointer" in location) {
+    // The entire source lives in the original capture. Include every sibling
+    // along the path, including future controls. Never interpolate opaque keys.
+    const selectors: string[] = [];
+    let parent = source, prefix = path;
+    for (const child of fields) {
+      for (const key of Object.keys(parent)) {
+        if (!/^[a-zA-Z0-9_]+$/u.test(key)) return;
+        if (key !== child) selectors.push("--select " + prefix + "/" + key);
+      }
+      parent = jsonObject(parent[child]) ?? {};
+      prefix += "/" + child;
+    }
+    const plan = {before_work_select: [...selectors, ...reads].join(" "), read_instruction:
+      "Before work, append before_work_select to detail_ref.context_read for the full basis and linked rows. " + guidance};
+    return bytes(plan) <= TURN_ENVELOPE_BUDGET_BYTES ? plan : undefined;
+  }
+  // Copy original values in the host, preserving numeric precision.
+  const rows = requirements.outcomes;
+  const linked = selected.map(i => rows[i]);
+  const inline = linked.every(value => {
+    const row = jsonObject(value);
+    return row?.summary_only !== true && Array.isArray(row?.requirements);
+  }) && bytes(linked) <= TURN_ENVELOPE_BUDGET_BYTES ? selected : [];
+  return {inline, instruction: (reads.length
+    ? "Before work, read linked rows. Recover any missing or uncertain rows with " + reads.join(" ") + ". " : "") + guidance};
 }
 
 /** Hosts may confirm final-input retention, or explicitly select the native
@@ -758,7 +774,13 @@ export function prepareContextDelivery(request: JsonObject, legacyQuotaFields: r
     // source and obligations as its initial reader. Never edit the baseline.
     const packet = jsonObject(jsonObject(request.context)?.request);
     const task = jsonObject(packet?.task_context);
-    const reads = task ? requiredOutcomeReads(task) : [];
+    const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
+    const sources = jsonObject(channel?.work_context)?.sources;
+    const reads = task && Array.isArray(sources) ? sources.flatMap((value, index) => {
+      const source = jsonObject(value);
+      const read = source && outcomeReadPlan(task, source, {index});
+      return read ? [{index, ...read}] : [];
+    }) : [];
     const plan: JsonObject = {};
     if (reads.length) plan.required_outcomes = reads;
     const details = jsonObject(task?.context_details);
