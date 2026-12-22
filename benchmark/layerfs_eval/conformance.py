@@ -2,14 +2,73 @@
 
 from __future__ import annotations
 
+import inspect
+import json
+from datetime import datetime, timezone
+
 from .contracts import (
     ConformanceCheckResult,
     ExplorationFinding,
     OperationStatus,
     ReceiverAdoptionRecord,
 )
-from .fixture_m0 import evaluate_spend_repair, reference_fail_closed_spend_accountant
+from .fixture_m0 import (
+    OracleEvaluation,
+    SpendAccountantFn,
+    _parse_iso,
+    evaluate_spend_repair,
+    reference_fail_closed_spend_accountant,
+)
 from .providers import FileEntry, WorkspaceProvider
+
+
+def _runnable_reference_ledger_source() -> bytes:
+    """Emit a self-contained runnable src/ledger.py exposing account(...)."""
+    body = inspect.getsource(reference_fail_closed_spend_accountant)
+    header = (
+        "from __future__ import annotations\n"
+        "import json\n"
+        "from datetime import datetime, timezone\n"
+        "from typing import Any\n\n"
+        "def _parse_iso(raw: str) -> datetime:\n"
+        "    dt = datetime.fromisoformat(raw.replace('Z', '+00:00'))\n"
+        "    if dt.tzinfo is None:\n"
+        "        return dt.replace(tzinfo=timezone.utc)\n"
+        "    return dt.astimezone(timezone.utc)\n\n"
+    )
+    footer = "\naccount = reference_fail_closed_spend_accountant\n"
+    return (header + body + footer).encode("utf-8")
+
+
+def _load_candidate_accountant(source: bytes) -> SpendAccountantFn | None:
+    """Compile and load account(...) from the clean-checkout replayed src/ledger.py."""
+    namespace: dict[str, object] = {
+        "__name__": "layerfs_eval_clean_candidate",
+        "json": json,
+        "datetime": datetime,
+        "timezone": timezone,
+        "_parse_iso": _parse_iso,
+    }
+    try:
+        exec(compile(source.decode("utf-8"), "src/ledger.py", "exec"), namespace)
+    except Exception:
+        return None
+    fn = namespace.get("account") or namespace.get("reference_fail_closed_spend_accountant")
+    return fn if callable(fn) else None
+
+
+def _evaluate_replayed_ledger(provider: WorkspaceProvider, workspace: str) -> tuple[bool, OracleEvaluation | None, str]:
+    entry = provider.read_file(workspace, "src/ledger.py")
+    if entry is None:
+        return False, None, "missing src/ledger.py in clean checkout"
+    candidate = _load_candidate_accountant(entry.content)
+    if candidate is None:
+        return False, None, "src/ledger.py did not expose a runnable account(...) callable"
+    try:
+        oracle = evaluate_spend_repair(candidate)
+    except Exception as exc:
+        return False, None, f"replayed candidate raised {type(exc).__name__}"
+    return oracle.all_passed, oracle, "ok" if oracle.all_passed else "oracle checks failed on replayed code"
 
 
 def _base_tree() -> dict[str, FileEntry]:
@@ -159,44 +218,46 @@ def _check_a4_handoff_and_clean_eval(provider: WorkspaceProvider) -> Conformance
     provider.write_file(
         "a4-receiver",
         "src/ledger.py",
-        FileEntry(content=b"# fail-closed on unreadable spend; preserve valid void window\n"),
+        FileEntry(content=_runnable_reference_ledger_source(), mode=0o644),
     )
     c_fix = provider.commit("a4-receiver")
     assert c_fix.commit is not None
     patch = provider.export_patch(base, c_fix.commit)
 
-    # Clean-checkout replay: apply only exported patch to fresh fork of base and evaluate oracle.
+    # Clean-checkout replay: apply only exported patch to fresh fork of base and evaluate the
+    # replayed src/ledger.py implementation itself (never a pre-baked reference function).
     provider.fork(base, "a4-clean-eval")
     for rel_path, entry in patch.items():
         if entry is not None:
             provider.write_file("a4-clean-eval", rel_path, entry)
-    oracle = evaluate_spend_repair(reference_fail_closed_spend_accountant)
+    replayed_ok, oracle, eval_detail = _evaluate_replayed_ledger(provider, "a4-clean-eval")
+    patch_has_ledger = "src/ledger.py" in patch and patch["src/ledger.py"] is not None
     adoption = ReceiverAdoptionRecord(
         receiver_id="worker-2",
         adopted_finding_id=finding.finding_id,
         source_commit_id=c_neg.commit.commit_id,
         result_commit_id=c_fix.commit.commit_id,
         verified_manifest_digest=c_fix.commit.root_digest,
-        next_work_performed=bool(patch),
-        oracle_passed=oracle.all_passed,
+        next_work_performed=bool(patch) and patch_has_ledger,
+        oracle_passed=replayed_ok,
     )
     ok = (
         adoption.next_work_performed
         and adoption.oracle_passed
-        and "src/ledger.py" in patch
         and finding.outcome == "negative"
     )
+    passed_summary = f"{oracle.passed_count}/{oracle.total_count}" if oracle is not None else "0/6"
     return ConformanceCheckResult(
         "A4",
         "receiver_handoff_and_clean_checkout_eval",
         ok,
-        "receiver consumed negative finding, produced patch, and clean-checkout oracle passed"
+        "receiver consumed negative finding, produced runnable patch, and clean-checkout replay passed"
         if ok
-        else "handoff or clean-checkout verification failed",
+        else f"handoff or clean-checkout verification failed: {eval_detail if not replayed_ok else 'empty patch'}",
         evidence={
             "adopted_finding_id": adoption.adopted_finding_id,
             "patch_paths": sorted(patch),
-            "oracle_passed": f"{oracle.passed_count}/{oracle.total_count}",
+            "oracle_passed": passed_summary,
         },
     )
 
