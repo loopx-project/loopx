@@ -12,7 +12,7 @@ import {
   bind, catalogDescription, catalogRoleLabel, describeSurfaceAction, describeSurfaceIssue, historyTailState, measuredSamples, metricReadingState,
   nextGoalSurfaceStage, parseStitchLoop, parseStitchLoops, readGoalSurfaceAction, readGoalSurfaceChangedEvent, readGoalSurfaceDocument, readGoalSurfaceMode, resolveBinding,
   resolveJsonPointer, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel, writeGoalSurfaceMode,
-  type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDocument,
+  type A2UIComponent, type A2UIIssueCode, type A2UISurfaceSpec, type A2UIValidationIssue, type GoalSurfaceDataModel, type GoalSurfaceDocument,
   type GoalSurfaceChangedEvent, type GoalSurfaceLoopState, type GoalSurfaceMetric, type GoalSurfaceStage, type StitchLoop,
 } from '../src/a2ui/goal-surface';
 import GoalSurfaceRenderer, { GoalSurfaceCanvas } from '../src/components/GoalSurfaceRenderer';
@@ -20,7 +20,7 @@ import { GoalSurfaceInspector, type GoalSurfaceInspectorScope } from '../src/com
 import { SurfaceNode, type SurfaceContext } from '../src/components/GoalSurfaceCatalog';
 import { GoalDetails } from '../src/components/GoalDetails';
 import { GoalItemActions } from '../src/components/GoalItemActions';
-import { GoalSurfaceOverview } from '../src/components/GoalSurfaceOverview';
+import { GoalSurfaceOverview, resolveSurfaceOverviewState } from '../src/components/GoalSurfaceOverview';
 import { IconSparkle } from '../src/components/icons';
 import { DemoApi, DemoError } from '../src/demo/DemoApi';
 import { demoData } from '../src/demo/data';
@@ -2084,4 +2084,145 @@ test('briefing takes precedence over exploration, rebinds live counts and only d
   assert.equal(says(canvas().findByProps({ className: 'gs-metric-num' })), '9');
   assert.equal(canvas().findAllByProps({ className: 'gs-track-discuss' }).length, 0);
   assert.doesNotMatch(says(canvas()), /Discuss rollout/);
+});
+
+test('resolveSurfaceOverviewState honestly separates loading, empty, error, stale, unknown and ready', () => {
+  const baseData: GoalSurfaceDataModel = {
+    goal: { id: 'g', title: 'Keep latency low', status: 'active' },
+    evidence: [],
+  };
+  assert.equal(resolveSurfaceOverviewState({ detail: undefined, data: { ...baseData, goal: { id: 'g', title: 'T', status: '' } }, tree: null, active: false }), 'loading');
+  assert.equal(resolveSurfaceOverviewState({ detailFailed: true, data: baseData, tree: null, active: false }), 'error');
+  assert.equal(resolveSurfaceOverviewState({ data: { ...baseData, metric: { label: 'P95', current: null, freshness: 'unavailable', history: [] } }, tree: null, active: false }), 'error');
+  assert.equal(resolveSurfaceOverviewState({ data: { ...baseData, verifySummary: { packStatus: 'unavailable', passedGates: 0, totalGates: 0, guards: [] } }, tree: null, active: false }), 'error');
+  assert.equal(resolveSurfaceOverviewState({ surfaceStale: true, data: baseData, tree: null, active: true }), 'stale');
+  assert.equal(resolveSurfaceOverviewState({ data: { ...baseData, metric: { label: 'P95', current: 180, freshness: 'stale', history: [180] } }, tree: null, active: true }), 'stale');
+  assert.equal(resolveSurfaceOverviewState({ status: 'unknown', data: { ...baseData, goal: { id: 'g', title: 'T', status: 'unknown' } }, tree: null, active: false }), 'unknown');
+  assert.equal(resolveSurfaceOverviewState({ data: { ...baseData, metric: { label: 'P95', current: null, freshness: 'fresh', history: [] } }, tree: null, active: false }), 'unknown');
+  assert.equal(resolveSurfaceOverviewState({ data: { ...baseData, verifySummary: { packStatus: 'absent', passedGates: 0, totalGates: 0, guards: [] } }, tree: null, active: false }), 'empty');
+  assert.equal(resolveSurfaceOverviewState({ status: 'active', data: baseData, tree: null, active: true }), 'ready');
+});
+
+test('GoalSurfaceOverview renders in-place owner-gate decision frame, resolves with readback and collapses to quiet', async context => {
+  context.after(unmountAll);
+  const pendingTree = {
+    revision: 3,
+    objective: 'Keep P95 under 180ms',
+    firstScreenMode: 'compact_gates' as const,
+    activeTier: 'owner_gated' as const,
+    pairedAbbaActive: false,
+    outOfTreeSealActive: false,
+    l4BranchingActive: false,
+    milestoneStatus: 'awaiting_owner_gate',
+    gates: [
+      { id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated' as const, verdict: 'failed' as const, thresholdLabel: '<= 180ms', counterexampleRef: null, sealedHoldout: true, externalPackId: null, addedBy: 'owner' as const },
+    ],
+    metrics: [],
+    pendingOwnerGate: {
+      gateId: 'gate-p95',
+      requestedBy: 'codex',
+      requestedAt: '2026-12-22T08:00:00Z',
+      reason: 'Agent asks to relax P95 threshold from 180ms to 230ms.',
+      violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+    },
+    turnGuidance: null,
+  };
+  const overviewGoal: LoopxGoal = {
+    goalId: 'g-gate', title: 'Keep P95 under 180ms', status: 'pending_approval', activationState: 'active',
+    objective: 'Keep P95 under 180ms', parentId: null, agents: [], lifecyclePhase: null, updatedAt: null,
+  };
+  const overviewDetail: LoopxGoalDetail = {
+    goalId: 'g-gate', title: 'Keep P95 under 180ms', activationState: 'active', status: 'pending_approval', waitingOn: 'owner',
+    recommendedAction: 'Review P95 owner gate', hostTurns: null, channel: null, monitors: [],
+    userTodos: { items: [], total: 0, done: 0, open: 0, complete: true },
+    agentTodos: { items: [], total: 1, done: 0, open: 1, complete: true },
+  };
+  const dataModel: GoalSurfaceDataModel = {
+    goal: { id: 'g-gate', title: 'Keep P95 under 180ms', status: 'pending_approval' },
+    acceptanceTree: pendingTree,
+    evidence: [],
+  };
+
+  // 1. Read-only mode must show decision frame details without write buttons and never duplicate acceptance-owner-gate.
+  const readOnlyView = await render(React.createElement(GoalSurfaceOverview, {
+    reader: { goal: overviewGoal, tree: pendingTree, writable: false, onOpen() {} },
+    detail: overviewDetail,
+    data: dataModel,
+    children: null,
+  }));
+  assert.equal(readOnlyView.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 1);
+  assert.equal(readOnlyView.root.findAllByProps({ 'data-testid': 'gs-decision-reject' }).length, 0);
+  assert.equal(readOnlyView.root.findAllByProps({ 'data-testid': 'gs-decision-approve' }).length, 0);
+  assert.equal(readOnlyView.root.findAllByProps({ 'data-testid': 'acceptance-owner-gate' }).length, 0);
+
+  // 2. Writable mode executes readAcceptance -> resolveTreeOwnerGate -> immediate readback collapse to quiet.
+  const calls: Array<{ method: string; body?: Record<string, unknown> }> = [];
+  const realFetch = globalThis.fetch;
+  context.after(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+    calls.push({ method, body });
+    const resolved = method === 'POST' && body?.action === 'resolve-tree-gate';
+    return new Response(JSON.stringify({
+      ok: true,
+      goal_id: 'g-gate',
+      provider_revision: resolved ? 'rev-4' : 'rev-3',
+      goal_acceptance_contract: {
+        lifecycle_state: 'active',
+        outcomes: [],
+        checks: null,
+        acceptance_tree: {
+          schema_version: 'loopx_goal_acceptance_tree_v0',
+          revision: resolved ? 4 : 3,
+          objective: 'Keep P95 under 180ms',
+          first_screen_mode: 'compact_gates',
+          active_tier: resolved ? 'default_on' : 'owner_gated',
+          paired_abba_active: false,
+          out_of_tree_seal_active: false,
+          l4_branching_active: false,
+          milestone_status: resolved ? 'in_progress' : 'awaiting_owner_gate',
+          gates: [{ id: 'gate-p95', title: 'P95 <= 180ms', tier: 'owner_gated', verdict: 'failed', threshold: { operator: '<=', value: 180, unit: 'ms' }, counterexample_ref: null, sealed_holdout_ref: 'sealed:p95', external_pack_id: null, added_by: 'owner' }],
+          metrics: [],
+          pending_owner_gate: resolved ? null : {
+            gate_id: 'gate-p95',
+            requested_by_agent_id: 'codex',
+            requested_at: '2026-12-22T08:00:00Z',
+            reason: 'Agent asks to relax P95 threshold from 180ms to 230ms.',
+            violations: [{ code: 'relax_sealed_threshold', subject: 'gate-p95', detail: 'Attempted to relax sealed threshold' }],
+          },
+          turn_guidance: null,
+        },
+      },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+  }) as typeof fetch;
+
+  let changedCount = 0;
+  const writableView = await render(React.createElement(GoalSurfaceOverview, {
+    reader: { goal: overviewGoal, tree: pendingTree, writable: true, onOpen() {} },
+    token: 'tok-owner',
+    detail: overviewDetail,
+    data: dataModel,
+    onChanged: () => { changedCount += 1; },
+    children: null,
+  }));
+  assert.equal(writableView.root.findAllByProps({ 'data-testid': 'gs-decision-reject' }).length, 1);
+  assert.equal(writableView.root.findAllByProps({ 'data-testid': 'gs-decision-approve' }).length, 1);
+  await act(async () => {
+    writableView.root.findByProps({ 'data-testid': 'gs-decision-reject' }).props.onClick();
+  });
+  await settle();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0]!.method, 'GET');
+  assert.equal(calls[1]!.method, 'POST');
+  assert.equal(calls[1]!.body?.action, 'resolve-tree-gate');
+  assert.equal(calls[1]!.body?.expected_provider_revision, 'rev-3');
+  assert.deepEqual(calls[1]!.body?.document, { decision: 'reject' });
+  assert.equal(changedCount, 1);
+  assert.equal(writableView.root.findAllByProps({ 'data-testid': 'gs-decision-frame' }).length, 0, 'frame collapses to quiet after readback');
+  assert.equal(writableView.root.findAllByProps({ 'data-testid': 'gs-decision-resolved' }).length, 1);
+
+  // 3. Mobile CSS keeps acceptance-empty button flush-right instead of drifting at 25px.
+  const loopxCss = readFileSync(new URL('../src/loopx/loopx.css', import.meta.url), 'utf8');
+  assert.doesNotMatch(loopxCss, /\.acceptance-empty\s*>\s*button\s*\{\s*margin-inline-start:\s*25px/);
 });

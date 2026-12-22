@@ -744,6 +744,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
           ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            writable: (Boolean(bound) || localOwnerAuthenticated) && goal.activationState === 'active' && !readOnlySession,
             cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
             onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
