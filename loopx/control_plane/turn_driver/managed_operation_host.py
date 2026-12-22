@@ -8,24 +8,57 @@ module transports those requests and returns only canonical pending locators.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..collaboration.action_store import ChatActionStore
-from ...chat.actions import ChatActionService
-from ..collaboration.goal_instance_scope import collaboration_goal_scope
-from ..collaboration.operation_delivery_journal import OperationDeliveryJournalRouteConflict
-from ..collaboration.operation_handoff import (
-    agent_operation_action,
-    managed_operation_binding_current,
-    pending_operation_handoffs,
-)
-from ..collaboration.operation_wake import require_current_operation_scope
-from ..effect_runtime import EffectRuntimeRejected
-from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
-from .operation_requests import BoundOperationRequest
+if TYPE_CHECKING:
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+    from .operation_requests import BoundOperationRequest
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "ChatActionStore": ("..collaboration.action_store", "ChatActionStore"),
+    "ChatActionService": ("...chat.actions", "ChatActionService"),
+    "collaboration_goal_scope": ("..collaboration.goal_instance_scope", "collaboration_goal_scope"),
+    "OperationDeliveryJournalRouteConflict": (
+        "..collaboration.operation_delivery_journal",
+        "OperationDeliveryJournalRouteConflict",
+    ),
+    "agent_operation_action": ("..collaboration.operation_handoff", "agent_operation_action"),
+    "managed_operation_binding_current": (
+        "..collaboration.operation_handoff",
+        "managed_operation_binding_current",
+    ),
+    "pending_operation_handoffs": ("..collaboration.operation_handoff", "pending_operation_handoffs"),
+    "require_current_operation_scope": ("..collaboration.operation_wake", "require_current_operation_scope"),
+    "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
+    "FirstPartyHostGoalAdmission": (
+        "..goals.first_party_host_admission",
+        "FirstPartyHostGoalAdmission",
+    ),
+    "BoundOperationRequest": (".operation_requests", "BoundOperationRequest"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def _operation_surface(host: str) -> str:
@@ -139,7 +172,7 @@ def operation_tool_handler(
                        if frozen_request is not None else {}),
                 }
             if action == "pending":
-                with collaboration_goal_scope(
+                with _resolve("collaboration_goal_scope")(
                     registry_path,
                     goal_id=lineage["goal_id"],
                     agents=(lineage["agent_id"],),
@@ -153,7 +186,7 @@ def operation_tool_handler(
                     ).hexdigest()
                     return {
                         "ok": True,
-                        **pending_operation_handoffs(
+                        **_resolve("pending_operation_handoffs")(
                             runtime_root,
                             lineage["goal_id"],
                             lineage["agent_id"],
@@ -185,8 +218,8 @@ def operation_tool_handler(
                 if request.get("action_kind") != "operation.execute":
                     raise ValueError("operation tool prepares only typed operations")
                 request["normalized_parameters"] = terms
-                service = ChatActionService(
-                    store=ChatActionStore.for_runtime(runtime_root),
+                service = _resolve("ChatActionService")(
+                    store=_resolve("ChatActionStore").for_runtime(runtime_root),
                     registry_path=registry_path,
                 )
                 return {
@@ -202,7 +235,7 @@ def operation_tool_handler(
             }
             return {
                 "ok": True,
-                **agent_operation_action(
+                **_resolve("agent_operation_action")(
                     runtime_root,
                     registry_path,
                     proposal_id=arguments["proposal_id"],
@@ -212,7 +245,7 @@ def operation_tool_handler(
                     outcome=arguments.get("outcome"),
                 ),
             }
-        except EffectRuntimeRejected as exc:
+        except _resolve("EffectRuntimeRejected") as exc:
             if exc.diagnostic_code == "operation_source_route_ambiguous":
                 return {"ok": False, "error": "operation_source_route_ambiguous",
                         "execution_allowed": False,
@@ -222,7 +255,7 @@ def operation_tool_handler(
                             "Select a registered return audience with --codex-operation-source-route-json in the host invocation; source routing is not executor authority."
                         )}
             return {"ok": False, "error": "operation_admission_rejected", "execution_allowed": False}
-        except OperationDeliveryJournalRouteConflict as exc:
+        except _resolve("OperationDeliveryJournalRouteConflict") as exc:
             return {"ok": False, "error": exc.blocker, "execution_allowed": False, "next_action": str(exc)}
         except (ValueError, KeyError, TypeError, RuntimeError):
             # Private payloads, paths and adapter error text never enter the model tool error.
@@ -244,7 +277,7 @@ def require_confirmed_operation_resume(
     """Recheck the existing wake authority before either native process starts."""
     if confirmed_operation_id is None:
         return
-    store = ChatActionStore(runtime_root / "chat" / "actions")
+    store = _resolve("ChatActionStore")(runtime_root / "chat" / "actions")
     proposal = store.load(confirmed_operation_id)
     session_plan = request.get("session") or {}
     if proposal is None or binding is None or session_plan.get("action") != "resume":
@@ -255,10 +288,10 @@ def require_confirmed_operation_resume(
     parameters = proposal["normalized_parameters"]
     if not isinstance(parameters, Mapping):
         raise ValueError("confirmed operation parameters are malformed")
-    require_current_operation_scope(registry_path, parameters)
+    _resolve("require_current_operation_scope")(registry_path, parameters)
     store._agent_operation_plan(
         proposal, action="wake",
-        binding_current=managed_operation_binding_current(runtime_root, parameters),
+        binding_current=_resolve("managed_operation_binding_current")(runtime_root, parameters),
         launch_context={"host": host, "operation_tools": True,
                         "iteration_context": (session_plan.get("context_policy") or {}).get("mode")},
         executor_route={
@@ -273,11 +306,11 @@ def operation_continuations(
     *, runtime_root: Path, registry_path: Path, lineage: Mapping[str, str],
     route: Mapping[str, str], goal_ref: dict[str, str] | None,
 ) -> list[dict[str, Any]]:
-    with collaboration_goal_scope(
+    with _resolve("collaboration_goal_scope")(
         registry_path, goal_id=lineage["goal_id"], agents=(lineage["agent_id"],),
         caller_goal_ref=goal_ref, require_active=True,
     ) as scope:
-        pending = pending_operation_handoffs(
+        pending = _resolve("pending_operation_handoffs")(
             runtime_root, lineage["goal_id"], lineage["agent_id"],
             registry_path=registry_path, scope=scope, executor_route=route,
             cursor_scope=hashlib.sha256(json.dumps(route, sort_keys=True).encode()).hexdigest(),
@@ -296,7 +329,7 @@ def record_operation_start(
 ) -> None:
     """Called only after the adapter authenticates native Turn acceptance."""
     for locator in continuations:
-        agent_operation_action(
+        _resolve("agent_operation_action")(
             runtime_root, registry_path, proposal_id=locator["operation_id"],
             actor={**route, "model": model, "reasoning_effort": reasoning_effort,
                    "host_turn_id": host_turn_id},

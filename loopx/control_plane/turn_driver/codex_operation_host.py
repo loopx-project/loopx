@@ -8,6 +8,7 @@ An attached Desktop conversation is never resumed or impersonated here.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import os
 import shutil
@@ -15,31 +16,62 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...chat.agent import CodexChatAgentError, CodexChatAgentSession, materialize_codex_thread
-from ...extensions.codex_native_child import native_child_observer
-from ...hosts.codex_capabilities import (
-    CODEX_APP_SERVER_HOST_CAPABILITIES as CODEX_APP_SERVER_HOST_CAPABILITIES,
-)
-from ..goals.first_party_host_admission import (
-    FirstPartyHostGoalAdmission,
-    FirstPartyHostRuntimeRejected,
-)
-from . import managed_operation_host as operations
-from .codex_cli import (
-    _checked_prompt_context,
-    collaboration_mcp_turn_environment,
-    normalize_codex_stdio_mcp_server,
-    prepare_codex_cli_input,
-    normalize_codex_result,
-)
-from .codex_sessions import _lineage, select_managed_operation_session
-from .host_candidate import assert_turn_host_request_version
-from .host_failure import BuiltInHostError, bind_recovery_native_session
-from .operation_requests import (
-    operation_request_source, request_reference_instruction,
-)
+if TYPE_CHECKING:
+    from ..goals.first_party_host_admission import FirstPartyHostGoalAdmission
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "CodexChatAgentError": ("...chat.agent", "CodexChatAgentError"),
+    "CodexChatAgentSession": ("...chat.agent", "CodexChatAgentSession"),
+    "materialize_codex_thread": ("...chat.agent", "materialize_codex_thread"),
+    "native_child_observer": ("...extensions.codex_native_child", "native_child_observer"),
+    "CODEX_APP_SERVER_HOST_CAPABILITIES": (
+        "...hosts.codex_capabilities",
+        "CODEX_APP_SERVER_HOST_CAPABILITIES",
+    ),
+    "FirstPartyHostGoalAdmission": (
+        "..goals.first_party_host_admission",
+        "FirstPartyHostGoalAdmission",
+    ),
+    "FirstPartyHostRuntimeRejected": (
+        "..goals.first_party_host_admission",
+        "FirstPartyHostRuntimeRejected",
+    ),
+    "operations": (".managed_operation_host", None),
+    "_checked_prompt_context": (".codex_cli", "_checked_prompt_context"),
+    "collaboration_mcp_turn_environment": (".codex_cli", "collaboration_mcp_turn_environment"),
+    "normalize_codex_stdio_mcp_server": (".codex_cli", "normalize_codex_stdio_mcp_server"),
+    "prepare_codex_cli_input": (".codex_cli", "prepare_codex_cli_input"),
+    "normalize_codex_result": (".codex_cli", "normalize_codex_result"),
+    "_lineage": (".codex_sessions", "_lineage"),
+    "select_managed_operation_session": (".codex_sessions", "select_managed_operation_session"),
+    "assert_turn_host_request_version": (".host_candidate", "assert_turn_host_request_version"),
+    "BuiltInHostError": (".host_failure", "BuiltInHostError"),
+    "bind_recovery_native_session": (".host_failure", "bind_recovery_native_session"),
+    "operation_request_source": (".operation_requests", "operation_request_source"),
+    "request_reference_instruction": (".operation_requests", "request_reference_instruction"),
+}
+
+
+def _resolve(name: str) -> Any:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    module = importlib.import_module(module_name, __package__)
+    return module if attr_name is None else getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 TRANSPORT = "app-server-operation-tools-v0"
 _RUNNING_GOAL_CHECK_SECONDS = 1.0
@@ -63,7 +95,7 @@ def run_codex_operation_host(
     operation_request_file: Path | None = None,
     operation_request_sha256: str | None = None,
 ) -> dict[str, Any]:
-    assert_turn_host_request_version(request)
+    _resolve("assert_turn_host_request_version")(request)
     if sandbox not in {"read-only", "workspace-write"}:
         raise ValueError("operation tools require a restricted Codex execution sandbox")
     if not model or not reasoning_effort:
@@ -72,18 +104,18 @@ def run_codex_operation_host(
         )
     # Complete work/Goal preparation must precede process or session effects.
     # Keep the later prompt preparation as a fresh check after native startup.
-    checked = (_checked_prompt_context(request, include_session_lineage=True)
+    checked = (_resolve("_checked_prompt_context")(request, include_session_lineage=True)
                if "work_contract" in request else None)
-    lineage = _lineage(request, checked_lineage=checked["session_lineage"] if checked is not None else None)
+    lineage = _resolve("_lineage")(request, checked_lineage=checked["session_lineage"] if checked is not None else None)
     if not all(lineage.values()):
         raise ValueError("managed operation tools require a Todo-bound Turn")
-    mcp_server = normalize_codex_stdio_mcp_server(mcp_server)
+    mcp_server = _resolve("normalize_codex_stdio_mcp_server")(mcp_server)
     from .codex_worker_identity import load_worker_identity
 
     worker = load_worker_identity(runtime_root, registry_path)
     if worker is not None and (sandbox != "read-only" or mcp_server is not None):
         raise ValueError("isolated managed Codex requires read-only operation tools without a Core-provided MCP server")
-    request_source = operation_request_source(operation_request_file, operation_request_sha256)
+    request_source = _resolve("operation_request_source")(operation_request_file, operation_request_sha256)
     resolved_bin = shutil.which(codex_bin)
     if not resolved_bin:
         raise ValueError("Codex executable is unavailable")
@@ -107,7 +139,7 @@ def run_codex_operation_host(
         profile["worker_identity"] = {"uid": worker.uid, "gid": worker.gid}
     if request_source is not None:
         profile["operation_request"] = request_source.profile(source_route)
-    admission = goal_admission or FirstPartyHostGoalAdmission.for_plan(
+    admission = goal_admission or _resolve("FirstPartyHostGoalAdmission").for_plan(
         registry_path=registry_path,
         goal_id=lineage["goal_id"], planned_goal_ref=request.get("goal_ref"), agent_id=lineage["agent_id"],
     )
@@ -116,20 +148,21 @@ def run_codex_operation_host(
     profile_digest = hashlib.sha256(
         json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    selection = select_managed_operation_session(
+    selection = _resolve("select_managed_operation_session")(
         runtime_root, request=request, lineage=lineage, host="codex-cli",
         transport=TRANSPORT, profile_digest=profile_digest, model=model,
         reasoning_effort=reasoning_effort, goal_admission=goal_admission,
     )
     binding = selection.binding
-    request = bind_recovery_native_session(request, binding["session_id"] if binding else None)
-    operations.require_confirmed_operation_resume(
+    request = _resolve("bind_recovery_native_session")(request, binding["session_id"] if binding else None)
+    ops = _resolve("operations")
+    ops.require_confirmed_operation_resume(
         runtime_root=runtime_root, registry_path=registry_path, request=request,
         lineage=lineage, binding=binding, host="codex-cli", profile_digest=profile_digest,
         model=model, reasoning_effort=reasoning_effort,
         confirmed_operation_id=confirmed_operation_id,
     )
-    mcp_turn_environment = collaboration_mcp_turn_environment(
+    mcp_turn_environment = _resolve("collaboration_mcp_turn_environment")(
         mcp_server, turn_key=request["turn_key"], lineage=lineage, project=project,
     )
     host_config = (
@@ -164,7 +197,7 @@ def run_codex_operation_host(
             yield
 
     try:
-        session = CodexChatAgentSession.start(
+        session = _resolve("CodexChatAgentSession").start(
             codex_bin=codex_bin,
             work_dir=project,
             goal_id=lineage["goal_id"],
@@ -175,7 +208,7 @@ def run_codex_operation_host(
             model=model,
             reasoning_effort=reasoning_effort,
             resume_thread_id=binding["session_id"] if binding else None,
-            dynamic_tools=[operations.OPERATION_TOOL],
+            dynamic_tools=[ops.OPERATION_TOOL],
             host_config=host_config,
             managed_context_reader=worker is None,
             **({"worker_identity": worker} if worker is not None else {}),
@@ -186,13 +219,13 @@ def run_codex_operation_host(
         )
 
         if binding is None:
-            materialize_codex_thread(
+            _resolve("materialize_codex_thread")(
                 session, name="LoopX Turn",
                 write_guard=lambda: admission.launch_lifetime(operation="codex_operation_thread_materialize"),
             )
         selection.store(session.thread_id)
         binding_committed = True
-        session.bound_tool_handler = operations.operation_tool_handler(
+        session.bound_tool_handler = ops.operation_tool_handler(
             runtime_root=runtime_root,
             registry_path=registry_path,
             lineage=lineage,
@@ -206,11 +239,11 @@ def run_codex_operation_host(
                 session_id=session.thread_id, profile_digest=profile_digest)
                 if request_source is not None else None),
         )
-        route = operations.operation_executor_route(
+        route = ops.operation_executor_route(
             lineage, host="codex-cli", session_id=session.thread_id, profile_digest=profile_digest,
         )
         continuations = (
-            operations.operation_continuations(
+            ops.operation_continuations(
                 runtime_root=runtime_root, registry_path=registry_path, lineage=lineage,
                 route=route, goal_ref=request.get("goal_ref"),
             ) if (runtime_root / "chat" / "actions" / "actions.json").is_file() else []
@@ -225,19 +258,19 @@ def run_codex_operation_host(
             if isinstance(started_turn, str):
                 native_turn_id = started_turn
             try:
-                operations.record_operation_start(
+                ops.record_operation_start(
                     runtime_root=runtime_root, registry_path=registry_path,
                     continuations=continuations, route=route, model=model,
                     reasoning_effort=reasoning_effort,
                     host_turn_id=started_turn, turn_key=request["turn_key"],
                 )
             except (ValueError, KeyError, TypeError, RuntimeError) as exc:
-                raise BuiltInHostError(
+                raise _resolve("BuiltInHostError")(
                     "codex_operation_host_start_unrecorded", failure_kind="unknown",
                     native_session_id=session.thread_id,
                 ) from exc
 
-        child_observer = native_child_observer(request, runtime_root=runtime_root, lineage=lineage,
+        child_observer = _resolve("native_child_observer")(request, runtime_root=runtime_root, lineage=lineage,
             registry_path=goal_admission.registry_path if goal_admission is not None else None)
 
         def observe_child(item: Mapping[str, Any]) -> None:
@@ -262,7 +295,7 @@ def run_codex_operation_host(
             admission.require_running(operation="codex_operation_turn_continue")
             next_goal_check = time.monotonic() + _RUNNING_GOAL_CHECK_SECONDS
 
-        input_text, result_schema = prepare_codex_cli_input(request, local_kernel=worker is None)
+        input_text, result_schema = _resolve("prepare_codex_cli_input")(request, local_kernel=worker is None)
         result = session.send(
             input_text
             + "\nUse loopx_operation for context/pending/prepare/inspect/consume/report. "
@@ -273,7 +306,7 @@ def run_codex_operation_host(
             "Only domain/external effects require the first successful consume receipt with execution_allowed=true. "
             "Preparation or waiting for human confirmation is not task completion. Report outcomes only with original execution evidence. "
             "Already consumed/unknown effects require evidence reconciliation, never retry. Never treat final-answer prose as an outcome receipt."
-            + request_reference_instruction(request_source is not None)
+            + _resolve("request_reference_instruction")(request_source is not None)
             + ("\nCanonical confirmed operation continuations for this exact binding: "
                + json.dumps(continuations, sort_keys=True)
                + ". Inspect these locators through loopx_operation and consume once before any effect."
@@ -285,16 +318,16 @@ def run_codex_operation_host(
             check_running=check_running,
         )
         check_running(final=True)
-        return normalize_codex_result(request, result)
-    except FirstPartyHostRuntimeRejected:
+        return _resolve("normalize_codex_result")(request, result)
+    except _resolve("FirstPartyHostRuntimeRejected"):
         if session is not None and native_turn_id:
             try:
                 session.interrupt(native_turn_id)
-            except CodexChatAgentError as exc:
-                raise BuiltInHostError("codex_operation_host_stop_unconfirmed") from exc
+            except _resolve("CodexChatAgentError") as exc:
+                raise _resolve("BuiltInHostError")("codex_operation_host_stop_unconfirmed") from exc
         raise
-    except CodexChatAgentError as exc:
-        raise BuiltInHostError(
+    except _resolve("CodexChatAgentError") as exc:
+        raise _resolve("BuiltInHostError")(
             "codex_operation_host_" + exc.error_code,
             failure_kind="executor_timeout"
             if "timeout" in exc.error_code
