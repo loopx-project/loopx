@@ -34,6 +34,13 @@ import {
   createDefaultDshObsRunner,
   extractTodoIdFromQuotaAndHeartbeat,
 } from './todo-unit-fold.ts'
+import { BackgroundJobWaitRegistry } from './wait-ownership.ts'
+import type {
+  BackgroundJobWaitBinding,
+  ContinuationAdmissionDecision,
+  RegisterWaitInput,
+  WaitBindingStatus,
+} from './wait-ownership.ts'
 import {
   anchorQueuedTodoUnit,
   anchorTodoUnitOnSession,
@@ -908,6 +915,7 @@ export class LoopXContinuationDriver {
   private readonly todoUnitMetaDecision: TodoUnitMetaDecisionPolicy | undefined
   private readonly runObsCommand: TodoUnitObsRunner | undefined
   private readonly forkCounters = new Map<string, number>()
+  private readonly waitRegistry = new BackgroundJobWaitRegistry()
   private command?: LoopXCommand | undefined
   private disposed = false
 
@@ -998,6 +1006,93 @@ export class LoopXContinuationDriver {
     return this.onTodoUnitSettled(agent, request)
   }
 
+  /** Bind a live host background job to the exact (sessionId, todoId, receiptId) scope. */
+  registerBackgroundJobWait(
+    agent: Agent,
+    input: Omit<RegisterWaitInput, 'sessionId'>,
+  ): BackgroundJobWaitBinding {
+    this.stateFor(agent)
+    return this.waitRegistry.register({
+      ...input,
+      sessionId: String(agent.id),
+    })
+  }
+
+  /**
+   * Settle a bound host background job and, for completion wakeups, run single-wakeup
+   * admission before requesting a continuation evaluation on the idle session.
+   */
+  settleBackgroundJobWait(
+    agent: Agent,
+    jobId: string,
+    outcome: Exclude<WaitBindingStatus, 'running'> = 'settled',
+    context: {
+      readonly selectedTodoId?: string | null
+      readonly receiptId?: string | null
+      readonly hasIndependentExecutableTodo?: boolean
+      readonly hasOwedSettlementOrReplan?: boolean
+    } = {},
+  ): ContinuationAdmissionDecision {
+    const state = this.stateFor(agent)
+    const sessionId = String(agent.id)
+    const ownerStop = Boolean(retainedState(agent, agent.session).goalBarPaused)
+      || state.pauseAfterTurnError
+    if (outcome !== 'settled') {
+      const settled = this.waitRegistry.settleJob(jobId, outcome)
+      const decision = this.waitRegistry.evaluateContinuationAdmission({
+        sessionId,
+        selectedTodoId: context.selectedTodoId ?? settled?.todoId ?? null,
+        receiptId: context.receiptId ?? settled?.receiptId ?? null,
+        ownerStop,
+        hasIndependentExecutableTodo: context.hasIndependentExecutableTodo ?? false,
+        hasOwedSettlementOrReplan: context.hasOwedSettlementOrReplan ?? false,
+        source: 'native_completion',
+      })
+      if (decision.shouldRun && agent.status === 'idle' && !state.pauseAfterTurnError) {
+        this.requestEvaluation(state)
+      }
+      return decision
+    }
+    const decision = this.waitRegistry.evaluateContinuationAdmission({
+      sessionId,
+      selectedTodoId: context.selectedTodoId ?? null,
+      receiptId: context.receiptId ?? null,
+      ownerStop,
+      hasIndependentExecutableTodo: context.hasIndependentExecutableTodo ?? false,
+      hasOwedSettlementOrReplan: context.hasOwedSettlementOrReplan ?? false,
+      source: 'native_completion',
+      wakeupJobId: jobId,
+    })
+    if (decision.shouldRun && agent.status === 'idle' && !state.pauseAfterTurnError) {
+      this.requestEvaluation(state)
+    }
+    return decision
+  }
+
+  /** Evaluate whether this session may continue or must wait on an owned background job. */
+  evaluateBackgroundJobWait(
+    agent: Agent,
+    selectedTodoId: string | null,
+    receiptId: string | null = null,
+    options: {
+      readonly hasIndependentExecutableTodo?: boolean
+      readonly hasOwedSettlementOrReplan?: boolean
+    } = {},
+  ): ContinuationAdmissionDecision {
+    const state = this.stateFor(agent)
+    const ownerStop = Boolean(retainedState(agent, agent.session).goalBarPaused)
+      || state.pauseAfterTurnError
+    return this.waitRegistry.evaluateContinuationAdmission({
+      sessionId: String(agent.id),
+      selectedTodoId,
+      receiptId,
+      ownerStop,
+      hasIndependentExecutableTodo: options.hasIndependentExecutableTodo ?? false,
+      hasOwedSettlementOrReplan: options.hasOwedSettlementOrReplan ?? false,
+      source: 'driver',
+    })
+  }
+
   observeAgent(agent: Agent): void {
     const state = this.stateFor(agent)
     state.activation = foldSessionActivation(agent.session)
@@ -1005,6 +1100,7 @@ export class LoopXContinuationDriver {
   }
 
   onAgentDisposed(agent: Agent): void {
+    this.waitRegistry.teardown(String(agent.id))
     const state = this.states.get(agent)
     if (state === undefined) return
     this.stopState(state)
@@ -1013,6 +1109,7 @@ export class LoopXContinuationDriver {
 
   onSessionStart(agent: Agent): void {
     const state = this.stateFor(agent)
+    this.waitRegistry.replaceSession(String(agent.id))
     this.cancelPending(state)
     this.retireReservation(state)
     state.competing = inboxHasPending(agent.inbox)
@@ -1632,6 +1729,24 @@ export class LoopXContinuationDriver {
     // A verified new Core decision clears the old hold even if reading its
     // task body later fails. A body transport error cannot revive a prior wait.
     state.recoveryAttention = undefined
+    if (this.waitRegistry.hasLiveWait(String(state.agent.id))) {
+      const retained = retainedState(state.agent, session)
+      const selectedTodoId = extractTodoIdFromQuotaAndHeartbeat(quota, {})
+        ?? retained.activeTodoUnit?.todoId
+        ?? null
+      const waitDecision = this.waitRegistry.evaluateContinuationAdmission({
+        sessionId: String(state.agent.id),
+        selectedTodoId,
+        receiptId: null,
+        ownerStop: Boolean(retained.goalBarPaused) || state.pauseAfterTurnError,
+        hasIndependentExecutableTodo: false,
+        hasOwedSettlementOrReplan: selection !== undefined,
+        source: 'driver',
+      })
+      if (!waitDecision.shouldRun) {
+        return { kind: 'wait', schedulerToken: state.schedulerToken, unchangedPolls: state.unchangedPolls }
+      }
+    }
     setStage('heartbeat')
     const heartbeat = await this.readHeartbeat(
       command,
