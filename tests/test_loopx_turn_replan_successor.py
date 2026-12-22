@@ -1787,6 +1787,54 @@ def _trigger_before_publish_exit(
     return str(deferred[0]["todo_id"]), str(journal["turn_key"])
 
 
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_status_checks_successor_proof_before_loading_task_bodies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    from loopx.control_plane.turn_driver import replan_successor_publication as publication
+
+    project, runtime, registry = _write_live_fixture(tmp_path, provider=provider)
+    workspace = project / "isolated-host-workspace"
+    workspace.mkdir()
+    _complete_initial_todo(monkeypatch, runtime, registry, workspace)
+    staged, key = _trigger_before_publish_exit(
+        monkeypatch=monkeypatch, registry=registry, runtime=runtime, host_project=workspace,
+        turn_instance_id=f"status-proof-{provider}", calls={"host": 0},
+    )
+    goal = "loopx-turn-fixture"
+    journal = turn_journal_path(runtime, goal_id=goal, turn_key=key)
+    read = publication.read_canonical_todos_if_promoted
+    loads: list[int] = []
+
+    def observe(**kwargs: Any) -> dict[str, Any]:
+        result = read(**kwargs)
+        loads.append(len(result["todos"]))
+        return result
+
+    def visible() -> bool:
+        status = _probe_cli_inproc(registry, runtime, "status", "--goal-id", goal)
+        item, = status["attention_queue"]["items"]
+        return any(t["todo_id"] == staged and t["status"] == "open" for t in item["agent_todos"]["items"])
+
+    monkeypatch.setattr(publication, "read_canonical_todos_if_promoted", observe)
+    missing = journal.rename(tmp_path / "withheld-journal")
+    assert not visible()
+    assert loads == []
+    missing.rename(journal)
+    assert visible()
+    assert len(loads) == 1
+
+    # Never combine the old publication proof with another provider revision.
+    def changed(**kwargs: Any) -> dict[str, Any]:
+        return {**observe(**kwargs), "provider_revision": "changed"}
+
+    monkeypatch.setattr(publication, "read_canonical_todos_if_promoted", changed)
+    assert not visible()
+    assert len(loads) == 2
+    listed = _probe_cli_inproc(registry, runtime, "todo", "list", "--goal-id", goal)
+    assert [t["status"] for t in listed["todos"] if t["todo_id"] == staged] == ["deferred"]
+
+
 def test_before_publish_exit_projects_read_only_plan_and_reconciles_via_quota_should_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
