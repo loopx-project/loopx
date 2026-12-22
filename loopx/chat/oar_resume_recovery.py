@@ -64,6 +64,8 @@ def _events_prove_pre_delivery(path: Path, *, required: bool) -> bool:
             # Accept the normalized top-level phase used by readback fixtures,
             # but real durable events carry it inside ``payload``.
             phase = payload.get("phase", event.get("phase"))
+            if payload == {"phase": "native_loopx_preparation"}:
+                continue
             if phase not in _CORE_PRE_DELIVERY_PHASES:
                 return False
     except (UnicodeDecodeError, json.JSONDecodeError):
