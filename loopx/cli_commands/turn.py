@@ -540,6 +540,7 @@ def _handle_turn_command_scoped(
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
+                    automatic_todo_ids=native_task_selector.automatic_ids if native_task_selector else (),
                 )
 
             from .turn_action_selection import resolve_fresh_turn
@@ -643,24 +644,28 @@ def _handle_turn_command_scoped(
                 decision=decision,
                 native_in_process_host=native_in_process_oar,
             )
-            from ..capabilities.context_strategy import prepare_planned_iteration_context_for_strategy
             from .turn_host_request import resolve_turn_plan_configs
 
             strategy_config, turn_execution_config = resolve_turn_plan_configs(args, registry_path, decision)
             selected_todo_id = str((decision.get("selected_todo") or {}).get("todo_id") or "")
-            effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
-                runtime_root=runtime_root,
-                goal_id=args.goal_id,
-                agent_id=args.agent_id,
-                todo_id=selected_todo_id,
-                host=args.host,
-                requested_iteration_context=args.iteration_context,
-                session_scope=session_scope,
-                strategy_config=strategy_config,
-                resume_requested=resume_requested,
-                resume_turn_key=getattr(args, "resume_turn_key", None),
-                persist_backup=False,
-            )
+            effective_iteration_context = args.iteration_context
+            _staged_handoff: dict[str, Any] | None = None
+            if strategy_config.get("mode") == "auto":
+                from ..capabilities.context_strategy import prepare_planned_iteration_context_for_strategy
+
+                effective_iteration_context, _staged_handoff = prepare_planned_iteration_context_for_strategy(
+                    runtime_root=runtime_root,
+                    goal_id=args.goal_id,
+                    agent_id=args.agent_id,
+                    todo_id=selected_todo_id,
+                    host=args.host,
+                    requested_iteration_context=args.iteration_context,
+                    session_scope=session_scope,
+                    strategy_config=strategy_config,
+                    resume_requested=resume_requested,
+                    resume_turn_key=getattr(args, "resume_turn_key", None),
+                    persist_backup=False,
+                )
             _research_fork_pending: dict[str, Any] | None = None
             if turn_execution_config.get("research_mode_enabled") is True:
                 from ..capabilities.explore.turn_research_hooks import (

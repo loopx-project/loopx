@@ -29,7 +29,7 @@ const GOAL_VISION_BUDGET_ERROR = "vision_budget_exceeded";
 const GOAL_VISION_TOTAL_LIMIT = 1_800;
 const GOAL_VISION_ADVANCEMENT_POLICIES = ["as_needed", "repeat_until_closed"] as const;
 const VISION_UNCHANGED_REASON_LIMIT = 240;
-const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
+export const VISION_TODO_DELTA_ENTRY_LIMIT = 8;
 const VISION_TODO_DELTA_TEXT_LIMIT = 80;
 const VISION_BUDGET_SUGGESTION_LIMIT = 96;
 
@@ -42,7 +42,7 @@ const GOAL_VISION_FIELD_LIMITS = {
   dreaming_policy: 240,
   last_patch_summary: 240,
 } as const;
-const GOAL_VISION_DURABLE_FIELDS = [
+export const GOAL_VISION_DURABLE_FIELDS = [
   "vision_summary",
   "role_scope",
   "acceptance_summary",

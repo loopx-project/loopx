@@ -560,15 +560,15 @@ def test_material_receipt_batch_keeps_missing_slots_and_does_not_mix_acknowledge
         return call(specifier, export, rows)
 
     monkeypatch.setattr(routed_inbox, "invoke_ts_module_export", record)
-    monkeypatch.setattr(routed_inbox, "lark_inbox_config_kind", lambda **_: "collector")
-    monkeypatch.setattr(routed_inbox, "_collector_routes", lambda **_: (None, [
-        {"route_key": "enabled", "inbox": {"enabled": True}},
-    ]))
+    monkeypatch.setattr(routed_inbox, "_load_inbox_source", lambda **_: ("collector", {
+        "routes": [{"route_key": "enabled", "inbox": {"enabled": True}}],
+    }))
     monkeypatch.setattr(routed_inbox, "read_material_review", lambda *_, **kw: {
         "status": "committed", "acknowledged": False,
     })
     monkeypatch.setattr(routed_inbox, "read_verified_reply_receipt", lambda _, mid, **kw: {
-        "status": "sent_verified" if mid == "om_3" else "pending", "acknowledged": True,
+        "status": "sent_verified" if mid in {"om_3", "om_4"} else "pending", "acknowledged": True,
+        "receipt": {"receipt_purpose": "final_answer" if mid == "om_3" else "private-purpose"},
     })
     items = [{"route_key": "absent" if i == 0 else "enabled", "message_id": f"om_{i}",
               "content": "fixture message"} for i in range(100)]
@@ -577,9 +577,11 @@ def test_material_receipt_batch_keeps_missing_slots_and_does_not_mix_acknowledge
     assert proof["receipts"][0] is None
     assert proof["receipts"][1] == {"receipt_kind": "material_review", "acknowledged": False}
     assert proof["receipts"][3] == {"receipt_kind": "reply", "acknowledged": True}
-    assert len(batches) == 1 and len(batches[0]) == 100
-    assert all(len(row) == 4 and row[0] in (None, "committed") and row[1] is False
-               and row[2] in (None, "pending", "sent_verified") and type(row[3]) is bool for row in batches[0])
+    assert len(batches) == 1 and batches[0]["ack_routes_verified"] is False
+    rows = batches[0]["rows"]
+    assert len(rows) == 100
+    assert all(len(row) == 5 and row[4] is (i == 3) and row[0] in (None, "committed") and row[1] is False
+               and row[2] in (None, "pending", "sent_verified") and type(row[3]) is bool for i, row in enumerate(rows))
 
 
 def test_material_review_does_not_retry_unknown_effects():

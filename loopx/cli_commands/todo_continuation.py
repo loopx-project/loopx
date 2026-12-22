@@ -87,6 +87,8 @@ def _render_digest(payload: dict) -> str:
             status = "✓" if a.get("available") else "✗"
             lines.append(f"- {status} {a.get('ref', '')}")
         lines.append("")
+    if payload.get("evidence_review"):
+        lines.append(f"## Evidence review\n{payload['evidence_review']}\n")
     # Next step
     next_step = payload.get("next_step")
     if next_step:

@@ -2094,7 +2094,7 @@ export class LoopxService implements LoopxHooks {
       if (Boolean(handoff[2]) !== (input?.destination !== undefined) || (handoff[2] && !owner)) {
         throw new HttpError(403, 'Local owner handoff required', { code: 'handoff_owner' });
       }
-      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id)
+      send(res, 200, method === 'GET' ? await this.handoffs.preview(this.manager, id, owner)
         : await this.handoffs.apply(this.manager, id, input));
       return true;
     }

@@ -82,3 +82,84 @@ test("generic canonicalAuthorityBytes and canonicalAuthoritySha256 preserve sing
     canonicalAuthoritySha256(cloned),
   );
 });
+
+test("direct canonical serialization matches canonicalAuthorityJson across array-index boundaries and escape characters", () => {
+  const input: Record<string, unknown> = {
+    "4294967295": "not-array-index-max-uint32",
+    "4294967294": "max-array-index",
+    "01": "leading-zero-not-index",
+    "0": "zero-index",
+    "2": "two-index",
+    "10": "ten-index",
+    "z": "line\nwith\"quotes\"and\\slash\x00\x1f",
+    "a": "plain ascii 123",
+    "\ud800": "lone-surrogate-key",
+    "surrogate_val": "prefix-\ud800-suffix",
+    "nested": [1, -0, true, false, null, {b: 2, a: 1}],
+  };
+  const referenceBytes = Buffer.from(JSON.stringify(canonicalAuthorityJson(input)), "utf8");
+  assert.deepEqual(canonicalAuthorityBytes(input), referenceBytes);
+  assert.equal(
+    canonicalAuthoritySha256(input),
+    canonicalAuthoritySha256(canonicalAuthorityJson(input)),
+  );
+});
+
+test("direct canonical serialization preserves legacy getter order and array length semantics", () => {
+  const numericGetters = (): {record: Record<string, unknown>; reads: () => number} => {
+    let reads = 0;
+    const record: Record<string, unknown> = {};
+    Object.defineProperty(record, "2", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads;
+      },
+    });
+    Object.defineProperty(record, "10", {
+      enumerable: true,
+      get() {
+        reads += 1;
+        return reads;
+      },
+    });
+    return {record, reads: () => reads};
+  };
+  const referenceInput = numericGetters();
+  const referenceCanonical = canonicalAuthorityJson(referenceInput.record);
+  assert.deepEqual(Buffer.from(JSON.stringify(referenceCanonical), "utf8"), Buffer.from('{"2":2,"10":1}', "utf8"));
+  assert.equal(referenceInput.reads(), 2);
+
+  const directInput = numericGetters();
+  assert.deepEqual(canonicalAuthorityBytes(directInput.record), Buffer.from('{"2":2,"10":1}', "utf8"));
+  assert.equal(directInput.reads(), 2);
+  const hashInput = numericGetters();
+  assert.equal(canonicalAuthoritySha256(hashInput.record), canonicalAuthoritySha256(referenceCanonical));
+  assert.equal(hashInput.reads(), 2);
+
+  const growingArray = (): {value: unknown[]; reads: () => number} => {
+    let reads = 0;
+    const value: unknown[] = ["placeholder"];
+    Object.defineProperty(value, "0", {
+      enumerable: true,
+      configurable: true,
+      get() {
+        reads += 1;
+        value.push("extra");
+        return "v";
+      },
+    });
+    return {value, reads: () => reads};
+  };
+  const referenceArray = growingArray();
+  const referenceArrayJson = JSON.stringify(canonicalAuthorityJson(referenceArray.value));
+  assert.equal(referenceArrayJson, '["v"]');
+  assert.equal(referenceArray.reads(), 1);
+
+  const directArray = growingArray();
+  assert.equal(canonicalAuthorityBytes(directArray.value).toString("utf8"), '["v"]');
+  assert.equal(directArray.reads(), 1);
+  const hashArray = growingArray();
+  assert.equal(canonicalAuthoritySha256(hashArray.value), canonicalAuthoritySha256(JSON.parse(referenceArrayJson)));
+  assert.equal(hashArray.reads(), 1);
+});

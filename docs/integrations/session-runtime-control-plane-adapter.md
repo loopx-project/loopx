@@ -223,7 +223,10 @@ not establish that identity. A missing readback stays explicitly unavailable;
 the catalog's first model is never shown as current. The private Session keeps
 the requested model separately, so observing a default does not pin it on
 restart. An explicit model change still creates a distinct Session and preserves
-the old conversation.
+the old conversation. Managed Goal conversations may update their next-turn
+model and reasoning choice in place on the same thread under the bound
+executor, gated by idle state, expected executor, and session snapshot version;
+changing ordinary conversation defaults continues to create a distinct Session.
 
 Open **Settings → Conversations and models** (or the Goal header's settings
 button) to configure machine defaults for ordinary Codex Goal conversations.

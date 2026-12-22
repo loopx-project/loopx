@@ -58,6 +58,28 @@ def _review_basis(source, authority):
             "registry_sha256": source.registry_sha256}
 
 
+def _task_output_checks(source, goal, todo, rows):
+    """Resolve at most one current basis for this private page, only on demand."""
+    from ..control_plane.collaboration.inbox import checked_output_basis
+    from ..control_plane.effect_runtime import effect_runtime_result
+
+    cited = [(row["agent_id"], reply) for row in rows for reply in row["return_replies"]
+             if "checked_output" in reply]
+    if not cited:
+        return
+    try:
+        basis = checked_output_basis(source.runtime_root, source.registry_path, goal, todo)
+    except (ValueError, RuntimeError, OSError):
+        basis = None
+    result = effect_runtime_result("collaboration.result.task_checked_outputs", {
+        "todo_id": todo, "basis": basis,
+        "citations": [{"producer": producer, "citation": reply.pop("checked_output")}
+                      for producer, reply in cited],
+    })
+    for (_, reply), observed in zip(cited, result["items"], strict=True):
+        reply["checked_output"] = observed
+
+
 def _return_summary(row):
     # The inbox owns the result order and decisions. Keep private messages,
     # other linked tasks, diagnostic text and evidence bodies out of this read.
@@ -71,7 +93,7 @@ def _return_summary(row):
         "return_count": len(replies),
         "return_replies": [
             {key: reply[key] for key in ("phase", "result_key", "request_revision", "status", "created_at",
-                                         "delivered_at", "requester_disposition") if key in reply}
+                                         "delivered_at", "requester_disposition", "checked_output") if key in reply}
             for reply in replies[-16:]
         ],
     }
@@ -324,8 +346,9 @@ class TodoDetailRequestMixin:
             source = resolve_chat_todo_source(self.server, goal)
             verify(source)
             history = query(source.runtime_root, source.registry_path, goal_ids=[goal], owner_scope=True,
-                            related_todo_id=todo, offset=int(offset), limit=8)
+                            related_todo_id=todo, include_checked_outputs=True, offset=int(offset), limit=8)
             rows = [_return_summary(row) for row in history["rows"]]
+            _task_output_checks(source, goal, todo, rows)
             verify(source)
             if history.get("related_todo_id") != todo or resolve_chat_todo_source(self.server, goal) != source:
                 raise ValueError("Task source changed")

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
+import threading
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, TypeVar
+from weakref import WeakValueDictionary
 
 from ...agent_registry import agent_profile_for_goal, registered_agent_ids_for_goal
 from ...configuration_transaction import configuration_payload_revision
@@ -17,6 +21,7 @@ from ..agents.runtime_model import agent_runtime_model_for_goal
 from ..agents.work_mode import agent_work_mode_for_goal
 from ..coordination.shadow_management import runtime_artifact_lock_target
 from ..effect_runtime import (
+    CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS,
     EffectRuntimeRemoteError,
     EffectRuntimeStartupError,
     effect_runtime_request_scope,
@@ -54,6 +59,28 @@ class FirstPartyHostRuntimeRejected(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(f"first-party Host runtime rejected: {code}")
         self.code = code
+
+
+_HOST_LOCKS: WeakValueDictionary[tuple[int, Path], threading.Lock] = WeakValueDictionary()
+_HOST_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _local_host_access(*registries: Path) -> Iterator[None]:
+    """Queue sibling Host threads before competing for the registry writer lock.
+
+    All local waits precede all file locks. They grant no authority and share
+    no snapshots. Keep one bounded wait even for a source and its mirror.
+    """
+    deadline = time.monotonic() + CANONICAL_AUTHORITY_READ_TIMEOUT_SECONDS
+    with ExitStack() as scope:
+        for path in sorted(set(registries)):
+            with _HOST_LOCKS_GUARD:
+                lock = _HOST_LOCKS.setdefault((os.getpid(), path), threading.Lock())
+            if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+            scope.callback(lock.release)
+        yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -375,7 +402,7 @@ class FirstPartyHostGoalAdmission:
                 == SOURCE_SESSION_PROFILE_ID
             )
             if not source_profile and capture_launch_authority:
-                with project_registry_transaction(
+                with _local_host_access(requested_registry), project_registry_transaction(
                     requested_registry, operation="first_party_host_launch_capture",
                 ) as transaction:
                     registry = transaction.payload_copy()
@@ -388,7 +415,7 @@ class FirstPartyHostGoalAdmission:
                     )
                 if source_registry is not None:
                     try:
-                        with project_registry_transaction(
+                        with _local_host_access(source_registry), project_registry_transaction(
                             source_registry, operation="first_party_host_launch_source_capture",
                         ) as transaction:
                             registry = transaction.payload_copy()
@@ -593,30 +620,32 @@ class FirstPartyHostGoalAdmission:
 
     @contextmanager
     def _legacy_lifetime(self, *, operation: str, launch: bool) -> Iterator[None]:
-        with ExitStack() as scope:
-            if self.legacy_source_admission is not None:
-                # Activation writes source then global projection under these
-                # same locks. A failed mirror sync must not hide a source stop.
-                scope.enter_context(self.legacy_source_admission._legacy_lifetime(
-                    operation=operation, launch=launch,
-                ))
-            try:
-                transaction = scope.enter_context(project_registry_transaction(
-                    self.registry_path, operation=operation,
-                ))
-            except (OSError, TypeError, ValueError) as exc:
-                raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
-            authority = _legacy_goal_authority(transaction.payload_copy(), self.goal_id, self.agent_id)
-            if launch:
-                self._decision(
-                    "launch", legacy_authority=authority,
-                    registry_witness=transaction.source_read_witness(),
-                    launch_decision=(self.launch_decision_reader(self.registry_path)
-                        if self.launch_decision_reader is not None else None),
-                )
-            else:
-                self._decision("require_current", legacy_authority=authority)
+        source = self.legacy_source_admission
+        owners = (source, self) if source is not None else (self,)
+        with _local_host_access(*(owner.registry_path for owner in owners)), ExitStack() as scope:
+            # Activation writes source then global projection. Check both in
+            # that same order, retaining the source lock through dispatch.
+            for owner in owners:
+                owner._check_legacy_registry(scope, operation=operation, launch=launch)
             yield
+
+    def _check_legacy_registry(self, scope: ExitStack, *, operation: str, launch: bool) -> None:
+        try:
+            transaction = scope.enter_context(project_registry_transaction(
+                self.registry_path, operation=operation,
+            ))
+        except (OSError, TypeError, ValueError) as exc:
+            raise FirstPartyHostRuntimeRejected("goal_authority_unavailable") from exc
+        authority = _legacy_goal_authority(transaction.payload_copy(), self.goal_id, self.agent_id)
+        if launch:
+            self._decision(
+                "launch", legacy_authority=authority,
+                registry_witness=transaction.source_read_witness(),
+                launch_decision=(self.launch_decision_reader(self.registry_path)
+                    if self.launch_decision_reader is not None else None),
+            )
+        else:
+            self._decision("require_current", legacy_authority=authority)
 
     @contextmanager
     def source_journal_admission(

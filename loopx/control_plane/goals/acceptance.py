@@ -308,9 +308,11 @@ def read_task_validation_source(
             state_file=state_file, runtime_root=runtime_root, registry_path=registry_path,
             goal_id=goal_id, todo_id=todo_id, role=todo.get("role"), persist_if_resolved=False)
         plan = effect_runtime_result("goal.task.validation_plan", {
-            "todo_id": todo_id, "basis": basis, "declaration": declaration})
+            "todo_id": todo_id, "basis": basis, "declaration": declaration, "agent_id": agent_id})
         if allow_observation and plan["state"] == "unbound" and plan.get("reason") == "no_declaration":
-            return {**todo, "plan": plan}
+            # Progress may edit the Todo. Only completion pins its work and claim.
+            work_basis = plan.pop("task_basis_sha256", None)
+            return {**todo, "plan": plan, "task_basis_sha256": work_basis}
         if plan["state"] != "ready":
             raise TaskValidationUnavailable("the selected task needs its existing independent argv validation declaration")
         if not validation_effect_files_current(effects=plan["effects"], registry_path=registry_path,

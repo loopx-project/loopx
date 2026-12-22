@@ -41,7 +41,11 @@ def _applications() -> tuple[Path, ...]:
     )
 
 
-def desktop_upgrade_plan(ref: str | None) -> dict[str, Any]:
+def desktop_upgrade_plan(
+    ref: str | None,
+    *,
+    cli_source_revision: str | None = None,
+) -> dict[str, Any]:
     apps = [app for app in _applications() if app.exists()]
     if not apps:
         return {"ok": True, "status": "not_installed", "changes_applied": False}
@@ -57,7 +61,9 @@ def desktop_upgrade_plan(ref: str | None) -> dict[str, Any]:
         info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
         if info.get("CFBundleIdentifier") != APP_IDENTIFIER:
             raise ValueError("unexpected App identifier")
-        evidence = desktop_installation_status(None, applications=(app,))["apps"][0]
+        evidence = desktop_installation_status(
+            cli_source_revision, applications=(app,)
+        )["apps"][0]
         version = evidence["app_version"]
         if not version or not evidence["bundled_source_revision"]:
             raise ValueError("App version or bundled runtime identity is unavailable")
@@ -111,17 +117,14 @@ def build_upgrade_plan(
             runtime_root_override=runtime_root,
         )
     )
-    freshness = doctor.get("install_freshness", {})
-    selected_repo = repo or os.environ.get("LOOPX_REPO")
-    selected_ref = ref or os.environ.get("LOOPX_REF")
-    # Only archive snapshots have a source channel. pip/pipx stay with their
-    # owning package index, and a pinned snapshot stays pinned.
-    if doctor.get("package", {}).get("release_root"):
-        selected_repo = selected_repo or freshness.get("manifest_source_repo")
-        selected_ref = selected_ref or freshness.get("manifest_source_ref")
+    explicit_repo = repo or os.environ.get("LOOPX_REPO")
+    explicit_ref = ref or os.environ.get("LOOPX_REF")
+    # Pass only explicit user/env overrides into build_update_plan so archive
+    # snapshots inherit manifest_source_repo/ref with ref_source="installed_manifest"
+    # rather than being misclassified as explicit overrides.
     payload = build_update_plan(
-        repo=selected_repo,
-        ref=selected_ref,
+        repo=explicit_repo,
+        ref=explicit_ref,
         archive_url=archive_url,
         action=action,
         doctor_payload=doctor,
@@ -131,7 +134,25 @@ def build_upgrade_plan(
         allow_downgrade=allow_downgrade,
         resolve_remote=doctor_payload is None,
     )
-    desktop = desktop_upgrade_plan(payload.get("source", {}).get("ref") if selected_ref else selected_ref)
+    desktop_ref = (
+        payload.get("source", {}).get("ref")
+        if explicit_ref or (
+            doctor.get("package", {}).get("release_root")
+            and doctor.get("install_freshness", {}).get("manifest_source_ref")
+        )
+        else None
+    )
+    service_identity = doctor.get("service_runtime_identity")
+    cli_source_revision = (
+        service_identity.get("source_revision")
+        if isinstance(service_identity, dict)
+        and isinstance(service_identity.get("source_revision"), str)
+        else None
+    )
+    desktop = desktop_upgrade_plan(
+        desktop_ref,
+        cli_source_revision=cli_source_revision,
+    )
     payload["desktop_upgrade"] = desktop
     next_action = payload.get("next_action", {})
     command = next_action.get("command")
@@ -140,7 +161,7 @@ def build_upgrade_plan(
             "loopx update apply", "loopx upgrade", 1
         )
     if (
-        selected_ref
+        explicit_ref
         and payload["install_lifecycle"]["owner"] == "python_package_manager"
     ):
         payload["ok"] = False
@@ -225,6 +246,8 @@ def _upgrade_desktop(
     plan: dict[str, Any],
     timeout_seconds: int,
     progress: Callable[[str], None] = lambda _stage: None,
+    *,
+    cli_source_revision: str | None = None,
 ) -> dict[str, Any]:
     app = Path(plan["application"])
     request_id = uuid.uuid4().hex
@@ -318,15 +341,15 @@ def _upgrade_desktop(
                         != plan["app_version"],
                     })
                 if (
-                    last.get("phase") == "ready"
+                    phase == "ready"
                     and (target is None or last.get("app_version") == target)
                     and last.get("update_checked") is True
                     and _running_receipt(last)
                     and isinstance(last.get("runtime_identity"), dict)
                 ):
-                    observed = desktop_installation_status(None, applications=(app,))[
-                        "apps"
-                    ]
+                    observed = desktop_installation_status(
+                        cli_source_revision, applications=(app,)
+                    )["apps"]
                     if (
                         observed
                         and observed[0]["app_version"] == last.get("app_version")
@@ -335,11 +358,18 @@ def _upgrade_desktop(
                     ):
                         return with_progress_error({
                             **plan,
+                            **observed[0],
                             "ok": True,
                             "status": "ready",
                             "readback": last,
-                            "changes_applied": last["app_version"]
-                            != plan["app_version"],
+                            "changes_applied": (
+                                last["app_version"] != plan["app_version"]
+                                or (
+                                    last.get("bundled_source_revision") is not None
+                                    and last.get("bundled_source_revision")
+                                    != plan.get("bundled_source_revision")
+                                )
+                            ),
                         })
             time.sleep(0.5)
         return with_progress_error({
@@ -702,6 +732,12 @@ def finish_upgrade(
             "status": "skipped_runtime_update_failed",
         }
         return payload
+    cli_source_revision = (
+        identity.get("source_revision")
+        if isinstance(identity, dict)
+        and isinstance(identity.get("source_revision"), str)
+        else None
+    )
     try:
         workbench = _sync_workbench_for_upgrade(
             payload, timeout_seconds=timeout_seconds, progress=progress
@@ -718,7 +754,7 @@ def finish_upgrade(
         progress(
             "Preparing App update before restart; then verifying native service readiness"
         )
-        desktop = _upgrade_desktop(desktop, timeout_seconds, progress)
+        desktop = _upgrade_desktop(desktop, timeout_seconds, progress, cli_source_revision=cli_source_revision)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         desktop = {
             **desktop,
