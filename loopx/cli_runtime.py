@@ -70,7 +70,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
     "manager-inbox", "lark-inbox",
     "agent-context", "agent-directory", "agent-capabilities",
-    "handoff", "handoff-mode",
+    "handoff", "handoff-mode", "automation-cadence",
     "performance-diagnosis",
     "heartbeat-prompt",
     "heartbeat-prequota",
@@ -627,6 +627,10 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.quota_registration import register_quota_command
 
         register_quota_command(subparsers)
+    elif command == "automation-cadence":
+        from .cli_commands.automation_cadence import register_automation_cadence_command
+
+        register_automation_cadence_command(subparsers, add_subcommand_format)
     elif command == "task-lease":
         from .cli_commands.task_lease import register_task_lease_command
 
@@ -1283,6 +1287,13 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             registry_was_supplied=user_supplied_registry(raw_argv),
             output_format=output_format, print_payload=print_payload,
             standalone_core=True,
+        )
+    elif args.command == "automation-cadence":
+        from .cli_commands.automation_cadence import handle_automation_cadence_command
+
+        result = handle_automation_cadence_command(
+            args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
+            output_format=output_format, print_payload=print_payload,
         )
     elif args.command == "heartbeat-prequota":
         from .cli_commands.support_control_heartbeat import handle_heartbeat_prequota_command

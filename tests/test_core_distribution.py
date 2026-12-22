@@ -1392,22 +1392,18 @@ def test_installed_core_prepares_generic_cli_first_turn(core_python, tmp_path, m
     workspace, runtime, registry, arguments = _prepare_task(
         tmp_path, monkeypatch, core_python, provider=provider, claim=False,
     )
-    configure_cadence = '''import sys
-from loopx.control_plane.effect_runtime import effect_runtime_result
-
-runtime, goal, agent = sys.argv[1:]
-result = effect_runtime_result("quota.automation_cadence.manage", {
-    "runtime_root": runtime, "goal_id": goal, "agent_id": agent,
-    "operation": "configure", "min_interval_minutes": 1440,
-    "expected_revision": 0, "owner_reference": "fixture-owner", "execute": True,
-})
-assert result["ok"] and result["min_interval_minutes"] == 1440
-'''
-    configured = subprocess.run([core_python, "-I", "-c", configure_cadence, str(runtime), GOAL, AGENT],
-        cwd=workspace, env=_environment(core_python), capture_output=True, text=True, timeout=30)
-    assert configured.returncode == 0, configured.stderr
-
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    cadence = [*prefix, "automation-cadence", "--goal-id", GOAL, "--agent-id", AGENT]
+    configure = [*cadence, "--min-interval-minutes", "1440", "--expected-revision", "0",
+                 "--owner-reference", "fixture-owner", "--execute"]
+    configured = json.loads(_run(core_python, configure, workspace).stdout)
+    assert configured["ok"] and configured["written"] and configured["min_interval_minutes"] == 1440
+    stale = json.loads(_run(core_python, configure, workspace, expected=1).stdout)
+    assert not stale["ok"]
+    reread = json.loads(_run(core_python, cadence, workspace).stdout)
+    assert reread["configuration_revision"] == configured["configuration_revision"]
+    assert reread["min_interval_minutes"] == 1440
+
     before = json.loads(_run(core_python, [*prefix, "quota", "should-run", "--goal-id", GOAL,
         "--agent-id", AGENT, "--context-delivery", "off"], workspace).stdout)
     preparation = before["execution_preparation"]

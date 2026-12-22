@@ -1390,6 +1390,18 @@ def test_selected_subcommand_errors_keep_full_diagnostics_without_loading_the_fa
     assert selected == run_cli_batch("loopx.cli", cases, environment=env)
 
 
+def test_automation_cadence_uses_existing_cli_without_loading_full_facade(tmp_path: Path) -> None:
+    registry, runtime = write_command_fixture(tmp_path)
+    prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    cases = [
+        ["automation-cadence", "--help"],
+        [*prefix, "automation-cadence", "--goal-id", "unregistered"],
+        [*prefix, "automation-cadence", "--goal-id", "perf-goal", "--execute"],
+    ]
+    selected = run_cli_batch("loopx.entrypoint", cases, forbidden_modules=("loopx.cli", "loopx.chat"))
+    assert selected == run_cli_batch("loopx.cli", cases)
+
+
 def test_selected_parser_and_diagnostic_parity_with_full_cli(tmp_path: Path) -> None:
     invalid_manifest = tmp_path / "invalid.toml"
     invalid_manifest.write_text("not valid TOML [", encoding="utf-8")
