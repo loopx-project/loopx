@@ -8,42 +8,83 @@ and receiver adoption remain separate effects with their own receipts.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from importlib import import_module
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ...agent_registry import registered_agent_ids_for_goal
-from ...codex_app_thread_activity import (
-    codex_thread_observers,
-    observe_codex_thread_execution_identity,
-)
-from ...control_plane.agents.host_thread_activity import (
-    HostThreadActivity,
-    HostThreadObserver,
-    HostThreadState,
-    HostThreadUnknownReason,
-    MAX_OBSERVED_THREADS_PER_GOAL,
-)
-from ...control_plane.runtime.public_safety import validate_public_safe_value
-from ...hosts.agy.thread_activity import (
-    antigravity_thread_observers,
-    observe_antigravity_thread_execution_identity,
-)
-from ...registry import find_registry_goal
-from ...thread_agent_binding import (
-    ANTIGRAVITY_THREAD_HOST_SURFACES,
-    CODEX_THREAD_HOST_SURFACES,
-    MANAGED_RUNTIME_THREAD_HOST_SURFACES,
-    host_thread_deep_link_locator,
-    resolve_registry_thread_agent_binding,
-    summarize_agent_binding_routes,
-)
-from ..effect_runtime import effect_runtime_result
-from ..projects.registry_codec import decode_registry_snapshot
-from .managed_peer_sessions import (
-    MANAGED_RUNTIME_HOST_SURFACE,
-    managed_runtime_thread_observers,
-    observe_managed_peer_sessions,
-)
+if TYPE_CHECKING:
+    from ...control_plane.agents.host_thread_activity import (
+        HostThreadActivity,
+        HostThreadObserver,
+    )
+
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "registered_agent_ids_for_goal": ("loopx.agent_registry", "registered_agent_ids_for_goal"),
+    "codex_thread_observers": ("loopx.codex_app_thread_activity", "codex_thread_observers"),
+    "observe_codex_thread_execution_identity": (
+        "loopx.codex_app_thread_activity",
+        "observe_codex_thread_execution_identity",
+    ),
+    "HostThreadActivity": ("loopx.control_plane.agents.host_thread_activity", "HostThreadActivity"),
+    "HostThreadObserver": ("loopx.control_plane.agents.host_thread_activity", "HostThreadObserver"),
+    "HostThreadState": ("loopx.control_plane.agents.host_thread_activity", "HostThreadState"),
+    "HostThreadUnknownReason": ("loopx.control_plane.agents.host_thread_activity", "HostThreadUnknownReason"),
+    "MAX_OBSERVED_THREADS_PER_GOAL": (
+        "loopx.control_plane.agents.host_thread_activity",
+        "MAX_OBSERVED_THREADS_PER_GOAL",
+    ),
+    "validate_public_safe_value": ("loopx.control_plane.runtime.public_safety", "validate_public_safe_value"),
+    "antigravity_thread_observers": ("loopx.hosts.agy.thread_activity", "antigravity_thread_observers"),
+    "observe_antigravity_thread_execution_identity": (
+        "loopx.hosts.agy.thread_activity",
+        "observe_antigravity_thread_execution_identity",
+    ),
+    "find_registry_goal": ("loopx.registry", "find_registry_goal"),
+    "ANTIGRAVITY_THREAD_HOST_SURFACES": ("loopx.thread_agent_binding", "ANTIGRAVITY_THREAD_HOST_SURFACES"),
+    "CODEX_THREAD_HOST_SURFACES": ("loopx.thread_agent_binding", "CODEX_THREAD_HOST_SURFACES"),
+    "MANAGED_RUNTIME_THREAD_HOST_SURFACES": (
+        "loopx.thread_agent_binding",
+        "MANAGED_RUNTIME_THREAD_HOST_SURFACES",
+    ),
+    "host_thread_deep_link_locator": ("loopx.thread_agent_binding", "host_thread_deep_link_locator"),
+    "resolve_registry_thread_agent_binding": (
+        "loopx.thread_agent_binding",
+        "resolve_registry_thread_agent_binding",
+    ),
+    "summarize_agent_binding_routes": ("loopx.thread_agent_binding", "summarize_agent_binding_routes"),
+    "effect_runtime_result": ("loopx.control_plane.effect_runtime", "effect_runtime_result"),
+    "decode_registry_snapshot": ("loopx.control_plane.projects.registry_codec", "decode_registry_snapshot"),
+    "MANAGED_RUNTIME_HOST_SURFACE": (
+        "loopx.control_plane.collaboration.managed_peer_sessions",
+        "MANAGED_RUNTIME_HOST_SURFACE",
+    ),
+    "managed_runtime_thread_observers": (
+        "loopx.control_plane.collaboration.managed_peer_sessions",
+        "managed_runtime_thread_observers",
+    ),
+    "observe_managed_peer_sessions": (
+        "loopx.control_plane.collaboration.managed_peer_sessions",
+        "observe_managed_peer_sessions",
+    ),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 PEER_HOST_ROUTE_SCHEMA_VERSION = "loopx_peer_host_route_v0"
@@ -52,7 +93,7 @@ MAX_PUBLISHED_CANDIDATES = 3
 
 def _read_route_registry(path: Path) -> dict[str, Any]:
     """A route requires a complete source, never a synthetic empty registry."""
-    registry = decode_registry_snapshot(path, path.expanduser().read_bytes())
+    registry = _resolve("decode_registry_snapshot")(path, path.expanduser().read_bytes())
     goals = registry.get("goals")
     if not isinstance(goals, list) or any(
         not isinstance(goal, dict) or not isinstance(goal.get("id"), str)
@@ -76,13 +117,14 @@ def _matching_bindings(
     *,
     thread_id: str | None,
     host_surface: str | None,
-    link_surfaces: frozenset[str] = CODEX_THREAD_HOST_SURFACES,
+    link_surfaces: frozenset[str] | None = None,
 ) -> list[dict[str, str]]:
+    resolved_surfaces = _resolve("CODEX_THREAD_HOST_SURFACES") if link_surfaces is None else link_surfaces
     return [
         item for item in candidates
         if (host_surface is None or item["host_surface"] == host_surface)
         and (thread_id is None or (
-            item["thread_id"] == thread_id and item["host_surface"] in link_surfaces
+            item["thread_id"] == thread_id and item["host_surface"] in resolved_surfaces
         ))
     ]
 
@@ -110,6 +152,8 @@ def _observe_bindings(
             failures[surface] = "host_observation_failed"
     facts: list[dict[str, str]] = []
     activity: list[HostThreadActivity | None] = []
+    unknown_reason = _resolve("HostThreadUnknownReason")
+    thread_state = _resolve("HostThreadState")
     for candidate in matching:
         surface, thread = candidate["host_surface"], candidate["thread_id"]
         item = observed.get(surface, {}).get(thread)
@@ -119,8 +163,8 @@ def _observe_bindings(
         elif surface in failures:
             reason = failures[surface]
         elif item is None:
-            reason = HostThreadUnknownReason.THREAD_NOT_FOUND.value
-        elif item.state is HostThreadState.UNKNOWN:
+            reason = unknown_reason.THREAD_NOT_FOUND.value
+        elif item.state is thread_state.UNKNOWN:
             assert item.reason is not None  # HostThreadActivity's constructor invariant.
             reason = item.reason.value
         else:
@@ -134,15 +178,15 @@ def _resolve_thread_link_filter(
     thread_link: str | None,
 ) -> tuple[str | None, frozenset[str]]:
     if thread_link is None:
-        return None, CODEX_THREAD_HOST_SURFACES
-    locator = host_thread_deep_link_locator(thread_link)
+        return None, _resolve("CODEX_THREAD_HOST_SURFACES")
+    locator = _resolve("host_thread_deep_link_locator")(thread_link)
     host_family = locator["host_family"]
     link_surfaces = (
-        ANTIGRAVITY_THREAD_HOST_SURFACES
+        _resolve("ANTIGRAVITY_THREAD_HOST_SURFACES")
         if host_family == "antigravity"
-        else MANAGED_RUNTIME_THREAD_HOST_SURFACES
+        else _resolve("MANAGED_RUNTIME_THREAD_HOST_SURFACES")
         if host_family == "managed_runtime"
-        else CODEX_THREAD_HOST_SURFACES
+        else _resolve("CODEX_THREAD_HOST_SURFACES")
     )
     return locator["thread_id"], link_surfaces
 
@@ -158,8 +202,8 @@ def _archived_managed_link_match(
 ) -> dict[str, str] | None:
     if (
         thread_id is None
-        or link_surfaces != MANAGED_RUNTIME_THREAD_HOST_SURFACES
-        or (host_surface is not None and host_surface != MANAGED_RUNTIME_HOST_SURFACE)
+        or link_surfaces != _resolve("MANAGED_RUNTIME_THREAD_HOST_SURFACES")
+        or (host_surface is not None and host_surface != _resolve("MANAGED_RUNTIME_HOST_SURFACE"))
     ):
         return None
     return next(
@@ -188,10 +232,10 @@ def _confirm_selected_route_identity(
     chat_runtime_roots: Sequence[Path | str] | None,
 ) -> tuple[str | None, str | None, Mapping[str, dict[str, Any]]]:
     latest_registry = _read_route_registry(registry_path)
-    latest_goal = find_registry_goal(latest_registry, goal_id)
-    if latest_goal is None or agent_id not in registered_agent_ids_for_goal(latest_goal):
+    latest_goal = _resolve("find_registry_goal")(latest_registry, goal_id)
+    if latest_goal is None or agent_id not in _resolve("registered_agent_ids_for_goal")(latest_goal):
         return "not_authorized", "peer_not_registered", {}
-    latest_managed = observe_managed_peer_sessions(
+    latest_managed = _resolve("observe_managed_peer_sessions")(
         goals=[latest_goal],
         registry_path=registry_path,
         registry_snapshot=latest_registry,
@@ -199,7 +243,7 @@ def _confirm_selected_route_identity(
         chat_runtime_roots=chat_runtime_roots,
     )
     latest = _matching_bindings(
-        summarize_agent_binding_routes(
+        _resolve("summarize_agent_binding_routes")(
             [latest_goal],
             agent_id=agent_id,
             managed_bindings=latest_managed.active_bindings,
@@ -212,7 +256,7 @@ def _confirm_selected_route_identity(
         (item["host_surface"], item["thread_id"]) for item in matching
     }:
         return "ambiguous", "binding_identity_conflict", {}
-    exact = resolve_registry_thread_agent_binding(
+    exact = _resolve("resolve_registry_thread_agent_binding")(
         registry_path=registry_path,
         registry_snapshot=latest_registry,
         host_surface=selected["host_surface"],
@@ -263,28 +307,29 @@ def resolve_peer_host_route(
         registry = _read_route_registry(registry_path)
     except (OSError, ValueError, TypeError):
         return _unavailable_registry(result)
-    goal = find_registry_goal(registry, goal_id)
-    if goal is None or agent_id not in registered_agent_ids_for_goal(goal):
+    goal = _resolve("find_registry_goal")(registry, goal_id)
+    if goal is None or agent_id not in _resolve("registered_agent_ids_for_goal")(goal):
         result.update(status="not_authorized", reason="peer_not_registered")
         return result
 
-    managed_snapshot = observe_managed_peer_sessions(
+    managed_snapshot = _resolve("observe_managed_peer_sessions")(
         goals=[goal],
         registry_path=registry_path,
         registry_snapshot=registry,
         runtime_root=runtime_root,
         chat_runtime_roots=chat_runtime_roots,
     )
-    candidates = summarize_agent_binding_routes(
+    candidates = _resolve("summarize_agent_binding_routes")(
         [goal],
         agent_id=agent_id,
         managed_bindings=managed_snapshot.active_bindings,
     )["candidates"]
     visible: list[dict[str, str]] = []
     withheld = 0
+    validate_safe = _resolve("validate_public_safe_value")
     for candidate in candidates:
         try:
-            validate_public_safe_value(candidate, path="peer_host_route.candidate")
+            validate_safe(candidate, path="peer_host_route.candidate")
         except ValueError:
             withheld += 1
         else:
@@ -319,7 +364,7 @@ def resolve_peer_host_route(
             return result
         matching = [archived_match]
         try:
-            validate_public_safe_value(archived_match, path="peer_host_route.candidate")
+            validate_safe(archived_match, path="peer_host_route.candidate")
         except ValueError:
             pass
         else:
@@ -327,22 +372,22 @@ def resolve_peer_host_route(
 
     if not matching:
         return result
-    if len(matching) > MAX_OBSERVED_THREADS_PER_GOAL:
+    if len(matching) > _resolve("MAX_OBSERVED_THREADS_PER_GOAL"):
         result.update(status="ambiguous", reason="multiple_binding_candidates")
         return result
     if len(matching) == 1 and matching[0] not in visible:
         result["reason"] = "route_candidate_withheld"
         return result
-    managed_observers = managed_runtime_thread_observers(managed_snapshot)
+    managed_observers = _resolve("managed_runtime_thread_observers")(managed_snapshot)
     available_observers = (
-        {**antigravity_thread_observers(), **codex_thread_observers(), **managed_observers}
+        {**_resolve("antigravity_thread_observers")(), **_resolve("codex_thread_observers")(), **managed_observers}
         if observers is None
         else {**managed_observers, **observers}
     )
     facts, activity = _observe_bindings(matching, visible, available_observers)
     if len(activity) == 1 and activity[0] is not None:
         result["host_observation"] = activity[0].to_payload()
-    selection = effect_runtime_result("collaboration.peer_host_route.select", {"observations": facts})
+    selection = _resolve("effect_runtime_result")("collaboration.peer_host_route.select", {"observations": facts})
     if selection["status"] != "resolved":
         result.update(status=selection["status"], reason=selection["reason"])
         return result
@@ -350,12 +395,12 @@ def resolve_peer_host_route(
     selected = matching[index]
     execution_identity = None
     if observers is None:
-        if selected["host_surface"] in CODEX_THREAD_HOST_SURFACES:
-            execution_identity = observe_codex_thread_execution_identity(
+        if selected["host_surface"] in _resolve("CODEX_THREAD_HOST_SURFACES"):
+            execution_identity = _resolve("observe_codex_thread_execution_identity")(
                 selected["thread_id"]
             )
-        elif selected["host_surface"] in ANTIGRAVITY_THREAD_HOST_SURFACES:
-            execution_identity = observe_antigravity_thread_execution_identity(
+        elif selected["host_surface"] in _resolve("ANTIGRAVITY_THREAD_HOST_SURFACES"):
+            execution_identity = _resolve("observe_antigravity_thread_execution_identity")(
                 selected["thread_id"], activity=activity[index]
             )
     try:
@@ -382,7 +427,7 @@ def resolve_peer_host_route(
     result["host_observation"] = selected_activity.to_payload()
     if execution_identity is not None:
         result["execution_identity"] = execution_identity
-    if selected["host_surface"] == MANAGED_RUNTIME_HOST_SURFACE:
+    if selected["host_surface"] == _resolve("MANAGED_RUNTIME_HOST_SURFACE"):
         detail = runtime_details.get(selected["thread_id"])
         if detail is not None:
             result["managed_runtime"] = dict(detail)

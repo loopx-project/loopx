@@ -22,43 +22,74 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from datetime import datetime, timedelta
+from importlib import import_module
 import json
 from pathlib import Path
 import re
 from typing import Any
 
-from ...file_lock import LOCK_HOLDER_LIVE, lock_holder_liveness
-from ..collaboration.inbox import _hash as manager_context_hash
-from ..collaboration.inbox import _read as read_manager_context_record
-from ..collaboration.inbox import _root as manager_context_root
-from ..content_digest import BARE_SHA256_PATTERN
-from ..coordination.local_authority import read_canonical_todos_if_promoted
-from ..runtime.time import now_utc, parse_timestamp
-from ..todos.contract import normalize_todo_claimed_by
-from ..turn_driver.lane_fence import (
-    TURN_LANE_ABSENT,
-    TURN_LANE_DEAD,
-    TURN_LANE_FOREIGN_HOST,
-    TURN_LANE_LIVE,
-    TURN_LANE_RELEASED,
-    TURN_LANE_UNREADABLE,
-    turn_lane_liveness,
-    turn_lane_target,
-)
-from ..work_items.task_lease import lease_expires_at, normalize_goal_id
-from ..work_items.local_lease_record import TaskLeaseError
-from .management_projection import LEASE_STATUS_UNAVAILABLE, projected_agent_goals
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "LOCK_HOLDER_LIVE": ("loopx.file_lock", "LOCK_HOLDER_LIVE"),
+    "lock_holder_liveness": ("loopx.file_lock", "lock_holder_liveness"),
+    "manager_context_hash": ("loopx.control_plane.collaboration.inbox", "_hash"),
+    "read_manager_context_record": ("loopx.control_plane.collaboration.inbox", "_read"),
+    "manager_context_root": ("loopx.control_plane.collaboration.inbox", "_root"),
+    "BARE_SHA256_PATTERN": ("loopx.control_plane.content_digest", "BARE_SHA256_PATTERN"),
+    "read_canonical_todos_if_promoted": (
+        "loopx.control_plane.coordination.local_authority",
+        "read_canonical_todos_if_promoted",
+    ),
+    "now_utc": ("loopx.control_plane.runtime.time", "now_utc"),
+    "parse_timestamp": ("loopx.control_plane.runtime.time", "parse_timestamp"),
+    "normalize_todo_claimed_by": ("loopx.control_plane.todos.contract", "normalize_todo_claimed_by"),
+    "TURN_LANE_ABSENT": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_ABSENT"),
+    "TURN_LANE_DEAD": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_DEAD"),
+    "TURN_LANE_FOREIGN_HOST": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_FOREIGN_HOST"),
+    "TURN_LANE_LIVE": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_LIVE"),
+    "TURN_LANE_RELEASED": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_RELEASED"),
+    "TURN_LANE_UNREADABLE": ("loopx.control_plane.turn_driver.lane_fence", "TURN_LANE_UNREADABLE"),
+    "turn_lane_liveness": ("loopx.control_plane.turn_driver.lane_fence", "turn_lane_liveness"),
+    "turn_lane_target": ("loopx.control_plane.turn_driver.lane_fence", "turn_lane_target"),
+    "lease_expires_at": ("loopx.control_plane.work_items.task_lease", "lease_expires_at"),
+    "normalize_goal_id": ("loopx.control_plane.work_items.task_lease", "normalize_goal_id"),
+    "TaskLeaseError": ("loopx.control_plane.work_items.local_lease_record", "TaskLeaseError"),
+    "LEASE_STATUS_UNAVAILABLE": (
+        "loopx.control_plane.agents.management_projection",
+        "LEASE_STATUS_UNAVAILABLE",
+    ),
+    "projected_agent_goals": (
+        "loopx.control_plane.agents.management_projection",
+        "projected_agent_goals",
+    ),
+}
 
-# One agent can hold one lane per Goal; the row reports the strongest fact.
-# Unknowns outrank a plain "not running": a reader must fail closed on them.
-_LANE_PRECEDENCE = (
-    TURN_LANE_LIVE,
-    TURN_LANE_FOREIGN_HOST,
-    TURN_LANE_UNREADABLE,
-    TURN_LANE_DEAD,
-    TURN_LANE_RELEASED,
-    TURN_LANE_ABSENT,
-)
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    if name == "_LANE_PRECEDENCE":
+        return (
+            _resolve("TURN_LANE_LIVE"),
+            _resolve("TURN_LANE_FOREIGN_HOST"),
+            _resolve("TURN_LANE_UNREADABLE"),
+            _resolve("TURN_LANE_DEAD"),
+            _resolve("TURN_LANE_RELEASED"),
+            _resolve("TURN_LANE_ABSENT"),
+        )
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    return getattr(import_module(module_name), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS) | {"_LANE_PRECEDENCE"})
+
 LEASE_STATUS_ACTIVE = "active"
 _LANE_HOLDER_FIELDS = ("host", "pid", "acquired_at")
 _MANAGED_SESSION_ACTIVE_TURN_STATUSES = frozenset({"queued", "starting", "running"})
@@ -71,14 +102,15 @@ _DELEGATION_IN_FLIGHT_STATUSES = frozenset({"prepared", "running", "turn_returne
 
 
 def _lane_rank(state: str) -> int:
-    return _LANE_PRECEDENCE.index(state) if state in _LANE_PRECEDENCE else len(_LANE_PRECEDENCE)
+    precedence = _resolve("_LANE_PRECEDENCE")
+    return precedence.index(state) if state in precedence else len(precedence)
 
 
 def _lease_rank(lease: Mapping[str, Any]) -> int:
     """Uncertainty on any open Todo cannot be hidden by another lease."""
 
     status = lease.get("status")
-    if status == LEASE_STATUS_UNAVAILABLE:
+    if status == _resolve("LEASE_STATUS_UNAVAILABLE"):
         return 0
     if status == LEASE_STATUS_ACTIVE:
         return 1 if lease.get("expired") is False else 2
@@ -86,12 +118,12 @@ def _lease_rank(lease: Mapping[str, Any]) -> int:
 
 
 def _lane_fact(runtime_root: Path, *, goal_id: str, agent_id: str) -> dict[str, Any]:
-    target = turn_lane_target(
+    target = _resolve("turn_lane_target")(
         runtime_root=runtime_root,
         goal_id=goal_id,
         plan={"turn_envelope": {"agent_id": agent_id}},
     )
-    liveness = turn_lane_liveness(target)
+    liveness = _resolve("turn_lane_liveness")(target)
     fact: dict[str, Any] = {"lane": liveness["state"]}
     holder = {
         key: liveness["holder"][key]
@@ -124,36 +156,43 @@ def _delegation_worker_agents(
     ``delegation.ts``) is never a worker, whoever holds its lock.
     """
 
-    store = manager_context_root(runtime_root)
+    store = _resolve("manager_context_root")(runtime_root)
+    hash_fn = _resolve("manager_context_hash")
+    sha_pattern = _resolve("BARE_SHA256_PATTERN")
+    holder_liveness = _resolve("lock_holder_liveness")
+    parse_ts = _resolve("parse_timestamp")
+    live_state = _resolve("LOCK_HOLDER_LIVE")
+    read_record = _resolve("read_manager_context_record")
+    normalize_claimed = _resolve("normalize_todo_claimed_by")
     candidates: dict[Path, list[tuple[datetime, str, Mapping[str, Any]]]] = {}
     for requester in dict.fromkeys(requesters):
-        journal = store / "executions" / manager_context_hash([goal_id, requester])
+        journal = store / "executions" / hash_fn([goal_id, requester])
         try:
             rows = sorted(journal.glob("*.json")) if journal.is_dir() else []
         except OSError:
             continue
         for path in rows:
-            if not BARE_SHA256_PATTERN.fullmatch(path.stem) or path.is_symlink() or not path.is_file():
+            if not sha_pattern.fullmatch(path.stem) or path.is_symlink() or not path.is_file():
                 continue
-            liveness, holder = lock_holder_liveness(path)
-            acquired_at = parse_timestamp(holder.get("acquired_at"))
-            if liveness != LOCK_HOLDER_LIVE or acquired_at is None:
+            liveness, holder = holder_liveness(path)
+            acquired_at = parse_ts(holder.get("acquired_at"))
+            if liveness != live_state or acquired_at is None:
                 continue
             try:
-                row = read_manager_context_record(path)
+                row = read_record(path)
                 binding = row["identity"]["binding"]
                 member, todo_id = binding["agent_id"], binding["todo_id"]
-                slot = store / "execution-slots" / manager_context_hash([goal_id, todo_id])
+                slot = store / "execution-slots" / hash_fn([goal_id, todo_id])
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-            agent_id = normalize_todo_claimed_by(member)
+            agent_id = normalize_claimed(member)
             if agent_id and row.get("status") in _DELEGATION_IN_FLIGHT_STATUSES:
                 candidates.setdefault(slot, []).append((acquired_at, agent_id, holder))
     active: set[str] = set()
     for slot, operations in candidates.items():
-        liveness, slot_holder = lock_holder_liveness(slot)
-        slot_acquired_at = parse_timestamp(slot_holder.get("acquired_at"))
-        if liveness != LOCK_HOLDER_LIVE or slot_acquired_at is None:
+        liveness, slot_holder = holder_liveness(slot)
+        slot_acquired_at = parse_ts(slot_holder.get("acquired_at"))
+        if liveness != live_state or slot_acquired_at is None:
             continue
         owned = [
             (acquired_at, agent_id)
@@ -176,7 +215,7 @@ def _open_todo_leases(
     """Read the selected leases, or return ``None`` when authority is unreadable."""
 
     try:
-        canonical = read_canonical_todos_if_promoted(
+        canonical = _resolve("read_canonical_todos_if_promoted")(
             runtime_root=runtime_root, goal_id=goal_id, include_leases=True,
             lease_todo_ids=todo_ids,
         )
@@ -189,7 +228,7 @@ def _lease_fact(lease: Mapping[str, Any], *, at: datetime) -> dict[str, Any]:
     status = str(lease.get("status") or "").strip().lower() or "unknown"
     fact: dict[str, Any] = {"status": status}
     if status == LEASE_STATUS_ACTIVE:
-        expires_at = lease_expires_at(dict(lease))
+        expires_at = _resolve("lease_expires_at")(dict(lease))
         # An active lease whose expiry cannot be read is not proven current.
         fact["expired"] = not (expires_at is not None and expires_at > at)
     return fact
@@ -237,6 +276,8 @@ def _managed_chat_session_facts_by_goal(
         str,
         list[tuple[bool, float, str, Path, dict[str, Any], str, datetime | None, str | None]],
     ] = {}
+    normalize_claimed = _resolve("normalize_todo_claimed_by")
+    parse_ts = _resolve("parse_timestamp")
     for session_dir in entries:
         if session_dir.is_symlink() or not session_dir.is_dir():
             continue
@@ -246,7 +287,7 @@ def _managed_chat_session_facts_by_goal(
         goal_id = str(session.get("goal_id") or "").strip()
         if goal_id not in goal_ids:
             continue
-        agent_id = normalize_todo_claimed_by(session.get("managed_agent_id"))
+        agent_id = normalize_claimed(session.get("managed_agent_id"))
         if not agent_id:
             continue
         session_id = str(session.get("session_id") or session_dir.name).strip()
@@ -254,7 +295,7 @@ def _managed_chat_session_facts_by_goal(
             continue
 
         raw_activity = str(session.get("last_activity_at") or session.get("updated_at") or "").strip()
-        activity_dt = parse_timestamp(raw_activity) if raw_activity else None
+        activity_dt = parse_ts(raw_activity) if raw_activity else None
         activity_iso = raw_activity if activity_dt is not None else None
         is_busy = session.get("status") == "busy" and isinstance(session.get("active_turn_id"), str)
         matched_by_goal.setdefault(goal_id, []).append((
@@ -366,12 +407,17 @@ def collect_agent_execution_facts(
     if not root.is_dir():
         return None
     facts: dict[str, dict[str, Any]] = {}
-    at = now_utc()
+    at = _resolve("now_utc")()
+    normalize_goal = _resolve("normalize_goal_id")
+    lease_err = _resolve("TaskLeaseError")
+    absent_lane = _resolve("TURN_LANE_ABSENT")
+    unavailable_lease = _resolve("LEASE_STATUS_UNAVAILABLE")
+    normalize_claimed = _resolve("normalize_todo_claimed_by")
     normalized_goals: list[tuple[str, Mapping[str, Any]]] = []
-    for raw_goal_id, projected in projected_agent_goals(dict(status_payload)).items():
+    for raw_goal_id, projected in _resolve("projected_agent_goals")(dict(status_payload)).items():
         try:
-            goal_id = normalize_goal_id(raw_goal_id)
-        except TaskLeaseError:
+            goal_id = normalize_goal(raw_goal_id)
+        except lease_err:
             continue
         normalized_goals.append((goal_id, projected))
     managed_sessions_by_goal = _managed_chat_session_facts_by_goal(
@@ -388,7 +434,7 @@ def collect_agent_execution_facts(
         managed_sessions = managed_sessions_by_goal.get(goal_id, {})
         for agent_id, work in agents.items():
             row = facts.setdefault(
-                agent_id, {"lane": TURN_LANE_ABSENT, "delegation_worker_active": False}
+                agent_id, {"lane": absent_lane, "delegation_worker_active": False}
             )
             for spelling in work["spellings"]:
                 _merge_lane(row, _lane_fact(root, goal_id=goal_id, agent_id=spelling))
@@ -398,9 +444,9 @@ def collect_agent_execution_facts(
             if ms:
                 _merge_managed_session_row(row, ms, goal_id)
             if leases is None and work["open_todo_ids"]:
-                _merge_lease(row, {"status": LEASE_STATUS_UNAVAILABLE})
+                _merge_lease(row, {"status": unavailable_lease})
         for lease in leases or []:
-            owner = normalize_todo_claimed_by(lease.get("owner"))
+            owner = normalize_claimed(lease.get("owner"))
             if owner is not None and owner in agents:
                 _merge_lease(facts[owner], _lease_fact(lease, at=at))
     return facts

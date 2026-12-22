@@ -5,28 +5,52 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
-from .. import effect_runtime as _ts_slot_preview_runtime
-from ..agents.workspace_guard import (
-    build_delivery_workspace_guard,
-    delivery_workspace_identity,
-)
-from ..effect_program import (
-    SettlementFailure,
-    SettlementIdentity,
-    SettlementReceipt,
-    settlement_result_payload,
-)
-from ..todos.contract import normalize_todo_claimed_by
-from .ledger_readback import _int_number
-from .settlement_workspace_causality import (
-    LEGACY_SETTLEMENT_RECEIPT_EVIDENCE_SCHEMA_VERSION,
-    completed_todo_workspace_causality,
-    resolve_settlement_workspace_requirement,
-)
-from .slot_preview_settlement import PreviewSettlementResult
+if TYPE_CHECKING:
+    from ..effect_program import (
+        SettlementFailure,
+        SettlementIdentity,
+        SettlementReceipt,
+    )
+    from .slot_preview_settlement import PreviewSettlementResult
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "_ts_slot_preview_runtime": ("loopx.control_plane.effect_runtime", None),
+    "build_delivery_workspace_guard": ("loopx.control_plane.agents.workspace_guard", "build_delivery_workspace_guard"),
+    "delivery_workspace_identity": ("loopx.control_plane.agents.workspace_guard", "delivery_workspace_identity"),
+    "SettlementFailure": ("loopx.control_plane.effect_program", "SettlementFailure"),
+    "SettlementIdentity": ("loopx.control_plane.effect_program", "SettlementIdentity"),
+    "SettlementReceipt": ("loopx.control_plane.effect_program", "SettlementReceipt"),
+    "settlement_result_payload": ("loopx.control_plane.effect_program", "settlement_result_payload"),
+    "normalize_todo_claimed_by": ("loopx.control_plane.todos.contract", "normalize_todo_claimed_by"),
+    "_int_number": ("loopx.control_plane.quota.ledger_readback", "_int_number"),
+    "LEGACY_SETTLEMENT_RECEIPT_EVIDENCE_SCHEMA_VERSION": ("loopx.control_plane.quota.settlement_workspace_causality", "LEGACY_SETTLEMENT_RECEIPT_EVIDENCE_SCHEMA_VERSION"),
+    "completed_todo_workspace_causality": ("loopx.control_plane.quota.settlement_workspace_causality", "completed_todo_workspace_causality"),
+    "resolve_settlement_workspace_requirement": ("loopx.control_plane.quota.settlement_workspace_causality", "resolve_settlement_workspace_requirement"),
+    "PreviewSettlementResult": ("loopx.control_plane.quota.slot_preview_settlement", "PreviewSettlementResult"),
+}
+
+
+def _resolve(name: str) -> object:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_IMPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = target
+    module = import_module(module_name)
+    return module if attr_name is None else getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> object:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 class _SettlementReceiptCarrier(Protocol):
@@ -56,7 +80,7 @@ def _legacy_settlement_evidence(
     if settlement_result is None or settlement_result.failure is not None:
         return None
     return {
-        "schema_version": LEGACY_SETTLEMENT_RECEIPT_EVIDENCE_SCHEMA_VERSION,
+        "schema_version": _resolve("LEGACY_SETTLEMENT_RECEIPT_EVIDENCE_SCHEMA_VERSION"),
         "settlement_effect_id": settlement_identity.effect_id,
         "delivery_workspace_present": bool(
             isinstance(delivery_completion_run, Mapping)
@@ -123,7 +147,7 @@ def repair_settlement_workspace_causality(
     requirement = str((causality or {}).get("requirement") or "")
     if settlement_identity is None or requirement not in {"", "unknown"}:
         return causality
-    repaired = completed_todo_workspace_causality(
+    repaired = _resolve("completed_todo_workspace_causality")(
         status_payload,
         goal_id=goal_id,
         todo_id=settlement_identity.todo_id,
@@ -147,7 +171,7 @@ def settlement_workspace_requirement(
     """Resolve the TypeScript-owned workspace requirement for a settled turn."""
     if settlement_identity is None:
         return None
-    return resolve_settlement_workspace_requirement(
+    return _resolve("resolve_settlement_workspace_requirement")(
         delivery_workspace_causality,
         settlement_binding_kind=settlement_identity.binding_kind.value,
         legacy_settlement_evidence=_legacy_settlement_evidence(
@@ -179,7 +203,7 @@ def missing_delivery_workspace_preview(
     before: Mapping[str, object],
 ) -> dict[str, object] | None:
     """Return a failure preview when a required delivery workspace snapshot is missing."""
-    result = _ts_slot_preview_runtime.effect_runtime_result(
+    result = _resolve("_ts_slot_preview_runtime").effect_runtime_result(
         "quota.slot_preview.evaluate",
         {
             "action": "missing_delivery_workspace_preview",
@@ -187,7 +211,7 @@ def missing_delivery_workspace_preview(
             "requirement_payload": requirement_payload,
             "delivery_workspace": delivery_workspace,
             "has_delivery_workspace_identity": bool(
-                delivery_workspace_identity(delivery_workspace)
+                _resolve("delivery_workspace_identity")(delivery_workspace)
             ),
             "goal_id": goal_id,
             "slots": slots,
@@ -206,7 +230,7 @@ def workspace_repair_blocks_spend(
     workspace_requirement: str,
 ) -> bool:
     """Keep the current workspace guard separate from an original settlement."""
-    result = _ts_slot_preview_runtime.effect_runtime_result(
+    result = _resolve("_ts_slot_preview_runtime").effect_runtime_result(
         "quota.slot_preview.evaluate",
         {
             "action": "workspace_repair_blocks_spend",
@@ -252,10 +276,10 @@ def evaluate_delivery_workspace_preview(
         if isinstance(raw_workspace_obj, dict)
         else None
     )
-    has_identity = bool(delivery_workspace_identity(raw_delivery_workspace))
+    has_identity = bool(_resolve("delivery_workspace_identity")(raw_delivery_workspace))
     skip_guard = str((repaired_causality or {}).get("requirement") or "") == "not_required"
     delivery_workspace_guard = (
-        build_delivery_workspace_guard(
+        _resolve("build_delivery_workspace_guard")(
             delivery_completion_run,
             agent_id=agent_id,
             current_path=workspace_path,
@@ -263,7 +287,7 @@ def evaluate_delivery_workspace_preview(
         if delivery_completion_run and has_identity and not skip_guard
         else None
     )
-    result = _ts_slot_preview_runtime.effect_runtime_result(
+    result = _resolve("_ts_slot_preview_runtime").effect_runtime_result(
         "quota.slot_preview.evaluate",
         {
             "action": "evaluate_workspace_preview",
@@ -376,10 +400,11 @@ def build_preview_success_payload(
     """Project before -> after quota status and build the admitted spend preview."""
     queue_item = queue_item_for_goal(status_payload, goal_id=goal_id)
     after_status = deepcopy(dict(status_payload))
+    int_number = _resolve("_int_number")
     after_goal: dict[str, object] = {
         "quota": {
             **before_quota,
-            "spent_slots": _int_number(before_quota.get("spent_slots"), default=0) + slots,
+            "spent_slots": int_number(before_quota.get("spent_slots"), default=0) + slots,
         }
     }
     after_quota = quota_status_builder(
@@ -402,7 +427,7 @@ def build_preview_success_payload(
         if delivery_completion_run
         else None
     )
-    result = _ts_slot_preview_runtime.effect_runtime_result(
+    result = _resolve("_ts_slot_preview_runtime").effect_runtime_result(
         "quota.slot_preview.evaluate",
         {
             "action": "build_success_payload",
@@ -411,7 +436,7 @@ def build_preview_success_payload(
             "agent_id": agent_id,
             "before_state": before.get("state"),
             "after_state": after.get("state"),
-            "window_hours": _int_number(before_quota.get("window_hours"), default=0),
+            "window_hours": int_number(before_quota.get("window_hours"), default=0),
             "todo_id": todo_id,
             "replan_obligation_id": replan_obligation_id,
             "turn_instance_id": (
@@ -421,7 +446,7 @@ def build_preview_success_payload(
                 settlement_identity.as_dict() if settlement_identity is not None else None
             ),
             "settlement_result": (
-                settlement_result_payload(settlement_result)
+                _resolve("settlement_result_payload")(settlement_result)
                 if settlement_result is not None
                 else None
             ),
@@ -431,7 +456,7 @@ def build_preview_success_payload(
             "delivery_completion_spend": delivery_completion_spend,
             "delivery_completion_run": delivery_summary,
             "delivery_run_agent_id": (
-                normalize_todo_claimed_by(delivery_completion_run.get("agent_id"))
+                _resolve("normalize_todo_claimed_by")(delivery_completion_run.get("agent_id"))
                 if delivery_completion_run
                 else None
             ),
