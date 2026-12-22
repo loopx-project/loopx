@@ -5,7 +5,7 @@ import hashlib
 import json
 import shlex
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
@@ -83,16 +83,7 @@ class ReplanRunHistory(dict[str, Any]):
         scoped = self.scoped_index
         cloned_scoped = memo.get(id(scoped))
         if cloned_scoped is None:
-            cloned_scoped = ScopedReplanIndex(
-                goal_id=scoped.goal_id,
-                agent_id=scoped.agent_id,
-                index_path=scoped.index_path,
-                revision=scoped.revision,
-                entries=tuple(
-                    (pos, clone_json_value(entry, memo=memo))
-                    for pos, entry in scoped.entries
-                ),
-            )
+            cloned_scoped = replace(scoped, entries=clone_json_value(scoped.entries, memo=memo))
             memo[id(scoped)] = cloned_scoped
         cloned = ReplanRunHistory({}, cloned_scoped)
         memo[id(self)] = cloned
@@ -101,18 +92,26 @@ class ReplanRunHistory(dict[str, Any]):
 
 
 def _current_index(status: Mapping[str, Any], goal_id: str, agent_id: str | None) -> ScopedReplanIndex | None:
-    from ..runtime.run_index_source import run_index_source_revision
+    from ..runtime.run_index_source import run_index_source_revision, turn_history_source
 
     history = status.get("run_history")
-    if not isinstance(history, ReplanRunHistory) or not status.get("registry") or not status.get("runtime_root"):
+    if not agent_id or not isinstance(history, Mapping) or not status.get("registry") or not status.get("runtime_root"):
         return None
-    snapshot = history.scoped_index
     path = _goal_index_path(status, goal_id)
-    if (snapshot.goal_id, snapshot.agent_id, snapshot.index_path) != (goal_id, agent_id, path):
-        return None
     # A local observation cannot override an invalid caller history.
     goal_history_runs(history, goal_id)
-    return snapshot if snapshot.revision == run_index_source_revision(path) else None
+    source = turn_history_source.get()
+    if source is not None:
+        # Reopen and verify the original bytes only when a reader needs evidence.
+        snapshot = source.verified(path)
+        if snapshot is None or snapshot.source_revision is None:
+            return None
+        return ScopedReplanIndex.from_index(goal_id, agent_id, path, snapshot.source_revision, snapshot)
+    if isinstance(history, ReplanRunHistory):
+        scoped = history.scoped_index
+        if (scoped.goal_id, scoped.agent_id, scoped.index_path) == (goal_id, agent_id, path):
+            return scoped if scoped.revision == run_index_source_revision(path) else None
+    return None
 
 
 def _goal_index_path(status: Mapping[str, Any], goal_id: str) -> Path:
