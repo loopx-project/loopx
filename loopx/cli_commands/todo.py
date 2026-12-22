@@ -1,97 +1,98 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import shlex
 from collections.abc import Callable, Sequence
 from functools import partial
 from operator import itemgetter
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-from ..command_invocation import cli_option_args, loopx_cli_argv
-from ..control_plane.capability_hooks import PostWritebackHookRegistration
-from ..control_plane.coordination.local_authority import (
-    LocalCoordinationAuthorityRejection,
-    local_authority_is_promoted,
-)
-from ..control_plane.effect_runtime import effect_runtime_result
-from ..control_plane.quota.effect_program import SettlementBindingKind
-from ..control_plane.quota.settlement import (
-    SettlementFailureKind,
-    SettlementIdentity,
-    read_heartbeat_settlement,
-    settlement_result_payload,
-)
-from ..control_plane.quota.heartbeat_receipt import (
-    bind_replan_successor_heartbeat_receipt,
-)
-from ..control_plane.goals.first_party_host_admission import (
-    FirstPartyHostGoalAdmission,
-    capture_first_party_host_goal_ref,
-)
-from ..control_plane.goals.planning_batch import (
-    DirectPlanningBatchBackend,
-    apply_planning_batch,
-    product_planning_batch_schema,
-    render_planning_batch_markdown,
-)
-from ..control_plane.goals.source_session_registry_state import exact_goal_ref
-from ..control_plane.goals.task_planning import (
-    build_task_planning_packet,
-    render_task_planning_packet,
-)
-from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
-from ..control_plane.todos.completion_result import read_completion_result
-from ..control_plane.todos.list_readback import list_goal_todos
-from ..control_plane.todos.markdown import render_todo_markdown
-from ..control_plane.todos.mutation_api import (
-    add_goal_todo,
-    archive_completed_todos,
-    complete_goal_todo,
-    supersede_goal_todo,
-    update_goal_todo,
-)
-from ..control_plane.todos.provider_projection import (
-    project_current_canonical_todos,
-)
-from ..history import load_registry
-from ..paths import resolve_runtime_root
-from .post_writeback import PostWritebackProjectionBuilder
-from .todo_argument_validation import (
-    validate_capability_gap_options,
-    validate_shared_todo_options,
-    validate_todo_add_options,
-    validate_todo_archive_completed_options,
-    validate_todo_claim_options,
-    validate_todo_complete_options,
-    validate_todo_execution_recovery_options,
-    validate_todo_plan_batch_options,
-    validate_todo_plan_options,
-    validate_todo_project_markdown_options,
-    validate_todo_receipt_options,
-    validate_todo_result_read_options,
-    validate_todo_supersede_options,
-    validate_todo_update_options,
-)
-from .todo_event import (
-    RolloutEventAppender,
-    append_todo_rollout_event,
-    todo_error_payload,
-)
-from .todo_recovery import (
-    _recover_todo_execution_once as _recover_todo_execution_once,
-    todo_path_args as _todo_path_args,
-)
-from .todo_settlement import (
-    _completion_settlement_error as _completion_settlement_error,
-    _read_todo_turn_settlement as _read_todo_turn_settlement,
-    _todo_settlement_plan as _todo_settlement_plan,
-    _turn_completion_delivery_workspace as _turn_completion_delivery_workspace,
-    _unsettled_turn_holding_todo as _unsettled_turn_holding_todo,
-    _validated_replan_successor_obligation as _validated_replan_successor_obligation,
-    dispatch_todo_complete_post_writeback,
-    reconcile_todo_complete_settlement,
-    require_runnable_recovered_successor,
-)
+if TYPE_CHECKING:
+    from ..control_plane.capability_hooks import PostWritebackHookRegistration
+    from ..control_plane.quota.settlement import SettlementIdentity
+    from .post_writeback import PostWritebackProjectionBuilder
+    from .todo_event import RolloutEventAppender
+
+_LAZY_EXPORTS: dict[str, tuple[str, str]] = {
+    "cli_option_args": ("..command_invocation", "cli_option_args"),
+    "loopx_cli_argv": ("..command_invocation", "loopx_cli_argv"),
+    "LocalCoordinationAuthorityRejection": ("..control_plane.coordination.local_authority", "LocalCoordinationAuthorityRejection"),
+    "local_authority_is_promoted": ("..control_plane.coordination.local_authority", "local_authority_is_promoted"),
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+    "SettlementBindingKind": ("..control_plane.quota.effect_program", "SettlementBindingKind"),
+    "SettlementFailureKind": ("..control_plane.quota.settlement", "SettlementFailureKind"),
+    "SettlementIdentity": ("..control_plane.quota.settlement", "SettlementIdentity"),
+    "read_heartbeat_settlement": ("..control_plane.quota.settlement", "read_heartbeat_settlement"),
+    "settlement_result_payload": ("..control_plane.quota.settlement", "settlement_result_payload"),
+    "bind_replan_successor_heartbeat_receipt": ("..control_plane.quota.heartbeat_receipt", "bind_replan_successor_heartbeat_receipt"),
+    "FirstPartyHostGoalAdmission": ("..control_plane.goals.first_party_host_admission", "FirstPartyHostGoalAdmission"),
+    "capture_first_party_host_goal_ref": ("..control_plane.goals.first_party_host_admission", "capture_first_party_host_goal_ref"),
+    "DirectPlanningBatchBackend": ("..control_plane.goals.planning_batch", "DirectPlanningBatchBackend"),
+    "apply_planning_batch": ("..control_plane.goals.planning_batch", "apply_planning_batch"),
+    "product_planning_batch_schema": ("..control_plane.goals.planning_batch", "product_planning_batch_schema"),
+    "render_planning_batch_markdown": ("..control_plane.goals.planning_batch", "render_planning_batch_markdown"),
+    "exact_goal_ref": ("..control_plane.goals.source_session_registry_state", "exact_goal_ref"),
+    "build_task_planning_packet": ("..control_plane.goals.task_planning", "build_task_planning_packet"),
+    "render_task_planning_packet": ("..control_plane.goals.task_planning", "render_task_planning_packet"),
+    "resolve_goal_command_source": ("..control_plane.runtime.runtime_projection_route", "resolve_goal_command_source"),
+    "read_completion_result": ("..control_plane.todos.completion_result", "read_completion_result"),
+    "list_goal_todos": ("..control_plane.todos.list_readback", "list_goal_todos"),
+    "render_todo_markdown": ("..control_plane.todos.markdown", "render_todo_markdown"),
+    "add_goal_todo": ("..control_plane.todos.mutation_api", "add_goal_todo"),
+    "archive_completed_todos": ("..control_plane.todos.mutation_api", "archive_completed_todos"),
+    "complete_goal_todo": ("..control_plane.todos.mutation_api", "complete_goal_todo"),
+    "supersede_goal_todo": ("..control_plane.todos.mutation_api", "supersede_goal_todo"),
+    "update_goal_todo": ("..control_plane.todos.mutation_api", "update_goal_todo"),
+    "project_current_canonical_todos": ("..control_plane.todos.provider_projection", "project_current_canonical_todos"),
+    "load_registry": ("..history", "load_registry"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "validate_capability_gap_options": (".todo_argument_validation", "validate_capability_gap_options"),
+    "validate_shared_todo_options": (".todo_argument_validation", "validate_shared_todo_options"),
+    "validate_todo_add_options": (".todo_argument_validation", "validate_todo_add_options"),
+    "validate_todo_archive_completed_options": (".todo_argument_validation", "validate_todo_archive_completed_options"),
+    "validate_todo_claim_options": (".todo_argument_validation", "validate_todo_claim_options"),
+    "validate_todo_complete_options": (".todo_argument_validation", "validate_todo_complete_options"),
+    "validate_todo_execution_recovery_options": (".todo_argument_validation", "validate_todo_execution_recovery_options"),
+    "validate_todo_plan_batch_options": (".todo_argument_validation", "validate_todo_plan_batch_options"),
+    "validate_todo_plan_options": (".todo_argument_validation", "validate_todo_plan_options"),
+    "validate_todo_project_markdown_options": (".todo_argument_validation", "validate_todo_project_markdown_options"),
+    "validate_todo_receipt_options": (".todo_argument_validation", "validate_todo_receipt_options"),
+    "validate_todo_result_read_options": (".todo_argument_validation", "validate_todo_result_read_options"),
+    "validate_todo_supersede_options": (".todo_argument_validation", "validate_todo_supersede_options"),
+    "validate_todo_update_options": (".todo_argument_validation", "validate_todo_update_options"),
+    "append_todo_rollout_event": (".todo_event", "append_todo_rollout_event"),
+    "todo_error_payload": (".todo_event", "todo_error_payload"),
+    "_recover_todo_execution_once": (".todo_recovery", "_recover_todo_execution_once"),
+    "_todo_path_args": (".todo_recovery", "todo_path_args"),
+    "_completion_settlement_error": (".todo_settlement", "_completion_settlement_error"),
+    "_read_todo_turn_settlement": (".todo_settlement", "_read_todo_turn_settlement"),
+    "_todo_settlement_plan": (".todo_settlement", "_todo_settlement_plan"),
+    "_turn_completion_delivery_workspace": (".todo_settlement", "_turn_completion_delivery_workspace"),
+    "_unsettled_turn_holding_todo": (".todo_settlement", "_unsettled_turn_holding_todo"),
+    "_validated_replan_successor_obligation": (".todo_settlement", "_validated_replan_successor_obligation"),
+    "dispatch_todo_complete_post_writeback": (".todo_settlement", "dispatch_todo_complete_post_writeback"),
+    "reconcile_todo_complete_settlement": (".todo_settlement", "reconcile_todo_complete_settlement"),
+    "require_runnable_recovered_successor": (".todo_settlement", "require_runnable_recovered_successor"),
+}
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    target = _LAZY_EXPORTS.get(name)
+    if target is None:
+        raise KeyError(name)
+    module_name, attr_name = target
+    module = importlib.import_module(module_name, __package__)
+    return getattr(module, attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_EXPORTS:
+        return _lazy(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
@@ -184,14 +185,24 @@ def handle_todo_command(
             print_payload=print_payload,
             append_cli_rollout_event=append_cli_rollout_event,
             format_name=format_name,
-            list_reader=list_goal_todos,
+            list_reader=_lazy("list_goal_todos"),
         )
     output_format = format_name or str(getattr(args, "format", None) or "markdown")
-    renderer = render_todo_markdown
+
+    def _render_default_todo_markdown(item: dict[str, object]) -> str:
+        return _lazy("render_todo_markdown")(item)
+
+    def _render_plan_packet(item: dict[str, object]) -> str:
+        return _lazy("render_task_planning_packet")(item)
+
+    def _render_plan_batch(item: dict[str, object]) -> str:
+        return _lazy("render_planning_batch_markdown")(item)
+
+    renderer: Callable[[dict[str, object]], str] = _render_default_todo_markdown
     if args.todo_command == "plan":
-        renderer = render_task_planning_packet
+        renderer = _render_plan_packet
     elif args.todo_command == "plan-batch":
-        renderer = render_planning_batch_markdown
+        renderer = _render_plan_batch
     elif args.todo_command == "receipt":
         renderer = _render_todo_receipt
     goal_ref: dict[str, str] | None = None
@@ -204,27 +215,27 @@ def handle_todo_command(
                 "by `loopx todo --help`"
             )
         if args.todo_command == "claim":
-            validate_todo_claim_options(args)
+            _lazy("validate_todo_claim_options")(args)
         elif args.todo_command == "plan-batch":
-            validate_todo_plan_batch_options(args)
-        validate_shared_todo_options(args)
-        validate_todo_execution_recovery_options(args)
-        validate_capability_gap_options(args)
+            _lazy("validate_todo_plan_batch_options")(args)
+        _lazy("validate_shared_todo_options")(args)
+        _lazy("validate_todo_execution_recovery_options")(args)
+        _lazy("validate_capability_gap_options")(args)
         if getattr(args, "turn_instance_id", None):
             goal_instance_id = str(
                 getattr(args, "goal_instance_id", None) or ""
             ).strip()
             goal_ref = (
-                exact_goal_ref(args.goal_id, goal_instance_id)
+                _lazy("exact_goal_ref")(args.goal_id, goal_instance_id)
                 if goal_instance_id
-                else capture_first_party_host_goal_ref(
+                else _lazy("capture_first_party_host_goal_ref")(
                     registry_path=registry_path,
                     goal_id=args.goal_id,
                 )
             )
         if args.todo_command == "plan":
-            validate_todo_plan_options(args)
-            payload = build_task_planning_packet(
+            _lazy("validate_todo_plan_options")(args)
+            payload = _lazy("build_task_planning_packet")(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
@@ -239,7 +250,7 @@ def handle_todo_command(
                 payload = {
                     "ok": True,
                     "dry_run": True,
-                    **product_planning_batch_schema(
+                    **_lazy("product_planning_batch_schema")(
                         registry_path=registry_path,
                         goal_id=getattr(args, "goal_id", None),
                         agent_id=getattr(args, "agent_id", None),
@@ -248,9 +259,9 @@ def handle_todo_command(
                 }
             else:
                 proposal = json.loads(Path(args.document).expanduser().read_text(encoding="utf-8"))
-                payload = apply_planning_batch(
+                payload = _lazy("apply_planning_batch")(
                     proposal=proposal,
-                    backend=DirectPlanningBatchBackend(
+                    backend=_lazy("DirectPlanningBatchBackend")(
                         registry_path=registry_path,
                         runtime_root_arg=runtime_root_arg,
                         goal_id=args.goal_id,
@@ -263,20 +274,20 @@ def handle_todo_command(
                     operation_id=args.operation_id,
                 )
         elif args.todo_command == "receipt":
-            validate_todo_receipt_options(args)
-            registry_path, runtime_root_arg = resolve_goal_command_source(
+            _lazy("validate_todo_receipt_options")(args)
+            registry_path, runtime_root_arg = _lazy("resolve_goal_command_source")(
                 registry_path, runtime_root_arg, args.goal_id,
             )
-            runtime_root = resolve_runtime_root(
-                load_registry(registry_path), runtime_root_arg
+            runtime_root = _lazy("resolve_runtime_root")(
+                _lazy("load_registry")(registry_path), runtime_root_arg
             )
-            if not local_authority_is_promoted(
+            if not _lazy("local_authority_is_promoted")(
                 runtime_root=runtime_root, goal_id=args.goal_id
             ):
                 raise ValueError(
                     "todo receipt requires promoted canonical authority; no legacy fallback"
                 )
-            result = effect_runtime_result(
+            result = _lazy("effect_runtime_result")(
                 "coordination.local_authority.operation_receipt",
                 {
                     "schema_version": "loopx_local_coordination_operation_receipt_request_v0",
@@ -294,29 +305,29 @@ def handle_todo_command(
                 **result,
             }
         elif args.todo_command == "result-read":
-            validate_todo_result_read_options(args)
-            registry_path, runtime_root_arg = resolve_goal_command_source(
+            _lazy("validate_todo_result_read_options")(args)
+            registry_path, runtime_root_arg = _lazy("resolve_goal_command_source")(
                 registry_path, runtime_root_arg, args.goal_id,
             )
-            registry = load_registry(registry_path)
-            payload = read_completion_result(
+            registry = _lazy("load_registry")(registry_path)
+            payload = _lazy("read_completion_result")(
                 registry_path=registry_path,
-                runtime_root=resolve_runtime_root(registry, runtime_root_arg),
+                runtime_root=_lazy("resolve_runtime_root")(registry, runtime_root_arg),
                 goal_id=args.goal_id,
                 todo_id=args.todo_id,
             )
             renderer = itemgetter("text")
         elif args.todo_command == "project-markdown":
-            validate_todo_project_markdown_options(args)
-            registry = load_registry(registry_path)
-            projection = project_current_canonical_todos(
+            _lazy("validate_todo_project_markdown_options")(args)
+            registry = _lazy("load_registry")(registry_path)
+            projection = _lazy("project_current_canonical_todos")(
                 registry_path=registry_path,
-                runtime_root=resolve_runtime_root(registry, runtime_root_arg),
+                runtime_root=_lazy("resolve_runtime_root")(registry, runtime_root_arg),
                 goal_id=args.goal_id,
                 expected_provider_revision=args.provider_revision,
                 execute=bool(args.execute),
                 registry_data=registry,
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
             )
             payload = {
                 "ok": True,
@@ -325,15 +336,15 @@ def handle_todo_command(
                 **projection,
             }
         elif args.todo_command == "add":
-            validate_todo_add_options(args)
-            replan_obligation_id, successor_revision = _validated_replan_successor_obligation(
+            _lazy("validate_todo_add_options")(args)
+            replan_obligation_id, successor_revision = _lazy("_validated_replan_successor_obligation")(
                 args,
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_ref=goal_ref,
             )
             add_todo = partial(
-                add_goal_todo,
+                _lazy("add_goal_todo"),
                 expected_provider_revision=successor_revision,
                 operation_id=args.operation_id,
                 registry_path=registry_path,
@@ -381,7 +392,7 @@ def handle_todo_command(
                     }.items()
                     if value is not None
                 },
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
             )
             successor_settlement = None
             runtime_root = None
@@ -397,14 +408,14 @@ def handle_todo_command(
                             or "replan successor could not be validated"
                         )
                     )
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
+                runtime_root = _lazy("resolve_runtime_root")(
+                    _lazy("load_registry")(registry_path), runtime_root_arg
                 )
                 if successor_revision is not None:
-                    require_runnable_recovered_successor(
+                    _lazy("require_runnable_recovered_successor")(
                         preview, runtime_root=runtime_root, goal_id=args.goal_id,
                     )
-                successor_settlement = read_heartbeat_settlement(
+                successor_settlement = _lazy("read_heartbeat_settlement")(
                     runtime_root,
                     goal_id=args.goal_id,
                     agent_id=args.claimed_by,
@@ -419,9 +430,9 @@ def handle_todo_command(
                     and successor_settlement.identity.value is None
                     and successor_settlement.identity.failure is not None
                     and successor_settlement.identity.failure.kind
-                    is SettlementFailureKind.RECEIPT_UNBOUND
+                    is _lazy("SettlementFailureKind").RECEIPT_UNBOUND
                 ):
-                    bind_replan_successor_heartbeat_receipt(
+                    _lazy("bind_replan_successor_heartbeat_receipt")(
                         runtime_root,
                         goal_id=args.goal_id,
                         agent_id=args.claimed_by,
@@ -429,7 +440,7 @@ def handle_todo_command(
                         replan_obligation_id=replan_obligation_id,
                         goal_ref=goal_ref,
                     )
-                    successor_settlement = read_heartbeat_settlement(
+                    successor_settlement = _lazy("read_heartbeat_settlement")(
                         runtime_root,
                         goal_id=args.goal_id,
                         agent_id=args.claimed_by,
@@ -447,7 +458,7 @@ def handle_todo_command(
                     raise ValueError(successor_settlement.identity.failure.reason)
                 identity = successor_settlement.identity.value
                 if (
-                    identity.binding_kind is not SettlementBindingKind.AUTONOMOUS_REPLAN
+                    identity.binding_kind is not _lazy("SettlementBindingKind").AUTONOMOUS_REPLAN
                     or identity.replan_obligation_id != replan_obligation_id
                 ):
                     raise ValueError(
@@ -462,8 +473,8 @@ def handle_todo_command(
                     )
             payload = add_todo(dry_run=bool(args.dry_run))
             if args.dry_run and successor_revision is not None and payload.get("ok"):
-                runtime_root = resolve_runtime_root(load_registry(registry_path), runtime_root_arg)
-                require_runnable_recovered_successor(
+                runtime_root = _lazy("resolve_runtime_root")(_lazy("load_registry")(registry_path), runtime_root_arg)
+                _lazy("require_runnable_recovered_successor")(
                     payload, runtime_root=runtime_root, goal_id=args.goal_id,
                 )
             if replan_obligation_id and payload.get("ok"):
@@ -483,7 +494,7 @@ def handle_todo_command(
                         identity = successor_settlement.identity.value
                         assert identity is not None
                         payload["settlement_identity"] = identity.as_dict()
-                        payload["settlement_plan"] = _todo_settlement_plan(
+                        payload["settlement_plan"] = _lazy("_todo_settlement_plan")(
                             successor_settlement,
                             args=args,
                             registry_path=registry_path,
@@ -499,7 +510,7 @@ def handle_todo_command(
                             "Creation alone is not a settled review."
                         )
         elif args.todo_command == "claim":
-            payload = update_goal_todo(
+            payload = _lazy("update_goal_todo")(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
@@ -524,25 +535,25 @@ def handle_todo_command(
                 require_lease_idempotency_key=args.require_lease_idempotency_key,
                 require_lease_expected_version=args.require_lease_expected_version,
                 ttl_seconds=args.ttl_seconds,
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
                 dry_run=bool(args.dry_run),
             )
             if payload.get("ok") and payload.get("execution_managed") and not args.dry_run:
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
+                runtime_root = _lazy("resolve_runtime_root")(
+                    _lazy("load_registry")(registry_path), runtime_root_arg
                 )
                 route = [
-                    *loopx_cli_argv(),
-                    *cli_option_args("--registry", registry_path),
-                    *cli_option_args("--runtime-root", runtime_root),
+                    *_lazy("loopx_cli_argv")(),
+                    *_lazy("cli_option_args")("--registry", registry_path),
+                    *_lazy("cli_option_args")("--runtime-root", runtime_root),
                     "--format",
                     "json",
                 ]
                 selected = [
-                    *cli_option_args("--goal-id", args.goal_id),
-                    *cli_option_args("--todo-id", args.todo_id),
-                    *cli_option_args("--agent-id", args.agent_id),
-                    *cli_option_args(
+                    *_lazy("cli_option_args")("--goal-id", args.goal_id),
+                    *_lazy("cli_option_args")("--todo-id", args.todo_id),
+                    *_lazy("cli_option_args")("--agent-id", args.agent_id),
+                    *_lazy("cli_option_args")(
                         "--claim-operation-id", payload["claim_operation_id"]
                     ),
                 ]
@@ -589,9 +600,9 @@ def handle_todo_command(
                 if args.todo_thin:
                     _thin_claim_projection(payload, route)
         elif args.todo_command == "update":
-            validate_todo_update_options(args)
+            _lazy("validate_todo_update_options")(args)
             update_operation = partial(
-                update_goal_todo,
+                _lazy("update_goal_todo"),
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
@@ -655,17 +666,17 @@ def handle_todo_command(
                 update_expected_provider_revision=args.update_expected_provider_revision,
                 task_lease_idempotency_key=args.task_lease_idempotency_key,
                 task_lease_expected_version=args.task_lease_expected_version,
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
                 dry_run=bool(args.dry_run),
             )
             try:
                 payload = update_operation(
                     claim_operation_id=args.claim_operation_id,
                 )
-            except LocalCoordinationAuthorityRejection as initial_error:
+            except _lazy("LocalCoordinationAuthorityRejection") as initial_error:
                 if not args.recover_execution:
                     raise
-                payload = _recover_todo_execution_once(
+                payload = _lazy("_recover_todo_execution_once")(
                     args,
                     initial_error,
                     registry_path=registry_path,
@@ -675,7 +686,7 @@ def handle_todo_command(
                     ),
                 )
         elif args.todo_command == "complete":
-            validate_todo_complete_options(args)
+            _lazy("validate_todo_complete_options")(args)
             settlement_result = None
             settlement_readback = None
             completion_error = None
@@ -683,10 +694,10 @@ def handle_todo_command(
             completion_identity_source = None
             completion_delivery_workspace = None
             if getattr(args, "turn_instance_id", None):
-                runtime_root = resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
+                runtime_root = _lazy("resolve_runtime_root")(
+                    _lazy("load_registry")(registry_path), runtime_root_arg
                 )
-                settlement_readback = _read_todo_turn_settlement(
+                settlement_readback = _lazy("_read_todo_turn_settlement")(
                     args,
                     registry_path=registry_path,
                     runtime_root=runtime_root,
@@ -696,7 +707,7 @@ def handle_todo_command(
                 assert settlement_result.value is not None
                 identity = settlement_result.value
                 settlement_identity = identity
-                todo_payload = list_goal_todos(
+                todo_payload = _lazy("list_goal_todos")(
                     registry_path=registry_path,
                     goal_id=args.goal_id,
                     todo_id=args.todo_id,
@@ -717,7 +728,7 @@ def handle_todo_command(
                     raise ValueError(
                         "turn-scoped Todo completion requires one durable Todo"
                     )
-                completion_error = _completion_settlement_error(
+                completion_error = _lazy("_completion_settlement_error")(
                     settlement_readback=settlement_readback,
                     no_follow_up=bool(args.no_follow_up),
                 )
@@ -732,10 +743,10 @@ def handle_todo_command(
                         "todo_id": args.todo_id,
                         "settlement_blocked_completion": True,
                         "settlement_identity": identity.as_dict(),
-                        "settlement_result": settlement_result_payload(
+                        "settlement_result": _lazy("settlement_result_payload")(
                             settlement_result
                         ),
-                        "settlement_plan": _todo_settlement_plan(
+                        "settlement_plan": _lazy("_todo_settlement_plan")(
                             settlement_readback,
                             args=args,
                             registry_path=registry_path,
@@ -759,18 +770,18 @@ def handle_todo_command(
                     # yet. Bind a freshly verified current-worktree snapshot
                     # to this already-read settlement identity rather than
                     # introducing an arbitrary cwd option or a circular gate.
-                    completion_delivery_workspace = _turn_completion_delivery_workspace()
+                    completion_delivery_workspace = _lazy("_turn_completion_delivery_workspace")()
             elif getattr(args, "completion_identity_key", None):
                 completion_turn_key = str(args.completion_identity_key)
                 completion_identity_source = "lifecycle_reentry"
             elif args.agent_id and not args.dry_run and (
-                turn_runtime_root := resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg
+                turn_runtime_root := _lazy("resolve_runtime_root")(
+                    _lazy("load_registry")(registry_path), runtime_root_arg
                 )
             ).is_absolute():
                 # Check only where the `--turn-instance-id` retry it names can
                 # resolve the same runtime; a relative root fails that path.
-                holding = _unsettled_turn_holding_todo(
+                holding = _lazy("_unsettled_turn_holding_todo")(
                     args,
                     registry_path=registry_path,
                     runtime_root=turn_runtime_root,
@@ -801,7 +812,7 @@ def handle_todo_command(
                     )
             if completion_error is None:
                 complete_operation = partial(
-                    complete_goal_todo,
+                    _lazy("complete_goal_todo"),
                     registry_path=registry_path,
                     runtime_root_arg=runtime_root_arg,
                     goal_id=args.goal_id,
@@ -838,17 +849,17 @@ def handle_todo_command(
                     self_merged=bool(args.self_merged),
                     agent_id=args.agent_id,
                     authority_reason=args.authority_reason,
-                    **_todo_path_args(args),
+                    **_lazy("_todo_path_args")(args),
                     dry_run=bool(args.dry_run),
                 )
                 try:
                     payload = complete_operation(
                         claim_operation_id=args.claim_operation_id,
                     )
-                except LocalCoordinationAuthorityRejection as initial_error:
+                except _lazy("LocalCoordinationAuthorityRejection") as initial_error:
                     if not args.recover_execution:
                         raise
-                    payload = _recover_todo_execution_once(
+                    payload = _lazy("_recover_todo_execution_once")(
                         args,
                         initial_error,
                         registry_path=registry_path,
@@ -860,24 +871,24 @@ def handle_todo_command(
                     )
                 if settlement_identity is not None:
                     payload["settlement_identity"] = settlement_identity.as_dict()
-                    payload["settlement_result"] = settlement_result_payload(
+                    payload["settlement_result"] = _lazy("settlement_result_payload")(
                         settlement_result
                     )
         elif args.todo_command == "supersede":
-            validate_todo_supersede_options(args)
+            _lazy("validate_todo_supersede_options")(args)
             supersede_readback = (
-                _read_todo_turn_settlement(
+                _lazy("_read_todo_turn_settlement")(
                     args,
                     registry_path=registry_path,
-                    runtime_root=resolve_runtime_root(
-                        load_registry(registry_path), runtime_root_arg
+                    runtime_root=_lazy("resolve_runtime_root")(
+                        _lazy("load_registry")(registry_path), runtime_root_arg
                     ),
                     goal_ref=goal_ref,
                 )
                 if args.turn_instance_id
                 else None
             )
-            payload = supersede_goal_todo(
+            payload = _lazy("supersede_goal_todo")(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
@@ -900,25 +911,25 @@ def handle_todo_command(
                 task_lease_idempotency_key=args.task_lease_idempotency_key,
                 task_lease_expected_version=args.task_lease_expected_version,
                 claim_operation_id=args.claim_operation_id,
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
                 dry_run=bool(args.dry_run),
             )
             if supersede_readback is not None:
                 retirement_identity = supersede_readback.identity.value
                 assert retirement_identity is not None
                 payload["settlement_identity"] = retirement_identity.as_dict()
-                payload["settlement_result"] = settlement_result_payload(
+                payload["settlement_result"] = _lazy("settlement_result_payload")(
                     supersede_readback.identity
                 )
         elif args.todo_command == "archive-completed":
-            validate_todo_archive_completed_options(args)
-            payload = archive_completed_todos(
+            _lazy("validate_todo_archive_completed_options")(args)
+            payload = _lazy("archive_completed_todos")(
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
                 role=args.role or "agent",
                 max_active_done=args.max_active_done,
-                **_todo_path_args(args),
+                **_lazy("_todo_path_args")(args),
                 dry_run=not bool(args.execute),
             )
         else:
@@ -929,7 +940,7 @@ def handle_todo_command(
         from ..usage_ping import capture_failure
 
         capture_failure(exc)
-        payload = todo_error_payload(
+        payload = _lazy("todo_error_payload")(
             args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg
         )
     if (
@@ -938,10 +949,10 @@ def handle_todo_command(
         and settlement_identity is None
         and isinstance(payload.get("settlement_identity"), dict)
     ):
-        settlement_identity = SettlementIdentity.from_runtime_payload(
+        settlement_identity = _lazy("SettlementIdentity").from_runtime_payload(
             payload["settlement_identity"]
         )
-    append_todo_rollout_event(
+    _lazy("append_todo_rollout_event")(
         payload,
         args=args,
         registry_path=registry_path,
@@ -955,7 +966,7 @@ def handle_todo_command(
         and settlement_identity is not None
         and not payload.get("dry_run")
     ):
-        reconcile_todo_complete_settlement(
+        _lazy("reconcile_todo_complete_settlement")(
             payload,
             args=args,
             registry_path=registry_path,
@@ -972,7 +983,7 @@ def handle_todo_command(
         and settlement_identity is not None
         and not getattr(args, "completion_identity_key", None)
     ):
-        dispatch_todo_complete_post_writeback(
+        _lazy("dispatch_todo_complete_post_writeback")(
             payload,
             args=args,
             registry_path=registry_path,
@@ -981,7 +992,7 @@ def handle_todo_command(
             settlement_identity=settlement_identity,
             post_writeback_hooks=post_writeback_hooks,
             post_writeback_projection_builder=post_writeback_projection_builder,
-            admission_factory=FirstPartyHostGoalAdmission,
+            admission_factory=_lazy("FirstPartyHostGoalAdmission"),
         )
     print_payload(
         payload,
