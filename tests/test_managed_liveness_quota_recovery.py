@@ -17,22 +17,39 @@ from loopx.control_plane.turn_driver.executor import _run_host_runner
 from loopx.hosts.errors import CodexChatAgentError
 
 
-def test_executor_preserves_host_failure_kind_for_codex_chat_agent_error() -> None:
-    def _raise_quota(_request: Any) -> dict[str, Any]:
-        raise CodexChatAgentError("Individual quota reached.", gate=None, error_code="quota_exhausted")
+@pytest.mark.parametrize(("seconds", "delay"), [(120, 600), (7200, 7200), (99999, 18000)])
+@pytest.mark.parametrize("code", ["quota_exhausted", "usage_limit_exceeded"])
+def test_selector_and_worker_share_the_hint_and_typed_cooldown(code: str, seconds: int, delay: int) -> None:
+    error = CodexChatAgentError("Limit reached", gate=None, error_code=code)
+    error.__cause__ = RuntimeError(f"private details. Retry after {seconds}s")
 
-    result = _run_host_runner({"prompt": "hi"}, runner=_raise_quota)
-    assert result["ok"] is False
-    assert result["error_code"] == "quota_exhausted"
-    assert result["reason"] == "CodexChatAgentError:quota_exhausted"
-    assert result["failure_kind"] == "quota_exhausted"
+    def fail(_request: Any) -> dict[str, Any]:
+        raise error
+
+    worker = _run_host_runner({}, runner=fail)
+    assert worker["failure_kind"] == "quota_exhausted"
+    assert worker["reason"] == "CodexChatAgentError:quota_exhausted"
+    completed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for result in (worker, build_turn_error_payload({}, error, turn_command="run-once")):
+        assert result["ok"] is False and result["error_code"] == "quota_exhausted"
+        assert result["quota_reset_seconds"] == seconds
+        assert "private details" not in str(result)
+        turn = {"status": "completed", "completed_at": completed.isoformat(), "response": {"native_loopx": result}}
+        assert mr.quota_cooldown_due_ms(turn) == int((completed.timestamp() + delay) * 1000)
+    assert error.error_code == code  # Chat keeps its original transport identity.
 
 
-def test_build_turn_error_payload_preserves_codex_chat_agent_error_code() -> None:
-    exc = CodexChatAgentError("Individual quota reached. Resets in 2h32m21s.", gate=None, error_code="quota_exhausted")
-    payload = build_turn_error_payload({}, exc, turn_command="run-once")
-    assert payload["ok"] is False
-    assert payload["error_code"] == "quota_exhausted"
+@pytest.mark.parametrize("code", ["rate_limit_exceeded", "host_gate", "unknown"])
+def test_non_quota_errors_cannot_trigger_quota_recovery(code: str) -> None:
+    error = CodexChatAgentError("usage_limit_exceeded. Retry after 10m", gate=None, error_code=code)
+
+    def fail(_request: Any) -> dict[str, Any]:
+        raise error
+
+    for result in (_run_host_runner({}, runner=fail), build_turn_error_payload({}, error, turn_command="run-once")):
+        assert result.get("error_code") != "quota_exhausted"
+        assert result.get("failure_kind") != "quota_exhausted"
+        assert "quota_reset_seconds" not in result
 
 
 def test_quota_cooldown_respects_reset_window_and_blocks_early_precommit_retry() -> None:
