@@ -753,8 +753,15 @@ def _align_managed_runtime(
             if others:
                 _verify_services(others, identity)
             check_listener()
-            chat_rollout.request_roll(rolling[0], rolling[1], identity)
+            try:
+                chat_rollout.request_roll(rolling[0], rolling[1], identity)
+            except chat_rollout.RollResponseLost:
+                # Selection may already have committed. Never resend it or
+                # roll Status back on a missing reply alone. Require the
+                # same listener to serve the exact target in either case.
+                pass
             _verify_services({chat[0]: endpoints[chat[0]]}, identity)
+            check_listener()
         else:
             _verify_services(endpoints, identity)
 

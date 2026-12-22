@@ -358,6 +358,9 @@ to return to the single process. Changing interpreter or observer bindings
 still requires an idle window. A compatible full update keeps the listener.
 If Status needs a restart, LoopX verifies Status before switching Chat. A
 refused switch restores the previous Status launcher. Retry after drain.
+If the activation reply is lost, LoopX checks that the same Chat listener
+serves the requested release before keeping the new Status launcher. It
+does not resend the switch.
 
 **macOS 按会话滚动升级（可选）。** 首次用上面的命令接入托管 Chat 时需要空闲窗口。
 之后选择同一 `releases` 目录里的兼容版本，保留入口版本与所有仍在运行的版本。
@@ -368,7 +371,8 @@ refused switch restores the previous Status launcher. Retry after drain.
 用同一命令选回前一版本，或设 `LOOPX_CHAT_ROLLING=0` 恢复单进程。更换解释器、
 账号观察进程绑定仍需空闲窗口。更新全部服务时，兼容的版本会沿用现有 Chat 入口。
 如果 Status 需要重启，LoopX 会先验证 Status 再切换 Chat。切换被拒绝时会恢复原来的
-Status 启动配置，等上一版的轮次结束后可重试。
+Status 启动配置，等上一版的轮次结束后可重试。若切换回执丢失，LoopX 会核实原入口
+是否已提供目标版本的服务，确认后才保留新版 Status 配置。不会重复发起切换。
 
 **Isolated queue handoff check.** In a trusted source checkout, run
 `uv run --extra test python scripts/verify_chat_queue_rollover.py`. To check

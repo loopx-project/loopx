@@ -44,6 +44,10 @@ def _launcher(releases: Path, identity: Message) -> Path:
     return launcher
 
 
+class RollResponseLost(RuntimeError):
+    """Selection was sent, but the listener's decision is unknown."""
+
+
 def _control(binding: str, request: Message) -> Message:
     with socket.socket(socket.AF_UNIX) as client:
         client.settimeout(45)
@@ -51,13 +55,15 @@ def _control(binding: str, request: Message) -> Message:
         send(client, request)
         try:
             response = receive(client)
-            if response.get("deferred"):
-                raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
-            return response
-        except TimeoutError as exc:
-            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
-        except EOFError as exc:
+        except (TimeoutError, EOFError, ConnectionError) as exc:
+            if "identity" in request:
+                raise RollResponseLost("Chat generation response lost") from exc
+            if isinstance(exc, TimeoutError):
+                raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"]) from exc
             raise RuntimeError("Chat generation unavailable") from exc
+        if response.get("deferred"):
+            raise RuntimeActivationDeferred("chat_work_pending", ["com.loopx.chat"])
+        return response
 
 
 def check_roll(binding: str, pid: int, identity: Message) -> None:
