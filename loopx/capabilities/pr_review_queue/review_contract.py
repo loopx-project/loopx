@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-import os
-from pathlib import Path
 from typing import Any
 
 from .review_body import (
@@ -23,9 +21,9 @@ from .repository_profile import (
     is_behavior_bearing_areas,
 )
 from .private_verify_tree import (
-    PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA,
-    PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-    PRIVATE_VERIFY_TREES_MOUNT_ENV,
+    PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA as PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA,
+    PRIVATE_VERIFY_TREE_MOUNT_SCHEMA as PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+    PRIVATE_VERIFY_TREES_MOUNT_ENV as PRIVATE_VERIFY_TREES_MOUNT_ENV,
     private_verify_tree_applicability,
     resolve_private_verify_tree_mount,
 )
