@@ -1052,3 +1052,114 @@ def test_only_the_reviewed_queued_member_input_can_reconnect(steward, tmp_path, 
     assert not created and replay["turn_id"] == queued["turn_id"] and replay["status"] == "completed"
     assert client.opens[-1]["resume"] == moved["upstream_thread_id"] and len(client.prompts) == 1
     assert [m for m in store.messages(sid) if m["role"] == "user"] == [m for m in transcript if m["role"] == "user"]
+
+
+def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch):
+    """A local completion echo is not an upstream answer. Verify the whole generation twice."""
+    from loopx.chat.session_open import _can_recover_empty_oar_resume
+    from loopx.chat.store import utc_now
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.hosts.oar_client import OarHostError
+
+    store, runtime, *_ = steward
+    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    operation = "replan." + "1" * 40
+    request = service._request(sid, moved["managed_agent_id"], operation)
+    turn = store.accept_managed_turn(
+        sid, client_turn_id="managed." + operation, message="Review", origin="native_loopx",
+        loopx_execution=True, loopx_request=request, automatic_continuation=True,
+    ).turn
+    tid = turn["turn_id"]
+    key = "sha256:" + "2" * 64
+    native = {
+        "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+        "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation", "resume_turn_key": key,
+        "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
+                    "scheduler_acknowledged": False},
+        "turn_start_capability_hook_dispatch": {
+            "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+            "failures": [], "registered_count": 0, "invoked_count": 0, "results": [],
+        },
+    }
+    store.update_turn(sid, tid, status="running", started_at=utc_now(), first_event_at=utc_now())
+    for kind, payload in [("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
+                          ("native_loopx.result", native)]:
+        store.append_event(sid, tid, kind=kind, payload=payload)
+    store.update_turn(sid, tid, status="completing", completed_at=utc_now(),
+                      response={"message": "Local refusal", "native_loopx": native})
+    store.finalize_managed_turn_completion(sid, tid)
+    session = store.load_session(sid)
+
+    def recover():
+        return _can_recover_empty_oar_resume(runtime, session, selected_agent=session["agent_id"],
+            native_resume=session["upstream_thread_id"], accepted_turn_id=None, reason="not_listed")
+
+    assert recover()
+    base = store._session_dir(sid)
+    messages = base / "messages.jsonl"
+    events = base / "turns" / f"{tid}.events.jsonl"
+    row = base / "turns" / f"{tid}.json"
+    original = {file: file.read_bytes() for file in (messages, events, row)}
+    *prefix, echo = original[messages].splitlines(keepends=True)
+
+    def altered(**fields):
+        return json.dumps({**json.loads(echo), **fields}).encode() + b"\n"
+
+    for replacement in ([], [echo, echo], [echo, altered(message_id="extra")],
+                        [altered(origin="attached_host")], [altered(created_at="2000-01-01T00:00:00Z")]):
+        messages.write_bytes(b"".join(prefix + replacement))
+        assert not recover()
+    messages.write_bytes(original[messages])
+    trace = original[events].splitlines(keepends=True)
+    for changed in (trace[1:], [*trace[:2], b'{"kind":"turn.started"}\n', *trace[2:]]):
+        events.write_bytes(b"".join(changed))
+        assert not recover()
+    # Keep both event payloads consistent with the final response.
+    for change in [{"effects": {**native["effects"], key: True}} for key in native["effects"]] + [
+        {"turn_start_capability_hook_dispatch": None}, {"resume_turn_key": None},
+        {"error_code": "quota_canonical_source_changed"}, {"effects_scope": "original_turn"},
+    ]:
+        turn_row = json.loads(original[row])
+        result = turn_row["response"]["native_loopx"]
+        result.update(change)
+        rows = [json.loads(line) for line in trace]
+        rows[-2]["payload"] = result
+        rows[-1]["payload"]["response"] = turn_row["response"]
+        row.write_text(json.dumps(turn_row))
+        events.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        assert not recover()
+    events.write_bytes(original[events])
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"loopx_request": {**request, "actor": {**request["actor"], "agent_id": "other"}}}):
+        row.write_text(json.dumps({**json.loads(original[row]), **change}))
+        assert not recover()
+    for file, content in original.items():
+        file.write_bytes(content)
+    journal = turn_journal_path(runtime.coordination_runtime_root, goal_id=session["goal_id"], turn_key=key)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("{}")
+    assert not recover()
+    journal.unlink()
+    assert recover()
+    runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+
+    def unlisted(params, **kwargs):
+        if params.get("resume"):
+            assert params["resume"] == session["upstream_thread_id"]
+            raise OarHostError(code="oar_resume_cwd_unlisted", message="unlisted", failure_kind="session_missing")
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", unlisted)
+    restored = runtime._ensure_adapter(session, work_dir=observed_worktree(store, session), objective="Review")
+    saved = store.load_session(sid)
+    assert saved["upstream_thread_id"] == restored.upstream_thread_id != session["upstream_thread_id"]
+    assert not client.prompts and all(file.read_bytes() == content for file, content in original.items())
+    assert store.archive_session_history(sid, retain_messages=0, retain_turns=1)["archived"]
+    messages.write_bytes(echo)
+    assert not _can_recover_empty_oar_resume(
+        runtime, saved, selected_agent=saved["agent_id"], native_resume=saved["upstream_thread_id"],
+        accepted_turn_id=None, reason="not_listed",
+    )

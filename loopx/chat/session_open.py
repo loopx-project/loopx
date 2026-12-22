@@ -172,6 +172,7 @@ def _can_recover_empty_oar_resume(
                 return False
         return has_prior_upstream_activity(
             controller.store, str(session["session_id"]), excluded_turn_id=accepted_turn_id, handoff_at=handoff_at,
+            controller=controller, session=saved,
         ) is False
     except Exception:  # noqa: BLE001 - unreadable history cannot authorize a reset.
         return False
