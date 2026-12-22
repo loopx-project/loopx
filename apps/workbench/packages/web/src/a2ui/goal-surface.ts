@@ -256,9 +256,11 @@ export interface GoalSurfacePullRequest {
   number?: number | null;
   url?: string | null;
   branch: string;
+  worktree?: string | null;
+  agent?: string | null;
   stats: string;
   testReport: string;
-  testStatus?: 'passed' | 'failed' | 'untested' | null;
+  testStatus?: 'running' | 'passed' | 'failed' | 'untested' | null;
   lines: GoalSurfaceDiffLine[];
 }
 export interface GoalSurfaceChecklistItem { id: string; text: string; owner: string; done: boolean }
@@ -729,7 +731,8 @@ const visualShape = recordShape({ beforeTitle: stringShape, beforeTag: stringSha
   afterTone: stringShape, afterRows: list(list(stringShape)), afterCta: stringShape,
   beforeImageUrl: optionalText, afterImageUrl: optionalText });
 const prShape = recordShape({ number: optional(nullable(numberShape)), url: optionalText, branch: stringShape,
-  stats: stringShape, testReport: stringShape, testStatus: optional(nullable(oneOf('passed', 'failed', 'untested'))),
+  worktree: optionalText, agent: optionalText,
+  stats: stringShape, testReport: stringShape, testStatus: optional(nullable(oneOf('running', 'passed', 'failed', 'untested'))),
   lines: list(recordShape({ t: oneOf('hunk', 'add', 'del', 'ctx'), s: stringShape })) });
 const checklistShape = list(recordShape({ id: stringShape, text: stringShape, owner: stringShape, done: boolShape }));
 const hypothesesShape = list(recordShape({ id: stringShape, status: oneOf('supported', 'testing', 'refuted'), title: stringShape, note: stringShape }));
@@ -794,7 +797,8 @@ const mountedVerifyTreeShape = recordShape({
 });
 const excerptShape = (max: number): Shape => value => typeof value === 'string' && value.length <= max && !/\/data\d+\//.test(value);
 const executionTaskShape = recordShape({ id: idShape, title: excerptShape(180), status: idShape, awaitingReview: boolShape,
-  model: nullable(stringShape), agent: stringShape, updatedAt: stringShape, settledAt: nullable(stringShape),
+  model: nullable(stringShape), agent: stringShape, worktree: optional(nullable(excerptShape(80))), branch: optional(nullable(excerptShape(120))),
+  updatedAt: stringShape, settledAt: nullable(stringShape),
   resultSummary: nullable(excerptShape(240)), errorMessage: nullable(excerptShape(180)) });
 const dataFields: Record<string, Shape> = {
   quota: optional(recordShape({ tokensUsed: optional(revisionShape), tokenBudget: optional(revisionShape), state: optional(excerptShape(64)) })),
@@ -1163,11 +1167,12 @@ function metricFromRecord(raw: unknown, cycle: Record<string, unknown> | null, m
   };
 }
 
-function prFromBuild(raw: unknown): GoalSurfacePullRequest | null {
+function prFromBuild(raw: unknown, cycleStage?: StitchCycleStage | null): GoalSurfacePullRequest | null {
   const buildShape = recordShape({ branch: stringShape,
     files: list(recordShape({ additions: numberShape, deletions: numberShape })),
     testStatus: oneOf('running', 'passed', 'failed', 'untested'), testReport: optional(stringShape),
-    patch: optional(stringShape), prNumber: optional(nullable(numberShape)), prUrl: optional(stringShape) });
+    patch: optional(stringShape), prNumber: optional(nullable(numberShape)), prUrl: optional(stringShape),
+    sandboxKey: optional(stringShape), agent: optional(stringShape) });
   const build = typedValue<Record<string, unknown>>(raw, buildShape);
   if (!build) return null;
   const files = build.files as Array<{ additions: number; deletions: number }>;
@@ -1175,12 +1180,23 @@ function prFromBuild(raw: unknown): GoalSurfacePullRequest | null {
   const deletions = files.reduce((sum, file) => sum + file.deletions, 0);
   if (!Number.isFinite(additions) || !Number.isFinite(deletions)) return null;
   const patch = typeof build.patch === 'string' ? build.patch : '';
+  // Never claim tests are running unless the build cycle itself is actively running.
+  const testStatus: GoalSurfacePullRequest['testStatus'] = build.testStatus === 'running'
+    ? (cycleStage === 'building' ? 'running' : 'untested')
+    : build.testStatus as 'passed' | 'failed' | 'untested';
+  const rawSandbox = typeof build.sandboxKey === 'string' && !build.sandboxKey.startsWith('linked-')
+    ? build.sandboxKey.trim().replace(/[\\/]+$/, '').split(/[\\/]/).pop()?.trim() ?? ''
+    : '';
+  const worktree = rawSandbox && rawSandbox !== '.' && rawSandbox !== '..' ? rawSandbox.slice(0, 80) : null;
+  const agent = typeof build.agent === 'string' && build.agent.trim() ? build.agent.trim().slice(0, 64) : null;
   const pr: GoalSurfacePullRequest = {
     ...(build.prNumber != null ? { number: build.prNumber as number } : {}),
     ...(build.prUrl ? { url: build.prUrl as string } : {}), branch: build.branch as string,
+    ...(worktree ? { worktree } : {}),
+    ...(agent ? { agent } : {}),
     stats: `${files.length} files · +${additions} / -${deletions}${build.prStatus === 'local_branch' ? ' · local branch' : ''}`,
-    testReport: typeof build.testReport === 'string' ? build.testReport : build.testStatus === 'untested' ? 'No test report available' : build.testStatus as string,
-    testStatus: build.testStatus === 'running' ? 'untested' : build.testStatus as 'passed' | 'failed' | 'untested',
+    testReport: typeof build.testReport === 'string' ? build.testReport : testStatus === 'untested' ? 'No test report available' : testStatus,
+    testStatus,
     lines: patch ? patch.split('\n').slice(0, 400).map(line => {
       if (line.startsWith('@@')) return { t: 'hunk', s: line };
       if (line.startsWith('+') && !line.startsWith('+++')) return { t: 'add', s: line.slice(1) };
@@ -1245,7 +1261,7 @@ export function parseStitchLoop(raw: unknown): StitchLoop | null {
     cycle: {
       ...parseGoalSurfaceCycle(raw.cycle),
       metric: metricFromRecord(raw.metric, cycle, raw.memory),
-      pr: prFromBuild(cycle?.build),
+      pr: prFromBuild(cycle?.build, maybe<StitchCycleStage>(cycle?.stage, CYCLE_STAGES)),
       memory: memoryFromRecord(raw.memory),
     },
   };
@@ -1395,6 +1411,184 @@ export function historyTailState(history: unknown, freshness: unknown): MetricFr
   return Array.isArray(history) && last === history.length - 1 ? 'fresh' : 'unavailable';
 }
 
+export type MetricTrendTone = 'neutral' | 'positive' | 'warn' | 'danger';
+export type WorktreeExecutionStatus = 'running' | 'passed' | 'failed' | 'awaitingReview' | 'untested';
+
+/**
+ * Classifies one worktree execution task honestly: never claims "running" if `settledAt` is set
+ * or the status is queued/idle/cancelled.
+ */
+export function classifyWorktreeTask(task: {
+  status: string;
+  awaitingReview?: boolean;
+  settledAt?: string | null;
+}): WorktreeExecutionStatus {
+  const settled = typeof task.settledAt === 'string' && task.settledAt.trim().length > 0;
+  if (task.status === 'failed') return 'failed';
+  if (task.status === 'completed') return 'passed';
+  if (task.awaitingReview) return 'awaitingReview';
+  if (task.status === 'running' && !settled) return 'running';
+  return 'untested';
+}
+
+const DAEMON_DELTA_RE = /^(-?\d+(?:\.\d+)?)([^>]*?)\s*->\s*(-?\d+(?:\.\d+)?)([^(]*?)\s*\(([+-]?\d+(?:\.\d+)?)([^)]*)\)$/;
+const SIGNED_DELTA_RE = /^([+-])\s*(\d+(?:\.\d+)?)/;
+
+/**
+ * Normalizes a metric delta string for display:
+ * - Suppresses redundant identical-baseline daemon deltas like `5 -> 5 (0)` or `1% -> 1% (0%)`.
+ * - Preserves non-zero deltas and computes semantic `improved` direction when known.
+ */
+export function formatMetricDelta(
+  value: number | null,
+  unit: string | null | undefined,
+  delta: string | null | undefined,
+  direction: MetricDirection | null | undefined,
+): { text: string; improved: boolean | null } | null {
+  if (value === null || typeof delta !== 'string') return null;
+  const trimmed = delta.trim();
+  if (!trimmed) return null;
+  const sameBaseline = deltaText(value, value, unit ?? '');
+  if (trimmed === sameBaseline) return null;
+  const daemonMatch = DAEMON_DELTA_RE.exec(trimmed);
+  if (daemonMatch) {
+    const before = Number(daemonMatch[1]);
+    const after = Number(daemonMatch[3]);
+    const diff = Number(daemonMatch[5]);
+    if (Number.isFinite(before) && Number.isFinite(after) && before === after && diff === 0) return null;
+    const improved = Number.isFinite(diff) && diff !== 0 && direction
+      ? (direction === 'lower_is_better' ? diff < 0 : diff > 0)
+      : null;
+    return { text: trimmed, improved };
+  }
+  const signedMatch = SIGNED_DELTA_RE.exec(trimmed);
+  if (signedMatch) {
+    const magnitude = Number(signedMatch[2]);
+    const signed = signedMatch[1] === '-' ? -magnitude : magnitude;
+    const improved = Number.isFinite(signed) && signed !== 0 && direction
+      ? (direction === 'lower_is_better' ? signed < 0 : signed > 0)
+      : null;
+    return { text: trimmed, improved };
+  }
+  return { text: trimmed, improved: null };
+}
+
+/**
+ * Monochrome-first trend color: neutral ink by default; semantic danger/warn on regression,
+ * positive when verified improved or hitting target cleanly.
+ */
+export function metricTrendTone(options: {
+  points: MetricHistory;
+  direction?: MetricDirection | null;
+  target?: number | null;
+  watchVerdict?: GoalSurfaceMemoryVerdict | null;
+}): MetricTrendTone {
+  const { points, direction, target, watchVerdict } = options;
+  if (watchVerdict === 'regressed') return 'danger';
+  if (watchVerdict === 'improved') return 'positive';
+  if (watchVerdict === 'neutral' || watchVerdict === 'inconclusive') return 'neutral';
+  const samples = measuredSamples(points);
+  if (samples.length < 2 || !direction) return 'neutral';
+  const prev = samples[samples.length - 2].value;
+  const last = samples[samples.length - 1].value;
+  const diff = last - prev;
+  if (diff === 0) return 'neutral';
+  const movingBetter = direction === 'lower_is_better' ? diff < 0 : diff > 0;
+  const metTarget = typeof target === 'number' && Number.isFinite(target)
+    ? (direction === 'lower_is_better' ? last <= target : last >= target)
+    : null;
+  if (!movingBetter) return metTarget === false ? 'danger' : 'warn';
+  return metTarget === true ? 'positive' : 'neutral';
+}
+
+export interface ChartScale {
+  floor: number;
+  ceiling: number;
+  ticks: number[];
+  isInteger: boolean;
+}
+
+const NICE_MULTIPLIERS = [1, 2, 5, 10] as const;
+
+function nextNiceStep(rawStep: number, integerOnly: boolean): number {
+  const safe = rawStep > 0 && Number.isFinite(rawStep) ? rawStep : 1;
+  const exponent = Math.floor(Math.log10(safe));
+  const power = 10 ** exponent;
+  const fraction = safe / power;
+  const mult = NICE_MULTIPLIERS.find(m => m >= fraction - 1e-9) ?? 10;
+  const step = mult * power;
+  return integerOnly ? Math.max(1, Math.round(step)) : Number(step.toPrecision(12));
+}
+
+/**
+ * Computes clean Y-axis ticks using 1-2-5 nice steps:
+ * - Integer series never produce fractional ticks (e.g. [0, 1, 5] -> [6, 4, 2, 0]).
+ * - Non-negative values never dip below zero.
+ */
+export function computeChartScale(values: readonly number[]): ChartScale {
+  const finite = values.filter(v => typeof v === 'number' && Number.isFinite(v));
+  if (!finite.length) return { floor: 0, ceiling: 1, ticks: [1, 0], isInteger: true };
+  const isInteger = finite.every(v => Number.isInteger(v));
+  const rawMin = finite.reduce((min, v) => Math.min(min, v), Infinity);
+  const rawMax = finite.reduce((max, v) => Math.max(max, v), -Infinity);
+  const span = rawMax - rawMin;
+
+  if (span === 0) {
+    if (isInteger) {
+      if (rawMin >= 0) {
+        const step = Math.max(1, nextNiceStep(Math.max(1, rawMax) / 2, true));
+        const floor = rawMin === 0 ? 0 : Math.max(0, Math.floor((rawMin - step) / step) * step);
+        const ceiling = Math.max(floor + step * 2, Math.ceil((rawMax + step) / step) * step);
+        const ticks: number[] = [];
+        for (let v = ceiling; v >= floor; v -= step) ticks.push(v);
+        return { floor, ceiling, ticks, isInteger: true };
+      }
+      const step = Math.max(1, nextNiceStep(Math.abs(rawMax) / 2, true));
+      const floor = rawMin - step;
+      const ceiling = rawMax + step;
+      return { floor, ceiling, ticks: [ceiling, rawMax, floor], isInteger: true };
+    }
+    const pad = Math.abs(rawMax) * 0.2 || 1;
+    const step = nextNiceStep(pad, false);
+    const floor = rawMin >= 0 ? Math.max(0, Number((Math.floor((rawMin - step) / step) * step).toFixed(10))) : Number((rawMin - step).toFixed(10));
+    const ceiling = Number((Math.ceil((rawMax + step) / step) * step).toFixed(10));
+    const ticks: number[] = [];
+    for (let i = 0; i <= 4; i++) {
+      const v = Number((ceiling - i * step).toFixed(10));
+      if (v < floor - 1e-9) break;
+      ticks.push(v);
+    }
+    return { floor, ceiling, ticks, isInteger: false };
+  }
+
+  let step = nextNiceStep(span / 3, isInteger);
+  let floor = Math.floor(rawMin / step) * step;
+  if (rawMin >= 0 && floor < 0) floor = 0;
+  let ceiling = Math.ceil(rawMax / step) * step;
+  if (ceiling <= floor) ceiling = floor + step;
+
+  // Keep ticks readable (at most 5 ticks / 4 intervals).
+  for (let guard = 0; guard < 6 && Math.round((ceiling - floor) / step) > 4; guard++) {
+    step = nextNiceStep(step * 1.5, isInteger);
+    floor = Math.floor(rawMin / step) * step;
+    if (rawMin >= 0 && floor < 0) floor = 0;
+    ceiling = Math.ceil(rawMax / step) * step;
+  }
+
+  const count = Math.max(1, Math.round((ceiling - floor) / step));
+  const ticks: number[] = [];
+  for (let i = 0; i <= count; i++) {
+    const val = isInteger ? Math.round(ceiling - i * step) : Number((ceiling - i * step).toFixed(10));
+    ticks.push(Object.is(val, -0) ? 0 : val);
+  }
+  return {
+    floor: isInteger ? Math.round(floor) : Number(floor.toFixed(10)),
+    ceiling: isInteger ? Math.round(ceiling) : Number(ceiling.toFixed(10)),
+    ticks,
+    isInteger,
+  };
+}
+
 // ---------------------------------------------------------------------------------------
 // The default layout
 // ---------------------------------------------------------------------------------------
@@ -1537,7 +1731,7 @@ export function synthesizeLocalGoalSurface(
   }
   if (stage === 'explore' && dataModel.evidence?.length) root.push(add('EvidenceList', { items: bind('/evidence') }));
   if (stage === 'decide' && dataModel.solutions?.length) root.push(add('SolutionCompare', { items: bind('/solutions'), selectedId: bind('/selectedSolutionId') }));
-  if (stage === 'review' && loop?.pr) root.push(add('DiffPreview', { pr: bind('/pr') }));
+  if (stage === 'review' && (loop?.pr || (loop && dataModel.executionTasks?.items.length))) root.push(add('DiffPreview', { pr: bind('/pr') }));
   if (stage === 'review' && loop?.visual) root.push(add('VisualBeforeAfter', { data: bind('/visual') }));
   if (stage === 'watch' && loop) {
     root.push(add('TrendChart', {

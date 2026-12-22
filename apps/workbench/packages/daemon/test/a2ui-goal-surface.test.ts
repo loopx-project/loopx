@@ -783,4 +783,22 @@ test('briefing fields, live metric bindings and banner tones have identical clos
     check(type, { title, items: [item], onClick: 'run' }, false);
     check(type, { title, items: [item], props: { items: [] } }, false);
   }
+  check('DiffPreview', {
+    pr: { branch: 'codex/fix', worktree: 'wt-1', agent: 'codex', stats: '1 file · +3 / -1', testReport: 'running', testStatus: 'running', lines: [] },
+  }, true);
+  check('DiffPreview', {
+    pr: { branch: 'codex/fix', worktree: 123, stats: '1 file', testReport: 'ok', testStatus: 'running', lines: [] },
+  }, false);
+});
+
+test('synthesizeGoalSurface binds direction on MetricCard and freshness/note on watch TrendChart', () => {
+  const surface = synthesizeGoalSurface('goal-1', 'watch', dataModel);
+  const m1 = surface.components.find(c => c.id === 'm1')!;
+  const m2 = surface.components.find(c => c.id === 'm2')!;
+  const trend = surface.components.find(c => c.id === 'trend')!;
+  assert.deepEqual(m1.direction, { $bind: '/metric/direction' });
+  assert.deepEqual(m2.direction, { $bind: '/secondaryMetric/direction' });
+  assert.deepEqual(trend.direction, { $bind: '/metric/direction' });
+  assert.deepEqual(trend.freshness, { $bind: '/metric/watch/freshness' });
+  assert.deepEqual(trend.note, { $bind: '/metric/reason' });
 });

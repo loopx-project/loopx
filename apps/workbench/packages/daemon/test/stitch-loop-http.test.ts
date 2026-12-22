@@ -306,6 +306,40 @@ test('Goal activity and delivery checks follow each Main dispatch across a paren
   assert.equal(await read(), undefined);
 });
 
+test('live progress projects sanitized worktree/branch metadata and never fakes running on settled tasks', async t => {
+  const dataDir = join(scratch, 'progress-worktrees');
+  const store = new Store(dataDir);
+  const manager = { subscribe: () => () => {} } as unknown as ThreadManager;
+  const dispatch = new StewardDispatchService({ store, manager });
+  const supervision = new StewardSupervisionService({ store, manager, dispatch, dataDir, enabled: false });
+  t.after(() => { supervision.dispose(); dispatch.dispose(); store.close(); });
+  const write = store.db.prepare(`INSERT INTO steward_tasks
+    (id, title, objective, done_when_json, agent, model, source_cwd, resolved_cwd, workspace_policy, workspace_resolved_json,
+     parent_goal_id, parent_thread_id, status, result_summary, error_message, created_at, updated_at, settled_at)
+    VALUES (?, ?, '', '[]', ?, ?, '', '', 'worktree', ?, 'g-wt', NULL, ?, ?, ?, '00', ?, ?)`);
+  write.run('wt-1', 'Active build', 'codex', 'gpt-5.3-codex',
+    JSON.stringify({ worktree: { root: '/data00/private/repo/.local/worktrees/wt-builder-1', branch: 'codex/fix-tls' } }),
+    'running', null, null, '02', null);
+  write.run('wt-2', 'Stale settled running row', 'codex', 'gpt-5.3-codex',
+    JSON.stringify({ worktree: { root: '/home/secret/repo/.local/worktrees/wt-stale', branch: 'codex/stale' } }),
+    'running', null, null, '01', '2026-12-22T05:00:00Z');
+  const { api } = await startApi(undefined, undefined, () => ({ title: 'Worktree Goal' }), dataDir, { store });
+  const { dataModel } = await api('/api/loopx/goal-surfaces/g-wt?stage=review');
+  assert.equal(dataModel.executionTasks.total, 2);
+  assert.equal(dataModel.executionTasks.running, 1, 'settled row must never inflate running count');
+  const active = dataModel.executionTasks.items.find((row: { id: string }) => row.id === 'wt-1');
+  const stale = dataModel.executionTasks.items.find((row: { id: string }) => row.id === 'wt-2');
+  assert.equal(active.status, 'running');
+  assert.equal(active.worktree, 'wt-builder-1');
+  assert.equal(active.branch, 'codex/fix-tls');
+  assert.equal(stale.status, 'idle', 'settled task with stale running status is clamped to non-running');
+  assert.equal(stale.worktree, 'wt-stale');
+  assert.equal(stale.branch, 'codex/stale');
+  assert.doesNotMatch(JSON.stringify(dataModel), /\/data00\/|\/home\/secret\//, 'absolute worktree paths must never leak');
+  const staleCheck = dataModel.deliveryChecks.find((row: { id: string }) => row.id === 'wt-2');
+  assert.notEqual(staleCheck.group, 'running');
+});
+
 test('Goal surface HTTP roundtrip: synthesized, PUT/GET, actions, validation errors, and DELETE', async () => {
   const { service, api } = await startApi();
   const goal = encodeURIComponent('goal/with slash');

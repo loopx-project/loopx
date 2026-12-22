@@ -16,14 +16,14 @@ import { GoalHorizon } from './GoalHomeArt';
 import { formatDate, formatDateTime, formatNumber, t, type MessageKey } from '../i18n';
 import {
   asA2UISurface, validateA2UISurface, validateGoalSurfaceDataModel,
-  bind, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, resolveBinding, safeSurfaceUrl,
+  bind, classifyWorktreeTask, computeChartScale, formatMetricDelta, historyTailState, isA2UIBinding, isMetricUnavailable, measuredSamples, metricTrendTone, resolveBinding, safeSurfaceUrl,
   type A2UIActionBar, type A2UIChecklist, type A2UIComponent, type A2UIDataTable, type A2UIDiffPreview,
   type A2UIEvidenceList, type A2UIGrid, type A2UIHypothesisTree, type A2UIMemoryList, type A2UIMetricCard,
   type A2UISection, type A2UISolutionCompare, type A2UIStack, type A2UIStatusBanner,
   type A2UITrendChart, type A2UIValue, type A2UIVisualBeforeAfter, type AllowedSurfaceActionId,
   type GoalSurfaceChecklistItem, type GoalSurfaceDataModel, type GoalSurfaceDiffLine, type GoalSurfaceEvidence,
   type GoalSurfaceHypothesis, type GoalSurfaceMemoryEntry, type GoalSurfaceSolution, type GoalSurfaceTableRow,
-  type MetricDirection, type MetricFreshness, type MetricHistory,
+  type MetricDirection, type MetricFreshness, type MetricHistory, type MetricTrendTone, type WorktreeExecutionStatus,
 } from '../a2ui/goal-surface';
 import {
   IconAlertTriangle, IconArrowRight, IconSideChat, IconCheck, IconCheckCircle, IconChevron, IconExternal, IconFlask, IconInfo, IconPullRequest, IconTarget, IconXCircle,
@@ -56,8 +56,8 @@ type Icon = (props: { size?: number }) => ReactElement;
 const TONES = ['neutral', 'positive', 'warn', 'danger', 'info'] as const;
 const DIRECTIONS: readonly MetricDirection[] = ['higher_is_better', 'lower_is_better'];
 const FRESHNESS: readonly MetricFreshness[] = ['fresh', 'stale', 'unavailable'];
-const CHART_HEIGHT = 172;
-const CHART_BOX = { left: 50, right: 16, top: 16, bottom: 24 };
+const CHART_HEIGHT = 176;
+const CHART_BOX = { left: 50, right: 16, top: 16, bottom: 28 };
 /** How many diff lines show before the rest wait behind "show all". */
 const DIFF_ROWS = 14;
 
@@ -263,8 +263,8 @@ function Matrix({ matrix: { columns, rows, title } }: { matrix: ComparisonMatrix
   </table>;
 }
 
-/** A line without axes: the shape of a series, gaps included. */
-export function Sparkline({ points }: { points: MetricHistory }) {
+/** A line without axes: the shape of a series, gaps included. Monochrome unless semantically toned. */
+export function Sparkline({ points, tone = 'neutral' }: { points: MetricHistory; tone?: MetricTrendTone }) {
   const samples = measuredSamples(points);
   if (samples.length < 2) return null;
   const width = 96, height = 28, inset = 3;
@@ -279,8 +279,8 @@ export function Sparkline({ points }: { points: MetricHistory }) {
     line += `${previous !== null && sample.index === previous + 1 ? ' L' : line ? ' M' : 'M'}${x(sample.index).toFixed(1)} ${y(sample.value).toFixed(1)}`;
     previous = sample.index;
   }
-  return <svg className="gs-spark" width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
-    <path d={line} fill="none" stroke="var(--chart-1)" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
+  return <svg className="gs-spark" data-tone={tone} width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true">
+    <path d={line} fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" />
   </svg>;
 }
 
@@ -304,13 +304,24 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
   const last = samples.at(-1)?.value ?? null;
   // A rolling history is not a baseline. Only the qualified watch supplies one.
   const watch = source === '/metric' ? ctx.data.metric?.watch : null;
-  const baseline = watch && watch.cycleId === ctx.data.loop?.cycleId && watch.afterValue === value
-    && watch.freshness === 'fresh' && state === 'fresh' ? watch.beforeValue : null;
+  const ownsWatch = Boolean(watch && watch.cycleId === ctx.data.loop?.cycleId && watch.afterValue === value
+    && watch.freshness === 'fresh' && state === 'fresh');
+  const baseline = ownsWatch ? watch!.beforeValue : null;
   const change = value !== null && baseline != null && baseline !== 0
     ? (value - baseline) / Math.abs(baseline) : null;
-  const improved = change && direction ? (direction === 'lower_is_better' ? change < 0 : change > 0) : null;
-  const difference = change ? (change < 0 ? '↓ ' : '↑ ') +
-    formatNumber(Math.abs(change), { style: 'percent', maximumFractionDigits: 1 }) : delta;
+  const formattedDelta = change ? null : formatMetricDelta(value, unit, delta, direction);
+  const improved = change && direction
+    ? (direction === 'lower_is_better' ? change < 0 : change > 0)
+    : formattedDelta?.improved ?? null;
+  const difference = change
+    ? (change < 0 ? '↓ ' : '↑ ') + formatNumber(Math.abs(change), { style: 'percent', maximumFractionDigits: 1 })
+    : formattedDelta?.text ?? null;
+  const trendTone = metricTrendTone({
+    points: spark,
+    direction,
+    target,
+    watchVerdict: ownsWatch ? watch?.verdict : null,
+  });
   const observedAt = moment(resolve(component.observedAt));
   const note = text(resolve(component.note));
   // A target says nothing on its own: whether a reading meets it depends on which way is better.
@@ -344,7 +355,7 @@ function MetricCard({ component, resolve, ctx }: NodeProps<A2UIMetricCard>) {
     <div className="gs-metric-foot">
       {unavailable
         ? <span className="gs-metric-last">{t('a2ui.metric.lastReading')}{last !== null ? ` ${reading(last, unit)}` : `: ${t('a2ui.metric.noReading')}`}</span>
-        : <Sparkline points={spark} />}
+        : <Sparkline points={spark} tone={trendTone} />}
       {observedAt && <span className="gs-meta">{t('a2ui.metric.observedAt', observedAt)}</span>}
     </div>
   </div>;
@@ -355,11 +366,20 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const points = series(resolve(component.points));
   const unit = text(resolve(component.unit));
   const target = numeric(resolve(component.target));
+  const direction = oneOf(resolve(component.direction), DIRECTIONS);
   // A layout cannot upgrade an unavailable owner; literal series have no metric owner.
   const source = isA2UIBinding(component.points) ? component.points.$bind.match(/^(.*)\/[^/]+$/)?.[1] : undefined;
   const owned = source !== undefined ? oneOf(resolveBinding(bind(`${source}/freshness`), ctx.data), FRESHNESS) : null;
   const state = owned === 'unavailable' ? owned : oneOf(resolve(component.freshness), FRESHNESS) ?? owned ?? historyTailState(points, null);
   const note = text(resolve(component.note));
+  const watch = source === '/metric' ? ctx.data.metric?.watch : null;
+  const ownsWatch = Boolean(watch && watch.cycleId === ctx.data.loop?.cycleId && watch.freshness === 'fresh' && state === 'fresh');
+  const tone = metricTrendTone({
+    points,
+    direction,
+    target,
+    watchVerdict: ownsWatch ? watch?.verdict : null,
+  });
   const samples = measuredSamples(points);
   const last = samples.at(-1);
   const [frame, measured] = useElementWidth<HTMLDivElement>();
@@ -374,13 +394,10 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
   const innerWidth = width - CHART_BOX.left - CHART_BOX.right;
   const innerHeight = CHART_HEIGHT - CHART_BOX.top - CHART_BOX.bottom;
   const bounds = target === null ? samples.map(sample => sample.value) : [...samples.map(sample => sample.value), target];
-  const low = bounds.reduce((least, item) => Math.min(least, item), Infinity);
-  const high = bounds.reduce((most, item) => Math.max(most, item), -Infinity);
-  const span = high - low || Math.abs(high) || 1;
-  const floor = low - span * 0.08;
-  const ceiling = high + span * 0.08;
+  const scale = computeChartScale(bounds);
+  const { floor, ceiling } = scale;
   const x = (index: number) => CHART_BOX.left + (points.length > 1 ? (index / (points.length - 1)) * innerWidth : innerWidth / 2);
-  const y = (value: number) => CHART_BOX.top + (1 - (value - floor) / (ceiling - floor)) * innerHeight;
+  const y = (value: number) => CHART_BOX.top + (1 - (value - floor) / (ceiling - floor || 1)) * innerHeight;
   // Each run of consecutive measured samples is one line. A sample that was never taken ends it.
   let line = '', area = '';
   const bottom = CHART_HEIGHT - CHART_BOX.bottom;
@@ -391,9 +408,11 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
     area += (start ? 'M' + px + ' ' + bottom : '') + 'L' + px + ' ' + py;
     if (points[index + 1] == null) area += 'V' + bottom + 'Z';
   }
-  const ticks = [0, 1 / 3, 2 / 3, 1].map(fraction => ({
-    top: CHART_BOX.top + fraction * innerHeight,
-    label: formatNumber(ceiling - fraction * (ceiling - floor), { maximumSignificantDigits: 3 }) + (fraction === 0 && unit ? ` ${unit}` : ''),
+  const ticks = scale.ticks.map((value, index) => ({
+    value,
+    top: y(value),
+    label: formatNumber(value, scale.isInteger ? { maximumFractionDigits: 0 } : { maximumFractionDigits: 3 })
+      + (index === 0 && unit ? ` ${unit}` : ''),
   }));
   // An outage leaves samples missing, at the end or in the middle, or the whole series stale: the chart says so.
   const outage = state !== 'fresh' || points.length !== samples.length;
@@ -404,6 +423,8 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
     return Math.max(0, Math.min(points.length - 1, Math.round(position * (points.length - 1))));
   };
   const step = (by: number) => setCursor(current => Math.max(0, Math.min(points.length - 1, (current ?? last.index) + by)));
+  const targetY = target !== null ? y(target) : null;
+  const targetLabelY = targetY === null ? 0 : targetY < CHART_BOX.top + 16 ? targetY + 14 : Math.min(targetY - 6, bottom - 6);
 
   return <section className="gs-card gs-chart-card">
     <h3 className="gs-title">{title}</h3>
@@ -420,18 +441,18 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
         else if (event.key === 'Home') { event.preventDefault(); setCursor(0); }
         else if (event.key === 'End') { event.preventDefault(); setCursor(points.length - 1); }
       }}>
-      <svg className="gs-chart-svg" width={width} height={CHART_HEIGHT} viewBox={`0 0 ${width} ${CHART_HEIGHT}`} aria-hidden="true">
-        {ticks.map(tick => <g key={tick.top}>
+      <svg className="gs-chart-svg" data-tone={tone} width={width} height={CHART_HEIGHT} viewBox={`0 0 ${width} ${CHART_HEIGHT}`} aria-hidden="true">
+        {ticks.map(tick => <g key={tick.value}>
           <line className="gs-chart-grid" x1={CHART_BOX.left} x2={width - CHART_BOX.right} y1={tick.top} y2={tick.top} />
           <text className="gs-chart-tick" x={CHART_BOX.left - 8} y={tick.top} dy="0.35em" textAnchor="end">{tick.label}</text>
         </g>)}
-        {target !== null && <g>
-          <line className="gs-chart-target" x1={CHART_BOX.left} x2={width - CHART_BOX.right} y1={y(target)} y2={y(target)} />
-          <text className="gs-chart-target-label" x={width - CHART_BOX.right - 2} y={y(target) < CHART_BOX.top + 16 ? y(target) + 14 : y(target) - 6} textAnchor="end">{t('a2ui.metric.target', reading(target, unit))}</text>
+        {target !== null && targetY !== null && <g>
+          <line className="gs-chart-target" x1={CHART_BOX.left} x2={width - CHART_BOX.right} y1={targetY} y2={targetY} />
+          <text className="gs-chart-target-label" x={width - CHART_BOX.right - 2} y={targetLabelY} textAnchor="end">{t('a2ui.metric.target', reading(target, unit))}</text>
         </g>}
         <defs><linearGradient id={keyboardHint + '-fill'} x2="0" y2="1">
-          <stop stopColor="currentColor" stopOpacity=".18" />
-          <stop offset="1" stopColor="currentColor" stopOpacity=".015" />
+          <stop stopColor="currentColor" stopOpacity=".14" />
+          <stop offset="1" stopColor="currentColor" stopOpacity=".01" />
         </linearGradient></defs>
         <path className="gs-chart-area" d={area} fill={'url(#' + keyboardHint + '-fill)'} />
         <path className="gs-chart-line" d={line} />
@@ -441,10 +462,10 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
         {cursor !== null && cursorValue !== null && <circle className="gs-chart-dot" cx={cursorX} cy={y(cursorValue)} r={4.5} />}
         <circle className="gs-chart-dot" cx={x(last.index)} cy={y(last.value)} r={4.5} />
         {points.length <= 10 && points.slice(1, -1).map((_, i) =>
-          <text key={i} className="gs-chart-tick" x={x(i + 1)} y={CHART_HEIGHT - 6} textAnchor="middle">{i + 2}</text>)}
+          <text key={i} className="gs-chart-tick" x={x(i + 1)} y={CHART_HEIGHT - 8} textAnchor="middle">{i + 2}</text>)}
         {points.length > 1 && <>
-          <text className="gs-chart-tick" x={CHART_BOX.left} y={CHART_HEIGHT - 6} textAnchor="middle">1</text>
-          <text className="gs-chart-tick" x={width - CHART_BOX.right} y={CHART_HEIGHT - 6} textAnchor="middle">{formatNumber(points.length)}</text>
+          <text className="gs-chart-tick" x={CHART_BOX.left} y={CHART_HEIGHT - 8} textAnchor="middle">1</text>
+          <text className="gs-chart-tick" x={width - CHART_BOX.right} y={CHART_HEIGHT - 8} textAnchor="middle">{formatNumber(points.length)}</text>
         </>}
       </svg>
       {cursor !== null && <div className="gs-chart-tip" data-align={cursorX < 96 ? 'start' : cursorX > width - 96 ? 'end' : 'middle'} style={{ left: cursorX }} aria-hidden="true">
@@ -570,40 +591,95 @@ function VisualBeforeAfter({ component, resolve }: NodeProps<A2UIVisualBeforeAft
   </section>;
 }
 
-function DiffPreview({ component, resolve }: NodeProps<A2UIDiffPreview>) {
+const WORKTREE_STATUS: Record<WorktreeExecutionStatus, { tone: Tone; icon: Icon | null }> = {
+  running: { tone: 'info', icon: IconFlask },
+  passed: { tone: 'positive', icon: IconCheckCircle },
+  failed: { tone: 'danger', icon: IconXCircle },
+  awaitingReview: { tone: 'warn', icon: IconAlertTriangle },
+  untested: { tone: 'neutral', icon: null },
+};
+
+function DiffPreview({ component, resolve, ctx }: NodeProps<A2UIDiffPreview>) {
   const pr = resolve(component.pr);
   const [expanded, setExpanded] = useState(false);
-  if (!isRecord(pr)) return <section className="gs-card"><Empty>{t('a2ui.pr.empty')}</Empty></section>;
-  const lines = records<GoalSurfaceDiffLine>(pr.lines)
-    .filter(line => (line.t === 'hunk' || line.t === 'add' || line.t === 'del' || line.t === 'ctx') && typeof line.s === 'string');
-  const url = safeSurfaceUrl(pr.url);
-  const branch = text(pr.branch);
-  const test = oneOf(pr.testStatus, ['passed', 'failed', 'untested'] as const);
-  const TestIcon = test === 'passed' ? IconCheckCircle : test === 'failed' ? IconXCircle : null;
-  const number = numeric(pr.number);
+  const worktrees = ctx.data.executionTasks?.items ?? [];
+  const hasPr = isRecord(pr);
+  if (!hasPr && !worktrees.length) return <section className="gs-card"><Empty>{t('a2ui.pr.empty')}</Empty></section>;
+
+  const lines = hasPr
+    ? records<GoalSurfaceDiffLine>(pr.lines)
+      .filter(line => (line.t === 'hunk' || line.t === 'add' || line.t === 'del' || line.t === 'ctx') && typeof line.s === 'string')
+    : [];
+  const url = hasPr ? safeSurfaceUrl(pr.url) : null;
+  const branch = hasPr ? text(pr.branch) : null;
+  const prWorktree = hasPr ? text(pr.worktree) : null;
+  const prAgent = hasPr ? text(pr.agent) : null;
+  const rawStats = hasPr ? text(pr.stats) : null;
+  const stats = rawStats && !(lines.length === 0 && rawStats === '0 files · +0 / -0') ? rawStats : null;
+  const test = hasPr ? oneOf(pr.testStatus, ['running', 'passed', 'failed', 'untested'] as const) : null;
+  const TestIcon = test === 'passed' ? IconCheckCircle : test === 'failed' ? IconXCircle : test === 'running' ? IconFlask : null;
+  const testTone: Tone = test === 'passed' ? 'positive' : test === 'failed' ? 'danger' : test === 'running' ? 'info' : 'neutral';
+  const number = hasPr ? numeric(pr.number) : null;
   const shown = expanded ? lines : lines.slice(0, DIFF_ROWS);
+
+  const runningCount = worktrees.filter(item => classifyWorktreeTask(item) === 'running').length;
+  const passedCount = worktrees.filter(item => classifyWorktreeTask(item) === 'passed').length;
+  const failedCount = worktrees.filter(item => classifyWorktreeTask(item) === 'failed').length;
+
   return <section className="gs-card gs-diff">
-    <div className="gs-card-head">
-      <h3 className="gs-title"><IconPullRequest size={15} /><span>{number !== null ? `#${number}` : ''}</span></h3>
-      {branch && <code className="gs-pr-branch">{branch}</code>}
-      {text(pr.stats) && <span className="gs-meta">{pr.stats}</span>}
-      {test && <Chip tone={test === 'passed' ? 'positive' : test === 'failed' ? 'danger' : 'neutral'} icon={TestIcon ? <TestIcon size={12} /> : undefined}>
-        {t(`a2ui.pr.testStatus.${test}`)}
-      </Chip>}
-      {url && <a className="gs-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.pr.open')}<IconExternal size={12} /></a>}
-    </div>
-    {text(pr.testReport) && <p className="gs-meta">{pr.testReport}</p>}
-    {lines.length ? <>
-      <ol className="gs-diff-lines">{shown.map((line, index) => {
-        const mark = line.t === 'add' ? (line.s.startsWith('+') ? '' : '+')
-          : line.t === 'del' ? (line.s.startsWith('-') ? '' : '-')
-          : line.t === 'ctx' ? ' ' : '';
-        return <li key={index} data-kind={line.t}>{mark && <span className="gs-diff-mark" aria-hidden="true">{mark}</span>}{line.s}</li>;
-      })}</ol>
-      {lines.length > DIFF_ROWS && !expanded && <button type="button" className="ghost gs-show-all" onClick={() => setExpanded(true)}>
-        {t('a2ui.pr.showAll', lines.length)}
-      </button>}
-    </> : <Empty>{t('a2ui.pr.empty')}</Empty>}
+    {worktrees.length > 0 && <div className="gs-worktrees" data-testid="build-worktrees">
+      <div className="gs-card-head">
+        <h3 className="gs-title">{t('a2ui.build.worktreesTitle')}</h3>
+        <span className="gs-meta">{t('a2ui.build.worktreesSummary', runningCount, passedCount, failedCount, ctx.data.executionTasks?.total ?? worktrees.length)}</span>
+      </div>
+      <ul className="gs-worktree-list">{worktrees.map(task => {
+        const displayStatus = classifyWorktreeTask(task);
+        const StatusIcon = WORKTREE_STATUS[displayStatus].icon;
+        const runner = [text(task.agent), text(task.model)].filter(Boolean).join(' · ');
+        const slug = text(task.worktree);
+        const taskBranch = text(task.branch);
+        const note = text(task.errorMessage) ?? text(task.resultSummary);
+        return <li key={task.id} className="gs-worktree-row" data-status={displayStatus}>
+          <div className="gs-worktree-head">
+            <Chip tone={WORKTREE_STATUS[displayStatus].tone} icon={StatusIcon ? <StatusIcon size={12} /> : undefined}>
+              {t(`a2ui.build.status.${displayStatus}`)}
+            </Chip>
+            <p className="gs-row-title">{goalDisplayTitle(task.title)}</p>
+          </div>
+          <div className="gs-worktree-meta">
+            {runner && <span className="gs-meta">{runner}</span>}
+            {slug && <code className="gs-worktree-slug">{slug}</code>}
+            {taskBranch && <code className="gs-pr-branch">{taskBranch}</code>}
+          </div>
+          {note && <p className="gs-worktree-note" data-tone={task.errorMessage ? 'danger' : undefined}>{note}</p>}
+        </li>;
+      })}</ul>
+    </div>}
+    {hasPr && <div className={worktrees.length ? 'gs-pr-block gs-pr-divided' : 'gs-pr-block'}>
+      <div className="gs-card-head">
+        <h3 className="gs-title"><IconPullRequest size={15} /><span>{number !== null ? `#${number}` : t('a2ui.pr.localBranch')}</span></h3>
+        {branch && <code className="gs-pr-branch">{branch}</code>}
+        {prWorktree && <code className="gs-worktree-slug">{prWorktree}</code>}
+        {prAgent && <span className="gs-meta">{prAgent}</span>}
+        {stats && <span className="gs-meta">{stats}</span>}
+        {test && <Chip tone={testTone} icon={TestIcon ? <TestIcon size={12} /> : undefined}>
+          {t(`a2ui.pr.testStatus.${test}`)}
+        </Chip>}
+        {url && <a className="gs-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.pr.open')}<IconExternal size={12} /></a>}
+      </div>
+      {text(pr.testReport) && <p className="gs-meta">{pr.testReport}</p>}
+      {lines.length ? <>
+        <ol className="gs-diff-lines">{shown.map((line, index) => {
+          const mark = line.t === 'add' ? (line.s.startsWith('+') ? '' : '+')
+            : line.t === 'del' ? (line.s.startsWith('-') ? '' : '-')
+            : line.t === 'ctx' ? ' ' : '';
+          return <li key={index} data-kind={line.t}>{mark && <span className="gs-diff-mark" aria-hidden="true">{mark}</span>}{line.s}</li>;
+        })}</ol>
+        {lines.length > DIFF_ROWS && !expanded && <button type="button" className="ghost gs-show-all" onClick={() => setExpanded(true)}>
+          {t('a2ui.pr.showAll', lines.length)}
+        </button>}
+      </> : <Empty>{t('a2ui.pr.noDiff')}</Empty>}
+    </div>}
   </section>;
 }
 
