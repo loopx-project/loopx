@@ -467,6 +467,10 @@ def evaluate_auto_fold_high_watermark(
         if not isinstance(context_window, bool) and isinstance(context_window, int) and context_window > 0
         else None
     )
+    if high_watermark_ratio is None and high_watermark_tokens is None:
+        raise ValueError(
+            "at least one of high_watermark_ratio or high_watermark_tokens must be configured"
+        )
     if high_watermark_ratio is not None and (
         isinstance(high_watermark_ratio, bool)
         or not isinstance(high_watermark_ratio, (int, float))
@@ -565,8 +569,8 @@ def select_highest_headroom_subscription(
     """
     if not isinstance(snapshot, dict) or not isinstance(snapshot.get("accounts"), list):
         raise ValueError("snapshot must be an object containing an accounts list")
-    if snapshot.get("desktop_unchanged") is False:
-        raise ValueError("subscription_selection_violation: desktop state must remain unchanged")
+    if snapshot.get("desktop_unchanged") is not True:
+        raise ValueError("subscription_selection_violation: desktop_unchanged must be verified true")
     if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float)) or max_age_seconds <= 0:
         raise ValueError("max_age_seconds must be positive")
     check_now = time.time() if now is None else float(now)
@@ -623,7 +627,7 @@ def select_highest_headroom_subscription(
         "comparison_basis": "highest_verified_min_remaining_percent",
         "observed_at": snapshot.get("observed_at"),
         "refresh_before_launch": True,
-        "desktop_unchanged": snapshot.get("desktop_unchanged", True),
+        "desktop_unchanged": True,
         "candidate_remaining_percents": observed_remaining,
     }
 
@@ -1070,14 +1074,23 @@ def summarize_ablation_results(
             sum(float(r["active_compute_accounting"]["excluded_non_active_seconds"]) for r in rows),
             6,
         )
+        formal_slot_floor = max(effective_min_active, FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS)
         formal_active_budget_met = (
             evidence_tier == "long_horizon_real_subscription"
             and all_active_verified
-            and all(bool(r["active_compute_accounting"]["active_budget_met"]) for r in rows)
+            and all(
+                bool(r["active_compute_accounting"]["active_budget_met"])
+                and float(r["active_compute_accounting"]["active_compute_seconds"]) >= float(formal_slot_floor)
+                for r in rows
+            )
         )
         overhead_ratio = (ctrl_sec / wall_sec) if wall_sec > 0 else 0.0
 
-        wall_dim_denom = active_total if (active_total is not None and active_total > 0) else (wall_sec if wall_sec > 0 else None)
+        wall_dim_denom = (
+            round(active_total + ctrl_sec, 6)
+            if (all_active_verified and active_total is not None and active_total > 0)
+            else None
+        )
         wall_dim = _compute_overhead_dimension(ctrl_sec if wall_dim_denom is not None else None, wall_dim_denom)
 
         has_tool_telemetry = all(
@@ -1204,12 +1217,14 @@ def summarize_ablation_results(
             (sum(1 for fp in r.get("attempted_fingerprints", []) if fp in dead_ends) / max(1, len(r.get("attempted_fingerprints", []))))
             for r in b_rows
         )
+        formal_slot_floor = max(effective_min_active, FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS)
         pair_active_met = (
             evidence_tier == "long_horizon_real_subscription"
             and len(rows) == 4
             and all(
                 r["active_compute_accounting"]["active_compute_verified"]
                 and r["active_compute_accounting"]["active_budget_met"]
+                and float(r["active_compute_accounting"]["active_compute_seconds"]) >= float(formal_slot_floor)
                 for r in rows
             )
         )

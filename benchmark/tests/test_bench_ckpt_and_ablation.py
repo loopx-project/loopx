@@ -843,6 +843,18 @@ def test_evaluate_auto_fold_high_watermark_mirrors_settlement_gate() -> None:
     assert committed["decision"] == "committed"
     assert committed["fallback_reason"] is None
 
+    # Unconfigured watermarks (both None) must fail closed instead of marking watermark crossed.
+    with pytest.raises(ValueError, match="at least one of high_watermark_ratio or high_watermark_tokens"):
+        evaluate_auto_fold_high_watermark(
+            context_tokens=368048,
+            context_window=475000,
+            high_watermark_ratio=None,
+            high_watermark_tokens=None,
+            revert_anchor_committed=True,
+            revert_anchor_trust_level="tool",
+            receipt_sha256="sha256:r",
+        )
+
 
 def test_select_highest_headroom_subscription_fail_closed_and_ranking() -> None:
     now = 1797910700.0
@@ -867,9 +879,12 @@ def test_select_highest_headroom_subscription_fail_closed_and_ranking() -> None:
     with pytest.raises(ValueError, match="no_verified_pro_subscription_available"):
         select_highest_headroom_subscription(snapshot, now=now + 300.0)
 
-    # Desktop mutation must fail closed.
-    with pytest.raises(ValueError, match="desktop state must remain unchanged"):
+    # Desktop mutation or unverified desktop_unchanged must fail closed.
+    with pytest.raises(ValueError, match="desktop_unchanged must be verified true"):
         select_highest_headroom_subscription({**snapshot, "desktop_unchanged": False}, now=now)
+    omitted_desktop = {k: v for k, v in snapshot.items() if k != "desktop_unchanged"}
+    with pytest.raises(ValueError, match="desktop_unchanged must be verified true"):
+        select_highest_headroom_subscription(omitted_desktop, now=now)
 
     # All Pro slots exhausted/unknown must fail closed.
     unavailable = {
@@ -975,3 +990,37 @@ def test_formal_8h_budget_mechanism_activation_and_3d_control_overhead() -> None
     assert formal_summary["arms"]["arm1_auto_fold"]["min_slot_active_compute_seconds"] == 28800.0
     assert formal_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]["tool_calls"]["ratio"] == 0.02
     assert formal_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]["context_tokens"]["ratio"] == 0.02
+
+    # Case 3: Passing a lower min_active_compute_seconds on long_horizon_real_subscription
+    # still cannot grant formal_eligible to <28800s runs.
+    override_short = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=[
+            _slot_row(s, active_s=7200.0, activated=None if s["arm_id"] == "arm0_baseline" else True, with_3d=True)
+            for s in plan["slots"]
+        ],
+        evidence_tier="long_horizon_real_subscription",
+        min_active_compute_seconds=0,
+    )
+    assert override_short["all_pairs_formal_eligible"] is False
+    assert override_short["abba_pairs"][0]["formal_active_budget_met"] is False
+    assert override_short["abba_pairs"][0]["formal_eligible"] is False
+
+    # Case 4: Zero active compute (pure quota_wait) must keep 3D wall_seconds overhead unknown (None),
+    # never falling back to inflated total_wall_seconds.
+    zero_active_rows = [
+        _slot_row(s, active_s=0.0, activated=None if s["arm_id"] == "arm0_baseline" else False, with_3d=True)
+        for s in plan["slots"]
+    ]
+    zero_active_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=zero_active_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    d3_zero = zero_active_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]
+    assert d3_zero["wall_seconds"]["ratio"] is None
+    assert d3_zero["wall_seconds"]["under_5pct"] is None
+    assert "wall_seconds" in d3_zero["unknown_dimensions"]
+    assert d3_zero["all_three_verified_under_5pct"] is False
