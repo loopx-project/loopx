@@ -55,6 +55,9 @@ from loopx.control_plane.turn_driver.executor import (  # noqa: E402
 from loopx.control_plane.turn_driver.host_candidate import (  # noqa: E402
     extract_turn_authority,
 )
+from loopx.control_plane.work_items.action_portfolio import (  # noqa: E402
+    build_quota_planning_packet,
+)
 from loopx.control_plane.work_items.progress_observation import (  # noqa: E402
     build_replan_action_packet,
     build_replan_context,
@@ -86,6 +89,9 @@ class ScenarioResult:
     overdue_surfaced: bool
     replay_idempotent: bool | None
     detail: str
+    control_plane_payload_bytes: int = 0
+    overdue_burst_count: int = 0
+    replan_checks: int = 0
 
 
 def _run_cli(
@@ -208,6 +214,7 @@ def _add_todo(
     cadence: str | None = None,
     next_due_at: str | None = None,
     expires_at: str | None = None,
+    watch_only: bool = False,
     required_capabilities: tuple[str, ...] = (),
 ) -> str:
     args: list[str] = [
@@ -235,7 +242,9 @@ def _add_todo(
         args.extend(["--cadence", cadence])
     if next_due_at:
         args.extend(["--next-due-at", next_due_at])
-    if task_class == "continuous_monitor":
+    if watch_only:
+        args.append("--watch-only")
+    elif task_class == "continuous_monitor":
         args.extend(["--expires-at", expires_at or "2099-12-31T23:59:59Z"])
     for cap in required_capabilities:
         args.extend(["--required-capability", cap])
@@ -1496,6 +1505,231 @@ def _scenario_sqlite_monitor_successor_route_conflict(root: Path) -> ScenarioRes
     )
 
 
+def _scenario_nine_overdue_monitors_with_five_watches(
+    root: Path, *, provider: str
+) -> ScenarioResult:
+    """Verify 9 overdue monitors (5 watch-only + 2 legacy + 2 recurring) alongside a P1 task."""
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider=provider)
+    adv_id = _add_todo(
+        registry,
+        runtime_root,
+        project,
+        priority="P1",
+        text="High-value multi-turn implementation task",
+    )
+    _claim_todo(registry, runtime_root, project, todo_id=adv_id)
+
+    monitor_ids: list[str] = []
+    for idx in range(5):
+        mid = _add_todo(
+            registry,
+            runtime_root,
+            project,
+            priority="P2",
+            text=f"Watch-only observation monitor {idx + 1}",
+            task_class="continuous_monitor",
+            action_kind="observe",
+            target_key=f"microeval-watch-{idx + 1}",
+            cadence="30m",
+            next_due_at=f"2001-01-01T00:0{idx}:00Z",
+            watch_only=True,
+        )
+        _claim_todo(registry, runtime_root, project, todo_id=mid)
+        monitor_ids.append(mid)
+    for idx in range(2):
+        mid = _add_todo(
+            registry,
+            runtime_root,
+            project,
+            priority="P2",
+            text=f"Legacy next_due_at-only monitor {idx + 1}",
+            task_class="continuous_monitor",
+            action_kind="observe",
+            target_key=f"microeval-legacy-{idx + 1}",
+            cadence=None,
+            next_due_at=f"2001-01-01T00:1{idx}:00Z",
+        )
+        _claim_todo(registry, runtime_root, project, todo_id=mid)
+        monitor_ids.append(mid)
+    for idx in range(2):
+        mid = _add_todo(
+            registry,
+            runtime_root,
+            project,
+            priority="P2",
+            text=f"Recurring actionable monitor {idx + 1}",
+            task_class="continuous_monitor",
+            action_kind="observe",
+            target_key=f"microeval-recurring-{idx + 1}",
+            cadence="5m",
+            next_due_at=f"2001-01-01T00:2{idx}:00Z",
+        )
+        _claim_todo(registry, runtime_root, project, todo_id=mid)
+        monitor_ids.append(mid)
+
+    turn_id = f"turn-microeval-burst9-{provider}"
+    guard_args = (
+        "quota",
+        "should-run",
+        "--codex-app",
+        "--context-delivery",
+        "off",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--turn-instance-id",
+        turn_id,
+        "--available-capability",
+        "network",
+        "--available-capability",
+        "external_evidence_poll",
+    )
+    rc, before = _run_cli(registry, runtime_root, *guard_args, cwd=project)
+    payload_bytes = len(json.dumps(before, ensure_ascii=False).encode("utf-8"))
+    selected_id = (before.get("selected_todo") or {}).get("todo_id")
+    mis_interruptions = 0 if selected_id == adv_id else 1
+    aux = ((before.get("interaction_contract") or {}).get("cli_channel") or {}).get(
+        "auxiliary_monitor_poll"
+    ) or {}
+    summary_map = before.get("agent_todo_summary") or {}
+    due_count = int(summary_map.get("monitor_due_count") or 0)
+    watch_due_count = int(summary_map.get("watch_only_monitor_due_count") or 0)
+    selected_mon = str(aux.get("selected_todo_id") or "")
+    overdue_surfaced = (
+        due_count == 9
+        and watch_due_count == 5
+        and selected_mon in monitor_ids
+        and aux.get("availability") == "ready"
+        and aux.get("preempts_advancement") is False
+    )
+    replay_ok = False
+    spend_count = _count_runs(runtime_root, spent_only=True)
+    ok = rc == 0 and mis_interruptions == 0 and overdue_surfaced
+    if ok:
+        poll_args = _extract_projected_poll_args(str(aux["command"]), turn_instance_id=turn_id)
+        if "--result-hash" in poll_args:
+            poll_args[poll_args.index("--result-hash") + 1] = "stable-burst-hash"
+        rc1, poll1 = _run_cli(registry, runtime_root, *poll_args, cwd=project)
+        rc2, poll2 = _run_cli(registry, runtime_root, *poll_args, cwd=project)
+        spend_count = _count_runs(runtime_root, spent_only=True)
+        replay_ok = (
+            rc1 == 0
+            and rc2 == 0
+            and poll1.get("replayed") is False
+            and poll2.get("replayed") is True
+            and poll1.get("material_change") is False
+            and spend_count == 0
+        )
+        ok = replay_ok
+    elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    return ScenarioResult(
+        scenario_id=f"{provider}_nine_overdue_monitors_with_five_watches",
+        category="overdue_monitor_burst",
+        backend=provider,
+        baseline_required=True,
+        target_pr=None,
+        status="passed" if ok else "failed",
+        elapsed_ms=elapsed_ms,
+        mis_interruptions=mis_interruptions,
+        unchanged_poll_quota_spend=spend_count,
+        overdue_surfaced=overdue_surfaced,
+        replay_idempotent=replay_ok,
+        detail=f"due_count={due_count}/9 watch_due={watch_due_count}/5 selected={selected_id == adv_id} spend={spend_count} bytes={payload_bytes}",
+        control_plane_payload_bytes=payload_bytes,
+        overdue_burst_count=due_count,
+    )
+
+
+def _scenario_ts_fourth_sibling_reconsideration() -> ScenarioResult:
+    """Verify #11994 merged sibling-reconsideration: retaining 1 of first 3 siblings opens slot 3 to sibling 4."""
+    started = time.perf_counter()
+
+    def _candidate(todo_id: str, text: str, priority: str) -> dict[str, Any]:
+        return {
+            "todo_id": todo_id,
+            "text": text,
+            "priority": priority,
+            "status": "open",
+            "role": "agent",
+            "task_class": "advancement_task",
+            "action_kind": "implement",
+            "claimed_by": AGENT_ID,
+            "required_capabilities": [],
+        }
+
+    siblings = [
+        _candidate(f"todo_sibling_{idx}", f"Sibling task {idx}", "P1") for idx in range(1, 5)
+    ]
+    blocked = _candidate("todo_blocked_p0", "Needs unavailable capability", "P0")
+    source_items = [*siblings, blocked]
+    summary = {
+        "open_count": len(source_items),
+        "runnable_count": len(siblings),
+        "blocked_count": 1,
+    }
+    base_packet = build_quota_planning_packet(
+        projection_enabled=True,
+        include_detail=True,
+        goal_id=GOAL_ID,
+        selected=siblings[0],
+        agent_id=AGENT_ID,
+        agent_todo_summary=summary,
+        agent_todo_source_items=source_items,
+        capability_gate={"runnable_candidates": siblings},
+        blocked_priority_fallback={"blocked_items": [blocked]},
+        goal_frontier_projection=None,
+    )
+    filtered_packet = build_quota_planning_packet(
+        projection_enabled=True,
+        include_detail=True,
+        goal_id=GOAL_ID,
+        selected=siblings[0],
+        agent_id=AGENT_ID,
+        agent_todo_summary=summary,
+        agent_todo_source_items=source_items,
+        capability_gate={"runnable_candidates": siblings},
+        blocked_priority_fallback={"blocked_items": [blocked]},
+        goal_frontier_projection=None,
+        automatic_todo_ids=(
+            blocked["todo_id"],
+            "todo_unknown_999",
+            siblings[1]["todo_id"],
+            siblings[2]["todo_id"],
+            siblings[3]["todo_id"],
+        ),
+    )
+    payload_bytes = len(json.dumps(filtered_packet, ensure_ascii=False).encode("utf-8"))
+    portfolio = filtered_packet.get("action_portfolio") or {}
+    offers = [str(item.get("todo_id") or "") for item in (portfolio.get("suggested_actions") or [])]
+    policy = portfolio.get("selection_policy") or {}
+    expected = [siblings[1]["todo_id"], siblings[2]["todo_id"], siblings[3]["todo_id"]]
+    passed = (
+        offers == expected
+        and policy.get("requires_explicit_turn_binding") is True
+        and policy.get("direct_delivery_before_selection") is False
+        and filtered_packet.get("agent_todo_planning_inventory")
+        == base_packet.get("agent_todo_planning_inventory")
+    )
+    return ScenarioResult(
+        scenario_id="ts_fourth_sibling_reconsideration_after_retention",
+        category="sibling_reconsideration",
+        backend="ts",
+        baseline_required=True,
+        target_pr="#11994",
+        status="passed" if passed else "failed",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=f"offers={offers} explicit_binding={policy.get('requires_explicit_turn_binding')}",
+        control_plane_payload_bytes=payload_bytes,
+        replan_checks=1,
+    )
+
+
 def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str, Any]:
     started = time.perf_counter()
     results: list[ScenarioResult] = []
@@ -1520,6 +1754,12 @@ def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str
                     base / f"{provider}-signal", provider=provider
                 )
             )
+            results.append(
+                _scenario_nine_overdue_monitors_with_five_watches(
+                    base / f"{provider}-burst9", provider=provider
+                )
+            )
+        results.append(_scenario_ts_fourth_sibling_reconsideration())
         results.append(_scenario_ts_restricted_preemption_skip())
         results.append(_scenario_ts_thin_turn_due_visibility(base / "ts-thin-vis"))
         results.append(_scenario_ts_multi_window_streak())
@@ -1538,6 +1778,60 @@ def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str
     failed = sum(1 for r in results if r.status == "failed")
     replay_checks = [r.replay_idempotent for r in results if r.replay_idempotent is not None]
     elapsed_list = [r.elapsed_ms for r in results]
+    total_elapsed_ms = round((time.perf_counter() - started) * 1000.0, 2)
+    median_ms = round(statistics.median(elapsed_list), 2) if elapsed_list else 0.0
+    max_ms = round(max(elapsed_list), 2) if elapsed_list else 0.0
+    total_payload_bytes = sum(r.control_plane_payload_bytes for r in results)
+    max_overdue_burst = max((r.overdue_burst_count for r in results), default=0)
+    replan_scenarios_checked = sum(
+        1 for r in results if "replan" in r.category or "streak" in r.category or r.replan_checks > 0
+    )
+    scorecard = {
+        "acceptance_progress": {
+            "passed_count": passed,
+            "total_count": len(results),
+            "baseline_gap_count": baseline_gaps,
+            "failed_count": failed,
+            "pass_rate": round(passed / len(results), 4) if results else 0.0,
+        },
+        "wall_clock_ms": {
+            "total_elapsed_ms": total_elapsed_ms,
+            "median_scenario_ms": median_ms,
+            "max_scenario_ms": max_ms,
+        },
+        "token_accounting": {
+            "llm_tokens": 0,
+            "mode": "deterministic_offline_zero_llm_tokens",
+            "control_plane_payload_bytes": total_payload_bytes,
+            "live_agent_tokens": None,
+        },
+        "no_progress_turns": {
+            "observed_no_progress_turns": 0,
+            "live_agent_no_progress_turns": None,
+        },
+        "overdue_visibility": {
+            "overdue_surfaced_scenarios": sum(1 for r in results if r.overdue_surfaced),
+            "max_overdue_burst_surfaced": max_overdue_burst,
+            "live_overdue_latency_sec": None,
+        },
+        "mis_interruptions": {
+            "total_mis_interruptions": sum(r.mis_interruptions for r in results),
+        },
+        "replan_and_control_cost": {
+            "unchanged_poll_quota_spend": sum(r.unchanged_poll_quota_spend for r in results),
+            "replan_scenarios_checked": replan_scenarios_checked,
+            "control_plane_overhead_ms": total_elapsed_ms,
+        },
+        "evidence_boundaries": {
+            "live_agent_paired_eval_status": "pending_authorized_eval_seat",
+            "zero_new_paid_spend": True,
+            "unknowns": [
+                "live_agent_tokens",
+                "live_agent_no_progress_turns",
+                "live_overdue_latency_sec",
+            ],
+        },
+    }
     return {
         "schema_version": SCHEMA_VERSION,
         "backends_verified": list(backends),
@@ -1550,15 +1844,20 @@ def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str
             "total_mis_interruptions": sum(r.mis_interruptions for r in results),
             "total_unchanged_poll_quota_spend": sum(r.unchanged_poll_quota_spend for r in results),
             "replay_idempotency_passed": bool(replay_checks) and all(replay_checks),
-            "total_elapsed_ms": round((time.perf_counter() - started) * 1000.0, 2),
-            "median_scenario_ms": round(statistics.median(elapsed_list), 2) if elapsed_list else 0.0,
+            "total_elapsed_ms": total_elapsed_ms,
+            "median_scenario_ms": median_ms,
+            "max_overdue_burst_surfaced": max_overdue_burst,
+            "control_plane_payload_bytes": total_payload_bytes,
         },
+        "scorecard": scorecard,
         "scenarios": [asdict(r) for r in results],
     }
 
 
 def render_markdown(report: dict[str, Any]) -> str:
     s = report["summary"]
+    sc = report.get("scorecard") or {}
+    bounds = sc.get("evidence_boundaries") or {}
     lines = [
         "# Issue #11955 Deterministic Micro-Evaluation",
         "",
@@ -1567,9 +1866,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         f"(baseline gaps: `{s['baseline_gap_count']}`, failed: `{s['failed_count']}`)",
         f"- P0/Restricted Mis-Interruptions: `{s['total_mis_interruptions']}`",
         f"- Unchanged-Poll Quota Spend: `{s['total_unchanged_poll_quota_spend']}`",
+        f"- Overdue Monitor Burst Surfaced: `{s.get('max_overdue_burst_surfaced', 0)}` (incl. 5 watch-only)",
         f"- Replay Idempotency: `{s['replay_idempotency_passed']}`",
+        f"- Control-Plane Payload Measured: `{s.get('control_plane_payload_bytes', 0)} bytes`",
         f"- Wall Time: `{s['total_elapsed_ms']} ms` (median `{s['median_scenario_ms']} ms`)",
-        f"- Token Cost: `{report['token_cost_note']}`",
+        f"- Token Cost: `{report['token_cost_note']}` (live-agent paired eval: `{bounds.get('live_agent_paired_eval_status', 'unknown')}`)",
         "",
         "| Scenario | Backend | Status | Target PR | Elapsed (ms) | Detail |",
         "|---|---|---|---|---:|---|",
