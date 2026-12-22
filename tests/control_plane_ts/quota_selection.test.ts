@@ -578,6 +578,14 @@ test("non-preemptive private monitors do not block urgent polls, overdue catch-u
     assert.equal(ids((withWatch.lanes as JsonObject).monitor_due_items)[0], "watch_p1");
     assert.equal(ids((withWatch.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "overdue_p2");
 
+    // When a watch-only monitor already leads admitted due order, overdue catch-up must not reorder monitor_due_items.
+    const watchLeading = projectQuotaSelection(request([work, watchP1, overdueP2], {monitor_history: history}), now);
+    assert.deepEqual((watchLeading.claim_visibility as JsonObject).overdue_monitor_turn, {
+      todo_id: "overdue_p2", after_todo_id: "work",
+    });
+    assert.deepEqual(ids((watchLeading.lanes as JsonObject).monitor_due_items), ["watch_p1", "overdue_p2"]);
+    assert.equal(ids((watchLeading.lanes as JsonObject).non_watch_only_monitor_due_items)[0], "overdue_p2");
+
     // Executable urgent P0 still preempts ahead of overdue P2 and suppresses sibling choice.
     const urgentP0 = mon("urgent_p0", 0, 180, {action_kind: "monitor"}, {index: 6});
     const urgent = projectQuotaSelection(request([work, sibling, restrictedP0, urgentP0, overdueP2],

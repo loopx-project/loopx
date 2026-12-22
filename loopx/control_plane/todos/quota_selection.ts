@@ -260,7 +260,8 @@ export function projectQuotaSelection(value: unknown, observedAt: number | null 
     ordinaryDue.splice(ordinaryDue.indexOf(chosen), 1);
     ordinaryDue.unshift(chosen);
   }
-  if (!userMode && first && admittedDue.length > 1) {
+  if (!userMode && first && admittedDue.length > 1 &&
+      !admittedDue[0].watchOnly && !monitorCanPreemptAdvancement(admittedDue[0].payload)) {
     const auxHead = catchUp ?? admittedDue.find(row =>
       row.watchOnly || (sameLeadGroup(row) && monitorCanPreemptAdvancement(row.payload)));
     if (auxHead && auxHead !== admittedDue[0]) {
