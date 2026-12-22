@@ -1469,3 +1469,34 @@ def test_retained_top_level_recovery_and_reader_protect_manager_and_nested_captu
             ]
         )
         assert rd_ref.returncode == 0, rd_ref.stderr
+
+
+def test_auxiliary_scan_stops_measuring_top_level_files_at_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.cli_commands import context_delivery_session_retention as session
+
+    root = tmp_path / "context-delivery"
+    root.mkdir(mode=0o700)
+    now = 70_000_000.0
+    candidate = _make_small_settled_capture(root, "manager-context-old", mtime=now - 300_000)
+    _make_small_settled_capture(root, "manager-context-keep", mtime=now)
+    top = [_make_small_settled_capture(root, f"recovery-{i}", mtime=now) for i in range(8)]
+    for path in top:
+        _write_json(path / "required-context.json", {"data": "x" * 8192}, mtime=now)
+    measured = []
+    original = session._measure_candidate_dir
+
+    def track(path, *, uid):
+        if path in top:
+            measured.append(path)
+        return original(path, uid=uid)
+
+    monkeypatch.setattr(session, "_measure_candidate_dir", track)
+    result = maybe_prune_context_delivery_root(
+        root, runtime_root=tmp_path, now=now, keep_recent_per_prefix=1,
+        min_sweep_interval_seconds=0, max_ref_scan_bytes_per_sweep=4096,
+    )
+    assert result.swept and not result.failed
+    assert result.deleted == 0 and candidate.exists()
+    assert len(measured) == 1
