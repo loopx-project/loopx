@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,9 @@ from .transaction import STOP_RESULT_KINDS, LoopXTurnResultKind
 HOST_ARG_MAX_COUNT = 32
 HOST_ARG_MAX_CHARS = 1_024
 _KILLPG_GRACE_SECONDS = 0.5
+_KILLPG_POLL_INTERVAL_SECONDS = 0.02
+_KILLPG_REAP_SECONDS = 1.0
+_PROC_ROOT = Path("/proc")
 
 TaskValidator = Callable[
     [Mapping[str, Any], Mapping[str, Any]],
@@ -177,6 +181,78 @@ def _terminate_validator_process_group(proc: subprocess.Popen[str], sig: int) ->
         pass
 
 
+def _process_group_has_live_members(pgid: int) -> bool | None:
+    if os.name == "nt" or not _PROC_ROOT.is_dir():
+        return None
+    try:
+        entries = list(_PROC_ROOT.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        if state in {"Z", "X"}:
+            continue
+        try:
+            member_pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if member_pgrp == pgid:
+            return True
+    return False
+
+
+def _wait_for_process_group_exit(pgid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        live = _process_group_has_live_members(pgid)
+        if live is False:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_KILLPG_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _cleanup_timed_out_validator_process_group(proc: subprocess.Popen[str]) -> None:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if os.name != "nt" and hasattr(os, "killpg"):
+        # Keep the process-group leader unreaped until group termination finishes so
+        # its PID/PGID cannot be recycled before any escalated SIGKILL is sent.
+        _terminate_validator_process_group(proc, signal.SIGTERM)
+        if not _wait_for_process_group_exit(proc.pid, _KILLPG_GRACE_SECONDS):
+            _terminate_validator_process_group(proc, sigkill)
+            if _process_group_has_live_members(proc.pid) is None:
+                time.sleep(0.05)
+            else:
+                _wait_for_process_group_exit(proc.pid, _KILLPG_REAP_SECONDS)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    _terminate_validator_process_group(proc, signal.SIGTERM)
+    try:
+        proc.communicate(timeout=_KILLPG_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_validator_process_group(proc, sigkill)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+
+
 def _run_validator_process(
     command: Sequence[str],
     *,
@@ -201,15 +277,7 @@ def _run_validator_process(
         stdout, _ = proc.communicate(input=stdin_text, timeout=timeout_seconds)
         return int(proc.returncode or 0), stdout or ""
     except subprocess.TimeoutExpired:
-        _terminate_validator_process_group(proc, signal.SIGTERM)
-        try:
-            proc.communicate(timeout=_KILLPG_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            _terminate_validator_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
-            try:
-                proc.communicate(timeout=1.0)
-            except subprocess.TimeoutExpired:
-                pass
+        _cleanup_timed_out_validator_process_group(proc)
         raise
     finally:
         if proc.poll() is None:
