@@ -247,21 +247,30 @@ def _zero_write_hook_rows(native: Mapping[str, Any]) -> bool:
     )
 
 
+def _preparation_trace(events: list[Any], tail: list[str], result: Mapping[str, Any]) -> bool:
+    """Require an intact Core opening or the complete persisted manager opening."""
+    kinds = [row.get("kind") for row in events]
+    if kinds == ["turn.queued", "agent.phase", *tail]:
+        if events[1].get("payload") != {"phase": "native_loopx_preparation"}:
+            return False
+    elif kinds == ["turn.queued", "agent.phase", "manager.context", *tail]:
+        phase = events[1].get("payload")
+        if not isinstance(phase, Mapping) or phase.get("phase") != "manager_context":
+            return False
+    else:
+        return False
+    return (events[-2].get("payload") == result
+            and all(row.get("sequence") == i and row.get("event_id") == str(i)
+                    and "step_outcomes" not in row for i, row in enumerate(events, 1)))
+
+
 def _only_selection_or_preparation(
     events: list[Any], result: Mapping[str, Any], *, interrupted: bool = False,
 ) -> bool:
     tail = (["turn.interrupt_requested", "native_loopx.result", "turn.interrupted"] if interrupted
             else ["native_loopx.result", "turn.completed"])
-    return (
-        [event.get("kind") for event in events]
-        == ["turn.queued", "agent.phase", "manager.context", *tail]
-        and (not interrupted or all(events[i].get("payload") == {} for i in (0, 3, 5)))
-        and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                and "step_outcomes" not in row for i, row in enumerate(events, 1))
-        and isinstance(events[1].get("payload"), Mapping)
-        and events[1]["payload"].get("phase") == "manager_context"
-        and events[-2].get("payload") == result
-    )
+    return (_preparation_trace(events, tail, result)
+            and (not interrupted or all(events[i].get("payload") == {} for i in (0, -3, -1))))
 
 
 def _oar_prestart_input_refusal(
@@ -272,7 +281,7 @@ def _oar_prestart_input_refusal(
         result.get("ok") is False and result.get("status") == "failed"
         and result.get("result_kind") == "host_failure" and result.get("error_code") == "input_too_large"
         and _oar_launch_events(prior, events, result)
-        and str(events[4]["payload"].get("label") or "").startswith("正在连接 ")
+        and str(events[-3]["payload"].get("label") or "").startswith("正在连接 ")
     )
 
 
@@ -283,21 +292,12 @@ def _oar_launch_events(prior: Mapping[str, Any], events: list[Any], result: Mapp
     if (not isinstance(request, Mapping) or request.get("host") != "oar"
             or prior.get("delta_count") != 0 or not isinstance(upstream, str) or not upstream):
         return False
-    return (
-        [event.get("kind") for event in events]
-        == ["turn.queued", "agent.phase", "manager.context", "turn.started",
-            "agent.phase", "native_loopx.result", "turn.completed"]
-        and all(row.get("sequence") == i and row.get("event_id") == str(i)
-                and "step_outcomes" not in row for i, row in enumerate(events, 1))
-        and isinstance(events[1].get("payload"), Mapping)
-        and events[1]["payload"].get("phase") == "manager_context"
-        and isinstance(events[3].get("payload"), Mapping)
-        and events[3]["payload"].get("upstream_turn_id") == upstream
-        and set(events[3]["payload"]) <= {"upstream_turn_id", "sandbox_policy"}
-        and isinstance(events[4].get("payload"), Mapping)
-        and set(events[4]["payload"]) == {"label"}
-        and events[-2].get("payload") == result
-    )
+    if not _preparation_trace(events, ["turn.started", "agent.phase", "native_loopx.result", "turn.completed"], result):
+        return False
+    start, phase = events[-4].get("payload"), events[-3].get("payload")
+    return (isinstance(start, Mapping) and start.get("upstream_turn_id") == upstream
+            and set(start) <= {"upstream_turn_id", "sandbox_policy"}
+            and isinstance(phase, Mapping) and set(phase) == {"label"})
 
 
 def _settled_selection_events(
@@ -454,7 +454,7 @@ def recovery_probe(
         interrupted = prior.get("status") == "interrupted"
         native = (prior.get("response") or {}).get("native_loopx") or {}
         if interrupted:
-            if (not choices or prior.get("response") is not None or len(events) != 6
+            if (not choices or prior.get("response") is not None or len(events) < 2
                     or not isinstance(events[-2].get("payload"), Mapping)):
                 return False
             native = events[-2]["payload"]
@@ -1227,7 +1227,7 @@ def next_replan_attempt(
                     )
                     if (_oar_launch_events(previous, events, execution)
                             and events[-1].get("payload") == {"response": previous.get("response")}):
-                        policy = events[3]["payload"].get("sandbox_policy")
+                        policy = events[-4]["payload"].get("sandbox_policy")
                         if isinstance(policy, Mapping):
                             observation["admitted_scope"] = policy.get("admittedWriteScope")
             elif (
