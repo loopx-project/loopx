@@ -35,15 +35,16 @@ export function qualifyTurnResult(execution: JsonObject, repr: Text = wireText) 
   return {kind: kind as LoopXTurnResultKindValue, receipt, material};
 }
 
-export function materialEffect(execution: JsonObject, expectedEffect: string | null, text: Text = wireText): string {
+function settlementEffect(execution: JsonObject, expectedEffect: string | null, text: Text, spend: boolean): string {
   const settlement = object(execution.settlement_result);
   requireThat(settlement.ok === true && settlement.failure == null,
     "material Turn execution requires a successful settlement");
   if (!Array.isArray(settlement.receipts))
     throw new ControllerTypeError("material Turn execution is missing settlement receipts");
   const receipts = settlement.receipts.map(object);
-  requireThat(JSON.stringify(receipts.map(item => text(item.step_kind)))
-    === JSON.stringify(["validation", "durable_writeback", "quota_spend"]),
+  const steps = ["validation", "durable_writeback"];
+  if (spend) steps.push("quota_spend");
+  requireThat(receipts.length === steps.length && receipts.every((row, i) => text(row.step_kind) === steps[i]),
   "material Turn execution requires ordered validation/writeback/spend receipts");
   const ids = new Set(receipts.map(item => text(item.effect_id)));
   requireThat(!ids.has("") && ids.size === 1,
@@ -53,6 +54,26 @@ export function materialEffect(execution: JsonObject, expectedEffect: string | n
     "material Turn settlement identity does not match the transaction receipt");
   requireThat(receipts.every(item => item.status === "committed"),
     "material Turn settlement receipts must be committed");
+  return effect;
+}
+
+/** A blocked writeback closes the attempt without qualifying it as paid work. */
+export function blockedReplanWriteback(execution: JsonObject): boolean {
+  const receipt = object(execution.receipt), eligibility = object(receipt.commit_eligibility);
+  if (execution.result_kind !== "replan_required" || receipt.closeout_kind !== "typed_blocked_writeback_no_spend"
+      || eligibility.quota_spend !== false || eligibility.scheduler_ack !== true || execution.replayed !== false
+      || Object.hasOwn(execution, "host_failure")) return false;
+  try {
+    settlementEffect(execution, wireText(receipt.settlement_effect_id), wireText, false);
+    return true;
+  } catch (error) {
+    if (error instanceof EffectRuntimeRequestError) return false;
+    throw error;
+  }
+}
+
+export function materialEffect(execution: JsonObject, expectedEffect: string | null, text: Text = wireText): string {
+  const effect = settlementEffect(execution, expectedEffect, text, true);
   const effects = object(execution.effects);
   const replay = execution.replayed === true && execution.dry_run === false
     && execution.status === "committed"

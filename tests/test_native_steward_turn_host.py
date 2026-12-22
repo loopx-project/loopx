@@ -61,6 +61,8 @@ def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validato
         *(["--validation-command", legacy_command] if legacy_command else
           ["--validation-command-json", json.dumps(declaration)] if validator else []), "--execute")
     fake = Path(runtime.codex_bin)
+    if callable(candidate):
+        candidate = candidate(added["todo_id"])
     candidate = candidate or {"result_kind": "validated_completion", "classification": "implementation",
         "summary": "The synthetic readiness source is ready.", "next_action": "Continue the original authorized work.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",

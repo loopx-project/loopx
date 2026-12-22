@@ -633,3 +633,43 @@ def test_bound_repair_uses_a_fresh_window(steward, tmp_path, monkeypatch, provid
     assert result["result_kind"] == "repair_required" and result["quota_slot_spend_count"] == 1
     assert continuation.advance_idle_session(service, actor) is None
     _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_blocked_replan_resumes_without_charging_or_replaying(steward, tmp_path, monkeypatch, provider):
+    from datetime import timedelta
+
+    from loopx.control_plane.runtime import time as clock
+    from test_native_steward_private import finish
+    from test_native_steward_turn_host import managed_fixture
+
+    def blocked(todo_id):
+        return {
+            "result_kind": "replan_required", "classification": "implementation",
+            "summary": "The readiness check is blocked.", "next_action": "Check the dependency again.",
+            "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_gap",
+            "vision_unchanged_reason": "The same check remains necessary.",
+            "work_evidence": ["Checked the readiness source."], "validation_evidence": ["Dependency unavailable."],
+            "progress_observation_json": json.dumps({
+                "schema_version": "typed_progress_observation_v0", "result_class": "blocked",
+                "work_item_id": todo_id, "blocker_id": "dependency", "evidence_ids": ["check:dependency"],
+            }),
+        }
+
+    service, session, owner, task, _, capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, validator=False, candidate=blocked,
+    )
+    store, runtime, *_ = steward
+    sid = session["session_id"]
+    store.update_session(sid, continue_goal=True)
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = first["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["result_kind"] == "replan_required"
+    assert result["receipt"]["closeout_kind"] == "typed_blocked_writeback_no_spend"
+    assert result["quota_slot_spend_count"] == 0
+    assert continuation.advance_idle_session(service, actor) is None
+    # Quota checks the receipt's five-minute wait again during launch.
+    later = clock.now_utc() + timedelta(minutes=6)
+    monkeypatch.setattr(clock, "now_utc", lambda: later)
+    _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch)

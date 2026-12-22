@@ -18,7 +18,9 @@ import { interpretTurnJournal } from "./turn_journal.ts";
 import {
   interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, selectedOriginalTask, unresolvedHostStart,
 } from "./turn_journal_effect_readback.ts";
-import { completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat } from "./turn_result.ts";
+import {
+  blockedReplanWriteback, completionOutcome, ControllerTypeError, isValidatedWork, materialEffect, qualifyTurnResult, requireThat,
+} from "./turn_result.ts";
 import { normalizeHostFailure } from "./host_failure.ts";
 import { taskValidationFailure } from "./task_validation_failure.ts";
 import { TURN_CONTROLLER_CONTRACT, TURN_RESULT_KINDS,
@@ -99,16 +101,19 @@ function progressHistory(params: JsonObject): JsonObject {
   let finalTodo = "";
   for (const [index, value] of runs.entries()) {
     const run = object(value);
-    if (!has(run, "receipt")) {
-      // Keep the gap in its original slot. Only a later, independent receipt
-      // can earn progress. The last gap still needs a new scheduler decision.
-      const key = text(run.resume_turn_key), final = index === runs.length - 1;
+    const interrupted = !has(run, "receipt");
+    if (interrupted || (run.result_kind === "replan_required" && run.quota_slot_spend_count === 0)) {
+      // Keep a non-progress attempt in its slot. Only a later, independent
+      // receipt can earn progress after the scheduler opens another window.
+      const key = text(interrupted ? run.resume_turn_key : object(run.receipt).turn_key);
+      const final = index === runs.length - 1;
       const proof = object(final ? params.stop_observation : object(params.closed_windows)[key]);
-      const effect = text(object(proof.identity).effect_id);
-      requireThat(ids.length === 1 && allowed.has(bounds.lineage.todo_id) && !turns.has(key)
-        && !!effect && !effects.has(effect) && interruptedBoundLaunch(run, bounds.lineage, proof, bounds.lineage.todo_id),
-      "an interrupted task needs its original launch journal");
-      if (final) return {interrupted: true};
+      const effect = text(object(proof.identity).effect_id), todo = bounds.lineage.todo_id;
+      requireThat(ids.length === 1 && allowed.has(todo) && !turns.has(key) && !!effect && !effects.has(effect)
+        && proof.bound_todo === todo && (interrupted ? interruptedBoundLaunch(run, bounds.lineage, proof, todo)
+          : closedBoundWindow(run, bounds.lineage, proof)),
+      "a non-progress attempt needs its original task journal");
+      if (final) return {requires_window: true};
       turns.add(key);
       effects.add(effect);
       continue;
@@ -127,7 +132,7 @@ function progressHistory(params: JsonObject): JsonObject {
       const final = index === runs.length - 1;
       const proof = object(final ? params.stop_observation : object(params.closed_windows)[key]);
       requireThat(receipt.result_kind === "repair_required"
-        ? ids.length === 1 && closedBoundRepair(run, bounds.lineage, proof)
+        ? ids.length === 1 && closedBoundWindow(run, bounds.lineage, proof)
         : originalScheduledExecution(run, bounds.lineage) && unspentStop(run, proof)
           && (final || (ids.length === 1 && closedTaskWindow(run, proof))),
       "only a verified stop may close a task window");
@@ -863,10 +868,10 @@ function interruptedBoundLaunch(run: JsonObject, actor: JsonObject, proof: JsonO
     && taskBinding(actor, proof, run, todo) === true && interruptedLaunch(run, proof);
 }
 
-// A repair closes only its own slot. Its receipt never becomes progress.
+// A repair or blocked replan closes only its own slot, without progress credit.
 // A recovered writeback must still explain the original interrupted invocation.
-function closedBoundRepair(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
-  if (run.status !== "committed" || run.result_kind !== "repair_required") return false;
+function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject): boolean {
+  if (run.status !== "committed" || (run.result_kind !== "repair_required" && !blockedReplanWriteback(run))) return false;
   const receipt = object(run.receipt), origin = object(receipt.lineage), todo = text(origin.todo_id);
   const eligibility = object(receipt.commit_eligibility), recorded = object(object(proof.inspection).recorded_effects);
   const original = run.replayed === true ? object(proof.interrupted) : run;
@@ -960,8 +965,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const nominated = object(decision.selected_todo);
   const interrupted = fresh.route !== "replan_required" && !has(result, "receipt")
     && interruptedBoundLaunch(result, actor, proof, text(nominated.todo_id));
-  const repair = fresh.route !== "replan_required" && closedBoundRepair(result, actor, proof);
-  if (!interrupted && !repair && !originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
+  const closed = fresh.route !== "replan_required" && closedBoundWindow(result, actor, proof);
+  if (!interrupted && !closed && !originalScheduledExecution(result, actor, !rejected && !failedChoice)) return {};
   const stopped = unspentStop(result, params.stop_observation);
   if (fresh.route === "replan_required") {
     const obligation = object(decision.replan_action_packet).obligation_id;
@@ -984,7 +989,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   if (!todo) return {};
   const chosen = selected.todo_id === todo;
   const waiting = stopped && result.result_kind === "wait" && object(receipt.commit_eligibility).scheduler_ack === false;
-  if ((interrupted || repair || waiting) && nominated.todo_id === todo && nominated.claimed_by === actor.agent_id
+  if ((interrupted || closed || waiting) && nominated.todo_id === todo && nominated.claimed_by === actor.agent_id
       && nominated.status === "open" && nominated.task_class === "advancement_task") {
     if (chosen && changedExecutor(proof) && proof.journal_host === proof.source
         && stoppedBeforeWriteback(result, proof)) return {};
@@ -992,7 +997,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     // unresolved launch never grants permission to replay the original.
     const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
     if (due !== null && typeof now === "number" && Number.isSafeInteger(now)
-        && (proof.source === proof.target || changedExecutor(proof)) && (interrupted || repair || closedTaskWindow(result, proof))) {
+        && (proof.source === proof.target || changedExecutor(proof)) && (interrupted || closed || closedTaskWindow(result, proof))) {
       return now >= due ? {resume_todo_id: todo} : {exclude_todo_id: todo, next_eligible_at_ms: due};
     }
   }

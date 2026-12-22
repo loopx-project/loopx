@@ -972,12 +972,18 @@ def _selection_journal(root: Path, request: Mapping[str, Any], turn: Mapping[str
     )
 
 
+def needs_settlement_journal(execution: Mapping[str, Any]) -> bool:
+    """Fetch candidate writebacks only. Core validates the closeout and any fresh window."""
+    kind = execution.get("result_kind")
+    return kind == "repair_required" or (kind == "replan_required" and execution.get("quota_slot_spend_count") == 0)
+
+
 def task_stop_observation(
     controller: Any, session: Mapping[str, Any], actor: Mapping[str, Any],
     turn: Mapping[str, Any], execution: Mapping[str, Any],
 ) -> dict[str, Any] | None:
     request = turn["loopx_request"]
-    needs_window = execution.get("result_kind") in ("wait", "repair_required") or "status" not in execution
+    needs_window = "status" not in execution or execution.get("result_kind") == "wait" or needs_settlement_journal(execution)
     if controller is None or not needs_window or not request.get("host"):
         return stopped_turn_observation(controller, actor, turn, execution)
     proof = _journal_observation(controller, actor, turn, execution)
@@ -1013,7 +1019,7 @@ def _journal_observation(
     from ...paths import validate_goal_id_path_segment
 
     key = execution.get("resume_turn_key")
-    allow_settlement = review or execution.get("result_kind") == "repair_required"
+    allow_settlement = review or needs_settlement_journal(execution)
     if not isinstance(key, str) or (not allow_settlement and execution.get("settlement_result") is not None):
         return None
     try:

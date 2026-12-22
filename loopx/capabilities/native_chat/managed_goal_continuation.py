@@ -26,7 +26,7 @@ from .managed_retry import (
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
-    task_stop_observation, _owned_execution,
+    needs_settlement_journal, task_stop_observation, _owned_execution,
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
@@ -639,8 +639,8 @@ def _next_advancement(
                     or actual.get("turn_key") in keys
                     or actual.get("settlement_effect_id") in effects):
                 return None
-        repair = not choices and max_turns is None and result.get("result_kind") == "repair_required"
-        if controller is not None and (result.get("status") == "stopped" or repair or interrupted) and not substituted:
+        writeback = not choices and max_turns is None and needs_settlement_journal(result)
+        if controller is not None and (result.get("status") == "stopped" or writeback or interrupted) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
@@ -662,9 +662,8 @@ def _next_advancement(
     final_turn = attempts[-1][1]
     due = False
 
-    def observe_stop(receipt: ValidatedTurnReceipt | None = None) -> None:
-        # A manual recovery can replace a wait. A resolved repair may
-        # close the window through its original journal instead.
+    def observe_stop(receipt: ValidatedTurnReceipt | None) -> None:
+        # A journal can close an attempt without providing a progress receipt.
         nonlocal due
         if receipt is None or receipt.status == "stopped" or receipt.result_kind == "repair_required":
             last = executions[-1]
@@ -719,7 +718,7 @@ def _next_advancement(
             "todo_id": final_todo,
         },
         max_turns=max_turns, decision_builder=builders if len(builders) > 1 else builders[final_todo],
-        on_stop=observe_stop, on_interrupted=observe_stop, stop_observation=proof, closed_windows=windows,
+        on_stop=observe_stop, stop_observation=proof, closed_windows=windows,
         allow_host_execution_preparation=True,
     )
     # Manual progress must be followed by a fresh decision for that Todo.
