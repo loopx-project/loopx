@@ -22,7 +22,7 @@ import {encodeContextDelivery, fileNavigationPaths, supportingIndexSource,
 import {capturedContextSelection} from "./context_selection.ts";
 import {quotaTurnContextInputPaths} from "../turn_driver/capability_context.ts";
 import {COMPLETE_TURN_DECISION_VERSION, contextWithCliVisionAudit} from "./turn_envelope_codec.ts";
-import {capturedSuggestedOutcomeIds, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
+import {capturedOutcomeSelection, SCOPED_OUTCOME_PROJECTION_MODE, SCOPED_OUTCOME_THRESHOLD} from "./turn_envelope_scoping.ts";
 import {createHash} from "node:crypto";
 
 
@@ -922,13 +922,8 @@ export function progressiveContextPlan(request: JsonObject,
     if (source?.source === "goal_acceptance" && content?.ok !== false && content?.read_complete !== false
         && (content?.status === undefined || content.status === "loaded")
         && (source.reason === undefined || typeof source.reason === "string" && source.reason.includes(FULL_OUTCOME_READ_GUIDANCE))) {
-      const outcomeCtx = jsonObject(content?.outcome_context);
-      const ids = outcomeCtx?.suggested_outcome_ids;
-      const suggested = outcomeCtx?.coverage_complete === true && Array.isArray(ids)
-        && ids.every((id): id is string => typeof id === "string" && id.length > 0)
-        ? new Set(ids)
-        : undefined;
-      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"], suggestedIds: suggested});
+      carriers.push({path: [...sourcePath, i, "content", "goal_acceptance_contract"],
+        suggestedIds: capturedOutcomeSelection(payload, source)?.expanded});
     }
     const agenda = requiredManagerAgenda(value, agentRequiredReads);
     if (managerAgendaOpeningFields(agenda)) {
@@ -2074,7 +2069,7 @@ function initialContextReadGroups(context: JsonObject, decisionFields: readonly 
     const requirements = object(object(content?.goal_acceptance_contract)?.outcome_requirements);
     const outcomes = requirements?.outcomes;
     // Use the same captured relationship basis as staged review.
-    const expanded = capturedSuggestedOutcomeIds(context, sourceRow ?? {}, requirements) ?? new Set<string>();
+    const expanded = capturedOutcomeSelection(context, sourceRow ?? {})?.expanded ?? new Set<string>();
     const requirementsPath = [...source, "content", "goal_acceptance_contract", "outcome_requirements"];
     if (requirements?.projection_mode === SCOPED_OUTCOME_PROJECTION_MODE) {
       for (const field of [

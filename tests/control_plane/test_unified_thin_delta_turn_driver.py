@@ -113,7 +113,7 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         digest = args[args.index("--capture-sha256") + 1]
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
         assert json.loads(path.read_bytes())["request"] == before
-        assert "before work" in requirements.pop("read_instruction")
+        assert "Before work, read all outcomes" in requirements.pop("read_instruction")
         selector = args[args.index("--select") + 1]
         requirements["outcomes"] = (
             _read_pinned_selection(args, selector, paginated=count == 34)
@@ -1388,13 +1388,15 @@ def test_manual_managed_advance_bypasses_minimum_interval_wait(steward, tmp_path
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
-@pytest.mark.parametrize("unbound", [True, False])
-def test_managed_opening_uses_current_outcome_index_across_cold_and_warm_turns(tmp_path, monkeypatch, unbound):
+@pytest.mark.parametrize(("unbound", "small"), [(True, False), (False, False), (False, True)])
+def test_managed_opening_uses_current_outcome_index_across_cold_and_warm_turns(tmp_path, monkeypatch, unbound, small):
     from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
 
     monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
     rows = [{"id": f"result-{i}", "objective": f"Target {i}", "revision": 3,
              "requirements": [{"description": "Check before changing. " * 480}]} for i in range(12)]
+    if small:
+        rows[4]["requirements"] = [{"description": "Stop if the change lacks approval."}]
     identity = {"goal_id": "g", "agent_id": "worker"}
     navigation = {**identity, "schema_version": "outcome_context_navigation_v1", "todo_id": "task",
         "coverage_complete": not unbound, "limitations": ["selected_work_unbound"] if unbound else [],
@@ -1432,8 +1434,11 @@ def test_managed_opening_uses_current_outcome_index_across_cold_and_warm_turns(t
             assert contract["goal_objective"] == "Stop before publishing."
             requirements = contract["outcome_requirements"]
             assert requirements["acceptance_gaps"] == ["open"] and "outcomes" not in requirements
+            assert requirements.get("opening_outcomes", []) == ([rows[4]] if small else [])
             reader = requirements["read_command"]
         selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/" \
                    "content/goal_acceptance_contract/outcome_requirements/outcomes/4"
         assert (selector in shown) == (not unbound)
+        if not unbound:
+            assert "missing or uncertain" in shown
         assert _read_pinned_selection(shlex.split(reader) + ["--select", selector], selector, paginated=False) == rows[4]

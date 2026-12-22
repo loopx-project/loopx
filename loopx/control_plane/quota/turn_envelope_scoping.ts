@@ -21,7 +21,7 @@ import {isDeepStrictEqual} from "node:util";
 import {exploreResultWritebackAffordance} from "../capabilities/explore_context_delivery.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import type {JsonObject} from "../effect_program.ts";
-import {GOAL_OUTCOMES_SCHEMA, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
+import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier, OUTCOME_CONTEXT_NAVIGATION_SCHEMA} from "../goals/outcome_requirements.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {canonicalHash, isNonEmptyFilePath, shellQuote} from "./turn_envelope_codec.ts";
@@ -165,9 +165,9 @@ function isNonReplanTurn(payload: JsonObject, opening = false): boolean {
   return true;
 }
 
-function isRoutineNormalRun(payload: JsonObject): boolean {
+export function isRoutineNormalRun(payload: JsonObject, opening = false): boolean {
   if (payload.effective_action !== EffectiveAction.NORMAL_RUN || payload.normal_delivery_allowed !== true) return false;
-  return isNonReplanTurn(payload);
+  return isNonReplanTurn(payload, opening);
 }
 
 function isScopableGoalAcceptanceTurn(payload: JsonObject): boolean {
@@ -380,10 +380,11 @@ function replaceInlineOutcomeRequirements(
 
 /** Bind navigation to the captured provider, revision and work scope.
  * Only a caller with a separately verified Agent review may use null Todo scope. */
-function capturedOutcomeIds(payload: JsonObject, source: JsonObject,
-    requirements: JsonObject | undefined, agentScopedReview: boolean): Set<string> | null {
+export function capturedOutcomeSelection(payload: JsonObject, source: JsonObject,
+    agentScopedReview = false): {ids: string[]; expanded?: Set<string>} | null {
   const content = object(source.content);
   const navigation = object(content.outcome_context);
+  const requirements = jsonObject(object(content.goal_acceptance_contract).outcome_requirements);
   const identityAgent = object(payload.agent_identity).agent_id;
   const agentId = payload.agent_id ?? identityAgent;
   const todoId = object(payload.selected_todo).todo_id;
@@ -399,43 +400,22 @@ function capturedOutcomeIds(payload: JsonObject, source: JsonObject,
     && (payload.agent_id == null || identityAgent === undefined || payload.agent_id === identityAgent)
     && (agentScopedReview
       ? payload.selected_todo == null && navigation.todo_id === null
-      : typeof todoId === "string" && navigation.todo_id === todoId)
-    && navigation.outcome_revision === requirements.revision
-    && typeof content.provider_revision === "string" && navigation.provider_revision === content.provider_revision
+      : nonEmptyString(todoId) !== null && navigation.todo_id === todoId)
+    && Number.isSafeInteger(requirements.revision) && navigation.outcome_revision === requirements.revision
+    && nonEmptyString(content.provider_revision) !== null && navigation.provider_revision === content.provider_revision
     && Array.isArray(outcomes) && Array.isArray(suggested);
   if (!applicable) return null;
-  const counts = new Map<unknown, number>();
-  for (const row of outcomes) {
-    const id = object(row).id;
-    counts.set(id, (counts.get(id) ?? 0) + 1);
-  }
-  return suggested.every(id => typeof id === "string" && counts.get(id) === 1)
-    ? new Set(suggested as string[]) : null;
-}
-
-export function capturedSuggestedOutcomeIds(payload: JsonObject, source: JsonObject,
-    requirements: JsonObject | undefined, agentScopedReview = false): Set<string> | null {
-  return object(object(source.content).outcome_context).coverage_complete === true
-    ? capturedOutcomeIds(payload, source, requirements, agentScopedReview) : null;
-}
-
-/** An unbound task widens provider suggestions to every outcome. The first
- * read keeps their index, just as attached readers do. This never narrows
- * the underlying contract or establishes independence for a review. */
-export function managedOpeningOutcomeIds(task: JsonObject, source: JsonObject,
-    requirements: JsonObject): Set<string> | null {
-  const interaction = object(task.interaction_contract);
-  if (task.effective_action !== EffectiveAction.NORMAL_RUN || task.normal_delivery_allowed !== true
-      || object(interaction.agent_channel).delivery_allowed !== true
-      || !isNonReplanTurn(task, true) || !Number.isSafeInteger(requirements.revision)
-      || !nonEmptyString(object(task.selected_todo).todo_id) || !nonEmptyString(object(source.content).provider_revision))
+  const ids = outcomes.map(row => object(row).id);
+  const unique = new Set(ids);
+  if (!ids.every(isGoalOutcomeIdentifier) || unique.size !== ids.length || !suggested.every(id => unique.has(id)))
     return null;
-  const nav = object(object(source.content).outcome_context);
-  if (nav.coverage_complete !== false) return capturedSuggestedOutcomeIds(task, source, requirements);
-  if (!isDeepStrictEqual(nav.limitations, ["selected_work_unbound"]) || !Array.isArray(requirements.outcomes))
-    return null;
-  const ids = capturedOutcomeIds(task, source, requirements, false);
-  return ids && ids.size === requirements.outcomes.length ? new Set() : null;
+  const expanded = new Set(suggested as string[]);
+  if (navigation.coverage_complete === true) return {ids, expanded};
+  // Unbound work names every row for discovery. It proves no relationship
+  // and can never supply a nonempty scope for a staged review.
+  return navigation.coverage_complete === false && expanded.size === ids.length
+    && isDeepStrictEqual(navigation.limitations, ["selected_work_unbound"])
+    ? {ids} : null;
 }
 
 export function scopeTurnGoalAcceptance(

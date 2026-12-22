@@ -147,16 +147,14 @@ def _managed_opening(prepared: NativeContextPreparation, instructions: str,
         sources = task["interaction_contract"]["agent_channel"]["work_context"]["sources"]
         content = sources[read["index"]]["content"]
         requirements = content["goal_acceptance_contract"]["outcome_requirements"]
-        count = len(requirements.pop("outcomes"))
-        if "instruction" in read:
+        rows = requirements.pop("outcomes")
+        requirements["read_instruction"] = read["instruction"]
+        if "selector" in read:
+            requirements["read_before_work_command"] = command + read["selector"]
+        else:
             requirements["read_command"] = recovery["command"]
-            requirements["read_instruction"] = read["instruction"]
-            continue
-        requirements["read_before_work_command"] = command + read["selector"]
-        requirements["read_instruction"] = (
-            f"Read all {count} outcomes before work. Follow next_command through EOF. "
-            "If the pinned read fails, stop dependent work and report the missing evidence."
-        )
+            if read["inline"]:
+                requirements["opening_outcomes"] = [rows[i] for i in read["inline"]]
     shown = instructions + "Turn request:\n" + json.dumps(
         opening, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return shown if len(shown.encode()) < len(full.encode()) else full
@@ -234,13 +232,8 @@ def managed_session_model_delivery(
                 "Use only this Turn's readers for offloaded sources and staged review. "
                 f"{ADMITTED_TASK_SCOPE_RULE} Return the required result JSON.\n"
             )
-            required = (prepared.initial_read_plan or {}).get("required_outcomes")
-            for read in required or ():
-                instruction = read.get("instruction") or (
-                    "Before work, recover any missing required outcomes "
-                    f"(--select {read['selector']}). Follow next_command through EOF. Stop dependent work if unavailable."
-                )
-                warm_header = warm_header.rstrip() + f" Use recovery.command. {instruction}\n"
+            for read in (prepared.initial_read_plan or {}).get("required_outcomes", ()):
+                warm_header = warm_header.rstrip() + f" Use recovery.command. {read['instruction']}\n"
             # Compare a delta against the same pinned opening as a cold start.
             # A changed pointer list can dwarf that opening on its own.
             full = _managed_opening(prepared, instructions, packet, full)

@@ -214,8 +214,12 @@ test("a captured Turn reuses Quota's current requirements and keeps history sele
     requirements: [{id: "check", description: "Current criterion " + index, status: "unverified", planning_satisfied: false}],
   }));
   const source = {source: "goal_acceptance", content: {status: "loaded",
-    outcome_context: {coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
-    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0", outcomes}}}};
+    provider_revision: "live", decision_read_from_provider: true, legacy_fallback_used: false,
+    outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "fixture-thin-goal",
+      agent_id: "worker-a", todo_id: "todo_primary_01", provider_revision: "live", outcome_revision: 1,
+      coverage_complete: true, suggested_outcome_ids: ["outcome-0"]},
+    goal_acceptance_contract: {outcome_requirements: {schema_version: "loopx_goal_outcomes_v0",
+      revision: 1, current_lifetime: true, outcomes}}}};
   const project = (other: string, readable = true) => {
     const decision = makeHeavyDecision(other, "scope", [source]);
     const digest = (decision.contract_binding as Record<string, string>).content_hash;

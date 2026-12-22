@@ -19,7 +19,7 @@ import { EFFECTIVE_ACTIONS, EffectiveAction } from "./effective_action.generated
 import { scopedOrdinaryWorkYardstick, scopedReplanMetaGoalMeasurements, scopedReplanYardstickComparison } from "./progressive_context.ts";
 import { resolveSettlementWorkspaceRequirement } from "./settlement_workspace_causality.ts";
 import {
-  capturedHostReader, capturedSuggestedOutcomeIds, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
+  capturedHostReader, capturedOutcomeSelection, projectReplanSuccessorOutcomeUpdate, SCOPED_OUTCOME_THRESHOLD,
 } from "./turn_envelope_scoping.ts";
 import {
   CLI_VISION_AUDIT_REFERENCE, COMPLETE_TURN_DECISION_VERSION, COMPLETE_TURN_HASH_CODEC, canonicalHash, canonicalJsonString,
@@ -448,7 +448,7 @@ function replanReviewOutcomeScope(payload: JsonObject, outcomes: ReadonlyMap<str
   const owner = owners[0]!;
   const content = object(owner.content), contract = object(content.goal_acceptance_contract);
   const requirements = object(contract.outcome_requirements);
-  const scope = capturedSuggestedOutcomeIds(payload, owner, requirements, agentGapReview);
+  const scope = capturedOutcomeSelection(payload, owner, agentGapReview)?.expanded;
   const limitations = object(content.outcome_context).limitations;
   const ownerOutcomes = requirements.outcomes;
   if (!scope?.size || !Array.isArray(limitations) || limitations.length !== 0 ||
