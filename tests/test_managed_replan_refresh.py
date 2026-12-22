@@ -261,7 +261,7 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("auth,contract,first_refusal", [
-    (False, False, None), (True, False, None), (False, True, None),
+    (False, False, None), (True, False, None), (False, True, None), ("resume", False, None),
     (False, True, "auth"), (False, False, "auth"), (False, True, "stale"),
 ])
 def test_automatic_review_refreshes_changed_evidence_once(
@@ -337,10 +337,10 @@ def test_automatic_review_refreshes_changed_evidence_once(
 
     monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
 
-    def refuse_auth():
+    def refuse_auth(code="model_auth_unavailable"):
         with monkeypatch.context() as patch:
             patch.setattr(runtime, "_ensure_adapter_locked", Mock(side_effect=CodexChatAgentError(
-                "Account owner starting", error_code="model_auth_unavailable", gate=None)))
+                "Adapter unavailable", error_code=code, gate=None)))
             with pytest.raises(CodexChatAgentError):
                 continuation.advance_idle_session(service, actor)
 
@@ -415,7 +415,37 @@ def test_automatic_review_refreshes_changed_evidence_once(
     assert next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=end) == (
         expected_attempt.removeprefix("managed."), None)
     assert capture.stat().st_size == before
-    if auth:
+    if auth == "resume":
+        # Losing the adapter twice must not consume another review or reset the delay.
+        rejected = []
+        for ordinal in (1, 2):
+            refuse_auth("resume_failed")
+            refused = store.turn_for_client(sid, expected_attempt)
+            rejected.append(refused)
+            assert refused["started_at"] is None and capture.stat().st_size == before
+            due = int(parse_timestamp(refused["completed_at"]).timestamp() * 1000) + ordinal * 60_000
+            expected_attempt = f"{base}.review.1.quota-retry.{ordinal}"
+
+            def check(at):
+                return next_replan_attempt(service, actor, snapshot, fresh["obligation_id"], now_ms=at)
+
+            assert next_replan_attempt(service, actor, {**snapshot, "replan_action_packet": {}},
+                                       fresh["obligation_id"], now_ms=due) == (None, None)
+            assert check(due - 1) == (None, due)
+            assert check(due) == (expected_attempt.removeprefix("managed."), None)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "recovery_events", lambda *a, **kw: [])
+                assert check(due) == (None, None)
+            monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
+        # A surviving retry with a missing parent is never a new dispatch.
+        path = store._turn_path(sid, rejected[0]["turn_id"])
+        saved = path.read_bytes()
+        path.unlink()
+        try:
+            assert check(due) == (None, None)
+        finally:
+            path.write_bytes(saved)
+    elif auth:
         refuse_auth()
         refused = store.turn_for_client(sid, expected_attempt)
         assert refused["status"] == "failed" and refused["started_at"] is None
