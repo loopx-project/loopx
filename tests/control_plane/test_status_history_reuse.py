@@ -730,3 +730,69 @@ def test_scoped_readiness_rechecks_sources_after_global_gate(tmp_path, monkeypat
     else:
         assert summary["generated_at"] == event["generated_at"]
         assert not summary["json_exists"]
+
+
+def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
+    from loopx.control_plane.runtime import run_index_source as source
+    from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
+
+    registry, root = _write_fixture(tmp_path)
+    goal = REGISTERED_GOAL_ID
+    initialize_canonical_source_fixture(root, goal, state_path=registry.parent.parent / f"{goal}.md")
+    path = root / "goals" / goal / "runs" / "index.jsonl"
+    row = {"generated_at": "2026-09-17T00:00:00Z", "agent_id": "agent-a",
+           "classification": "bounded_probe", "progress_observation": {"evidence_ids": ["first"]}}
+    _write_run_index(root, goal, [row, {**row, "health_check": "updated"}])
+    reads = []
+    load = history_module.load_index_snapshot
+    collect = history_module.collect_history
+    projected = []
+
+    def capture_history(**kwargs):
+        result = collect(**kwargs)
+        projected.append(result["runs"])
+        return result
+
+    def count_reads(index, **kwargs):
+        reads.append(index)
+        return load(index, **kwargs)
+
+    def read():
+        status = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        history = status["run_history"]
+        if not path.exists():
+            assert not hasattr(history, "scoped_index")
+            assert not history["goals"][0]["latest_runs"]
+            return ()
+        return history.scoped_index.entries
+
+    monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
+    monkeypatch.setattr(history_module, "collect_history", capture_history)
+    with source.turn_history_scope():
+        first = read()
+        assert first[0][1]["health_check"] == "updated"
+        first[0][1]["progress_observation"]["evidence_ids"].append("caller")
+        projected[-1][0]["progress_observation"]["evidence_ids"].append("projection")
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["first"]
+        assert reads == [path]
+        # Matching metadata cannot excuse a different digest.
+        revision = source.run_index_source_revision(path)
+        with monkeypatch.context() as same_stat:
+            same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
+        with path.open("ab") as stream:
+            stream.write(b"\xff")
+        with pytest.raises(UnicodeDecodeError):
+            read()
+        path.unlink()
+        assert read() == ()
+        _write_run_index(root, goal, [row])
+        assert len(read()) == 1
+    reads.clear()
+    assert len(read()) == 1
+    assert reads == [path]
