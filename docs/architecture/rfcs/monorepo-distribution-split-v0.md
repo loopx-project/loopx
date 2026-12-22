@@ -1121,12 +1121,48 @@ diaries in this RFC.
    universal and bundled Core wheels at the same version, uv selected the
    bundled wheel even for bare Core on macOS.
 
-   **Release gap.** With local fixture wheels and sdists, pinning a helper
+   **Historical release gap.** With local fixture wheels and sdists, pinning a helper
    only under the Core `runtime` extra let the split checksum check pass
    without the helper. The offline extra install then failed. Adding the
    helper artifacts to that directory failed the unexpected-file check.
    A conditional Meta pin was rejected. An unconditional pin passed but
    installed the helper with every Meta install.
+
+   The artifact verifier also compares requested extras and marker text for
+   same-release pins between each wheel and its static sdist. Optional-to-default,
+   platform-condition and requested-extra drift fail before checksum or archive
+   writes. Package/extra names and pin spelling are normalized; marker text is
+   compared conservatively, without evaluating it on the build host or proving
+   semantic equivalence. Each Meta and companion wheel must also retain its
+   sdist's static `Requires-Python` declaration. Omitting or changing that
+   declaration, duplicate headers, or a dynamic source declaration fail before
+   writes. Ranges are compared as text, not by compatibility with the verifier's
+   interpreter or semantic equivalence.
+
+   The verifier now follows static exact same-release pins transitively,
+   including extras and platform markers, without evaluating them on the build
+   host or changing Meta's mandatory dependencies. Each referenced companion
+   needs a source distribution and at least one wheel; every wheel retains
+   identity, Python support and dependency-selection checks. Cycles are visited
+   once, and conflicting versions are rejected against the complete inventory
+   independent of traversal order. Missing artifacts fail before normalization
+   or checksum writes. Unreferenced artifacts remain rejected.
+   Local synthetic wheels pass the real offline installer: bare Core and Meta
+   omit the helper; the explicit Core extra installs it and its transitive data;
+   removal preserves Core and a pre-existing command. This qualifies artifact
+   inventory and selection, not an actual Node package, platform execution,
+   optional-artifact production in the candidate workflow or public resolution.
+   The candidate workflow now uses the same release verifier for its pip report.
+   Mandatory installs come from the verified Meta wheel, not every wheel in the
+   artifact manifest or untrusted dependency fields in the report. Each installed
+   LoopX distribution must match a verified wheel hash and release version;
+   missing required packages, duplicates, unknown LoopX packages and extra
+   requested roots fail. Unselected optional artifacts may remain absent. The
+   workflow retains `pip check` for dependency resolution; the verifier does not
+   implement an independent marker resolver. A real offline pip report over
+   synthetic packages reproduces the old optional-absence refusal and passes the
+   shared verifier under Python 3.11 without site packages. This does not qualify
+   public packages or produce a future runtime companion.
 
    For option (c), consider a same-release platform companion with a private
    executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
