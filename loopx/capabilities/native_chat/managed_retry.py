@@ -1014,7 +1014,14 @@ def _journal_observation(
             facts["inspection"].update(recovery_decision=proof["recovery_decision"], completed_phases=journal["completed_phases"])
         if isinstance(journal.get("host"), Mapping):
             facts["journal_host"] = journal["host"].get("kind")
-        if watch or review:
+        bound_gap = "status" not in execution and bool(turn["loopx_request"].get("todo_id"))
+        if bound_gap:
+            selected = plan["route"]["selected_todo"]
+            if not isinstance(selected, Mapping):
+                return None
+            facts.update(planned_todo=selected.get("todo_id"), has_usage=journal.get("host_attempt_usage", {}) != {},
+                         settlement_matches="settlement_result" in journal)
+        if watch or review or bound_gap:
             facts.update(
                 host=journal["host"],
                 attempt=journal["host_attempt_count"],

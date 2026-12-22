@@ -15,7 +15,7 @@ from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.runtime.time import timestamp_age_at_least
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
-    ScheduledTurnCheck, ValidatedTurnReceipt, continuation_candidates, scheduled_turn_followups,
+    ScheduledTurnCheck, ValidatedTurnReceipt, continuation_candidates, continuation_decision, scheduled_turn_followups,
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
@@ -585,7 +585,7 @@ def _next_advancement(
         following = attempts[i + 1][0] if i + 1 < len(attempts) else (
             cache.get(operation) if candidate_operation is not None else None
         )
-        result = _completed_native_execution(turn)
+        original = result = _completed_native_execution(turn)
         if result and result.get("ok") is False:
             from .managed_progress import recovered_progress
             result = recovered_progress(store, turn, controller=controller)
@@ -605,6 +605,12 @@ def _next_advancement(
         elif result is None and len(todo_ids) == 1:
             result = progress_after_failed_start(store, actor, next(iter(todo_ids)), slot, first, turn, following)
             substituted = True
+        # Carry an interrupted bound attempt in its own slot. Its journal
+        # and a fresh wake must both qualify before we can offer more work.
+        interrupted = (result is None and original is not None and "status" not in original
+                       and not choices and max_turns is None and controller is not None and len(todo_ids) == 1)
+        if interrupted:
+            result, substituted = original, False
         if result is None:
             # A missing earlier selection in an already advanced sequence
             # is an admission failure, not the wait of an excluded sibling.
@@ -612,9 +618,11 @@ def _next_advancement(
                 record_check(controller, actor["session_id"], "admission_failed", **(drift_facts or {}))
             return None
         receipt = result.get("receipt")
-        lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else None
-        tid = lineage.get("todo_id") if isinstance(lineage, Mapping) else None
-        if not isinstance(lineage, Mapping) or not isinstance(tid, str) or tid not in todo_ids:
+        lineage = receipt.get("lineage") if isinstance(receipt, Mapping) else {}
+        if not isinstance(lineage, Mapping):
+            return None
+        tid = next(iter(todo_ids)) if interrupted else lineage.get("todo_id")
+        if not isinstance(tid, str) or tid not in todo_ids:
             return None
         if substituted:
             recovered.add(tid)
@@ -624,7 +632,7 @@ def _next_advancement(
             if newer is not None:
                 result = newer
                 recovered.add(tid)
-        if prefix:
+        if prefix and not interrupted:
             actual = result.get("receipt")
             if (not isinstance(actual, Mapping) or not isinstance(actual.get("turn_key"), str)
                     or not isinstance(actual.get("settlement_effect_id"), (str, type(None)))
@@ -632,12 +640,15 @@ def _next_advancement(
                     or actual.get("settlement_effect_id") in effects):
                 return None
         repair = not choices and max_turns is None and result.get("result_kind") == "repair_required"
-        if controller is not None and (result.get("status") == "stopped" or repair) and not substituted:
+        if controller is not None and (result.get("status") == "stopped" or repair or interrupted) and not substituted:
             if session is None:
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
                 observation = task_stop_observation(controller, session, owner, turn, result)
+                if interrupted and observation and (observation["turn_key"] in keys
+                        or observation["identity"].get("effect_id") in effects):
+                    return None
                 if i == len(attempts) - 1:
                     proof = observation
                 elif observation:
@@ -651,23 +662,31 @@ def _next_advancement(
     final_turn = attempts[-1][1]
     due = False
 
-    def observe_stop(receipt: ValidatedTurnReceipt) -> None:
+    def observe_stop(receipt: ValidatedTurnReceipt | None = None) -> None:
         # A manual recovery can replace a wait. A resolved repair may
         # close the window through its original journal instead.
         nonlocal due
-        if receipt.status == "stopped" or receipt.result_kind == "repair_required":
+        if receipt is None or receipt.status == "stopped" or receipt.result_kind == "repair_required":
             last = executions[-1]
-            if receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
+            if receipt and receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return
             deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
+                decision = wake_decision
+                if receipt is None and (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
+                    # A portfolio's default suggestion may name a sibling. Check
+                    # this candidate separately before offering it to selection.
+                    candidate = recheck(final_todo)
+                    if not candidate:
+                        return
+                    decision = candidate
                 followup = scheduled_turn_followups(
-                    wake_decision, [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
+                    continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
                 if followup and followup[0].get("resume_todo_id") == final_todo:
                     # A bound repair restores eligibility. It must not jump
                     # ahead of a choice the agent already made.
-                    if renewed is not None and receipt.status == "stopped":
+                    if renewed is not None and receipt and receipt.status == "stopped":
                         renewed.add(final_todo)
                     due = True
                     return
@@ -700,7 +719,8 @@ def _next_advancement(
             "todo_id": final_todo,
         },
         max_turns=max_turns, decision_builder=builders if len(builders) > 1 else builders[final_todo],
-        on_stop=observe_stop, stop_observation=proof, closed_windows=windows, allow_host_execution_preparation=True,
+        on_stop=observe_stop, on_interrupted=observe_stop, stop_observation=proof, closed_windows=windows,
+        allow_host_execution_preparation=True,
     )
     # Manual progress must be followed by a fresh decision for that Todo.
     return candidate_operation if (due and not recovered) or (next_step is not None and recovered <= fresh) else None
@@ -727,7 +747,8 @@ def current_advancement_choice(
     index = managed_history(store, actor["session_id"], original, active=active)
     revision = persisted_revisions(store, controller, actor, original, index=index).get(todo_id)
     return revision is not None and revision == revisions[todo_id] and _resolve_managed_advancement_operation_id(
-        store, actor, row, revision=revision, quota_decision=decision, controller=controller, index=index,
+        store, actor, row, revision=revision, quota_decision=decision, wake_decision=decision,
+        controller=controller, index=index,
     ) is not None
 
 
