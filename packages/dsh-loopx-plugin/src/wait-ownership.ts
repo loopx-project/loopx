@@ -75,6 +75,8 @@ export class BackgroundJobWaitRegistry {
     if (existing) {
       this.removeWorkIndex(existing)
     }
+    // Re-registering a reused jobId starts a fresh lifecycle; drop any prior wakeup latch.
+    this.admittedWakeups.delete(input.jobId)
     const binding: BackgroundJobWaitBinding = {
       sessionId: input.sessionId,
       todoId: input.todoId,
@@ -123,17 +125,35 @@ export class BackgroundJobWaitRegistry {
     return this.replaceSession(sessionId)
   }
 
+  /** Return whether the session currently has any live owned background-job wait. */
+  hasLiveWait(sessionId: string): boolean {
+    for (const binding of this.bindingsByJob.values()) {
+      if (binding.sessionId === sessionId && binding.status === 'running') {
+        return true
+      }
+    }
+    return false
+  }
+
   /** Return live job IDs blocking the exact (sessionId, todoId, receiptId) scope. */
   liveBlockingJobs(sessionId: string, todoId: string | null, receiptId: string | null = null): string[] {
     if (!todoId) return []
-    const exact = this.jobsByWork.get(workKey(sessionId, todoId, receiptId))
     const ids: string[] = []
-    if (exact) {
-      for (const jobId of exact) {
-        const binding = this.bindingsByJob.get(jobId)
-        if (binding && binding.status === 'running') {
-          ids.push(jobId)
+    if (receiptId !== null) {
+      const exact = this.jobsByWork.get(workKey(sessionId, todoId, receiptId))
+      if (exact) {
+        for (const jobId of exact) {
+          const binding = this.bindingsByJob.get(jobId)
+          if (binding && binding.status === 'running') {
+            ids.push(jobId)
+          }
         }
+      }
+      return ids.sort()
+    }
+    for (const binding of this.bindingsByJob.values()) {
+      if (binding.sessionId === sessionId && binding.todoId === todoId && binding.status === 'running') {
+        ids.push(binding.jobId)
       }
     }
     return ids.sort()
@@ -154,26 +174,45 @@ export class BackgroundJobWaitRegistry {
       }
     }
 
-    // Criterion 2: Deduplicate native completion delivery vs Driver wakeup per jobId.
+    // Criterion 2: Validate wakeupJobId ownership and deduplicate completion wakeups.
     if (req.wakeupJobId) {
+      const bound = this.bindingsByJob.get(req.wakeupJobId)
+      if (bound && bound.sessionId === req.sessionId) {
+        if (this.admittedWakeups.has(req.wakeupJobId)) {
+          return {
+            action: 'skip_duplicate_wakeup',
+            shouldRun: false,
+            reason: `wakeup for job ${req.wakeupJobId} was already admitted`,
+            blockingJobIds: this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId),
+          }
+        }
+        this.admittedWakeups.add(req.wakeupJobId)
+        this.settleJob(req.wakeupJobId, 'settled')
+        const remainingBlocking = this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId)
+        if (remainingBlocking.length > 0 && !req.hasIndependentExecutableTodo && !req.hasOwedSettlementOrReplan) {
+          return {
+            action: 'wait_for_owned_job',
+            shouldRun: false,
+            reason: `job ${req.wakeupJobId} completed, but owned sibling job(s) remain live for the same work`,
+            blockingJobIds: remainingBlocking,
+          }
+        }
+        return {
+          action: 'run_now',
+          shouldRun: true,
+          reason: `job ${req.wakeupJobId} completed; admit single continuation wakeup`,
+          blockingJobIds: remainingBlocking,
+        }
+      }
       if (this.admittedWakeups.has(req.wakeupJobId)) {
         return {
           action: 'skip_duplicate_wakeup',
           shouldRun: false,
           reason: `wakeup for job ${req.wakeupJobId} was already admitted`,
-          blockingJobIds: [],
+          blockingJobIds: this.liveBlockingJobs(req.sessionId, req.selectedTodoId, req.receiptId ?? null),
         }
       }
-      this.admittedWakeups.add(req.wakeupJobId)
-      if (this.bindingsByJob.has(req.wakeupJobId)) {
-        this.settleJob(req.wakeupJobId, 'settled')
-      }
-      return {
-        action: 'run_now',
-        shouldRun: true,
-        reason: `job ${req.wakeupJobId} completed; admit single continuation wakeup`,
-        blockingJobIds: [],
-      }
+      // Unregistered or cross-session wakeupJobId must never bypass live owned waits in req.sessionId.
     }
 
     // Criterion 3: Independent executable work and owed settlement/replan never starve.

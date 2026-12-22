@@ -1,5 +1,4 @@
-import assert from 'node:assert/strict'
-import { describe, it } from 'node:test'
+import { describe, expect, it } from 'vitest'
 import { BackgroundJobWaitRegistry } from '../src/wait-ownership.ts'
 
 describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
@@ -16,9 +15,9 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       hasOwedSettlementOrReplan: false,
       source: 'driver',
     })
-    assert.equal(blocked.action, 'wait_for_owned_job')
-    assert.equal(blocked.shouldRun, false)
-    assert.deepEqual(blocked.blockingJobIds, ['job-1'])
+    expect(blocked.action).toBe('wait_for_owned_job')
+    expect(blocked.shouldRun).toBe(false)
+    expect(blocked.blockingJobIds).toEqual(['job-1'])
 
     const unrelated = registry.evaluateContinuationAdmission({
       sessionId: 's1',
@@ -29,8 +28,8 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       hasOwedSettlementOrReplan: false,
       source: 'driver',
     })
-    assert.equal(unrelated.action, 'run_now')
-    assert.equal(unrelated.shouldRun, true)
+    expect(unrelated.action).toBe('run_now')
+    expect(unrelated.shouldRun).toBe(true)
   })
 
   it('keeps independent executable work and owed settlement unblocked', () => {
@@ -46,7 +45,7 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       hasOwedSettlementOrReplan: false,
       source: 'driver',
     })
-    assert.equal(independent.action, 'run_now')
+    expect(independent.action).toBe('run_now')
 
     const settlement = registry.evaluateContinuationAdmission({
       sessionId: 's1',
@@ -57,7 +56,7 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       hasOwedSettlementOrReplan: true,
       source: 'driver',
     })
-    assert.equal(settlement.action, 'run_now')
+    expect(settlement.action).toBe('run_now')
   })
 
   it('deduplicates completion wakeup across native delivery and Driver', () => {
@@ -74,8 +73,9 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       source: 'native_completion',
       wakeupJobId: 'job-1',
     })
-    assert.equal(first.action, 'run_now')
-    assert.equal(first.shouldRun, true)
+    expect(first.action).toBe('run_now')
+    expect(first.shouldRun).toBe(true)
+    expect(first.blockingJobIds).toEqual([])
 
     const duplicate = registry.evaluateContinuationAdmission({
       sessionId: 's1',
@@ -86,11 +86,111 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       source: 'driver',
       wakeupJobId: 'job-1',
     })
-    assert.equal(duplicate.action, 'skip_duplicate_wakeup')
-    assert.equal(duplicate.shouldRun, false)
+    expect(duplicate.action).toBe('skip_duplicate_wakeup')
+    expect(duplicate.shouldRun).toBe(false)
 
     // Unrelated job-2 still blocks todo-lint cleanly.
-    assert.deepEqual(registry.liveBlockingJobs('s1', 'todo-lint'), ['job-2'])
+    expect(registry.liveBlockingJobs('s1', 'todo-lint')).toEqual(['job-2'])
+  })
+
+  it('rejects unknown or cross-session wakeupJobId from bypassing live owned waits', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    registry.register({ sessionId: 's1', todoId: 'todo-build', receiptId: 'r1', jobId: 'job-live' })
+    registry.register({ sessionId: 's2', todoId: 'todo-other', receiptId: 'r2', jobId: 'job-other-session' })
+
+    const unknown = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 'todo-build',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'job-bogus-unregistered',
+    })
+    expect(unknown.action).toBe('wait_for_owned_job')
+    expect(unknown.shouldRun).toBe(false)
+    expect(unknown.blockingJobIds).toEqual(['job-live'])
+
+    const crossSession = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 'todo-build',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'job-other-session',
+    })
+    expect(crossSession.action).toBe('wait_for_owned_job')
+    expect(crossSession.shouldRun).toBe(false)
+    expect(crossSession.blockingJobIds).toEqual(['job-live'])
+    expect(registry.liveBlockingJobs('s2', 'todo-other', 'r2')).toEqual(['job-other-session'])
+  })
+
+  it('keeps waiting with remaining blockingJobIds when one of two concurrent jobs finishes', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    registry.register({ sessionId: 's1', todoId: 'todo-build', receiptId: 'r1', jobId: 'job-a' })
+    registry.register({ sessionId: 's1', todoId: 'todo-build', receiptId: 'r1', jobId: 'job-b' })
+
+    const partial = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 'todo-build',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'job-a',
+    })
+    expect(partial.action).toBe('wait_for_owned_job')
+    expect(partial.shouldRun).toBe(false)
+    expect(partial.blockingJobIds).toEqual(['job-b'])
+
+    const final = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 'todo-build',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'job-b',
+    })
+    expect(final.action).toBe('run_now')
+    expect(final.shouldRun).toBe(true)
+    expect(final.blockingJobIds).toEqual([])
+  })
+
+  it('clears admittedWakeups latch when a completed jobId is re-registered', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    registry.register({ sessionId: 's1', todoId: 't1', jobId: 'j-reuse' })
+
+    const first = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-reuse',
+    })
+    expect(first.action).toBe('run_now')
+
+    // Re-registering the same jobId on a new Todo must accept a fresh completion wakeup.
+    registry.register({ sessionId: 's1', todoId: 't2', jobId: 'j-reuse' })
+    const second = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't2',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-reuse',
+    })
+    expect(second.action).toBe('run_now')
+    expect(second.shouldRun).toBe(true)
+    expect(registry.liveBlockingJobs('s1', 't2')).toEqual([])
   })
 
   it('clears waits on failure, cancellation, session replacement, and teardown', () => {
@@ -99,12 +199,12 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
     registry.register({ sessionId: 's1', todoId: 't2', jobId: 'j2' })
     registry.register({ sessionId: 's2', todoId: 't3', jobId: 'j3' })
 
-    assert.equal(registry.settleJob('j1', 'cancelled')?.status, 'cancelled')
-    assert.deepEqual(registry.liveBlockingJobs('s1', 't1'), [])
-    assert.equal(registry.replaceSession('s1'), 1)
-    assert.deepEqual(registry.liveBlockingJobs('s1', 't2'), [])
-    assert.equal(registry.teardown('s2'), 1)
-    assert.deepEqual(registry.liveBlockingJobs('s2', 't3'), [])
+    expect(registry.settleJob('j1', 'cancelled')?.status).toBe('cancelled')
+    expect(registry.liveBlockingJobs('s1', 't1')).toEqual([])
+    expect(registry.replaceSession('s1')).toBe(1)
+    expect(registry.liveBlockingJobs('s1', 't2')).toEqual([])
+    expect(registry.teardown('s2')).toBe(1)
+    expect(registry.liveBlockingJobs('s2', 't3')).toEqual([])
   })
 
   it('keeps owner Stop authoritative over waits and owed recovery', () => {
@@ -120,7 +220,7 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
       source: 'native_completion',
       wakeupJobId: 'j1',
     })
-    assert.equal(stopped.action, 'stop_owner_pause')
-    assert.equal(stopped.shouldRun, false)
+    expect(stopped.action).toBe('stop_owner_pause')
+    expect(stopped.shouldRun).toBe(false)
   })
 })
