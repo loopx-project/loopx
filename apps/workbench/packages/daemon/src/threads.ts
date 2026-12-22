@@ -3235,7 +3235,8 @@ export class ThreadManager {
     const interrupted: Array<{ threadId: string; turnId: string }> = [];
     for (const thread of [...this.store.listThreads(), ...this.store.listThreads({ archived: true })]) {
       if (thread.status !== 'running') continue;
-      const turnId = this.store.openTurn(thread.id);
+      // A concurrent goal control has its own transcript entry but never owns the running turn.
+      const turnId = this.store.openTurn(thread.id, { skipControls: true });
       if (turnId) {
         this.emitThreadEvent(thread.id, turnId, 'turn.error', {
           message: 'The hub restarted while this turn was running.',
