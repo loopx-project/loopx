@@ -1756,10 +1756,12 @@ export function Composer({
                   <IconChevron size={14} open={queueOpen} />
                 </button>
               )}
-              {(!compactQueue || queueOpen) && queued.map((q) => (
+              {(!compactQueue || queueOpen) && queued.map((q) => {
+                const error = q.recovered ? t('composer.queueRecovered') : q.error && t('composer.queueFailed', q.error);
+                return (
                 <div key={q.id} className="queue-entry">
                 <div className="queue-item">
-                  <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.error ? 'composer.notSent' : 'composer.queue')}</span>
+                  <span className={`queue-badge${q.error ? ' failed' : ''}`}>{t(q.recovered ? 'composer.queueReview' : q.error ? 'composer.notSent' : 'composer.queue')}</span>
                   <span className={`queue-text${q.channel?.parts ? ' parts' : ''}`} title={q.childTaskReport ? childTaskReportSummary(q.childTaskReport) : referencePreview(q.text)}>
                     {q.childTaskReport
                       ? <span className="muted">{childTaskReportSummary(q.childTaskReport)}</span>
@@ -1781,9 +1783,10 @@ export function Composer({
                     <IconClose size={13} />
                   </button>
                 </div>
-                {q.error && <div className="queue-error" role="alert" title={t('composer.queueFailed', q.error)}><span className="queue-error-text">{t('composer.queueFailed', q.error)}</span></div>}
+                {error && <div className="queue-error" role="alert" title={error}><span className="queue-error-text">{error}</span></div>}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
