@@ -132,7 +132,7 @@ def refresh_turn_candidate(
     goal_ref: Mapping[str, object] | None, completion_todo_id: str | None = None,
     completion_turn_key: str | None = None, staged_replan_successor_todo_id: str | None = None,
     dry_run: bool = False, retain_pending_completion: bool = False,
-    expected_writeback_source: str | None = None,
+    expected_writeback_source: str | None = None, ordinary_todo: bool = False,
 ) -> dict[str, object]:
     """Run refresh_state_run safely for preview or writeback settlement."""
     result_kind = str(result.get("result_kind") or "")
@@ -144,6 +144,14 @@ def refresh_turn_candidate(
         ):
             raise ValueError(f"{result_kind} requires one selected todo for typed writeback")
     vision, explore_result = split_vision_fn(result)
+    # Requiring a different next step does not acknowledge a completed
+    # autonomous replan. Map ordinary same-path work like Quota closeout.
+    same_path_progress = (
+        ordinary_todo and result.get("path_delta_mode") == "unchanged"
+        and result.get("delivery_outcome") == "outcome_progress"
+        and vision is None and result.get("replan_successor") is None
+        and bool(result.get("work_evidence"))
+    )
     recovery_turn_id = (settlement_identity.turn_instance_id
                         if retry_failed_turn and not dry_run and completion_turn_key == settlement_identity.turn_instance_id else None)
     refresh_lease = None if completion_todo_id is not None and (recovery_turn_id is None or rebound_lease_active) else task_lease_proof
@@ -154,7 +162,8 @@ def refresh_turn_candidate(
         delivery_batch_scale=str(result["delivery_batch_scale"]), delivery_outcome=str(result["delivery_outcome"]),
         delivery_workspace_path=delivery_workspace_path, todo_id=settlement_identity.todo_id,
         replan_obligation_id=settlement_identity.replan_obligation_id, turn_instance_id=settlement_identity.turn_instance_id,
-        agent_id=agent_id, progress_scope="goal", autonomous_replan_recorded=result_kind == "replan_required",
+        agent_id=agent_id, progress_scope="goal",
+        autonomous_replan_recorded=result_kind == "replan_required" and not same_path_progress,
         progress_observation=_replan_progress_observation(result, obligation_id=settlement_identity.replan_obligation_id),
         agent_vision_packet=vision, explore_result=explore_result,
         vision_unchanged_reason=str(result.get("vision_unchanged_reason") or "") or None,
