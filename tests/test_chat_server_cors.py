@@ -19,6 +19,13 @@ from loopx.control_plane.effect_runtime import (
     EffectRuntimeTransientIOError,
 )
 from loopx.extensions.lark.cli_resolution import LarkCliResolution
+from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="chat-srv-cors-rt-"):
+        yield
 
 
 def _start_server() -> tuple[ChatHTTPServer, threading.Thread]:
@@ -692,12 +699,11 @@ def test_chat_action_context_cannot_persist_or_emit_overflowed_float(
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_chat_preview_preserves_canonical_actor_refusal(tmp_path, monkeypatch, provider):
     from tests.control_plane.canonical_authority_fixture import (
-        initialize_canonical_authority, isolate_sqlite_runtime,
+        initialize_canonical_authority,
     )
     from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     state = tmp_path / "ACTIVE_GOAL_STATE.md"
     state.write_text("# Derived display\n", encoding="utf-8")
@@ -1096,10 +1102,8 @@ def test_owner_confirmed_typed_chat_action_closes_and_supersedes_unclaimed_multi
     from loopx.global_registry import sync_project_registry_to_global
     from tests.control_plane.canonical_authority_fixture import (
         initialize_canonical_authority,
-        isolate_sqlite_runtime,
     )
 
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime = tmp_path / "runtime"
     project = tmp_path / "project"
     state = project / ".loopx" / "goals" / "goal-multi" / "ACTIVE_GOAL_STATE.md"
