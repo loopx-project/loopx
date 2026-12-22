@@ -24,7 +24,10 @@ from benchmark.runtime.bench_ckpt import (
     restore_bench_ckpt,
     verify_bench_ckpt,
 )
-from benchmark.runtime.bench_ckpt_configs import DEFAULT_FAULT_ONLY_STOP_POLICY
+from benchmark.runtime.bench_ckpt_configs import (
+    DEFAULT_FAULT_ONLY_STOP_POLICY,
+    FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
+)
 from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
 
 
@@ -36,6 +39,17 @@ SESSION_RETRIEVAL_MODES = ("off", "t_gated")
 STRIDE_MODES = ("off", "evidence_conditioned_v1")
 ATTRIBUTION_KINDS = ("baseline", "single_factor", "combined")
 EVIDENCE_TIERS = ("deterministic_smoke", "long_horizon_real_subscription")
+EXECUTION_INTERVAL_KINDS = (
+    "active_compute",
+    "quota_wait",
+    "pause",
+    "retry_backoff",
+    "judge_scoring",
+    "control_plane",
+)
+_EXCLUDED_NON_ACTIVE_INTERVAL_KINDS = frozenset(
+    {"quota_wait", "pause", "retry_backoff", "judge_scoring"}
+)
 
 FORBIDDEN_EXTERNAL_API_ENV_VARS = (
     "OPENAI_API_KEY",
@@ -311,6 +325,309 @@ def enforce_local_subscription_only(
     }
 
 
+def _require_non_negative_finite(value: Any, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a non-negative finite number")
+    numeric = float(value)
+    if not math.isfinite(numeric) or numeric < 0.0:
+        raise ValueError(f"{name} must be a non-negative finite number")
+    return numeric
+
+
+def compute_active_compute_accounting(
+    slot_result: dict[str, Any],
+    *,
+    min_active_compute_seconds: int = 0,
+) -> dict[str, Any]:
+    """Compute pure active-compute seconds, strictly excluding wait/pause/retry/judge.
+
+    Accepts either an ordered, non-overlapping ``execution_intervals`` ledger
+    (each item ``{"kind", "start_s", "end_s"}``) or explicit non-negative
+    duration scalars. Never promotes raw wall-clock time to verified active
+    compute when active duration is omitted.
+    """
+    if isinstance(min_active_compute_seconds, bool) or not isinstance(min_active_compute_seconds, int):
+        raise ValueError("min_active_compute_seconds must be a non-negative integer")
+    if min_active_compute_seconds < 0:
+        raise ValueError("min_active_compute_seconds must be a non-negative integer")
+
+    intervals = slot_result.get("execution_intervals")
+    if intervals is not None:
+        if not isinstance(intervals, list):
+            raise ValueError("execution_intervals must be a list of interval objects")
+        totals: dict[str, float] = {kind: 0.0 for kind in EXECUTION_INTERVAL_KINDS}
+        parsed: list[tuple[float, float, str]] = []
+        for idx, item in enumerate(intervals):
+            if not isinstance(item, dict):
+                raise ValueError(f"execution_intervals[{idx}] must be an object")
+            kind = item.get("kind")
+            if kind not in EXECUTION_INTERVAL_KINDS:
+                raise ValueError(
+                    f"execution_intervals[{idx}].kind={kind!r} must be one of {EXECUTION_INTERVAL_KINDS}"
+                )
+            start_s = _require_non_negative_finite(item.get("start_s"), f"execution_intervals[{idx}].start_s")
+            end_s = _require_non_negative_finite(item.get("end_s"), f"execution_intervals[{idx}].end_s")
+            if end_s < start_s:
+                raise ValueError(f"execution_intervals[{idx}] has end_s < start_s")
+            parsed.append((start_s, end_s, str(kind)))
+        parsed.sort(key=lambda row: (row[0], row[1]))
+        prev_end = -1.0
+        for start_s, end_s, kind in parsed:
+            if prev_end >= 0.0 and start_s < prev_end - 1e-9:
+                raise ValueError("execution_intervals must be non-overlapping")
+            prev_end = max(prev_end, end_s)
+            totals[kind] += end_s - start_s
+
+        active_s = round(totals["active_compute"], 6)
+        wait_s = round(totals["quota_wait"], 6)
+        pause_s = round(totals["pause"], 6)
+        retry_s = round(totals["retry_backoff"], 6)
+        judge_s = round(totals["judge_scoring"], 6)
+        ctrl_s = round(totals["control_plane"], 6)
+        excluded_s = round(wait_s + pause_s + retry_s + judge_s, 6)
+        return {
+            "source": "execution_intervals",
+            "active_compute_verified": True,
+            "active_compute_seconds": active_s,
+            "control_plane_seconds": ctrl_s,
+            "excluded_wait_seconds": wait_s,
+            "excluded_pause_seconds": pause_s,
+            "excluded_retry_seconds": retry_s,
+            "excluded_judge_seconds": judge_s,
+            "excluded_non_active_seconds": excluded_s,
+            "total_accounted_seconds": round(active_s + ctrl_s + excluded_s, 6),
+            "min_active_compute_seconds": min_active_compute_seconds,
+            "active_budget_met": active_s >= float(min_active_compute_seconds),
+        }
+
+    raw_active = slot_result.get("active_compute_seconds")
+    wait_s = _require_non_negative_finite(slot_result.get("excluded_wait_seconds", 0.0), "excluded_wait_seconds")
+    pause_s = _require_non_negative_finite(slot_result.get("excluded_pause_seconds", 0.0), "excluded_pause_seconds")
+    retry_s = _require_non_negative_finite(slot_result.get("excluded_retry_seconds", 0.0), "excluded_retry_seconds")
+    judge_s = _require_non_negative_finite(slot_result.get("excluded_judge_seconds", 0.0), "excluded_judge_seconds")
+    ctrl_s = _require_non_negative_finite(slot_result.get("control_plane_seconds", 0.0), "control_plane_seconds")
+    excluded_s = round(wait_s + pause_s + retry_s + judge_s, 6)
+    if raw_active is None:
+        return {
+            "source": "unreported",
+            "active_compute_verified": False,
+            "active_compute_seconds": None,
+            "control_plane_seconds": round(ctrl_s, 6),
+            "excluded_wait_seconds": round(wait_s, 6),
+            "excluded_pause_seconds": round(pause_s, 6),
+            "excluded_retry_seconds": round(retry_s, 6),
+            "excluded_judge_seconds": round(judge_s, 6),
+            "excluded_non_active_seconds": excluded_s,
+            "total_accounted_seconds": None,
+            "min_active_compute_seconds": min_active_compute_seconds,
+            "active_budget_met": min_active_compute_seconds == 0,
+        }
+
+    active_s = round(_require_non_negative_finite(raw_active, "active_compute_seconds"), 6)
+    return {
+        "source": "explicit_scalars",
+        "active_compute_verified": True,
+        "active_compute_seconds": active_s,
+        "control_plane_seconds": round(ctrl_s, 6),
+        "excluded_wait_seconds": round(wait_s, 6),
+        "excluded_pause_seconds": round(pause_s, 6),
+        "excluded_retry_seconds": round(retry_s, 6),
+        "excluded_judge_seconds": round(judge_s, 6),
+        "excluded_non_active_seconds": excluded_s,
+        "total_accounted_seconds": round(active_s + ctrl_s + excluded_s, 6),
+        "min_active_compute_seconds": min_active_compute_seconds,
+        "active_budget_met": active_s >= float(min_active_compute_seconds),
+    }
+
+
+def evaluate_auto_fold_high_watermark(
+    *,
+    context_tokens: int | None,
+    context_window: int | None,
+    high_watermark_ratio: float | None = 0.75,
+    high_watermark_tokens: int | None = None,
+    revert_anchor_committed: bool = False,
+    revert_anchor_trust_level: str | None = None,
+    reverted_before_turn_id: str | None = None,
+    receipt_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Evaluate native codex-app-server Auto Fold high-watermark readiness.
+
+    Mirrors ``loopx/control_plane/turn_driver/semantic_unit_fold_settlement.ts``:
+    fails closed to ``retain_native_keep_raw`` when usage is below watermark or
+    when a committed tool-trust revert anchor/receipt is absent.
+    """
+    tokens_int: int | None = (
+        context_tokens
+        if not isinstance(context_tokens, bool) and isinstance(context_tokens, int) and context_tokens > 0
+        else None
+    )
+    window_int: int | None = (
+        context_window
+        if not isinstance(context_window, bool) and isinstance(context_window, int) and context_window > 0
+        else None
+    )
+    if high_watermark_ratio is not None and (
+        isinstance(high_watermark_ratio, bool)
+        or not isinstance(high_watermark_ratio, (int, float))
+        or not (0.0 < float(high_watermark_ratio) <= 1.0)
+    ):
+        raise ValueError("high_watermark_ratio must be in (0, 1] or None")
+    if high_watermark_tokens is not None and (
+        isinstance(high_watermark_tokens, bool)
+        or not isinstance(high_watermark_tokens, int)
+        or high_watermark_tokens <= 0
+    ):
+        raise ValueError("high_watermark_tokens must be a positive integer or None")
+
+    usage_ratio = (
+        round(tokens_int / window_int, 6)
+        if tokens_int is not None and window_int is not None
+        else None
+    )
+    threshold_tokens: int | None = None
+    if high_watermark_ratio is not None and window_int is not None:
+        threshold_tokens = math.ceil(window_int * float(high_watermark_ratio))
+    if high_watermark_tokens is not None:
+        threshold_tokens = (
+            max(threshold_tokens, high_watermark_tokens)
+            if threshold_tokens is not None
+            else high_watermark_tokens
+        )
+
+    below_tokens = (
+        high_watermark_tokens is not None
+        and (tokens_int is None or tokens_int < high_watermark_tokens)
+    )
+    below_ratio = (
+        high_watermark_ratio is not None
+        and (
+            tokens_int is None
+            or window_int is None
+            or (tokens_int / window_int) < float(high_watermark_ratio)
+        )
+    )
+    watermark_crossed = not (below_tokens or below_ratio)
+
+    anchor_valid = (
+        revert_anchor_committed is True
+        and revert_anchor_trust_level == "tool"
+        and reverted_before_turn_id is None
+    )
+    receipt_clean = (
+        receipt_sha256.strip()
+        if isinstance(receipt_sha256, str) and receipt_sha256.strip()
+        else None
+    )
+
+    if not anchor_valid:
+        decision = "retain_native_keep_raw"
+        fallback_reason: str | None = "missing_revert_anchor"
+        activated = False
+    elif not watermark_crossed:
+        decision = "retain_native_keep_raw"
+        fallback_reason = "context_below_high_watermark"
+        activated = False
+    elif receipt_clean is None:
+        decision = "retain_native_keep_raw"
+        fallback_reason = "missing_fold_receipt"
+        activated = False
+    else:
+        decision = "committed"
+        fallback_reason = None
+        activated = True
+
+    return {
+        "decision": decision,
+        "activated": activated,
+        "watermark_crossed": watermark_crossed,
+        "fallback_reason": fallback_reason,
+        "context_tokens": tokens_int,
+        "context_window": window_int,
+        "usage_ratio": usage_ratio,
+        "high_watermark_ratio": float(high_watermark_ratio) if high_watermark_ratio is not None else None,
+        "threshold_tokens": threshold_tokens,
+        "receipt_sha256": receipt_clean,
+    }
+
+
+def select_highest_headroom_subscription(
+    snapshot: dict[str, Any],
+    *,
+    now: float | None = None,
+    max_age_seconds: float = 120.0,
+    allowed_slots: tuple[str, ...] = ("a", "b", "c", "d"),
+) -> dict[str, Any]:
+    """Select the authorized local Pro subscription with highest verified remaining %.
+
+    Fails closed when desktop state was mutated, snapshots are stale, or no
+    authorized Pro slot reports a finite usage percentage below 100%.
+    """
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("accounts"), list):
+        raise ValueError("snapshot must be an object containing an accounts list")
+    if snapshot.get("desktop_unchanged") is False:
+        raise ValueError("subscription_selection_violation: desktop state must remain unchanged")
+    if isinstance(max_age_seconds, bool) or not isinstance(max_age_seconds, (int, float)) or max_age_seconds <= 0:
+        raise ValueError("max_age_seconds must be positive")
+    check_now = time.time() if now is None else float(now)
+
+    candidates: list[tuple[float, str]] = []
+    observed_remaining: dict[str, float | None] = {}
+    observed_statuses: dict[str, str] = {}
+    for acct in snapshot["accounts"]:
+        if not isinstance(acct, dict):
+            continue
+        slot = acct.get("slot")
+        if not isinstance(slot, str) or slot not in allowed_slots:
+            continue
+        availability = str(acct.get("availability") or "unknown")
+        plan_type = acct.get("plan_type")
+        observed_statuses[slot] = f"{availability}:{plan_type}"
+        observed_remaining[slot] = None
+        if availability != "available" or plan_type != "pro":
+            continue
+        obs_at = acct.get("observed_at")
+        if isinstance(obs_at, bool) or not isinstance(obs_at, (int, float)) or not math.isfinite(float(obs_at)):
+            continue
+        age = check_now - float(obs_at)
+        if not (0.0 <= age <= float(max_age_seconds)):
+            observed_statuses[slot] = "stale"
+            continue
+        used_values = [
+            float(acct[key])
+            for key in ("primary_used", "secondary_used")
+            if acct.get(key) is not None
+            and not isinstance(acct.get(key), bool)
+            and isinstance(acct.get(key), (int, float))
+            and math.isfinite(float(acct[key]))
+        ]
+        if not used_values or not all(0.0 <= val < 100.0 for val in used_values):
+            continue
+        remaining = round(100.0 - max(used_values), 4)
+        observed_remaining[slot] = remaining
+        candidates.append((remaining, slot))
+
+    if not candidates:
+        raise ValueError(
+            f"no_verified_pro_subscription_available: observed={observed_statuses}"
+        )
+
+    # Prefer highest remaining percentage; break ties deterministically by slot name.
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    best_remaining, best_slot = candidates[0]
+    return {
+        "slot": best_slot,
+        "remaining_percent": best_remaining,
+        "remaining_tokens": None,
+        "billing_usd": "unknown",
+        "comparison_basis": "highest_verified_min_remaining_percent",
+        "observed_at": snapshot.get("observed_at"),
+        "refresh_before_launch": True,
+        "desktop_unchanged": snapshot.get("desktop_unchanged", True),
+        "candidate_remaining_percents": observed_remaining,
+    }
+
+
 def build_abba_schedule(
     *,
     checkpoint_sha256: str,
@@ -413,20 +730,29 @@ def deterministic_smoke_arm_driver(
     )
 
     candidate_file = workspace / "candidate_state.json"
-    current_state = (
+    current_state: dict[str, Any] = (
         json.loads(candidate_file.read_text(encoding="utf-8"))
         if candidate_file.is_file()
         else {"bonus": 0.0, "attempts": []}
     )
     trajectory: list[dict[str, Any]] = []
     attempted_fingerprints: list[str] = []
+    execution_intervals: list[dict[str, Any]] = []
+    clock_cursor = 0.0
     control_seconds = 0.0
+    judge_seconds = 0.0
+    active_seconds = 0.0
     total_wall_seconds = 0.0
     peak_context = 42000
     cold_prefill = 0
     cached_in = 0
     uncached_in = 0
     out_tokens = 0
+    total_tool_calls = 0
+    control_plane_tool_calls = 0
+    total_context_tokens = 0
+    control_plane_context_tokens = 0
+    triggered_count = 0
 
     for turn_idx in range(1, turns + 1):
         t0 = time.monotonic()
@@ -451,24 +777,57 @@ def deterministic_smoke_arm_driver(
             fp = f"cand-{slot['arm_id']}-slot{slot['slot_index']}-t{turn_idx}"
             delta_bonus = 2.0 + (1.0 if has_meta else 0.0) + (0.5 if has_retrieval_or_memory else 0.0)
         attempted_fingerprints.append(fp)
-        control_seconds += time.monotonic() - ctrl_t0
+        ctrl_dt = max(time.monotonic() - ctrl_t0, 0.0005)
+        control_seconds += ctrl_dt
+        execution_intervals.append({
+            "kind": "control_plane",
+            "start_s": round(clock_cursor, 6),
+            "end_s": round(clock_cursor + ctrl_dt, 6),
+        })
+        clock_cursor += ctrl_dt
 
+        active_t0 = time.monotonic()
         current_state["bonus"] = round(float(current_state.get("bonus", 0.0)) + delta_bonus, 4)
         current_state.setdefault("attempts", []).append(fp)
         candidate_file.write_text(json.dumps(current_state, indent=2) + "\n", encoding="utf-8")
+        active_dt = max(time.monotonic() - active_t0, 0.04)
+        active_seconds += active_dt
+        execution_intervals.append({
+            "kind": "active_compute",
+            "start_s": round(clock_cursor, 6),
+            "end_s": round(clock_cursor + active_dt, 6),
+        })
+        clock_cursor += active_dt
 
+        judge_t0 = time.monotonic()
         scored = _run_independent_scorer(scorer_argv, workspace=workspace, external_state=external_state)
-        turn_wall = max(time.monotonic() - t0, 0.05)
+        judge_dt = max(time.monotonic() - judge_t0, 0.005)
+        judge_seconds += judge_dt
+        execution_intervals.append({
+            "kind": "judge_scoring",
+            "start_s": round(clock_cursor, 6),
+            "end_s": round(clock_cursor + judge_dt, 6),
+        })
+        clock_cursor += judge_dt
+
+        turn_wall = max(time.monotonic() - t0, ctrl_dt + active_dt + judge_dt)
         total_wall_seconds += turn_wall
 
         ctx = 42000 + turn_idx * (6000 if not has_fold else 2500)
         if has_fold and turn_idx == 2:
             cold_prefill += 12000
             ctx = 28000
+            triggered_count += 1
+        elif (has_retrieval_or_memory or has_meta) and turn_idx == 1:
+            triggered_count += 1
         peak_context = max(peak_context, ctx)
         cached_in += int(ctx * (0.82 if not (has_fold and turn_idx == 2) else 0.35))
         uncached_in += int(ctx * (0.18 if not (has_fold and turn_idx == 2) else 0.65))
         out_tokens += 1800
+        total_tool_calls += 25
+        control_plane_tool_calls += 1 if (has_fold or has_retrieval_or_memory or has_meta) else 0
+        total_context_tokens += ctx
+        control_plane_context_tokens += 600 if (has_fold or has_retrieval_or_memory or has_meta) else 0
 
         trajectory.append({
             "turn": turn_idx,
@@ -479,6 +838,7 @@ def deterministic_smoke_arm_driver(
             "context_tokens": ctx,
         })
 
+    is_baseline = slot.get("attribution_kind") == "baseline"
     return {
         "status": "completed",
         "stop_reason": "completed_budget",
@@ -488,7 +848,20 @@ def deterministic_smoke_arm_driver(
         "final_score": trajectory[-1]["score"] if trajectory else base_score,
         "peak_score": max((t["score"] for t in trajectory), default=base_score),
         "control_plane_seconds": round(control_seconds, 6),
+        "active_compute_seconds": round(active_seconds, 6),
+        "excluded_judge_seconds": round(judge_seconds, 6),
+        "execution_intervals": execution_intervals,
         "total_wall_seconds": round(total_wall_seconds, 6),
+        "total_tool_calls": total_tool_calls,
+        "control_plane_tool_calls": control_plane_tool_calls,
+        "total_context_tokens": total_context_tokens,
+        "control_plane_context_tokens": control_plane_context_tokens,
+        "mechanism_activation": {
+            "activated": None if is_baseline else (triggered_count > 0),
+            "triggered_count": triggered_count,
+            "fallback_reasons": [],
+            "receipts": [f"smoke:{slot['arm_id']}:t{triggered_count}"] if triggered_count else [],
+        },
         "peak_context_tokens": peak_context,
         "cold_prefill_tokens": cold_prefill,
         "cached_input_tokens": cached_in,
@@ -557,6 +930,50 @@ def _validate_driver_evidence_tier(*, evidence_tier: str, driver_kind: str, driv
         )
 
 
+def _compute_overhead_dimension(numerator: float | None, denominator: float | None) -> dict[str, Any]:
+    if numerator is None or denominator is None or denominator <= 0:
+        return {
+            "numerator": numerator,
+            "denominator": denominator,
+            "ratio": None,
+            "under_5pct": None,
+        }
+    ratio = round(numerator / denominator, 6)
+    return {
+        "numerator": round(numerator, 6) if isinstance(numerator, float) else numerator,
+        "denominator": round(denominator, 6) if isinstance(denominator, float) else denominator,
+        "ratio": ratio,
+        "under_5pct": ratio < 0.05,
+    }
+
+
+def _normalize_mechanism_activation(slot_result: dict[str, Any]) -> dict[str, Any]:
+    raw = slot_result.get("mechanism_activation")
+    if not isinstance(raw, dict):
+        return {
+            "activated": None,
+            "triggered_count": 0,
+            "watermark_crossed": None,
+            "fallback_reasons": [],
+            "receipts": [],
+        }
+    activated = raw.get("activated") if type(raw.get("activated")) is bool else None
+    triggered = raw.get("triggered_count", 0)
+    triggered_count = triggered if type(triggered) is int and triggered >= 0 else 0
+    watermark_crossed = raw.get("watermark_crossed") if type(raw.get("watermark_crossed")) is bool else None
+    fallback_reasons = [
+        str(x) for x in (raw.get("fallback_reasons") or []) if isinstance(x, str) and x
+    ]
+    receipts = [str(x) for x in (raw.get("receipts") or []) if isinstance(x, str) and x]
+    return {
+        "activated": activated,
+        "triggered_count": triggered_count,
+        "watermark_crossed": watermark_crossed,
+        "fallback_reasons": fallback_reasons,
+        "receipts": receipts,
+    }
+
+
 def summarize_ablation_results(
     *,
     plan: dict[str, Any],
@@ -566,10 +983,22 @@ def summarize_ablation_results(
     driver_kind: str | None = None,
     driver_name: str | None = None,
     cache_read_discount: float = 0.1,
+    min_active_compute_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-arm and ABBA-paired post-checkpoint metrics and overhead checks."""
     if evidence_tier not in EVIDENCE_TIERS:
         raise ValueError(f"evidence_tier must be one of {EVIDENCE_TIERS}")
+    effective_min_active = (
+        (
+            FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS
+            if evidence_tier == "long_horizon_real_subscription"
+            else 0
+        )
+        if min_active_compute_seconds is None
+        else min_active_compute_seconds
+    )
+    if isinstance(effective_min_active, bool) or not isinstance(effective_min_active, int) or effective_min_active < 0:
+        raise ValueError("min_active_compute_seconds must be a non-negative integer")
     slot_driver_kinds = {
         str(r["driver_kind"]) for r in slot_results if isinstance(r.get("driver_kind"), str) and r["driver_kind"]
     }
@@ -601,8 +1030,19 @@ def summarize_ablation_results(
     base_score = float(checkpoint_info["score"])
     dead_ends = set(checkpoint_info.get("dead_end_fingerprints", []))
 
-    by_arm: dict[str, list[dict[str, Any]]] = {}
+    enriched_slots: list[dict[str, Any]] = []
     for entry in slot_results:
+        acct = compute_active_compute_accounting(
+            entry, min_active_compute_seconds=effective_min_active
+        )
+        mech = _normalize_mechanism_activation(entry)
+        enriched = dict(entry)
+        enriched["active_compute_accounting"] = acct
+        enriched["mechanism_activation"] = mech
+        enriched_slots.append(enriched)
+
+    by_arm: dict[str, list[dict[str, Any]]] = {}
+    for entry in enriched_slots:
         by_arm.setdefault(entry["arm_id"], []).append(entry)
 
     arm_summaries: dict[str, dict[str, Any]] = {}
@@ -615,9 +1055,83 @@ def summarize_ablation_results(
             sum(1 for fp in r.get("attempted_fingerprints", []) if fp in dead_ends)
             for r in rows
         )
-        ctrl_sec = sum(float(r.get("control_plane_seconds", 0.0)) for r in rows)
+        ctrl_sec = sum(float(r["active_compute_accounting"]["control_plane_seconds"]) for r in rows)
         wall_sec = sum(float(r.get("total_wall_seconds", 0.0)) for r in rows)
+        active_values = [
+            r["active_compute_accounting"]["active_compute_seconds"]
+            for r in rows
+            if r["active_compute_accounting"]["active_compute_verified"]
+            and r["active_compute_accounting"]["active_compute_seconds"] is not None
+        ]
+        all_active_verified = len(active_values) == len(rows) and len(rows) > 0
+        active_total = round(sum(active_values), 6) if all_active_verified else None
+        min_slot_active = round(min(active_values), 6) if all_active_verified else None
+        excluded_non_active_total = round(
+            sum(float(r["active_compute_accounting"]["excluded_non_active_seconds"]) for r in rows),
+            6,
+        )
+        formal_active_budget_met = (
+            evidence_tier == "long_horizon_real_subscription"
+            and all_active_verified
+            and all(bool(r["active_compute_accounting"]["active_budget_met"]) for r in rows)
+        )
         overhead_ratio = (ctrl_sec / wall_sec) if wall_sec > 0 else 0.0
+
+        wall_dim_denom = active_total if (active_total is not None and active_total > 0) else (wall_sec if wall_sec > 0 else None)
+        wall_dim = _compute_overhead_dimension(ctrl_sec if wall_dim_denom is not None else None, wall_dim_denom)
+
+        has_tool_telemetry = all(
+            not isinstance(r.get("total_tool_calls"), bool)
+            and isinstance(r.get("total_tool_calls"), int)
+            and r.get("total_tool_calls", 0) >= 0
+            and not isinstance(r.get("control_plane_tool_calls"), bool)
+            and isinstance(r.get("control_plane_tool_calls"), int)
+            and r.get("control_plane_tool_calls", 0) >= 0
+            for r in rows
+        ) and len(rows) > 0
+        tool_num = sum(int(r["control_plane_tool_calls"]) for r in rows) if has_tool_telemetry else None
+        tool_den = sum(int(r["total_tool_calls"]) for r in rows) if has_tool_telemetry else None
+        tool_dim = _compute_overhead_dimension(tool_num, tool_den)
+
+        has_ctx_telemetry = all(
+            not isinstance(r.get("total_context_tokens"), bool)
+            and isinstance(r.get("total_context_tokens"), int)
+            and r.get("total_context_tokens", 0) >= 0
+            and not isinstance(r.get("control_plane_context_tokens"), bool)
+            and isinstance(r.get("control_plane_context_tokens"), int)
+            and r.get("control_plane_context_tokens", 0) >= 0
+            for r in rows
+        ) and len(rows) > 0
+        ctx_num = sum(int(r["control_plane_context_tokens"]) for r in rows) if has_ctx_telemetry else None
+        ctx_den = sum(int(r["total_context_tokens"]) for r in rows) if has_ctx_telemetry else None
+        ctx_dim = _compute_overhead_dimension(ctx_num, ctx_den)
+
+        dims = {
+            "wall_seconds": wall_dim,
+            "tool_calls": tool_dim,
+            "context_tokens": ctx_dim,
+        }
+        measured_dims = [name for name, d in dims.items() if d["ratio"] is not None]
+        unknown_dims = [name for name, d in dims.items() if d["ratio"] is None]
+        control_plane_3d_overhead = {
+            **dims,
+            "measured_dimensions": measured_dims,
+            "unknown_dimensions": unknown_dims,
+            "all_measured_under_5pct": (
+                all(bool(dims[name]["under_5pct"]) for name in measured_dims)
+                if measured_dims
+                else None
+            ),
+            "all_three_verified_under_5pct": (
+                len(unknown_dims) == 0
+                and all(bool(dims[name]["under_5pct"]) for name in dims)
+            ),
+        }
+
+        activated_slots = sum(1 for r in rows if r["mechanism_activation"]["activated"] is True)
+        unactivated_slots = sum(1 for r in rows if r["mechanism_activation"]["activated"] is False)
+        unknown_mech_slots = sum(1 for r in rows if r["mechanism_activation"]["activated"] is None)
+
         cached_in = sum(int(r.get("cached_input_tokens", 0)) for r in rows)
         uncached_in = sum(int(r.get("uncached_input_tokens", 0)) for r in rows)
         out_tok = sum(int(r.get("output_tokens", 0)) for r in rows)
@@ -644,8 +1158,17 @@ def summarize_ablation_results(
             "dead_end_repeat_rate": round(repeated_attempts / total_attempts, 6) if total_attempts else 0.0,
             "control_plane_seconds": round(ctrl_sec, 6),
             "total_wall_seconds": round(wall_sec, 6),
+            "active_compute_seconds_total": active_total,
+            "min_slot_active_compute_seconds": min_slot_active,
+            "excluded_non_active_seconds_total": excluded_non_active_total,
+            "min_active_compute_seconds_required": effective_min_active,
+            "formal_active_budget_met": formal_active_budget_met,
             "control_plane_overhead_ratio": round(overhead_ratio, 6),
             "control_plane_under_5pct": overhead_ratio < 0.05,
+            "control_plane_3d_overhead": control_plane_3d_overhead,
+            "mechanism_activated_slots": activated_slots,
+            "mechanism_unactivated_slots": unactivated_slots,
+            "mechanism_unknown_slots": unknown_mech_slots,
             "peak_context_tokens": max((int(r.get("peak_context_tokens", 0)) for r in rows), default=0),
             "cold_prefill_tokens": cold_prefill,
             "cached_input_tokens": cached_in,
@@ -659,7 +1182,7 @@ def summarize_ablation_results(
 
     # ABBA paired comparisons per pair_id (mean(B1, B2) - mean(A1, A2))
     pairs_by_id: dict[str, list[dict[str, Any]]] = {}
-    for entry in slot_results:
+    for entry in enriched_slots:
         pairs_by_id.setdefault(entry["pair_id"], []).append(entry)
 
     abba_pairs: list[dict[str, Any]] = []
@@ -681,6 +1204,28 @@ def summarize_ablation_results(
             (sum(1 for fp in r.get("attempted_fingerprints", []) if fp in dead_ends) / max(1, len(r.get("attempted_fingerprints", []))))
             for r in b_rows
         )
+        pair_active_met = (
+            evidence_tier == "long_horizon_real_subscription"
+            and len(rows) == 4
+            and all(
+                r["active_compute_accounting"]["active_compute_verified"]
+                and r["active_compute_accounting"]["active_budget_met"]
+                for r in rows
+            )
+        )
+        b_states = [r["mechanism_activation"]["activated"] for r in b_rows]
+        if all(s is True for s in b_states):
+            treatment_activated: bool | None = True
+        elif any(s is False for s in b_states):
+            treatment_activated = False
+        else:
+            treatment_activated = None
+
+        formal_eligible = (
+            evidence_tier == "long_horizon_real_subscription"
+            and pair_active_met
+            and treatment_activated is True
+        )
         pair_record = {
             "pair_id": pair_id,
             "treatment_arm_id": treatment_id,
@@ -691,6 +1236,9 @@ def summarize_ablation_results(
             "baseline_dead_end_repeat_rate": round(a_repeat, 6),
             "treatment_dead_end_repeat_rate": round(b_repeat, 6),
             "dead_end_repeat_rate_reduction": round(a_repeat - b_repeat, 6),
+            "formal_active_budget_met": pair_active_met,
+            "treatment_mechanism_activated": treatment_activated,
+            "formal_eligible": formal_eligible,
         }
         abba_pairs.append(pair_record)
         if paired_gain <= 0:
@@ -700,8 +1248,26 @@ def summarize_ablation_results(
                 "abba_paired_net_gain": paired_gain,
                 "note": "non_positive_post_ckpt_gain_retained",
             })
+        if evidence_tier == "long_horizon_real_subscription" and not pair_active_met:
+            counterexamples.append({
+                "pair_id": pair_id,
+                "treatment_arm_id": treatment_id,
+                "min_active_compute_seconds_required": effective_min_active,
+                "note": "short_active_compute_diagnostic_only",
+            })
+        if treatment_activated is False:
+            counterexamples.append({
+                "pair_id": pair_id,
+                "treatment_arm_id": treatment_id,
+                "note": "treatment_mechanism_unactivated",
+            })
 
     all_under_5pct = all(item["control_plane_under_5pct"] for item in arm_summaries.values())
+    all_3d_verified = all(
+        item["control_plane_3d_overhead"]["all_three_verified_under_5pct"]
+        for item in arm_summaries.values()
+    )
+    all_formal_eligible = bool(abba_pairs) and all(p["formal_eligible"] for p in abba_pairs)
     return {
         "schema_version": CKPT_ABLATION_SUMMARY_SCHEMA,
         "evidence_tier": evidence_tier,
@@ -712,11 +1278,14 @@ def summarize_ablation_results(
         "task_id": checkpoint_info["task_id"],
         "stage": checkpoint_info["stage"],
         "checkpoint_score": base_score,
+        "min_active_compute_seconds_required": effective_min_active,
         "all_arms_control_plane_under_5pct": all_under_5pct,
+        "all_arms_control_plane_3d_verified_under_5pct": all_3d_verified,
+        "all_pairs_formal_eligible": all_formal_eligible,
         "arms": arm_summaries,
         "abba_pairs": abba_pairs,
         "counterexamples": counterexamples,
-        "slots": slot_results,
+        "slots": enriched_slots,
     }
 
 
@@ -728,16 +1297,28 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         f"- **Driver**: `{summary.get('driver_name', 'unknown')}` (`{summary.get('driver_kind', 'unknown')}`)",
         f"- **Checkpoint SHA-256**: `{summary['checkpoint_sha256']}`",
         f"- **Checkpoint Score**: `{summary['checkpoint_score']}`",
-        f"- **All Arms Control-Plane < 5%**: `{summary['all_arms_control_plane_under_5pct']}`",
+        f"- **Min Active Compute / Slot**: `{summary.get('min_active_compute_seconds_required', 0)}s`",
+        f"- **All Pairs Formal Eligible**: `{summary.get('all_pairs_formal_eligible', False)}`",
+        f"- **All Arms Control-Plane < 5% (wall / 3D)**: `{summary['all_arms_control_plane_under_5pct']}` / `{summary.get('all_arms_control_plane_3d_verified_under_5pct', False)}`",
         "",
-        "| Arm | Attribution | Peak Delta | Dead-End Repeat | Ctrl Overhead | <5% | Peak Ctx | Cold Prefill | Cache-Aware In | Billing USD |",
-        "|---|---|---:|---:|---:|:---:|---:|---:|---:|---|",
+        "| Arm | Attribution | Peak Delta | Dead-End Repeat | Active s | Ctrl Overhead | 3D <5% | Mech Active | Peak Ctx | Cold Prefill | Cache-Aware In | Billing USD |",
+        "|---|---|---:|---:|---:|---:|:---:|---|---:|---:|---:|---|",
     ]
     for arm in summary["arms"].values():
+        active_disp = (
+            f"{arm['active_compute_seconds_total']:.1f}"
+            if arm.get("active_compute_seconds_total") is not None
+            else "unknown"
+        )
+        d3 = arm.get("control_plane_3d_overhead") or {}
+        d3_disp = "PASS" if d3.get("all_three_verified_under_5pct") else (
+            "PARTIAL" if d3.get("all_measured_under_5pct") else "FAIL"
+        )
+        mech_disp = f"{arm.get('mechanism_activated_slots', 0)}/{arm['slot_count']}"
         lines.append(
             f"| `{arm['arm_id']}` | `{arm['attribution_kind']}` | {arm['mean_peak_post_ckpt_delta']:+.4f} | "
-            f"{arm['dead_end_repeat_rate']:.1%} | {arm['control_plane_overhead_ratio']:.2%} | "
-            f"{'PASS' if arm['control_plane_under_5pct'] else 'FAIL'} | {arm['peak_context_tokens']} | "
+            f"{arm['dead_end_repeat_rate']:.1%} | {active_disp} | {arm['control_plane_overhead_ratio']:.2%} | "
+            f"{d3_disp} | {mech_disp} | {arm['peak_context_tokens']} | "
             f"{arm['cold_prefill_tokens']} | {arm['cache_aware_effective_input_tokens']} | `{arm['billing_usd']}` |"
         )
     lines.extend(["", "## ABBA Paired Deltas vs Baseline", ""])
@@ -745,7 +1326,9 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         lines.append(
             f"- `{pair['pair_id']}` (`{pair['attribution_kind']}`): "
             f"net_gain=`{pair['abba_paired_net_gain']:+.4f}`, "
-            f"dead_end_repeat_reduction=`{pair['dead_end_repeat_rate_reduction']:+.1%}`"
+            f"dead_end_repeat_reduction=`{pair['dead_end_repeat_rate_reduction']:+.1%}`, "
+            f"formal_eligible=`{pair.get('formal_eligible', False)}`, "
+            f"mechanism_activated=`{pair.get('treatment_mechanism_activated')}`"
         )
     return "\n".join(lines) + "\n"
 
@@ -762,6 +1345,7 @@ def run_ckpt_ablation(
     env: dict[str, str] | None = None,
     arm_driver: Callable[[dict[str, Any], dict[str, Any], dict[str, Any]], dict[str, Any]] | None = None,
     evidence_tier: str = "deterministic_smoke",
+    min_active_compute_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
     driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
@@ -821,6 +1405,7 @@ def run_ckpt_ablation(
         evidence_tier=evidence_tier,
         driver_kind=driver_kind,
         driver_name=driver_name,
+        min_active_compute_seconds=min_active_compute_seconds,
     )
     summary["compute_boundary_check"] = compute_check
     (output_dir / "ablation-summary.json").write_text(

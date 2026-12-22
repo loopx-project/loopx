@@ -21,6 +21,20 @@
     "process_hang_seconds": null,
     "stale_blocker_coma_turns": 5
   },
+  "formal_abba_active_compute_policy": {
+    "billing_usd_policy": "unknown_for_fixed_subscription",
+    "excluded_non_active_intervals": [
+      "quota_wait",
+      "pause",
+      "retry_backoff",
+      "judge_scoring"
+    ],
+    "min_active_seconds_per_abba_block": 115200,
+    "min_active_seconds_per_slot": 28800,
+    "remaining_tokens_policy": "unknown_unless_provider_reported",
+    "short_run_disposition": "diagnostic_only_zero_formal_credit",
+    "subscription_selection_rule": "highest_verified_min_remaining_percent_among_authorized_pro_slots"
+  },
   "one_click_capture_requests": {
     "ffmpeg_deterministic_opt": {
       "components": [

@@ -21,6 +21,8 @@ from benchmark.runtime.bench_ckpt import (
     verify_bench_ckpt,
 )
 from benchmark.runtime.bench_ckpt_configs import (
+    FORMAL_ABBA_BLOCK_MIN_ACTIVE_SECONDS,
+    FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
     build_long_horizon_study_manifest,
     build_one_click_capture_request,
     load_study_manifest,
@@ -31,9 +33,12 @@ from benchmark.runtime.ckpt_ablation import (
     ArmSwitchContract,
     FaultStopPolicy,
     build_abba_schedule,
+    compute_active_compute_accounting,
     deterministic_smoke_arm_driver,
     enforce_local_subscription_only,
+    evaluate_auto_fold_high_watermark,
     run_ckpt_ablation,
+    select_highest_headroom_subscription,
     summarize_ablation_results,
 )
 from benchmark.tests.qualify_checkpoint_joint import qualify_local_bundle
@@ -734,3 +739,239 @@ def test_embedded_worker_journals_and_dual_replay(tmp_path: Path, monkeypatch: p
     monkeypatch.setattr(bench_ckpt, "assert_not_historical_effect_replay", drop_last_attached)
     with pytest.raises(RuntimeError, match="replay was not rejected"):
         qualify_local_bundle(checkpoint, sealed["checkpoint_sha256"], tmp_path / "qualify")
+
+
+def test_active_compute_accounting_excludes_wait_pause_retry_and_judge() -> None:
+    """Wall time inflated by quota wait, retry backoff, and judge scoring cannot meet the 8h active floor."""
+    slot_short = {
+        "total_wall_seconds": 33000.0,
+        "execution_intervals": [
+            {"kind": "control_plane", "start_s": 0.0, "end_s": 20.0},
+            {"kind": "active_compute", "start_s": 20.0, "end_s": 7220.0},
+            {"kind": "quota_wait", "start_s": 7220.0, "end_s": 31220.0},
+            {"kind": "retry_backoff", "start_s": 31220.0, "end_s": 31520.0},
+            {"kind": "pause", "start_s": 31520.0, "end_s": 31820.0},
+            {"kind": "judge_scoring", "start_s": 31820.0, "end_s": 33000.0},
+        ],
+    }
+    acct = compute_active_compute_accounting(
+        slot_short, min_active_compute_seconds=FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS
+    )
+    assert acct["active_compute_verified"] is True
+    assert acct["active_compute_seconds"] == 7200.0
+    assert acct["excluded_wait_seconds"] == 24000.0
+    assert acct["excluded_retry_seconds"] == 300.0
+    assert acct["excluded_pause_seconds"] == 300.0
+    assert acct["excluded_judge_seconds"] == 1180.0
+    assert acct["excluded_non_active_seconds"] == 25780.0
+    assert acct["control_plane_seconds"] == 20.0
+    assert acct["active_budget_met"] is False
+
+    # Omitted active_compute_seconds must never fall back to total_wall_seconds.
+    unreported = compute_active_compute_accounting(
+        {"total_wall_seconds": 50000.0, "control_plane_seconds": 10.0},
+        min_active_compute_seconds=FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
+    )
+    assert unreported["active_compute_verified"] is False
+    assert unreported["active_compute_seconds"] is None
+    assert unreported["active_budget_met"] is False
+
+    # Overlapping intervals and unknown interval kinds must fail closed.
+    with pytest.raises(ValueError, match="non-overlapping"):
+        compute_active_compute_accounting({
+            "execution_intervals": [
+                {"kind": "active_compute", "start_s": 0.0, "end_s": 100.0},
+                {"kind": "judge_scoring", "start_s": 90.0, "end_s": 120.0},
+            ]
+        })
+    with pytest.raises(ValueError, match="must be one of"):
+        compute_active_compute_accounting({
+            "execution_intervals": [{"kind": "mystery", "start_s": 0.0, "end_s": 10.0}]
+        })
+
+
+def test_evaluate_auto_fold_high_watermark_mirrors_settlement_gate() -> None:
+    """Auto Fold high-watermark requires both >=ratio usage and a committed tool-trust revert anchor."""
+    below = evaluate_auto_fold_high_watermark(
+        context_tokens=105576,
+        context_window=475000,
+        high_watermark_ratio=0.75,
+        revert_anchor_committed=True,
+        revert_anchor_trust_level="tool",
+        receipt_sha256="sha256:abc",
+    )
+    assert below["watermark_crossed"] is False
+    assert below["activated"] is False
+    assert below["decision"] == "retain_native_keep_raw"
+    assert below["fallback_reason"] == "context_below_high_watermark"
+    assert below["threshold_tokens"] == 356250
+
+    above_no_anchor = evaluate_auto_fold_high_watermark(
+        context_tokens=368048,
+        context_window=475000,
+        high_watermark_ratio=0.75,
+        revert_anchor_committed=False,
+        revert_anchor_trust_level="tool",
+        receipt_sha256="sha256:def",
+    )
+    assert above_no_anchor["watermark_crossed"] is True
+    assert above_no_anchor["activated"] is False
+    assert above_no_anchor["fallback_reason"] == "missing_revert_anchor"
+
+    above_already_reverted = evaluate_auto_fold_high_watermark(
+        context_tokens=368048,
+        context_window=475000,
+        high_watermark_ratio=0.75,
+        revert_anchor_committed=True,
+        revert_anchor_trust_level="tool",
+        reverted_before_turn_id="turn-50",
+        receipt_sha256="sha256:def",
+    )
+    assert above_already_reverted["activated"] is False
+    assert above_already_reverted["fallback_reason"] == "missing_revert_anchor"
+
+    committed = evaluate_auto_fold_high_watermark(
+        context_tokens=368048,
+        context_window=475000,
+        high_watermark_ratio=0.75,
+        revert_anchor_committed=True,
+        revert_anchor_trust_level="tool",
+        receipt_sha256="sha256:fold-receipt-1098",
+    )
+    assert committed["watermark_crossed"] is True
+    assert committed["activated"] is True
+    assert committed["decision"] == "committed"
+    assert committed["fallback_reason"] is None
+
+
+def test_select_highest_headroom_subscription_fail_closed_and_ranking() -> None:
+    now = 1797910700.0
+    snapshot = {
+        "desktop_unchanged": True,
+        "observed_at": now - 5.0,
+        "accounts": [
+            {"slot": "a", "availability": "available", "plan_type": "pro", "primary_used": 97, "secondary_used": None, "observed_at": now - 10.0},
+            {"slot": "b", "availability": "plan_ineligible", "plan_type": "free", "primary_used": 1, "secondary_used": None, "observed_at": now - 9.0},
+            {"slot": "c", "availability": "available", "plan_type": "pro", "primary_used": 18, "secondary_used": 25, "observed_at": now - 8.0},
+            {"slot": "d", "availability": "available", "plan_type": "pro", "primary_used": 74, "secondary_used": None, "observed_at": now - 7.0},
+        ],
+    }
+    choice = select_highest_headroom_subscription(snapshot, now=now)
+    assert choice["slot"] == "c"
+    assert choice["remaining_percent"] == 75.0
+    assert choice["remaining_tokens"] is None
+    assert choice["billing_usd"] == "unknown"
+    assert choice["desktop_unchanged"] is True
+
+    # Stale snapshot must fail closed.
+    with pytest.raises(ValueError, match="no_verified_pro_subscription_available"):
+        select_highest_headroom_subscription(snapshot, now=now + 300.0)
+
+    # Desktop mutation must fail closed.
+    with pytest.raises(ValueError, match="desktop state must remain unchanged"):
+        select_highest_headroom_subscription({**snapshot, "desktop_unchanged": False}, now=now)
+
+    # All Pro slots exhausted/unknown must fail closed.
+    unavailable = {
+        "desktop_unchanged": True,
+        "observed_at": now,
+        "accounts": [
+            {"slot": "a", "availability": "exhausted", "plan_type": "pro", "primary_used": 100, "observed_at": now},
+            {"slot": "b", "availability": "plan_ineligible", "plan_type": "free", "primary_used": 1, "observed_at": now},
+            {"slot": "c", "availability": "unknown", "plan_type": None, "primary_used": None, "observed_at": now},
+        ],
+    }
+    with pytest.raises(ValueError, match="no_verified_pro_subscription_available"):
+        select_highest_headroom_subscription(unavailable, now=now)
+
+
+def test_formal_8h_budget_mechanism_activation_and_3d_control_overhead() -> None:
+    manifest = build_long_horizon_study_manifest()
+    policy = manifest["formal_abba_active_compute_policy"]
+    assert policy["min_active_seconds_per_slot"] == FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS == 28800
+    assert policy["min_active_seconds_per_abba_block"] == FORMAL_ABBA_BLOCK_MIN_ACTIVE_SECONDS == 115200
+
+    ckpt_sha = "a" * 64
+    plan = build_abba_schedule(checkpoint_sha256=ckpt_sha, arm_ids=["arm0_baseline", "arm1_auto_fold"])
+    ckpt_info = {"task_id": "vliw_kernel_optimization", "stage": "deep_high_context", "score": 1098.0, "dead_end_fingerprints": []}
+
+    def _slot_row(slot: dict, *, active_s: float, activated: bool | None, with_3d: bool) -> dict:
+        row = {
+            "slot_index": slot["slot_index"],
+            "pair_id": slot["pair_id"],
+            "abba_position": slot["abba_position"],
+            "arm_id": slot["arm_id"],
+            "restore_mode": slot["restore_mode"],
+            "driver_kind": "custom_external_driver",
+            "driver_name": "real_subscription_driver",
+            "effective_turns": 20,
+            "attempted_fingerprints": ["fp-1"],
+            "peak_score": 1090.0 if slot["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "final_score": 1090.0 if slot["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "total_wall_seconds": active_s + 3600.0,
+            "execution_intervals": [
+                {"kind": "control_plane", "start_s": 0.0, "end_s": 100.0},
+                {"kind": "active_compute", "start_s": 100.0, "end_s": 100.0 + active_s},
+                {"kind": "quota_wait", "start_s": 100.0 + active_s, "end_s": 3100.0 + active_s},
+                {"kind": "judge_scoring", "start_s": 3100.0 + active_s, "end_s": 3600.0 + active_s},
+            ],
+            "mechanism_activation": {
+                "activated": activated,
+                "triggered_count": 1 if activated else 0,
+                "fallback_reasons": [] if activated is not False else ["context_below_high_watermark"],
+                "receipts": ["sha256:r1"] if activated else [],
+            },
+            "peak_context_tokens": 368048,
+            "billing_usd": "unknown",
+        }
+        if with_3d:
+            row.update(
+                total_tool_calls=200,
+                control_plane_tool_calls=4,
+                total_context_tokens=1_000_000,
+                control_plane_context_tokens=20_000,
+            )
+        return row
+
+    # Case 1: short 7200s active run & unactivated Auto Fold -> formal_eligible must be False.
+    short_rows = [
+        _slot_row(s, active_s=7200.0, activated=None if s["arm_id"] == "arm0_baseline" else False, with_3d=False)
+        for s in plan["slots"]
+    ]
+    short_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=short_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert short_summary["all_pairs_formal_eligible"] is False
+    assert short_summary["abba_pairs"][0]["formal_active_budget_met"] is False
+    assert short_summary["abba_pairs"][0]["treatment_mechanism_activated"] is False
+    notes = {c["note"] for c in short_summary["counterexamples"]}
+    assert "short_active_compute_diagnostic_only" in notes
+    assert "treatment_mechanism_unactivated" in notes
+    # Missing tool/context telemetry must remain unknown (None), never 0%.
+    d3_short = short_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]
+    assert d3_short["tool_calls"]["ratio"] is None
+    assert d3_short["context_tokens"]["ratio"] is None
+    assert d3_short["all_three_verified_under_5pct"] is False
+    assert set(d3_short["unknown_dimensions"]) == {"tool_calls", "context_tokens"}
+
+    # Case 2: full 28800s active slots + activated Auto Fold + verified 3D <5% overhead.
+    formal_rows = [
+        _slot_row(s, active_s=28800.0, activated=None if s["arm_id"] == "arm0_baseline" else True, with_3d=True)
+        for s in plan["slots"]
+    ]
+    formal_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=ckpt_info,
+        slot_results=formal_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert formal_summary["all_pairs_formal_eligible"] is True
+    assert formal_summary["abba_pairs"][0]["formal_eligible"] is True
+    assert formal_summary["abba_pairs"][0]["treatment_mechanism_activated"] is True
+    assert formal_summary["all_arms_control_plane_3d_verified_under_5pct"] is True
+    assert formal_summary["arms"]["arm1_auto_fold"]["min_slot_active_compute_seconds"] == 28800.0
+    assert formal_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]["tool_calls"]["ratio"] == 0.02
+    assert formal_summary["arms"]["arm1_auto_fold"]["control_plane_3d_overhead"]["context_tokens"]["ratio"] == 0.02

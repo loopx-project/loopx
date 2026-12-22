@@ -14,6 +14,23 @@ from benchmark.runtime.checkpoint import parse_checkpoint_request
 
 
 CAPTURE_MANIFEST_SCHEMA = "bench_ckpt_long_horizon_manifest_v0"
+FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS = 28800
+FORMAL_ABBA_BLOCK_MIN_ACTIVE_SECONDS = 4 * FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS
+
+FORMAL_ABBA_ACTIVE_COMPUTE_POLICY: dict[str, Any] = {
+    "min_active_seconds_per_slot": FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
+    "min_active_seconds_per_abba_block": FORMAL_ABBA_BLOCK_MIN_ACTIVE_SECONDS,
+    "excluded_non_active_intervals": [
+        "quota_wait",
+        "pause",
+        "retry_backoff",
+        "judge_scoring",
+    ],
+    "short_run_disposition": "diagnostic_only_zero_formal_credit",
+    "subscription_selection_rule": "highest_verified_min_remaining_percent_among_authorized_pro_slots",
+    "remaining_tokens_policy": "unknown_unless_provider_reported",
+    "billing_usd_policy": "unknown_for_fixed_subscription",
+}
 
 # Stepped 12-16h (43200-57600s) capture schedule matching maintainer guidance:
 # early (~1.5-2h), mid plateau (~4-6h), deep high-context/dead-end (~8-10h).
@@ -160,6 +177,7 @@ def build_long_horizon_study_manifest() -> dict[str, Any]:
     return {
         "schema_version": CAPTURE_MANIFEST_SCHEMA,
         "compute_boundary": AUTHORIZED_COMPUTE_BOUNDARY,
+        "formal_abba_active_compute_policy": FORMAL_ABBA_ACTIVE_COMPUTE_POLICY,
         "fault_only_stop_policy": DEFAULT_FAULT_ONLY_STOP_POLICY,
         "stepped_milestones": list(DEFAULT_STEPPED_MILESTONES),
         "targets": TARGET_BENCHMARK_PROFILES,
