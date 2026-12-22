@@ -1417,3 +1417,33 @@ test("managed opening uses the attached outcome selection only on the current ta
     assert.ok(String(fallback.instruction).includes("read all outcomes"));
   }
 });
+
+test("managed openings batch only the remaining large required sections, keeping the captured baseline intact", () => {
+  const content = {status: "loaded", text: "核".repeat(40_000)};
+  const source = {source: "goal_state", ordering: "before_work", content};
+  const task = {interaction_contract: {agent_channel: {work_context: {sources: [source]}}}};
+  const plan = (value: JsonObject) => {
+    const request = {scope, context: {instructions: "Read", request: {task_context: value}},
+      surface: "managed_model_input", capture_id: "current"};
+    const original = structuredClone(request);
+    const {initial_read_plan, ...wire} = prepareContextDelivery({...request, include_initial_read_plan: true});
+    assert.deepEqual(request, original);
+    assert.deepEqual(wire, prepareContextDelivery(request));
+    return initial_read_plan;
+  };
+  const path = ["interaction_contract", "agent_channel", "work_context", "sources", 0, "content"];
+  assert.deepEqual(plan(task), {required_sections: [{path, selector: "/request/task_context/" + path.join("/")}]});
+  assert.equal(plan({...task, read_before_work_command: "original"}), undefined);
+  for (const row of [{...source, ordering: "optional"}, {...source, source: "unknown"},
+    {...source, offloaded_fields: []}, {...source, content: {...content, ok: false}},
+    {...source, content: {...content, status: "unknown"}}, {...source, content: {...content, read_complete: false}},
+    {...source, content: {text: "small"}}]) {
+    assert.equal(plan({interaction_contract: {agent_channel: {work_context: {sources: [row]}}}}), undefined);
+  }
+  const outcomes = {schema_version: "loopx_goal_outcomes_v0", outcomes: [{id: "a", objective: content.text}]};
+  const acceptance = {source: "goal_acceptance", ordering: "before_work",
+    content: {status: "loaded", goal_acceptance_contract: {outcome_requirements: outcomes}}};
+  const combined = plan({interaction_contract: {agent_channel: {work_context: {sources: [source, acceptance]}}}}) as JsonObject;
+  assert.deepEqual(combined.required_sections, (plan(task) as JsonObject).required_sections);
+  assert.equal((combined.required_outcomes as JsonObject[])[0].index, 1);
+});
