@@ -182,6 +182,14 @@ def register_pr_review_command(
         help="Filter PR review queue to optimistic fast_lane or redline slow_lane items.",
     )
     parser.add_argument(
+        "--anti-entropy-review",
+        action="store_true",
+        help=(
+            "Opt-in: attach the 4 anti-entropy semantic review checklist items to slow_lane "
+            "items as advisory risk_notes. Default off; fast_lane stays unchanged."
+        ),
+    )
+    parser.add_argument(
         "--since",
         help="Only include PRs active since this ISO timestamp or YYYY-MM-DD date.",
     )
@@ -710,6 +718,7 @@ def handle_pr_review_command(
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
             risk_lane_filter=getattr(args, "risk_lane", None),
+            anti_entropy_review=bool(getattr(args, "anti_entropy_review", False)),
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
         )

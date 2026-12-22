@@ -1491,6 +1491,41 @@ A first implementation is acceptable when:
 - no raw logs, private payloads, credentials, local paths, or private source
   bodies are recorded.
 
+## Opt-in slow-lane anti-entropy checklist / 可选慢车道反熵增审查清单
+
+Anti-entropy semantic review guidance is explicit opt-in and off by default.
+Without `--anti-entropy-review`, `classifyPrReviewRiskLane` output and the
+packet are unchanged for both `fast_lane` and `slow_lane`: no checklist field,
+request marker, or risk note is attached.
+
+Enable with the CLI flag, or pass `anti_entropy_review=True` to
+`build_pr_review_packet` / `anti_entropy_review: true` to the
+`capabilities.pr_review.risk_lane.classify` effect request:
+
+```bash
+# OFF (baseline): unchanged packet
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json
+# ON (treatment): slow_lane rows get the 4-item checklist
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --anti-entropy-review
+```
+
+When enabled, only `slow_lane` rows receive
+`pull_requests[].risk_lane.anti_entropy_review_checklist` with four advisory
+items and matching `risk_notes` entries prefixed
+`[Slow-Lane Anti-Entropy:<id>]`:
+
+- `cross_stack_duplicate_implementation` — Cross-stack duplicate implementation
+- `single_authority_source` — Single authority source
+- `delete_first` — Delete-First
+- `temporary_directory_ttl` — Temporary directory TTL
+
+`fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
+The checklist never changes lane thresholds or routing and adds no blocking
+gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
+the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
+validates the typed effect result before `loopx/pr_review.py` maps items into
+`risk_notes`.
+
 ## Configure CI waiting / 配置是否等待 CI
 
 `pull_request_review.wait_for_ci` defaults to `true`. Machine defaults use the

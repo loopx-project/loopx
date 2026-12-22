@@ -62,6 +62,28 @@ def classify_risk_lane(request: dict[str, Any]) -> dict[str, Any]:
         raise ValueError(str(error)) from error
     if not isinstance(result, dict) or result.get("schema_version") != "pr_review_risk_lane_v0":
         raise TypeError("typed PR review risk lane result mismatch")
+    lane = result.get("risk_lane")
+    if lane not in {"fast_lane", "slow_lane"}:
+        raise TypeError("typed PR review risk lane value mismatch")
+    anti_entropy_review = request.get("anti_entropy_review") is True
+    has_checklist = "anti_entropy_review_checklist" in result
+    if lane == "slow_lane" and anti_entropy_review:
+        checklist = result.get("anti_entropy_review_checklist")
+        if (
+            not isinstance(checklist, list)
+            or len(checklist) != 4
+            or any(
+                not isinstance(row, dict)
+                or any(
+                    not isinstance(row.get(key), str) or not row[key].strip()
+                    for key in ("id", "label", "instruction")
+                )
+                for row in checklist
+            )
+        ):
+            raise TypeError("typed PR review slow-lane anti-entropy checklist mismatch")
+    elif has_checklist:
+        raise TypeError("typed PR review anti-entropy checklist is opt-in slow-lane only")
     return cast(dict[str, Any], result)
 
 

@@ -549,6 +549,50 @@ export function parseReviewEscalationMarker(texts: readonly unknown[]): "gpt" | 
   return found;
 }
 
+export type AntiEntropyReviewChecklistItem = {
+  id: string;
+  label: string;
+  instruction: string;
+};
+
+/** RFC #11747 §5.2/§5.5(4): opt-in slow-lane semantic architecture review checklist. */
+export const SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST: readonly AntiEntropyReviewChecklistItem[] = [
+  {
+    id: "cross_stack_duplicate_implementation",
+    label: "Cross-stack duplicate implementation",
+    instruction: "Check for parallel implementations of the same behavior across stacks or owners; "
+      + "verify the change converges on one implementation or records an owner-backed reason.",
+  },
+  {
+    id: "single_authority_source",
+    label: "Single authority source",
+    instruction: "Verify each state, policy and protocol has one authoritative source; "
+      + "flag mirrored or derived copies that can drift.",
+  },
+  {
+    id: "delete_first",
+    label: "Delete-First",
+    instruction: "When replacing or moving behavior, verify the superseded implementation is deleted "
+      + "in this change rather than retained as parallel debt or an open-ended compatibility fallback.",
+  },
+  {
+    id: "temporary_directory_ttl",
+    label: "Temporary directory TTL",
+    instruction: "Verify new temporary or cache directories have an explicit owner, cleanup path and "
+      + "bounded TTL so stale local state does not accumulate.",
+  },
+];
+
+/** Opt-in only: defaults off so existing fast/slow lane output stays unchanged.
+ * Even when enabled, fast_lane receives no checklist items. */
+export function antiEntropySemanticReviewChecklist(
+  riskLane: "fast_lane" | "slow_lane",
+  enabled = false,
+): AntiEntropyReviewChecklistItem[] {
+  if (!enabled || riskLane !== "slow_lane") return [];
+  return SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST.map(item => ({...item}));
+}
+
 /** Single TypeScript authority for PR review fast-lane vs redline slow-lane routing. */
 export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   const request = requireJsonObject(value, "PR review risk-lane request");
@@ -566,6 +610,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     : [];
   const overlaps = Array.isArray(request.in_flight_overlaps) ? request.in_flight_overlaps : [];
   const escalationTexts = Array.isArray(request.escalation_texts) ? request.escalation_texts : [];
+  const antiEntropyReview = request.anti_entropy_review === true;
 
   const netAdditions = additions - deletions;
   const delAddRatio = additions > 0 ? Number((deletions / additions).toFixed(4)) : 1;
@@ -585,6 +630,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
   if (explicitEscalation !== null) reasons.push(`explicit_review_escalation_${explicitEscalation}`);
 
   const fastLaneEligible = reasons.length === 0;
+  const riskLane = fastLaneEligible ? "fast_lane" : "slow_lane";
   const escalationTarget = explicitEscalation === "maintainer"
     ? "maintainer"
     : fastLaneEligible
@@ -593,7 +639,7 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
 
   return {
     schema_version: "pr_review_risk_lane_v0",
-    risk_lane: fastLaneEligible ? "fast_lane" : "slow_lane",
+    risk_lane: riskLane,
     fast_lane_eligible: fastLaneEligible,
     escalation_target: escalationTarget,
     explicit_escalation: explicitEscalation,
@@ -607,5 +653,8 @@ export function classifyPrReviewRiskLane(value: unknown): JsonObject {
     net_additions: netAdditions,
     del_add_ratio: delAddRatio,
     reasons,
+    ...(antiEntropyReview && riskLane === "slow_lane"
+      ? { anti_entropy_review_checklist: antiEntropySemanticReviewChecklist(riskLane, true) }
+      : {}),
   };
 }

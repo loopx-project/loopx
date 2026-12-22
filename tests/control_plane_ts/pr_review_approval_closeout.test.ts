@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import {
+  SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST,
+  antiEntropySemanticReviewChecklist,
+  classifyPrReviewRiskLane,
   headBindingExplicitlyBindsCurrentHead,
   isCommentedRequestChangesObjection,
   planPrReviewApprovalCloseout,
@@ -1203,5 +1206,84 @@ test("reattributed pre-head short COMMENTED objection retains historical attribu
       {review_id: 741, on_approved_head: false},
       {review_id: 742, on_approved_head: true},
     ],
+  );
+});
+
+test("anti-entropy checklist is opt-in slow_lane only and default output stays unchanged", () => {
+  const fastRequest = {
+    changed_files: 10,
+    additions: 540,
+    deletions: 40,
+    paths: ["apps/workbench/packages/web/src/components/Button.tsx"],
+    in_flight_overlaps: [],
+    escalation_texts: ["Clean fast-lane UI slice."],
+  };
+  const fast = classifyPrReviewRiskLane(fastRequest);
+  assert.equal(fast.risk_lane, "fast_lane");
+  assert.equal(fast.fast_lane_eligible, true);
+  assert.equal("anti_entropy_review_checklist" in fast, false);
+  const fastOptIn = classifyPrReviewRiskLane({...fastRequest, anti_entropy_review: true});
+  assert.equal(fastOptIn.risk_lane, "fast_lane");
+  assert.equal("anti_entropy_review_checklist" in fastOptIn, false);
+
+  const slowRequest = {
+    changed_files: 3,
+    additions: 90,
+    deletions: 10,
+    paths: ["loopx/control_plane/quota/turn_envelope.ts"],
+    in_flight_overlaps: [],
+    escalation_texts: [],
+  };
+  const slowDefault = classifyPrReviewRiskLane(slowRequest);
+  assert.equal(slowDefault.risk_lane, "slow_lane");
+  assert.equal("anti_entropy_review_checklist" in slowDefault, false);
+  const slowExplicitOff = classifyPrReviewRiskLane({...slowRequest, anti_entropy_review: false});
+  assert.equal("anti_entropy_review_checklist" in slowExplicitOff, false);
+
+  const slow = classifyPrReviewRiskLane({...slowRequest, anti_entropy_review: true});
+  assert.equal(slow.risk_lane, "slow_lane");
+  const checklist = slow.anti_entropy_review_checklist as Array<{
+    id: string;
+    label: string;
+    instruction: string;
+  }>;
+  assert.deepEqual(
+    checklist.map((item) => item.id),
+    [
+      "cross_stack_duplicate_implementation",
+      "single_authority_source",
+      "delete_first",
+      "temporary_directory_ttl",
+    ],
+  );
+  for (const item of checklist) {
+    assert.ok(item.label.trim());
+    assert.ok(item.instruction.trim());
+  }
+  assert.deepEqual(antiEntropySemanticReviewChecklist("slow_lane"), []);
+  assert.deepEqual(antiEntropySemanticReviewChecklist("fast_lane", true), []);
+  assert.deepEqual(
+    antiEntropySemanticReviewChecklist("slow_lane", true),
+    SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST.map((item) => ({...item})),
+  );
+  assert.notEqual(
+    antiEntropySemanticReviewChecklist("slow_lane", true)[0],
+    SLOW_LANE_ANTI_ENTROPY_REVIEW_CHECKLIST[0],
+  );
+
+  const slowBySize = classifyPrReviewRiskLane({
+    changed_files: 11,
+    additions: 100,
+    deletions: 10,
+    paths: ["docs/guide.md"],
+    in_flight_overlaps: [],
+    escalation_texts: [],
+    anti_entropy_review: true,
+  });
+  assert.equal(slowBySize.risk_lane, "slow_lane");
+  assert.deepEqual(slowBySize.reasons, ["exceeds_fast_lane_file_limit"]);
+  assert.equal(
+    (slowBySize.anti_entropy_review_checklist as unknown[]).length,
+    4,
   );
 });
