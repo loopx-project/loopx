@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { t } from '../i18n';
-import { useIsNarrow } from '../hooks';
 import type { ManagerActiveTurn, ManagerMessage } from '../loopx/manager';
 import { IconChevron, IconClose, IconEdit } from './icons';
 import { randomUuid } from '../random-id';
@@ -202,13 +201,13 @@ export function OriginalQueueTray({
   onEdit: (turn: OriginalQueuedTurn, text: string) => Promise<boolean>;
   onCancel: (turn: OriginalQueuedTurn) => void;
 }) {
-  const narrow = useIsNarrow();
   const [open, setOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState('');
   const [saving, setSaving] = useState(false);
-  const collapsible = narrow && turns.length > 1;
+  const collapsible = turns.length > 1;
   const expanded = !collapsible || open;
+  const nextPreview = turns[0] ? (messageForTurn(turns[0].turnId)?.text || turns[0].preview) : '';
 
   useEffect(() => {
     if (turns.length <= 1) setOpen(false);
@@ -239,7 +238,8 @@ export function OriginalQueueTray({
     data-queued-count={turns.length}>
     {collapsible && <button type="button" className="queue-summary" data-queue-summary="true"
       aria-expanded={open} onClick={() => setOpen(value => !value)}>
-      <span className="queue-text">{t('composer.queueCount', turns.length)}</span>
+      <span className="queue-summary-count">{t('composer.queueCount', turns.length)}</span>
+      {!open && nextPreview && <span className="queue-text queue-summary-preview" title={nextPreview}>{nextPreview}</span>}
       <IconChevron size={14} open={open} />
     </button>}
     {expanded && turns.map(turn => {

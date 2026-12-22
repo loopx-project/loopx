@@ -537,13 +537,19 @@ export function Composer({
   // Waiting messages being taken back into the box, hidden before the thread list catches up.
   const [taking, setTaking] = useState<string[]>([]);
   const queued = useMemo(() => taking.length ? queuedProp.filter(q => !taking.includes(q.id)) : queuedProp, [queuedProp, taking]);
-  // On a phone several waiting rows can take over the space reserved for the conversation. They
-  // start as one summary row; a failed message keeps the list open because its recovery is urgent.
+  // Several waiting rows can take over the space reserved for the conversation on any viewport.
+  // They start as one summary row; a failed message keeps the list open because its recovery is urgent.
   const [queueOpen, setQueueOpen] = useState(false);
   useEffect(() => { setQueueOpen(false); }, [draftKey]);
   useEffect(() => { if (queued.length <= 1) setQueueOpen(false); }, [queued.length]);
   const queueHasError = queued.some(q => q.error);
-  const compactQueue = narrow && queued.length > 1 && !queueHasError;
+  const compactQueue = queued.length > 1 && !queueHasError;
+  const queuedPreview = (q: QueuedMessage) =>
+    q.childTaskReport
+      ? childTaskReportSummary(q.childTaskReport)
+      : q.channel?.parts
+        ? channelRows(q.channel, q.text).map((row, index) => `${index > 0 ? ' · ' : ''}${row.text}`).join('')
+        : referencePreview(q.text) || (q.targets?.length ? t('app.collab') : q.files ? t('uploads.file') : q.videos ? t('videos.video') : t('images.image'));
   useEffect(() => {
     setTaking(current => current.length && current.some(id => !queuedProp.some(q => q.id === id)) ? current.filter(id => queuedProp.some(q => q.id === id)) : current);
   }, [queuedProp]);
@@ -1749,10 +1755,15 @@ export function Composer({
             document.body,
           )}
           {queued.length > 0 && (
-            <div className={`queue${narrow && queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
+            <div className={`queue${queued.length > 1 && (queueOpen || queueHasError) ? ' queue-expanded' : ''}`} aria-label={t('composer.queued')}>
               {compactQueue && (
                 <button type="button" className="queue-summary" aria-expanded={queueOpen} onClick={() => setQueueOpen((open) => !open)}>
-                  <span className="queue-text">{t('composer.queueCount', queued.length)}</span>
+                  <span className="queue-summary-count">{t('composer.queueCount', queued.length)}</span>
+                  {!queueOpen && queued[0] && (
+                    <span className="queue-text queue-summary-preview" title={queuedPreview(queued[0])}>
+                      {queuedPreview(queued[0])}
+                    </span>
+                  )}
                   <IconChevron size={14} open={queueOpen} />
                 </button>
               )}
