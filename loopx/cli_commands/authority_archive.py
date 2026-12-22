@@ -2,18 +2,42 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import shlex
 from collections.abc import Callable
 from pathlib import Path
 
-from ..control_plane.effect_runtime import EffectRuntimeResponseAmbiguous, effect_runtime_result
-from ..paths import resolve_runtime_root
-from ..control_plane.projects.registry_codec import load_registry
-from ..control_plane.goals.activation_service import (
-    authority_upgrade_registries,
-    authority_upgrade_roots,
-    upgrade_goal_activation_registries,
-)
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "EffectRuntimeResponseAmbiguous": ("..control_plane.effect_runtime", "EffectRuntimeResponseAmbiguous"),
+    "effect_runtime_result": ("..control_plane.effect_runtime", "effect_runtime_result"),
+    "resolve_runtime_root": ("..paths", "resolve_runtime_root"),
+    "load_registry": ("..control_plane.projects.registry_codec", "load_registry"),
+    "authority_upgrade_registries": ("..control_plane.goals.activation_service", "authority_upgrade_registries"),
+    "authority_upgrade_roots": ("..control_plane.goals.activation_service", "authority_upgrade_roots"),
+    "upgrade_goal_activation_registries": (
+        "..control_plane.goals.activation_service",
+        "upgrade_goal_activation_registries",
+    ),
+}
+
+
+def _resolve(name: str) -> object:
+    module_globals = globals()
+    if name in module_globals:
+        return module_globals[name]
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    return getattr(importlib.import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    return _resolve(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_IMPORTS))
 
 
 def register_authority_archive_command(
@@ -80,14 +104,14 @@ def handle_authority_archive_command(
         if args.authority_archive_action == "inspect":
             request["source"] = str(args.source.expanduser().resolve())
         elif args.authority_archive_action == "upgrade":
-            registries = authority_upgrade_registries(
+            registries = _resolve("authority_upgrade_registries")(
                 registry_path, runtime_root_arg, all_known=args.all_known)
-            activation_plan = upgrade_goal_activation_registries(registries, execute=False)
-            request.update(runtime_roots=authority_upgrade_roots(
+            activation_plan = _resolve("upgrade_goal_activation_registries")(registries, execute=False)
+            request.update(runtime_roots=_resolve("authority_upgrade_roots")(
                 registry_path, runtime_root_arg, all_known=args.all_known), execute=args.execute)
         elif args.authority_archive_action in {"plan-migration", "migrate"}:
             request.update(goal_id=args.goal_id, plan=str(args.plan.expanduser().resolve()),
-                           runtime_root=str(resolve_runtime_root(load_registry(registry_path), runtime_root_arg,
+                           runtime_root=str(_resolve("resolve_runtime_root")(_resolve("load_registry")(registry_path), runtime_root_arg,
                                                                  registry_path=registry_path)))
             if args.authority_archive_action == "plan-migration":
                 request["provider"] = args.provider
@@ -96,8 +120,8 @@ def handle_authority_archive_command(
         elif args.authority_archive_action != "restore-receipt":
             request["archive"] = str(args.archive.expanduser().resolve())
         if args.authority_archive_action == "export":
-            request.update(goal_id=args.goal_id, runtime_root=str(resolve_runtime_root(
-                load_registry(registry_path), runtime_root_arg, registry_path=registry_path)))
+            request.update(goal_id=args.goal_id, runtime_root=str(_resolve("resolve_runtime_root")(
+                _resolve("load_registry")(registry_path), runtime_root_arg, registry_path=registry_path)))
         elif args.authority_archive_action in {"restore", "restore-receipt"}:
             request.update(goal_id=args.goal_id, destination=str(args.destination.expanduser().resolve()),
                            provider=args.provider, archive_sha256=args.archive_sha256)
@@ -109,14 +133,14 @@ def handle_authority_archive_command(
             if args.destination is not None:
                 request["destination"] = str(args.destination.expanduser().resolve())
             else:
-                request["runtime_root"] = str(resolve_runtime_root(
-                    load_registry(registry_path), runtime_root_arg, registry_path=registry_path))
-        result = effect_runtime_result(
+                request["runtime_root"] = str(_resolve("resolve_runtime_root")(
+                    _resolve("load_registry")(registry_path), runtime_root_arg, registry_path=registry_path))
+        result = _resolve("effect_runtime_result")(
             "coordination.authority_archive.manage", request, timeout=300.0, retry_safe=False
         )
         if args.authority_archive_action == "upgrade" and result.get("status") != "failed":
             result["goal_activation_upgrade"] = (
-                upgrade_goal_activation_registries(registries, execute=True)
+                _resolve("upgrade_goal_activation_registries")(registries, execute=True)
                 if args.execute else activation_plan
             )
             if args.require_current and any(
@@ -130,7 +154,7 @@ def handle_authority_archive_command(
                   "authority_changed": None if uncertain else False}
         if uncertain:
             result.update(reason_code="migration_outcome_unknown", requires_same_plan_retry=True)
-        elif (isinstance(error, EffectRuntimeResponseAmbiguous)
+        elif (isinstance(error, _resolve("EffectRuntimeResponseAmbiguous"))
               and args.authority_archive_action == "restore" and args.execute):
             result.update(status="outcome_unknown", reason_code="restore_outcome_unknown",
                           destination_is_active=False, automatic_retry_performed=False,
