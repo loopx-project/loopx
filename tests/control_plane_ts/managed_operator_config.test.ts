@@ -346,3 +346,63 @@ test("resolveTurnExecutionConfig bridges Goal and Session managed_operators with
   assert.equal(overriddenOff.fold_mode, "off");
   assert.equal(overriddenOff.research_mode_enabled, false);
 });
+
+test("stride readback reflects explicit Goal execution_profile cadence precedence and fails closed on missing delivery_outcome", () => {
+  const configured = resolveManagedOperatorConfig({
+    session_override: {
+      preset: "long_horizon_bench",
+      strideParameters: {replanCadenceCount: 1},
+    },
+  });
+  const readback = evaluateManagedOperatorEffectiveState({
+    configured,
+    explicitly_configured: true,
+    capabilities: {
+      goal_instance_valid: true,
+      workspace_authorized: true,
+      goal_explicit_replan_cadence: 6,
+    },
+    adopt_for_turn: {
+      turn_id: "t_goal_prec_1",
+      turn_instance_id: "managed-session.t_goal_prec_1",
+      adopted_at: "2026-12-22T10:35:00Z",
+    },
+  });
+  const stride = ((readback.effective as Record<string, unknown>).metaDecisionOperators as Record<string, Record<string, unknown>>).stride;
+  assert.equal(stride.replanCadenceCount, 6);
+  assert.equal(stride.reason, "goal_execution_profile_precedence");
+
+  const missingOutcomeEval = evaluateStagnationSelectiveReset({
+    enabled: true,
+    no_progress_turn_threshold: 2,
+    recent_turns: [
+      {
+        turn_id: "t_missing_outcome",
+        todo_id: "todo_missing",
+        result_kind: "validated_progress",
+        delivery_outcome: null,
+        validation_passed: true,
+        summary: "Missing delivery_outcome must not be treated as preserved best artifact",
+      },
+      {
+        turn_id: "t_fail_1",
+        todo_id: "todo_missing",
+        result_kind: "repair_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: false,
+        summary: "Repair 1",
+      },
+      {
+        turn_id: "t_fail_2",
+        todo_id: "todo_missing",
+        result_kind: "repair_required",
+        delivery_outcome: "outcome_gap",
+        validation_passed: false,
+        summary: "Repair 2",
+      },
+    ],
+  });
+  assert.equal(missingOutcomeEval.should_refresh_prefix, true);
+  const refresh = missingOutcomeEval.checkpoint_context_refresh as Record<string, unknown>;
+  assert.equal(refresh.preserved_best_artifact, null);
+});

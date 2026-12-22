@@ -847,14 +847,25 @@ function evaluateRuntimeOperators(
       yardstickEnabled: false,
     };
   } else {
+    const requestedCadence = strideParams.replanCadenceCount ?? DEFAULT_STRIDE_REPLAN_CADENCE_COUNT;
+    const rawGoalCadence = caps.goal_explicit_replan_cadence;
+    const goalPinnedCadence =
+      typeof rawGoalCadence === "number" && Number.isInteger(rawGoalCadence) && rawGoalCadence >= 1
+        ? rawGoalCadence
+        : null;
+    const goalPinnedCompletedTodos = rawGoalCadence === "completed_todos_override";
     strideEffective = {
       configured: true,
       active: true,
       status: "effective",
-      reason: null,
+      reason: goalPinnedCompletedTodos || (goalPinnedCadence !== null && goalPinnedCadence !== requestedCadence)
+        ? "goal_execution_profile_precedence"
+        : null,
       strategy: "evidence_conditioned_v1",
-      replanCadenceUnit: "effective_turns",
-      replanCadenceCount: strideParams.replanCadenceCount ?? DEFAULT_STRIDE_REPLAN_CADENCE_COUNT,
+      replanCadenceUnit: goalPinnedCompletedTodos ? "completed_todos" : "effective_turns",
+      replanCadenceCount: goalPinnedCompletedTodos
+        ? null
+        : (goalPinnedCadence ?? requestedCadence),
       yardstickEnabled: strideParams.yardstickEnabled === true,
     };
   }
@@ -1349,7 +1360,7 @@ function isAdvancingTurnRecord(record: JsonObject): boolean {
   if (record.validation_passed === false) return false;
   if (kind === "validated_completion") return true;
   if (kind === "validated_progress") {
-    return outcome !== "outcome_gap";
+    return outcome === "outcome_progress" || outcome === "primary_goal_outcome";
   }
   return false;
 }

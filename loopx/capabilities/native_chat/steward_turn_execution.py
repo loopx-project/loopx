@@ -1175,27 +1175,41 @@ def execute_steward_turn(
                 )
 
         def invoke_turn(turn_args: object, *, primary: bool = False) -> dict[str, object]:
+            from ...control_plane.turn_driver.managed_operator_policy import managed_session_stride_scope
+
             captured: dict[str, object] = {}
-            handle_turn_command(
-                cast(Any, turn_args),
-                registry_path=registry_path,
-                runtime_root_arg=str(runtime_root),
-                output_format=lambda *_a, **_kw: "json",
-                print_payload=lambda value, *_a: captured.update(as_mapping(value)),
-                native_host_runner=run,
-                native_session_binding_resolver=session_binding,
-                native_host_usage_readback=usage_readback,
-                native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
-                **(
-                    {
-                        "native_task_selector": task_selector,
-                        "native_execution_preparer": prepare_native_task if not report_work else None,
-                        "native_completion_lease_resolver": completion_lease_resolver,
-                        "native_task_validator": task_validator,
-                    }
-                    if primary else {}
-                ),
+            op_ctx = getattr(turn_args, "managed_operator_turn_context", None)
+            op_stride = op_ctx.get("stride") if isinstance(op_ctx, Mapping) else None
+            stride_scope = (
+                managed_session_stride_scope(
+                    goal_id=str(actor["goal_id"]),
+                    agent_id=str(actor["agent_id"]),
+                    stride=op_stride,
+                )
+                if isinstance(op_stride, Mapping) and op_stride.get("explicit") is True
+                else nullcontext()
             )
+            with stride_scope:
+                handle_turn_command(
+                    cast(Any, turn_args),
+                    registry_path=registry_path,
+                    runtime_root_arg=str(runtime_root),
+                    output_format=lambda *_a, **_kw: "json",
+                    print_payload=lambda value, *_a: captured.update(as_mapping(value)),
+                    native_host_runner=run,
+                    native_session_binding_resolver=session_binding,
+                    native_host_usage_readback=usage_readback,
+                    native_operator_inbox_urgency_projector=managed_inbox_urgency_projector,
+                    **(
+                        {
+                            "native_task_selector": task_selector,
+                            "native_execution_preparer": prepare_native_task if not report_work else None,
+                            "native_completion_lease_resolver": completion_lease_resolver,
+                            "native_task_validator": task_validator,
+                        }
+                        if primary else {}
+                    ),
+                )
             return captured
 
         task_validator: Callable[[Mapping[str, object], Mapping[str, object]], Mapping[str, object]] | None = None

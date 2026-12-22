@@ -517,10 +517,23 @@ def collect_managed_operator_dispatch_capabilities(
         else None
     )
 
+    goal_profile = _as_dict(goal.get("execution_profile")) if isinstance(goal, Mapping) else {}
+    goal_explicit_replan_cadence: int | str | None = None
+    raw_goal_turns = goal_profile.get("replan_after_effective_turns")
+    if isinstance(raw_goal_turns, int) and not isinstance(raw_goal_turns, bool) and raw_goal_turns >= 1:
+        goal_explicit_replan_cadence = raw_goal_turns
+    elif "replan_after_completed_todos" in goal_profile and goal_profile.get("replan_after_completed_todos") is not None:
+        goal_explicit_replan_cadence = "completed_todos_override"
+
     caps: dict[str, Any] = {
         "goal_instance_valid": goal_instance_valid,
         "workspace_authorized": workspace_authorized,
         "permission_mode": resolved_perm,
+        **(
+            {"goal_explicit_replan_cadence": goal_explicit_replan_cadence}
+            if goal_explicit_replan_cadence is not None
+            else {}
+        ),
         "session_retrieval_provider_available": retrieval_available,
         "session_retrieval_authorized": retrieval_authorized,
         "session_retrieval_gate_triggered": gate_triggered,
@@ -627,7 +640,7 @@ def inspect_session_managed_operators(
             "active_turn_id": session.get("active_turn_id"),
             "adopted_snapshot": record.get("adopted_snapshot"),
             "capabilities": caps,
-            "overlay_live_capabilities": daemon_capabilities is not None,
+            "overlay_live_capabilities": daemon_capabilities is not None or not session.get("active_turn_id"),
             "session_identity": _session_identity(session, current_instance_id),
             "executor_identity": _executor_identity_for_session(session, str(caps["permission_mode"])),
         },
@@ -768,7 +781,7 @@ def configure_session_managed_operators(
                 "active_turn_id": session.get("active_turn_id"),
                 "adopted_snapshot": record.get("adopted_snapshot"),
                 "capabilities": caps,
-                "overlay_live_capabilities": daemon_capabilities is not None,
+                "overlay_live_capabilities": daemon_capabilities is not None or not session.get("active_turn_id"),
                 "session_identity": _session_identity(session, current_instance_id),
                 "executor_identity": _executor_identity_for_session(session, str(caps["permission_mode"])),
             },
@@ -1014,6 +1027,11 @@ def adopt_session_managed_operators_for_turn(
         "research_mode_json": research_mode_json,
         "turn_memory_enabled": tm_eff.get("active") is True,
         "stride": {
+            "explicit": bool(
+                record.get("explicitly_configured")
+                or record.get("session_override") is not None
+                or ("managed_operators" in goal_policy and goal_policy.get("managed_operators") is not None)
+            ),
             "active": stride_eff.get("active") is True,
             "replan_cadence_count": stride_eff.get("replanCadenceCount"),
             "yardstick_enabled": stride_eff.get("yardstickEnabled") is True,
@@ -1064,8 +1082,11 @@ def record_session_managed_turn_outcome(
         validation = _as_dict(result.get("validation"))
         route = _as_dict(result.get("route"))
         selected_todo = _as_dict(route.get("selected_todo"))
+        receipt = _as_dict(result.get("receipt"))
+        lineage = _as_dict(receipt.get("lineage"))
         todo_id = str(
             result.get("todo_id")
+            or lineage.get("todo_id")
             or selected_todo.get("todo_id")
             or route.get("selected_todo_id")
             or ""

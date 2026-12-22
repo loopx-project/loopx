@@ -593,3 +593,378 @@ def test_live_managed_session_turn_executes_with_hot_applied_operators(
         inspected["launch_fingerprint"]["launch_fingerprint"]
         == native_res["launch_fingerprint"]["launch_fingerprint"]
     )
+
+
+def _replace_todo_placeholder(codex_bin: Path, todo_id: str) -> None:
+    source = codex_bin.read_text(encoding="utf-8")
+    assert "__TODO_ID__" in source
+    codex_bin.write_text(source.replace("__TODO_ID__", todo_id), encoding="utf-8")
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_session_stride_cadence_triggers_replan_with_goal_precedence_and_sibling_isolation(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+):
+    from loopx.agent_registry import load_goal_from_registry
+    from loopx.capabilities.managed_operator_config import inspect_session_managed_operators
+    from loopx.control_plane.status.autonomous_replan_projection import (
+        derive_open_replan_obligation_inventory,
+    )
+    from loopx.control_plane.turn_driver.managed_operator_policy import (
+        managed_session_stride_scope,
+    )
+
+    service, session, actor, todo_id, _obs, _capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider
+    )
+    store, controller, *_ = steward
+    sid = session["session_id"]
+
+    configure_session_managed_operators(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=Path(controller.coordination_runtime_root),
+        session_id=sid,
+        body={
+            "preset": "long_horizon_bench",
+            "metaDecisionOperators": {"ratchetGate": False, "stride": True},
+            "strideParameters": {"replanCadenceCount": 1},
+        },
+    )
+
+    accepted, created = service.submit(
+        sid,
+        agent_id=actor["agent_id"],
+        operation_id=f"op-stride-cadence-{provider}-1",
+        todo_id=todo_id,
+    )
+    assert created is True
+    settled_turn = controller.wait_for_turn(
+        session_id=accepted["session_id"],
+        turn_id=accepted["turn_id"],
+        timeout_sec=45,
+    )
+    assert settled_turn["status"] == "completed"
+    native_res = settled_turn["response"]["native_loopx"]
+    assert native_res["status"] == "committed"
+    assert native_res["managed_operators"]["metaDecisionOperators"]["stride"]["replanCadenceCount"] == 1
+
+    goal = load_goal_from_registry(controller.registry_path, actor["goal_id"])
+    assert goal is not None
+    session_stride = {
+        "explicit": True,
+        "active": True,
+        "replan_cadence_count": 1,
+        "yardstick_enabled": True,
+    }
+    runtime_root = Path(controller.coordination_runtime_root)
+
+    # 1. With this session's replanCadenceCount=1 (explicit arg and scoped turn context), periodic_review_due triggers after 1 settled turn.
+    derived_with_session = derive_open_replan_obligation_inventory(
+        runtime_root=runtime_root,
+        goal_id=actor["goal_id"],
+        goal=goal,
+        registry_path=controller.registry_path,
+        session_stride=session_stride,
+    )
+    agent_obligation = (derived_with_session.get("autonomous_replan_obligations_by_agent") or {}).get(actor["agent_id"])
+    assert agent_obligation is not None
+    assert any(t.get("kind") == "periodic_review_due" and t.get("threshold") == 1 for t in agent_obligation.get("triggers", []))
+
+    with managed_session_stride_scope(goal_id=actor["goal_id"], agent_id=actor["agent_id"], stride=session_stride):
+        derived_scoped = derive_open_replan_obligation_inventory(
+            runtime_root=runtime_root,
+            goal_id=actor["goal_id"],
+            goal=goal,
+            registry_path=controller.registry_path,
+        )
+    scoped_obligation = (derived_scoped.get("autonomous_replan_obligations_by_agent") or {}).get(actor["agent_id"])
+    assert scoped_obligation is not None
+    assert any(t.get("kind") == "periodic_review_due" and t.get("threshold") == 1 for t in scoped_obligation.get("triggers", []))
+
+    # 2. Sibling session isolation: a sibling session with no override (or a different scoped agent) still uses default cadence (6) and does not trigger after 1 turn.
+    from loopx.control_plane.turn_driver.managed_operator_policy import managed_session_stride_scope
+
+    derived_sibling = derive_open_replan_obligation_inventory(
+        runtime_root=runtime_root,
+        goal_id=actor["goal_id"],
+        goal=goal,
+        registry_path=controller.registry_path,
+    )
+    sibling_obligation = (derived_sibling.get("autonomous_replan_obligations_by_agent") or {}).get(actor["agent_id"])
+    assert not (
+        sibling_obligation
+        and any(t.get("kind") == "periodic_review_due" for t in sibling_obligation.get("triggers", []))
+    )
+
+    with managed_session_stride_scope(
+        goal_id=actor["goal_id"],
+        agent_id="other-sibling-agent",
+        stride=session_stride,
+    ):
+        derived_other_agent = derive_open_replan_obligation_inventory(
+            runtime_root=runtime_root,
+            goal_id=actor["goal_id"],
+            goal=goal,
+            registry_path=controller.registry_path,
+        )
+    other_agent_obligation = (derived_other_agent.get("autonomous_replan_obligations_by_agent") or {}).get(actor["agent_id"])
+    assert not (
+        other_agent_obligation
+        and any(t.get("kind") == "periodic_review_due" for t in other_agent_obligation.get("triggers", []))
+    )
+    goal_level_obligation = derived_other_agent.get("autonomous_replan_obligation")
+    assert not (
+        goal_level_obligation
+        and any(t.get("kind") == "periodic_review_due" for t in goal_level_obligation.get("triggers", []))
+    )
+
+    # 3. Goal explicit execution_profile precedence: explicit Goal cadence (6) wins over session override (1) and readback stays truthful.
+    goal_pinned_6 = {**goal, "execution_profile": {"replan_after_effective_turns": 6}}
+    derived_goal_pinned = derive_open_replan_obligation_inventory(
+        runtime_root=runtime_root,
+        goal_id=actor["goal_id"],
+        goal=goal_pinned_6,
+        registry_path=controller.registry_path,
+        session_stride=session_stride,
+    )
+    pinned_obligation = (derived_goal_pinned.get("autonomous_replan_obligations_by_agent") or {}).get(actor["agent_id"])
+    assert not (
+        pinned_obligation
+        and any(t.get("kind") == "periodic_review_due" for t in pinned_obligation.get("triggers", []))
+    )
+
+    mutate_project_registry(
+        controller.registry_path,
+        operation="pin_goal_replan_cadence",
+        reducer=lambda reg: next(g for g in reg["goals"] if g["id"] == actor["goal_id"]).setdefault(
+            "execution_profile", {}
+        ).__setitem__("replan_after_effective_turns", 6),
+    )
+    pinned_inspect = inspect_session_managed_operators(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=runtime_root,
+        session_id=sid,
+        include_catalog=False,
+    )
+    assert pinned_inspect["effective"]["metaDecisionOperators"]["stride"]["replanCadenceCount"] == 6
+    assert pinned_inspect["effective"]["metaDecisionOperators"]["stride"]["reason"] == "goal_execution_profile_precedence"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_live_managed_outcome_gap_vs_progress_drives_retrieval_gate_and_refresh_preservation(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+):
+    from loopx.capabilities.managed_operator_config import read_session_managed_operator_record
+
+    # Submit a real managed turn whose host reports validated_progress + outcome_gap (blocked).
+    gap_candidate = {
+        "result_kind": "validated_progress",
+        "classification": "blocked_gap_probe",
+        "summary": "Blocked by external prerequisite during real managed turn.",
+        "next_action": "Await prerequisite verification.",
+        "delivery_batch_scale": "implementation",
+        "delivery_outcome": "outcome_gap",
+        "vision_unchanged_reason": "Blocked on the same route.",
+        "progress_observation_json": json.dumps({
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "blocked",
+            "work_item_id": "__TODO_ID__",
+            "blocker_id": "blocked:external-prereq",
+            "evidence_ids": ["evidence:gap-probe-1"],
+        }),
+        "work_evidence": ["Observed unmet external prerequisite in managed turn"],
+        "validation_evidence": ["Verified blocked gap payload through real managed execution"],
+    }
+    service, session, actor, todo_id, obs, _capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, candidate=gap_candidate
+    )
+    store, controller, *_ = steward
+    sid = session["session_id"]
+    runtime_root = Path(controller.coordination_runtime_root)
+    _replace_todo_placeholder(Path(controller.codex_bin), todo_id)
+    if sid in controller.adapters:
+        controller.adapters.pop(sid).close_session()
+
+    configure_session_managed_operators(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=runtime_root,
+        session_id=sid,
+        body={
+            "preset": "long_horizon_bench",
+            "metaDecisionOperators": {
+                "ratchetGate": False,
+                "stagnationSelectiveReset": True,
+                "sessionRetrievalGated": True,
+            },
+            "stagnationParameters": {"noProgressTurnThreshold": 2},
+        },
+    )
+
+    accepted, created = service.submit(
+        sid,
+        agent_id=actor["agent_id"],
+        operation_id=f"op-gap-probe-{provider}-1",
+        todo_id=todo_id,
+    )
+    assert created is True
+    settled = controller.wait_for_turn(
+        session_id=accepted["session_id"],
+        turn_id=accepted["turn_id"],
+        timeout_sec=45,
+    )
+    assert settled["status"] == "completed"
+    native_res = settled["response"]["native_loopx"]
+    assert native_res["status"] == "committed", native_res
+    assert native_res["delivery_outcome"] == "outcome_gap"
+    assert native_res["todo_id"] == todo_id
+
+    # Persisted sidecar history carries verified delivery_outcome + todo_id; next inspection activates T_gated and counts stall=1.
+    record = read_session_managed_operator_record(
+        store._session_dir(sid),
+        store.load_session(sid),
+        current_goal_instance_id=session.get("goal_instance_id"),
+    )
+    assert record["recent_turns"][-1]["delivery_outcome"] == "outcome_gap"
+    assert record["recent_turns"][-1]["todo_id"] == todo_id
+
+    inspected = service.inspect(sid, agent_id=actor["agent_id"])
+    eff_ops = inspected["managed_operators"]["effective"]["metaDecisionOperators"]
+    assert eff_ops["sessionRetrievalGated"]["gateTriggered"] is True
+    assert eff_ops["stagnationSelectiveReset"]["consecutiveNoProgressTurns"] == 1
+
+    # Appending 2 repair failures triggers selective refresh and NEVER promotes the blocked outcome_gap turn into preserved_best_artifact.
+    for idx in (1, 2):
+        record_session_managed_turn_outcome(
+            store=store,
+            registry_path=controller.registry_path,
+            session_id=sid,
+            turn_id=f"t_gap_repair_{idx}",
+            turn_instance_id=f"managed-session.t_gap_repair_{idx}",
+            result={
+                "todo_id": todo_id,
+                "result_kind": "repair_required",
+                "delivery_outcome": "outcome_gap",
+                "validation": {"status": "failed", "summary": f"Simulated repair {idx}"},
+            },
+        )
+    adopted_after_gap = adopt_session_managed_operators_for_turn(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=runtime_root,
+        session_id=sid,
+        turn_id="t_gap_refresh",
+        turn_instance_id="managed-session.t_gap_refresh",
+        workspace_path=obs.parent,
+        permission_mode="workspace_write",
+        local_reader=True,
+    )
+    assert adopted_after_gap is not None
+    refresh = adopted_after_gap["checkpoint_context_refresh"]
+    assert refresh is not None
+    assert refresh["preserved_best_artifact"] is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_live_managed_outcome_progress_control_keeps_gate_closed_and_preserves_artifact(
+    steward,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+):
+    progress_candidate = {
+        "result_kind": "validated_progress",
+        "classification": "advancing_progress_control",
+        "summary": "Delivered verified progress slice on managed turn.",
+        "next_action": "Continue next slice.",
+        "delivery_batch_scale": "implementation",
+        "delivery_outcome": "outcome_progress",
+        "vision_unchanged_reason": "Advancing along current route.",
+        "work_evidence": ["Delivered verified progress slice"],
+        "validation_evidence": ["Independent validator passed"],
+    }
+    service, session, actor, todo_id, obs, _capture = managed_fixture(
+        steward, tmp_path, monkeypatch, provider, validator=False, candidate=progress_candidate
+    )
+    store, controller, *_ = steward
+    sid = session["session_id"]
+    runtime_root = Path(controller.coordination_runtime_root)
+
+    configure_session_managed_operators(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=runtime_root,
+        session_id=sid,
+        body={
+            "preset": "long_horizon_bench",
+            "metaDecisionOperators": {
+                "ratchetGate": False,
+                "stagnationSelectiveReset": True,
+                "sessionRetrievalGated": True,
+            },
+            "stagnationParameters": {"noProgressTurnThreshold": 2},
+        },
+    )
+
+    accepted, created = service.submit(
+        sid,
+        agent_id=actor["agent_id"],
+        operation_id=f"op-progress-ctrl-{provider}-1",
+        todo_id=todo_id,
+    )
+    assert created is True
+    settled = controller.wait_for_turn(
+        session_id=accepted["session_id"],
+        turn_id=accepted["turn_id"],
+        timeout_sec=45,
+    )
+    assert settled["status"] == "completed"
+    native_res = settled["response"]["native_loopx"]
+    assert native_res["status"] == "committed", native_res
+    assert native_res["delivery_outcome"] == "outcome_progress"
+    assert native_res["todo_id"] == todo_id
+
+    inspected = service.inspect(sid, agent_id=actor["agent_id"])
+    eff_ops = inspected["managed_operators"]["effective"]["metaDecisionOperators"]
+    assert eff_ops["sessionRetrievalGated"]["gateTriggered"] is False
+    assert eff_ops["stagnationSelectiveReset"]["consecutiveNoProgressTurns"] == 0
+
+    # After 2 subsequent failures, selective refresh preserves this verified advancing turn as preserved_best_artifact.
+    for idx in (1, 2):
+        record_session_managed_turn_outcome(
+            store=store,
+            registry_path=controller.registry_path,
+            session_id=sid,
+            turn_id=f"t_prog_repair_{idx}",
+            turn_instance_id=f"managed-session.t_prog_repair_{idx}",
+            result={
+                "todo_id": todo_id,
+                "result_kind": "repair_required",
+                "delivery_outcome": "outcome_gap",
+                "validation": {"status": "failed", "summary": f"Follow-up repair {idx}"},
+            },
+        )
+    adopted_after_prog = adopt_session_managed_operators_for_turn(
+        store=store,
+        registry_path=controller.registry_path,
+        runtime_root=runtime_root,
+        session_id=sid,
+        turn_id="t_prog_refresh",
+        turn_instance_id="managed-session.t_prog_refresh",
+        workspace_path=obs.parent,
+        permission_mode="workspace_write",
+        local_reader=True,
+    )
+    assert adopted_after_prog is not None
+    refresh = adopted_after_prog["checkpoint_context_refresh"]
+    assert refresh is not None
+    assert refresh["preserved_best_artifact"] is not None
+    assert refresh["preserved_best_artifact"]["todo_id"] == todo_id
