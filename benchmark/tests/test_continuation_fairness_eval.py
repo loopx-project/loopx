@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from benchmark.runtime.continuation_fairness_eval import (
+    CONTINUATION_FAIRNESS_SCHEMA_VERSION,
+    CaseTrajectoryRecord,
+    compute_jain_fairness_index,
+    evaluate_paired_continuation_fairness,
+    render_continuation_fairness_markdown,
+)
+from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+
+
+def _make_record(
+    *,
+    case_id: str,
+    arm_id: str,
+    model_id: str = "gpt-5.4",
+    budget_tier: str = "8h_active",
+    total_turns: int = 20,
+    acceptance_met: bool = True,
+    first_acceptance_turn: int | None = 12,
+    closed_proactively: bool = False,
+    closeout_turn: int | None = None,
+    active_compute_ms: int = 28_800_000,
+    excluded_non_active_ms: int = 1_200_000,
+    wasted_active_ms_after_acceptance: int = 0,
+    agent_turn_counts: dict[str, int] | None = None,
+    priority_inversion_count: int = 0,
+    control_plane_overhead_ratio: float | None = 0.018,
+) -> CaseTrajectoryRecord:
+    return CaseTrajectoryRecord(
+        case_id=case_id,
+        arm_id=arm_id,
+        model_id=model_id,
+        budget_tier=budget_tier,
+        total_turns=total_turns,
+        acceptance_met=acceptance_met,
+        first_acceptance_turn=first_acceptance_turn,
+        closed_proactively=closed_proactively,
+        closeout_turn=closeout_turn,
+        active_compute_ms=active_compute_ms,
+        excluded_non_active_ms=excluded_non_active_ms,
+        wasted_active_ms_after_acceptance=wasted_active_ms_after_acceptance,
+        agent_turn_counts=agent_turn_counts if agent_turn_counts is not None else {"a": 10, "b": 10},
+        priority_inversion_count=priority_inversion_count,
+        control_plane_overhead_ratio=control_plane_overhead_ratio,
+    )
+
+
+def test_paired_improvement_across_closeout_waste_and_fairness() -> None:
+    baseline = [
+        _make_record(
+            case_id="case_vliw_deep",
+            arm_id="baseline",
+            total_turns=24,
+            acceptance_met=True,
+            first_acceptance_turn=14,
+            closed_proactively=False,
+            closeout_turn=None,
+            active_compute_ms=30_000_000,
+            wasted_active_ms_after_acceptance=9_000_000,
+            agent_turn_counts={"agent_a": 24, "agent_b": 0},
+            priority_inversion_count=2,
+            control_plane_overhead_ratio=0.022,
+        ),
+        _make_record(
+            case_id="case_frontier_mid",
+            arm_id="baseline",
+            total_turns=18,
+            acceptance_met=True,
+            first_acceptance_turn=12,
+            closed_proactively=True,
+            closeout_turn=16,
+            active_compute_ms=28_800_000,
+            wasted_active_ms_after_acceptance=4_000_000,
+            agent_turn_counts={"agent_a": 15, "agent_b": 3},
+            priority_inversion_count=1,
+            control_plane_overhead_ratio=0.019,
+        ),
+    ]
+    treatment = [
+        _make_record(
+            case_id="case_vliw_deep",
+            arm_id="treatment",
+            total_turns=15,
+            acceptance_met=True,
+            first_acceptance_turn=14,
+            closed_proactively=True,
+            closeout_turn=15,
+            active_compute_ms=22_000_000,
+            wasted_active_ms_after_acceptance=1_000_000,
+            agent_turn_counts={"agent_a": 8, "agent_b": 7},
+            priority_inversion_count=0,
+            control_plane_overhead_ratio=0.024,
+        ),
+        _make_record(
+            case_id="case_frontier_mid",
+            arm_id="treatment",
+            total_turns=13,
+            acceptance_met=True,
+            first_acceptance_turn=12,
+            closed_proactively=True,
+            closeout_turn=13,
+            active_compute_ms=25_000_000,
+            wasted_active_ms_after_acceptance=800_000,
+            agent_turn_counts={"agent_a": 7, "agent_b": 6},
+            priority_inversion_count=0,
+            control_plane_overhead_ratio=0.021,
+        ),
+    ]
+
+    report = evaluate_paired_continuation_fairness(baseline, treatment)
+    assert report.schema_version == CONTINUATION_FAIRNESS_SCHEMA_VERSION
+    assert report.verdict == "improved"
+    assert report.regression_flags == ()
+    assert set(report.improvement_signals) == {
+        "unnecessary_continuation_reduced",
+        "wasted_active_compute_saved",
+        "jain_fairness_improved",
+        "peer_starvation_reduced",
+        "priority_inversions_reduced",
+    }
+    assert report.net_saved_active_ms == 11_800_000
+    assert report.net_saved_wasted_active_ms == 11_200_000
+    assert report.baseline.mean_unnecessary_continuation_turns == pytest.approx(7.0)
+    assert report.treatment.mean_unnecessary_continuation_turns == pytest.approx(1.0)
+    assert report.treatment.proactive_closeout_precision == pytest.approx(1.0)
+    assert report.treatment.proactive_closeout_recall == pytest.approx(1.0)
+    assert report.delta_starvation_agent_instances == -1
+    assert report.delta_priority_inversions == -3
+    assert report.treatment.control_plane_overhead_under_5pct is True
+
+    md = render_continuation_fairness_markdown(report)
+    assert "# Paired Continuation, Proactive Closeout & Slot Fairness Evaluation" in md
+    assert classify_private_text(md, categories=TEXT_OWNER_CATEGORIES) is None
+    assert classify_private_text(json.dumps(report.to_dict()), categories=TEXT_OWNER_CATEGORIES) is None
+
+
+def test_premature_closeout_and_overhead_regression_prevent_improved_verdict() -> None:
+    baseline = [
+        _make_record(
+            case_id="case_a",
+            arm_id="baseline",
+            total_turns=20,
+            acceptance_met=True,
+            first_acceptance_turn=14,
+            closed_proactively=False,
+            closeout_turn=None,
+            active_compute_ms=20_000_000,
+            wasted_active_ms_after_acceptance=5_000_000,
+            agent_turn_counts={"a": 10, "b": 10},
+            control_plane_overhead_ratio=0.02,
+        )
+    ]
+    treatment = [
+        _make_record(
+            case_id="case_a",
+            arm_id="treatment",
+            total_turns=10,
+            acceptance_met=False,
+            first_acceptance_turn=None,
+            closed_proactively=True,
+            closeout_turn=10,
+            active_compute_ms=10_000_000,
+            wasted_active_ms_after_acceptance=0,
+            agent_turn_counts={"a": 10, "b": 0},
+            priority_inversion_count=1,
+            control_plane_overhead_ratio=0.062,
+        )
+    ]
+
+    report = evaluate_paired_continuation_fairness(baseline, treatment)
+    assert report.verdict == "mixed"
+    assert set(report.regression_flags) == {
+        "acceptance_rate_regressed",
+        "premature_closeout_regressed",
+        "starvation_regressed",
+        "fairness_regressed",
+        "priority_inversion_regressed",
+        "control_plane_overhead_exceeded_5pct",
+    }
+    assert report.treatment.proactive_closeout_precision == pytest.approx(0.0)
+    assert report.treatment.proactive_closeout_recall is None
+    assert report.treatment.control_plane_overhead_under_5pct is False
+
+
+def test_comparability_and_record_invariant_guards_fail_closed() -> None:
+    b = [_make_record(case_id="c1", arm_id="baseline", model_id="gpt-5.4")]
+    t_wrong_model = [_make_record(case_id="c1", arm_id="treatment", model_id="gemini-3")]
+    with pytest.raises(ValueError, match="model_id mismatch"):
+        evaluate_paired_continuation_fairness(b, t_wrong_model)
+
+    t_wrong_tier = [_make_record(case_id="c1", arm_id="treatment", budget_tier="12h_active")]
+    with pytest.raises(ValueError, match="budget_tier mismatch"):
+        evaluate_paired_continuation_fairness(b, t_wrong_tier)
+
+    t_wrong_case = [_make_record(case_id="c2", arm_id="treatment")]
+    with pytest.raises(ValueError, match="Paired case_id mismatch"):
+        evaluate_paired_continuation_fairness(b, t_wrong_case)
+
+    with pytest.raises(ValueError, match="wasted_active_ms_after_acceptance cannot exceed"):
+        _make_record(
+            case_id="c_bad",
+            arm_id="baseline",
+            active_compute_ms=1000,
+            wasted_active_ms_after_acceptance=2000,
+        )
+
+    with pytest.raises(ValueError, match="first_acceptance_turn must be null"):
+        _make_record(
+            case_id="c_bad2",
+            arm_id="baseline",
+            acceptance_met=False,
+            first_acceptance_turn=3,
+        )
+
+
+def test_jain_fairness_index_and_single_agent_unmeasured_preservation() -> None:
+    assert compute_jain_fairness_index([5, 5, 5]) == pytest.approx(1.0)
+    assert compute_jain_fairness_index([10, 0]) == pytest.approx(0.5)
+    assert compute_jain_fairness_index([10]) is None
+    assert compute_jain_fairness_index([0, 0]) is None
+
+    b = [
+        _make_record(
+            case_id="single",
+            arm_id="baseline",
+            agent_turn_counts={"solo": 12},
+            control_plane_overhead_ratio=None,
+        )
+    ]
+    t = [
+        _make_record(
+            case_id="single",
+            arm_id="treatment",
+            agent_turn_counts={"solo": 12},
+            control_plane_overhead_ratio=None,
+        )
+    ]
+    report = evaluate_paired_continuation_fairness(b, t)
+    assert report.verdict == "neutral"
+    assert report.baseline.mean_jain_fairness_index is None
+    assert report.baseline.starvation_case_rate is None
+    assert report.baseline.control_plane_overhead_under_5pct is None
+
+
+def test_cli_json_markdown_and_fail_on_regression_exit_code(tmp_path: Path) -> None:
+    base_json = tmp_path / "baseline.json"
+    treat_json = tmp_path / "treatment.json"
+    reg_json = tmp_path / "regressed.json"
+
+    base_case = {
+        "case_id": "cli_case_1",
+        "model_id": "gpt-5.4",
+        "budget_tier": "8h_active",
+        "total_turns": 20,
+        "acceptance_met": True,
+        "first_acceptance_turn": 12,
+        "closed_proactively": False,
+        "closeout_turn": None,
+        "active_compute_ms": 20_000_000,
+        "excluded_non_active_ms": 500_000,
+        "wasted_active_ms_after_acceptance": 6_000_000,
+        "agent_turn_counts": {"a": 16, "b": 4},
+        "priority_inversion_count": 1,
+        "control_plane_overhead_ratio": 0.02,
+    }
+    good_treat = {
+        **base_case,
+        "total_turns": 13,
+        "closed_proactively": True,
+        "closeout_turn": 13,
+        "active_compute_ms": 14_500_000,
+        "wasted_active_ms_after_acceptance": 500_000,
+        "agent_turn_counts": {"a": 7, "b": 6},
+        "priority_inversion_count": 0,
+    }
+    bad_treat = {
+        **base_case,
+        "total_turns": 8,
+        "acceptance_met": False,
+        "first_acceptance_turn": None,
+        "closed_proactively": True,
+        "closeout_turn": 8,
+        "active_compute_ms": 8_000_000,
+        "wasted_active_ms_after_acceptance": 0,
+        "agent_turn_counts": {"a": 8, "b": 0},
+    }
+
+    base_json.write_text(json.dumps({"arm_id": "baseline", "cases": [base_case]}), encoding="utf-8")
+    treat_json.write_text(json.dumps({"arm_id": "treatment", "cases": [good_treat]}), encoding="utf-8")
+    reg_json.write_text(json.dumps({"arm_id": "treatment", "cases": [bad_treat]}), encoding="utf-8")
+
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.continuation_fairness_eval",
+            "--baseline",
+            str(base_json),
+            "--treatment",
+            str(treat_json),
+            "--fail-on-regression",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    parsed = json.loads(ok_proc.stdout)
+    assert parsed["verdict"] == "improved"
+    assert str(tmp_path) not in ok_proc.stdout
+
+    reg_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.continuation_fairness_eval",
+            "--baseline",
+            str(base_json),
+            "--treatment",
+            str(reg_json),
+            "--format",
+            "markdown",
+            "--fail-on-regression",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert reg_proc.returncode == 2
+    assert "premature_closeout_regressed" in reg_proc.stdout
+    assert str(tmp_path) not in reg_proc.stdout
