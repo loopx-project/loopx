@@ -1,0 +1,422 @@
+"""Tests for streaming Codex rollout cost, prompt-cache, active-clock, and 3D overhead analysis."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from benchmark.runtime.rollout_cost_overhead import (
+    SCHEMA_VERSION,
+    analyze_rollout_file,
+    analyze_rollout_lines,
+    is_control_plane_tool_call,
+    render_rollout_cost_markdown,
+)
+from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
+
+
+def _jsonl(records: list[dict[str, object]]) -> list[str]:
+    return [json.dumps(item) + "\n" for item in records]
+
+
+def _synthetic_rollout_records(*, heavy_control_plane: bool = False) -> list[dict[str, object]]:
+    records: list[dict[str, object]] = [
+        {
+            "type": "session_meta",
+            "timestamp": "2026-12-22T00:00:00.000Z",
+            "payload": {
+                "model_provider": "openai",
+                "cli_version": "0.162.1",
+                "history_mode": "paginated",
+                "memory_mode": "disabled",
+                "cwd": "/var/sandbox/example-workspace",
+                "creator_user_id": "user-should-never-appear",
+            },
+        },
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T00:00:01.000Z",
+            "payload": {
+                "type": "task_started",
+                "turn_id": "turn-1",
+                "model_context_window": 400000,
+            },
+        },
+        {
+            "type": "turn_context",
+            "timestamp": "2026-12-22T00:00:02.000Z",
+            "payload": {"model": "gpt-pro-test", "effort": "xhigh"},
+        },
+        {
+            "type": "token_usage_record",
+            "timestamp": "2026-12-22T00:00:10.000Z",
+            "payload": {
+                "usage": {
+                    "input_tokens": 20000,
+                    "cached_input_tokens": 16000,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 500,
+                    "reasoning_output_tokens": 300,
+                    "total_tokens": 20500,
+                },
+                "thread_token_usage": {
+                    "input_tokens": 20000,
+                    "cached_input_tokens": 16000,
+                    "cache_write_input_tokens": 0,
+                    "output_tokens": 500,
+                    "reasoning_output_tokens": 300,
+                    "total_tokens": 20500,
+                },
+            },
+        },
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T00:00:11.000Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "model_context_window": 400000,
+                    "last_token_usage": {"input_tokens": 20000, "cached_input_tokens": 16000, "output_tokens": 500},
+                    "total_token_usage": {"input_tokens": 20000, "cached_input_tokens": 16000, "output_tokens": 500},
+                },
+                "rate_limits": {"plan_type": "promax", "primary": {"used_percent": 12.0}},
+            },
+        },
+    ]
+
+    # Add 20 solver calls and either 0 or 3 control-plane calls to test <5% vs >=5%
+    second = 15
+    for idx in range(20):
+        call_id = f"solver_{idx}"
+        records.append(
+            {
+                "type": "response_item",
+                "timestamp": f"2026-12-22T00:01:{second % 60:02d}.000Z" if idx < 4 else f"2026-12-22T00:{2 + idx // 4:02d}:{(idx % 4) * 10:02d}.000Z",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "call_id": call_id,
+                    "name": "exec",
+                    "input": f"python3 solver_kernel.py --iter {idx} --repo /home/workspace/loopx",
+                },
+            }
+        )
+        records.append(
+            {
+                "type": "response_item",
+                "timestamp": f"2026-12-22T00:01:{(second + 2) % 60:02d}.000Z" if idx < 4 else f"2026-12-22T00:{2 + idx // 4:02d}:{(idx % 4) * 10 + 2:02d}.000Z",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": call_id,
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 2.0 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": "x" * 200},
+                    ],
+                },
+            }
+        )
+        second += 10
+
+    if heavy_control_plane:
+        for cp_idx in range(3):
+            cp_id = f"cp_{cp_idx}"
+            records.append(
+                {
+                    "type": "response_item",
+                    "timestamp": f"2026-12-22T00:08:{cp_idx * 10:02d}.000Z",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "call_id": cp_id,
+                        "name": "exec",
+                        "input": f"loopx quota context-read --select /task_context #{cp_idx}",
+                    },
+                }
+            )
+            records.append(
+                {
+                    "type": "response_item",
+                    "timestamp": f"2026-12-22T00:08:{cp_idx * 10 + 8:02d}.000Z",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": cp_id,
+                        "output": [
+                            {"type": "input_text", "text": "Script completed\nWall time 15.0 seconds\nOutput:\n"},
+                            {"type": "input_text", "text": "c" * 1000},
+                        ],
+                    },
+                }
+            )
+    else:
+        # 1 tiny control-plane call out of 21 -> 4.76% tool overhead, <5% context & wall
+        records.append(
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-22T00:08:00.000Z",
+                "payload": {
+                    "type": "custom_tool_call",
+                    "call_id": "cp_0",
+                    "name": "exec",
+                    "input": "loopx status --format json",
+                },
+            }
+        )
+        records.append(
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-22T00:08:01.000Z",
+                "payload": {
+                    "type": "custom_tool_call_output",
+                    "call_id": "cp_0",
+                    "output": [
+                        {"type": "input_text", "text": "Script completed\nWall time 0.5 seconds\nOutput:\n"},
+                        {"type": "input_text", "text": "ok"},
+                    ],
+                },
+            }
+        )
+
+    # Simulate a 600s intra-turn retry/quota-wait stall (must be excluded from active compute!)
+    records.append(
+        {
+            "type": "compacted",
+            "timestamp": "2026-12-22T00:18:01.000Z",
+            "payload": {
+                "window_number": 1,
+                "latest_token_usage_record": {"usage": {"input_tokens": 320000}},
+            },
+        }
+    )
+    records.append(
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T00:18:11.000Z",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "turn-1",
+                "duration_ms": 1090000,
+                "time_to_first_token_ms": 4200,
+            },
+        }
+    )
+    # Inter-turn pause of 120s (also excluded from active compute!)
+    records.append(
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T00:20:11.000Z",
+            "payload": {"type": "task_started", "turn_id": "turn-2"},
+        }
+    )
+    records.append(
+        {
+            "type": "token_usage_record",
+            "timestamp": "2026-12-22T00:20:21.000Z",
+            "payload": {
+                "usage": {
+                    "input_tokens": 80000,
+                    "cached_input_tokens": 74000,
+                    "cache_write_input_tokens": 1000,
+                    "output_tokens": 1500,
+                    "reasoning_output_tokens": 900,
+                    "total_tokens": 81500,
+                },
+                "thread_token_usage": {
+                    "input_tokens": 100000,
+                    "cached_input_tokens": 90000,
+                    "cache_write_input_tokens": 1000,
+                    "output_tokens": 2000,
+                    "reasoning_output_tokens": 1200,
+                    "total_tokens": 102000,
+                },
+            },
+        }
+    )
+    records.append(
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T00:20:31.000Z",
+            "payload": {
+                "type": "task_complete",
+                "turn_id": "turn-2",
+                "duration_ms": 20000,
+                "time_to_first_token_ms": 3800,
+            },
+        }
+    )
+    return records
+
+
+def test_control_plane_classifier_avoids_repo_path_false_positives() -> None:
+    assert is_control_plane_tool_call("exec", "loopx status --format json") is True
+    assert is_control_plane_tool_call("exec", "cd work && /opt/bin/loopx-context session x timeline") is True
+    assert is_control_plane_tool_call("exec", "python3 -m loopx.cli status") is True
+    assert is_control_plane_tool_call("mcp__loopx_board", "{}") is True
+    # Ordinary solver command inside a path containing "loopx" must NOT be classified as control-plane
+    assert is_control_plane_tool_call("exec", "python3 /home/workspace/loopx/solver.py") is False
+    assert is_control_plane_tool_call("exec", "pytest tests/test_kernel.py") is False
+
+
+def test_streaming_analysis_accounts_cache_active_clock_and_under_5pct_overhead() -> None:
+    report = analyze_rollout_lines(
+        _jsonl(_synthetic_rollout_records(heavy_control_plane=False)),
+        rollout_label="/var/sandbox/runs/vliw-1098.jsonl",
+        active_gap_threshold_seconds=300.0,
+    )
+    assert report["schema_version"] == SCHEMA_VERSION
+    # Host directory must be stripped from rollout_label
+    assert report["rollout_label"] == "vliw-1098.jsonl"
+    assert report["integrity"]["parse_clean"] is True
+    assert report["session_metadata"]["billing_usd"] == "unknown"
+    assert report["token_and_cache"]["usage_source"] == "token_usage_record"
+    assert report["token_and_cache"]["input_tokens"] == 100000
+    assert report["token_and_cache"]["cached_input_tokens"] == 90000
+    assert report["token_and_cache"]["uncached_input_tokens"] == 10000
+    assert report["token_and_cache"]["prompt_cache_hit_ratio"] == 0.9
+    assert report["token_and_cache"]["peak_context_tokens"] == 320000
+    assert report["token_and_cache"]["peak_context_utilization_ratio"] == 0.8
+    assert report["token_and_cache"]["compaction_event_count"] == 1
+
+    # Active clock must exclude both the 600s intra-turn idle gap and the 120s inter-turn gap
+    clk = report["active_clock"]
+    assert clk["excluded_idle_gap_seconds"] == 600.0
+    assert clk["excluded_inter_turn_gap_seconds"] == 120.0
+    assert clk["excluded_non_active_seconds"] == 720.0
+    assert clk["active_compute_seconds"] == 511.0
+    assert clk["raw_wall_span_seconds"] == 1231.0
+    assert clk["meets_eight_hour_slot_floor"] is False
+    assert clk["avg_time_to_first_token_ms"] == 4000.0
+
+    # 3D control-plane overhead under 5%
+    ovh = report["control_plane_overhead"]
+    assert ovh["total_tool_calls"] == 21
+    assert ovh["control_plane_tool_calls"] == 1
+    assert ovh["under_limit"] is True
+    assert ovh["exceeded_dimensions"] == []
+    assert ovh["control_plane_tool_overhead_ratio"] < 0.05
+    assert ovh["control_plane_context_overhead_ratio"] < 0.05
+    assert ovh["control_plane_wall_overhead_ratio"] < 0.05
+
+    # Public-safety audit on JSON + Markdown output
+    rendered_json = json.dumps(report, ensure_ascii=False)
+    rendered_md = render_rollout_cost_markdown(report)
+    assert "example-workspace" not in rendered_json
+    assert "user-should-never-appear" not in rendered_json
+    assert classify_private_text(rendered_json, categories=TEXT_OWNER_CATEGORIES) is None
+    assert classify_private_text(rendered_md, categories=TEXT_OWNER_CATEGORIES) is None
+
+
+def test_overhead_violation_and_cli_exit_code_2(tmp_path: Path) -> None:
+    rollout = tmp_path / "heavy_cp_rollout.jsonl"
+    rollout.write_text("".join(_jsonl(_synthetic_rollout_records(heavy_control_plane=True))), encoding="utf-8")
+
+    report = analyze_rollout_file(rollout, active_gap_threshold_seconds=300.0)
+    ovh = report["control_plane_overhead"]
+    assert ovh["under_limit"] is False
+    assert set(ovh["exceeded_dimensions"]) == {"tool", "context", "wall"}
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.rollout_cost_overhead",
+            "--rollout",
+            str(rollout),
+            "--fail-on-overhead-exceeded",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 2
+    parsed = json.loads(proc.stdout)
+    assert parsed["control_plane_overhead"]["under_limit"] is False
+
+
+def test_token_count_fallback_and_unmeasured_dimensions_preserve_none() -> None:
+    records: list[dict[str, object]] = [
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T01:00:00.000Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "model_context_window": 256000,
+                    "last_token_usage": {
+                        "input_tokens": 10000,
+                        "cached_input_tokens": 5000,
+                        "output_tokens": 250,
+                    },
+                    "total_token_usage": {
+                        "input_tokens": 10000,
+                        "cached_input_tokens": 5000,
+                        "output_tokens": 250,
+                        "total_tokens": 10250,
+                    },
+                },
+            },
+        },
+        # Duplicate token_count snapshot should be deduplicated
+        {
+            "type": "event_msg",
+            "timestamp": "2026-12-22T01:00:05.000Z",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "model_context_window": 256000,
+                    "last_token_usage": {
+                        "input_tokens": 10000,
+                        "cached_input_tokens": 5000,
+                        "output_tokens": 250,
+                    },
+                    "total_token_usage": {
+                        "input_tokens": 10000,
+                        "cached_input_tokens": 5000,
+                        "output_tokens": 250,
+                        "total_tokens": 10250,
+                    },
+                },
+            },
+        },
+    ]
+    report = analyze_rollout_lines(_jsonl(records))
+    assert report["token_and_cache"]["usage_source"] == "event_msg:token_count"
+    assert report["token_and_cache"]["request_count"] == 1
+    assert report["token_and_cache"]["prompt_cache_hit_ratio"] == 0.5
+    # Zero tool calls => ratios and under_limit must stay None (never fabricate pass)
+    ovh = report["control_plane_overhead"]
+    assert ovh["control_plane_tool_overhead_ratio"] is None
+    assert ovh["control_plane_context_overhead_ratio"] is None
+    assert ovh["control_plane_wall_overhead_ratio"] is None
+    assert ovh["under_limit"] is None
+
+
+def test_malformed_jsonl_fails_closed_when_requested(tmp_path: Path) -> None:
+    bad = tmp_path / "malformed.jsonl"
+    bad.write_text("{not-json}\n" + json.dumps({"type": "session_meta", "payload": {}}) + "\n", encoding="utf-8")
+    report = analyze_rollout_file(bad)
+    assert report["integrity"]["malformed_line_count"] == 1
+    assert report["integrity"]["parse_clean"] is False
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.rollout_cost_overhead",
+            "--rollout",
+            str(bad),
+            "--fail-on-malformed",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 2
