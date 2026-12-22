@@ -354,6 +354,7 @@ def collect_status(
             include_goal_subagent_configuration
         ),
         events_for_goal=rollout_events.events_for_goal,
+        agent_lane_id=agent_lane_id,
     )
     if scoped_index is not None:
         runtime_summaries["run_history"] = ReplanRunHistory(
