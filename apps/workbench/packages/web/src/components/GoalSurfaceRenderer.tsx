@@ -12,7 +12,7 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { GoalReaderMenu } from './GoalReaderMenu';
 import { GoalDispatchOverview } from './GoalDispatchedAgentsStrip';
-import { CoreSummary, GoalSurfaceOverview, type GoalSurfaceReader } from './GoalSurfaceOverview';
+import { CoreSummary, GoalSurfaceOverview, SinceLastViewStrip, type GoalSurfaceReader } from './GoalSurfaceOverview';
 import { GoalConversationsList } from './GoalConversationsList';
 import { GoalSource } from './GoalHome';
 import { Popover } from './Popover';
@@ -20,10 +20,14 @@ import { ApiError, type AgentInfo, type Api } from '../api';
 import { offeredAgents } from './Pickers';
 import {
   GOAL_SURFACE_STAGES, describeSurfaceAction, describeSurfaceIssue, isGoalSurfaceStage, loopStateOf, measuredSamples, nextGoalSurfaceStage,
-  isA2UIBinding, readGoalSurfaceDocument, stageFromCycleStage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
+  isA2UIBinding, readGoalSurfaceDocument, stageFromCycleStage, surfaceModeStorage, synthesizeLocalGoalSurface, validateA2UISurface, validateGoalSurfaceDataModel,
   type A2UIValidationIssue, type AllowedSurfaceActionId, type GoalSurfaceActionResult, type GoalSurfaceChangedEvent, type GoalSurfaceDocument,
   type GoalSurfaceStage, type StitchLoop,
 } from '../a2ui/goal-surface';
+import {
+  buildGoalViewCheckpoint, diffSinceLastView, readGoalViewCheckpoint, writeGoalViewCheckpoint,
+  type GoalViewCheckpoint,
+} from '../a2ui/since-last-view';
 import type { LoopxGoalDetail } from '../loopx/goal-detail';
 import { failureLabel, loopxFailureOf } from '../loopx/status';
 import { formatDateTime, t, type MessageKey } from '../i18n';
@@ -189,9 +193,18 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   const [working, setWorking] = useState<AllowedSurfaceActionId | null>(null);
   const [outcome, setOutcome] = useState<{ actionId: AllowedSurfaceActionId; ok: boolean; message: string } | null>(null);
   const [confirming, setConfirming] = useState<{ actionId: AllowedSurfaceActionId; payload?: Record<string, unknown> } | null>(null);
+  const [viewBaseline, setViewBaseline] = useState<{ scope: string; checkpoint: GoalViewCheckpoint | null }>(() => ({
+    scope: `${hostKey}\0${goalId}`,
+    checkpoint: readGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId),
+  }));
   const panelId = useId();
   const mountedRef = useRef(true);
   const scopeRef = useRef({ hostKey, goalId });
+
+  const viewScope = `${hostKey}\0${goalId}`;
+  if (viewBaseline.scope !== viewScope) {
+    setViewBaseline({ scope: viewScope, checkpoint: readGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId) });
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -352,11 +365,13 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
   liveScopeRef.current = liveScope;
   const issues = useMemo(() => (document && liveData ? [...validateA2UISurface(document.surface), ...validateGoalSurfaceDataModel(liveData, goalId)] : []), [document, liveData, goalId]);
   const isAgentSurface = document?.source === 'agent_override' && !ready?.refused && !issues.length;
+  const hasLoop = Boolean(ready?.loops.length);
   const exploration = ready?.exploration;
   const canExplore = exploration && renderExploration && !ready.refused && !issues.length;
-  const monitoring = canExplore && !isAgentSurface && projection;
+  const monitoring = canExplore && !isAgentSurface && !hasLoop && projection;
   const reload = () => setRevision(value => value + 1);
   const viewed = document?.stage ?? stage ?? current;
+  const showBar = more || hasLoop || stage !== null;
   const busy = working !== null || reading;
   const generationBusy = busy || generating;
   const canGenerate = !!ready?.writable && !!(document?.generation || generation);
@@ -575,14 +590,38 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
     </>}
   </GoalReaderMenu>;
   const overview = reader?.goal.goalId === goalId && !ready?.refused && !issues.length ? reader : undefined;
+  const currentCheckpoint = useMemo(() => (
+    ready && liveData && !ready.refused && !issues.length
+      ? buildGoalViewCheckpoint(liveData, ready.detail, overview?.tree, undefined, current)
+      : null
+  ), [ready, liveData, issues.length, overview?.tree, current]);
+  const storedBaseline = viewBaseline.scope === viewScope ? viewBaseline.checkpoint : null;
+  useEffect(() => {
+    if (!currentCheckpoint || storedBaseline !== null) return;
+    writeGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId, currentCheckpoint);
+    setViewBaseline({ scope: viewScope, checkpoint: currentCheckpoint });
+  }, [currentCheckpoint, storedBaseline, hostId, goalId, viewScope]);
+  const sinceItems = useMemo(
+    () => (currentCheckpoint ? diffSinceLastView(storedBaseline, currentCheckpoint) : []),
+    [storedBaseline, currentCheckpoint],
+  );
+  const acknowledgeChanges = () => {
+    if (!currentCheckpoint) return;
+    writeGoalViewCheckpoint(surfaceModeStorage(), hostId, goalId, currentCheckpoint);
+    setViewBaseline({ scope: viewScope, checkpoint: currentCheckpoint });
+  };
+  const sinceChanges = storedBaseline && sinceItems.length > 0
+    ? { seenAt: storedBaseline.seenAt, items: sinceItems, onAcknowledge: acknowledgeChanges }
+    : null;
   const core = overview?.turns && <CoreSummary turns={overview.turns} />;
   let content: ReactNode;
   if (document && ready && liveData) {
     const ctx: SurfaceContext = {
-      data: liveData, detail: ready.detail, editorial: !!overview && !isAgentSurface,
+      data: liveData, detail: ready.detail, editorial: !!overview && !isAgentSurface && viewed === 'explore',
       hero: isAgentSurface && banner ? { id: banner.id, original: overview &&
         <GoalSource goalId={goalId} token={token} summary={overview.goal.objective || overview.goal.title} /> } : undefined,
       core: monitoring ? null : core,
+      onOpenAcceptance: overview ? () => overview.onOpen('acceptance') : undefined,
       writable: ready.writable, busy, busyAction: working, run,
     };
     content = <GoalSurfaceCanvas surface={document.surface} ctx={ctx}
@@ -595,19 +634,35 @@ function GoalSurfaceRenderer({ api, surfaceEvent, hostId = null, token, goalId, 
       <button type="button" className="ghost" onClick={reload}>{t('common.retry')}</button>
     </div>;
   } else {
-    content = <div className="gs-state gs-skeleton" role="status" aria-busy="true">{t('a2ui.state.loading')}</div>;
+    content = <div className="gs-state gs-skeleton" role="status" aria-busy="true">
+      <span className="gs-skel-label">{t('a2ui.state.loading')}</span>
+      <div className="gs-skeleton-stack" aria-hidden="true">
+        <div className="gs-skel-block gs-skel-hero" />
+        <div className="gs-skel-grid">
+          <div className="gs-skel-block gs-skel-metric" />
+          <div className="gs-skel-block gs-skel-metric" />
+        </div>
+        <div className="gs-skel-block gs-skel-row" />
+      </div>
+    </div>;
   }
 
   function wrapOverview(canvas: ReactNode) {
-    return overview && liveData && ready ? <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData}>
+    if (overview && liveData && ready && viewed === 'explore') {
+      return <GoalSurfaceOverview reader={overview} token={token} detail={ready.detail} data={liveData} sinceChanges={sinceChanges}>
+        {canvas}
+      </GoalSurfaceOverview>;
+    }
+    return <>
+      {sinceChanges && <SinceLastViewStrip {...sinceChanges} />}
       {canvas}
-    </GoalSurfaceOverview> : canvas;
+    </>;
   }
 
   return <div ref={page} className="gs" data-generating={generating ? 'true' : undefined} data-busy={reading && document ? 'true' : undefined}>
     {headerSlot ? menu : <div className="gs-local-tools">{!(headerSlot || reader) && tools}{menu}</div>}
     {feedback}
-    <div className="gs-bar" hidden={!more}>
+    <div className="gs-bar" hidden={!showBar}>
       <ol className="gs-stages" aria-label={t('a2ui.stage.label')}>
         {GOAL_SURFACE_STAGES.map((name, index) => <li key={name}>
           <button type="button" className="gs-stage" data-testid={`goal-surface-stage-${name}`} aria-pressed={viewed === name}
