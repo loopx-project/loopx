@@ -841,6 +841,30 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
 
     assert ready["retry_operation"] == "advancement." + "c" * 40 + ".quota-retry.2"
 
+    # Enter the same sequence from a verified pair, never from a suffix alone.
+    slot = quota_op.removesuffix(".quota-retry.1")
+    pair = make_params(now_ms=completed_ms + 120_000, op=slot + ".precommit-retry")
+    basis = pair["continuation_retry"]
+    basis.pop("quota_attempt")
+    basis["prior"]["created_at"] = "2026-01-15T09:59:45Z"
+    source = basis["preparation_source"] = {
+        **basis["prior"], "client_turn_id": "managed." + slot,
+        "loopx_request": {**req, "turn_instance_id": "managed-session." + slot},
+        "created_at": "2026-01-15T09:58:00Z", "completed_at": "2026-01-15T09:58:15Z",
+    }
+    method = "collaboration.session.managed_turn.admit"
+    assert effect_runtime_result(method, pair)["retry_operation"] == quota_op
+    for field in ("prior", "preparation_source"):
+        for delta in (
+            {"started_at": completed_at}, {"automatic_advancement": False}, {"delta_count": 1},
+            {"error_code": "runtime_unavailable"}, {"upstream_turn_id": "started"},
+            {"first_event_at": completed_at}, {"response": {}}, {"loopx_request": req},
+        ):
+            changed = {**basis, field: {**basis[field], **delta}}
+            assert effect_runtime_result(method, {**pair, "continuation_retry": changed}) == {"retry_allowed": False}
+    for delta in ({"journal": "unknown"}, {"preparation_source": {**source, "completed_at": completed_at}}):
+        assert effect_runtime_result(method, {**pair, "continuation_retry": {**basis, **delta}}) == {"retry_allowed": False}
+
     # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
     for bad in [
         make_params(now_ms=completed_ms + 10_000_000, op="advancement." + "c" * 40 + ".precommit-retry"),

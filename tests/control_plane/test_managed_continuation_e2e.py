@@ -17,6 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
+    "delayed", "delayed-choice",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -40,6 +41,9 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     legacy_gate = mode == "legacy-choice-gate"
     if legacy_gate:
         mode = "single-after-gate"
+    delayed = mode in ("delayed", "delayed-choice")
+    if delayed:
+        mode = "single" if mode == "delayed" else "alternate"
     single = mode in ("single", "resume-one", "repaired")
     waited = mode in ("resume-one", "resume-choice", "choose-after-wait")
     selection_gap = mode in ("selection-gap", "selection-gap-intervening")
@@ -229,11 +233,11 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             return assemble({**plan, "route": {**plan["route"], "would_invoke_host": False}})
 
         monkeypatch.setattr(host_candidate, "_assemble_loopx_turn_host_request", unavailable_route)
-    if mode == "repaired":
+    if mode == "repaired" or delayed:
         from loopx.capabilities.native_chat import steward_monitor_turns
         from loopx.hosts.errors import CodexChatAgentError
 
-        # Fail both preparations before any host turn. Repair alone is not a new attempt.
+        # Fail both preparations before any host turn. No immediate third attempt.
         rejected = []
         monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
 
@@ -250,6 +254,38 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert retry["client_turn_id"] == first["client_turn_id"] + ".precommit-retry"
         assert all(t["status"] == "failed" and not t["response"] for t in (first, retry))
         assert dispatches == []
+        if delayed:
+            from datetime import datetime
+            from loopx.capabilities.native_chat import managed_retry
+
+            due = int(datetime.fromisoformat(retry["completed_at"]).timestamp() * 1000) + 120_000
+            now = due - 1
+            monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: now * 1_000_000))
+            controller._steward_monitor_next_check.clear()
+            assert not pump_managed_session_monitors(controller)
+            assert dispatches == []
+            now = due
+            # Missing event history or a nonmatching tail cannot open another attempt.
+            for method, value in (("recovery_events", []), ("previous_reply_turns", iter(()))):
+                with monkeypatch.context() as patch:
+                    patch.setattr(controller.store, method, lambda *a, **kw: value)
+                    controller._steward_monitor_next_check.clear()
+                    assert not pump_managed_session_monitors(controller)
+            failures = [first, retry]
+            if not single:
+                # Another cold start remains on the same backoff sequence.
+                with monkeypatch.context() as patch:
+                    patch.setattr(controller, "_ensure_adapter_locked", unavailable)
+                    controller._steward_monitor_next_check.clear()
+                    assert not pump_managed_session_monitors(controller)
+                third = controller.store.load_turn(sid, rejected[2])
+                assert third["client_turn_id"] == first["client_turn_id"] + ".quota-retry.1"
+                failures.append(third)
+                now = int(datetime.fromisoformat(third["completed_at"]).timestamp() * 1000) + 240_000
+            controller._steward_monitor_next_check.clear()
+            first, = pump_managed_session_monitors(controller)
+            assert first["client_turn_id"] == failures[0]["client_turn_id"] + (".quota-retry.1" if single else ".quota-retry.2")
+            assert all(controller.store.load_turn(sid, t["turn_id"]) == t for t in failures)
     elif mode == "recovered-limit":
         from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
         from loopx.control_plane.quota import spend_commit
@@ -618,7 +654,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
     monkeypatch.setattr(controller.project_contexts, "conversation_bindings", SimpleNamespace(read=unavailable))
     second, = pump_steward_monitors(controller)
     assert second["loopx_request"]["todo_id"] == expected_bound
-    assert second["client_turn_id"] == f"{first['client_turn_id']}.progress.1"
+    slot = failures[0]["client_turn_id"] if delayed else first["client_turn_id"]
+    assert second["client_turn_id"] == f"{slot}.progress.1"
     second_done = controller.wait_for_turn(session_id=sid, turn_id=second["turn_id"], timeout_sec=20)
     assert second_done["status"] == "completed", second_done.get("error")
     second_native = second_done["response"]["native_loopx"]

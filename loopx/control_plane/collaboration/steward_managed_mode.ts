@@ -856,9 +856,28 @@ function boundQuotaHandoff(session: JsonObject, request: JsonObject, prior: Json
   return lower !== null && lower <= start;
 }
 
-/** Multi-wave quota-exhausted recovery for zero-write bound advancements and
- * unbound choice selections. Non-quota and partial-effect failures remain
- * strictly fail-closed; cooldown and backoff are verified here in TS. */
+function failedBeforeDispatch(turn: JsonObject): boolean {
+  return turn.status === "failed" && turn.response === null && turn.upstream_turn_id === null
+    && turn.delta_count === 0 && turn.first_event_at === null && typeof turn.error_code === "string"
+    && ["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"].includes(turn.error_code);
+}
+
+/** Enter the existing backoff only after two matching automatic resume failures.
+ * Chat supplies adjacent error records and checks both event streams and journals. */
+function repeatedResumeFailure(
+  request: JsonObject, slot: string, first: JsonObject | null, retry: JsonObject, stop: bigint,
+): boolean {
+  if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
+      || first.origin !== "native_loopx" || first.loopx_execution !== true || first.automatic_advancement !== true
+      || !failedBeforeDispatch(first) || first.started_at !== null || retry.started_at !== null
+      || first.error_code !== "resume_failed" || retry.error_code !== "resume_failed"
+      || !isDeepStrictEqual(first.loopx_request, {...request, turn_instance_id: "managed-session." + slot})) return false;
+  const end = typeof first.completed_at === "string" ? parseTodoTimestampMicros(first.completed_at) : null;
+  const next = typeof retry.created_at === "string" ? parseTodoTimestampMicros(retry.created_at) : null;
+  return end !== null && next !== null && end < next && next <= stop;
+}
+
+/** One delayed retry sequence per slot, including bound work and unbound choices. */
 function quotaRecoveryAttempt(
   session: JsonObject,
   request: JsonObject,
@@ -899,18 +918,17 @@ function quotaRecoveryAttempt(
       ? {retry_allowed: false as const, next_eligible_at_ms: dueMs}
       : {retry_allowed: true as const, retry_operation: retryOperation};
   };
-  // A .quota-retry.<N> attempt can transiently fail before model dispatch
-  // (e.g. cold OAR resume_failed) with zero effects; recover with backoff.
-  const preDispatchCodes = new Set(["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"]);
   if (basis.pre_dispatch_recovery === true) {
     const validTarget = request.advancement_choices !== undefined
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    const preDispatchQualified = sameRequest && validTarget && ordinal > 0
-      && prior.status === "failed" && typeof prior.error_code === "string" && preDispatchCodes.has(prior.error_code)
-      && prior.response === null && prior.upstream_turn_id === null && prior.delta_count === 0
-      && prior.first_event_at === null && basis.journal === "absent";
-    if (!preDispatchQualified) return {retry_allowed: false};
+    if (!sameRequest || !validTarget || basis.journal !== "absent" || !failedBeforeDispatch(prior)) {
+      return {retry_allowed: false};
+    }
+    if (ordinal === 0 && (suffix !== "precommit-retry"
+        || !repeatedResumeFailure(request, slot, jsonObject(basis.preparation_source), prior, completedMicros))) {
+      return {retry_allowed: false};
+    }
     const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));
     return afterDelay(backoffSeconds);
   }
