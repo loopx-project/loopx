@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import re
+import subprocess
 import sys
+import threading
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -21,6 +26,32 @@ from loopx_supermemory import (  # noqa: E402
     run,
 )
 from loopx_supermemory.provider import doctor_report  # noqa: E402
+from loopx_supermemory.transport import PROTOCOL_MAX_ITEMS_BYTES, derive_source_ref  # noqa: E402
+
+ENVELOPED_SHA256_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def _assert_turn_memory_recall_contract(res: dict, expected_request_id: str) -> str:
+    """Mirror loopx/control_plane/capabilities/turn_memory.ts projectRecall() exactly."""
+    assert set(res.keys()) == {"ok", "schema_version", "operation", "request_id", "items"}
+    assert len(res) == 5
+    assert res["ok"] is True
+    assert res["schema_version"] == PROTOCOL
+    assert res["operation"] == "recall"
+    assert res["request_id"] == expected_request_id
+    items = res["items"]
+    assert isinstance(items, list)
+    assert len(items) <= 5
+    assert len(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8")) <= PROTOCOL_MAX_ITEMS_BYTES
+    seen: set[str] = set()
+    for item in items:
+        assert set(item.keys()) == {"source_ref", "text"}
+        assert len(item) == 2
+        assert isinstance(item["source_ref"], str) and ENVELOPED_SHA256_RE.match(item["source_ref"])
+        assert item["source_ref"] not in seen
+        seen.add(item["source_ref"])
+        assert isinstance(item["text"], str) and item["text"].strip() and "\0" not in item["text"]
+    return "recalled" if items else "empty"
 
 
 def _req(operation: str, *, goal_id: str, agent_id: str, goal_instance_id: str | None = "inst-1", query: str = "draft language"):
@@ -54,9 +85,52 @@ def test_cross_goal_and_recreated_goal_isolation(tmp_path: Path) -> None:
     client_zh = SyntheticSupermemoryClient(profile_zh, records)
     res_zh = run(_req("recall", goal_id="goal-zh", agent_id="agent-1"), directory=tmp_path, client_override=client_zh)
 
-    assert res_zh["ok"] is True
-    assert res_zh["namespace"] == ns_zh
-    assert [item["id"] for item in res_zh["items"]] == ["m-zh"]
+    assert _assert_turn_memory_recall_contract(res_zh, "c" * 64) == "recalled"
+    assert [item["source_ref"] for item in res_zh["items"]] == [
+        derive_source_ref(ns_zh, "m-zh", 1, records[0].text)
+    ]
+
+
+def test_empty_single_six_and_oversized_first_item_projection(tmp_path: Path) -> None:
+    ns = derive_namespace("goal-p", "inst-1", "agent-1")
+    profile = load_profile(tmp_path, "goal-p", "agent-1", "inst-1")
+
+    # Empty (0 records) -> valid empty projection
+    empty = run(
+        _req("recall", goal_id="goal-p", agent_id="agent-1", query="match"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, []),
+    )
+    assert _assert_turn_memory_recall_contract(empty, "c" * 64) == "empty"
+
+    # Single (1 record) -> valid recalled projection
+    single_rec = [MemoryRecord("m1", ns, "match one", revision=1)]
+    single = run(
+        _req("recall", goal_id="goal-p", agent_id="agent-1", query="match"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, single_rec),
+    )
+    assert _assert_turn_memory_recall_contract(single, "c" * 64) == "recalled"
+    assert len(single["items"]) == 1
+
+    # Six (6 records) -> capped to 5 by protocol limit
+    six_recs = [MemoryRecord(f"m{i}", ns, f"match item {i}", revision=i) for i in range(6)]
+    six = run(
+        _req("recall", goal_id="goal-p", agent_id="agent-1", query="match"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, six_recs),
+    )
+    assert _assert_turn_memory_recall_contract(six, "c" * 64) == "recalled"
+    assert len(six["items"]) == 5
+
+    # Oversized first item (default budget 400 tokens, estimate > 500 tokens) -> dropped, returns empty
+    oversized = [MemoryRecord("big", ns, "match " + "x" * 1500, revision=1)]
+    over_res = run(
+        _req("recall", goal_id="goal-p", agent_id="agent-1", query="match"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, oversized),
+    )
+    assert _assert_turn_memory_recall_contract(over_res, "c" * 64) == "empty"
 
 
 def test_retired_and_superseded_advice_suppressed_immediately(tmp_path: Path) -> None:
@@ -72,7 +146,8 @@ def test_retired_and_superseded_advice_suppressed_immediately(tmp_path: Path) ->
         directory=tmp_path,
         client_override=SyntheticSupermemoryClient(profile, records),
     )
-    assert [item["id"] for item in res["items"]] == ["r-new"]
+    assert _assert_turn_memory_recall_contract(res, "c" * 64) == "recalled"
+    assert [item["text"] for item in res["items"]] == ["release language active rule: bilingual summary"]
 
 
 def test_token_budget_and_max_items_caps(tmp_path: Path) -> None:
@@ -92,8 +167,90 @@ def test_token_budget_and_max_items_caps(tmp_path: Path) -> None:
         directory=tmp_path,
         client_override=SyntheticSupermemoryClient(profile, records),
     )
+    assert _assert_turn_memory_recall_contract(res, "c" * 64) == "recalled"
     assert len(res["items"]) <= 2
-    assert res["items"][0]["id"] == "m3"
+    assert res["items"][0]["text"] == "alpha " + "z" * 20
+
+
+def test_restricted_subprocess_env_private_config_and_safe_degrade(tmp_path: Path) -> None:
+    base_env = {
+        "PATH": os.environ.get("PATH", ""),
+        "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
+        "LANG": "C.UTF-8",
+        "PYTHONPATH": str(PKG_SRC),
+        "LOOPX_EXTENSION_DATA": str(tmp_path),
+    }
+
+    # Unconfigured directory -> safe empty degradation (exit 0)
+    req_bytes = json.dumps(_req("recall", goal_id="goal-s", agent_id="agent-1", query="hello")).encode("utf-8")
+    proc_empty = subprocess.run(
+        [sys.executable, "-m", "loopx_supermemory.provider"],
+        input=req_bytes,
+        capture_output=True,
+        env=base_env,
+        check=True,
+    )
+    assert proc_empty.stderr == b""
+    assert _assert_turn_memory_recall_contract(json.loads(proc_empty.stdout), "c" * 64) == "empty"
+
+    # Private extension config + local synthetic HTTP transport (no SUPERMEMORY_API_KEY env var)
+    expected_ns = derive_namespace("goal-s", "inst-1", "agent-1")
+    seen_auth: list[str] = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            seen_auth.append(self.headers.get("Authorization", ""))
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            payload = {
+                "results": [
+                    {
+                        "id": "sm-1",
+                        "containerTag": expected_ns,
+                        "content": "hello from private config",
+                        "score": 0.95,
+                        "metadata": {"revision": 1},
+                    }
+                ]
+            }
+            data = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def log_message(self, format: str, *args) -> None:  # noqa: A002
+            return
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        (tmp_path / "supermemory.key").write_text("synthetic-private-key\n", encoding="utf-8")
+        (tmp_path / "supermemory.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "loopx_supermemory_profile_v1",
+                    "endpoint": f"http://127.0.0.1:{port}",
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_ok = subprocess.run(
+            [sys.executable, "-m", "loopx_supermemory.provider"],
+            input=req_bytes,
+            capture_output=True,
+            env=base_env,
+            check=True,
+        )
+        parsed = json.loads(proc_ok.stdout)
+        assert _assert_turn_memory_recall_contract(parsed, "c" * 64) == "recalled"
+        assert parsed["items"][0]["text"] == "hello from private config"
+        assert seen_auth == ["Bearer synthetic-private-key"]
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_capture_refuses_writes_in_phase1_recall_only_mode(tmp_path: Path) -> None:
@@ -103,12 +260,24 @@ def test_capture_refuses_writes_in_phase1_recall_only_mode(tmp_path: Path) -> No
     assert res["external_writes_performed"] is False
 
 
-def test_doctor_is_read_only_and_reports_protocol() -> None:
+def test_doctor_is_read_only_and_has_no_duplicate_import_warning() -> None:
     doc = doctor_report()
     assert doc["ok"] is True
     assert doc["protocol"] == PROTOCOL
     assert doc["mode"] == "recall_only"
     assert doc["network_checked"] is False
+
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(PKG_SRC)
+    proc = subprocess.run(
+        [sys.executable, "-m", "loopx_supermemory.provider", "--doctor"],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=True,
+    )
+    assert "RuntimeWarning" not in proc.stderr
+    assert json.loads(proc.stdout)["ok"] is True
 
 
 def test_invalid_identity_rejected(tmp_path: Path) -> None:

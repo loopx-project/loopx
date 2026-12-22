@@ -70,12 +70,12 @@ def run(
         deadline=time.monotonic() + RECALL_DEADLINE_SECONDS,
     )
     items = client.recall(query)
+    # Exact 5-field turn_memory_provider_v1 recall response (no extra keys).
     return {
         "ok": True,
         "schema_version": PROTOCOL,
         "operation": "recall",
         "request_id": request["request_id"],
-        "namespace": profile.namespace,
         "items": items,
     }
 

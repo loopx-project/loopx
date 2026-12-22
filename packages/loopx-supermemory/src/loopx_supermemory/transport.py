@@ -3,11 +3,14 @@
 Enforces:
 - Strict namespace isolation (never returns records from another container tag).
 - Immediate suppression of retired/tombstoned advice.
-- Bounded top-k and approximate token budget to avoid prompt bloat / cache busting.
+- Exact ``turn_memory_provider_v1`` projection shape (``source_ref`` + ``text`` only).
+- Hard caps: <= 5 items, serialized JSON <= 4096 UTF-8 bytes, and token budget on every item
+  including the first.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import time
@@ -16,7 +19,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
 
-from .config import Profile
+from .config import PROTOCOL_MAX_ITEMS, Profile
+
+PROTOCOL_MAX_ITEMS_BYTES = 4096
 
 
 @dataclass(frozen=True)
@@ -40,6 +45,26 @@ def _approx_tokens(text: str) -> int:
     return max(1, math.ceil(len(text) / 3))
 
 
+def derive_source_ref(namespace: str, memory_id: str, revision: int, text: str) -> str:
+    """Return a deterministic ``sha256:<64 hex>`` digest matching ENVELOPED_SHA256_PATTERN."""
+    payload = json.dumps(
+        {
+            "namespace": namespace,
+            "memory_id": memory_id,
+            "revision": revision,
+            "text": text,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+
+def _serialized_items_bytes(items: list[dict[str, Any]]) -> int:
+    return len(json.dumps(items, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 def filter_and_bound_records(
     records: list[MemoryRecord],
     *,
@@ -47,7 +72,7 @@ def filter_and_bound_records(
     max_items: int,
     max_tokens: int,
 ) -> list[dict[str, Any]]:
-    """Filter strictly to ``expected_namespace``, drop retired/superseded, bound budget."""
+    """Filter strictly to ``expected_namespace``, drop retired/superseded, project & bound."""
     eligible = [
         r
         for r in records
@@ -55,24 +80,31 @@ def filter_and_bound_records(
         and not r.retired
         and r.superseded_by is None
         and r.text.strip()
+        and "\0" not in r.text
     ]
     eligible.sort(key=lambda r: (-r.score, -r.revision, r.memory_id))
+    item_cap = min(max_items, PROTOCOL_MAX_ITEMS)
     items: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
     used_tokens = 0
     for rec in eligible:
-        if len(items) >= max_items:
+        if len(items) >= item_cap:
             break
         cost = _approx_tokens(rec.text)
-        if items and used_tokens + cost > max_tokens:
+        # Enforce token budget on every item, including the first.
+        if used_tokens + cost > max_tokens:
+            continue
+        source_ref = derive_source_ref(rec.namespace, rec.memory_id, rec.revision, rec.text)
+        if source_ref in seen_refs:
             continue
         item: dict[str, Any] = {
-            "id": rec.memory_id,
+            "source_ref": source_ref,
             "text": rec.text,
-            "score": round(rec.score, 4),
-            "revision": rec.revision,
         }
-        if rec.surface:
-            item["surface"] = rec.surface
+        candidate = [*items, item]
+        if _serialized_items_bytes(candidate) > PROTOCOL_MAX_ITEMS_BYTES:
+            continue
+        seen_refs.add(source_ref)
         items.append(item)
         used_tokens += cost
     return items
@@ -133,17 +165,18 @@ class SupermemoryClient:
         return rem
 
     def recall(self, query: str) -> list[dict[str, Any]]:
+        # Safe degradation: return empty when endpoint or credentials are unconfigured.
         if not self._profile.endpoint:
-            raise RuntimeError("supermemory endpoint is not configured")
+            return []
         api_key = self._profile.api_key()
         if not api_key:
-            raise RuntimeError("supermemory API key env var is not set")
+            return []
         url = self._profile.endpoint.rstrip("/") + "/v3/search"
         body = json.dumps(
             {
                 "q": query,
                 "containerTag": self._profile.namespace,
-                "limit": self._profile.max_items,
+                "limit": min(self._profile.max_items, PROTOCOL_MAX_ITEMS),
             }
         ).encode("utf-8")
         req = urllib.request.Request(
