@@ -4024,6 +4024,8 @@ export const en: Messages = {
   'turns.spendRecovered': 'Quota charge confirmed',
   'turns.recovered': 'Progress recovered',
   'turns.initialWriteback': 'The initial write did not complete.',
+  'turns.repair_required': 'Repair needed',
+  'turns.replan_required': 'Replanning needed',
   'turns.verified': 'Verified',
   'turns.needs_user': 'Review',
   'turns.paused': 'Paused',

@@ -4022,6 +4022,8 @@ export const zh = {
   'turns.spendRecovered': '额度记录已确认',
   'turns.recovered': '进展已恢复',
   'turns.initialWriteback': '首次写回未完成。',
+  'turns.repair_required': '需修复',
+  'turns.replan_required': '需重新规划',
   'turns.verified': '已验真',
   'turns.needs_user': '需确认',
   'turns.paused': '已暂停',
