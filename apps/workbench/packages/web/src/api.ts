@@ -3358,6 +3358,10 @@ export class Api {
   autotitle(threadId: string): Promise<{ title: string }> {
     return this.request('POST', `/api/threads/${encodeURIComponent(threadId)}/autotitle`);
   }
+  /** The person's "name it again" on a Goal: re-summarizes the Goal title via the auto-titles extension. */
+  autotitleGoal(goalId: string): Promise<{ title: string }> {
+    return this.request('POST', `/api/loopx/goals/${encodeURIComponent(goalId)}/autotitle`);
+  }
   memorySources(extensionId: string): Promise<import('@calli/extension-api').MemorySource[]> {
     return this.request('GET', `/api/extensions/${encodeURIComponent(extensionId)}/memory/sources`);
   }

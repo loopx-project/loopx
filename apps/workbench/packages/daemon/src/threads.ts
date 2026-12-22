@@ -3413,6 +3413,7 @@ export class ThreadManager {
     agent: string;
     cwd: string;
     title?: string;
+    titleBy?: 'default' | 'auto' | 'user';
     permissionMode?: string;
     model?: string | null;
     effort?: string | null;
@@ -3502,6 +3503,7 @@ export class ThreadManager {
         ...(input.sectionId ? { sectionId: input.sectionId } : {}),
         ...(added ? { worktree: { root: added.tree.root, branch: added.tree.branch, of: cwd } } : inheritedWorktree ? { worktree: inheritedWorktree } : {}),
       });
+      if (input.titleBy) this.store.setTitleBy(thread.id, input.titleBy);
     } catch (err) {
       if (added) await removeWorktree(added.main, added.tree).catch(() => undefined);
       throw err;
@@ -3999,8 +4001,17 @@ export class ThreadManager {
         this.running.set(threadId, { turnId, fromQueue, stopRequests: 0, since: new Date().toISOString() });
         this.modelQueues.delete(threadId);
         this.store.updateThread(threadId, { status: 'running', workMode: thread.workMode ?? 'execute', hubTurnAt: new Date().toISOString() }, { touch: !input.childTaskReport });
-        if (thread.title === 'New thread' && !input.voiceSummary && !input.childTaskReport) {
-          const title = askedText(displayText).split('\n')[0].slice(0, 60) || (storedVideos.length ? storedVideos.every(v => isVideoType(v.mimeType)) ? '视频' : storedVideos[0].name : '图片');
+        const isPersonOrigin = input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.childTaskReport;
+        const isUntouchedDefault = thread.title === 'New thread' || (
+          isPersonOrigin &&
+          this.store.titleBy(threadId) === 'default' &&
+          !this.store.listEventsOfType(threadId, 'turn.started').some(
+            (e) => e.turnId && !e.data.imported && !e.data.fromTerminal && !e.data.control && !e.data.handover && !e.data.voiceSummary,
+          )
+        );
+        if (isUntouchedDefault && !input.voiceSummary && !input.childTaskReport) {
+          const firstLine = askedText(displayText).split('\n')[0];
+          const title = [...firstLine].slice(0, 60).join('') || (storedVideos.length ? storedVideos.every(v => isVideoType(v.mimeType)) ? '视频' : storedVideos[0].name : '图片');
           this.store.updateThread(threadId, { title });
           this.store.setTitleBy(threadId, 'default');
         }
@@ -4016,7 +4027,7 @@ export class ThreadManager {
           workMode: thread.workMode ?? 'execute',
           ...(delivery ? { coordination: delivery.source } : {}),
           ...(fromUser ? { fromUser: true } : {}),
-          userOrigin: input.fromUser === true && !delivery && !input.scheduled && !input.review && !input.proactive && !input.autoContinuation && !input.handoverFrom && !input.handover && !input.childTaskReport ? 'person' : 'hub',
+          userOrigin: isPersonOrigin ? 'person' : 'hub',
           ...(personalHuman ? { personalOrigin: 'person' } : {}),
           ...(personalControl ? { assistantSay: personalControl.assistantSay } : {}),
           ...(promptText !== displayText ? { displayText } : {}),

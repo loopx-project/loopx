@@ -11,7 +11,7 @@ import { corePermission, exceedsGoalPermission, isLoopxPermission, goalAgentFor,
 import { AttachmentStore, imagePathNote } from '../../attachments.js';
 import { MAX_FILE_BYTES, MAX_UPLOADS, MAX_VIDEO_BYTES } from '../../videos.js';
 import { goalContextBlock } from './context.js';
-import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
+import { applyProposal, boundedVisibleText, defaultGoalTitle, CORE_GOAL_TEXT_MAX, CoreError, coreJson, goalLocale, grantedWorkspaces, loadProposal, previewGoalCreate, previewGoalRename, recordWorkbenchThreadBinding, registeredGoalRoot, registeredGoalWorkspace, workspaceRef, type GoalDraft } from './core.js';
 import { reserveJoin } from './join-receipt.js';
 import { AttachedSessions, handoffHost, nativeHost } from './attached-sessions.js';
 import type { PermissionMode as ManagedPermissionMode } from './handoff-destination.js';
@@ -201,6 +201,7 @@ export class LoopxService implements LoopxHooks {
   readonly handoffs: AgentHandoff;
   readonly attached: AttachedSessions;
   private manager: ThreadManager | null = null;
+  onGoalCreated?: (event: { goalId: string; threadId: string | null; agent: string; objective: string; initialTitle: string }) => void;
   private readonly core: URL;
   private readonly sessions: ManagedSessions;
   private readonly launchUploads: AttachmentStore;
@@ -225,6 +226,7 @@ export class LoopxService implements LoopxHooks {
     ref: string;
     granted: boolean;
     fullObjective?: string;
+    defaultTitle?: boolean;
   }>();
   private readonly runningControllerLaunches = new Set<string>();
 
@@ -270,6 +272,157 @@ export class LoopxService implements LoopxHooks {
   private syncGoalTitles(titles: ReadonlyMap<string, string>): void {
     for (const [goalId, title] of titles) this.states.syncTitle(goalId, title);
     for (const id of this.bindings.syncTitles(titles)) this.manager?.announceLoopx(id);
+  }
+
+  private async readCoreGoalSummary(goalId: string): Promise<{ title: string; objective: string; agentId: string | null } | null> {
+    let payload: {
+      run_history?: {
+        goals?: Array<{
+          id?: string;
+          status?: string;
+          registry_member?: boolean;
+          display_name?: string;
+          title?: string;
+          objective?: string;
+          goal_objective?: string;
+          coordination?: { registered_agents?: unknown };
+          registered_agents?: unknown;
+        }>;
+      };
+    };
+    try {
+      payload = await coreJson(`/status.json?goal_id=${encodeURIComponent(goalId)}`, { redirect: 'error', timeoutMs: 10_000 }, this.core);
+    } catch (err) {
+      this.fail(err);
+    }
+    const goals = Array.isArray(payload?.run_history?.goals) ? payload.run_history.goals : [];
+    const found = goals.find((g) => g && g.id === goalId && g.registry_member !== false && g.status !== 'legacy-runtime');
+    if (!found) return null;
+    const title = String(found.display_name ?? found.title ?? goalId).trim() || goalId;
+    const objective = String(found.objective ?? found.goal_objective ?? '').trim();
+    const rawAgents = Array.isArray(found.coordination?.registered_agents)
+      ? found.coordination.registered_agents
+      : Array.isArray(found.registered_agents)
+        ? found.registered_agents
+        : [];
+    const firstAgent = rawAgents.find((a): a is string => typeof a === 'string' && a.trim().length > 0)?.trim() ?? null;
+    return { title, objective, agentId: firstAgent };
+  }
+
+  private workbenchAgentForGoalAgent(goalAgentId: string | null): string | null {
+    if (!goalAgentId) return null;
+    if (this.deps.adapters.has(goalAgentId)) return goalAgentId;
+    for (const agent of this.deps.adapters.keys()) {
+      if (goalAgentFor(agent) === goalAgentId) return agent;
+    }
+    return null;
+  }
+
+  async goalNamingSource(goalId: string): Promise<{ objective: string; title: string; agent: string | null; threadId: string | null } | null> {
+    const summary = await this.readCoreGoalSummary(goalId);
+    if (!summary) return null;
+    const boundIds = this.bindings.threadsOf(goalId);
+    let threadId: string | null = null;
+    let agent: string | null = null;
+    for (const id of boundIds) {
+      const binding = this.bindings.get(id);
+      if (!binding || binding.goalMissing) continue;
+      if (this.manager) {
+        try {
+          const view = this.manager.threadView(id);
+          if (!threadId || binding.source === 'launch') {
+            threadId = id;
+            agent = view.agent;
+          }
+        } catch { /* thread removed */ }
+      }
+    }
+    if (!agent) agent = this.workbenchAgentForGoalAgent(summary.agentId);
+    return {
+      objective: summary.objective || summary.title,
+      title: summary.title,
+      agent,
+      threadId,
+    };
+  }
+
+  async autoRenameGoal(
+    goalId: string,
+    title: string,
+    opts: { expectedTitle?: string | null; threadId?: string | null } = {},
+  ): Promise<{ outcome: 'applied' | 'skipped_renamed'; title: string }> {
+    const cleanTitle = boundedVisibleText(title, 200);
+    if (!cleanTitle) throw new HttpError(502, '取名的 agent 没有给出标题');
+    const expected = opts.expectedTitle?.trim() || null;
+    const current = await this.readCoreGoalSummary(goalId);
+    if (!current) throw new HttpError(404, 'LoopX 核心里没有这个 Goal');
+    if (expected && current.title.trim() !== expected) {
+      return { outcome: 'skipped_renamed', title: current.title };
+    }
+    let done: any = null;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const { proposal } = await previewGoalRename(goalId, cleanTitle, randomUUID(), this.core);
+        const basisTitle = typeof proposal?.canonical_update_basis?.current_title === 'string'
+          ? proposal.canonical_update_basis.current_title.trim()
+          : null;
+        if (expected && basisTitle && basisTitle !== expected) {
+          return { outcome: 'skipped_renamed', title: basisTitle };
+        }
+        if (proposal?.status === 'stale' && attempt === 0) continue;
+        if (!proposal || proposal.status !== 'preview_ready' || proposal.action_kind !== 'goal.update'
+          || proposal.normalized_parameters?.goal_id !== goalId
+          || proposal.normalized_parameters?.title !== cleanTitle) {
+          const reason = typeof proposal?.rejection_reason === 'string' && proposal.rejection_reason.trim()
+            ? proposal.rejection_reason.trim()
+            : typeof proposal?.status === 'string' && proposal.status.trim()
+              ? proposal.status.trim()
+              : 'preview_failed';
+          throw new HttpError(409, `LoopX 核心拒绝更新目标标题（${reason}）`);
+        }
+        let applied: { proposal: any; turn: unknown };
+        try {
+          applied = await applyProposal(proposal.proposal_id, this.core);
+        } catch (err) {
+          const staleBodyStatus = err instanceof CoreError && err.body && typeof err.body === 'object'
+            ? (err.body as { proposal?: { status?: unknown } }).proposal?.status
+            : undefined;
+          const isStaleCoreError = err instanceof CoreError && err.status === 409
+            && (err.code === 'action_stale' || err.code === 'stale' || staleBodyStatus === 'stale');
+          if (isStaleCoreError && attempt === 0) continue;
+          throw err;
+        }
+        done = applied?.proposal ?? null;
+        if (done?.status === 'stale' && attempt === 0) continue;
+        break;
+      }
+    } catch (err) {
+      this.fail(err);
+    }
+    if (!done || done.status !== 'applied'
+      || done.receipt?.projection_verified !== true
+      || !['goal_renamed', 'goal_title_unchanged'].includes(String(done.receipt?.outcome ?? ''))) {
+      const reason = typeof done?.error === 'string' && done.error.trim()
+        ? done.error.trim()
+        : typeof done?.status === 'string' && done.status.trim()
+          ? done.status.trim()
+          : 'unverified';
+      throw new HttpError(502, `LoopX 核心未确认目标标题生效（${reason}）`);
+    }
+    const appliedTitle = typeof done.receipt?.resource_ids?.title === 'string' && done.receipt.resource_ids.title.trim()
+      ? done.receipt.resource_ids.title.trim()
+      : cleanTitle;
+    this.syncGoalTitle(goalId, appliedTitle);
+    const targetThreadId = opts.threadId ?? null;
+    if (targetThreadId && this.manager) {
+      try {
+        const currentThread = this.manager.threadView(targetThreadId);
+        const by = this.manager.titleBy(targetThreadId);
+        const untouched = by !== 'user' && (!expected || currentThread.title.trim() === expected);
+        if (untouched) this.manager.autoRename(targetThreadId, appliedTitle);
+      } catch { /* thread may have been removed while naming */ }
+    }
+    return { outcome: 'applied', title: appliedTitle };
   }
 
   binding(threadId: string, sessionId?: string | null): LoopxBinding | null {
@@ -720,7 +873,8 @@ export class LoopxService implements LoopxHooks {
     const reviewed = unrestrictedExecutor ? { unrestrictedExecutor, ...launchSelection(input) } : undefined;
     const continueGoal = input.continueGoal !== false;
     const operationId = randomUUID();
-    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
+    const explicitTitle = boundedVisibleText(input.title ?? '', 200);
+    const title = explicitTitle || defaultGoalTitle(objective);
     const draft: GoalDraft = {
       goalId: `goal-${operationId}`,
       title,
@@ -755,6 +909,7 @@ export class LoopxService implements LoopxHooks {
         ref: ws.ref,
         granted: ws.granted,
         fullObjective: objective,
+        defaultTitle: !explicitTitle,
       });
       return {
         ...reviewed,
@@ -1242,8 +1397,11 @@ export class LoopxService implements LoopxHooks {
       }
       checkManagedReceipt(ids, asked.goalId, member, proposalId);
       requireWorkspace();
+      const initialTitle = String(params.title ?? goalId);
       const thread = await manager.createThread({
-        agent: asked.agent, cwd: asked.path, title: String(params.title ?? goalId), ...threadMode(adapter, asked.permission), ...selected,
+        agent: asked.agent, cwd: asked.path, title: initialTitle,
+        ...(asked.defaultTitle ? { titleBy: 'default' as const } : {}),
+        ...threadMode(adapter, asked.permission), ...selected,
         beforePersist: () => {
           requireWorkspace();
           // From this point the thread may exist even if the store loses its acknowledgement.
@@ -1282,6 +1440,15 @@ export class LoopxService implements LoopxHooks {
           ...(initialInput ? { initialInput } : {}),
         },
       );
+      if (asked.defaultTitle && asked.fullObjective) {
+        this.onGoalCreated?.({
+          goalId,
+          threadId: thread.id,
+          agent: asked.agent,
+          objective: asked.fullObjective,
+          initialTitle,
+        });
+      }
       return asked.managedAgentId ? { ...started, managedAgentId: member } : started;
     } catch (err) {
       return this.fail(err);
@@ -1414,7 +1581,9 @@ export class LoopxService implements LoopxHooks {
       let thread;
       try {
         thread = await manager.createThread({
-          agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId, ...threadMode(adapter, permission),
+          agent: input.agent, cwd: workspace, title: text ? undefined : state.title || goalId,
+          ...(text ? {} : { titleBy: 'default' as const }),
+          ...threadMode(adapter, permission),
           beforePersist: () => {
             // Model discovery can yield to removal of the project or a change of shared defaults.
             if (this.allowedRealPath(workspace) !== workspace) {
@@ -1795,7 +1964,8 @@ export class LoopxService implements LoopxHooks {
     }
     const objective = asText(input.objective, 'objective', 32000);
     if (!boundedVisibleText(objective, 1)) throw new HttpError(400, 'objective must be bounded visible text');
-    const title = boundedVisibleText(input.title ?? '', 200) || defaultGoalTitle(objective);
+    const explicitTitle = boundedVisibleText(input.title ?? '', 200);
+    const title = explicitTitle || defaultGoalTitle(objective);
     const completion = (input.completion ?? '').trim();
     const boundary = (input.boundary ?? '').trim();
     const operationId = randomUUID();
@@ -1846,7 +2016,17 @@ export class LoopxService implements LoopxHooks {
           status: done?.status,
         });
       }
-      return this.finalizeAppliedGoalCreate(done, pending, input.threadId);
+      const finalized = this.finalizeAppliedGoalCreate(done, pending, input.threadId);
+      if (!explicitTitle) {
+        this.onGoalCreated?.({
+          goalId: finalized.goalId,
+          threadId: input.threadId ?? null,
+          agent: input.agent,
+          objective,
+          initialTitle: finalized.goalTitle,
+        });
+      }
+      return finalized;
     } catch (err) {
       return this.fail(err);
     }

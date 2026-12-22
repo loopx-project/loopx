@@ -1,12 +1,14 @@
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { t } from '../i18n';
-import { IconEdit, IconMore } from './icons';
+import { IconEdit, IconMore, IconSparkle } from './icons';
 import { Popover } from './Popover';
 
-export function GoalReaderMenu({ headerSlot, onRenameGoal, children }: {
+export function GoalReaderMenu({ headerSlot, onRenameGoal, onAutoRenameGoal, autoRenamingGoal = false, children }: {
   headerSlot?: HTMLElement | null;
   onRenameGoal?: () => void;
+  onAutoRenameGoal?: () => void;
+  autoRenamingGoal?: boolean;
   children?: (close: () => void) => ReactNode;
 }) {
   const menu = <Popover label={t('a2ui.more')} triggerLabel={t('a2ui.more')} triggerTestId="goal-reader-menu"
@@ -18,6 +20,12 @@ export function GoalReaderMenu({ headerSlot, onRenameGoal, children }: {
         onClick={() => { close(); onRenameGoal?.(); }}>
         <IconEdit size={15} />{t('loopx.goal.rename')}
       </button>
+      {onAutoRenameGoal && (
+        <button type="button" data-testid="goal-reader-autotitle" disabled={autoRenamingGoal}
+          onClick={() => { close(); onAutoRenameGoal(); }}>
+          <IconSparkle size={15} />{t(autoRenamingGoal ? 'actions.autotitling' : 'actions.autotitle')}
+        </button>
+      )}
       {children?.(close)}
     </>}
   </Popover>;
