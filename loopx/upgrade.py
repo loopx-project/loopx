@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import hashlib
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -9,25 +10,64 @@ import re
 import tomllib
 from typing import cast
 
-from .agent_registry import (
-    agent_profile_for_goal,
-    registered_agent_ids_for_goal,
-)
-from .control_plane.agents.legacy_migration import (
-    completed_peer_agent_runtime_migration,
-    legacy_agent_hierarchy_present,
-    peer_agent_runtime_migration_completed,
-    peer_agent_runtime_migration_id,
-)
-from .control_plane.heartbeat.builder import build_heartbeat_prompt
-from .control_plane.todos.contract import normalize_required_capabilities
-from .execution_profile import execution_profile_turn_granularity
-from .history import load_registry
-from .paths import global_registry_path, resolve_runtime_root, select_default_runtime_root
-from .presentation.renderers.upgrade_plan_markdown import (
-    render_upgrade_plan_markdown as render_upgrade_plan_markdown,
-)
-from .registry import registry_goals, resolve_state_file
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "agent_profile_for_goal": (".agent_registry", "agent_profile_for_goal"),
+    "registered_agent_ids_for_goal": (
+        ".agent_registry",
+        "registered_agent_ids_for_goal",
+    ),
+    "completed_peer_agent_runtime_migration": (
+        ".control_plane.agents.legacy_migration",
+        "completed_peer_agent_runtime_migration",
+    ),
+    "legacy_agent_hierarchy_present": (
+        ".control_plane.agents.legacy_migration",
+        "legacy_agent_hierarchy_present",
+    ),
+    "peer_agent_runtime_migration_completed": (
+        ".control_plane.agents.legacy_migration",
+        "peer_agent_runtime_migration_completed",
+    ),
+    "peer_agent_runtime_migration_id": (
+        ".control_plane.agents.legacy_migration",
+        "peer_agent_runtime_migration_id",
+    ),
+    "build_heartbeat_prompt": (
+        ".control_plane.heartbeat.builder",
+        "build_heartbeat_prompt",
+    ),
+    "normalize_required_capabilities": (
+        ".control_plane.todos.contract",
+        "normalize_required_capabilities",
+    ),
+    "execution_profile_turn_granularity": (
+        ".execution_profile",
+        "execution_profile_turn_granularity",
+    ),
+    "load_registry": (".history", "load_registry"),
+    "global_registry_path": (".paths", "global_registry_path"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+    "select_default_runtime_root": (".paths", "select_default_runtime_root"),
+    "render_upgrade_plan_markdown": (
+        ".presentation.renderers.upgrade_plan_markdown",
+        "render_upgrade_plan_markdown",
+    ),
+    "registry_goals": (".registry", "registry_goals"),
+    "resolve_state_file": (".registry", "resolve_state_file"),
+}
+
+
+def _resolve(name: str) -> object:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> object:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 Payload = dict[str, object]
 PayloadView = Mapping[str, object]
@@ -122,8 +162,10 @@ def goal_heartbeat_prompt(
     goal_id = str(goal.get("id") or "")
     repo = Path(str(goal.get("repo") or ".")).expanduser()
     raw_state_file = goal.get("state_file")
-    state_file = resolve_state_file(repo, str(raw_state_file) if raw_state_file else None)
-    registered_agents = registered_agent_ids_for_goal(goal)
+    state_file = _resolve("resolve_state_file")(
+        repo, str(raw_state_file) if raw_state_file else None
+    )
+    registered_agents = _resolve("registered_agent_ids_for_goal")(goal)
     reward_memory_enabled = False
     if agent_id is not None:
         from .capabilities.reward_memory import reward_memory_automatic_ingest_for_agent
@@ -141,7 +183,7 @@ def goal_heartbeat_prompt(
     raw_profile = goal.get("execution_profile")
     return cast(
         Payload,
-        build_heartbeat_prompt(
+        _resolve("build_heartbeat_prompt")(
             goal_id=goal_id,
             active_state=None,
             active_state_source="registry",
@@ -151,11 +193,11 @@ def goal_heartbeat_prompt(
             thin=mode == "thin",
             cli_bin=cli_bin,
             agent_id=agent_id,
-            agent_profile=agent_profile_for_goal(goal, agent_id),
+            agent_profile=_resolve("agent_profile_for_goal")(goal, agent_id),
             registered_agents=registered_agents or None,
             available_capabilities=normalized_capabilities,
             runtime_profile="codex_app_heartbeat",
-            turn_granularity=execution_profile_turn_granularity(
+            turn_granularity=_resolve("execution_profile_turn_granularity")(
                 cast(Payload, raw_profile) if isinstance(raw_profile, dict) else None
             ),
             reward_memory_enabled=reward_memory_enabled,
@@ -300,7 +342,12 @@ def infer_prompt_mode(prompt: str) -> str:
 
 
 def infer_available_capabilities_from_prompt(prompt: str) -> list[str]:
-    return normalize_required_capabilities(AVAILABLE_CAPABILITY_PATTERN.findall(prompt))
+    return cast(
+        list[str],
+        _resolve("normalize_required_capabilities")(
+            AVAILABLE_CAPABILITY_PATTERN.findall(prompt)
+        ),
+    )
 
 
 def load_codex_app_automation_manifest(root: Path | None = None) -> Payload:
@@ -456,7 +503,10 @@ def installed_entry_digest(entry: PayloadView) -> str | None:
 def installed_entry_available_capabilities(entry: PayloadView | None) -> list[str]:
     if not entry:
         return []
-    explicit = normalize_required_capabilities(entry.get("available_capabilities"))
+    explicit = cast(
+        list[str],
+        _resolve("normalize_required_capabilities")(entry.get("available_capabilities")),
+    )
     if explicit:
         return explicit
     task_body = entry.get("task_body")
@@ -500,21 +550,21 @@ def peer_runtime_upgrade_migration(
     installed: Mapping[str, PayloadView],
     generated_prompts: Mapping[str, PayloadView],
 ) -> Payload:
-    if peer_agent_runtime_migration_completed(goal):
-        completed = completed_peer_agent_runtime_migration(goal) or {}
+    if _resolve("peer_agent_runtime_migration_completed")(goal):
+        completed = _resolve("completed_peer_agent_runtime_migration")(goal) or {}
         return {
             "schema_version": "peer_runtime_automation_migration_v1",
             "required": False,
             "status": "completed",
             "migration_id": completed.get("migration_id"),
         }
-    if not legacy_agent_hierarchy_present(goal):
+    if not _resolve("legacy_agent_hierarchy_present")(goal):
         return {
             "schema_version": "peer_runtime_automation_migration_v1",
             "required": False,
             "status": "not_required",
         }
-    migration_id = peer_agent_runtime_migration_id(goal_id, goal)
+    migration_id = _resolve("peer_agent_runtime_migration_id")(goal_id, goal)
     host_updates: list[Payload] = []
     for target, prompt_status in installed.items():
         if not (prompt_status.get("installed") is True and prompt_status.get("requires_update") is True):
@@ -772,10 +822,14 @@ def build_upgrade_plan(
     modes: list[str] | tuple[str, ...] | None = None,
     goal_ids: list[str] | tuple[str, ...] | None = None,
 ) -> Payload:
+    load_registry = _resolve("load_registry")
+    resolve_runtime_root = _resolve("resolve_runtime_root")
     registry = load_registry(registry_path)
     runtime_root = resolve_runtime_root(registry, runtime_root_override)
     if not registry_path.exists():
-        fallback = global_registry_path(runtime_root or select_default_runtime_root())
+        fallback = _resolve("global_registry_path")(
+            runtime_root or _resolve("select_default_runtime_root")()
+        )
         if fallback.exists():
             registry_path = fallback
             registry = load_registry(registry_path)
@@ -790,7 +844,9 @@ def build_upgrade_plan(
     managed: list[Payload] = []
     deferred: list[Payload] = []
 
-    for raw_goal in registry_goals(registry):
+    resolve_state_file = _resolve("resolve_state_file")
+    registered_agent_ids_for_goal = _resolve("registered_agent_ids_for_goal")
+    for raw_goal in _resolve("registry_goals")(registry):
         goal = cast(Payload, raw_goal)
         goal_id = str(goal.get("id") or "")
         if selected_goal_ids and goal_id not in selected_goal_ids:
