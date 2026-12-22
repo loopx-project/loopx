@@ -26,6 +26,7 @@
   "quota.spend.commit",
   "quota.turn_envelope.evaluate",
   "quota.selected_todo.project",
+  "quota.stall_repair.evaluate",
   "turn.controller",
   "goal.checkpoint_read_context.resolve",
   "goal.checkpoint_read_context.commit",
