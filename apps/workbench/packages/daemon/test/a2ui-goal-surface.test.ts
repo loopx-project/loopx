@@ -376,8 +376,10 @@ test('validator preserves exact version, component, graph depth and JSON nesting
 const richCases: Array<{ type: string; field: string; pointer: string; literal: unknown; invalid: unknown[] }> = [
   {
     type: 'EvidenceList', field: 'items', pointer: '/evidence',
-    literal: [{ source: 'probe', severity: 'high', title: 'Finding', detail: 'Grounded', observedAt: null, url: null }],
+    literal: [{ source: 'probe', severity: 'high', evidenceLevel: 'verified', category: 'metric', title: 'Finding', detail: 'Grounded', observedAt: null, url: null }],
     invalid: [null, [{}], [{ ...dataModel.evidence[0], severity: 'critical' }],
+      [{ ...dataModel.evidence[0], evidenceLevel: 'rumor' }],
+      [{ ...dataModel.evidence[0], category: 'unknown' }],
       [{ ...dataModel.evidence[0], detail: { $bind: '/goal/title' } }], [{ ...dataModel.evidence[0], id: null }]],
   },
   {

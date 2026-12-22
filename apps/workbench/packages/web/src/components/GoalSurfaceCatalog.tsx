@@ -469,6 +469,8 @@ function TrendChart({ component, resolve, ctx }: NodeProps<A2UITrendChart>) {
 }
 
 const SEVERITY_TONE: Record<'high' | 'medium' | 'low', Tone> = { high: 'danger', medium: 'warn', low: 'neutral' };
+const EVIDENCE_LEVELS = ['verified', 'observed', 'community', 'teardown'] as const;
+const EVIDENCE_CATEGORIES = ['metric', 'community', 'oss_teardown', 'doc_registry', 'acceptance'] as const;
 
 function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
   const title = text(resolve(component.title)) ?? t('a2ui.evidence.title');
@@ -477,17 +479,27 @@ function EvidenceList({ component, resolve }: NodeProps<A2UIEvidenceList>) {
     <div className="gs-card-head"><h3 className="gs-title">{title}</h3><span className="gs-count">{t('a2ui.evidence.count', items.length)}</span></div>
     {items.length ? <ul className="gs-evidence">{items.map((item, index) => {
       const severity = oneOf(item.severity, ['high', 'medium', 'low'] as const) ?? 'low';
+      const evidenceLevel = oneOf(item.evidenceLevel, EVIDENCE_LEVELS);
+      const category = oneOf(item.category, EVIDENCE_CATEGORIES);
       const url = safeSurfaceUrl(item.url);
-      const source = joined([text(item.source), moment(item.observedAt) ? t('a2ui.metric.observedAt', moment(item.observedAt) as string) : null]);
-      return <li key={text(item.id) ?? index}>
+      const observed = moment(item.observedAt);
+      const sourceText = text(item.source);
+      return <li key={text(item.id) ?? index} data-evidence-level={evidenceLevel ?? undefined} data-evidence-category={category ?? undefined}>
         <div className="gs-row-head">
           <Chip tone={SEVERITY_TONE[severity]}>{t(`a2ui.severity.${severity}`)}</Chip>
           <p className="gs-row-title">{item.title}</p>
           <DiscussItem next={item.title} />
         </div>
         {item.detail && <p className="gs-row-detail">{item.detail}</p>}
-        {source && <p className="gs-meta">{source}</p>}
-        {url && <a className="gs-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.evidence.open')}<IconExternal size={12} /></a>}
+        <div className="gs-evidence-meta" data-testid="gs-evidence-meta">
+          {category && <span className="gs-evidence-tag" data-evidence-category={category}>{t(`a2ui.evidence.category.${category}`)}</span>}
+          {evidenceLevel && <span className="gs-evidence-tier" data-evidence-level={evidenceLevel}>{t(`a2ui.evidence.level.${evidenceLevel}`)}</span>}
+          {sourceText && <span className="gs-evidence-source">{sourceText}</span>}
+          {observed
+            ? <span className="gs-evidence-time">{t('a2ui.metric.observedAt', observed)}</span>
+            : <span className="gs-evidence-time-unknown">{t('a2ui.evidence.timeUnknown')}</span>}
+          {url && <a className="gs-link gs-evidence-link" href={url} target="_blank" rel="noopener noreferrer">{t('a2ui.evidence.open')}<IconExternal size={12} /></a>}
+        </div>
       </li>;
     })}</ul> : <Empty>{t('a2ui.evidence.empty')}</Empty>}
   </section>;

@@ -1341,3 +1341,91 @@ test('typed tool bridge exposes exactly seven tools, gates writes, and scopes Go
   assert.equal((call as any).result.isError, false);
   assert.ok((call as any).result.structuredContent);
 });
+
+test('ingestSignal and buildGoalSurfaceDataModel project evidenceLevel, category, fallback timestamp, and authority_sources', async () => {
+  const h = harness();
+  const loop = await createLoop(h);
+  await h.service.runProbe(loop.id);
+
+  await h.service.ingestSignal(loop.id, {
+    source: 'github-issues',
+    severity: 'medium',
+    evidenceLevel: 'community',
+    category: 'community',
+    title: 'Mobile queue overlaps CTA on 390px',
+    detail: 'Reported in issue #401',
+    url: 'https://example.com/issues/401',
+  });
+  await h.service.ingestSignal(loop.id, {
+    source: 'oss-notes',
+    severity: 'low',
+    evidenceLevel: 'teardown',
+    title: 'Declarative surface schema pattern',
+    detail: 'Extracted from public OSS reference',
+    observedAt: '2026-12-22T07:30:00Z',
+  });
+  await h.service.ingestSignal(loop.id, {
+    source: 'webhook-raw',
+    title: 'Unclassified external alert',
+    detail: 'Defaults to observed without inflating to verified',
+  });
+
+  const model = h.service.buildGoalSurfaceDataModel('goal-1', {
+    goal_id: 'goal-1',
+    authority_sources: [
+      {
+        id: 'doc-1',
+        title: 'A2UI v0.9 Protocol Spec',
+        source: 'doc-registry',
+        summary: 'Bounded declarative component catalog contract',
+        url: 'https://example.com/a2ui-v09',
+        updated_at: '2026-12-22T06:00:00Z',
+        primary: true,
+      },
+      {
+        id: 'doc-retired',
+        title: 'Obsolete Spec',
+        status: 'retired',
+        url: 'https://example.com/old',
+      },
+      {
+        id: 'doc-unsafe',
+        title: 'Unsafe Link Source',
+        url: 'javascript:alert(1)',
+        summary: 'Must drop non-http URL',
+      },
+    ],
+  });
+
+  const probeItem = model.evidence.find(item => item.source === 'local-probe' || item.category === 'metric');
+  assert.ok(probeItem);
+  assert.equal(probeItem!.evidenceLevel, 'verified');
+
+  const communityItem = model.evidence.find(item => item.source === 'github-issues');
+  assert.ok(communityItem);
+  assert.equal(communityItem!.evidenceLevel, 'community');
+  assert.equal(communityItem!.category, 'community');
+  assert.ok(communityItem!.observedAt, 'falls back to receivedAt when observedAt is omitted');
+
+  const teardownItem = model.evidence.find(item => item.source === 'oss-notes');
+  assert.ok(teardownItem);
+  assert.equal(teardownItem!.evidenceLevel, 'teardown');
+  assert.equal(teardownItem!.category, 'oss_teardown');
+  assert.equal(teardownItem!.observedAt, '2026-12-22T07:30:00Z');
+
+  const rawItem = model.evidence.find(item => item.source === 'webhook-raw');
+  assert.ok(rawItem);
+  assert.equal(rawItem!.evidenceLevel, 'observed');
+
+  const authDoc = model.evidence.find(item => item.id === 'doc-1');
+  assert.ok(authDoc);
+  assert.equal(authDoc!.category, 'doc_registry');
+  assert.equal(authDoc!.evidenceLevel, 'verified');
+  assert.equal(authDoc!.url, 'https://example.com/a2ui-v09');
+  assert.equal(authDoc!.observedAt, '2026-12-22T06:00:00Z');
+
+  assert.equal(model.evidence.some(item => item.id === 'doc-retired'), false, 'retired authority sources are excluded');
+  const unsafeDoc = model.evidence.find(item => item.id === 'doc-unsafe');
+  assert.ok(unsafeDoc);
+  assert.equal(unsafeDoc!.url, undefined, 'javascript: URLs must be rejected');
+});

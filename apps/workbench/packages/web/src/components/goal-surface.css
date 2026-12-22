@@ -295,6 +295,23 @@
 .gs-evidence > li, .gs-rows > li { display: flex; flex-direction: column; gap: 4px; padding-block: 10px; border-top: 1px solid var(--gs-line); }
 .gs-evidence > li:first-child, .gs-rows > li:first-child { padding-block-start: 2px; border-top: 0; }
 .gs-evidence > li:last-child, .gs-rows > li:last-child { padding-block-end: 2px; }
+.gs-evidence-meta {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px;
+  margin-block-start: 4px; color: var(--gs-ink-2); font-size: 12px; line-height: 1.45;
+}
+.gs-evidence-tag, .gs-evidence-tier {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 7px;
+  border: 1px solid var(--gs-line); border-radius: var(--radius-pill);
+  background: var(--gs-well); color: var(--gs-ink-2); font-size: 12px; font-weight: 500; white-space: nowrap;
+}
+.gs-evidence-tier[data-evidence-level='verified'] {
+  border-color: color-mix(in srgb, var(--positive) 28%, var(--gs-line));
+  background: var(--positive-bg); color: var(--gs-good-ink); font-weight: 600;
+}
+.gs-evidence-source { color: var(--gs-ink); font-weight: 500; overflow-wrap: anywhere; }
+.gs-evidence-time { font-variant-numeric: tabular-nums; }
+.gs-evidence-time-unknown { color: var(--gs-ink-2); }
+.gs-evidence-link { margin-block-start: 0; }
 
 /* SolutionCompare: proposals side by side; the chosen one is the card with the strong edge. */
 .gs-solutions { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr)); gap: 12px; }
