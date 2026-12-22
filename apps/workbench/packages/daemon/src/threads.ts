@@ -2968,7 +2968,7 @@ export class ThreadManager {
    * exists nowhere else (files not committed, commits no other branch has) stops this unless
    * `force` says the user has seen the count and means it.
    */
-  async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean } = {}): Promise<void> {
+  async deleteThread(id: string, opts: { agentSession?: boolean; worktree?: boolean; force?: boolean; ifEmpty?: boolean | 'unbound' } = {}): Promise<void> {
     const thread = this.getThread(id);
     if (this.loopx?.handoffLocked?.(id)) throw new HttpError(409, 'Keep the original session for its managed Agent', { code: 'handoff_locked' });
     if (this.running.has(id)) throw new HttpError(409, 'cancel the running turn before deleting this thread');
@@ -2976,6 +2976,10 @@ export class ThreadManager {
     const assertEmpty = () => {
       const current = this.store.getThread(id);
       if (!current) throw new HttpError(404, `no such thread: ${id}`);
+      // A user can bind an empty setup thread while the scheduler awaits admission or cleanup.
+      if (opts.ifEmpty === 'unbound' && this.store.hasBoundSchedule(id)) {
+        throw new HttpError(409, 'thread is bound to a schedule');
+      }
       const hasQueued = (this.queues.get(id)?.length ?? 0) > 0 || this.modelQueues.has(id);
       const hasTurns = this.store.listEventsOfType(id, 'turn.started').length > 0 || this.store.listEventsOfType(id, 'turn.done').length > 0;
       if (this.running.has(id) || current.status === 'running' || hasQueued || hasTurns || Boolean(current.agentSessionId)) {
@@ -3784,7 +3788,8 @@ export class ThreadManager {
       const goalAction = originalText === '/goal' ? 'show' : originalText === '/goal pause' ? 'pause' : originalText === '/goal clear' ? 'clear' : null;
       const adapter = this.adapters.get(thread.agent);
       const session = this.sessions.get(threadId);
-      if (this.running.has(threadId) && !delivery && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {
+      // Scheduled turns need transactional admission. They must take the busy path below.
+      if (this.running.has(threadId) && !delivery && input.scheduled !== true && goalAction && !rawImages.length && !mentions && adapter?.capabilities.goal?.controls.includes(goalAction)) {
         if (!session?.controlGoal) throw new HttpError(409, '智能体正在启动，请稍后重试目标操作。');
         // A control must not wait behind the work it is supposed to stop. It has its own
         // transcript entry, but does not claim or release the running turn's lock/hooks.
