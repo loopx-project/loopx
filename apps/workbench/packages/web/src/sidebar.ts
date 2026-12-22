@@ -198,7 +198,7 @@ export interface HostedLoop {
   hostId: string | null;
 }
 
-interface LoopGoalGroup {
+export interface LoopGoalGroup {
   key: string;
   goalId: string;
   hostId: string | null;
@@ -247,6 +247,21 @@ export function groupLoopsByGoal(items: readonly HostedLoop[], goals: readonly {
     if (counts.get(group.title)! > 1 && group.title !== group.goalId) group.title += ' · ' + group.goalId;
   }
   return [...groups.values()];
+}
+
+/** Separate explicitly stopped Goals from active/unknown Goals without hiding unknown or offline Goals. */
+export function partitionLoopGoalGroups(
+  groups: readonly LoopGoalGroup[],
+  stoppedGoalIds: ReadonlySet<string>,
+): { active: LoopGoalGroup[]; stopped: LoopGoalGroup[] } {
+  if (!stoppedGoalIds.size) return { active: [...groups], stopped: [] };
+  const active: LoopGoalGroup[] = [];
+  const stopped: LoopGoalGroup[] = [];
+  for (const group of groups) {
+    if (group.available && stoppedGoalIds.has(group.goalId)) stopped.push(group);
+    else active.push(group);
+  }
+  return { active, stopped };
 }
 
 export type SidebarKindFilter = 'all' | 'main' | 'ordinary';

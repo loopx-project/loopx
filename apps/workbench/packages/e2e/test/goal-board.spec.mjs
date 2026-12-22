@@ -355,3 +355,55 @@ test('eight Core Goals with no Workbench bindings keep their reader and hide the
     await page.close();
   }
 });
+
+test('stopped Goals fold quietly below active Goals in the loop sidebar without horizontal jump across viewports and themes', async t => {
+  for (const mobile of [false, true]) for (const theme of ['light', 'dark']) {
+    const view = mobile ? 'phone' : 'desktop';
+    const page = await pageFor(t, mobile, theme);
+    const consoleErrors = [];
+    const pageErrors = [];
+    page.on('console', msg => {
+      if (msg.type() !== 'error') return;
+      const text = msg.text();
+      // The synthetic Core fixture returns 502 for optional unmocked Core endpoints.
+      if (text.includes('502 (Bad Gateway)')) return;
+      consoleErrors.push(text);
+    });
+    page.on('pageerror', err => pageErrors.push(err.message));
+    await page.goto(daemon.base + '/#/thread/' + plain.id);
+    if (mobile) await page.locator('.menu-btn[aria-expanded="false"]').tap();
+    await page.getByTestId('sidebar-seg-loop').click();
+    const activeHeading = page.locator('[data-loop-goal="proposal"] .loop-goal-title');
+    await activeHeading.waitFor();
+    const toggle = page.getByTestId('sidebar-stopped-goals-toggle');
+    await toggle.waitFor();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('[data-loop-goal="paused"]').count(), 0, 'stopped Goal stays folded by default');
+    const boxBefore = await activeHeading.boundingBox();
+    assert.ok(boxBefore && boxBefore.width > 0, 'active Goal heading is visible');
+    await noOverflow(page);
+    await shot(page, `stopped-goals-collapsed-${view}-${theme}`);
+
+    if (mobile) await toggle.tap();
+    else await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'true');
+    const stoppedGroup = page.locator('[data-loop-goal="paused"]');
+    await stoppedGroup.waitFor();
+    assert.equal(await stoppedGroup.locator('.loop-goal-reason').count(), 0, 'no redundant inactive reason row');
+    assert.equal(await stoppedGroup.locator('.loop-goal-add').getAttribute('aria-disabled'), 'true');
+    const boxExpanded = await activeHeading.boundingBox();
+    assert.equal(boxExpanded?.x, boxBefore.x, 'expanding stopped Goals never causes horizontal jump');
+    await noOverflow(page);
+    await shot(page, `stopped-goals-expanded-${view}-${theme}`);
+
+    if (mobile) await toggle.tap();
+    else await toggle.click();
+    assert.equal(await toggle.getAttribute('aria-expanded'), 'false');
+    assert.equal(await page.locator('[data-loop-goal="paused"]').count(), 0);
+    const boxCollapsed = await activeHeading.boundingBox();
+    assert.equal(boxCollapsed?.x, boxBefore.x, 'collapsing stopped Goals preserves horizontal layout');
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+    await page.close();
+  }
+});
