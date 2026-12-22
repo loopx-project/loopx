@@ -194,9 +194,12 @@ def test_timed_out_idle_mention_without_reply_retries_exactly_once_then_stops(
     "live_steer_receipt",
     "corrupt_binding",
     "corrupt_binding_foreign_session",
+    "corrupt_binding_foreign_goal",
+    "corrupt_binding_foreign_agent",
     "corrupt_binding_wrong_ingress",
     "corrupt_binding_unknown_status",
     "corrupt_binding_acknowledged",
+    "corrupt_binding_null_acknowledged",
     "replaced_capture",
     "untyped_receipt",
     "corrupt_binding_entries_dict",
@@ -310,8 +313,10 @@ def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
         ingress = steering_mod._mention_ingress_id("group_a", mid)
         monkeypatch.setattr(store, "steering_receipt", lambda sid, key: [] if key == ingress else None)
     elif reason in {
-        "corrupt_binding_foreign_session", "corrupt_binding_wrong_ingress",
+        "corrupt_binding_foreign_session", "corrupt_binding_foreign_goal",
+        "corrupt_binding_foreign_agent", "corrupt_binding_wrong_ingress",
         "corrupt_binding_unknown_status", "corrupt_binding_acknowledged",
+        "corrupt_binding_null_acknowledged",
     }:
         bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
         existing = json.loads(bpath.read_text())
@@ -319,10 +324,16 @@ def test_timed_out_idle_mention_retry_fails_closed_when_safety_guards_disallow(
         entry["status"] = "failed_cleaned"
         if reason == "corrupt_binding_foreign_session":
             existing["session_id"] = "different"
+        elif reason == "corrupt_binding_foreign_goal":
+            existing["goal_id"] = "different"
+        elif reason == "corrupt_binding_foreign_agent":
+            existing["agent_id"] = "different"
         elif reason == "corrupt_binding_wrong_ingress":
             entry["client_ingress_id"] = "different"
         elif reason == "corrupt_binding_acknowledged":
             entry["source_acknowledged"] = True
+        elif reason == "corrupt_binding_null_acknowledged":
+            entry["source_acknowledged"] = None
         else:
             entry["status"] = "unknown"
         corrupt_raw = json.dumps(existing)
@@ -424,3 +435,40 @@ def test_idle_retry_uses_one_batch_before_fresh_input(tmp_path, monkeypatch):
     retry = steering_mod.deliver_idle_mention(service, actor, "group_a", runner=_FakeLarkRunner())
     assert batches == [[False, False, True]]
     assert len(enqueued) == 1 and retry["client_turn_id"] == steering_mod._mention_retry_ingress_id("group_a", mids[2])
+
+
+def test_timed_out_idle_mention_retries_with_minimal_v0_delivery_binding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Persisted v0 bindings omitting optional goal/agent/source_acknowledged fields still retry once."""
+    mid = "om_retry_v0_minimal"
+    _, runtime, _, store, service, actor, enqueued = _setup_env(
+        tmp_path, monkeypatch, message_id=mid
+    )
+    runner = _FakeLarkRunner()
+
+    turn1 = steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn1 is not None and len(enqueued) == 1
+    store.update_turn(
+        actor["session_id"],
+        turn1["turn_id"],
+        expected_statuses={"queued", "starting", "running"},
+        status="timed_out",
+        error_code="host_gate",
+    )
+    store.release_active_turn(actor["session_id"], turn1["turn_id"])
+
+    bpath = steering_mod._delivery_binding_path(runtime, actor["session_id"], turn1["turn_id"])
+    payload = json.loads(bpath.read_text(encoding="utf-8"))
+    payload.pop("goal_id", None)
+    payload.pop("agent_id", None)
+    entry = payload["entries"][0]
+    entry["status"] = "failed_cleaned"
+    entry.pop("source_acknowledged", None)
+    entry.pop("delivered_at", None)
+    bpath.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    turn2 = steering_mod.deliver_idle_mention(service, actor, "group_a", runner=runner)
+    assert turn2 is not None and len(enqueued) == 2
+    assert turn2["client_turn_id"] == steering_mod._mention_retry_ingress_id("group_a", mid)

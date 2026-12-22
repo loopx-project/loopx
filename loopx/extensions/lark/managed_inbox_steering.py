@@ -973,7 +973,8 @@ def _idle_attempts(
             if (
                 not binding or path.is_symlink()
                 or binding.get("session_id") != sid or binding.get("turn_id") != tid
-                or binding.get("goal_id") != actor["goal_id"] or binding.get("agent_id") != actor["agent_id"]
+                or ("goal_id" in binding and binding.get("goal_id") != actor["goal_id"])
+                or ("agent_id" in binding and binding.get("agent_id") != actor["agent_id"])
             ):
                 continue
             matches = [row for row in binding["entries"] if row["message_id"] == mid]
@@ -997,7 +998,7 @@ def _idle_attempts(
             candidates.append((item, retry, path, binding, ingress, turn))
             facts.append((
                 turn["status"], blank, entry["status"], settled,
-                entry.get("source_acknowledged") is not False, entry.get("acknowledged_verified_reply", False) is not False,
+                entry.get("source_acknowledged", False) is not False, entry.get("acknowledged_verified_reply", False) is not False,
                 entry.get("delivered_at") is not None, observation.get("ok") is True,
                 observation.get("status"), observation.get("acknowledged") is not False,
             ))
