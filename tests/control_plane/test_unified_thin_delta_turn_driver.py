@@ -1385,3 +1385,55 @@ def test_manual_managed_advance_bypasses_minimum_interval_wait(steward, tmp_path
     native = finished["response"]["native_loopx"]
     assert native["status"] == "committed", native
     assert native["result_kind"] == "validated_progress", native
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+@pytest.mark.parametrize("unbound", [True, False])
+def test_managed_opening_uses_current_outcome_index_across_cold_and_warm_turns(tmp_path, monkeypatch, unbound):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    rows = [{"id": f"result-{i}", "objective": f"Target {i}", "revision": 3,
+             "requirements": [{"description": "Check before changing. " * 480}]} for i in range(12)]
+    identity = {"goal_id": "g", "agent_id": "worker"}
+    navigation = {**identity, "schema_version": "outcome_context_navigation_v1", "todo_id": "task",
+        "coverage_complete": not unbound, "limitations": ["selected_work_unbound"] if unbound else [],
+        "provider_revision": "rev", "outcome_revision": 3,
+        "suggested_outcome_ids": [row["id"] for row in rows] if unbound else ["result-4"]}
+    source = {"source": "goal_acceptance", "ordering": "before_work", "content": {
+        "status": "loaded", "provider_revision": "rev", "decision_read_from_provider": True,
+        "legacy_fallback_used": False, "outcome_context": navigation,
+        "goal_acceptance_contract": {"goal_objective": "Stop before publishing.",
+            "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "current_lifetime": True,
+                                     "revision": 3, "outcomes": rows, "acceptance_gaps": ["open"]}}}}
+    packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
+        "task_context": {**identity, "effective_action": "normal_run", "normal_delivery_allowed": True,
+            "selected_todo": {"todo_id": "task", "text": "Keep current approvals."},
+            "interaction_contract": {"agent_channel": {"delivery_allowed": True, "work_context": {"sources": [source]}}}}}
+    before = copy.deepcopy(packet)
+    instructions = "Observe the current boundary. " * 300 + "\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet)
+    for i, epoch in enumerate(("start", "start", "reset")):
+        render = managed_session_model_delivery(root=tmp_path / "delivery", host="codex", native_session="thread",
+            session_id="member", identity=identity, policy={"type": "readOnly"}, capture_id=f"attempt-{i}", epoch=epoch)
+        shown = render(instructions, packet, full)
+        assert "Read all 12 outcomes" not in shown and "recover any missing required outcomes" not in shown
+        assert "before dependent work" in shown and "result-11" in shown
+        assert "Check before changing." not in shown
+        assert packet == before
+        if i == 1:
+            delta = json.loads(shown.split("\n", 1)[1])
+            assert delta["mode"] == "delta"
+            reader = delta["recovery"]["command"]
+        else:
+            task = json.loads(shown.split("Turn request:\n", 1)[1])["task_context"]
+            content = task["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+            contract = content["goal_acceptance_contract"]
+            assert contract["goal_objective"] == "Stop before publishing."
+            requirements = contract["outcome_requirements"]
+            assert requirements["acceptance_gaps"] == ["open"] and "outcomes" not in requirements
+            reader = requirements["read_command"]
+        selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/" \
+                   "content/goal_acceptance_contract/outcome_requirements/outcomes/4"
+        assert (selector in shown) == (not unbound)
+        assert _read_pinned_selection(shlex.split(reader) + ["--select", selector], selector, paginated=False) == rows[4]

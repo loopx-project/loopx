@@ -4,7 +4,8 @@
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {TURN_ENVELOPE_BUDGET_BYTES} from "./turn_envelope_budget.ts";
-import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
+import {managedOpeningOutcomeIds} from "./turn_envelope_scoping.ts";
+import {GOAL_OUTCOMES_SCHEMA, isGoalOutcomeIdentifier} from "../goals/outcome_requirements.ts";
 import type {JsonObject} from "../effect_program.ts";
 import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {canonicalAuthorityJson, canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
@@ -705,8 +706,8 @@ function publish(request: JsonObject, result: JsonObject, values: ProjectionSour
   return contextProjectionChanges(source, result, values);
 }
 
-/** Budget the whole requirement block, including open gaps. Keep small lists
- * inline. Larger lists can move to a pinned read, always before work. */
+/** Keep small lists inline. Only a current task-bound navigation can turn
+ * the mandatory whole-list read into per-outcome reads on the same file. */
 function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
   const channel = jsonObject(jsonObject(task?.interaction_contract)?.agent_channel);
   const sources = jsonObject(channel?.work_context)?.sources;
@@ -721,7 +722,17 @@ function requiredOutcomeReads(task: JsonObject | null): JsonObject[] {
         || bytes(requirements.outcomes) <= TURN_ENVELOPE_BUDGET_BYTES || bytes(requirements) <= 64_000) return [];
     const selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/"
       + index + "/content/goal_acceptance_contract/outcome_requirements/outcomes";
-    return [{index, selector}];
+    const suggested = task && managedOpeningOutcomeIds(task, source, requirements);
+    const ids = requirements.outcomes.map(row => jsonObject(row)?.id);
+    if (!suggested || !ids.every(isGoalOutcomeIdentifier) || new Set(ids).size !== ids.length
+        || Object.hasOwn(requirements, "read_command")) return [{index, selector}];
+    const reads = ids.flatMap((id, i) => suggested.has(id) ? ["--select " + selector + "/" + i] : []);
+    const instruction = "Outcome ids in capture order (zero-based) " + JSON.stringify(ids) + ". "
+      + (reads.length ? "Before work, read " + reads.join(" ") + ". " : "")
+      + "Check shared constraints and gaps. Read all applicable requirements, links and checks before dependent work. "
+      + "When unsure, expand the selection. Use --select " + selector + "/<index> for each row. "
+      + "Follow next_command through EOF. Missing evidence blocks dependent work.";
+    return [{index, selector, instruction}];
   });
 }
 
