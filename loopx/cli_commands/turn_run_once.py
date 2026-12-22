@@ -372,6 +372,10 @@ def execute_turn_run_once(
                     refresh_state_run, original=settlement_identity, root=runtime_root, **params,
                 ),
                 split_vision_fn=split_candidate_vision,
+                ordinary_todo=(
+                    execution_context["effective_action"] == EffectiveAction.NORMAL_RUN.value
+                    and execution_context["replan_action_packet"] is None and bool(settlement_identity.todo_id)
+                ),
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,
