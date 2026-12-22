@@ -12,7 +12,13 @@ from .cost_attribution import (
     aggregate_cost_attribution_effort,
     compute_paired_metric_cost_efficiency,
 )
-from .experiment_board import _as_map, benchmark_run_status_is_terminal
+from .experiment_board import (
+    ACTIVE_CLOCK_EFFORT_INT_FIELDS,
+    CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS,
+    CONTROL_PLANE_OVERHEAD_MAX_RATIO,
+    _as_map,
+    benchmark_run_status_is_terminal,
+)
 from .experiment_identity import experiment_run_key
 from .factorial_contrast import benchmark_metric_comparison_value
 from .token_capacity import aggregate_context_policy_effort
@@ -56,6 +62,25 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
         }
     output.update(aggregate_context_policy_effort(rows))
     output.update(aggregate_cost_attribution_effort(rows))
+    for field in ACTIVE_CLOCK_EFFORT_INT_FIELDS:
+        values = [float(value) for value in _reported_effort_values(rows, field)]
+        if values:
+            output[field] = {
+                "denominator": len(values),
+                "mean": statistics.fmean(values),
+                "median": statistics.median(values),
+            }
+    for field in CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS:
+        values = [float(value) for value in _reported_effort_values(rows, field)]
+        if values:
+            max_val = max(values)
+            output[field] = {
+                "denominator": len(values),
+                "mean": statistics.fmean(values),
+                "median": statistics.median(values),
+                "max": max_val,
+                "under_5pct": max_val < CONTROL_PLANE_OVERHEAD_MAX_RATIO,
+            }
     return output
 
 
@@ -73,7 +98,7 @@ def aggregate_terminal_effort(rows: Sequence[PayloadView]) -> Payload:
             "measured_run_count": len(values),
             "observed_sum": observed_sum,
         }
-    for field in COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS:
+    for field in (*ACTIVE_CLOCK_EFFORT_INT_FIELDS, *COST_ATTRIBUTION_EFFORT_FLOAT_FIELDS):
         values = _reported_effort_values(rows, field)
         if not values:
             continue
