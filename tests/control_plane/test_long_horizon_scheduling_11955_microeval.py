@@ -30,7 +30,7 @@ def test_11955_microeval_file_and_sqlite_baseline_invariants_pass() -> None:
 
     summary = report["summary"]
     assert summary["failed_count"] == 0, report
-    assert summary["total_count"] == 13
+    assert summary["total_count"] == 16
     assert summary["passed_count"] >= 8
     assert summary["total_mis_interruptions"] == 0
     assert summary["total_unchanged_poll_quota_spend"] == 0

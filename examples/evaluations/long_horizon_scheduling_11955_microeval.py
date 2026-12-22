@@ -31,6 +31,7 @@ if str(REPO_ROOT) not in sys.path:
 
 from loopx.control_plane.effect_runtime import (  # noqa: E402
     effect_runtime_request_scope,
+    effect_runtime_result,
 )
 from loopx.control_plane.runtime.run_context_retention import (  # noqa: E402
     latest_runs_with_agent_context,
@@ -39,7 +40,11 @@ from loopx.control_plane.status.autonomous_replan_projection import (  # noqa: E
     autonomous_replan_periodic_review_from_runs,
 )
 from loopx.control_plane.todos.quota_selection import (  # noqa: E402
+    _decode_quota_planning_wire,
     project_quota_planning,
+)
+from loopx.control_plane.todos.resume_planning import (  # noqa: E402
+    build_referenced_todo_resume_planning_request,
 )
 from loopx.control_plane.turn_driver.decision_capture import (  # noqa: E402
     prepare_turn_decision_capture,
@@ -49,6 +54,11 @@ from loopx.control_plane.turn_driver.executor import (  # noqa: E402
 )
 from loopx.control_plane.turn_driver.host_candidate import (  # noqa: E402
     extract_turn_authority,
+)
+from loopx.control_plane.work_items.progress_observation import (  # noqa: E402
+    build_replan_action_packet,
+    build_replan_context,
+    semantic_delta_from_writeback,
 )
 from loopx.history import (  # noqa: E402
     append_run_index_record,
@@ -972,6 +982,520 @@ def _scenario_sqlite_multi_agent_lane_history_isolation(root: Path) -> ScenarioR
     )
 
 
+def _settled_replan_row(
+    *,
+    todo_id: str,
+    turn_instance_id: str,
+    generated_at: str,
+    surface_id: str,
+) -> dict[str, Any]:
+    effect_id = f"{GOAL_ID}:{AGENT_ID}:{todo_id}:{turn_instance_id}"
+    return {
+        "goal_id": GOAL_ID,
+        "agent_id": AGENT_ID,
+        "todo_id": todo_id,
+        "turn_instance_id": turn_instance_id,
+        "generated_at": generated_at,
+        "classification": "bounded_probe",
+        "health_check": f"Observed probe result on {todo_id}.",
+        "recommended_action": "Compare bound Todo progress before retaining.",
+        "settlement_identity": {
+            "schema_version": "quota_settlement_identity_v0",
+            "goal_id": GOAL_ID,
+            "agent_id": AGENT_ID,
+            "todo_id": todo_id,
+            "turn_instance_id": turn_instance_id,
+            "effect_id": effect_id,
+        },
+        "progress_observation": {
+            "schema_version": "typed_progress_observation_v0",
+            "result_class": "unchanged",
+            "surface_id": surface_id,
+            "work_item_id": todo_id,
+        },
+    }
+
+
+def _scenario_ts_periodic_review_bound_todo_evidence() -> ScenarioResult:
+    started = time.perf_counter()
+    prior_base = _settled_replan_row(
+        todo_id="todo_bound_a",
+        turn_instance_id="turn-prior-review",
+        generated_at="2026-12-22T01:00:00Z",
+        surface_id="surface-prior",
+    )
+    prior_vision: dict[str, Any] = {
+        "schema_version": "goal_vision_replan_contract_v0",
+        "agent_id": AGENT_ID,
+        "vision_patch": {"acceptance_summary": "Compare remaining work before retaining."},
+        "todo_delta": ["retain:todo_bound_a", "retain:todo_sibling_b"],
+        "path_delta": {
+            "schema_version": "goal_path_delta_v0",
+            "outcome": "no_change",
+            "prior_assumption": "Continuing both retained Todos may settle the frontier.",
+            "observed_reality": "Both retained Todos still need bound evidence.",
+            "changed": ["Inspect subsequent evidence per Todo."],
+            "evidence_refs": ["evidence:prior-review"],
+        },
+    }
+    prior = {
+        **prior_base,
+        "agent_vision": prior_vision,
+        "autonomous_replan_ack": {
+            "schema_version": "autonomous_replan_ack_v0",
+            "recorded": True,
+            "semantic_delta": {
+                "schema_version": "replan_semantic_delta_v0",
+                "accepted": True,
+                "trigger_kinds": ["periodic_review_due"],
+                "satisfying_outcomes": ["fresh_vision_path_outcome"],
+            },
+        },
+    }
+    work_a = _settled_replan_row(
+        todo_id="todo_bound_a",
+        turn_instance_id="turn-work-a",
+        generated_at="2026-12-22T01:10:00Z",
+        surface_id="surface-a",
+    )
+    work_b = _settled_replan_row(
+        todo_id="todo_sibling_b",
+        turn_instance_id="turn-work-b",
+        generated_at="2026-12-22T01:20:00Z",
+        surface_id="surface-b",
+    )
+    newest_first = [work_b, work_a, prior]
+    obligation: dict[str, Any] = {
+        "obligation_id": "replan-4444444444444444",
+        "agent_id": AGENT_ID,
+        "triggers": [{"kind": "periodic_review_due"}],
+    }
+    with effect_runtime_request_scope():
+        context = build_replan_context(
+            obligation,
+            goal_id=GOAL_ID,
+            agent_id=AGENT_ID,
+            newest_first_runs=newest_first,
+        )
+        obligation["replan_context"] = context
+        packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+        follow = context.get("decision_followthrough") if isinstance(context, dict) else {}
+        raw_obs = follow.get("observations") if isinstance(follow, dict) else None
+        observations: list[Any] = raw_obs if isinstance(raw_obs, list) else []
+        refs = {
+            str(row.get("todo_id")): str(row.get("evidence_ref"))
+            for row in observations
+            if isinstance(row, dict) and row.get("todo_id") and row.get("evidence_ref")
+        }
+        stride_control = packet.get("stride_control") if isinstance(packet, dict) else {}
+        minimal_example = (
+            stride_control.get("minimal_example")
+            if isinstance(stride_control, dict) and isinstance(stride_control.get("minimal_example"), dict)
+            else None
+        )
+        sibling_rejected = False
+        bound_accepted = False
+        reason_code: Any = None
+        if minimal_example and "todo_bound_a" in refs and "todo_sibling_b" in refs:
+            stride = json.loads(json.dumps(minimal_example))
+            prev_review = stride.get("previous_review")
+            if isinstance(prev_review, dict):
+                prev_review["evidence_refs"] = [refs["todo_sibling_b"]]
+                proposal = {
+                    **prior_vision,
+                    "state": "active",
+                    "stride_decision": stride,
+                    "todo_delta": ["retain:todo_bound_a", "retain:todo_sibling_b"],
+                }
+                res_sibling = semantic_delta_from_writeback(
+                    obligation=obligation,
+                    history_runs=newest_first,
+                    agent_vision=proposal,
+                    progress_observation=None,
+                    bound_work_todo_id="todo_bound_a",
+                    runnable_bound_todo_id="todo_bound_a",
+                    open_runnable_advancement_count=2,
+                )
+                reason_code = res_sibling.get("reason_code")
+                sibling_rejected = (
+                    res_sibling.get("accepted") is False
+                    and reason_code == "periodic_retention_requires_review"
+                )
+                prev_review["evidence_refs"] = [refs["todo_sibling_b"], refs["todo_bound_a"]]
+                res_bound = semantic_delta_from_writeback(
+                    obligation=obligation,
+                    history_runs=newest_first,
+                    agent_vision=proposal,
+                    progress_observation=None,
+                    bound_work_todo_id="todo_bound_a",
+                    runnable_bound_todo_id="todo_bound_a",
+                    open_runnable_advancement_count=2,
+                )
+                bound_accepted = res_bound.get("accepted") is True
+    passed = sibling_rejected and bound_accepted
+    return ScenarioResult(
+        scenario_id="ts_periodic_review_bound_todo_evidence",
+        category="ts_periodic_review_binding",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#11997+#12004",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=(
+            f"sibling_rejected={sibling_rejected} bound_accepted={bound_accepted} "
+            f"reason={reason_code}"
+        ),
+    )
+
+
+def _scenario_ts_stale_peer_watch_and_watch_only_head() -> ScenarioResult:
+    started = time.perf_counter()
+    work = {
+        "todo_id": "todo_primary_work",
+        "priority": "P1",
+        "status": "open",
+        "task_class": "advancement_task",
+        "action_kind": "implement",
+        "claimed_by": AGENT_ID,
+        "text": "[P1] Active advancement work",
+    }
+    primary_watch = {
+        "todo_id": "todo_primary_watch",
+        "priority": "P1",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "action_kind": "monitor",
+        "claimed_by": AGENT_ID,
+        "watch_only": True,
+        "next_due_at": "2026-09-20T00:00:00Z",
+        "cadence": "30m",
+        "text": "[P1] Eligible watch-only monitor",
+    }
+    primary_catchup = {
+        "todo_id": "todo_primary_catchup",
+        "priority": "P2",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "action_kind": "monitor",
+        "claimed_by": AGENT_ID,
+        "next_due_at": "2026-09-20T00:00:00Z",
+        "cadence": "30m",
+        "text": "[P2] Non-preempting catch-up monitor",
+    }
+    stale_peer_watch = {
+        "todo_id": "todo_peer_stale_watch",
+        "priority": "P1",
+        "status": "open",
+        "task_class": "continuous_monitor",
+        "action_kind": "monitor",
+        "claimed_by": PEER_AGENT_ID,
+        "watch_only": True,
+        "next_due_at": "2026-09-20T00:00:00Z",
+        "last_checked_at": "2026-09-19T00:00:00Z",
+        "cadence": "1h",
+        "text": "[P1] Peer watch overdue since prior check",
+    }
+    with effect_runtime_request_scope():
+        base_value: dict[str, Any] = {
+            "open_count": 4,
+            "monitor_writeback": {"supported": True},
+        }
+        req = project_quota_planning(
+            base_value,
+            all_open_items=[work, primary_watch, primary_catchup, stale_peer_watch],
+            source_open_count=4,
+            agent_identity={"agent_id": AGENT_ID},
+            filter_user_gate_blocks_agent=False,
+            available_capabilities=["network", "external_evidence_poll"],
+            current_time="2026-09-22T02:00:00Z",
+            request_only=True,
+        )
+        req["resume"] = build_referenced_todo_resume_planning_request(
+            base_value,
+            agent_id=AGENT_ID,
+            item_limit=8,
+            available_capabilities=None,
+        )
+        selection = req.get("selection")
+        if isinstance(selection, dict):
+            selection["monitor_history"] = {
+                "checks": [
+                    {
+                        "agent_id": AGENT_ID,
+                        "todo_id": "todo_peer_stale_watch",
+                        "generated_at": "2026-09-20T00:00:00Z",
+                    }
+                ],
+                "previous_delivery_todo_id": "todo_primary_work",
+                "delivered_at": "2026-09-20T00:00:00Z",
+            }
+        raw_wire = effect_runtime_result(
+            "todo.quota_planning.project",
+            req,
+            large_local_snapshot=True,
+        )
+    wire_obj: dict[str, Any] = _decode_quota_planning_wire(raw_wire)
+    raw_vis = wire_obj.get("claim_visibility")
+    claim_vis: dict[str, Any] = raw_vis if isinstance(raw_vis, dict) else {}
+    raw_stale = claim_vis.get("stale_peer_watches")
+    stale_block: dict[str, Any] = raw_stale if isinstance(raw_stale, dict) else {}
+    stale_count = int(stale_block.get("count") or 0)
+    raw_overdue = claim_vis.get("overdue_monitor_turn")
+    overdue_turn: dict[str, Any] = raw_overdue if isinstance(raw_overdue, dict) else {}
+    raw_lanes = wire_obj.get("lanes")
+    lanes: dict[str, Any] = raw_lanes if isinstance(raw_lanes, dict) else {}
+    raw_due = lanes.get("monitor_due_items")
+    due_items: list[Any] = raw_due if isinstance(raw_due, list) else []
+    head_id = due_items[0].get("todo_id") if due_items and isinstance(due_items[0], dict) else None
+    catchup_id = overdue_turn.get("todo_id")
+    passed = (
+        stale_count == 1
+        and head_id == "todo_primary_watch"
+        and catchup_id == "todo_primary_catchup"
+    )
+    return ScenarioResult(
+        scenario_id="ts_stale_peer_watch_and_watch_only_head_preservation",
+        category="ts_peer_watch_and_head_order",
+        backend="ts_control_plane",
+        baseline_required=False,
+        target_pr="#11999+#12042",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=stale_count == 1,
+        replay_idempotent=None,
+        detail=f"stale_peer_watches={stale_count} due_head={head_id} catchup={catchup_id}",
+    )
+
+
+def _scenario_sqlite_monitor_successor_route_conflict(root: Path) -> ScenarioResult:
+    started = time.perf_counter()
+    project, runtime_root, registry = _init_goal(root, provider="sqlite")
+    rc_add, added = _run_cli(
+        registry,
+        runtime_root,
+        "todo",
+        "add",
+        "--goal-id",
+        GOAL_ID,
+        "--role",
+        "agent",
+        "--priority",
+        "P1",
+        "--text",
+        "Watch upstream target for peer handoff",
+        "--claimed-by",
+        AGENT_ID,
+        "--task-class",
+        "continuous_monitor",
+        "--action-kind",
+        "monitor",
+        "--target-key",
+        "handoff-watch",
+        "--cadence",
+        "1h",
+        "--next-due-at",
+        "2000-01-01T00:00:00Z",
+        "--watch-only",
+        "--execute",
+        cwd=project,
+    )
+    if rc_add != 0 or not added.get("todo_id"):
+        raise RuntimeError(f"failed to add watch_only monitor for #12002 check: {added}")
+    mon_id = str(added["todo_id"])
+    rc_lease, leased_mon = _run_cli(
+        registry,
+        runtime_root,
+        "task-lease",
+        "acquire",
+        "--goal-id",
+        GOAL_ID,
+        "--todo-id",
+        mon_id,
+        "--owner",
+        AGENT_ID,
+        "--idempotency-key",
+        "microeval-handoff-lease-1",
+        "--ttl-seconds",
+        "600",
+        "--expected-version",
+        "0",
+        cwd=project,
+    )
+    if rc_lease != 0 or not isinstance(leased_mon.get("lease"), dict):
+        raise RuntimeError(f"task-lease acquire failed for #12002 scenario: {leased_mon}")
+    lease_ver = str(leased_mon["lease"]["version"])
+    lease_args = [
+        "--task-lease-idempotency-key",
+        "microeval-handoff-lease-1",
+        "--task-lease-expected-version",
+        lease_ver,
+    ]
+    rc_sr1, _ = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        "turn-handoff-1",
+        cwd=project,
+    )
+    if rc_sr1 != 0:
+        raise RuntimeError("initial should-run failed for #12002 scenario")
+    rc_p1, p1 = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        "turn-handoff-1",
+        "--todo-id",
+        mon_id,
+        *lease_args,
+        "--target-key",
+        "handoff-watch",
+        "--result-hash",
+        "synthetic-head-1",
+        "--material-change",
+        "--next-agent-todo",
+        "Validate observed synthetic head",
+        "--next-action-kind",
+        "validate",
+        "--next-target-key",
+        "validate-latest",
+        "--next-due-at",
+        "2001-01-01T00:00:00Z",
+        "--execute",
+        cwd=project,
+    )
+    if rc_p1 != 0:
+        raise RuntimeError(f"first monitor-poll failed for #12002 scenario: {p1}")
+    receipts = p1.get("successor_receipts") if isinstance(p1.get("successor_receipts"), list) else []
+    successor_id = str(receipts[0].get("todo_id")) if receipts and isinstance(receipts[0], dict) else ""
+    if not successor_id:
+        raise RuntimeError(f"missing successor todo_id from monitor-poll: {p1}")
+    rc_claim, claim_out = _run_cli(
+        registry,
+        runtime_root,
+        "todo",
+        "claim",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        PEER_AGENT_ID,
+        "--todo-id",
+        successor_id,
+        "--claimed-by",
+        PEER_AGENT_ID,
+        cwd=project,
+    )
+    if rc_claim != 0:
+        raise RuntimeError(f"peer claim failed for #12002 scenario: {claim_out}")
+    time.sleep(1.1)
+    rc_sr2, _ = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "should-run",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        "turn-handoff-2",
+        "--todo-id",
+        mon_id,
+        cwd=project,
+    )
+    if rc_sr2 != 0:
+        raise RuntimeError("second should-run failed for #12002 scenario")
+    rc_p2, p2 = _run_cli(
+        registry,
+        runtime_root,
+        "quota",
+        "monitor-poll",
+        "--goal-id",
+        GOAL_ID,
+        "--agent-id",
+        AGENT_ID,
+        "--runtime-profile",
+        "generic_cli",
+        "--turn-instance-id",
+        "turn-handoff-2",
+        "--todo-id",
+        mon_id,
+        *lease_args,
+        "--target-key",
+        "handoff-watch",
+        "--result-hash",
+        "synthetic-head-2",
+        "--material-change",
+        "--next-agent-todo",
+        "Validate observed synthetic head",
+        "--next-action-kind",
+        "validate",
+        "--next-target-key",
+        "validate-latest",
+        "--next-due-at",
+        "2001-01-01T00:00:00Z",
+        "--execute",
+        cwd=project,
+    )
+    rc_list, listed = _run_cli(
+        registry,
+        runtime_root,
+        "todo",
+        "list",
+        "--goal-id",
+        GOAL_ID,
+        "--role",
+        "agent",
+        cwd=project,
+    )
+    raw_todos = listed.get("todos")
+    todos: list[Any] = raw_todos if isinstance(raw_todos, list) else []
+    mon_after: dict[str, Any] = next(
+        (t for t in todos if isinstance(t, dict) and t.get("todo_id") == mon_id),
+        {},
+    )
+    gen_after = mon_after.get("material_change_generation")
+    reason = str(p2.get("reason") or p2.get("error") or "")
+    passed = rc_p2 != 0 and "claimed_by" in reason and rc_list == 0 and gen_after == 1
+    return ScenarioResult(
+        scenario_id="sqlite_monitor_successor_route_conflict_rejection",
+        category="monitor_handoff_route_fence",
+        backend="sqlite",
+        baseline_required=False,
+        target_pr="#12002",
+        status="passed" if passed else "baseline_gap",
+        elapsed_ms=round((time.perf_counter() - started) * 1000.0, 2),
+        mis_interruptions=0,
+        unchanged_poll_quota_spend=0,
+        overdue_surfaced=False,
+        replay_idempotent=None,
+        detail=f"rc={rc_p2} gen={gen_after} reason={reason[:64]}",
+    )
+
+
 def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str, Any]:
     started = time.perf_counter()
     results: list[ScenarioResult] = []
@@ -1002,6 +1526,11 @@ def run_microeval(*, backends: tuple[str, ...] = ("file", "sqlite")) -> dict[str
         results.append(_scenario_ts_quiet_monitor_flood_isolation())
         results.append(
             _scenario_sqlite_multi_agent_lane_history_isolation(base / "sqlite-lane-isolation")
+        )
+        results.append(_scenario_ts_periodic_review_bound_todo_evidence())
+        results.append(_scenario_ts_stale_peer_watch_and_watch_only_head())
+        results.append(
+            _scenario_sqlite_monitor_successor_route_conflict(base / "sqlite-handoff-conflict")
         )
 
     passed = sum(1 for r in results if r.status == "passed")
