@@ -550,6 +550,28 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   const interrupted = {...gap, effects: {...gap.effects, host_invoked: true},
     journal_observation: {scope: "original_turn", status: "observed", ...interruptedFacts}};
   const live = {...observed, receipt: null, inspection: {...inspection, ...interruptedFacts}};
+  const launch = {schema_version: "loopx_turn_execution_v0", mode: "run_once", ok: false,
+    error_code: "goal_authority_unavailable", effects_scope: "current_invocation", resume_turn_key: proof.turn_key,
+    journal_observation: interrupted.journal_observation,
+    effects: {host_invoked: null, state_written: null, quota_spent: null, scheduler_acknowledged: null}};
+  for (const host of ["oar", "codex-app-server"]) {
+    const evidence = {...live, inspection: {...live.inspection, replay_legal: false}, planned_todo: identity.todo_id,
+      target: host, journal_host: host, source: host, host: {kind: host, executable: "built-in"}, attempt: 1,
+      has_result: false, has_usage: false, has_attempted_effect: false, settlement_matches: false, completed_phases: []};
+    assert.deepEqual(checkWait(evidence, launch), [{resume_todo_id: identity.todo_id}]);
+    assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, launch), [{...held, next_eligible_at_ms: due}]);
+    for (const patch of [{receipt}, {automatic: false}, {planned_todo: "other"}, {bound_todo: "other"},
+      {request_instance: "other"}, {turn_key: "other"}, {source: "other"}, {target: "other"}, {attempt: 2},
+      {inspection: {...evidence.inspection, replay_legal: true}}, {has_usage: true}, {has_result: true},
+      {has_attempted_effect: true}, {settlement_matches: true}, {completed_phases: ["host_execute"]}]) {
+      assert.deepEqual(checkWait({...evidence, ...patch}, launch), [{}]);
+    }
+    for (const patch of [{receipt}, {error_code: "stale_goal_authority"}, {journal_observation: {}},
+      {host_failure: {}}, {agent_selection: gap.agent_selection}, {effects: {...launch.effects, quota_spent: true}},
+      {turn_start_capability_hook_dispatch: {...dispatch, results: [
+        {local_private_state_mutated: false, external_writes_performed: true},
+      ]}}]) assert.deepEqual(checkWait(evidence, {...launch, ...patch}), [{}]);
+  }
   const repair = {...waiting, status: "committed", result_kind: "repair_required", receipt: {
     ...receipt, status: "committed", result_kind: "repair_required", commit_eligibility: {writeback: true},
   }};
