@@ -295,3 +295,66 @@ def test_cli_check_exit_codes_and_markdown_rendering(tmp_path: Path) -> None:
     assert proc_fail.returncode == 1
     fail_out = json.loads(proc_fail.stdout)
     assert fail_out["preflight_passed"] is False
+
+
+def test_nested_bench_ckpt_metadata_pending_turn_and_unwired_runtime_binding_fail_closed() -> None:
+    """Verify PR #12155 nested metadata, PR #12168 pending_turn, and PR #12102 runtime_binding guards."""
+    tool_sha = "b" * 64
+    judge_sha = "c" * 64
+    req = _base_request(factor_name="auto_fold")
+    # Provide hardening fields only inside PR #12155 nested manifest.point_metadata
+    req["checkpoint"] = {
+        "checkpoint_sha256": "a" * 64,
+        "entity_archive_verified": True,
+        "double_restore_score_match": True,
+        "manifest": {
+            "point_metadata": {
+                "native_session": {"tool_schema_sha256": tool_sha},
+                "score_receipt": {"frozen_judge_digest": judge_sha},
+                "paired_eligibility": {
+                    "paired_eligible": True,
+                    "paired_ineligible_reason": None,
+                    "score_polarity": "lower_is_better",
+                },
+            }
+        },
+    }
+    req["factor_params"]["runtime_binding"] = {
+        "worker_cli_runnable": True,
+        "wiring_status": "live_wired_on_turn_cli",
+    }
+    ok_receipt = evaluate_abba_preflight(req)
+    assert ok_receipt["preflight_passed"] is True
+    assert ok_receipt["gates"]["checkpoint_qualification"]["score_polarity"] == "lower_is_better"
+    assert ok_receipt["gates"]["factor_readiness"]["details"]["worker_cli_runnable"] is True
+
+    # Nested saturated checkpoint + pending_benchmark_turn inventory failure must fail closed
+    bad_ckpt = _base_request(factor_name="auto_fold")
+    bad_ckpt["checkpoint"] = {
+        "ok": False,
+        "readiness_status": "verification_failed",
+        "paired_eligible": False,
+        "paired_ineligible_reason": "pending_benchmark_turn",
+        "checkpoint_sha256": None,
+        "entity_archive_verified": False,
+        "double_restore_score_match": False,
+    }
+    bad_rec = evaluate_abba_preflight(bad_ckpt)
+    assert bad_rec["preflight_passed"] is False
+    assert "checkpoint_verification_failed:pending_benchmark_turn" in bad_rec["blockers"]
+
+    # Unwired / always-on Core runtime bindings (e.g. stride or session_retrieval) must fail closed
+    stride_req = _base_request(factor_name="stride")
+    stride_req["factor_params"]["runtime_binding"] = {
+        "worker_cli_runnable": False,
+        "wiring_status": "always_on_in_core",
+    }
+    stride_rec = evaluate_abba_preflight(stride_req)
+    assert stride_rec["preflight_passed"] is False
+    assert "factor_runtime_not_worker_cli_runnable:always_on_in_core" in stride_rec["blockers"]
+
+    sr_req = _base_request(factor_name="session_retrieval")
+    sr_req["factor_params"]["wiring_status"] = "not_wired_on_turn_cli_path"
+    sr_rec = evaluate_abba_preflight(sr_req)
+    assert sr_rec["preflight_passed"] is False
+    assert "factor_runtime_unwired:not_wired_on_turn_cli_path" in sr_rec["blockers"]

@@ -178,8 +178,58 @@ def select_best_local_pro_slot(
     }
 
 
+def _extract_checkpoint_hardening(checkpoint: Mapping[str, Any]) -> dict[str, Any]:
+    manifest = _as_mapping(checkpoint.get("manifest"))
+    point_meta = _as_mapping(manifest.get("point_metadata"))
+    native_session = _as_mapping(point_meta.get("native_session"))
+    score_receipt = _as_mapping(point_meta.get("score_receipt"))
+    paired_elig = _as_mapping(checkpoint.get("paired_eligibility"))
+    if not paired_elig:
+        paired_elig = _as_mapping(point_meta.get("paired_eligibility"))
+
+    raw_paired = checkpoint.get("paired_eligible")
+    if raw_paired is None:
+        raw_paired = point_meta.get("paired_eligible")
+    if raw_paired is None:
+        raw_paired = paired_elig.get("paired_eligible")
+
+    paired_reason = (
+        _non_empty_str(checkpoint.get("paired_ineligible_reason"))
+        or _non_empty_str(point_meta.get("paired_ineligible_reason"))
+        or _non_empty_str(paired_elig.get("paired_ineligible_reason"))
+    )
+    judge_digest = (
+        checkpoint.get("frozen_judge_digest")
+        or point_meta.get("frozen_judge_digest")
+        or score_receipt.get("frozen_judge_digest")
+    )
+    tool_sha = (
+        checkpoint.get("tool_schema_sha256")
+        or point_meta.get("tool_schema_sha256")
+        or native_session.get("tool_schema_sha256")
+    )
+    raw_polarity = (
+        checkpoint.get("score_polarity")
+        or paired_elig.get("score_polarity")
+        or point_meta.get("score_polarity")
+    )
+    return {
+        "paired_eligible": raw_paired,
+        "paired_ineligible_reason": paired_reason,
+        "frozen_judge_digest": judge_digest,
+        "tool_schema_sha256": tool_sha,
+        "raw_score_polarity": raw_polarity,
+    }
+
+
 def _check_checkpoint_gate(checkpoint: Mapping[str, Any], *, mode: str) -> dict[str, Any]:
     blockers: list[str] = []
+    extracted = _extract_checkpoint_hardening(checkpoint)
+
+    if checkpoint.get("ok") is False or checkpoint.get("readiness_status") == "verification_failed":
+        fail_reason = extracted["paired_ineligible_reason"] or "verification_failed"
+        blockers.append(f"checkpoint_verification_failed:{fail_reason}")
+
     ckpt_sha = checkpoint.get("checkpoint_sha256")
     if not _is_hex64(ckpt_sha):
         blockers.append("invalid_or_missing_checkpoint_sha256")
@@ -187,20 +237,30 @@ def _check_checkpoint_gate(checkpoint: Mapping[str, Any], *, mode: str) -> dict[
         blockers.append("entity_archive_not_verified")
     if checkpoint.get("double_restore_score_match") is not True:
         blockers.append("double_restore_score_match_not_verified")
-    if checkpoint.get("paired_eligible") is not True:
-        reason = _non_empty_str(checkpoint.get("paired_ineligible_reason")) or "paired_ineligible"
+    if extracted["paired_eligible"] is not True:
+        reason = extracted["paired_ineligible_reason"] or "paired_ineligible"
         blockers.append(f"checkpoint_not_paired_eligible:{reason}")
 
-    judge_digest = checkpoint.get("frozen_judge_digest")
+    judge_digest = extracted["frozen_judge_digest"]
     if mode == "formal_8h" and not _is_hex64(judge_digest):
         blockers.append("missing_or_invalid_frozen_judge_digest")
+
+    raw_polarity = extracted["raw_score_polarity"]
+    score_polarity: str | None = None
+    if raw_polarity is not None:
+        cleaned_pol = _non_empty_str(raw_polarity)
+        if cleaned_pol in ("higher_is_better", "lower_is_better"):
+            score_polarity = cleaned_pol
+        else:
+            blockers.append(f"invalid_score_polarity:{raw_polarity}")
 
     return {
         "passed": len(blockers) == 0,
         "blockers": blockers,
         "checkpoint_sha256": ckpt_sha if _is_hex64(ckpt_sha) else None,
         "frozen_judge_digest": judge_digest if _is_hex64(judge_digest) else None,
-        "paired_eligible": checkpoint.get("paired_eligible") is True,
+        "paired_eligible": extracted["paired_eligible"] is True,
+        "score_polarity": score_polarity,
     }
 
 
@@ -262,6 +322,24 @@ def _check_factor_specific_readiness(
     blockers: list[str] = []
     details: dict[str, Any] = {}
 
+    runtime_binding = _as_mapping(factor_params.get("runtime_binding"))
+    worker_cli_runnable = (
+        runtime_binding.get("worker_cli_runnable")
+        if "worker_cli_runnable" in runtime_binding
+        else factor_params.get("worker_cli_runnable")
+    )
+    wiring_status = _non_empty_str(
+        runtime_binding.get("wiring_status")
+        or runtime_binding.get("status")
+        or factor_params.get("wiring_status")
+    )
+    if worker_cli_runnable is False:
+        blockers.append(
+            f"factor_runtime_not_worker_cli_runnable:{wiring_status or factor_name}"
+        )
+    elif wiring_status in ("always_on_in_core", "not_wired_on_turn_cli_path", "unwired"):
+        blockers.append(f"factor_runtime_unwired:{wiring_status}")
+
     if factor_name == "auto_fold":
         watermark = _finite_float(factor_params.get("fold_watermark_tokens"))
         resume_ctx = _finite_float(factor_params.get("resume_context_tokens"))
@@ -274,7 +352,7 @@ def _check_factor_specific_readiness(
                 f"auto_fold_below_watermark:{int(resume_ctx)}<{int(watermark)}"
             )
 
-        sealed_tool_sha = checkpoint.get("tool_schema_sha256")
+        sealed_tool_sha = _extract_checkpoint_hardening(checkpoint)["tool_schema_sha256"]
         resume_tool_sha = factor_params.get("resume_tool_schema_sha256")
         if _is_hex64(sealed_tool_sha):
             if not _is_hex64(resume_tool_sha):
@@ -353,6 +431,10 @@ def _check_factor_specific_readiness(
 
     else:
         blockers.append(f"unsupported_factor_readiness:{factor_name}")
+
+    if worker_cli_runnable is not None or wiring_status is not None:
+        details["worker_cli_runnable"] = worker_cli_runnable
+        details["wiring_status"] = wiring_status
 
     return {"passed": len(blockers) == 0, "blockers": blockers, "details": details}
 
