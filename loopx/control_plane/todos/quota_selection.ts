@@ -1,6 +1,6 @@
 import {executionHolds} from "../work_items/execution_preparation.ts";
 import {COORDINATION_STATE_CONTRACT} from "../coordination/coordination_state_contract.generated.ts";
-import {decodeTodoReadSource, readAgent, readExcludedAgents, readCapabilities, readResume,
+import {decodeTodoReadSource, isGlobalGateEnabled, readAgent, readExcludedAgents, readCapabilities, readResume,
   pythonFieldText, pythonFieldIsInteger, pythonFieldIsList, pythonFieldInteger, writeScopes, readScope, readScopes, taskClass} from "./read_codec.ts";
 import {nativeProfilePreference, quotaProfilePreference} from "./profile_ranking.ts";
 import {readTodoPriority, todoPriorityRank} from "./priority.ts";
@@ -728,7 +728,7 @@ export function materializeQuotaRow(item: JsonObject, profile: JsonObject | null
       address === null ? pythonFieldText(item, "todo_id") : ""],
     claim: readAgent(item.claimed_by), bound: readAgent(item.bound_agent), blocks: readAgent(item.blocks_agent),
     excluded: readExcludedAgents(item.excluded_agents),
-    global: item.global_gate === true || ["1", "true", "yes", "y", "global_gate", "global-gate"].includes(text("global_gate").toLowerCase()),
+    global: isGlobalGateEnabled(item.global_gate),
     gate, removed: removedTodoContinuationPolicy(text("removed_continuation_policy")) !== null ||
       removedTodoContinuationPolicy(text("continuation_policy")) !== null,
     actionable: item.done !== true && (!status || status === "open") &&
