@@ -397,12 +397,14 @@ async function findTargetSpend(
   owner: QuotaAccountingOwner,
 ): Promise<TargetSpend | "ambiguous" | null> {
   const newestFirst = [...records].reverse();
+  const exactMatches: TargetSpend[] = [];
   for (const run of newestFirst) {
     if (String(run.goal_id || goalId) !== goalId) continue;
     if (String(run.generated_at ?? "") !== generatedAt) continue;
     const target = await readSpendTarget(runsDir, run, goalId, owner);
-    if (target) return target;
+    if (target) exactMatches.push(target);
   }
+  if (exactMatches.length > 0) return resolveTargetSpendMatches(exactMatches);
   // Spend writers persist local ISO offsets (`+00:00`), while other LoopX
   // readbacks use `Z`. Voiding is an accounting identity for one spend
   // instant, so an equivalent spelling must still resolve that stored run.
@@ -415,9 +417,47 @@ async function findTargetSpend(
     const target = await readSpendTarget(runsDir, run, goalId, owner);
     if (target) matches.push(target);
   }
+  return resolveTargetSpendMatches(matches);
+}
+
+function resolveTargetSpendMatches(
+  matches: readonly TargetSpend[],
+): TargetSpend | "ambiguous" | null {
+  if (matches.length === 0) return null;
   if (matches.length === 1) return matches[0]!;
-  if (matches.length > 1) return "ambiguous";
+  const identities = matches.map(({ run }) => spendTargetIdentity(run));
+  // Duplicate index rows are the same debit only when every match carries a
+  // reliable identity and those identities agree. Pathless inline events
+  // cannot prove they are one spend, so a shared timestamp stays ambiguous.
+  if (identities.some((identity) => identity === null)) return "ambiguous";
+  if (new Set(identities).size !== 1) return "ambiguous";
+  // A shared json_path is not enough: without commit metadata the reader
+  // returns each row's inline quota_event, so conflicting debits stay
+  // ambiguous even when the artifact path is identical.
+  const debitKeys = matches.map(({ event }) => spendDebitKey(event));
+  if (new Set(debitKeys).size !== 1) return "ambiguous";
+  return matches[0]!;
+}
+
+function spendTargetIdentity(run: JsonObject): string | null {
+  if (typeof run.json_path === "string" && run.json_path.trim()) {
+    return `path:${run.json_path.trim()}`;
+  }
+  const effectId = jsonObject(run.quota_spend_commit)?.effect_id;
+  if (typeof effectId === "string" && effectId.trim()) {
+    return `effect:${effectId.trim()}`;
+  }
   return null;
+}
+
+function spendDebitKey(event: JsonObject): string {
+  return canonicalJson({
+    event_type: event.event_type ?? null,
+    agent_id: event.agent_id ?? null,
+    slots: event.slots ?? null,
+    goal_id: event.goal_id ?? null,
+    goal_ref: event.goal_ref ?? null,
+  });
 }
 
 function missingTargetPayload(
@@ -737,7 +777,7 @@ async function previewCommit(
         String(payload.reason),
         null,
         payload,
-        "target_not_found",
+        target === "ambiguous" ? "ambiguous_target" : "target_not_found",
       );
     }
     const payload = previewFor(request, target);
