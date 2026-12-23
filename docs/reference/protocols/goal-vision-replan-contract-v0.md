@@ -1404,6 +1404,19 @@ The basis covers the selected Todo, its dependency closure and recorded results,
 shared Goal prose and User Todos, the owner acceptance document/revision when
 configured, the current agent vision, and the local source binding. A replan
 obligation covers the full Todo frontier. Archived dependencies remain inputs.
+A current failed verification contributes only the failed criterion IDs bound
+by the owner to applicable, ready work in that scope. A Todo-specific receipt
+cannot implicate a sibling sharing a criterion. Failed checks appearing or
+clearing require fresh judgment. Unbound, held or stale verification never
+assigns responsibility or authorizes acceptance, retry or spend.
+
+Read and writeback select the same Agent and Goal lifetime in timestamp order
+(with index order breaking ties). Use `--vision-unchanged-reason` only when
+the evidence still supports that route. Keep its revision and evidence intact.
+The decision basis excludes the original writer's per-field limits on successful
+v0 Vision budgets. It retains usage and all rejected or unknown diagnostics.
+A pending receipt that included those limits may require one fresh read.
+
 Large local bases use digest-checked private files across the Python/TypeScript
 runtime boundary, including the response; the CLI still returns the complete
 basis. Other effects retain the shared [8 MiB RPC guard](../canonical-snapshot-pagination.md#shared-rpc-byte-budget). File size is
