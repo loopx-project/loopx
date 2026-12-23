@@ -121,7 +121,7 @@ def extract_tool_schema_fingerprint(
                 nested = ev.get(nested_key)
                 if isinstance(nested, dict):
                     candidates.extend([nested.get("tools"), nested.get("tool_schemas")])
-            found = next((c for c in candidates if isinstance(c, (list, dict)) and len(c) > 0), None)
+            found = next((c for c in candidates if isinstance(c, (list, dict))), None)
             if found is not None:
                 normalized = _normalize_tool_schema_entries(found)
                 source = "rollout_prefix"

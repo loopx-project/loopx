@@ -262,6 +262,99 @@ def test_extract_tool_schema_fingerprint_prefers_latest_event_and_explicit_overr
     assert fp_explicit["tool_names"] == ["c"]
     assert fp_explicit["tool_schema_sha256"] != fp_prefix["tool_schema_sha256"]
 
+    # Latest event omitting `tools` continues falling back to the earlier declaration.
+    events_omitted = [
+        {"seq": 1, "turn_id": "t1", "payload": {"tools": [{"name": "a"}, {"name": "b"}]}},
+        {"seq": 2, "turn_id": "t2", "type": "turn_context", "payload": {"effort": "high"}},
+    ]
+    fp_omitted = extract_tool_schema_fingerprint(events_omitted)
+    assert fp_omitted["present"] is True
+    assert fp_omitted["tool_names"] == ["a", "b"]
+    assert fp_omitted["tool_schema_sha256"] == fp_prefix["tool_schema_sha256"]
+
+    # Latest turn_context explicitly clearing tools to [] MUST stop search and seal empty set.
+    events_cleared = [
+        {"seq": 1, "turn_id": "t1", "payload": {"tools": [{"name": "a"}, {"name": "b"}]}},
+        {"seq": 2, "turn_id": "t2", "type": "turn_context", "payload": {"tools": []}},
+    ]
+    fp_cleared = extract_tool_schema_fingerprint(events_cleared)
+    fp_explicit_empty = extract_tool_schema_fingerprint(events, explicit_tool_schema=[])
+    fp_empty_dict = extract_tool_schema_fingerprint(
+        [
+            {"seq": 1, "turn_id": "t1", "payload": {"tools": [{"name": "a"}]}},
+            {"seq": 2, "turn_id": "t2", "type": "turn_context", "payload": {"tools": {}}},
+        ]
+    )
+    assert fp_cleared["present"] is True
+    assert fp_cleared["source"] == "rollout_prefix"
+    assert fp_cleared["tool_names"] == []
+    assert fp_cleared["tool_count"] == 0
+    assert fp_cleared["tool_schema_sha256"] == fp_explicit_empty["tool_schema_sha256"]
+    assert fp_empty_dict["tool_schema_sha256"] == fp_explicit_empty["tool_schema_sha256"]
+    assert fp_cleared["tool_schema_sha256"] != fp_prefix["tool_schema_sha256"]
+
+
+def test_pack_verify_qualify_honors_explicit_empty_tool_list_in_latest_turn_context(
+    tmp_path: Path,
+) -> None:
+    fx = _build_fixture(tmp_path, score_value=1112.0, include_rollout_tools=True)
+    # Overwrite second rollout event with a turn_context explicitly clearing payload.tools = [].
+    cleared_events = [
+        {
+            "seq": 1,
+            "turn_id": "turn-1",
+            "type": "session_meta",
+            "payload": {"tools": fx["tools_decl"]},
+        },
+        {
+            "seq": 2,
+            "turn_id": "turn-2",
+            "type": "turn_context",
+            "payload": {"tools": []},
+        },
+    ]
+    fx["rollout"].write_text(
+        "\n".join(json.dumps(ev) for ev in cleared_events) + "\n",
+        encoding="utf-8",
+    )
+    ckpt_dir = tmp_path.resolve() / "cleared-tools-ckpt"
+    packed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="vliw_cleared_tools",
+        stage="mid",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+    )
+    assert packed["tool_names"] == []
+    assert packed["tool_schema_sha256"] is not None
+
+    verified = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    assert verified["tool_names"] == []
+    assert verified["tool_schema_sha256"] == packed["tool_schema_sha256"]
+
+    # Empty resume tool set MUST qualify; stale 2-tool set MUST fail with tool_schema_drift_detected.
+    qual_empty = qualify_local_bench_ckpt(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=packed["checkpoint_sha256"],
+        output_dir=tmp_path.resolve() / "qual-empty",
+        resume_tool_schema=[],
+    )
+    assert qual_empty["passed"] is True
+    assert qual_empty["tool_schema_verified"] is True
+
+    with pytest.raises(ValueError, match="tool_schema_drift_detected"):
+        qualify_local_bench_ckpt(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=packed["checkpoint_sha256"],
+            output_dir=tmp_path.resolve() / "qual-stale",
+            resume_tool_schema=fx["tools_decl"],
+        )
+
 
 def test_cli_pack_verify_qualify_roundtrip_with_new_flags(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
