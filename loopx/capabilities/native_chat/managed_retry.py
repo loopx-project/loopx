@@ -416,29 +416,47 @@ def _retry_result(native: Mapping[str, Any]) -> dict[str, Any]:
     return projected
 
 
-def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], prior: Mapping[str, Any]) -> bool:
-    """Bind a single live preparation trace to its original checkout and exact native attempt."""
-    from .conversation_bindings import ChatConversationBindings
-    from .managed_worktree import observed_worktree
-    from .steward_managed_mode import _registered_goal_identity, goal_is_stopped, load_goal_from_registry
-
+def _handoff_attempt(controller: Any, session: Mapping[str, Any], prior: Mapping[str, Any],
+                     root: Path, actor: Mapping[str, Any]) -> dict[str, Any] | None:
     request = prior.get("loopx_request")
     response = prior.get("response")
-    if (not isinstance(request, Mapping) or not isinstance(response, Mapping)
+    if (not isinstance(request, Mapping) or request.get("actor") != actor or not isinstance(response, Mapping)
             or set(response) - {"schema_version", "message", "proposals", "gate", "native_loopx"}
             or response.get("proposals") or response.get("gate") or "upstream_turn_id" not in prior
             or prior.get("execution_dispatch") is not None or prior.get("native_context_preparation") is not None):
-        return False
+        return None
     native = response.get("native_loopx")
-    if (not isinstance(native, Mapping) or native.get("error_code") != LOCK_ACQUIRE_TIMEOUT_ERROR_CODE
+    if (not isinstance(native, Mapping)
             or set(native) - {"ok", "schema_version", "mode", "error", "error_code", "effects", "effects_scope",
                               "resume_turn_key", "journal_ref", "turn_start_capability_hook_dispatch"}):
-        return False
+        return None
+    key = native.get("resume_turn_key")
+    if ("resume_turn_key" in native and not isinstance(key, str)) or ("journal_ref" in native and not key):
+        return None
     events = controller.store.recovery_events(
         session["session_id"], prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"))
     if (not _only_selection_or_preparation(events, native) or events[-1].get("payload") != {"response": response}
             or events[0].get("payload") != {} or not _zero_write_hook_rows(native)):
+        return None
+    journal = _inspect_turn_native_journals(
+        root, actor=actor, turn=prior, attempt_turn_instance_id=request["turn_instance_id"],
+        primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True)
+    return {"prior": _retry_observation(prior, _retry_result(native)), "journal": journal}
+
+
+def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], turns: list[dict[str, Any]]) -> bool:
+    """Bind every local completion to the same review and the current checkout."""
+    from .conversation_bindings import ChatConversationBindings
+    from .managed_worktree import observed_worktree
+    from ...agent_registry import load_goal_from_registry
+    from ...control_plane.goals.activation import goal_is_stopped
+    from .steward_managed_mode import _registered_goal_identity
+
+    # Core writes UTC timestamps. The typed owner independently checks their order.
+    if not turns:
         return False
+    ordered = sorted(turns, key=lambda turn: turn["created_at"])
+    request = ordered[0]["loopx_request"]
     registry, root = native_goal_source(controller, session["goal_id"])
     if root is None or not root.is_dir():
         return False
@@ -447,15 +465,14 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], prior:
     actor = request["actor"]
     if actor.get("goal_id") != session["goal_id"] or actor.get("agent_id") != session["managed_agent_id"]:
         return False
-    journal = _inspect_turn_native_journals(
-        root, actor=actor, turn=prior, attempt_turn_instance_id=request["turn_instance_id"],
-        primary_resume_keys=[native["resume_turn_key"]], replan_resume_keys=[], exact_attempt=True)
-    observed = _retry_observation(prior, _retry_result(native))
+    attempts = [_handoff_attempt(controller, session, turn, root, actor) for turn in ordered]
+    if None in attempts:
+        return False
     result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
         "session": session, "request": request, "goal": _registered_goal_identity(goal),
         "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
         **({"observed_worktree": str(checkout)} if checkout else {}),
-        "preflight_observation": {"prior": observed, "journal": journal},
+        "preflight_observation": {"attempts": attempts},
     })
     return result.get("unstarted") is True
 

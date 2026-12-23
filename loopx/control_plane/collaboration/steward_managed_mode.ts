@@ -720,20 +720,30 @@ function refusedBeforeHost(result: JsonObject, effects: JsonObject, journal: unk
 /** A historical observation, never retry permission. The ledger must separately
  * prove that the entire handoff generation has no other activity. */
 function unstartedHandoffReview(session: JsonObject, request: JsonObject, basis: JsonObject): boolean {
-  const prior = jsonObject(basis.prior);
-  const result = jsonObject(jsonObject(prior?.response)?.native_loopx);
-  const effects = jsonObject(result?.effects);
-  const instance = request.turn_instance_id;
-  return request.host === "oar" && request.work_kind === "native_turn" && request.todo_id === null
-    && typeof instance === "string" && /^managed-session\.replan\.[a-f0-9]{40}$/u.test(instance)
-    && prior !== null && prior.session_id === session.session_id && prior.origin === "native_loopx"
-    && prior.automatic_advancement === true && prior.loopx_execution === true
-    && prior.client_turn_id === "managed." + instance.slice("managed-session.".length)
-    && prior.delta_count === 0 && prior.upstream_turn_id === null && isDeepStrictEqual(prior.loopx_request, request)
-    && result !== null && result.error_code === "lock_acquire_timeout" && result.resume_turn_key != null
-    && result.agent_selection == null && result.turn_start_capability_hook_dispatch != null
-    && repeatableFailure(prior, result) && effects !== null
-    && refusedBeforeHost(result, effects, basis.journal);
+  const base = request.turn_instance_id;
+  if (request.host !== "oar" || request.work_kind !== "native_turn" || request.todo_id !== null
+      || typeof base !== "string" || !/^managed-session\.replan\.[a-f0-9]{40}$/u.test(base)
+      || !Array.isArray(basis.attempts) || !basis.attempts.length) return false;
+  let last: bigint | null = null;
+  for (const [index, value] of basis.attempts.entries()) {
+    const attempt = jsonObject(value);
+    const prior = jsonObject(attempt?.prior);
+    const result = jsonObject(jsonObject(prior?.response)?.native_loopx);
+    const instance = index === 0 ? base : `${base}.quota-retry.${index}`;
+    if (!prior || prior.session_id !== session.session_id || prior.origin !== "native_loopx"
+        || prior.automatic_advancement !== true || prior.loopx_execution !== true
+        || prior.client_turn_id !== "managed." + instance.slice("managed-session.".length)
+        || !isDeepStrictEqual(prior.loopx_request, {...request, turn_instance_id: instance})
+        || !result || result.agent_selection != null || result.turn_start_capability_hook_dispatch == null
+        || (index === 0 && result.resume_turn_key == null)
+        || !refusedReviewStart(prior, attempt?.journal)) return false;
+    for (const time of [prior.created_at, prior.started_at, prior.first_event_at, prior.completed_at]) {
+      const at = typeof time === "string" ? parseTodoTimestampMicros(time) : null;
+      if (at === null || (last !== null && at < last)) return false;
+      last = at;
+    }
+  }
+  return true;
 }
 
 /** Recheck all current work constraints for each bounded retry. */
