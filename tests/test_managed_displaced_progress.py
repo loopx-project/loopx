@@ -812,7 +812,8 @@ def test_bound_same_path_replan(steward, tmp_path, monkeypatch, provider):
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkeypatch, provider):
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkeypatch, provider, checkpoint):
     import time
     from types import SimpleNamespace
     from loopx.capabilities.native_chat import managed_retry, steward_turn_execution
@@ -821,7 +822,7 @@ def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkey
     from test_managed_replan_refresh import _decision, _read_only_review_prompt
     from test_native_steward_private import finish
 
-    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint)
     store, runtime, *_ = steward
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
     finalize = steward_turn_execution._finalize_candidate_and_build_result
