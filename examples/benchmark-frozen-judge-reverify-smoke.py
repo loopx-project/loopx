@@ -159,6 +159,47 @@ def main() -> int:
         assert "candidate_judge_tampered" in tamper_payload["failure_reasons"]
         assert tamper_payload["reverification"]["scores"] == [1098.0, 1098.0]
 
+        # External judge layout with bench_ckpt placeholders & fail-closed passed=False check.
+        ext_judge = tmp / "external_judge"
+        ext_judge.mkdir()
+        (ext_judge / "scorer.py").write_text(
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "sol = [a for a in sys.argv[1:] if a.startswith('--solution=')][0].split('=', 1)[1]\n"
+            "val = int(Path(sol).read_text(encoding='utf-8').strip())\n"
+            "print(json.dumps({'score': float(val), 'passed': False}))\n",
+            encoding="utf-8",
+        )
+        fail_pass_proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "benchmark.runtime.frozen_judge_reverify",
+                "--candidate-workspace",
+                str(cand_dir),
+                "--judge-root",
+                str(ext_judge),
+                "--judge-layout",
+                "external",
+                "--score-mode",
+                "stdout_json",
+                "--",
+                "{PYTHON}",
+                "{EXTERNAL_STATE}/scorer.py",
+                "--solution={WORKSPACE}/solution.txt",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        assert fail_pass_proc.returncode == 2
+        fail_pass_payload = json.loads(fail_pass_proc.stdout)
+        assert fail_pass_payload["passed"] is False
+        assert fail_pass_payload["reverification"]["all_judge_passed"] is False
+        assert "judge_reported_failed" in fail_pass_payload["failure_reasons"]
+        assert classify_private_text(fail_pass_proc.stdout, categories=TEXT_OWNER_CATEGORIES) is None
+
     print("benchmark-frozen-judge-reverify-smoke: PASS")
     return 0
 

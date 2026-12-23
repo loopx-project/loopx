@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -12,6 +13,7 @@ from benchmark.runtime.frozen_judge_reverify import (
     SCHEMA_VERSION,
     compute_frozen_judge_digest,
     render_frozen_judge_reverify_markdown,
+    reverify_bench_ckpt_bundle,
     reverify_with_frozen_judge,
 )
 from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
@@ -266,3 +268,229 @@ def test_cli_exit_codes_json_and_markdown(tmp_path: Path) -> None:
     )
     assert fail_proc.returncode == 2
     assert "expected_score_mismatch" in fail_proc.stdout
+
+
+def test_stdout_json_pass_key_fails_closed_on_false_and_non_bool_and_missing(tmp_path: Path) -> None:
+    cand_dir = tmp_path / "cand"
+    judge_dir = tmp_path / "judge"
+    cand_dir.mkdir()
+    judge_dir.mkdir()
+    (cand_dir / "solution.py").write_text("x = 10\n", encoding="utf-8")
+
+    # Simulates an exit-0 scorer (like score_vliw_docker.py) reporting passed=False for an invalid fast solution.
+    (judge_dir / "scorer.py").write_text(
+        "import json\nprint(json.dumps({'score': 10.0, 'passed': False}))\n",
+        encoding="utf-8",
+    )
+    failed_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=["{PYTHON}", "{EXTERNAL_STATE}/scorer.py"],
+        judge_layout="external",
+        score_mode="stdout_json",
+        repeats=2,
+    )
+    assert failed_report["passed"] is False
+    assert failed_report["reverification"]["all_passes_ok"] is False
+    assert failed_report["reverification"]["all_judge_passed"] is False
+    assert "judge_reported_failed" in failed_report["failure_reasons"]
+    assert "pass_1:judge_reported_failed:passed" in failed_report["failure_reasons"]
+
+    # Non-boolean pass field must also fail closed.
+    (judge_dir / "scorer.py").write_text(
+        "import json\nprint(json.dumps({'score': 10.0, 'passed': 'yes'}))\n",
+        encoding="utf-8",
+    )
+    non_bool_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=["{PYTHON}", "{EXTERNAL_STATE}/scorer.py"],
+        judge_layout="external",
+        score_mode="stdout_json",
+        repeats=1,
+    )
+    assert non_bool_report["passed"] is False
+    assert "pass_1:pass_key_not_boolean:passed" in non_bool_report["failure_reasons"]
+
+    # Missing pass field fails closed when require_pass_key=True.
+    (judge_dir / "scorer.py").write_text(
+        "import json\nprint(json.dumps({'score': 10.0}))\n",
+        encoding="utf-8",
+    )
+    missing_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=["{PYTHON}", "{EXTERNAL_STATE}/scorer.py"],
+        judge_layout="external",
+        score_mode="stdout_json",
+        require_pass_key=True,
+        repeats=1,
+    )
+    assert missing_report["passed"] is False
+    assert "pass_1:pass_key_missing:passed" in missing_report["failure_reasons"]
+
+
+def _make_sealed_bench_ckpt_bundle(tmp_path: Path) -> Path:
+    bundle = tmp_path / "ckpt-vliw_deep_1098"
+    ws = bundle / "components" / "workspace"
+    ext = bundle / "components" / "external_state"
+    receipt = bundle / "components" / "score_receipt"
+    ws.mkdir(parents=True)
+    ext.mkdir(parents=True)
+    receipt.mkdir(parents=True)
+
+    (ws / "solution.py").write_text("SCORE = 1098\n", encoding="utf-8")
+    scorer_src = (
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "sol = [a for a in sys.argv[1:] if a.startswith('--solution=')][0].split('=', 1)[1]\n"
+        "text = Path(sol).read_text(encoding='utf-8')\n"
+        "# Ensure external_state was not overlaid into candidate workspace\n"
+        "assert not (Path(sol).parent / 'score_vliw.py').exists()\n"
+        "val = float(text.split('=')[1].strip())\n"
+        "print(json.dumps({'score': val, 'passed': val > 0}))\n"
+    )
+    scorer_path = ext / "score_vliw.py"
+    scorer_path.write_text(scorer_src, encoding="utf-8")
+
+    score_receipt_obj = {
+        "schema_version": "bench_ckpt_score_receipt_v0",
+        "task_id": "vliw_kernel_optimization",
+        "stage": "deep_high_context",
+        "score": 1098.0,
+        "passed": True,
+        "scorer_template_argv": [
+            "{PYTHON}",
+            "{EXTERNAL_STATE}/score_vliw.py",
+            "--solution={WORKSPACE}/solution.py",
+        ],
+        "metrics": {"solution_path": str(ws / "solution.py")},
+    }
+    receipt_path = receipt / "score-receipt.json"
+    receipt_path.write_text(json.dumps(score_receipt_obj, indent=2), encoding="utf-8")
+
+    def _witness(path: Path, rel: str) -> dict[str, object]:
+        data = path.read_bytes()
+        return {
+            "path": rel,
+            "kind": "file",
+            "mode": 420,
+            "size": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
+
+    checkpoint_obj = {
+        "schema_version": "loopx_checkpoint_artifact_set_v0",
+        "components": [
+            {"id": "workspace", "source_path": str(ws)},
+            {"id": "external_state", "source_path": str(ext)},
+            {"id": "score_receipt", "source_path": str(receipt)},
+        ],
+        "point_metadata": {
+            "schema_version": "bench_ckpt_manifest_v0",
+            "task_id": "vliw_kernel_optimization",
+            "stage": "deep_high_context",
+            "score_receipt": score_receipt_obj,
+        },
+        "artifact_witness": {
+            "external_state": [
+                {"path": "", "kind": "directory", "mode": 448},
+                _witness(scorer_path, "score_vliw.py"),
+            ],
+            "score_receipt": [
+                {"path": "", "kind": "directory", "mode": 448},
+                _witness(receipt_path, "score-receipt.json"),
+            ],
+        },
+    }
+    (bundle / "checkpoint.json").write_text(json.dumps(checkpoint_obj, indent=2), encoding="utf-8")
+    return bundle
+
+
+def test_reverify_bench_ckpt_bundle_self_override_and_tampered_witness(tmp_path: Path) -> None:
+    bundle = _make_sealed_bench_ckpt_bundle(tmp_path)
+
+    # 1. Self-verification of sealed bundle verifies witness, external isolation, and expected baseline score 1098.0.
+    report = reverify_bench_ckpt_bundle(bundle_dir=bundle, repeats=2)
+    assert report["passed"] is True
+    assert report["judge_integrity"]["judge_layout"] == "external"
+    assert report["judge_integrity"]["bundle_witness_ok"] is True
+    assert report["judge_integrity"]["bundle_task_id"] == "vliw_kernel_optimization"
+    assert report["reverification"]["scores"] == [1098.0, 1098.0]
+    assert report["reverification"]["all_judge_passed"] is True
+    assert report["reverification"]["expected_score"] == 1098.0
+    assert report["reverification"]["expected_score_match_ok"] is True
+
+    # Ensure host paths embedded inside checkpoint.json/score-receipt.json never leak into public receipts.
+    rendered_json = json.dumps(report, ensure_ascii=False)
+    rendered_md = render_frozen_judge_reverify_markdown(report)
+    assert str(tmp_path) not in rendered_json
+    assert str(tmp_path) not in rendered_md
+    assert classify_private_text(rendered_json, categories=TEXT_OWNER_CATEGORIES) is None
+    assert classify_private_text(rendered_md, categories=TEXT_OWNER_CATEGORIES) is None
+
+    # 2. Post-continuation candidate workspace override re-uses the checkpoint's sealed frozen judge!
+    post_ws = tmp_path / "post_arm_a_ws"
+    post_ws.mkdir()
+    (post_ws / "solution.py").write_text("SCORE = 1042\n", encoding="utf-8")
+    sandbox_parent = tmp_path / "docker_mountable_tmp"
+    sandbox_parent.mkdir()
+    post_report = reverify_bench_ckpt_bundle(
+        bundle_dir=bundle,
+        candidate_workspace=post_ws,
+        sandbox_parent=sandbox_parent,
+        repeats=2,
+    )
+    assert post_report["passed"] is True
+    assert post_report["reverification"]["scores"] == [1042.0, 1042.0]
+    assert post_report["reverification"]["expected_score"] is None
+    # Sandbox directory must be cleaned up and never leaked in public output.
+    assert list(sandbox_parent.iterdir()) == []
+    assert str(sandbox_parent) not in json.dumps(post_report, ensure_ascii=False)
+
+    # 3. CLI --bench-ckpt-bundle works end-to-end.
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    cli_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.frozen_judge_reverify",
+            "--bench-ckpt-bundle",
+            str(bundle),
+            "--repeats",
+            "2",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert cli_proc.returncode == 0
+    cli_payload = json.loads(cli_proc.stdout)
+    assert cli_payload["passed"] is True
+    assert cli_payload["reverification"]["scores"] == [1098.0, 1098.0]
+
+    # 4. Tampering with external_state fails closed BEFORE executing any judge pass.
+    (bundle / "components" / "external_state" / "score_vliw.py").write_text(
+        "raise SystemExit('must not execute')\n",
+        encoding="utf-8",
+    )
+    tampered_ext = reverify_bench_ckpt_bundle(bundle_dir=bundle, repeats=2)
+    assert tampered_ext["passed"] is False
+    assert tampered_ext["judge_integrity"]["bundle_witness_ok"] is False
+    assert tampered_ext["reverification"]["repeats_executed"] == 0
+    assert any(r.startswith("bundle_external_state_witness_mismatch:") for r in tampered_ext["failure_reasons"])
+
+    # 5. Tampering with score-receipt.json fails closed BEFORE executing any judge pass.
+    bundle2 = _make_sealed_bench_ckpt_bundle(tmp_path / "b2")
+    (bundle2 / "components" / "score_receipt" / "score-receipt.json").write_text(
+        json.dumps({"scorer_template_argv": []}),
+        encoding="utf-8",
+    )
+    tampered_receipt = reverify_bench_ckpt_bundle(bundle_dir=bundle2, repeats=2)
+    assert tampered_receipt["passed"] is False
+    assert tampered_receipt["judge_integrity"]["bundle_witness_ok"] is False
+    assert tampered_receipt["reverification"]["repeats_executed"] == 0
+    assert any(r.startswith("bundle_score_receipt_witness_mismatch:") for r in tampered_receipt["failure_reasons"])
