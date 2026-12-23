@@ -264,18 +264,7 @@ def handle_capability_command(
 ) -> int | None:
     if args.command != "capability":
         return None
-    build_capability_catalog_packet = _lazy_export("build_capability_catalog_packet")
-    build_capability_detail_packet = _lazy_export("build_capability_detail_packet")
-    render_capability_catalog_markdown = _lazy_export(
-        "render_capability_catalog_markdown"
-    )
-    render_capability_detail_markdown = _lazy_export(
-        "render_capability_detail_markdown"
-    )
-    bind_external_capability_to_goal = _lazy_export("bind_external_capability_to_goal")
-    invoke_external_capability = _lazy_export("invoke_external_capability")
     default_extension_state_file = _lazy_export("default_extension_state_file")
-    load_registry = _lazy_export("load_registry")
     resolve_runtime_root = _lazy_export("resolve_runtime_root")
     if args.capability_command == "inspect":
         # Keep this explicit cold-path read out of ordinary CLI/Turn imports.
@@ -291,17 +280,19 @@ def handle_capability_command(
             getattr(args, "goal_id", None)
         )
         scoped_catalog = registry_was_configured and args.capability_command in {"list", "show"}
+        load_registry = None
         if (
             args.capability_command == "inspect"
             or ((uses_durable_goal or scoped_catalog) and registry_path.is_file())
         ):
-            from ..history import load_registry
+            load_registry = _lazy_export("load_registry")
 
         if (
             explicit_state_file is None
             and (uses_durable_goal or scoped_catalog)
             and registry_path.is_file()
         ):
+            assert load_registry is not None
             capability_runtime_root = str(
                 resolve_runtime_root(
                     load_registry(registry_path),
@@ -313,6 +304,7 @@ def handle_capability_command(
             explicit_state_file or default_extension_state_file(capability_runtime_root)
         ).expanduser()
         if args.capability_command == "inspect":
+            assert load_registry is not None
             payload = inspect_goal_capabilities(
                 registry_path=registry_path,
                 setting=args.setting,
@@ -328,6 +320,8 @@ def handle_capability_command(
             )
             renderer = render_goal_capabilities
         elif args.capability_command == "list":
+            build_capability_catalog_packet = _lazy_export("build_capability_catalog_packet")
+            render_capability_catalog_markdown = _lazy_export("render_capability_catalog_markdown")
             payload = build_capability_catalog_packet(
                 manifest_paths,
                 extension_state_file=state_file,
@@ -335,6 +329,8 @@ def handle_capability_command(
             )
             renderer = render_capability_catalog_markdown
         elif args.capability_command == "show":
+            build_capability_detail_packet = _lazy_export("build_capability_detail_packet")
+            render_capability_detail_markdown = _lazy_export("render_capability_detail_markdown")
             payload = build_capability_detail_packet(
                 args.capability_id,
                 manifest_paths,
@@ -342,7 +338,7 @@ def handle_capability_command(
             )
             renderer = render_capability_detail_markdown
         elif args.capability_command == "bind":
-            from ..extensions.capability_admission import bind_external_capability_to_goal
+            bind_external_capability_to_goal = _lazy_export("bind_external_capability_to_goal")
 
             payload = bind_external_capability_to_goal(
                 registry_path=registry_path,
@@ -354,7 +350,7 @@ def handle_capability_command(
             )
             renderer = _render_external_binding
         elif args.capability_command == "invoke":
-            from ..extensions.capability_admission import invoke_external_capability
+            invoke_external_capability = _lazy_export("invoke_external_capability")
 
             if args.goal_binding_json == "-" and args.input_json == "-":
                 raise ValueError(

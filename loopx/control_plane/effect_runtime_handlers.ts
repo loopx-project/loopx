@@ -322,6 +322,7 @@ export function createEffectRuntimeHandlers(
     ["benchmark.trajectory.prepare", lazyHandler(() => import("./capabilities/trajectory_assessment.ts"), ({prepareTrajectoryAssessment}) => prepareTrajectoryAssessment)],
     ["benchmark.trajectory.qualify", lazyHandler(() => import("./capabilities/trajectory_assessment.ts"), ({qualifyTrajectoryAssessment}) => qualifyTrajectoryAssessment)],
     ["benchmark.trajectory.continuation", lazyHandler(() => import("./capabilities/trajectory_assessment_continuation.ts"), ({compareTrajectoryAssessments}) => compareTrajectoryAssessments)],
+    ["runtime.trajectory_hygiene.project", lazyHandler(() => import("./runtime/trajectory_hygiene_policy.ts"), ({evaluateTrajectoryHygienePolicy}) => evaluateTrajectoryHygienePolicy)],
     ["benchmark.terminal-followthrough.prepare", lazyHandler(() => import("./capabilities/benchmark_terminal_followthrough.ts"), ({prepareBenchmarkTerminalFollowthrough}) => prepareBenchmarkTerminalFollowthrough)],
     ["benchmark.cli_source_activation", lazyHandler(() => import("./capabilities/benchmark_cli_source_activation.ts"), ({qualifyCliSourceActivation}) => qualifyCliSourceActivation)],
     ["benchmark.frontier_qualification", lazyHandler(() => import("./capabilities/benchmark_frontier_qualification.ts"), ({evaluateBenchmarkFrontierQualification}) => evaluateBenchmarkFrontierQualification)],

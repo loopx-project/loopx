@@ -837,6 +837,14 @@ test("a scoped ACK gives an unbound vision with as-needed or omitted policy a bo
   const gap = {kind: "vision_acceptance_gap", source: "latest_agent_vision",
     agent_id: "agent-a", generated_at: at};
   const deadline = "2026-08-13T02:00:00.000001Z";
+  for (const advancement_policy of [undefined, "as_needed", "repeat_until_closed"]) {
+    const peer = {...gap, agent_id: "agent-b", advancement_policy};
+    for (const acceptance_gaps of [[peer], [gap, peer]]) {
+      assert.equal(projectReplanSemantics({...request, acceptance_gaps}).acknowledged, false);
+    }
+    assert.equal(projectReplanSemantics({...request, acceptance_gaps: [{...gap, advancement_policy,
+      generated_at: "2026-08-13T01:00:00.000002Z"}]}).acknowledged, false);
+  }
   for (const acceptanceGap of [gap, {...gap, advancement_policy: null}, {...gap, advancement_policy: "as_needed"}]) {
     const scoped = {...request, acceptance_gaps: [acceptanceGap]};
     assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {
@@ -1681,4 +1689,19 @@ test("handoff preserves v0 identity, explicit review and bounded executor histor
   assert.deepEqual(committed, {has_prior_work: true, acknowledged_revisions: acks, pending_cutover: null});
   assert.equal(projectReplanSemantics({operation, event: "pending",
     ledger: {...active, acknowledged_revisions: acks}}).review, null);
+});
+
+test("the first required Vision cannot discharge its obligation with another review's context", () => {
+  const current = {...obligation, replan_context: {context_id: defaultContextId}};
+  const qualify = (id: string) => projectReplanSemantics({operation: "qualify", obligation: current,
+    agent_vision: {...vision, stride_decision: strideDecision(defaultObligationId, id)}});
+  const foreign = "replan-context-" + "2".repeat(24);
+  const rejected = qualify(foreign);
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.reason_code, "stride_review_basis_mismatch");
+  assert.deepEqual(rejected.satisfying_outcomes, []);
+  const recovery = rejected.context_recovery as JsonObject;
+  assert.equal(recovery.received_context_id, foreign);
+  assert.deepEqual(recovery.replan_context, current.replan_context);
+  assert.deepEqual(qualify(defaultContextId).satisfying_outcomes, ["fresh_vision_path_outcome"]);
 });

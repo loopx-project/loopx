@@ -750,6 +750,11 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
     required.includes("new_runnable_successor") ? {rule: AUTONOMOUS_VISION_CHANGE_RULE} : {}};
 }
 
+/** A named Vision belongs to one lane even when Todo lineage or timestamps coincide. */
+export function visionGapMatchesAgent(gap: JsonObject, agent: unknown): boolean {
+  return gap.agent_id == null || (typeof gap.agent_id === "string" && !!gap.agent_id.trim() && gap.agent_id === agent);
+}
+
 function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {
   if (gap.kind !== "vision_acceptance_gap") return false;
   if (gap.advancement_policy !== "as_needed") return false;
@@ -796,6 +801,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const formalObligation = typeof delta.obligation_id === "string" && /^replan-[a-f0-9]{16}$/.test(delta.obligation_id);
   const acceptanceGaps = request.acceptance_gaps.map(object);
   const gaps = acceptanceGaps.map(gap => {
+    if (gap.kind === "vision_acceptance_gap" && !visionGapMatchesAgent(gap, ack.agent_id)) return false;
     // The owning state removes these duties after objective adoption or a
     // successor Vision. The ACK closing a stage can have the very timestamp
     // that opens its successor duty.
@@ -857,6 +863,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
         (gap.advancement_policy == null || gap.advancement_policy === "as_needed"))) {
     return result;
   }
+  // Scheduling a lane-specific recheck also requires exact identity on legacy rows.
   if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
       gap.source === "latest_agent_vision" && gap.agent_id !== ack.agent_id)) {
     return {...result, acknowledged: false};
@@ -947,7 +954,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const prior = object(follow.periodic_retention);
   const priorIds = triggerKinds(obligation).includes("periodic_review_due") ? strings(prior.todo_ids) : [];
   const retentionRule = "Before retaining the same work again, compare closeout, a bounded next step and other runnable work. " +
-    "Use stride_decision.previous_review to cite subsequent work on the retained Todo when available. " +
+    "In stride_decision.previous_review cite subsequent work on the same bound Todo when available. Sibling evidence alone is insufficient. " +
     "Keep missing results unknown. Continuing with evidence is allowed.";
   if (request.operation === "requirements") {
     const strideControl = strideControlContract(object(obligation.replan_context), obligation.obligation_id);
@@ -1039,7 +1046,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }
   // Missing provenance is a recoverable review decision, not malformed input.
-  const previous = object(object(context.decision_followthrough).previous_decision);
+  const previous = object(follow.previous_decision);
   const replay = object(request.stride_review_evidence);
   const unsupportedRepeat = continueWork && previous.todo_id === retained &&
     ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
@@ -1051,15 +1058,25 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
     strideDecision.reference_obligation_id !== obligation.obligation_id;
-  const reviewContextChanged = !!strideDecision
-    && (requiredStrideReview || selectedComparison || hasMetaGoal) && strideDecision.reference_context_id !== context.context_id;
-  const observed = strings(prior.observed_todo_ids).filter(id => repeatedIds.includes(id));
+  // Establish the first required baseline against the current evidence. Existing
+  // Vision reviews retain their admitted obligation across shared-pool changes.
+  const initialVision = freshPath && typeof context.context_id === "string" &&
+    triggerKinds(obligation).includes("required_agent_vision_missing");
+  const reviewContextChanged = !!strideDecision && (requiredStrideReview || selectedComparison || hasMetaGoal || initialVision)
+    && strideDecision.reference_context_id !== context.context_id;
+  // A review of the same binding must account for its own followthrough.
+  // Adding plan entries cannot transfer that duty to another retained Todo.
+  // Explicit route changes and reviews without a work binding keep plan scope.
+  const continuingTodo = !continueWork && typeof retained === "string" && retained === previous.todo_id &&
+    ["continue", "no_change"].includes(pathOutcome) && priorIds.includes(retained) ? retained : null;
+  const observed = strings(prior.observed_todo_ids)
+    .filter(id => continuingTodo ? id === continuingTodo : repeatedIds.includes(id));
   const repeatWithoutReview = (continueWork && repeatedIds.length > 0) ||
     (observed.length > 0 && !citesRetainedWork(observed, follow, strideDecision, request.stride_review_evidence));
   const reviewMismatch = strideDecision
     ? reviewContextChanged
       ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
-      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta)
+      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta, continuingTodo)
     : null;
   let outcomes = strings(observation.delta_kinds);
   if (outcomes.some(value => (CAPABILITY_OUTCOMES as readonly string[]).includes(value))) {

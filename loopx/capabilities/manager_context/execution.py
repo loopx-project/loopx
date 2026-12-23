@@ -21,7 +21,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "conversation_scope": ("loopx.control_plane.collaboration", "conversation_scope"),
     "_root": ("loopx.control_plane.collaboration.inbox", "_root"),
     "normalize_handoff": ("loopx.control_plane.collaboration.inbox", "normalize_handoff"),
-    "BARE_SHA256_PATTERN": ("loopx.control_plane.content_digest", "BARE_SHA256_PATTERN"),
     "read_delegation_source_execution": (
         "loopx.control_plane.collaboration.source_grant_observation",
         "read_delegation_source_execution",
@@ -217,15 +216,15 @@ class QueuedSourcePump:
         from ...control_plane.collaboration.inbox import _entry, _read
         from ...control_plane.collaboration.goal_instance_scope import collaboration_goal_scope
         from ...control_plane.collaboration.source_chat_observation import is_source_chat_host, observe_source_chat
+        from ...control_plane.content_digest import BARE_SHA256_PATTERN
         from ...control_plane.turn_driver.lane_fence import turn_lane_liveness
 
-        sha_pattern = _resolve("BARE_SHA256_PATTERN")
         row = _read(path)
         identity = row.get("identity", {})
         source_id = identity.get("source_request_id") if isinstance(identity, dict) else None
         if (row.get("status") != "prepared" or not isinstance(source_id, str)
-                or not sha_pattern.fullmatch(source_id) or path.is_symlink()
-                or not sha_pattern.fullmatch(path.stem)):
+                or not BARE_SHA256_PATTERN.fullmatch(source_id) or path.is_symlink()
+                or not BARE_SHA256_PATTERN.fullmatch(path.stem)):
             return False
         route = _read(_resolve("_root")(self.root) / "roundtrips" / (source_id + ".json"))
         if not is_source_chat_host(self.root, route, self.store):
