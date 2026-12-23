@@ -361,6 +361,14 @@ class AbbaGroupManifest:
         # Single-factor isolation check across all 4 slots.
         control_keys = [f for f in ABBA_FACTORS if f != self.factor]
         baseline_controls = {k: self.slots[0].factor_settings[k] for k in control_keys}
+        # Reuse FactorTreatmentSpec validation so JSON-restored groups enforce
+        # the exact same non-empty and baseline != treatment invariant as new groups.
+        FactorTreatmentSpec(
+            factor=self.factor,
+            baseline_value=self.baseline_value,
+            treatment_value=self.treatment_value,
+            control_factor_values=baseline_controls,
+        )
         for slot in self.slots:
             expected_val = self.baseline_value if slot.arm == "baseline" else self.treatment_value
             if slot.factor_settings[self.factor] != expected_val:

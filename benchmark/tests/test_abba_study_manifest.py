@@ -495,3 +495,68 @@ def test_completed_slot_missing_timestamp_fails_audit_and_blocks_statistics_expo
     assert f"{b1_slot['slot_id']}:missing_completed_at_epoch" in fail_audit["violations"]
     with pytest.raises(ValueError, match="missing_completed_at_epoch"):
         export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(missing_ts_raw))
+
+
+def test_identical_baseline_and_treatment_values_rejected_on_json_restore(
+    tmp_path: Path,
+) -> None:
+    manifest = compose_abba_study_manifest(
+        study_id="identical_arm_guard",
+        checkpoints=_three_diversified_pins(),
+        model_id="gpt-5.4",
+    )
+    raw = manifest.to_dict()
+    epoch = 1_800_000_000.0
+    for grp in raw["groups"]:
+        for slot in grp["slots"]:
+            slot["status"] = "completed"
+            slot["active_compute_seconds"] = 29_000.0
+            slot["excluded_non_active_seconds"] = 600.0
+            slot["score"] = 100.0 if slot["arm"] == "treatment" else 95.0
+            slot["observed_tool_schema_sha256"] = grp["tool_schema_sha256"]
+            slot["observed_frozen_judge_digest"] = grp["frozen_judge_digest"]
+            slot["control_plane_wall_overhead_ratio"] = 0.01
+            slot["control_plane_context_overhead_ratio"] = 0.01
+            slot["control_plane_tool_overhead_ratio"] = 0.01
+            slot["completed_at_epoch"] = epoch
+            epoch += 36_000.0
+
+    # Collapse group 0's treatment_value and B1/B2 target factor settings to baseline "off".
+    collapsed = json.loads(json.dumps(raw))
+    grp0 = collapsed["groups"][0]
+    factor_key = grp0["factor"]
+    grp0["treatment_value"] = grp0["baseline_value"]
+    for slot in grp0["slots"]:
+        slot["factor_settings"][factor_key] = grp0["baseline_value"]
+
+    with pytest.raises(ValueError, match="baseline_value and treatment_value must differ"):
+        AbbaStudyManifest.from_mapping(collapsed)
+
+    collapsed_path = tmp_path / "collapsed_group0.json"
+    collapsed_path.write_text(json.dumps(collapsed), encoding="utf-8")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(collapsed_path),
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+
+    # Whitespace-only treatment_value MUST also fail closed on JSON restore.
+    blank_raw = json.loads(json.dumps(raw))
+    blank_grp = blank_raw["groups"][0]
+    blank_grp["treatment_value"] = "   "
+    for slot in blank_grp["slots"]:
+        if slot["arm"] == "treatment":
+            slot["factor_settings"][blank_grp["factor"]] = "   "
+    with pytest.raises(ValueError, match="treatment_value must be a non-empty string"):
+        AbbaStudyManifest.from_mapping(blank_raw)
+
