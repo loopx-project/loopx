@@ -1065,7 +1065,10 @@ def test_managed_spend_rechecks_a_competing_index_without_rerunning_work(
         wrong = deepcopy(facts)
         wrong["failure"]["journal_observation"]["recorded_effects"]["quota_spent"] = None
         assert not service.admit(req, progress_settlement=wrong)["resume_progress"]
+        # Another owner already paid. Publishing its receipt cannot wake this session.
+        runtime._steward_monitor_next_check = {f"session.{sid}": 123.0}
         assert progress.settle_idle_progress(service, req["actor"])
+        assert f"session.{sid}" in runtime._steward_monitor_next_check
         recovered = progress.recovered_progress(store, turn)
         assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
         assert recovered["receipt"]["settlement_effect_id"] == result["receipt"]["settlement_effect_id"]
@@ -1173,8 +1176,12 @@ def test_managed_spend_recovers_stale_canonical_source_preview_without_rerunning
         assert result["error_code"] == StaleCanonicalQuotaSourceError.code
         facts = progress._settlement_facts(service, turn, result, root)
         assert facts["pending_spend"] and service.admit(req, progress_settlement=facts)["retry_spend"]
+        deadline = f"session.{sid}"
+        backoff = f"failure.monitor.{sid}.task"
+        runtime._steward_monitor_next_check = {deadline: 123.0, backoff: 456.0}
         if conflicts == 4:
             assert advance_idle_session(service, req["actor"]) is None
+            assert deadline in runtime._steward_monitor_next_check
             assert len(attempts) == 4 and not progress.recovered_progress(store, turn)
             facts = progress._settlement_facts(service, turn, result, root)
             for change in ({"spend_refusal": {}}, {"pending_spend": False},
@@ -1186,12 +1193,16 @@ def test_managed_spend_recovers_stale_canonical_source_preview_without_rerunning
                 progress.settle_idle_progress(service, req["actor"])
         else:
             assert progress.settle_idle_progress(service, req["actor"])
+            assert runtime._steward_monitor_next_check == {backoff: 456.0}
+            runtime._steward_monitor_next_check[deadline] = 789.0
     assert not progress.settle_idle_progress(service, req["actor"])
     assert not progress.settle_idle_progress(service, req["actor"])
     recovered = progress.recovered_progress(store, turn)
     if refusal:
         assert not recovered
     else:
+        assert runtime._steward_monitor_next_check[deadline] == 789.0
+        assert recovered and recovered["replayed"] and not any(recovered["effects"].values())
         assert recovered and recovered["receipt"]["settlement_effect_id"] + "#quota_spend" == ref
     assert attempts == [ref] * (conflicts + 1)
     assert capture.read_bytes() == saved
