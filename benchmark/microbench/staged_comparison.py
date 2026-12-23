@@ -11,6 +11,7 @@ from typing import Any
 from .m4_session_retrieval import (
     M4_MAX_HIT_CHARS, M4_MAX_READ_SLICE_CHARS, M4_MAX_SEARCH_TOTAL_CHARS, M4_SCENARIO_IDS,
 )
+from .m6_discovery import M6_IDS, M6_CHECKS
 from .metrics import MICROBENCH_DIFF_SCHEMA_VERSION, MICROBENCH_RECEIPT_SCHEMA_VERSION, assert_public_safe_payload
 from .scenarios import MICROBENCH_SCENARIO_IDS
 
@@ -67,7 +68,7 @@ def _snapshot(payload: dict[str, Any], tier: str) -> tuple[list[Any], dict[str, 
             _require(sid not in retrieval, "duplicate_scenario")
             retrieval.add(sid)
             continue
-        _require(sid in MICROBENCH_SCENARIO_IDS or (not live and sid in VISION_COUNTS), "unknown_scenario")
+        _require(sid in MICROBENCH_SCENARIO_IDS or (not live and (sid in VISION_COUNTS or sid in M6_IDS)), "unknown_scenario")
         for side in (("base", "head") if live else ("head",)):
             arm = row[side]
             if live:
@@ -82,7 +83,7 @@ def _snapshot(payload: dict[str, Any], tier: str) -> tuple[list[Any], dict[str, 
             checks = behavior["checks"]
             _require(behavior["passed"] is True and behavior["violations"] == [] and bool(checks)
                      and all(v is True for v in checks.values()), "behavior_failed")
-            if sid not in VISION_COUNTS:
+            if sid not in VISION_COUNTS and sid not in M6_IDS:
                 _require(row["comparison"]["behavior_preserved"] is True, "behavior_failed")
             eff = arm["efficiency"]
             _require(isinstance(eff["per_turn_context_tokens"], list), "invalid_samples")
@@ -111,17 +112,22 @@ def _snapshot(payload: dict[str, Any], tier: str) -> tuple[list[Any], dict[str, 
                 _require(eff["occupancy_measurement_kind"] == "offline_context_replay_v1"
                          and sum(samples) == _count(eff["replay_input_tokens"]), "inconsistent_replay")
                 counts["replay_input_tokens"] = sum(samples)
-                if sid not in VISION_COUNTS:
+                if sid not in VISION_COUNTS and sid not in M6_IDS:
                     for metric in ("wire_bytes", "prompt_tokens", "tool_calls"):
                         _count(eff[metric])
                 if sid == "m1_envelope_scoped_recovery":
                     _require(len(samples) == _count(eff["round_trips"]), "partial_recovery")
+            if sid in M6_IDS:
+                _require(set(checks) == M6_CHECKS and len(samples) == 2 and min(samples) > 0,
+                         "partial_discovery_replay")
             if sid in VISION_COUNTS:
                 expected_reads, quiet_checks = VISION_COUNTS[sid]
                 _require(len(samples) == expected_reads, "partial_vision_replay")
                 _require(_count(row["spurious_wakes"]) == 0 and _count(row["quiet_checks"]) == quiet_checks,
                          "unexpected_wake")
             rows[key] = counts
+    if payload.get("suite") in ("m6", "all") and not live:
+        _require(set(M6_IDS) <= {r["scenario_id"] for r in report["scenarios"]}, "missing_discovery_case")
     if retrieval or "m4_tier0_gate" in report:
         _check_retrieval(report["m4_tier0_gate"], retrieval)
     _require(bool(rows), "no_context_observations")

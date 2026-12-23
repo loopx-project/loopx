@@ -90,3 +90,41 @@ Use `--format markdown` for the table. Tier-0 compares candidate peak and cumula
 - Missing model usage counters remain `null` (`None`), never `0`; partial multi-round metric coverage is labeled explicitly in `telemetry_coverage` and excluded from whole-run efficiency deltas (`excluded_partial_metrics`).
 - Every scenario records explicit `source_attribution` (`external_base_checkout` vs `candidate_head`, `comparison_kind`, `production_hot_path_covered`) and top-level `claim_scope`; same-commit mechanism ablations (such as M2, where `semantic_unit_settlement_hook_available` is diagnostic-only unless a real production settlement entrypoint executes and reads back turn settlement) remain excluded from cross-commit and production hot-path conclusions.
 - Byte reductions cannot mask behavior constraint failures (`behavior_preserved` requires all constraint checks and item-by-item M2 clauses/Todo ID matching to pass).
+
+### M6 periodic repair discovery
+
+Run from a source checkout with test dependencies. No credentials or model required.
+
+```sh
+uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m6
+```
+
+M6a puts two related repairs between routine updates with the same next action.
+M6b removes a source. Both replay staged review and precise reads over synthetic
+File history and committed journals. Check identity, whole evidence items,
+missing reports and readback against the original sequence. The two context
+samples cover the examples and a batch of exact reads. This isolates evidence
+delivery. It excludes host authoring and independent model judgment.
+Use staged_comparison on complete receipts with the same workload.
+
+For an optional action study, start a fresh actor for each arm and case.
+
+```sh
+uv run --extra test python -m benchmark.microbench.m6_study --stdio --arm window_reports
+```
+
+Read one JSON packet per line, send one JSON action per line until result.
+Use inspect with up to three reference IDs, replay with up to two request IDs,
+or leave. Example response: `{"action":"replay","ids":["a","d"]}`.
+An optional link names two visible report references for a joint fix.
+Cross ends and window with or without the _reports suffix. Reverse order
+on repeat. All arms can inspect the same six references. Use --independent
+to replace the related work with unrelated reports while keeping the same
+editor defect. Probing alone is never a false link.
+
+Record first_pair (a reproduced defect and a preserved control), linked and
+false_link separately. Count missing, invalid and timed-out runs against the
+original budget. Replay input estimates exclude actor overhead. Collect actual
+usage and elapsed time at the caller. Keep all transcripts local. The public
+catalogue is for development. Success cannot certify an architectural repair,
+unseen transfer, or reduced production cost.

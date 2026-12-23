@@ -16,6 +16,7 @@ from .m4_session_retrieval import (
     normalize_m4_scenario_id,
 )
 from .m5_goal_frontier_vision import M5_IDS
+from .m6_discovery import M6_IDS
 from .metrics import CONTEXT_PROTOCOL, assert_public_safe_payload
 from .models import (
     DEFAULT_ARK_FLASH_MODEL,
@@ -33,7 +34,7 @@ from .tier1 import run_tier1_dual_model_suite
 def render_microbench_markdown(payload: dict[str, Any]) -> str:
     """Render concise Behavior Constraint x Efficiency table without leaking private details."""
     tier0 = payload.get("tier0")
-    extended = isinstance(tier0, dict) and any(r["scenario_id"] in (*M4_SCENARIO_IDS, *M5_IDS) for r in tier0["scenarios"])
+    extended = isinstance(tier0, dict) and any(r["scenario_id"] in (*M4_SCENARIO_IDS, *M5_IDS, *M6_IDS) for r in tier0["scenarios"])
     lines = ["## LoopX Microbenchmark" if extended else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
     if isinstance(tier0, dict):
         raw_base = str(tier0["base_ref"])
@@ -89,6 +90,8 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
             lines.append("")
 
     tier1 = payload.get("tier1")
+    if "m6_live_replay" in payload:
+        lines.append("- M6 uses the separate interactive discovery study. This run contains no M6 model result.")
     if "m5_live_replay" in payload:
         lines.append("- M5 requires Tier-0. Live replay is unavailable.")
     if "m4_live_replay" in payload:
@@ -150,9 +153,9 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suite",
-        choices=("m1_m3", "m4", "m5", "all"),
+        choices=("m1_m3", "m4", "m5", "m6", "all"),
         default="m1_m3",
-        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), m5 (Vision reentry), or all.",
+        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), m5 (Vision reentry), m6 (repair discovery), or all.",
     )
     parser.add_argument(
         "--scenario",
@@ -213,6 +216,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_scenarios = M4_SCENARIO_IDS
     elif args.suite == "m5":
         selected_scenarios = M5_IDS
+    elif args.suite == "m6":
+        selected_scenarios = M6_IDS
     elif args.suite == "all":
         selected_scenarios = ALL_MICROBENCH_SCENARIO_IDS
     else:
@@ -221,7 +226,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "schema_version": "loopx_microbench_suite_run_v0",
         "context_protocol": CONTEXT_PROTOCOL,
         "passed": True,
-        "suite": args.suite,
+        "suite": "custom" if args.scenario and args.suite in ("all", "m6") else args.suite,
         "context_delivery_mode": args.context_delivery,
     }
     if args.tier in {"0", "both"}:
@@ -236,6 +241,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         report["passed"] = report["passed"] and bool(tier0["passed"])
 
     if args.tier in {"1", "both"}:
+        if any(s in M6_IDS for s in selected_scenarios):
+            report["m6_live_replay"] = "use_separate_discovery_study"
+            report["passed"] = False
         if any(s in M4_SCENARIO_IDS for s in selected_scenarios):
             report["m4_live_replay"] = "unimplemented"
             report["passed"] = False
@@ -248,7 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
-                "reason": "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_live_replay_unimplemented",
+                "reason": "m6_separate_study" if "m6_live_replay" in report else "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_live_replay_unimplemented",
                 "passed": None,
             }
         elif not args.live:
