@@ -356,3 +356,185 @@ def settle_or_release_turn_spend(
         "reservation": result.get("reservation"),
         "reason_code": result.get("reason_code"),
     }
+
+
+def prepare_turn_spend_ceiling_admission(
+    args: Any,
+    *,
+    payload: dict[str, Any],
+    runtime_root: Path,
+) -> tuple[dict[str, Any] | None, str, dict[str, Any] | None, dict[str, Any] | None]:
+    """Validate and admit a guarded Turn spend hold before Host execution.
+
+    Returns ``(spend_admission, turn_instance_id, launch_bound, refusal_update)``.
+    When ``refusal_update`` is non-None, the caller must update ``payload`` and
+    refuse execution before launching any Host process.
+    """
+    if (
+        getattr(args, "host_hard_token_budget", None) is not None
+        and not getattr(args, "spend_ceiling_guard", False)
+    ):
+        return (
+            None,
+            "",
+            None,
+            {
+                "mode": "run_once",
+                "status": "spend_ceiling_unavailable",
+                "execute": bool(args.execute),
+                "executed": False,
+                "spend_ceiling": {
+                    "error": "--host-hard-token-budget requires --spend-ceiling-guard",
+                    "reason_code": "spend_ceiling_guard_required",
+                },
+            },
+        )
+
+    if not (
+        getattr(args, "spend_ceiling_guard", False)
+        and args.execute
+        and (payload.get("route") or {}).get("would_invoke_host") is True
+    ):
+        return None, "", None, None
+
+    transaction = payload.get("transaction")
+    transaction = transaction if isinstance(transaction, Mapping) else {}
+    spend_turn_instance_id = str(
+        transaction.get("turn_instance_id")
+        or transaction.get("turn_key")
+        or ""
+    )
+    try:
+        spend_host_argv: list[str] | None = None
+        spend_project = Path(args.project).expanduser().resolve()
+        if args.host == "generic-cli":
+            from .turn_host_request import prepare_turn_host_arguments
+            from ..control_plane.turn_driver.command_validation import (
+                build_loopx_turn_command_validator,
+                normalize_host_argv,
+            )
+
+            _, spend_raw_argv, _ = prepare_turn_host_arguments(
+                args,
+                native_host_runner=None,
+                native_session_binding_resolver=None,
+                native_task_validator=None,
+                validator_builder=build_loopx_turn_command_validator,
+            )
+            spend_host_argv = (
+                normalize_host_argv(spend_raw_argv)
+                if spend_raw_argv is not None else None
+            )
+        launch_bound = host_launch_bound_from_args(
+            args,
+            spend_turn_instance_id,
+            host_argv=spend_host_argv,
+            project_root=spend_project,
+        )
+        spend_admission = admit_turn_spend(
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            agent_id=args.agent_id,
+            turn_instance_id=spend_turn_instance_id,
+            launch_bound=launch_bound,
+            advisory_estimate=estimate_from_args(args),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        from .host_bound_capability import HostBoundCapabilityUnavailable
+
+        spend_error: dict[str, Any] = {"error": str(exc)}
+        if isinstance(exc, HostBoundCapabilityUnavailable):
+            spend_error["reason_code"] = "spend_launch_bound_unavailable"
+        return (
+            None,
+            spend_turn_instance_id,
+            None,
+            {
+                "mode": "run_once",
+                "status": "spend_ceiling_unavailable",
+                "execute": bool(args.execute),
+                "executed": False,
+                "spend_ceiling": spend_error,
+            },
+        )
+    if spend_admission.get("admitted") is not True:
+        return (
+            spend_admission,
+            spend_turn_instance_id,
+            launch_bound,
+            {
+                "mode": "run_once",
+                "status": "spend_ceiling_denied",
+                "execute": bool(args.execute),
+                "executed": False,
+                "spend_ceiling": spend_admission.get("decision") or {},
+            },
+        )
+    if launch_bound is not None:
+        payload["spend_launch_bound"] = dict(launch_bound)
+    if spend_admission.get("reservation") is not None:
+        try:
+            launch_permit = begin_turn_spend_launch(
+                runtime_root=runtime_root,
+                goal_id=args.goal_id,
+                agent_id=args.agent_id,
+                turn_instance_id=spend_turn_instance_id,
+            )
+        except (OSError, ValueError, RuntimeError) as exc:
+            launch_permit = {
+                "allowed": False,
+                "reason_code": "spend_launch_already_issued",
+                "error": str(exc),
+            }
+        if launch_permit.get("allowed") is not True:
+            spend_error = {
+                "decision": "deny",
+                "reason_code": launch_permit.get("reason_code")
+                or "spend_launch_already_issued",
+                "reservation": launch_permit.get("reservation"),
+            }
+            if launch_permit.get("error"):
+                spend_error["error"] = launch_permit["error"]
+            return (
+                spend_admission,
+                spend_turn_instance_id,
+                launch_bound,
+                {
+                    "mode": "run_once",
+                    "status": "spend_ceiling_denied",
+                    "execute": bool(args.execute),
+                    "executed": False,
+                    "spend_ceiling": spend_error,
+                },
+            )
+    return spend_admission, spend_turn_instance_id, launch_bound, None
+
+
+def finish_turn_spend_ceiling_settlement(
+    args: Any,
+    *,
+    payload: dict[str, Any],
+    runtime_root: Path,
+    spend_admission: dict[str, Any] | None,
+    spend_turn_instance_id: str,
+    launch_bound: dict[str, Any] | None,
+) -> None:
+    """Settle or release an admitted spend hold after Turn execution."""
+    if spend_admission is None or spend_admission.get("admitted") is not True:
+        return
+    try:
+        settlement = settle_or_release_turn_spend(
+            runtime_root=runtime_root,
+            goal_id=args.goal_id,
+            agent_id=args.agent_id,
+            turn_instance_id=spend_turn_instance_id,
+            host_started=host_started_from_payload(payload),
+            bound_readback_confirmed=(
+                launch_bound is None
+                or payload.get("spend_launch_bound_readback") == "accepted"
+            ),
+        )
+    except (OSError, ValueError, RuntimeError) as exc:
+        settlement = {"settled": False, "error": str(exc)}
+    if settlement is not None:
+        payload["spend_ceiling_settlement"] = settlement

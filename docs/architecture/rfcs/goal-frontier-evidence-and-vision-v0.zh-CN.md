@@ -8,7 +8,7 @@
 - **最后规范修订：** 2026-12-21
 - **实现基线：** `4acb0d2ddbd94c3d5a29b0bd1fd2359347cb4bbd`
 - **相关契约：** [Vision 与重规划](../../reference/protocols/goal-vision-replan-contract-v0.md)、[Goal 契约演进](goal-contract-evolution-v0.zh-CN.md)、[Verify Tree](verify-tree-v0.zh-CN.md)、[测量方案](long-horizon-harness-benchmark-research-program-v0.zh-CN.md)
-- **语言镜像：** [English](goal-frontier-evidence-and-vision-v0.md)
+- **语言镜像：** [English](goal-frontier-evidence-and-vision-v0.md)（语义镜像）
 
 ## 文档结构与维护约定
 
