@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 from ...boundary_authority import checkpointed_boundary_authority_display_summary
 from ...orchestration import compact_orchestration_policy
 from ..presentation.goal_metadata import goal_parent_fields
+from ..work_items.lifecycle import lifecycle_history_scope
 from .run_context_retention import (
     compact_goal_semantic_history,
     latest_runs_with_agent_context,
@@ -52,6 +53,7 @@ def compact_goal_coordination(coordination: Any) -> dict[str, Any] | None:
     return compact
 
 
+@lifecycle_history_scope()
 def build_run_history(
     history: dict[str, Any],
     *,
