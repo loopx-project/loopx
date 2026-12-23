@@ -371,7 +371,8 @@ async function findTargetSpend(
   goalId: string,
   generatedAt: string,
   owner: QuotaAccountingOwner,
-): Promise<TargetSpend | null> {
+): Promise<TargetSpend | "ambiguous" | null> {
+  const matches: TargetSpend[] = [];
   for (const run of [...records].reverse()) {
     if (String(run.goal_id || goalId) !== goalId) continue;
     if (String(run.generated_at ?? "") !== generatedAt) continue;
@@ -384,9 +385,19 @@ async function findTargetSpend(
       event.goal_ref,
       "quota void target event",
     );
-    return { run, event };
+    matches.push({ run, event });
   }
-  return null;
+  const identities = new Set(
+    matches.map(({ run }) =>
+      String(
+        run.json_path ||
+          jsonObject(run.quota_spend_commit)?.effect_id ||
+          "",
+      )
+    ),
+  );
+  if (identities.size > 1) return "ambiguous";
+  return matches[0] ?? null;
 }
 
 function missingTargetPayload(
@@ -414,6 +425,33 @@ function missingTargetPayload(
     registry_mutated: false,
     reason: "target quota_slot_spent run was not found in the goal runtime index",
   };
+}
+
+function ambiguousTargetPayload(
+  goalId: string,
+  generatedAt: string,
+): JsonObject {
+  return {
+    ok: false,
+    mode: "void-slot",
+    dry_run: true,
+    goal_id: goalId,
+    voided_run_generated_at: generatedAt,
+    appended: false,
+    registry_mutated: false,
+    reason:
+      "multiple quota_slot_spent runs share this generated_at; void requires a unique spend stamp",
+  };
+}
+
+function unresolvedTargetPayload(
+  goalId: string,
+  generatedAt: string,
+  target: TargetSpend | "ambiguous" | null,
+): JsonObject | null {
+  if (target === "ambiguous") return ambiguousTargetPayload(goalId, generatedAt);
+  if (!target) return missingTargetPayload(goalId, generatedAt);
+  return null;
 }
 
 function previewFor(
@@ -596,8 +634,13 @@ async function prepareArtifacts(
     request.voided_run_generated_at,
     request.owner,
   );
-  if (!target) {
-    const payload = missingTargetPayload(
+  const unresolved = unresolvedTargetPayload(
+    request.goal_id,
+    request.voided_run_generated_at,
+    target,
+  );
+  if (unresolved !== null || target === null || target === "ambiguous") {
+    const payload = unresolved ?? missingTargetPayload(
       request.goal_id,
       request.voided_run_generated_at,
     );
@@ -657,8 +700,13 @@ async function previewCommit(
       request.voided_run_generated_at,
       request.owner,
     );
-    if (!target) {
-      const payload = missingTargetPayload(
+    const unresolved = unresolvedTargetPayload(
+      request.goal_id,
+      request.voided_run_generated_at,
+      target,
+    );
+    if (unresolved !== null || target === null || target === "ambiguous") {
+      const payload = unresolved ?? missingTargetPayload(
         request.goal_id,
         request.voided_run_generated_at,
       );
@@ -670,7 +718,7 @@ async function previewCommit(
         String(payload.reason),
         null,
         payload,
-        "target_not_found",
+        target === "ambiguous" ? "ambiguous_target" : "target_not_found",
       );
     }
     const payload = previewFor(request, target);

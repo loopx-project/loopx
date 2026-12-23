@@ -1,0 +1,220 @@
+"""Quota spend identity must stay unique when two debits share a wall-clock second.
+
+``quota spend-slot`` stamps ``generated_at`` at second resolution, and the
+rolling ledger keys each spend by that stamp. A second spend in the same
+second currently reuses the first stamp, so ``quota void-slot`` cannot name
+one debit and a void subtracts from the merged bucket.
+"""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from loopx.control_plane.quota.slot_accounting import (
+    build_quota_slot_void_preview_for_decision,
+    commit_quota_slot_void,
+)
+from loopx.control_plane.quota.spend_commit import (
+    quota_spend_index_digest,
+    record_quota_slot_spend_from_preview,
+)
+from loopx.quota import goal_quota_with_spend_ledger
+
+
+GOAL_ID = "quota-spend-generated-at-identity"
+AGENT_A = "agent-a"
+AGENT_B = "agent-b"
+
+
+def _decision(agent_id: str, spent_slots: int) -> dict[str, Any]:
+    return {
+        "should_run": True,
+        "normal_delivery_allowed": True,
+        "recovery_delivery_allowed": False,
+        "effective_action": "advance",
+        "self_repair_allowed": False,
+        "capability_repair_allowed": False,
+        "workspace_repair_allowed": False,
+        "state": "eligible",
+        "safe_bypass_allowed": False,
+        "safe_bypass_kind": None,
+        "blocked_action_scope": None,
+        "agent_identity": {"agent_id": agent_id},
+        "quota": {
+            "compute": 1.0,
+            "window_hours": 24,
+            "slot_minutes": 1,
+            "spent_slots": spent_slots,
+            "allowed_slots": 1440,
+        },
+    }
+
+
+def _preview(
+    agent_id: str,
+    slots: int,
+    spent_before: int,
+    digest: str | None,
+) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "mode": "spend-slot",
+        "dry_run": True,
+        "goal_id": GOAL_ID,
+        "slots": slots,
+        "agent_id": agent_id,
+        "appended": False,
+        "registry_mutated": False,
+        "expected_index_digest": digest,
+        "before": _decision(agent_id, spent_before),
+        "after": _decision(agent_id, spent_before + slots),
+        "delivery_completion_spend": False,
+        "safe_bypass_spend": False,
+        "delivery_workspace_validated": False,
+    }
+
+
+def _spend(
+    runtime_root: Path,
+    *,
+    agent_id: str,
+    slots: int,
+    spent_before: int,
+) -> dict[str, Any]:
+    index_path = runtime_root / "goals" / GOAL_ID / "runs" / "index.jsonl"
+    digest = quota_spend_index_digest(index_path) if index_path.exists() else None
+    return record_quota_slot_spend_from_preview(
+        _preview(agent_id, slots, spent_before, digest),
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        execute=True,
+        source="heartbeat",
+    )
+
+
+def _load_runs(runtime_root: Path) -> list[dict[str, Any]]:
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    rows: list[dict[str, Any]] = []
+    for line in (runs_dir / "index.jsonl").read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        artifact = json.loads(Path(row["json_path"]).read_text(encoding="utf-8"))
+        rows.append({**artifact, **row, "quota_event": artifact.get("quota_event")})
+    return rows
+
+
+def _ledger(runtime_root: Path) -> dict[str, Any]:
+    return goal_quota_with_spend_ledger(
+        {
+            "id": GOAL_ID,
+            "quota": {
+                "compute": 1.0,
+                "window_hours": 24,
+                "slot_minutes": 1,
+                "allowed_slots": 1440,
+            },
+        },
+        _load_runs(runtime_root),
+        now=datetime.now(timezone.utc) + timedelta(seconds=2),
+        runs_dir=runtime_root / "goals" / GOAL_ID / "runs",
+    )
+
+
+def test_same_second_spends_keep_distinct_generated_at_and_void_one_debit(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    first = _spend(runtime_root, agent_id=AGENT_A, slots=2, spent_before=0)
+    second = _spend(runtime_root, agent_id=AGENT_B, slots=1, spent_before=2)
+
+    assert first["ok"] is True
+    assert second["ok"] is True
+    assert first["generated_at"] != second["generated_at"]
+    assert _ledger(runtime_root)["spent_slots"] == 3
+
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=str(first["generated_at"]),
+        before=_decision(AGENT_A, 3),
+    )
+    assert preview["ok"] is True, preview
+    assert preview["slots"] == 2
+    assert preview["voided_run_json_path"] == first["json_path"]
+
+    voided = commit_quota_slot_void(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=str(first["generated_at"]),
+        before=_decision(AGENT_A, 3),
+        execute=True,
+        source="heartbeat",
+        reason_summary="void the first same-second spend",
+    )
+    assert voided["ok"] is True, voided
+    assert voided["slots"] == 2
+    assert _ledger(runtime_root)["spent_slots"] == 1
+
+
+def test_void_fails_closed_when_historical_spends_share_generated_at(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    runs_dir.mkdir(parents=True)
+    stamp = "2026-08-31T09:00:00+00:00"
+    rows = []
+    for agent_id, slots, name in (
+        (AGENT_A, 2, "spend-a"),
+        (AGENT_B, 1, "spend-b"),
+    ):
+        artifact = runs_dir / f"{name}.json"
+        record = {
+            "generated_at": stamp,
+            "goal_id": GOAL_ID,
+            "classification": "quota_slot_spent",
+            "agent_id": agent_id,
+            "quota_event": {
+                "event_type": "quota_slot_spent",
+                "source": "heartbeat",
+                "slots": slots,
+                "agent_id": agent_id,
+            },
+        }
+        artifact.write_text(json.dumps(record) + "\n", encoding="utf-8")
+        rows.append(
+            {
+                "generated_at": stamp,
+                "goal_id": GOAL_ID,
+                "classification": "quota_slot_spent",
+                "agent_id": agent_id,
+                "json_path": str(artifact),
+                "markdown_path": str(artifact.with_suffix(".md")),
+                "quota_event": record["quota_event"],
+            }
+        )
+    (runs_dir / "index.jsonl").write_text(
+        "".join(json.dumps(row) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=stamp,
+        before=_decision(AGENT_A, 3),
+    )
+    assert preview["ok"] is False, preview
+    assert preview.get("appended") is False
+    classifications = [
+        json.loads(line)["classification"]
+        for line in (runs_dir / "index.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert classifications == ["quota_slot_spent", "quota_slot_spent"]
