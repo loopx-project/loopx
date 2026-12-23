@@ -503,7 +503,9 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
             assert not selected.get("replan_action_packet")
             inputs = json.loads((project / "plan.json").read_text())["inputs"]
             assert sum(inputs) == 42
-            rc, result = _run_cli(registry, runtime, *refresh, "--classification", "validated_progress",
+            progress = ("--progress-result-class", "advanced", "--progress-work-item-id", TODO_ID,
+                        "--progress-surface-id", "sum", "--progress-evidence-id", "artifact:inputs") if i == 1 else ()
+            rc, result = _run_cli(registry, runtime, *refresh, *progress, "--classification", "validated_progress",
                 "--delivery-boundary", "in_flight_continuation", cwd=project)
             assert rc == 0, result
             continue
@@ -517,7 +519,7 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
             # They cannot turn the same task into new work.
             vision["todo_delta"].append("Check subsequent inputs.")
             follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
-            work, = follow["ordinary_work"]["evidence"]
+            work, = follow["observations"]
             for ref in (f"artifact:renamed-{i}", *follow["previous_decision"]["path_delta"]["evidence_refs"]):
                 vision["path_delta"]["evidence_refs"] = [ref]
                 path.write_text(json.dumps(vision))
@@ -525,6 +527,16 @@ def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypa
                 assert rc == 1 and "periodic_review" in str(refused), refused
                 assert _classification_count(runtime, "quota_slot_spent") == i + 1
             vision["path_delta"]["evidence_refs"] = [work["evidence_ref"]]
+            # A prior artifact label reused in the observation is not its canonical work receipt.
+            stride = selected["replan_action_packet"]["stride_control"]["minimal_example"]
+            review = stride["previous_review"]
+            assert review["evidence_refs"] == [work["evidence_ref"]]
+            review["evidence_refs"] = ["artifact:inputs"]
+            path.write_text(json.dumps({**vision, "stride_decision": stride,
+                "periodic_review": {**vision["periodic_review"], "review": True}}))
+            rc, refused = _run_cli(registry, runtime, *commit, cwd=project)
+            assert rc == 1 and "bound Todo" in str(refused), refused
+            assert _classification_count(runtime, "quota_slot_spent") == i + 1
         path.write_text(json.dumps(vision))
         rc, result = _run_cli(registry, runtime, *commit, cwd=project)
         assert rc == 0, result

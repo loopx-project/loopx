@@ -1061,7 +1061,8 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
   }
   for (const ref of refs) identifier(ref, "review evidence reference");
   const targets = new Set(plannedTodoIds(source));
-  const retention = periodicRetention(source);
+  const attributable = new Set(targets);
+  if (typeof decision.todo_id === "string") attributable.add(decision.todo_id);
   const citations = refs.map(ref => {
     const matches = scoped.filter(row => workEvidenceRef(row) === ref || historicalEvidenceRef(row) === ref
       || (!isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref)
@@ -1069,12 +1070,18 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
     const subsequent = matches.filter(row => {
       const facts = objectOrNull(row._source_facts)!;
       return Number(facts.history_position) > Number(source.history_position) && !isAccountingRow(row)
-        && !hasConflictingTodoSettlement(row, plannedObservationTodo(row, targets));
+        && !hasConflictingTodoSettlement(row, plannedObservationTodo(row, attributable));
     });
-    const linked = new Set(subsequent.map(row => plannedObservationTodo(row, targets)));
-    linked.delete(null);
+    // An artifact label may recur across decisions. Only the canonical work
+    // reference attributes a citation to a Todo, independent of plan wording.
+    const linked = new Set<string>();
+    for (const row of subsequent) {
+      const todo = plannedObservationTodo(row, attributable);
+      if (todo && workEvidenceRef(row) === ref) linked.add(todo);
+    }
     return {evidence_ref: ref, available: matches.length > 0, subsequent: subsequent.length > 0,
-      declared_work: linked.size > 0, ...(retention ? {linked_todo_ids: [...linked]} : {})};
+      declared_work: [...linked].some(todo => targets.has(todo)),
+      linked_todo_ids: [...linked]};
   });
   return {previous_decision_ref: decision.evidence_ref, has_declared_work: targets.size > 0, citations};
 }

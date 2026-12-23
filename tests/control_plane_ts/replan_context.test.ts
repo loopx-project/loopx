@@ -226,7 +226,7 @@ test("citation replay requires the settlement of the Todo actually attributed", 
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [ref]});
     assert.deepEqual(replay.citations, [{evidence_ref: ref, available: true,
-      subsequent: work_item_id === "replan-other", declared_work: false}]);
+      subsequent: work_item_id === "replan-other", declared_work: false, linked_todo_ids: []}]);
     assert.equal(follow.recorded_progress_count, Number(work_item_id === "replan-other"));
   }
 });
@@ -271,7 +271,7 @@ test("unconsumed result survives later reviews and citations alone; recorded wor
     assert.equal(follow.ordinary_work, undefined);
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [legacyRef]});
-    assert.deepEqual(replay.citations, [{evidence_ref: legacyRef, available: true, subsequent: false, declared_work: false}]);
+    assert.deepEqual(replay.citations, [{evidence_ref: legacyRef, available: true, subsequent: false, declared_work: false, linked_todo_ids: []}]);
   }
   const adopted = readUse([first, result, next, actual]);
   assert.equal(adopted.unresolved_count, 1, "the next result remains available for the next decision");
@@ -424,7 +424,8 @@ test("cited outcome evidence replays full history beyond display caps and option
       information_gain: "new_evidence", goal_gain: "regressed", evidence_refs: [reference], lesson: "Retain the negative outcome."}};
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: previous, evidence_refs: [reference]});
-    assert.deepEqual(replay.citations, [{evidence_ref: reference, available: true, subsequent: true, declared_work: true}]);
+    assert.deepEqual(replay.citations, [{evidence_ref: reference, available: true, subsequent: true,
+      declared_work: true, linked_todo_ids: ["todo-a"]}]);
     assert.equal(strideReviewMismatch(review, context, replay), null);
     assert.equal(resolvedEvidence(projectReplanContext({...request, operation: "resolve", rows, evidence_ref: reference})).health_check,
       actual.health_check);
@@ -479,7 +480,10 @@ test("busy planned work cannot crowd another declared experiment out of review",
     const review = {previous_review: {reference_decision_ref: previous, adoption: "executed",
       information_gain: "new_evidence", goal_gain: "unknown", evidence_refs: [ref], lesson: "Retain the negative comparison."}};
     const replay = projectReplanContext({...input, operation: "review_evidence", previous_decision_ref: previous, evidence_refs: [ref]});
+    assert.equal(strideReviewMismatch(review, context), null);
     assert.equal(strideReviewMismatch(review, context, replay), null);
+    const unscoped = {evidence_ref: ref, available: true, subsequent: true, declared_work: true};
+    assert.match(String(strideReviewMismatch(review, context, {...replay, citations: [unscoped]})), /inconsistent/);
     assert.deepEqual(projectReplanContext({...input, stride_strategy: "off"}).decision_followthrough, follow);
     assert.deepEqual(projectReplanContext({...input, rows: [...rows].reverse()}).decision_followthrough, follow);
     assert.equal(follow.execution_and_goal_gain, "unknown");

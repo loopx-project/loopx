@@ -398,6 +398,13 @@ for reading, never proof of recurrence or substitutes for bound delivery
 evidence. A reviewer can decline, wait, retain or propose a different route.
 No change to review cadence, completion, evaluator authority or tree writes.
 
+**Review example.** After a decision to continue A, a repair on B may expose a
+shared blind spot in the test suite. Use it to propose a discriminating case.
+To claim progress on A, cite A's own subsequent work record. A reused artifact
+name or a note beside the plan cannot establish that link. If a decision
+explicitly redirected work to B, review B against that decision. Test any
+claim of broader improvement on unseen variants that reach the target path.
+
 **Qualification and next slice.** Replay matched histories of repeated patches
 and unrelated successes with identical green results. Include duplicates,
 accounting, missing attribution and blocked reads. First verify which evidence

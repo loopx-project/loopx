@@ -1056,16 +1056,16 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   // A review of the same binding must account for its own followthrough.
   // Adding plan entries cannot transfer that duty to another retained Todo.
   // Explicit route changes and reviews without a work binding keep plan scope.
-  const observedIds = priorIds.length ? strings(prior.observed_todo_ids) : [];
-  const observed = !continueWork && typeof retained === "string" && retained === previous.todo_id &&
-    ["continue", "no_change"].includes(pathOutcome) && observedIds.includes(retained)
-    ? [retained] : observedIds.filter(id => repeatedIds.includes(id));
+  const continuingTodo = !continueWork && typeof retained === "string" && retained === previous.todo_id &&
+    ["continue", "no_change"].includes(pathOutcome) && priorIds.includes(retained) ? retained : null;
+  const observed = strings(prior.observed_todo_ids)
+    .filter(id => continuingTodo ? id === continuingTodo : repeatedIds.includes(id));
   const repeatWithoutReview = (continueWork && repeatedIds.length > 0) ||
     (observed.length > 0 && !citesRetainedWork(observed, follow, strideDecision, request.stride_review_evidence));
   const reviewMismatch = strideDecision
     ? reviewContextChanged
       ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
-      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta)
+      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta, continuingTodo)
     : null;
   let outcomes = strings(observation.delta_kinds);
   if (outcomes.some(value => (CAPABILITY_OUTCOMES as readonly string[]).includes(value))) {
