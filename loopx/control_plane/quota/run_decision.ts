@@ -1,6 +1,7 @@
 import type {JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {jsonObject, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
+import {newDelegationReview} from "../work_items/replan_semantics.ts";
 import {EffectiveAction} from "./effective_action.generated.ts";
 import {boundVisionBaselineAdmission} from "./vision_baseline_admission.ts";
 
@@ -178,6 +179,7 @@ export function quotaCooldownSeconds(result: JsonObject | null | undefined, quot
  * A quiet wait has no rejected basis. Neither branch can grant a new Turn. */
 export function replanFollowup(decision: JsonObject, attempt: number | null, rejected: {
   obligation: unknown; deliveredObligation: unknown; context: unknown; deliveredContext: unknown;
+  priorDelegation?: unknown; pendingDelegation?: unknown;
 } | null, minDelaySeconds = 0): JsonObject {
   if (typeof attempt !== "number" || !Number.isSafeInteger(attempt) || attempt < 1
       || decision.should_run !== true || decision.effective_action !== EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED
@@ -191,7 +193,11 @@ export function replanFollowup(decision: JsonObject, attempt: number | null, rej
         || obligation !== stride?.reference_obligation_id || obligation !== rejected.obligation
         || obligation !== rejected.deliveredObligation || typeof context !== "string" || !context
         || context !== stride.reference_context_id || typeof rejected.context !== "string" || !rejected.context
-        || rejected.context !== rejected.deliveredContext || context === rejected.context) return {};
+        || rejected.context !== rejected.deliveredContext) return {};
+    // The periodic review can itself hold every nominally runnable Todo.
+    // Its Goal digest excludes receiver-local requests. Compare the same
+    // scoped inbox projection from both grants, without minting a new obligation.
+    if (context === rejected.context && !newDelegationReview(rejected.priorDelegation, rejected.pendingDelegation)) return {};
     // Honor the fresh grant once. Further failures on the obligation still
     // back off, even if its context keeps changing on each attempt.
     if (attempt === 1) return {recheck_after_seconds: 0};
