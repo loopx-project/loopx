@@ -240,23 +240,27 @@ def _summarize_rsi_lineage(records: list[AttemptRecord]) -> dict[str, Any]:
     adopted_findings = 0
     verified_adoptions = 0
     oracle_passed_after_adoption = 0
+    unmatched_adoptions = 0
     for r in records:
         total_findings += len(r.findings)
         negative_findings += sum(1 for f in r.findings if f.outcome == "negative")
-        finding_ids = {f.finding_id for f in r.findings}
+        finding_keys = {(f.finding_id, f.commit_id) for f in r.findings}
         for a in r.adoptions:
-            if a.adopted_finding_id in finding_ids:
-                adopted_findings += 1
+            if (a.adopted_finding_id, a.source_commit_id) not in finding_keys:
+                unmatched_adoptions += 1
+                continue
+            adopted_findings += 1
             if a.next_work_performed:
                 verified_adoptions += 1
-            if a.next_work_performed and a.oracle_passed:
-                oracle_passed_after_adoption += 1
+                if a.oracle_passed:
+                    oracle_passed_after_adoption += 1
     return {
         "total_findings": total_findings,
         "negative_findings_retained": negative_findings,
         "findings_adopted_by_receiver": adopted_findings,
         "receiver_adoptions_with_new_work": verified_adoptions,
         "oracle_passed_after_adoption": oracle_passed_after_adoption,
+        "unmatched_adoptions": unmatched_adoptions,
     }
 
 

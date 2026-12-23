@@ -288,6 +288,52 @@ def test_evaluate_matrix_rejects_mismatched_record_budget_limit() -> None:
         evaluate_matrix(mismatched, study_label="mismatched-budget", budget_limit_usd=2.0, bootstrap_samples=100)
 
 
+def test_rsi_lineage_requires_matching_finding_id_and_commit_id() -> None:
+    def eval_adoption(adopted_id: str, source_commit: str, next_work: bool, oracle_ok: bool) -> tuple[dict, str]:
+        f = ExplorationFinding("f1", "w1", "c1", "hyp", "negative", "failed", "sha256:abc")
+        a = ReceiverAdoptionRecord("w2", adopted_id, source_commit, "c2", "sha256:def", next_work, oracle_ok)
+        records = [
+            AttemptRecord(
+                task_id="t1",
+                seed=0,
+                policy=pol,
+                substrate=sub,
+                accepted_repair=(pol is ControlPolicy.GOVERNED and sub is WorkspaceSubstrate.LAYERFS),
+                status="accepted" if (pol is ControlPolicy.GOVERNED and sub is WorkspaceSubstrate.LAYERFS) else "rejected",
+                branch_count=2,
+                budget_limit_usd=2.0,
+                costs=SpendCostBreakdown(billed_model_cost_usd=1.0, cost_complete=True),
+                findings=(f,) if (pol is ControlPolicy.GOVERNED and sub is WorkspaceSubstrate.LAYERFS) else (),
+                adoptions=(a,) if (pol is ControlPolicy.GOVERNED and sub is WorkspaceSubstrate.LAYERFS) else (),
+            )
+            for pol in ControlPolicy
+            for sub in WorkspaceSubstrate
+        ]
+        rep = evaluate_matrix(records, study_label="rsi-match", budget_limit_usd=2.0, bootstrap_samples=100)
+        return rep.rsi_lineage_summary, render_markdown_report(rep)
+
+    # 1) Matching (f1, c1) with next_work=True, oracle=True -> 1/1/1
+    s1, md1 = eval_adoption("f1", "c1", True, True)
+    assert (s1["findings_adopted_by_receiver"], s1["receiver_adoptions_with_new_work"], s1["oracle_passed_after_adoption"], s1["unmatched_adoptions"]) == (1, 1, 1, 0)
+    assert "'oracle_passed_after_adoption': 1" in md1
+
+    # 2) Missing finding ID -> 0/0/0, unmatched=1
+    s2, md2 = eval_adoption("absent", "c1", True, True)
+    assert (s2["findings_adopted_by_receiver"], s2["receiver_adoptions_with_new_work"], s2["oracle_passed_after_adoption"], s2["unmatched_adoptions"]) == (0, 0, 0, 1)
+    assert "'oracle_passed_after_adoption': 0" in md2
+    assert "'unmatched_adoptions': 1" in md2
+
+    # 3) Mismatched source_commit_id -> 0/0/0, unmatched=1
+    s3, md3 = eval_adoption("f1", "c0", True, True)
+    assert (s3["findings_adopted_by_receiver"], s3["receiver_adoptions_with_new_work"], s3["oracle_passed_after_adoption"], s3["unmatched_adoptions"]) == (0, 0, 0, 1)
+    assert "'unmatched_adoptions': 1" in md3
+
+    # 4) Matching (f1, c1) with next_work=False -> 1/0/0
+    s4, md4 = eval_adoption("f1", "c1", False, True)
+    assert (s4["findings_adopted_by_receiver"], s4["receiver_adoptions_with_new_work"], s4["oracle_passed_after_adoption"], s4["unmatched_adoptions"]) == (1, 0, 0, 0)
+    assert "'receiver_adoptions_with_new_work': 0" in md4
+
+
 def test_break_even_branches_calculation() -> None:
     assert estimate_break_even_branches(
         worktree_cold_setup_s=3.0,
