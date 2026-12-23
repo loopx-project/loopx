@@ -86,22 +86,66 @@ _POLICY_RESULT_SCHEMA = "run_context_retention_policy_result_v0"
 RunCompactor = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-def _wire_value(value: Any) -> Any:
+# Both TS selectors return indexes into the original list. Project the fields
+# they read (including qualifySettlementHistory), never the retained payload.
+# An empty projection preserves record presence even for an empty mapping.
+_ACK_FIELDS = {"recorded": None, "semantic_delta": {"accepted": None}}
+_TARGET_FIELDS = {"agent_id": None}
+_LANE_FIELDS = {
+    "agent_id": None,
+    "classification": None,
+    "monitor_target": _TARGET_FIELDS,
+    "monitor_event": {"monitor_target": _TARGET_FIELDS},
+    "autonomous_replan_ack": _ACK_FIELDS,
+}
+_SEMANTIC_FIELDS = {
+    **dict.fromkeys((
+        "agent_id", "classification", "todo_id", "goal_id", "turn_instance_id",
+        "delivery_outcome", "replan_obligation_id", "settlement_identity",
+    )),
+    "human_reward": {},
+    "replan_ack_feedback": {},
+    "agent_vision": {"agent_id": None},
+    "recommended_action_resolution": {"recommended_action_source": None, "step_revision": None},
+    "vision_checkpoint": {
+        **dict.fromkeys(("agent_id", "decision", "satisfied", "schema_version", "delivery_boundary")),
+        "triggers": {"kind": None, "delivery_outcome": None},
+    },
+    "autonomous_replan_ack": {
+        "schema_version": None,
+        "recorded": None,
+        "semantic_delta": dict.fromkeys((
+            "accepted", "schema_version", "obligation_id", "observation_fingerprint",
+            "outcomes", "satisfying_outcomes",
+        )),
+    },
+    "progress_observation": dict.fromkeys((
+        "schema_version", "result_class", "work_item_id", "blocker_id", "evidence_ids", "fingerprint",
+    )),
+    "blocked_retry": dict.fromkeys((
+        "schema_version", "source", "todo_id", "observed_at", "due_at", "resume_when",
+    )),
+}
+
+
+def _wire_value(value: Any, fields: Mapping[str, Any] | None = None) -> Any:
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, Enum):
-        return _wire_value(value.value)
+        return _wire_value(value.value, fields)
     if isinstance(value, str):
         return value
     if isinstance(value, Mapping):
+        if fields is not None:
+            return {key: _wire_value(value[key], nested) for key, nested in fields.items() if key in value}
         return {str(k): _wire_value(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_wire_value(item) for item in value]
+        return [_wire_value(item, fields) for item in value]
     return str(value)
 
 
-def _wire_runs(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    return [cast(dict[str, Any], _wire_value(run)) for run in runs]
+def _wire_runs(runs: list[dict[str, Any]], fields: Mapping[str, Any]) -> list[dict[str, Any]]:
+    return [cast(dict[str, Any], _wire_value(run, fields)) for run in runs]
 
 
 def _evaluate(operation: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -145,7 +189,7 @@ def goal_semantic_history_from_runs(
     result = _evaluate(
         "select_semantic_history",
         {
-            "runs": _wire_runs(runs),
+            "runs": _wire_runs(runs, _SEMANTIC_FIELDS),
             "observed_at": observed_at,
         },
     )
@@ -273,7 +317,7 @@ def latest_runs_with_agent_context(
     result = _evaluate(
         "select_latest_runs_window",
         {
-            "runs": _wire_runs(runs),
+            "runs": _wire_runs(runs, _LANE_FIELDS),
             "limit": bounded,
             "agent_lane_id": str(agent_lane_id),
             "periodic_lookback": AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK,
