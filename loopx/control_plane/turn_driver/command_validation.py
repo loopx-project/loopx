@@ -61,12 +61,13 @@ def turn_transport_refusal(
     """Check the selected transport against the locked journal before effects."""
     if needs_host and role_profile != recorded_role_profile:
         return "This Turn needs its original Host role profile before another invocation."
-    if argv is not None:
-        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
     if built_in:
         return None
     if needs_host or recovery is None or recovery["reinvoke_host"]:
-        return "This Turn needs a host invocation. Supply --host-adapter-command-json."
+        if argv is None:
+            return "This Turn needs a host invocation. Supply --host-adapter-command-json."
+        return host_request_schema_mismatch(request_schema, adapter_schema) if needs_host else None
+    # A supplied adapter is irrelevant when resuming validation of a saved result.
     if recovery["resume_from"] == "validation" and task_validator is None:
         stored_result = journal.get("host_result") if journal is not None else None
         if (

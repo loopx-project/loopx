@@ -166,6 +166,16 @@ board may be wider than a conversation's reading column. Keep ready-state
 runtime details alongside their model context, allow failures to expand, and
 size empty summaries to their content rather than filling large decorative cards.
 
+Keep live status and its primary controls together. On a bottom-docked run
+control bar, place the live status, mode switch, and direct primary Stop action
+in one strip—never split status into a distant corner, hide Stop behind `···`,
+leave an empty overflow trigger, or stack raw technical-details drawers into
+active conversation chrome. Float transient notices or busy-state explanations
+**above** bottom-docked bars so trigger and neighbor buttons stay stationary
+(`dx = 0, dy = 0`).
+
+运行态的状态与主控操作必须放一起：例如吸底控制条应将运行状态、模式开关与直接可点的「停止」按钮收纳在同一处，不要把状态拆到远角、把「停止」藏进 `···`、保留无动作的空 `···` 菜单，或在对话流中堆叠低价值技术详情折叠条。挂靠在底部控制条上的临时说明气泡必须向上浮出，保证按钮位置纹丝不动（`dx = 0, dy = 0`）。
+
 ### Research Workspace / 研究工作台
 
 Benchmark cases live in nested child Goals of their benchmark. The parent is

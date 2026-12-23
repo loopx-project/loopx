@@ -2373,6 +2373,8 @@ export const en: Messages = {
   'composer.queueTargets': (names: string) => `Collaborate with: ${names}`,
   'composer.notSent': 'Not sent',
   'composer.queueTargetCount': (count: number) => `@${count}`,
+  'composer.queueReview': 'Review needed',
+  'composer.queueRecovered': 'Delivery was not confirmed before restart. Review, retry, or edit this message.',
   'composer.queueFailed': (error: string) => `Send failed: ${error}`,
   'composer.queued': 'Queued messages',
   'composer.queue': 'Queued',

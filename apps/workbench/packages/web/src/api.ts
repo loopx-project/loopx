@@ -1134,6 +1134,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  recovered?: boolean;
   prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;

@@ -184,7 +184,7 @@ import { LoopCycleIcon } from './components/LoopCycleIcon';
 import { LoopRightRail } from './components/LoopRightRail';
 import { recordLoopTaskSeen, useLoopMatterState } from './loopx/supervision';
 import { SendCancelled } from './drafts';
-import { canLaunchManagedGoal, canLaunchManagedGoalPermission, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, launchGoalCapability, LoopxError, type AgentHandoff, type GoalPermission, type LaunchImage } from './loopx/launch';
+import { canLaunchManagedGoal, canLaunchManagedGoalPermission, confirmedFullAccessDefault, defaultGoalPermission, fetchGoalCapabilities, goalOf, hasLinkedReceiver, launchGoalCapability, LoopxError, type AgentHandoff, type GoalAgentCapability, type GoalPermission, type LaunchImage } from './loopx/launch';
 import { ExtensionsPage } from './components/ExtensionsPage';
 import { VoiceOrb, VoiceControls } from './components/VoiceOrb';
 import { useVoiceSession } from './voice-session';
@@ -2990,6 +2990,16 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       throw e instanceof LoopxError && e.code === 'loopx_core_unavailable' ? new Error(t('loopx.goal.coreDown')) : e;
     }
   };
+  const verifyFreshLoopDefault = async (expectedCap: GoalAgentCapability, expectedLevel: GoalPermission, text?: string, hasMedia = false) => {
+    const fresh = (await fetchGoalCapabilities(token, undefined, hostId)).find(cap => cap.agent === draftAgent);
+    if (!fresh?.available || fresh.loopDefault !== expectedCap.loopDefault || fresh.managedDefaultOnly !== expectedCap.managedDefaultOnly
+      || fresh.reviewedLaunch?.executorId !== expectedCap.reviewedLaunch?.executorId
+      || draftLevel(text, hasMedia, launchGoalCapability(fresh)) !== expectedLevel) {
+      capabilities.retry();
+      throw new Error(t('loopx.controller.profile.launch.review_changed'));
+    }
+    return fresh;
+  };
   const loopComposer = selected ? isLoopxRow(selected) : draftMain && !draftTeam;
   const performSend = async (text: string, images: PreparedImage[], isNewThread: boolean, mentions?: AgentMention[], videos: PreparedVideo[] = [], onCreated?: (draftKey: string | null) => void, references: string[] = [], mode?: 'send' | 'queue' | 'steer') => {
     setError(null);
@@ -3007,15 +3017,12 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       if (!id && draftMain && !draftTeam) {
         const hasMedia = !!(images.length || videos.length);
         const draftGoalLevel = draftLevel(text, hasMedia);
+        let confirmedDefault = false;
         if (!chosenLevel && goalCap?.loopDefault) {
-          const fresh = (await fetchGoalCapabilities(token, undefined, hostId)).find(cap => cap.agent === draftAgent);
-          if (!fresh?.available || fresh.loopDefault !== goalCap.loopDefault || fresh.managedDefaultOnly !== goalCap.managedDefaultOnly
-            || draftLevel(text, hasMedia, launchGoalCapability(fresh)) !== draftGoalLevel) {
-            capabilities.retry();
-            throw new Error(t('loopx.controller.profile.launch.review_changed'));
-          }
+          const fresh = await verifyFreshLoopDefault(goalCap, draftGoalLevel, text, hasMedia);
+          confirmedDefault = !hostId && confirmedFullAccessDefault(fresh);
         }
-        if (!launchCap?.available || needsLaunchReview(draftGoalLevel, goalCap?.reviewedLaunch, chosenLevel)) {
+        if (!launchCap?.available || needsLaunchReview(draftGoalLevel, goalCap?.reviewedLaunch, chosenLevel, confirmedDefault)) {
           return await new Promise<void>((resolve, reject) => setPendingGoal({ text, images: images.map(image => ({ data: image.data, mimeType: image.mimeType })), videos, onCreated: created, resolve, reject }));
         }
         return await createGoalNow(text, images, videos, created);
@@ -5343,7 +5350,13 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
                 <>
                   <span className="empty-main-mark" aria-hidden="true"><LoopCycleIcon state="running" size={40} /></span>
                   <h2>{t('mainConv.emptyHeadingShort')}</h2>
-                  <LoopStarters selectedPermission={chosenLevel} continueGoal={draftContinue} reviewedLaunch={goalCap?.reviewedLaunch} api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
+                  <LoopStarters selectedPermission={chosenLevel} continueGoal={draftContinue} reviewedLaunch={goalCap?.reviewedLaunch}
+                    confirmedFullAccess={!hostId && confirmedFullAccessDefault(goalCap)}
+                    verifyConfirmedFullAccess={goalCap?.loopDefault && !hostId ? async () => {
+                      const fresh = await verifyFreshLoopDefault(goalCap, 'full_access');
+                      return confirmedFullAccessDefault(fresh);
+                    } : undefined}
+                    api={api} cwd={draftCwd} token={token} agent={draftAgent} model={draftModel} effort={draftEffort}
                     permissionFor={prefill => retainedPermission(prefill.initialPermission) ?? draftLevel()}
                     onCreated={created => {
                       if (created.unconfirmed) setErrorState({ text: t('loopx.goal.checkManagedLaunch'), thread: created.threadId });

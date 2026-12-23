@@ -539,11 +539,7 @@ def build_live_quota_should_run_decision(
         raw_boundary = payload.get("goal_boundary")
         boundary = require_mapping(raw_boundary, label="goal_boundary") if raw_boundary else {}
         raw_orch = boundary.get("orchestration")
-        orchestration = (
-            require_mapping(raw_orch, label="goal_boundary.orchestration")
-            if raw_orch
-            else {}
-        )
+        orchestration = require_mapping(raw_orch, label="goal_boundary.orchestration") if raw_orch else {}
         project_before_plan_agent_context(
             payload, goal_id=goal_id, agent_id=agent_id,
             registered_goal=registered_goal, orchestration=orchestration,
@@ -553,11 +549,8 @@ def build_live_quota_should_run_decision(
         payload, registry_path=registry_path, runtime_root=runtime_root,
         turn_instance_id=turn_instance_id, source=route_source,
     )
-    bind_action_selection_cli_routes(
-        payload, registry_path=registry_path, runtime_root=runtime_root,
-    )
+    bind_action_selection_cli_routes(payload, registry_path=registry_path, runtime_root=runtime_root)
     from ..work_items.context_readback import attach_work_context
-
     attach_work_context(
         payload, registry_path=registry_path, runtime_root=runtime_root,
         hook_dispatch=optional_json_map(turn_start_hook_dispatch),
@@ -626,9 +619,7 @@ def _build_remote_authority_wait_decision(
                 "reason_code": "remote_authority_local_scope_mismatch",
             }
         )
-        reason_code = gateway.get(
-            "reason_code", "remote_authority_execution_not_admitted"
-        )
+        reason_code = gateway.get("reason_code", "remote_authority_execution_not_admitted")
         reason = (
             "Remote authority read verified; shared Turn admission is unavailable"
             if gateway["status"] == "verified"
@@ -637,12 +628,10 @@ def _build_remote_authority_wait_decision(
         action = EffectiveAction.BLOCKED_WAIT.value
         payload.update(
             decision="wait", state="waiting", effective_action=action,
-            remote_gateway=gateway, reason_code=reason_code,
-            reason=reason, recommended_action=reason,
+            remote_gateway=gateway, reason_code=reason_code, reason=reason, recommended_action=reason,
             execution_obligation={
                 "kind": action, "must_attempt_work": False, "delivery_allowed": False,
-                "reason": reason,
-                "spend_policy": "no quota spend for remote authority observation",
+                "reason": reason, "spend_policy": "no quota spend for remote authority observation",
             },
         )
     payload["interaction_contract"] = build_interaction_contract(

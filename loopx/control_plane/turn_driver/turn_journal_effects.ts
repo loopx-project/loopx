@@ -385,9 +385,7 @@ function requireJournalTransition(
   }
 }
 
-export async function commitTurnJournal(
-  params: JsonObject,
-): Promise<JsonObject> {
+function prepareCheckpoint(params: JsonObject) {
   const path = requiredString(params.path, "path");
   if (!isAbsolute(path)) {
     throw new EffectRuntimeRequestError("Turn journal path must be absolute");
@@ -432,6 +430,32 @@ export async function commitTurnJournal(
     );
   }
   const incomingOperationId = operationId(journal, numbers);
+  return {path, journal, numbers, originalJson, goalBinding, incomingState, incomingEffectId, incomingOperationId};
+}
+
+// An acknowledgement can be lost after publication. Match the entire
+// checkpoint, including source number tokens, not just the shared Turn key.
+function replayReceipt(effectId: string, operationId: string): JsonObject {
+  return {ok: true, appended: false, replayed: true, effect_id: effectId, operation_id: operationId};
+}
+
+export async function confirmTurnJournal(params: JsonObject): Promise<JsonObject> {
+  const {path, goalBinding, incomingOperationId, incomingEffectId} = prepareCheckpoint(params);
+  if (goalBinding.kind !== "legacy" || params.source_admission !== undefined) {
+    throw new EffectRuntimeRequestError("An admitted GoalRef requires its original recovery path");
+  }
+  return await withFileMutationLock(path, async () => {
+    const prior = parseJsonSource(await readFile(path, "utf8"));
+    if (operationId(asObject(prior.value), prior.numbers) !== incomingOperationId) {
+      conflict("The requested Turn checkpoint is not the current snapshot");
+    }
+    return replayReceipt(incomingEffectId, incomingOperationId);
+  });
+}
+
+export async function commitTurnJournal(params: JsonObject): Promise<JsonObject> {
+  const {path, journal, numbers, originalJson, goalBinding, incomingState, incomingEffectId,
+    incomingOperationId} = prepareCheckpoint(params);
   const commit = async (): Promise<JsonObject> =>
     await withFileMutationLock(path, async () => {
       let existing: JsonObject | null = null;
@@ -451,13 +475,7 @@ export async function commitTurnJournal(
           );
         }
         if (operationId(existing, previous.numbers) === incomingOperationId) {
-          return {
-            ok: true,
-            appended: false,
-            replayed: true,
-            effect_id: incomingEffectId,
-            operation_id: incomingOperationId,
-          };
+          return replayReceipt(incomingEffectId, incomingOperationId);
         }
         requireJournalTransition(existing, journal, existingState, incomingState, previous.numbers, numbers);
       } catch (error) {

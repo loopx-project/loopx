@@ -752,3 +752,31 @@ def test_committed_direct_progress_releases_timed_out_choice(steward, tmp_path, 
     assert calls == ["readOnly", "workspaceWrite"]
     assert result["receipt"]["lineage"]["todo_id"] == sibling
     assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_bound_same_path_replan(steward, tmp_path, monkeypatch, provider):
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, _ = _managed_progress(
+        steward, tmp_path, monkeypatch, provider, kind="replan_required",
+    )
+    _, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = first["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["result_kind"] == "replan_required"
+    assert result["quota_slot_spend_count"] == 1
+    assert result["effects"]["state_written"] and result["effects"]["quota_spent"]
+    _, root = continuation.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert not any(row["classification"] == "replan_noop" for row in rows)
+    assert [row["effect_ref"] for row in rows if row["classification"] == "quota_slot_spent"] == [
+        result["receipt"]["settlement_effect_id"] + "#quota_spend",
+    ]
+    fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["loopx_request"]["todo_id"] == task
+    assert fresh["client_turn_id"] == first["client_turn_id"] + ".progress.1"
+    assert finish(runtime, fresh)["response"]["native_loopx"]["status"] == "committed"

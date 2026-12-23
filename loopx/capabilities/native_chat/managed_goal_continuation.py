@@ -26,7 +26,7 @@ from .managed_retry import (
     _progress_after_wait, held_choice_ids, next_replan_attempt, progress_after_failed_start,
     progress_after_failed_choice, quota_cooldown_due_ms, quota_recovery_probe,
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
-    needs_settlement_journal, task_stop_observation, _owned_execution,
+    needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
 )
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
@@ -349,12 +349,12 @@ def verify_idle_review(
         raise ValueError("the incoming delegation or ordinary task set changed before launch")
 
 
-def should_wake_managed_continuation(turn: Mapping[str, Any]) -> bool:
+def should_wake_managed_continuation(turn: Mapping[str, Any], *, store: object = None) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
     result = _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
-        return False
+        return steered_wait(store, turn)
     # Operation names alone cannot establish automatic submission.
     return turn.get("_automatic_continuation") is True or not automatic_advancement(turn)
 
@@ -643,11 +643,12 @@ def _next_advancement(
                 session = store.load_session(actor["session_id"]) or {}
             owner = retained_choice_owner(store, session, actor, turn)
             if _owned_execution(owner, turn, slot, choices, todo_id=None if choices else tid):
-                observation = task_stop_observation(controller, session, owner, turn, result)
+                latest = i == len(attempts) - 1
+                observation = task_stop_observation(controller, session, owner, turn, result, latest=latest)
                 if interrupted and observation and (observation["turn_key"] in keys
                         or observation["identity"].get("effect_id") in effects):
                     return None
-                if i == len(attempts) - 1:
+                if latest:
                     proof = observation
                 elif observation:
                     windows[observation["turn_key"]] = observation

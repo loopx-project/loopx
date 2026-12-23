@@ -262,6 +262,27 @@ def compact_vision_checkpoint(checkpoint: Any) -> dict[str, Any] | None:
     return compact or None
 
 
+def compact_quota_monitor_event(run: dict[str, Any]) -> dict[str, Any] | None:
+    """Project both indexRecordFor's flat poll and the full event, never its payload."""
+    if run.get("classification") != "quota_monitor_poll":
+        return None
+    raw = run.get("monitor_event")
+    event = raw if isinstance(raw, dict) else {}
+    target = run.get("monitor_target")
+    mode = target.get("monitor_mode") if isinstance(target, dict) else None
+    compact: dict[str, Any] = {}
+    for field, value in (
+        ("todo_id", run.get("todo_id") or event.get("todo_id")),
+        ("monitor_mode", mode or event.get("monitor_mode")),
+    ):
+        if isinstance(value, str) and 0 < len(value.strip()) <= 128:
+            compact[field] = value.strip()
+    flags = (run.get("material_change"), event.get("material_change"))
+    if any(isinstance(flag, bool) for flag in flags):
+        compact["material_change"] = any(flag is True for flag in flags)
+    return compact or None
+
+
 def compact_quota_monitor_target(run: dict[str, Any]) -> dict[str, Any] | None:
     if str(run.get("classification") or "") != "quota_monitor_poll":
         return None
@@ -341,6 +362,10 @@ def compact_run_base(
     monitor_target = compact_quota_monitor_target(run)
     if monitor_target:
         compact["monitor_target"] = monitor_target
+
+    monitor_event = compact_quota_monitor_event(run)
+    if monitor_event:
+        compact["monitor_event"] = monitor_event
 
     reward = compact_human_reward(run.get("human_reward"))
     if reward:

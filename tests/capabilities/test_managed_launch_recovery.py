@@ -226,3 +226,68 @@ def test_interrupted_bound_launch_gets_a_fresh_window(steward, tmp_path, monkeyp
     assert finish(runtime, later)["response"]["native_loopx"]["result_kind"] == "validated_progress"
     assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
     assert journal.read_bytes() == saved
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("delayed", [False, True])
+def test_wait_checkpoint_loss_reopens_only_after_confirmation(steward, tmp_path, monkeypatch, provider, delayed):
+    import time
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import managed_inbox_read, steward_commands
+    from loopx.control_plane.effect_runtime import EffectRuntimeResponseAmbiguous
+    from loopx.control_plane.turn_driver import turn_journal_runtime as bridge
+    from test_managed_progress_recovery import _repair_failed_turn
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+
+    def starts():
+        return sum(json.loads(line)["method"] == "turn/start" for line in capture.read_bytes().splitlines())
+
+    before = starts()
+    calls = []
+    commit = bridge.effect_runtime_result
+
+    def unavailable(**kwargs):
+        raise OSError("inbox unavailable")
+
+    def lose_reply(method, params, **kwargs):
+        if (method == "turn_journal.write" and params["journal"]["completed_phases"] == ["host_execute", "typed_result"]
+                and params["journal"]["host_result"]["result_kind"] == "wait"):
+            calls.append(method)
+            commit(method, params, **kwargs)
+            raise EffectRuntimeResponseAmbiguous(method, timeout=10)
+        if method == "turn_journal.confirm":
+            calls.append(method)
+            if delayed:
+                raise OSError("confirmation unavailable")
+        return commit(method, params, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_inbox_read, "managed_inbox_read", unavailable)
+        patch.setattr(bridge, "effect_runtime_result", lose_reply)
+        second = finish(runtime, continuation.advance_idle_session(service, actor))
+    assert calls == ["turn_journal.write", "turn_journal.confirm"]
+    original = second["response"]["native_loopx"]
+    stop = original
+    if delayed:
+        assert "receipt" not in original and original["ok"] is False
+        assert continuation.advance_idle_session(service, actor) is None
+        registry, root = steward_commands.native_goal_source(runtime, actor["goal_id"])
+        stop = _repair_failed_turn(registry, root, second["loopx_request"], original)
+    assert stop["status"] == "stopped" and stop["result_kind"] == "wait"
+    assert not stop["effects"]["quota_spent"]
+    assert continuation.advance_idle_session(service, actor) is None
+    assert starts() == before
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+        fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["client_turn_id"] == first["client_turn_id"] + ".progress.2"
+    assert fresh["loopx_request"]["todo_id"] == task
+    done = finish(runtime, fresh)["response"]["native_loopx"]
+    assert done["result_kind"] == "validated_progress" and done["quota_slot_spend_count"] == 1
+    assert starts() == before + 1
+    assert store.load_turn(sid, second["turn_id"])["response"]["native_loopx"] == original

@@ -75,11 +75,13 @@ SPLIT_PINS = tuple(f"{name}=={SPLIT_VERSION}" for name in SPLIT_PACKAGES[1:])
 
 def _write_split_artifact(
     path, name, *, pins=(), version=SPLIT_VERSION, archive_version=SPLIT_VERSION, dynamic=(), metadata_version="2.4",
+    requires_python=(),
 ):
     prefix = f"{name.replace('-', '_')}-{archive_version}"
     headers = [
         f"Metadata-Version: {metadata_version}", f"Name: {name}", f"Version: {version}",
         *(f"Requires-Dist: {pin}" for pin in pins), *(f"Dynamic: {field}" for field in dynamic),
+        *(f"Requires-Python: {value}" for value in requires_python),
     ]
     payload = ("\n".join(headers) + "\n\n").encode()
     if path.suffix == ".whl":
@@ -156,6 +158,79 @@ def test_split_artifacts_normalize_and_verify_the_declared_inventory(split_artif
     assert changed.returncode == 2 and "does not match release distributions" in changed.stderr
 
 
+@pytest.fixture
+def split_install_report(split_artifacts):
+    packages, checksums, command = split_artifacts
+    optional = "loopx-optional-helper"
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(f'{optional}=={SPLIT_VERSION}; extra == "runtime"',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", optional)
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    entries = []
+    for wheel in sorted(packages.glob("*.whl")):
+        name = wheel.name.split("-", 1)[0].replace("_", "-")
+        entries.append({"metadata": {"name": name, "version": SPLIT_VERSION},
+                        "requested": name == "loopx",
+                        "download_info": {"archive_info": {"hashes": {"sha256": hashlib.sha256(wheel.read_bytes()).hexdigest()}}}})
+    report = {"version": "1", "install": entries}
+    report_path = packages.parent / "install.json"
+
+    def check():
+        report_path.write_text(json.dumps(report))
+        return command("verify-split-install", "--checksum-file", checksums, "--report", report_path, split=False)
+
+    return packages, report, check
+
+
+@pytest.mark.parametrize("selected_optional", [False, True])
+def test_split_install_requires_meta_dependencies_not_every_artifact(split_install_report, selected_optional):
+    _, report, check = split_install_report
+    if not selected_optional:
+        report["install"] = [e for e in report["install"] if e["metadata"]["name"] != "loopx-optional-helper"]
+    report["install"].append({"metadata": {"name": "packaging", "version": "26.0"}, "requested": False})
+    result = check()
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("corruption", ["missing_required", "wrong_hash", "wrong_version", "unverified_loopx",
+                                           "duplicate", "extra_requested", "no_root_request", "old_report",
+                                           "bad_entry", "damaged_artifact", "forged_meta_dependencies"])
+def test_split_install_report_refuses_invalid_origin_or_missing_required(split_install_report, corruption):
+    packages, report, check = split_install_report
+    target = next(e for e in report["install"] if e["metadata"]["name"] == "loopx-core")
+    if corruption == "missing_required":
+        report["install"].remove(target)
+    elif corruption == "wrong_hash":
+        target["download_info"]["archive_info"]["hashes"]["sha256"] = "0" * 64
+    elif corruption == "wrong_version":
+        target["metadata"]["version"] = "1.2.2"
+    elif corruption == "unverified_loopx":
+        report["install"].append({"metadata": {"name": "LoopX_Unverified", "version": SPLIT_VERSION}, "requested": False})
+    elif corruption == "duplicate":
+        report["install"].append(target)
+    elif corruption == "extra_requested":
+        target["requested"] = True
+    elif corruption == "no_root_request":
+        for entry in report["install"]:
+            entry["requested"] = False
+    elif corruption == "old_report":
+        report["version"] = "0"
+    elif corruption == "bad_entry":
+        report["install"].append(None)
+    elif corruption == "damaged_artifact":
+        with ZipFile(packages / f"loopx_core-{SPLIT_VERSION}-py3-none-any.whl", "a") as archive:
+            archive.writestr("changed.txt", "changed")
+    elif corruption == "forged_meta_dependencies":
+        report["install"].remove(target)
+        next(e for e in report["install"] if e["metadata"]["name"] == "loopx")["metadata"]["requires_dist"] = []
+    before = {p.name: p.read_bytes() for p in packages.iterdir()}
+    result = check()
+    assert result.returncode == 2, result.stderr
+    assert "release artifact error:" in result.stderr and "Traceback" not in result.stderr
+    assert {p.name: p.read_bytes() for p in packages.iterdir()} == before
+
+
 @pytest.mark.parametrize("extension", ["*.whl", "*.tar.gz"])
 @pytest.mark.parametrize("requirement", ["loopx-core==1.2.2", 'loopx_core==1.2.2; extra == "standard"'])
 def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, extension, requirement):
@@ -175,6 +250,7 @@ def test_split_artifacts_refuse_conflicting_companion_pins(split_artifacts, exte
     [
         ("2.4", ("Requires-Dist",), ()),
         ("2.4", ("Description", "requires-dist"), (f"loopx-core=={SPLIT_VERSION}",)),
+        ("2.4", ("Description", "requires-python"), ()),
         ("2.1", (), (f"loopx-core=={SPLIT_VERSION}",)),
     ],
 )
@@ -208,6 +284,49 @@ def test_split_artifacts_allow_same_release_pins_with_extras_and_markers(split_a
     assert result.returncode == 0, result.stderr
 
 
+@pytest.mark.parametrize("name", ["loopx", "loopx-core"])
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+@pytest.mark.parametrize("requires_python", [(), (">=99",), (">=3.11", ">=99")])
+def test_split_python_support_cannot_change_between_builds(split_artifacts, name, operation, requires_python):
+    packages, checksums, command = split_artifacts
+    prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+    pins = SPLIT_PINS if name == "loopx" else ()
+    source = packages / f"{prefix}.tar.gz"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    _write_split_artifact(source, name, pins=pins, requires_python=(">=3.11",))
+    _write_split_artifact(wheel, name, pins=pins, requires_python=requires_python)
+    # Even a freshly recomputed hash manifest cannot qualify different interpreter requirements.
+    checksums.write_text(owner.render_manifest(tuple(packages.iterdir())), encoding="ascii")
+    before = {path: path.read_bytes() for path in [*packages.iterdir(), checksums]}
+    args = {
+        "normalize-sdist": ["--source-date-epoch", "1700000000"],
+        "write-checksums": ["--output", checksums],
+        "verify-checksums": ["--checksum-file", checksums],
+    }
+    result = command(operation, *args[operation])
+    assert result.returncode == 2, result.stderr
+    assert "Requires-Python" in result.stderr and wheel.name in result.stderr
+    assert {path: path.read_bytes() for path in before} == before
+
+
+def test_split_python_support_checks_every_platform_without_using_host_version(split_artifacts):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    source = packages / f"{prefix}.tar.gz"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    # A consistent future requirement is valid metadata even on this older verifier host.
+    for artifact in (source, wheel):
+        _write_split_artifact(artifact, "loopx-core", requires_python=(">=99",), dynamic=("Description",))
+    windows = packages / f"{prefix}-py3-none-win_amd64.whl"
+    _write_split_artifact(windows, "loopx-core", requires_python=(">=99",))
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 0, result.stderr
+    _write_split_artifact(windows, "loopx-core", requires_python=(">=3.11",))
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert "Requires-Python differs" in result.stderr and windows.name in result.stderr
+
+
 @pytest.mark.parametrize(
     ("companion", "changed"),
     [
@@ -227,6 +346,10 @@ def test_split_platform_wheels_match_static_release_pins(split_artifacts, compan
         variant = packages / f"{prefix}-py3-none-{platform}.whl"
         _write_split_artifact(variant, "loopx-core", pins=(pin.replace("-", "_"),))
 
+    if companion == "loopx-optional-helper":
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", companion)
+
     matching = command("write-checksums", "--output", checksums)
     assert matching.returncode == 0, matching.stderr
     original = checksums.read_bytes()
@@ -235,6 +358,118 @@ def test_split_platform_wheels_match_static_release_pins(split_artifacts, compan
     assert mismatch.returncode == 2, mismatch.stderr
     assert variant.name in mismatch.stderr and companion in mismatch.stderr
     assert checksums.read_bytes() == original
+
+
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+def test_split_optional_release_pin_requires_its_artifacts_before_writes(split_artifacts, operation):
+    packages, checksums, command = split_artifacts
+    pin = f'loopx_optional_helper=={SPLIT_VERSION}; extra == "runtime" and sys_platform == "win32"'
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    original = {path.name: path.read_bytes() for path in packages.iterdir()}
+    checksums.write_text("prior manifest\n")
+    arguments = {
+        "normalize-sdist": ["--source-date-epoch", "1700000000"],
+        "write-checksums": ["--output", checksums],
+        "verify-checksums": ["--checksum-file", checksums],
+    }
+    result = command(operation, *arguments[operation])
+    assert result.returncode == 2, result.stderr
+    assert "expected at least one wheel and one sdist for loopx-optional-helper" in result.stderr
+    assert {path.name: path.read_bytes() for path in packages.iterdir()} == original
+    assert checksums.read_text() == "prior manifest\n"
+
+
+@pytest.mark.parametrize("referrer", ["loopx-capability-research", "loopx-workspace"])
+def test_split_optional_pin_conflict_is_independent_of_inventory_order(split_artifacts, referrer):
+    packages, checksums, command = split_artifacts
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(
+            f'loopx-optional-helper=={SPLIT_VERSION}; extra == "runtime"',))
+    for artifact in packages.glob(referrer.replace("-", "_") + "-*"):
+        _write_split_artifact(artifact, referrer, pins=('loopx-optional-helper==1.2.2',))
+    for suffix in ("-py3-none-any.whl", ".tar.gz"):
+        _write_split_artifact(packages / f"loopx_optional_helper-{SPLIT_VERSION}{suffix}", "loopx-optional-helper")
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 2, result.stderr
+    assert f"split dependency must pin loopx-optional-helper=={SPLIT_VERSION}" in result.stderr
+    assert not checksums.exists()
+
+
+def test_split_optional_inventory_follows_transitive_pins_and_cycles(split_artifacts):
+    packages, checksums, command = split_artifacts
+    pin = f'loopx-optional-helper=={SPLIT_VERSION}; extra == "runtime"'
+    for artifact in packages.glob("loopx_core-*"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    for name, pins in (
+        ("loopx-optional-helper", (f'loopx-runtime-data=={SPLIT_VERSION}; sys_platform == "win32"',)),
+        ("loopx-runtime-data", (f"loopx-core=={SPLIT_VERSION}",)),
+    ):
+        prefix = f"{name.replace('-', '_')}-{SPLIT_VERSION}"
+        for suffix in ("-py3-none-any.whl", ".tar.gz"):
+            _write_split_artifact(packages / f"{prefix}{suffix}", name, pins=pins)
+    # Inventory includes all static release pins without evaluating runner markers
+    # or rewriting the metapackage's mandatory dependencies.
+    meta = {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")}
+    result = command("write-checksums", "--output", checksums)
+    assert result.returncode == 0, result.stderr
+    assert len(checksums.read_text().splitlines()) == 20
+    assert {p.name: p.read_bytes() for p in packages.glob(f"loopx-{SPLIT_VERSION}*")} == meta
+    assert command("verify-checksums", "--checksum-file", checksums).returncode == 0
+    # Optional members retain the ordinary wheel/sdist static-metadata checks.
+    helper = packages / f"loopx_optional_helper-{SPLIT_VERSION}-py3-none-any.whl"
+    _write_split_artifact(helper, "loopx-optional-helper", pins=())
+    rejected = command("write-checksums", "--output", checksums)
+    assert rejected.returncode == 2
+    assert "split release pins differ" in rejected.stderr
+    assert "loopx-runtime-data" in rejected.stderr
+
+
+@pytest.mark.parametrize("operation", ["normalize-sdist", "write-checksums", "verify-checksums"])
+@pytest.mark.parametrize(("source", "changed"), [
+    ('loopx-workspace=={version}; extra == "standard"', ('loopx-workspace=={version}',)),
+    ('loopx-workspace=={version}; sys_platform == "win32"',
+     ('loopx-workspace=={version}; sys_platform == "darwin"',)),
+    ('loopx-workspace[alpha]=={version}', ('loopx-workspace[beta]=={version}',)),
+    ('loopx-workspace=={version}; extra == "standard"',
+     ('loopx-workspace=={version}; extra == "standard"', 'loopx-workspace=={version}')),
+])
+def test_split_artifacts_refuse_changed_dependency_selection(split_artifacts, operation, source, changed):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    wheel = packages / f"{prefix}-py3-none-any.whl"
+    pin = source.format(version=SPLIT_VERSION)
+    for artifact in (wheel, packages / f"{prefix}.tar.gz"):
+        _write_split_artifact(artifact, "loopx-core", pins=(pin,))
+    assert command("write-checksums", "--output", checksums).returncode == 0
+    _write_split_artifact(wheel, "loopx-core", pins=tuple(p.format(version=SPLIT_VERSION) for p in changed))
+    before = {p: p.read_bytes() for p in (*packages.iterdir(), checksums)}
+    arguments = {
+        "normalize-sdist": ("--source-date-epoch", 1_700_000_000),
+        "write-checksums": ("--output", checksums),
+        "verify-checksums": ("--checksum-file", checksums),
+    }
+
+    rejected = command(operation, *arguments[operation])
+
+    assert rejected.returncode == 2, rejected.stderr
+    assert "split release pins differ" in rejected.stderr and "loopx-workspace" in rejected.stderr
+    assert {p: p.read_bytes() for p in before} == before
+
+
+def test_split_static_selection_preserves_normalized_names_and_extras(split_artifacts):
+    packages, checksums, command = split_artifacts
+    prefix = f"loopx_core-{SPLIT_VERSION}"
+    _write_split_artifact(packages / f"{prefix}.tar.gz", "loopx-core", pins=(
+        f'loopx-workspace[Second_Feature, first] (== {SPLIT_VERSION}); extra == "standard"',
+    ))
+    _write_split_artifact(packages / f"{prefix}-py3-none-any.whl", "loopx-core", pins=(
+        f'LoopX_Workspace[first,second-feature]=={SPLIT_VERSION}; extra == "standard"',
+    ))
+
+    accepted = command("write-checksums", "--output", checksums)
+
+    assert accepted.returncode == 0, accepted.stderr
 
 
 def test_split_manifest_validates_every_platform_wheel(split_artifacts):
