@@ -1423,10 +1423,6 @@ the evidence still supports that route. Keep its revision and evidence intact.
 The decision basis excludes the original writer's per-field limits on successful
 v0 Vision budgets. It retains usage and all rejected or unknown diagnostics.
 A pending receipt that included those limits may require one fresh read.
-Successful JSON `refresh-state` replies use the same budget projection for v0
-Vision. The stored record retains the full budget. Dry runs, rejected writes
-and unfamiliar versions keep their diagnostics. A display failure falls back
-to the full reply and never calls for another write.
 
 Large local bases use digest-checked private files across the Python/TypeScript
 runtime boundary, including the response; the CLI still returns the complete

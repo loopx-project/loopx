@@ -6,7 +6,6 @@ import {jsonObject, requireJsonObject, requireNonEmptyString} from "../runtime_d
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import {isUnqualifiedBlockedReplanWriteback, needsCheckpointSupplement} from "../quota/settlement_phase.ts";
-import {visionDecisionBasis} from "./goal_vision_packet_policy.ts";
 import {todoResumeDependencyId} from "../todos/resume_condition.ts";
 
 const RECEIPT_SCHEMA = "checkpoint_read_context_v1";
@@ -29,6 +28,17 @@ function dependencies(todo: JsonObject): string[] {
   const target = todoResumeDependencyId(todo.resume_when);
   if (target !== null) result.push(target);
   return [...new Set(result)].sort();
+}
+
+/** A successfully authored Vision carries its own usage. The source writer's
+ * field limits are instructions for authoring, not evidence of a route change.
+ * Keep all diagnostics on rejected or unknown budgets. */
+function visionBasis(value: unknown): unknown {
+  const vision = jsonObject(value);
+  const budget = jsonObject(vision?.vision_budget);
+  if (budget?.schema_version !== "goal_vision_budget_v0" || budget.status !== "ok") return value;
+  const {field_limits: _limits, ...usage} = budget;
+  return {...vision, vision_budget: usage};
 }
 
 function snapshot(request: JsonObject): JsonObject {
@@ -76,7 +86,7 @@ function snapshot(request: JsonObject): JsonObject {
     todo: task ?? records,
     goal,
     dependencies: [...selected.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, todo]) => todo),
-    agent_vision: visionDecisionBasis(facts.agent_vision),
+    agent_vision: visionBasis(facts.agent_vision),
     source: facts.source,
   };
   return {basis, provider_revision: facts.provider_revision ?? null,

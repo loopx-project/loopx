@@ -53,17 +53,6 @@ function isRecord(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-/** A successfully authored Vision carries its own usage. The source writer's
- * field limits are instructions for authoring, not evidence of a route change.
- * Keep all diagnostics on rejected or unknown budgets. */
-export function visionDecisionBasis(value: unknown): unknown {
-  if (!isRecord(value) || !isRecord(value.vision_budget)) return value;
-  const budget = value.vision_budget;
-  if (budget.schema_version !== "goal_vision_budget_v0" || budget.status !== "ok") return value;
-  const {field_limits: _limits, ...usage} = budget;
-  return {...value, vision_budget: usage};
-}
-
 function pyTruthy(value: unknown): boolean {
   if (value === null || value === undefined) return false;
   if (typeof value === "boolean") return value;

@@ -465,19 +465,14 @@ def _reference_context(
 
 
 def compact_refresh_state_cli_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """Project successful Vision and Explore receipts without altering committed records."""
-    if payload.get("ok") is not True:
-        return payload
-    source = {}
-    if isinstance(payload.get("explore_result"), dict) and isinstance(payload.get("explore_result_delivery"), dict):
-        source.update(explore_result=payload["explore_result"], explore_result_delivery=payload["explore_result_delivery"])
-    if payload.get("dry_run") is not True and isinstance(payload.get("agent_vision"), dict):
-        source["agent_vision"] = payload["agent_vision"]
-    if not source:
+    """Share only repeated successful Explore input; full output is the fallback."""
+    if (payload.get("ok") is not True or not isinstance(payload.get("explore_result"), dict)
+            or not isinstance(payload.get("explore_result_delivery"), dict)):
         return payload
     from ..effect_runtime import source_number_tokens
     from .turn_envelope import _turn_envelope_result
 
+    source = {key: payload[key] for key in ("explore_result", "explore_result_delivery")}
     try:
         result = _turn_envelope_result("reference_context", payload=source,
             refresh_result=True, source_number_tokens=source_number_tokens(source))
