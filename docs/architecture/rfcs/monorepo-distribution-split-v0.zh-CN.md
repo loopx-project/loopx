@@ -675,6 +675,35 @@ Turn key 恢复。Todo 回读为 done，宿主调用和额度结算各一次，�
 第二个进程用新的 Turn key 恢复同一非空 Session ID，并复述第二次请求未提供的随机标记。
 该测试覆盖已完成 Turn 之间的宿主重启，未覆盖原生执行中断、完整受管 Todo 结算或全部 R1。
 
+Split Release Candidate 工作流从已校验 wheelhouse 安装干净的 `loopx-core` 环境，
+使用合成 generic-cli 宿主与独立校验器运行现有首次受检任务与进程丢失恢复测试。
+首次任务检查 Todo 回读、一次宿主调用与一次结算、按原 Turn 重放不重复副作用，
+以及拒绝无关续接。同一步骤还运行独立校验与单次重放旅程，覆盖 checkpoint vision
+结果与 journal 检查，并运行已安装 Core 的上下文连续性套件：经由 Core 入口的
+组合结算、迟到依赖后继恢复、operation inbox 读取与部分投递修订压缩。恢复用例在
+确认的宿主结果落盘后且校验进行中强杀所属 CLI；
+缺少校验器时在写入前拒绝并保留 journal，携带校验器的原 Turn 恢复无需再次调用
+宿主即可结算一次，重放不重复副作用；租约变化则拒绝结算。
+
+同一干净 Core 环境还验证最小内核的关闭态边界：无 Node 或运行中的 Effect runtime 时，
+help 与空状态查询成功，`connect` 在写入 registry 前报告 `node_unavailable`，
+`capability list` 将缺失的 capability 包报告为不可用而 Core 命令保持可用；
+深度 Doctor 同时验证 Core 发行归属，并拒绝复制出的可执行文件或缺失的运行时文件。
+
+同一步骤还使用该 wheelhouse 运行已安装 Standard 发行测试，验证
+`loopx-core[standard]` 只添加三个同版 capability wheel、移除伴生包后仍保留待处理任务
+并可按原 Turn 重放、Doctor 指纹与命令随安装变化，以及拒绝被篡改文件或无效伴生元数据。
+
+工作流还运行已安装的 Workspace 发行套件：Doctor 与 bundle 归属、peer 上下文、
+attached-session broker，以及 File 与 SQLite 回读/重放旅程——Core 接受任务后，
+`loopx-workspace` 读取原任务；移除 Workspace 后 Core 仍可按原 Turn 重放且不重复副作用。
+
+metapackage 安装步骤还验证兼容 CLI：`loopx canary release-qualification` 可用，
+并在不触发发布变更的前提下拒绝不可读的 manifest；已安装的 `loopx` 入口仍提供
+`--help` 与 `--version`。这些验证证明拆分候选上的确定性 Core 首次任务/恢复、
+最小关闭态、Standard 与 Workspace 安装旅程；原生执行中断、真实模型 Session、
+完整 R1、完整 R2 与公开发布仍保持开放。
+
 ## 10. 运维契约
 
 - `loopx doctor` 报告已安装的发行物集合与版本，并标记混合发布列车。
