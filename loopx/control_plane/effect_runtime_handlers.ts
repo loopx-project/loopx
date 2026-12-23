@@ -322,6 +322,7 @@ export function createEffectRuntimeHandlers(
     ["benchmark.trajectory.prepare", lazyHandler(() => import("./capabilities/trajectory_assessment.ts"), ({prepareTrajectoryAssessment}) => prepareTrajectoryAssessment)],
     ["benchmark.trajectory.qualify", lazyHandler(() => import("./capabilities/trajectory_assessment.ts"), ({qualifyTrajectoryAssessment}) => qualifyTrajectoryAssessment)],
     ["benchmark.trajectory.continuation", lazyHandler(() => import("./capabilities/trajectory_assessment_continuation.ts"), ({compareTrajectoryAssessments}) => compareTrajectoryAssessments)],
+    ["runtime.trajectory_hygiene.project", lazyHandler(() => import("./runtime/trajectory_hygiene_policy.ts"), ({evaluateTrajectoryHygienePolicy}) => evaluateTrajectoryHygienePolicy)],
     ["benchmark.terminal-followthrough.prepare", lazyHandler(() => import("./capabilities/benchmark_terminal_followthrough.ts"), ({prepareBenchmarkTerminalFollowthrough}) => prepareBenchmarkTerminalFollowthrough)],
     ["benchmark.cli_source_activation", lazyHandler(() => import("./capabilities/benchmark_cli_source_activation.ts"), ({qualifyCliSourceActivation}) => qualifyCliSourceActivation)],
     ["benchmark.frontier_qualification", lazyHandler(() => import("./capabilities/benchmark_frontier_qualification.ts"), ({evaluateBenchmarkFrontierQualification}) => evaluateBenchmarkFrontierQualification)],
@@ -441,6 +442,13 @@ export function createEffectRuntimeHandlers(
     [
       "quota.slot_preview.evaluate",
       lazyHandler(() => import("./quota/slot_preview_policy.ts"), ({evaluateSlotPreviewPolicy}) => evaluateSlotPreviewPolicy),
+    ],
+    [
+      "quota.blocked_transition_notice.evaluate",
+      lazyHandler(
+        () => import("./quota/blocked_transition_notice_policy.ts"),
+        ({evaluateBlockedTransitionNoticePolicy}) => evaluateBlockedTransitionNoticePolicy,
+      ),
     ],
     ["quota.spend.commit", lazyHandler(() => import("./quota/spend_commit.ts"), ({evaluateQuotaSpendCommit}) => evaluateQuotaSpendCommit)],
     ["quota.void.commit", lazyHandler(() => import("./quota/void_commit.ts"), ({evaluateQuotaVoidCommit}) => evaluateQuotaVoidCommit)],
@@ -784,6 +792,7 @@ export function createEffectRuntimeHandlers(
     ["runtime.background.project", lazyHandler(() => import("./runtime/background_services.ts"), ({projectBackgroundServices}) => projectBackgroundServices)],
     ["runtime.execution_identity.codex", lazyHandler(() => import("./runtime/execution_identity.ts"), ({readCodexExecutionIdentity}) => readCodexExecutionIdentity)],
     ["runtime.execution_identity.match", lazyHandler(() => import("./runtime/execution_identity.ts"), ({matchExecutionDeclaration}) => matchExecutionDeclaration)],
+    ["runtime.run_compaction.project", lazyHandler(() => import("./runtime/run_compaction_policy.ts"), ({evaluateRunCompactionPolicy}) => evaluateRunCompactionPolicy)],
     ["runtime.codex_heartbeat_interrupt.observe", lazyHandler(() => import("./runtime/codex_turn_interrupt.ts"), ({readCodexHeartbeatInterruptObservation}) => readCodexHeartbeatInterruptObservation)],
     [
       "collaboration.goal_instance.decide",
@@ -932,6 +941,7 @@ export function createEffectRuntimeHandlers(
     ["work_item.yardstick.presentation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickPresentations}) => projectWorkYardstickPresentations)],
     ["work_item.yardstick.sources", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickSourceRequests}) => projectWorkYardstickSourceRequests)],
     ["work_item.yardstick.continuation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({validateWorkYardstickContinuation}) => validateWorkYardstickContinuation)],
+    ["work_item.lifecycle.evaluate", lazyHandler(() => import("./work_items/lifecycle_policy.ts"), ({evaluateWorkItemLifecyclePolicy}) => evaluateWorkItemLifecyclePolicy)],
     ["explore.finding.admit", lazyHandler(() => import("./capabilities/explore_work_finding.ts"), ({admitExploreWorkFinding}) => admitExploreWorkFinding)],
     ["explore.finding.receipt", lazyHandler(() => import("./work_items/yardstick_decision.ts"), ({projectExploreFindingReceipt}) => projectExploreFindingReceipt)],
     ["explore.configuration.resolve", lazyHandler(() => import("./capabilities/explore_configuration.ts"), ({resolveExploreConfiguration}) => resolveExploreConfiguration)],

@@ -213,11 +213,24 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     assert not resumed
     sid = session["session_id"]
     original_thread = session["upstream_thread_id"]
+    assert runtime.adapters[sid].idle_timeout_sec is runtime.adapters[sid].hard_timeout_sec is None
+    runtime.idle_timeout_sec, runtime.hard_timeout_sec = 17.0, 31.0
     history = store.messages(sid)
     runtime.adapters.pop(sid).close_session()
 
     def restore():
         return runtime._ensure_adapter(store.load_session(sid), work_dir=workspace, objective="Resume")
+
+    def unavailable(params):
+        raise OarHostError("oar_model_confirmation_failed", "No selection", failure_kind="contract_rejected")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "open_session", unavailable)
+        with pytest.raises(CodexChatAgentError, match="model or reasoning effort") as failure:
+            restore()
+        assert failure.value.error_code == "resume_failed"
+        assert store.load_session(sid)["upstream_thread_id"] == original_thread
+        assert not client.prompts and not client.live_sessions
 
     for mismatch in mismatches:
         observed = {**selection, **mismatch}
@@ -235,6 +248,7 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     observed = dict(selection)
     for mismatch in mismatches:
         current = restore()
+        assert (current.idle_timeout_sec, current.hard_timeout_sec) == (17.0, 31.0)
         assert restore() is current
         key, = client.live_sessions
         client.selections[key].update(mismatch)
@@ -1900,3 +1914,26 @@ def test_oar_adapter_emits_structured_work_steps_and_supports_live_image_steerin
     assert cmd_steps[-1]["kind"] == "command"
     assert cmd_steps[-1]["title"] == "git status --short"
     assert cmd_steps[-1]["exit_code"] == 0
+
+
+def test_slow_startup_records_only_timing_on_success_and_failure(monkeypatch, caplog):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import startup_timing
+
+    wall = iter([0, 4_999_999_999, 0, 5_000_000_000, 0, 9_000_000_000])
+    cpu = iter([0, 0, 9_000_000, 0, 4_000_000])
+    monkeypatch.setattr(startup_timing, "time", SimpleNamespace(
+        monotonic_ns=wall.__next__, thread_time_ns=cpu.__next__, time_ns=lambda: 10_000_000_000,
+    ))
+    with startup_timing.slow_startup("quota_guard"):
+        pass
+    assert not caplog.messages
+    with startup_timing.slow_startup("replan_history"):
+        pass
+    with pytest.raises(ValueError, match="private"):
+        with startup_timing.slow_startup("adapter_prepare"):
+            raise ValueError("private")
+    assert caplog.messages == [
+        "Slow Chat startup stage=replan_history end_ms=10000 elapsed_ms=5000 thread_cpu_ms=9 returned=True",
+        "Slow Chat startup stage=adapter_prepare end_ms=10000 elapsed_ms=9000 thread_cpu_ms=4 returned=False",
+    ]
