@@ -6,7 +6,9 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,6 +18,10 @@ from .transaction import STOP_RESULT_KINDS, LoopXTurnResultKind
 
 HOST_ARG_MAX_COUNT = 32
 HOST_ARG_MAX_CHARS = 1_024
+_KILLPG_GRACE_SECONDS = 0.5
+_KILLPG_POLL_INTERVAL_SECONDS = 0.02
+_KILLPG_REAP_SECONDS = 1.0
+_PROC_ROOT = Path("/proc")
 
 TaskValidator = Callable[
     [Mapping[str, Any], Mapping[str, Any]],
@@ -158,6 +164,131 @@ def _resolve_role_validator_executable(executable: str, project: Path, role_work
     return path
 
 
+def _terminate_validator_process_group(proc: subprocess.Popen[str], sig: int) -> None:
+    if os.name != "nt" and hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    try:
+        if sig == getattr(signal, "SIGKILL", sig):
+            proc.kill()
+        else:
+            proc.terminate()
+    except OSError:
+        pass
+
+
+def _process_group_has_live_members(pgid: int) -> bool | None:
+    if os.name == "nt" or not _PROC_ROOT.is_dir():
+        return None
+    try:
+        entries = list(_PROC_ROOT.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        rparen = raw.rfind(")")
+        if rparen < 0:
+            continue
+        fields = raw[rparen + 2 :].split()
+        if len(fields) < 3:
+            continue
+        state = fields[0]
+        if state in {"Z", "X"}:
+            continue
+        try:
+            member_pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if member_pgrp == pgid:
+            return True
+    return False
+
+
+def _wait_for_process_group_exit(pgid: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while True:
+        live = _process_group_has_live_members(pgid)
+        if live is False:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_KILLPG_POLL_INTERVAL_SECONDS, remaining))
+
+
+def _cleanup_timed_out_validator_process_group(proc: subprocess.Popen[str]) -> None:
+    sigkill = getattr(signal, "SIGKILL", signal.SIGTERM)
+    if os.name != "nt" and hasattr(os, "killpg"):
+        # Keep the process-group leader unreaped until group termination finishes so
+        # its PID/PGID cannot be recycled before any escalated SIGKILL is sent.
+        _terminate_validator_process_group(proc, signal.SIGTERM)
+        if not _wait_for_process_group_exit(proc.pid, _KILLPG_GRACE_SECONDS):
+            _terminate_validator_process_group(proc, sigkill)
+            if _process_group_has_live_members(proc.pid) is None:
+                time.sleep(0.05)
+            else:
+                _wait_for_process_group_exit(proc.pid, _KILLPG_REAP_SECONDS)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        return
+    _terminate_validator_process_group(proc, signal.SIGTERM)
+    try:
+        proc.communicate(timeout=_KILLPG_GRACE_SECONDS)
+    except subprocess.TimeoutExpired:
+        _terminate_validator_process_group(proc, sigkill)
+        try:
+            proc.communicate(timeout=_KILLPG_REAP_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def _run_validator_process(
+    command: Sequence[str],
+    *,
+    cwd: Path,
+    stdin_text: str,
+    timeout_seconds: float,
+    creationflags: int,
+) -> tuple[int, str]:
+    proc = subprocess.Popen(
+        list(command),
+        cwd=cwd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        start_new_session=(os.name != "nt"),
+        creationflags=creationflags,
+    )
+    try:
+        stdout, _ = proc.communicate(input=stdin_text, timeout=timeout_seconds)
+        return int(proc.returncode or 0), stdout or ""
+    except subprocess.TimeoutExpired:
+        _cleanup_timed_out_validator_process_group(proc)
+        raise
+    finally:
+        if proc.poll() is None:
+            _terminate_validator_process_group(proc, getattr(signal, "SIGKILL", signal.SIGTERM))
+            try:
+                proc.wait(timeout=1.0)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 def build_loopx_turn_command_validator(
     argv: Sequence[str],
     *,
@@ -194,15 +325,11 @@ def build_loopx_turn_command_validator(
                 normalized[0], project, role_workspace,
             ) != Path(command[0]):
                 raise ValueError("Codex role validator executable changed after admission")
-            completed = subprocess.run(
+            returncode, stdout_raw = _run_validator_process(
                 command,
                 cwd=project,
-                input=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
-                text=True, encoding="utf-8", errors="replace",
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                timeout=max(1.0, timeout_seconds),
-                check=False,
+                stdin_text=json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                timeout_seconds=max(1.0, timeout_seconds),
                 creationflags=no_console_creationflags(),
             )
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -212,13 +339,13 @@ def build_loopx_turn_command_validator(
                 "summary": "independent task validation command could not complete",
                 "recovery_kind": LoopXTurnResultKind.REPAIR_REQUIRED.value,
             }
-        if completed.returncode != 0:
+        if returncode != 0:
             return {
                 "status": "failed",
                 "validator_kind": "command",
                 "summary": "independent task validation command returned non-zero",
                 "recovery_kind": failure_recovery_kind,
-                "exit_code": completed.returncode,
+                "exit_code": returncode,
             }
         receipt: dict[str, Any] = {
             "status": "passed",
@@ -226,7 +353,7 @@ def build_loopx_turn_command_validator(
             "summary": "independent task validation command passed",
             "exit_code": 0,
         }
-        stdout = completed.stdout.strip()
+        stdout = stdout_raw.strip()
         if stdout and len(stdout.encode("utf-8")) <= 4_096:
             try:
                 reflection_validation = json.loads(stdout)

@@ -1252,3 +1252,34 @@ test("same-address dispatch blocks archival only within the admitted Goal instan
     }
   }
 });
+
+test("progress follows only its Todo, without hiding dispatch or permitting archival on journal loss", async () => {
+  const prior = "original-progress";
+  const todo = "todo_original";
+  const binding = {...closeoutRequired(prior, todo), closeout_required: false};
+  const dispatch = {...binding, host_dispatch_turn_key: "sha256:" + "a".repeat(64)};
+  const scoped = receipt(prior, {...dispatch, progress_writeback_only: true});
+  const full = receipt(prior, dispatch, {event_id: "full-dispatch"});
+  for (const events of [[scoped], [full, scoped], [scoped, full]]) {
+    const runtime = await runtimeWith(events);
+    try {
+      const read = (id?: string) => preflightPriorHostTurnCloseout({
+        schema_version: PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
+        runtime_root: runtime.root, goal_id: GOAL, agent_id: AGENT,
+        exclude_turn_instance_id: "next", progress_todo_id: id,
+      });
+      for (const id of [undefined, "todo_sibling", todo]) {
+        const result = await read(id);
+        if (events.length === 1 && id !== todo) {
+          assert.equal(result.reason, "no_prior_turn_requires_closeout");
+        } else {
+          assert.equal(candidateFrom(result).prior_turn_instance_id, prior);
+          assert.equal(candidateFrom(result).resume_turn_instance_id, undefined);
+          assert.equal((result.archival_eligibility as JsonObject).side_effect_free, false);
+        }
+      }
+    } finally {
+      await runtime.close();
+    }
+  }
+});

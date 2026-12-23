@@ -1,7 +1,11 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+import json
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from enum import Enum
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Optional, cast
 
@@ -24,6 +28,37 @@ def _wire_value(value: Any) -> Any:
     if isinstance(value, (list, tuple, set, frozenset)):
         return [_wire_value(item) for item in value]
     return value
+
+
+_history_lookup: ContextVar[Callable[[str, str], Any] | None] = ContextVar(
+    "lifecycle_history_lookup", default=None
+)
+
+
+@contextmanager
+def lifecycle_history_scope() -> Iterator[None]:
+    """Share identical pure policy reads only while formatting one history."""
+    @lru_cache(maxsize=128)
+    def lookup(operation: str, key: str) -> Any:
+        return _call_policy(operation, json.loads(key))
+
+    token = _history_lookup.set(lookup)
+    try:
+        yield
+    finally:
+        _history_lookup.reset(token)
+        lookup.cache_clear()
+
+
+def _history_policy(operation: str, payload: dict[str, Any]) -> Any:
+    lookup = _history_lookup.get()
+    if lookup is None:
+        return _call_policy(operation, payload)
+    key = json.dumps(payload, separators=(",", ":"))
+    if len(key) > 4096:
+        return _call_policy(operation, payload)
+    result = lookup(operation, key)
+    return list(result) if isinstance(result, list) else result
 
 
 def _call_policy(operation: str, payload: dict[str, Any]) -> Any:
@@ -71,7 +106,7 @@ def primary_lifecycle_phase(
         return fallback
     return cast(
         str,
-        _call_policy(
+        _history_policy(
             "primary_phase",
             {
                 "flags": list(flags),
@@ -80,6 +115,30 @@ def primary_lifecycle_phase(
             },
         ),
     )
+
+
+def _run_inputs(
+    run: dict[str, Any] | None,
+    compact_human_reward: CompactProjection,
+    compact_operator_gate: CompactProjection,
+    compact_controller_readiness: CompactProjection,
+    *,
+    run_key: str = "run",
+) -> dict[str, Any]:
+    if run is None:
+        return {}
+    # The TS policy inspects project_map's record shape, never its contents.
+    return {
+        run_key: {
+            "classification": _wire_value(run.get("classification")),
+            "project_map": {} if isinstance(run.get("project_map"), Mapping) else None,
+        },
+        "human_reward": _wire_value(compact_human_reward(run.get("human_reward"))),
+        "operator_gate": _wire_value(compact_operator_gate(run.get("operator_gate"))),
+        "controller_readiness": _wire_value(
+            compact_controller_readiness(run.get("controller_readiness"))
+        ),
+    }
 
 
 def run_lifecycle_flags(
@@ -94,15 +153,12 @@ def run_lifecycle_flags(
         return []
     return cast(
         list[str],
-        _call_policy(
+        _history_policy(
             "run_flags",
             {
-                "run": _wire_value(run),
                 "lifecycle_priority": list(lifecycle_priority),
-                "human_reward": _wire_value(compact_human_reward(run.get("human_reward"))),
-                "operator_gate": _wire_value(compact_operator_gate(run.get("operator_gate"))),
-                "controller_readiness": _wire_value(
-                    compact_controller_readiness(run.get("controller_readiness"))
+                **_run_inputs(
+                    run, compact_human_reward, compact_operator_gate, compact_controller_readiness,
                 ),
             },
         ),
@@ -124,12 +180,9 @@ def run_lifecycle_phase(
         _call_policy(
             "run_phase",
             {
-                "run": _wire_value(run),
                 "lifecycle_priority": list(lifecycle_priority),
-                "human_reward": _wire_value(compact_human_reward(run.get("human_reward"))),
-                "operator_gate": _wire_value(compact_operator_gate(run.get("operator_gate"))),
-                "controller_readiness": _wire_value(
-                    compact_controller_readiness(run.get("controller_readiness"))
+                **_run_inputs(
+                    run, compact_human_reward, compact_operator_gate, compact_controller_readiness,
                 ),
             },
         ),
@@ -146,34 +199,21 @@ def goal_lifecycle_fields(
     compact_operator_gate: CompactProjection,
     compact_controller_readiness: CompactProjection,
 ) -> dict[str, Any]:
-    run_payload = _wire_value(current_run) if isinstance(current_run, dict) and current_run else None
-    human_reward = (
-        _wire_value(compact_human_reward(current_run.get("human_reward")))
-        if isinstance(current_run, dict) and current_run
-        else None
-    )
-    operator_gate = (
-        _wire_value(compact_operator_gate(current_run.get("operator_gate")))
-        if isinstance(current_run, dict) and current_run
-        else None
-    )
-    controller_readiness = (
-        _wire_value(compact_controller_readiness(current_run.get("controller_readiness")))
-        if isinstance(current_run, dict) and current_run
-        else None
-    )
     return cast(
         dict[str, Any],
         _call_policy(
             "goal_fields",
             {
-                "goal": _wire_value(goal),
-                "current_run": run_payload,
+                "goal": _wire_value({key: goal.get(key) for key in ("adapter_status", "status")}),
                 "lifecycle_priority": list(lifecycle_priority),
                 "connected_adapter_statuses": sorted(connected_adapter_statuses),
-                "human_reward": human_reward,
-                "operator_gate": operator_gate,
-                "controller_readiness": controller_readiness,
+                **_run_inputs(
+                    current_run if isinstance(current_run, dict) and current_run else None,
+                    compact_human_reward,
+                    compact_operator_gate,
+                    compact_controller_readiness,
+                    run_key="current_run",
+                ),
             },
         ),
     )
