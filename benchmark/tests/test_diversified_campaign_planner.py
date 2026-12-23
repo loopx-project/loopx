@@ -231,3 +231,59 @@ def test_abba_schedule_propagates_catalog_score_polarity_for_vliw_and_higher_is_
     md = render_campaign_plan_markdown(plan)
     assert "`lower_is_better`" in md
     assert "`higher_is_better`" in md
+
+
+def test_monotony_concentration_gate_rejects_formal_plan_and_clears_diagnostic_flags() -> None:
+    catalog = load_golden_cases_catalog()
+    monotonous_axes = (
+        "systems_optimization",
+        "discrete_planning",
+        "constraint_planning",
+        "algorithmic_systems",
+    )
+
+    # 4 cases across 3 benchmarks with 2 historical monotony cases (share=0.5) MUST fail formal planning.
+    with pytest.raises(ValueError, match="diversity_gate_failed"):
+        plan_diversified_campaign(
+            catalog,
+            budget_tier="long_horizon",
+            max_cases=4,
+            domain_axes=monotonous_axes,
+            formal_abba=True,
+        )
+
+    # Diagnostic mode permits inspection while explicitly marking non-formal & diversity_gate_passed=False.
+    diag = plan_diversified_campaign(
+        catalog,
+        budget_tier="long_horizon",
+        max_cases=4,
+        domain_axes=monotonous_axes,
+        formal_abba=False,
+    )
+    assert diag["diversity_audit"]["distinct_benchmark_count"] >= 3
+    assert diag["diversity_audit"]["monotony_avoided"] is False
+    assert diag["diversity_audit"]["diversity_gate_passed"] is False
+    assert diag["formal_abba"] is False
+    assert all(b["formal_eligible_policy"] == "diagnostic_only" for b in diag["abba_schedule"])
+
+    # Replacing the second domain axis with compiler_scheduling passes both benchmark & monotony gates.
+    balanced = plan_diversified_campaign(
+        catalog,
+        budget_tier="long_horizon",
+        max_cases=4,
+        domain_axes=(
+            "systems_optimization",
+            "compiler_scheduling",
+            "constraint_planning",
+            "algorithmic_systems",
+        ),
+        formal_abba=True,
+    )
+    assert balanced["diversity_audit"]["diversity_gate_passed"] is True
+    assert balanced["diversity_audit"]["monotony_avoided"] is True
+    assert balanced["formal_abba"] is True
+    assert len(balanced["abba_schedule"]) == 16
+    assert all(
+        b["formal_eligible_policy"] == "formal_8h_pure_active_per_slot"
+        for b in balanced["abba_schedule"]
+    )

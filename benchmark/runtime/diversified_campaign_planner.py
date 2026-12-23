@@ -160,6 +160,16 @@ def plan_diversified_campaign(
     ]
     monotony_share = round(len(monotony_hits) / float(len(selected_cases)), 4) if selected_cases else 0.0
     monotony_avoided = (len(selected_cases) < 4) or (monotony_share < 0.5)
+    diversity_gate_passed = (distinct_benchmark_count >= min_benchmarks) and monotony_avoided
+
+    if formal_abba and budget_tier != "smoke" and not monotony_avoided:
+        raise ValueError(
+            f"diversity_gate_failed: historical monotony share {monotony_share:.2f} "
+            f"({', '.join(sorted(monotony_hits))}) is >= 0.50; formal ABBA requires monotony_avoided=true "
+            f"(pass formal_abba=False / --diagnostic for a non-formal diagnostic plan)"
+        )
+
+    effective_formal_abba = bool(formal_abba and budget_tier != "smoke" and diversity_gate_passed)
 
     regression_sentinel_included = bool(
         (selection.get("coverage_summary") or {}).get("regression_sentinel_included", False)
@@ -210,7 +220,7 @@ def plan_diversified_campaign(
                         "control_plane_overhead_ceiling": CONTROL_PLANE_OVERHEAD_CEILING,
                         "formal_eligible_policy": (
                             "formal_8h_pure_active_per_slot"
-                            if formal_abba and budget_tier == "long_horizon"
+                            if effective_formal_abba and budget_tier == "long_horizon"
                             else "diagnostic_only"
                         ),
                     }
@@ -225,7 +235,7 @@ def plan_diversified_campaign(
         "catalog_id": str(catalog.get("catalog_id") or "unknown"),
         "catalog_version": int(catalog.get("version") or 0),
         "budget_tier": budget_tier,
-        "formal_abba": bool(formal_abba and budget_tier != "smoke"),
+        "formal_abba": effective_formal_abba,
         "selection_receipt": selection,
         "diversity_audit": {
             "selected_case_count": len(selected_cases),
@@ -238,7 +248,7 @@ def plan_diversified_campaign(
             "historical_monotony_share": monotony_share,
             "monotony_avoided": monotony_avoided,
             "regression_sentinel_included": regression_sentinel_included,
-            "diversity_gate_passed": (distinct_benchmark_count >= min_benchmarks) and monotony_avoided,
+            "diversity_gate_passed": diversity_gate_passed,
         },
         "abba_schedule": abba_schedule,
         "capacity_summary": {
