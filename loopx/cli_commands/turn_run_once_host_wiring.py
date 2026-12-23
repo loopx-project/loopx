@@ -812,7 +812,9 @@ def build_turn_settlement_callbacks(
             }
         )
 
-    def bind_heartbeat_settlement_receipt(*, host_dispatch_turn_key: str | None = None) -> None:
+    def bind_heartbeat_settlement_receipt(
+        *, host_dispatch_turn_key: str | None = None, progress_writeback_only: bool = False,
+    ) -> None:
         replan_packet = execution_context["replan_action_packet"]
         capability_guard = (
             replan_packet.get("capability_guard")
@@ -836,6 +838,7 @@ def build_turn_settlement_callbacks(
             decision_at_admission=decision,
             agent_lane_at_admission=decision.get("agent_lane_next_action") if decision is not None else None,
             host_dispatch_turn_key=host_dispatch_turn_key,
+            progress_writeback_only=progress_writeback_only,
         )
 
     return spend, scheduler, bind_heartbeat_settlement_receipt
