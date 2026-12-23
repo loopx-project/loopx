@@ -208,3 +208,26 @@ def test_smoke_tier_and_cli_json_markdown_outputs(tmp_path: Path, capsys: pytest
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["capacity_summary"]["total_abba_blocks"] == 12
     assert "## Single-Factor ABBA Blocks" in render_campaign_plan_markdown(parsed)
+
+
+def test_abba_schedule_propagates_catalog_score_polarity_for_vliw_and_higher_is_better_cases() -> None:
+    catalog = load_golden_cases_catalog()
+    plan = plan_diversified_campaign(
+        catalog,
+        budget_tier="long_horizon",
+        max_cases=3,
+        benchmark_ids=["edgebench"],
+        require_min_distinct_benchmarks=1,
+        factors=("auto_fold_high_watermark",),
+    )
+    by_case = {block["case_key"]: block for block in plan["abba_schedule"]}
+    assert "edgebench:vliw_kernel_optimization" in by_case
+    vliw_block = by_case["edgebench:vliw_kernel_optimization"]
+    assert vliw_block["primary_metric_name"] == "best_score"
+    assert vliw_block["score_polarity"] == "lower_is_better"
+    for key, block in by_case.items():
+        if key != "edgebench:vliw_kernel_optimization":
+            assert block["score_polarity"] == "higher_is_better"
+    md = render_campaign_plan_markdown(plan)
+    assert "`lower_is_better`" in md
+    assert "`higher_is_better`" in md

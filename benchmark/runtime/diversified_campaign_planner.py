@@ -165,21 +165,41 @@ def plan_diversified_campaign(
         (selection.get("coverage_summary") or {}).get("regression_sentinel_included", False)
     )
 
+    catalog_metrics: dict[str, Mapping[str, Any]] = {}
+    for raw_case in catalog.get("cases") or []:
+        if isinstance(raw_case, Mapping):
+            b_id = raw_case.get("benchmark_id")
+            c_id = raw_case.get("case_id")
+            pm = raw_case.get("primary_metric")
+            if isinstance(b_id, str) and isinstance(c_id, str) and isinstance(pm, Mapping):
+                catalog_metrics[f"{b_id}:{c_id}"] = pm
+
     abba_schedule: list[dict[str, Any]] = []
     if budget_tier != "smoke":
         block_active_seconds = min_active * len(ABBA_SLOT_SEQUENCE)
         block_index = 0
         for case in selected_cases:
+            case_key = str(case["case_key"])
+            pm = catalog_metrics.get(case_key) or {}
+            pm_name = str(pm["name"]) if isinstance(pm.get("name"), str) else None
+            hib = pm.get("higher_is_better")
+            score_polarity = (
+                "higher_is_better"
+                if hib is True
+                else ("lower_is_better" if hib is False else None)
+            )
             for factor_id in factor_tuple:
                 block_index += 1
                 abba_schedule.append(
                     {
                         "block_index": block_index,
-                        "case_key": str(case["case_key"]),
+                        "case_key": case_key,
                         "benchmark_id": str(case["benchmark_id"]),
                         "case_id": str(case["case_id"]),
                         "domain_axis": str(case["domain_axis"]),
                         "selection_role": str(case["selection_role"]),
+                        "primary_metric_name": pm_name,
+                        "score_polarity": score_polarity,
                         "factor_id": factor_id,
                         "slot_sequence": list(ABBA_SLOT_SEQUENCE),
                         "slots_per_block": len(ABBA_SLOT_SEQUENCE),
@@ -278,13 +298,13 @@ def render_campaign_plan_markdown(plan: Mapping[str, Any]) -> str:
                 "",
                 "## Single-Factor ABBA Blocks",
                 "",
-                "| Block | Case | Factor | Min Active / Block | Policy |",
-                "| ---: | --- | --- | ---: | --- |",
+                "| Block | Case | Polarity | Factor | Min Active / Block | Policy |",
+                "| ---: | --- | --- | --- | ---: | --- |",
             ]
         )
         for block in plan["abba_schedule"]:
             lines.append(
-                f"| {block['block_index']} | `{block['case_key']}` | `{block['factor_id']}` | `{block['min_active_compute_hours_per_block']}h` | `{block['formal_eligible_policy']}` |"
+                f"| {block['block_index']} | `{block['case_key']}` | `{block.get('score_polarity') or 'unknown'}` | `{block['factor_id']}` | `{block['min_active_compute_hours_per_block']}h` | `{block['formal_eligible_policy']}` |"
             )
     return "\n".join(lines)
 
