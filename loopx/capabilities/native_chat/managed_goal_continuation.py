@@ -10,6 +10,10 @@ from typing import TYPE_CHECKING, Any
 
 from ...extensions.managed_delivery import authorized_continuation_reply_routes
 from ...cli_commands.lark_inbox import build_lark_operator_inbox_urgency_projector
+from ...control_plane.agents.agent_scope_frontier import (
+    AgentScopeFrontierAction,
+    ready_deferred_successor_reopen_candidate,
+)
 from ...control_plane.quota.effective_action import EffectiveAction
 from ...control_plane.todos.todo_semantics import advancement_snapshot_digest
 from ...control_plane.turn_driver.loop_controller import (
@@ -39,7 +43,12 @@ from .managed_retry import (
     needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
 )
 from .startup_timing import slow_startup
-from .steward_commands import native_agent_todos, native_command, native_goal_source
+from .steward_commands import (
+    NativeStewardCommandError,
+    native_agent_todos,
+    native_command,
+    native_goal_source,
+)
 from .steward_monitor_turns import (
     ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
@@ -311,6 +320,65 @@ def _replan_obligation(guard: Mapping[str, Any]) -> str | None:
     packet = guard.get("replan_action_packet")
     key = packet.get("obligation_id") if isinstance(packet, Mapping) else None
     return key if isinstance(key, str) and key else None
+
+
+def _known_continuation_action(action: object) -> str | None:
+    if isinstance(action, str) and (
+        action in EffectiveAction._value2member_map_
+        or action in AgentScopeFrontierAction._value2member_map_
+    ):
+        return action
+    return None
+
+
+def _reopen_ready_deferred_successor(
+    service: ManagedSessionTurn,
+    actor: dict[str, Any],
+    guard: Mapping[str, Any],
+    drift_facts: Mapping[str, Any],
+) -> str:
+    candidate = ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"])
+    if candidate is None:
+        record_check(
+            service.controller,
+            actor["session_id"],
+            "blocked",
+            action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
+            **drift_facts,
+        )
+        return "blocked"
+    try:
+        reopened = native_command(
+            service.controller,
+            [
+                "todo", "update",
+                "--goal-id", actor["goal_id"],
+                "--todo-id", candidate["todo_id"],
+                "--agent-id", actor["agent_id"],
+                "--status", "open",
+                "--clear-resume-when",
+                "--reason", candidate["reason"],
+                "--update-expected-provider-revision", candidate["expected_provider_revision"],
+            ],
+        )
+    except NativeStewardCommandError as exc:
+        payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+        code = str(payload.get("code") or payload.get("error_code") or "").strip()
+        if code in {"provider_revision_mismatch", "authority_source_changed"}:
+            return "stale"
+        reopened = None
+    except (OSError, ValueError, RuntimeError):
+        reopened = None
+    if not isinstance(reopened, Mapping) or reopened.get("ok") is not True:
+        record_check(
+            service.controller,
+            actor["session_id"],
+            "blocked",
+            action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
+            **drift_facts,
+        )
+        return "blocked"
+    return "reopened"
 
 
 @slow_startup("replan_history")
@@ -738,7 +806,7 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
             else:
                 actor = prepare_worktree(service, actor, dict(repair), enrolling=enrolling)
             continue
-        known = action if isinstance(action, str) and action in EffectiveAction._value2member_map_ else None
+        known = _known_continuation_action(action)
         if guard.get("should_run") is True and action == EffectiveAction.AUTONOMOUS_REPLAN_REQUIRED.value:
             # Quota requests a replan, but an earlier attempt can still own it.
             # The worker checks after the busy fence. Preview must check too,
@@ -750,7 +818,10 @@ def check_continuation(service: Any, actor: dict[str, Any], routes: Sequence[str
                 elif _pending_replan(service, actor, guard, obligation):
                     record_check(controller, sid, "eligible", action=known, **drift_facts)
             return actor, guard
-        supported = action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+        supported = (
+            action in (EffectiveAction.NORMAL_RUN.value, EffectiveAction.LARK_INBOX_REPLY_DUE.value)
+            or ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"]) is not None
+        )
         record_check(controller, sid, "eligible" if guard.get("should_run") is True and supported
                      else "blocked" if guard.get("should_run") is True else "waiting", action=known,
                      **drift_facts)
@@ -804,6 +875,21 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         # preemption cleared, keeping the same execution context for binding.
     drift_facts = _inbox_binding_drift_facts(guard)
     operation: str | None = None
+    if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
+        if _reopen_ready_deferred_successor(service, actor, guard, drift_facts) == "blocked":
+            return None
+        previous_actor = actor
+        actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)
+        if actor != previous_actor:
+            session_row = service.store.load_session(session) or {}
+        cadence = guard.get("automation_cadence_readback") or {}
+        if (cadence.get("eligibility") or {}).get("eligible_now") is False or guard.get("should_run") is not True:
+            return None
+        action = guard.get("effective_action")
+        drift_facts = _inbox_binding_drift_facts(guard)
+        if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
+            record_check(service.controller, session, "blocked", action=action, **drift_facts)
+            return None
     if action == "autonomous_replan_required":
         obligation = _replan_obligation(guard)
         if not obligation:
