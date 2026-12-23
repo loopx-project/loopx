@@ -2077,3 +2077,24 @@ def test_multirepo_reordering_preserves_observation_checkpoint_and_rejects_membe
     assert mismatch_pkt["ok"] is False
     assert "observation state repository does not match" in mismatch_pkt["error"]
     assert checkpoint_file.read_bytes() == before_bytes
+
+
+def test_private_verify_tree_does_not_import_repo_only_control_plane_testing() -> None:
+    """loopx-core excludes loopx.control_plane.testing; pr_review_queue must import core runtime only."""
+    import ast
+
+    source_path = (
+        Path(__file__).resolve().parents[2]
+        / "loopx"
+        / "capabilities"
+        / "pr_review_queue"
+        / "private_verify_tree.py"
+    )
+    tree = ast.parse(source_path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            assert "control_plane.testing" not in module, f"forbidden core import: {module}"
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                assert "control_plane.testing" not in alias.name, f"forbidden core import: {alias.name}"

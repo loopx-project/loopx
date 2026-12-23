@@ -3,7 +3,7 @@
 Reuses the single-authority pack resolver in
 ``loopx.capabilities.machine_configuration.verify_tree_packs`` and the
 public-safe ``held_out_verify_tree_attestation_v0`` validator in
-``loopx.control_plane.testing.release_evaluation_gate`` without leaking local
+``loopx.control_plane.runtime.held_out_verify_tree_attestation`` without leaking local
 filesystem paths, private suite paths, or held-out case contents.
 """
 
@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from ...control_plane.testing.release_evaluation_gate import (
+from ...control_plane.runtime.held_out_verify_tree_attestation import (
     HELD_OUT_VERIFY_TREE_ATTESTATION_SCHEMA_VERSION,
     _inspect_held_out_verify_tree_attestation,
 )
