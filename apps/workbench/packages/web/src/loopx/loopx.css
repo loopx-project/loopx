@@ -3174,6 +3174,55 @@ button.goal-distance-chip:hover {
   scrollbar-color: var(--border-strong) transparent;
 }
 
+.steward-work-steps .core-work-timeline-scroll,
+.steward-work-steps .core-work-timeline-inner {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* Managed Loop compact live view: solid left quote rail (matching ThinkingBlock), 3-line newest peek by default, 15-line scrollable history when expanded */
+.steward-work-steps .core-work-timeline.is-compact-preview,
+.steward-work-steps .core-work-timeline.is-compact-expanded {
+  margin: 4px 0 2px 3px;
+  padding-left: 11px;
+  border-left: 2px solid var(--border-strong);
+}
+
+.steward-work-steps .core-work-timeline.is-compact-preview {
+  cursor: pointer;
+}
+
+.steward-work-steps .core-work-timeline.is-compact-preview .core-work-timeline-scroll {
+  max-height: calc(13px * 1.55 * 3 + 14px);
+  overflow: hidden;
+}
+
+.steward-work-steps .core-work-timeline.is-compact-preview .core-work-timeline-scroll.is-overflow {
+  mask-image: linear-gradient(transparent 0, #000 24px);
+  -webkit-mask-image: linear-gradient(transparent 0, #000 24px);
+}
+
+.steward-work-steps .core-work-timeline.is-compact-preview .core-work-timeline-inner {
+  pointer-events: none;
+}
+
+.steward-work-steps .core-work-timeline.is-compact-expanded .core-work-timeline-scroll {
+  max-height: min(60dvh, calc(13px * 1.55 * 15 + 16px));
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-strong) transparent;
+}
+
+.steward-work-steps .core-work-timeline.is-compact-expanded .run-body {
+  max-height: none;
+  overflow: visible;
+  overscroll-behavior: auto;
+}
+
 .core-work-timeline,
 .core-work-timeline .work-note,
 .core-work-timeline .step-run {
