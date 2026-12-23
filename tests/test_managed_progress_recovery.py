@@ -98,6 +98,30 @@ def _expire_writeback(runtime, monkeypatch, service, sid, actor, tid, capture, *
     return service, turn, failure, capture
 
 
+def _assert_original_writeback_due(service, req, facts):
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+
+    actor = req["actor"]
+    runtime = service.controller
+    args = ("quota", "should-run", "--goal-id", actor["goal_id"], "--agent-id", actor["agent_id"])
+    session = service.store.load_session(actor["session_id"])
+    _, managed = continuation.check_continuation(service, actor, (), session=session)
+    scheduler = cli(runtime, *args, "--scheduler-observation", "--runtime-profile", "generic_cli")
+    heartbeat = cli(runtime, *args, "--runtime-profile", "codex_app_heartbeat",
+                    "--context-delivery", "off", "--turn-instance-id", "next-wake", "--todo-id", req["todo_id"])
+    for decision in (managed, scheduler, heartbeat):
+        assert decision["effective_action"] == "unsettled_host_turn_recovery"
+        assert not decision.get("selected_todo") and not decision.get("execution_preparation")
+        debt = decision["unsettled_host_turn_recovery"]
+        assert debt["repair"] == "resume_prior_turn"
+        assert debt["prior_turn_instance_id"] == req["turn_instance_id"]
+        if decision is not scheduler:
+            assert debt["resume_turn_instance_id"] == req["turn_instance_id"]
+        assert debt["binding_id"] == facts["identity"]["todo_id"]
+        assert debt["settlement_effect_id"] == facts["identity"]["effect_id"]
+        assert debt["missing_receipts"] == ["durable_writeback_receipt", "quota_spend_receipt"]
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_path, monkeypatch, provider):
     service, turn, failure, capture = _expired_turn(steward, tmp_path, monkeypatch, provider)
@@ -108,6 +132,7 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     facts = progress._settlement_facts(service, turn, failure, root)
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
+    _assert_original_writeback_due(service, req, facts)
     for group, key, invalid in (
         ("todo", "content_revision", "sha256:" + "a" * 64),
         ("todo", "claimed_by", "other"),
@@ -272,6 +297,8 @@ def test_expired_automatic_repair_keeps_original_effects(steward, tmp_path, monk
     facts = progress._settlement_facts(service, turn, failure, root)
     effect = SettlementIdentity(actor["goal_id"], actor["agent_id"], req["todo_id"], req["turn_instance_id"]).effect_id
     assert facts["journal"]["host_result_kind"] == "repair_required"
+    if not interrupt:
+        _assert_original_writeback_due(service, req, facts)
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
     for group, field, invalid in (
         ("prior", "_automatic_continuation", False), ("failure", "journal_observation", {}),
@@ -349,12 +376,21 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
     _, root = commands.native_goal_source(runtime, actor["goal_id"])
     acquire = execution_preparation.exclusive_mutation_file_lock
 
+    timeouts = []
+
     @contextmanager
     def contention(path, **kwargs):
         if kwargs.get("operation") == "refresh-state-execution":
             # Legacy spending takes maintenance before the run index. The
             # first writeback must still yield immediately to that writer.
             assert path == execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"])
+            timeouts.append(kwargs.get("timeout_seconds"))
+            if "timeout_seconds" not in kwargs:
+                # The unlocked wait succeeds, but the writer wins again
+                # when the original settlement retries admission.
+                with acquire(path, **kwargs) as locked:
+                    yield locked
+                return
             assert kwargs["timeout_seconds"] == 0
             with acquire(path, operation="competing-writer"), acquire(path, **kwargs):
                 pytest.fail("the conflicting writer entered")
@@ -375,11 +411,13 @@ def test_prepared_writeback_lock_timeout_uses_released_generation_once(steward, 
         turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
     failed, req = turn["response"]["native_loopx"], turn["loopx_request"]
     actor = req["actor"]
+    assert timeouts == [0, None, 0]
     assert failed["error_code"] == "lock_acquire_timeout"
     assert failed["journal_observation"]["recovery_decision"]["resume_from"] == "durable_writeback"
     saved = capture.read_bytes()
     facts = progress._settlement_facts(service, turn, failed, root)
     assert facts["lease"]["status"] == "released" and not facts["lease_active"]
+    _assert_original_writeback_due(service, req, facts)
     assert service.admit(req, progress_settlement=facts)["resume_progress"]
     for group, field, invalid in (
         ("failure", "error_code", "runtime_error"), ("failure", "status", "failed"),
