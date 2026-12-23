@@ -293,3 +293,117 @@ def test_void_still_accepts_one_pathless_inline_spend(tmp_path: Path) -> None:
     )
     assert preview["ok"] is True, preview
     assert preview["slots"] == 2
+
+
+def _path_inline_spend_row(
+    agent_id: str,
+    slots: int,
+    stamp: str,
+    json_path: str,
+) -> dict[str, Any]:
+    row = _inline_spend_row(agent_id, slots, stamp)
+    row["json_path"] = json_path
+    return row
+
+
+def test_void_fails_closed_when_shared_path_inline_spends_conflict(
+    tmp_path: Path,
+) -> None:
+    stamp = "2026-08-31T09:00:00+00:00"
+    orders = (
+        ((AGENT_A, 2), (AGENT_B, 1)),
+        ((AGENT_B, 1), (AGENT_A, 2)),
+    )
+    for index, order in enumerate(orders):
+        runtime_root = tmp_path / f"conflict-{index}"
+        runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+        runs_dir.mkdir(parents=True)
+        artifact = runs_dir / "shared-spend.json"
+        artifact.write_text(
+            json.dumps(
+                {
+                    "generated_at": stamp,
+                    "goal_id": GOAL_ID,
+                    "classification": "quota_slot_spent",
+                    "agent_id": AGENT_A,
+                    "quota_event": _inline_spend_row(AGENT_A, 2, stamp)["quota_event"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        index_path = runs_dir / "index.jsonl"
+        index_path.write_text(
+            "".join(
+                json.dumps(
+                    _path_inline_spend_row(agent_id, slots, stamp, str(artifact))
+                )
+                + "\n"
+                for agent_id, slots in order
+            ),
+            encoding="utf-8",
+        )
+        before = index_path.read_bytes()
+
+        preview = build_quota_slot_void_preview_for_decision(
+            {"runtime_root": str(runtime_root)},
+            goal_id=GOAL_ID,
+            voided_run_generated_at=stamp,
+            before=_decision(AGENT_A, 3),
+        )
+        executed = commit_quota_slot_void(
+            {"runtime_root": str(runtime_root)},
+            goal_id=GOAL_ID,
+            voided_run_generated_at=stamp,
+            before=_decision(AGENT_A, 3),
+            execute=True,
+            source="heartbeat",
+            reason_summary="void shared-path conflicting inline spends",
+        )
+
+        assert preview["ok"] is False, preview
+        assert executed["ok"] is False, executed
+        assert preview.get("appended") is False
+        assert executed.get("appended") is False
+        assert index_path.read_bytes() == before
+
+
+def test_void_still_accepts_identical_shared_path_inline_duplicates(
+    tmp_path: Path,
+) -> None:
+    stamp = "2026-08-31T09:00:00+00:00"
+    for index, reverse in enumerate((False, True)):
+        runtime_root = tmp_path / f"duplicate-{index}"
+        runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+        runs_dir.mkdir(parents=True)
+        artifact = runs_dir / "shared-spend.json"
+        row = _path_inline_spend_row(AGENT_A, 2, stamp, str(artifact))
+        artifact.write_text(
+            json.dumps(
+                {
+                    "generated_at": stamp,
+                    "goal_id": GOAL_ID,
+                    "classification": "quota_slot_spent",
+                    "agent_id": AGENT_A,
+                    "quota_event": row["quota_event"],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        rows = [row, row]
+        if reverse:
+            rows.reverse()
+        (runs_dir / "index.jsonl").write_text(
+            "".join(json.dumps(item) + "\n" for item in rows),
+            encoding="utf-8",
+        )
+
+        preview = build_quota_slot_void_preview_for_decision(
+            {"runtime_root": str(runtime_root)},
+            goal_id=GOAL_ID,
+            voided_run_generated_at=stamp,
+            before=_decision(AGENT_A, 2),
+        )
+        assert preview["ok"] is True, preview
+        assert preview["slots"] == 2

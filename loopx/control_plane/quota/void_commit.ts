@@ -394,6 +394,11 @@ async function findTargetSpend(
     // cannot prove they are one spend, so a shared timestamp stays ambiguous.
     if (identities.some((identity) => identity === null)) return "ambiguous";
     if (new Set(identities).size !== 1) return "ambiguous";
+    // A shared json_path is not enough: without commit metadata the reader
+    // returns each row's inline quota_event, so conflicting debits stay
+    // ambiguous even when the artifact path is identical.
+    const debitKeys = matches.map(({ event }) => spendDebitKey(event));
+    if (new Set(debitKeys).size !== 1) return "ambiguous";
   }
   return matches[0] ?? null;
 }
@@ -407,6 +412,16 @@ function spendTargetIdentity(run: JsonObject): string | null {
     return `effect:${effectId.trim()}`;
   }
   return null;
+}
+
+function spendDebitKey(event: JsonObject): string {
+  return canonicalJson({
+    event_type: event.event_type ?? null,
+    agent_id: event.agent_id ?? null,
+    slots: event.slots ?? null,
+    goal_id: event.goal_id ?? null,
+    goal_ref: event.goal_ref ?? null,
+  });
 }
 
 function missingTargetPayload(
