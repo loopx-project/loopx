@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
+from typing import TypeVar
 
 from ..effect_runtime import EffectRuntimeRejected
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
@@ -231,13 +232,16 @@ def merge_turn_start_required_reads(
     return required_reads
 
 
+_Snapshot = TypeVar("_Snapshot")
+
+
 def read_live_quota_snapshot(
-    status: dict[str, object],
-    decide: Callable[[dict[str, object]], dict[str, object]],
-    reload_status: Callable[[], dict[str, object]] | None,
+    status: _Snapshot,
+    decide: Callable[[_Snapshot], dict[str, object]],
+    reload_status: Callable[[], _Snapshot] | None,
     *,
     repair: Callable[[Exception], bool] | None = None,
-) -> tuple[dict[str, object], dict[str, object]]:
+) -> tuple[_Snapshot, dict[str, object]]:
     """Refresh a rejected snapshot once. Keep all execution and ACKs outside the read."""
     try:
         return status, decide(status)

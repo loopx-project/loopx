@@ -867,3 +867,45 @@ def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkey
     assert calls == ["readOnly", "workspaceWrite"]
     assert resumed["receipt"]["lineage"]["todo_id"] == task
     assert resumed["quota_slot_spend_count"] == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("changes", [1, 2])
+def test_choice_refreshes_only_the_stale_read(steward, tmp_path, monkeypatch, provider, changes):
+    from loopx.control_plane.todos import quota_summary
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, actor, task, _ = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
+    runtime = steward[1]
+    actor = service._request(sid, actor["agent_id"], "preview")["actor"]
+    _add_sibling(runtime, actor, priority="P0")
+    calls = _select_task(monkeypatch, task)
+    project = quota_summary.project_quota_wires_with_head_checks
+    conflicts = []
+
+    def concurrent_update(requests, **kwargs):
+        # Between snapshot and authority check inside the selector's launch guard.
+        if calls != ["readOnly"] or len(conflicts) >= changes:
+            return project(requests, **kwargs)
+        added = cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                    "--text", f"Check independent source {len(conflicts)}.", "--claimed-by", actor["agent_id"],
+                    "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")
+        try:
+            return project(requests, **kwargs)
+        except StaleCanonicalQuotaSourceError:
+            conflicts.append(added["todo_id"])
+            raise
+
+    monkeypatch.setattr(quota_summary, "project_quota_wires_with_head_checks", concurrent_update)
+    turn = finish(runtime, continuation.advance_idle_session(service, actor))
+    result = turn["response"]["native_loopx"]
+    assert len(set(conflicts)) == changes
+    if changes == 2:
+        assert calls == ["readOnly"]
+        assert not result["ok"] and not result.get("quota_slot_spend_count")
+        return
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert result["ok"] and result["quota_slot_spend_count"] == 1
+    assert result["receipt"]["lineage"]["todo_id"] == task
