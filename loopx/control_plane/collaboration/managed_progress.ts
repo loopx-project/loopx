@@ -110,7 +110,8 @@ export function recoverableProgress(
     if (prior._automatic_continuation !== true || request.todo_id !== null || request.advancement_choices !== undefined
         || facts.later !== undefined || facts.obligation !== bound.replan_obligation_id
         || validation.validator_kind !== "callback" || journal.host_result_kind !== "replan_required"
-        || failure.error_code !== "index_digest_conflict" || failure.result_kind !== "quota_spend_failed"
+        || (failure.error_code !== "index_digest_conflict" && failure.error_code !== "quota_canonical_source_changed")
+        || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
         || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
         || receipt?.turn_key !== key || receipt.failed_phase !== "quota_spend"
@@ -135,7 +136,8 @@ export function recoverableProgress(
   const retry = rejected && prior._automatic_continuation === true
     && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
     && rejectedSettlement(failure, inspection) && inspection.last_recovery === null && inspection.replay_legal === true;
-  const indexRace = retry && failure.error_code === "index_digest_conflict"
+  const indexRace = retry
+    && (failure.error_code === "index_digest_conflict" || failure.error_code === "quota_canonical_source_changed")
     && failure.result_kind === "quota_spend_failed" && facts.attempt === null;
   const staleWrite = retry && failure.error_code === "quota_canonical_source_changed"
     && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
