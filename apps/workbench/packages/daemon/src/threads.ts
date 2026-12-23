@@ -5299,7 +5299,19 @@ export class ThreadManager {
         if (req.signal?.aborted || !this.approvalTurnIsCurrent(threadId, turnId)) return Promise.resolve({ cancelled: true });
         // A Goal conversation never asks the person: what its sandbox does not allow is simply refused.
         const refused = this.loopx?.refuse(threadId, req);
-        if (refused) return Promise.resolve(refused);
+        if (refused) {
+          // A refusal nobody can see reads as a stuck chat. Leave one compact line saying
+          // what the Goal permission blocked, so the turn settles with visible feedback.
+          const permission = this.loopx?.binding(threadId)?.permission;
+          this.emitThreadEvent(threadId, turnId, 'agent.notice', {
+            text: req.title,
+            readonlyRefusal: true,
+            ...(permission ? { permission } : {}),
+            // The person watching the chat needs the line on the desk, not on the phone.
+            proactive: true,
+          });
+          return Promise.resolve(refused);
+        }
         const approvalId = randomUUID();
         return new Promise<ApprovalDecision>((resolve) => {
           const cancel = () => this.resolveApproval(approvalId, { cancelled: true });

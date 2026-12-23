@@ -4106,6 +4106,8 @@ export const zh = {
   'turns.limit.workspace_auto': '在工作区内读写',
   'turns.limit.full_access': '可在工作区外读写并执行命令',
   'turns.allowFull': '确认授予完全权限',
+  'turns.readonlyRefused': (title: string, level: string) => level ? `已按 Goal 权限「${level}」自动拒绝：${title}` : `已按 Goal 权限自动拒绝：${title}`,
+  'turns.readonlyRefused.hint': '要允许这类操作，请在 Goal 的权限选择器中提升权限',
   'turns.trigger': (reason: string) => `触发原因：${reason}`,
   'turns.reason.owner_step_money': '涉及费用操作',
   'turns.reason.owner_step_outward': '涉及对外发送',
