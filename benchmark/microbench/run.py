@@ -15,7 +15,8 @@ from .m4_session_retrieval import (
     M4_SCENARIO_IDS,
     normalize_m4_scenario_id,
 )
-from .metrics import assert_public_safe_payload
+from .m5_goal_frontier_vision import M5_IDS
+from .metrics import CONTEXT_PROTOCOL, assert_public_safe_payload
 from .models import (
     DEFAULT_ARK_FLASH_MODEL,
     DEFAULT_CODEX_MODEL,
@@ -32,8 +33,8 @@ from .tier1 import run_tier1_dual_model_suite
 def render_microbench_markdown(payload: dict[str, Any]) -> str:
     """Render concise Behavior Constraint x Efficiency table without leaking private details."""
     tier0 = payload.get("tier0")
-    has_m4 = isinstance(tier0, dict) and "m4_tier0_gate" in tier0
-    lines = ["## LoopX Microbenchmark" if has_m4 else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
+    extended = isinstance(tier0, dict) and any(r["scenario_id"] in (*M4_SCENARIO_IDS, *M5_IDS) for r in tier0["scenarios"])
+    lines = ["## LoopX Microbenchmark" if extended else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
     if isinstance(tier0, dict):
         raw_base = str(tier0["base_ref"])
         short_base = raw_base[:12] if len(raw_base) == 40 else raw_base
@@ -41,23 +42,28 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
             f"- **Tier-0 Deterministic Differential:** `passed={tier0['passed']}` "
             f"(`wall={tier0['wall_seconds']}s`, `base={short_base}`)"
         )
-        if any("comparison" in row for row in tier0.get("scenarios", [])):
+        measured = [r for r in tier0["scenarios"] if "head" in r]
+        if measured:
             lines.extend([
-                "",
-                "| Scenario | Scope | Behavior Preserved | Wire Bytes Delta | Prompt Tokens Delta |",
-                "|---|---|---:|---:|---:|",
+                "", "Offline context replay · input tokens only · no provider usage", "",
+                "| Scenario | Behavior | Peak (base → head) | Cumulative (base → head) | Head requests |",
+                "|---|---|---:|---:|---|",
             ])
-        for row in tier0.get("scenarios", []):
-            if "comparison" not in row:
-                continue
-            cmp = row["comparison"]
-            d = cmp["deltas"]
-            attr = row.get("source_attribution") if isinstance(row.get("source_attribution"), dict) else {}
-            scope_lbl = str(attr.get("comparison_kind") or "unspecified")
+        for row in measured:
+            base = row.get("base", {}).get("efficiency", {})
+            head = row["head"]["efficiency"]
+            samples = head.get("per_turn_context_tokens") or []
             lines.append(
-                f"| `{row['scenario_id']}` | `{scope_lbl}` | `{cmp['behavior_preserved']}` | "
-                f"`{d.get('wire_bytes')}` | `{d.get('prompt_tokens')}` |"
+                f"| `{row['scenario_id']}` | {row['passed']} | "
+                f"{base.get('peak_context_tokens', '—')} → {head.get('peak_context_tokens')} | "
+                f"{base.get('replay_input_tokens', '—')} → {head.get('replay_input_tokens')} | "
+                f"{', '.join(map(str, samples)) or 'unknown'} |"
             )
+        lines.append("")
+        for row in measured:
+            if row["scenario_id"] in M5_IDS:
+                lines.append(f"- {row['scenario_id']} · next `{row['next_action']}` · "
+                             f"unexpected wakes {row['spurious_wakes']}/{row['quiet_checks']}")
         lines.append("")
         m4_gate = tier0.get("m4_tier0_gate")
         if isinstance(m4_gate, dict):
@@ -83,6 +89,8 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
             lines.append("")
 
     tier1 = payload.get("tier1")
+    if "m5_live_replay" in payload:
+        lines.append("- M5 requires Tier-0. Live replay is unavailable.")
     if "m4_live_replay" in payload:
         lines.append("- M4 live replay is unavailable. Run `--tier 0 --suite m4` for provider checks.")
     if isinstance(tier1, dict) and tier1.get("passed") is not None:
@@ -93,8 +101,8 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
         lines.extend(
             [
                 "",
-                "| Scenario | Model | Scope | Base Pass | Head Pass | Base Peak Ctx | Head Peak Ctx | Peak Ctx Delta | Window / Ratio / Kind | Wire Delta | Prompt Tok Delta | Comp Tok Delta | Wall Delta(s) |",
-                "|---|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|",
+                "| Scenario | Model | Scope | Base Pass | Head Pass | Base Peak Ctx | Head Peak Ctx | Peak Ctx Delta | Window / Ratio / Kind | Input (base → head) | Uncached input Δ | Output Δ | Total (base → head) | Total Δ |",
+                "|---|---|---|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|",
             ]
         )
         for row in tier1.get("results", []):
@@ -115,8 +123,9 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
                 f"`{row['base']['behavior_constraint']['passed']} ({row['base']['status']})` | "
                 f"`{row['head']['behavior_constraint']['passed']} ({row['head']['status']})` | "
                 f"`{base_peak}` | `{head_peak}` | `{d.get('peak_context_tokens')}` | `{win_str}` | "
-                f"`{d.get('wire_bytes')}` | `{d.get('prompt_tokens')}` | "
-                f"`{d.get('completion_tokens')}` | `{d.get('wall_seconds')}` |"
+                f"{base_eff.get('prompt_tokens')} → {head_eff.get('prompt_tokens')} | "
+                f"{d.get('uncached_input_tokens')} | {d.get('completion_tokens')} | "
+                f"{base_eff.get('total_tokens')} → {head_eff.get('total_tokens')} | {d.get('total_tokens')} |"
             )
         lines.append("")
     return "\n".join(lines)
@@ -137,13 +146,13 @@ def _parser() -> argparse.ArgumentParser:
         "--tier",
         choices=("0", "1", "both"),
         default="0",
-        help="0 = <15s deterministic differential, 1 = bounded 1-3m dual-model, both = Tier-0 + Tier-1.",
+        help="0 = offline deterministic differential, 1 = bounded 1-3m dual-model, both = Tier-0 + Tier-1.",
     )
     parser.add_argument(
         "--suite",
-        choices=("m1_m3", "m4", "all"),
+        choices=("m1_m3", "m4", "m5", "all"),
         default="m1_m3",
-        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), or all.",
+        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), m5 (Vision reentry), or all.",
     )
     parser.add_argument(
         "--scenario",
@@ -202,12 +211,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_scenarios: tuple[str, ...] = tuple(args.scenario)
     elif args.suite == "m4":
         selected_scenarios = M4_SCENARIO_IDS
+    elif args.suite == "m5":
+        selected_scenarios = M5_IDS
     elif args.suite == "all":
         selected_scenarios = ALL_MICROBENCH_SCENARIO_IDS
     else:
         selected_scenarios = MICROBENCH_SCENARIO_IDS
     report: dict[str, Any] = {
         "schema_version": "loopx_microbench_suite_run_v0",
+        "context_protocol": CONTEXT_PROTOCOL,
         "passed": True,
         "suite": args.suite,
         "context_delivery_mode": args.context_delivery,
@@ -227,13 +239,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if any(s in M4_SCENARIO_IDS for s in selected_scenarios):
             report["m4_live_replay"] = "unimplemented"
             report["passed"] = False
+        if any(s in M5_IDS for s in selected_scenarios):
+            report["m5_live_replay"] = "unimplemented"
+            report["passed"] = False
         tier1_scenarios = tuple(s for s in selected_scenarios if s in MICROBENCH_SCENARIO_IDS)
         if not tier1_scenarios:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
-                "reason": "m4_live_replay_unimplemented",
+                "reason": "m5_live_replay_unimplemented" if "m5_live_replay" in report else "m4_live_replay_unimplemented",
                 "passed": None,
             }
         elif not args.live:
