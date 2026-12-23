@@ -595,6 +595,13 @@ def evaluate_paired_continuation_fairness(
             raise ValueError(
                 f"Comparability violation on {case_id}: budget_tier mismatch ({b.budget_tier} vs {t.budget_tier})"
             )
+        b_peers = set(b.agent_turn_counts.keys())
+        t_peers = set(t.agent_turn_counts.keys())
+        if b_peers != t_peers:
+            raise ValueError(
+                f"Comparability violation on {case_id}: agent_turn_counts peer set mismatch "
+                f"(baseline={sorted(b_peers)} vs treatment={sorted(t_peers)})"
+            )
 
         delta_unnecessary: int | None = None
         if b.unnecessary_continuation_turns is not None and t.unnecessary_continuation_turns is not None:

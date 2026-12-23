@@ -445,3 +445,58 @@ def test_partial_arm_and_3d_effort_overhead_fail_closed() -> None:
     rep = evaluate_paired_continuation_fairness([c_base], [c_grid_over])
     assert rep.treatment.control_plane_overhead_under_5pct is False
     assert "control_plane_overhead_exceeded_5pct" in rep.regression_flags
+
+
+def test_dropping_zero_turn_peer_cannot_claim_starvation_reduction() -> None:
+    base_starved = [
+        _make_record(
+            case_id="starve_case",
+            arm_id="baseline",
+            total_turns=20,
+            first_acceptance_turn=12,
+            agent_turn_counts={"a": 20, "b": 0},
+        )
+    ]
+    # 1. Identical 20/0 control -> neutral.
+    treat_same = [
+        _make_record(
+            case_id="starve_case",
+            arm_id="treatment",
+            total_turns=20,
+            first_acceptance_turn=12,
+            agent_turn_counts={"a": 20, "b": 0},
+        )
+    ]
+    same_report = evaluate_paired_continuation_fairness(base_starved, treat_same)
+    assert same_report.verdict == "neutral"
+    assert same_report.improvement_signals == ()
+
+    # 2. Omitting the zero-turn peer key in treatment MUST fail closed (never credit peer_starvation_reduced).
+    treat_dropped_peer = [
+        _make_record(
+            case_id="starve_case",
+            arm_id="treatment",
+            total_turns=20,
+            first_acceptance_turn=12,
+            agent_turn_counts={"a": 20},
+        )
+    ]
+    with pytest.raises(ValueError, match="agent_turn_counts peer set mismatch"):
+        evaluate_paired_continuation_fairness(base_starved, treat_dropped_peer)
+
+    # 3. Real rebalance 20/0 -> 10/10 over identical peers -> improved (both Jain & starvation).
+    treat_balanced = [
+        _make_record(
+            case_id="starve_case",
+            arm_id="treatment",
+            total_turns=20,
+            first_acceptance_turn=12,
+            agent_turn_counts={"a": 10, "b": 10},
+        )
+    ]
+    improved_report = evaluate_paired_continuation_fairness(base_starved, treat_balanced)
+    assert improved_report.verdict == "improved"
+    assert set(improved_report.improvement_signals) == {
+        "jain_fairness_improved",
+        "peer_starvation_reduced",
+    }
