@@ -1190,3 +1190,95 @@ def test_metric_direction_lower_is_better_and_conflict_guards() -> None:
         resolve_metric_direction(vliw_ckpt, higher_is_better="false")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="metric_direction must be"):
         resolve_metric_direction({"task_id": "grid_turing_robot", "metric_direction": "sideways"})
+
+
+def test_arm_switch_contract_reuses_real_worker_and_core_product_owners(tmp_path: Path) -> None:
+    from benchmark.runtime.codex import (
+        Execution,
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+        LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    )
+    from benchmark.runtime.worker import turn_command
+
+    base_env = {
+        "LOOPX_CLI": "loopx",
+        "LOOPX_REGISTRY": str(tmp_path / "registry.json"),
+        "LOOPX_RUNTIME_ROOT": str(tmp_path / "runtime"),
+        "LOOPX_PROJECT": str(tmp_path / "project"),
+        "LOOPX_GOAL_ID": "g-ablation",
+        "LOOPX_AGENT_ID": "a-ablation",
+        "REASONING_EFFORT": "high",
+        "CODEX_BIN": "codex",
+        "MODEL_NAME": "gpt-test",
+    }
+
+    # 1. Baseline: all switches explicitly off on real TS/Python owners.
+    b0 = CANONICAL_ABLATION_ARMS["arm0_baseline"].resolve_worker_runtime_binding()
+    assert b0["worker_cli_runnable"] is True
+    assert b0["worker_env"] == {LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "off"}
+    assert b0["core_execution_config"]["active"] is False
+    assert b0["core_execution_config"]["fold_mode"] == "off"
+    assert b0["context_strategy_config"] == {"mode": "off", "enabled": False}
+    assert b0["machine_config_requirements"] == []
+    assert b0["unwired_or_always_on_factors"] == {}
+
+    # 2. arm1_auto_fold: verified end-to-end through TS turn_driver.execution_config.resolve
+    #    and real benchmark/runtime/worker.py::turn_command CLI flag emission.
+    b1 = CANONICAL_ABLATION_ARMS["arm1_auto_fold"].resolve_worker_runtime_binding()
+    assert b1["worker_cli_runnable"] is True
+    assert LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV in b1["worker_env"]
+    assert b1["worker_env"][LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] == "off"
+    assert b1["core_execution_config"]["active"] is True
+    assert b1["core_execution_config"]["fold_mode"] == "high_watermark"
+    assert b1["core_execution_config"]["semantic_unit_fold"]["high_watermark_ratio"] == 0.75
+    assert b1["context_strategy_config"] == {"mode": "off", "enabled": False}
+    env1 = {**base_env, **b1["worker_env"]}
+    exec1 = Execution(
+        mode="turn",
+        context="resume",
+        sandbox="workspace-write",
+        validation_command=("python3", "-c", "pass"),
+        semantic_unit_fold_json=env1[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV],
+        context_strategy_mode=env1[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV],
+    )
+    cmd1 = turn_command(env1, exec1, "turn-arm1")
+    assert "--semantic-unit-fold-json" in cmd1
+    fold_arg = json.loads(cmd1[cmd1.index("--semantic-unit-fold-json") + 1])
+    assert fold_arg == {"enabled": True, "high_watermark_ratio": 0.75, "mode": "high_watermark"}
+    assert cmd1[cmd1.index("--context-strategy-mode") + 1] == "off"
+
+    # 3. arm3b_selective_reset_only: verified end-to-end through real context_strategy + worker.py.
+    b3b = CANONICAL_ABLATION_ARMS["arm3b_selective_reset_only"].resolve_worker_runtime_binding()
+    assert b3b["worker_cli_runnable"] is True
+    assert b3b["worker_env"] == {LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "auto"}
+    assert b3b["core_execution_config"]["active"] is False
+    assert b3b["context_strategy_config"] == {"mode": "auto", "enabled": True}
+    env3b = {**base_env, **b3b["worker_env"]}
+    exec3b = Execution(
+        mode="turn",
+        context="resume",
+        sandbox="workspace-write",
+        validation_command=("python3", "-c", "pass"),
+        context_strategy_mode=env3b[LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV],
+    )
+    cmd3b = turn_command(env3b, exec3b, "turn-arm3b")
+    assert "--semantic-unit-fold-json" not in cmd3b
+    assert cmd3b[cmd3b.index("--context-strategy-mode") + 1] == "auto"
+
+    # 4. Non-CLI-only or always-on factors must surface explicitly instead of running silent no-ops.
+    b2b = CANONICAL_ABLATION_ARMS["arm2b_turn_memory_only"].resolve_worker_runtime_binding()
+    assert b2b["worker_cli_runnable"] is False
+    assert b2b["machine_config_requirements"] == ["turn_memory"]
+    assert b2b["unwired_or_always_on_factors"] == {}
+
+    b3a = CANONICAL_ABLATION_ARMS["arm3a_stride_only"].resolve_worker_runtime_binding()
+    assert b3a["worker_cli_runnable"] is False
+    assert b3a["unwired_or_always_on_factors"] == {
+        "stride_evidence_conditioned": "always_on_in_core:evidence_conditioned_v1"
+    }
+
+    b2a = CANONICAL_ABLATION_ARMS["arm2a_session_retrieval_only"].resolve_worker_runtime_binding()
+    assert b2a["worker_cli_runnable"] is False
+    assert b2a["unwired_or_always_on_factors"] == {
+        "session_retrieval_t_gated": "not_wired_on_turn_cli_path"
+    }

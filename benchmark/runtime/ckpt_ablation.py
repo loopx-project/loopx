@@ -29,7 +29,12 @@ from benchmark.runtime.bench_ckpt_configs import (
     FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
     TARGET_BENCHMARK_PROFILES,
 )
-from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
+from benchmark.runtime.codex import (
+    CONTEXT_STRATEGY_MODES,
+    LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+    LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    normalize_semantic_unit_fold_json,
+)
 
 
 CKPT_ABLATION_PLAN_SCHEMA = "ckpt_ablation_plan_v0"
@@ -147,6 +152,67 @@ class ArmSwitchContract:
                 ),
             }
         return params
+
+    def resolve_worker_runtime_binding(self) -> dict[str, Any]:
+        """Resolve real benchmark/runtime/worker.py env and Core product owners.
+
+        Calls the live TS/Python product configuration owners directly instead of
+        duplicating policy defaults, and reports any factor that is always-on in
+        Core, requires local machine-config consent, or is unwired on the Turn
+        CLI path so an ABBA slot cannot silently degrade into a baseline no-op.
+        """
+        from loopx.capabilities.context_strategy import resolve_context_strategy_config
+        from loopx.capabilities.todo_replan_cadence.machine_defaults import LIVE_STRIDE_STRATEGY
+        from loopx.capabilities.turn_execution_config import resolve_turn_execution_config_for_goal
+        from loopx.capabilities.turn_memory.contract import TURN_MEMORY_CAPABILITY_ID
+
+        params = self.to_core_turn_execution_params()
+        raw_fold = params.get("cli_semantic_unit_fold")
+        fold_json = (
+            normalize_semantic_unit_fold_json(json.dumps(raw_fold, sort_keys=True))
+            if raw_fold is not None
+            else None
+        )
+        core_exec = resolve_turn_execution_config_for_goal(
+            cli_fold_mode=self.fold_mode,
+            cli_semantic_unit_fold=raw_fold,
+            goal_policy={},
+        )
+        context_strategy = resolve_context_strategy_config(
+            cli_mode=self.context_strategy_mode,
+            goal_policy={},
+        )
+
+        worker_env: dict[str, str] = {
+            LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: str(context_strategy["mode"]),
+        }
+        if fold_json is not None:
+            worker_env[LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV] = fold_json
+
+        machine_config_requirements: list[str] = []
+        if self.turn_memory_enabled:
+            machine_config_requirements.append(TURN_MEMORY_CAPABILITY_ID.replace("-", "_"))
+
+        unwired_or_always_on_factors: dict[str, str] = {}
+        if self.stride_mode != "off":
+            unwired_or_always_on_factors["stride_evidence_conditioned"] = (
+                f"always_on_in_core:{LIVE_STRIDE_STRATEGY}"
+            )
+        if self.session_retrieval_mode != "off":
+            unwired_or_always_on_factors["session_retrieval_t_gated"] = "not_wired_on_turn_cli_path"
+
+        return {
+            "arm_id": self.arm_id,
+            "attribution_kind": self.attribution_kind,
+            "worker_env": worker_env,
+            "core_execution_config": core_exec,
+            "context_strategy_config": context_strategy,
+            "machine_config_requirements": machine_config_requirements,
+            "unwired_or_always_on_factors": unwired_or_always_on_factors,
+            "worker_cli_runnable": (
+                not machine_config_requirements and not unwired_or_always_on_factors
+            ),
+        }
 
 
 CANONICAL_ABLATION_ARMS: dict[str, ArmSwitchContract] = {
