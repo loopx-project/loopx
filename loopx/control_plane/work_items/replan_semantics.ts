@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { CAPABILITY_DISCOVERY_GUIDANCE } from "../capabilities/goal_capability_organization.ts";
 import { BARE_SHA256_PATTERN } from "../content_digest.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import lifecycle from "../goal_vision_lifecycle.json" with {type: "json"};
 import { jsonObject, optionalNonEmptyString, requireJsonObject, requireNonEmptyString } from "../runtime_decode.ts";
 import {canonicalAuthoritySha256} from "../coordination/authority_store_codec.ts";
 import { AUTONOMOUS_VISION_CHANGE_RULE, GOAL_VISION_DURABLE_FIELDS, VISION_TODO_DELTA_ENTRY_LIMIT, visionAuthoringContract } from "../goals/vision_checkpoint.ts";
@@ -1031,7 +1032,8 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     (FRESH_PATH_DISPOSITIONS.has(pathOutcome) || pathOutcome === "stop") && strings(path.evidence_refs).length);
   // Vision prepare supplies the canonical lifecycle state. Re-closing a stage
   // can finish its original review, but cannot by itself establish its successor.
-  const repeatsClosedStage = vision.state === "vision_closed" && triggerKinds(obligation).includes("vision_successor_required");
+  const repeatsClosedStage = vision.state === lifecycle.stage_closed_state &&
+    triggerKinds(obligation).includes("vision_successor_required");
   const freshPath = !repeatsClosedStage && evidenceLinkedPath && FRESH_PATH_DISPOSITIONS.has(pathOutcome);
   // Only cadence and long-chain reviews rely on retaining useful work.
   // A proposed delta cannot override a known empty lane. Blocked-backlog
