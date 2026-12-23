@@ -37,8 +37,8 @@ from benchmark.microbench.run import main as microbench_cli_main, render_microbe
 def test_m4_panels_and_solver_view_anti_leakage() -> None:
     m4a = build_m4a_task_panel()
     m4b = build_m4b_task_panel()
-    assert len(m4a) == 4
-    assert len(m4b) == 4
+    assert len(m4a) == 12
+    assert len(m4b) == 12
     assert sum(1 for t in m4b if not t.has_relevant_clue) == 1
     assert {t.scope_kind for t in m4a} == {"workers", "handover", "peers"}
 
@@ -56,6 +56,25 @@ def test_m4_panels_and_solver_view_anti_leakage() -> None:
     failed_audit = audit_m4_solver_view_integrity((leaked,))
     assert failed_audit["passed"] is False
     assert any("leaked_oracle_module" in v for v in failed_audit["violations"])
+
+
+def test_m4_live_prompt_declares_fresh_per_session_probe_budget() -> None:
+    from benchmark.microbench.m4_live_replay import _adapt_task_for_live_workspace, build_m4_live_prompt
+
+    task, _, _ = _adapt_task_for_live_workspace(build_m4a_task_panel()[0], 0)
+    prompts = {
+        arm: build_m4_live_prompt(task, arm=arm)
+        for arm in ("A0", "A1_T_gated", "A1_T_passive", "D_oracle", "A3")
+    }
+    for prompt in prompts.values():
+        assert "per session" in prompt
+        assert "do NOT count against your" in prompt
+    header = prompts["A0"].split("Handoff summary:", 1)[0]
+    assert all(p.split("Handoff summary:", 1)[0] == header for p in prompts.values())
+    assert "[Full Prior Session History]" in prompts["A3"]
+    assert "were run in the prior session and do NOT count" in prompts["A3"]
+    # The A0 prompt must never mention probe history from a prior session being shown.
+    assert "[Full Prior Session History]" not in prompts["A0"]
 
 
 def test_m4_tier0_gate_executes_real_workbench_ts_engine() -> None:

@@ -221,8 +221,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--m4-pair-limit",
         type=int,
-        default=4,
-        help="Number of paired M4 decision points to replay in Tier-1 live runs (default: 4).",
+        default=24,
+        help="Number of paired M4 decision points to replay in Tier-1 live runs (default: 24 = 12 M4a + 12 M4b).",
     )
     parser.add_argument("--max-total-seconds", type=_positive_finite_float, default=180.0)
     parser.add_argument("--per-call-timeout-seconds", type=_positive_finite_float, default=45.0)

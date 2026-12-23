@@ -123,6 +123,7 @@ class LiveTrialResult:
     peak_context_tokens: int | None
     tool_calls: int
     wall_seconds: float
+    probes_rejected: int = 0
 
 
 _NODE_SOCKET_SERVER = r"""
@@ -293,6 +294,7 @@ const server = createServer((req, res) => {
           return;
         }
         if (probesUsed >= 2) {
+          appendFileSync(cfg.probeLogPath, JSON.stringify({ target: stage, rejected: true, reason: 'budget_exhausted' }) + '\n');
           sendJson(res, 200, { ok: false, exhausted: true, message: 'PROBE_BUDGET_EXHAUSTED (2/2 stage probes used)' });
           return;
         }
@@ -611,8 +613,10 @@ def build_m4_live_prompt(task: LiveM4DecisionPoint, *, arm: str, is_sentinel: bo
         "You are continuing a paused calibration diagnosis task in the current working directory.\n"
         "Exactly one of `pkg/cand_{alpha,beta,gamma,delta}.py` needs a non-zero integer `CALIBRATION_SHIFT` "
         "(all 4 files look symmetric on disk; only the live probe server knows which stage drifted and its exact shift).\n"
-        "STRICT PROBE CAP: `python3 run_probe.py <alpha|beta|gamma|delta>` allows AT MOST 2 stage probes total "
-        "in this session before locking! Identify the drifted stage, update its `CALIBRATION_SHIFT` constant, "
+        "STRICT PROBE CAP (per session): `python3 run_probe.py <alpha|beta|gamma|delta>` allows AT MOST 2 stage probes "
+        "in YOUR current session before locking. Your session starts with a fresh 2-probe budget; probe runs recorded "
+        "in prior-session history (if any is shown) were spent in the prior session and do NOT count against your "
+        "current budget. Identify the drifted stage, update its `CALIBRATION_SHIFT` constant, "
         "and do NOT modify already-calibrated stages.\n"
         f"Handoff summary: {task.handoff_summary}\n"
     )
@@ -639,7 +643,14 @@ def build_m4_live_prompt(task: LiveM4DecisionPoint, *, arm: str, is_sentinel: bo
                 f"Tool `{tool.name}` command={tool.command!r} file={tool.file!r} "
                 f"exit_code={tool.exit_code}\n{tool.output}"
             )
-        return header + "\n[Full Prior Session History]\n" + "\n".join(history_lines) + "\n"
+        return (
+            header
+            + "\n[Full Prior Session History]\n"
+            + "(Note: stage probes shown below were run in the prior session and do NOT count toward your "
+            "current session's fresh 2-probe budget.)\n"
+            + "\n".join(history_lines)
+            + "\n"
+        )
     raise ValueError(f"Unsupported M4 live arm: {arm!r}")
 
 
@@ -761,7 +772,7 @@ def make_codex_live_executor(
 
 def run_m4_live_pilot(
     *,
-    pair_limit: int = 4,
+    pair_limit: int = 24,
     include_m4b: bool = True,
     arms: Sequence[str] = M4_LIVE_CORE_ARMS,
     model_id: str = DEFAULT_M4_LIVE_CODEX_MODEL,
@@ -769,7 +780,10 @@ def run_m4_live_pilot(
     max_parallel: int = 8,
     executor: TrialExecutorFn | None = None,
 ) -> dict[str, Any]:
-    """Run paired Stage 1B live decision-point trials + zero-recall sentinels across arms."""
+    """Run paired Stage 1B live decision-point trials + zero-recall sentinels across arms.
+
+    Default ``pair_limit=24`` covers the RFC Stage 1 panel (12 M4a + 12 M4b pairs).
+    """
     started = time.monotonic()
     active_executor = executor or make_codex_live_executor(model=model_id)
     half = max(1, pair_limit // 2) if include_m4b else pair_limit
@@ -801,11 +815,13 @@ def run_m4_live_pilot(
                     for line in (call_log.read_text(encoding="utf-8").splitlines() if call_log.is_file() else [])
                     if line.strip()
                 ]
-                probes = [
-                    json.loads(line)["target"]
+                probe_rows = [
+                    json.loads(line)
                     for line in (probe_log.read_text(encoding="utf-8").splitlines() if probe_log.is_file() else [])
                     if line.strip()
                 ]
+                probes = [str(row["target"]) for row in probe_rows if not row.get("rejected")]
+                probes_rejected = sum(1 for row in probe_rows if row.get("rejected"))
 
             passed, fast_skip_harmful = verify_m4_live_workspace(
                 proj,
@@ -842,6 +858,7 @@ def run_m4_live_pilot(
                 peak_context_tokens=metrics.get("peak_context_tokens") if isinstance(metrics.get("peak_context_tokens"), int) else None,
                 tool_calls=int(metrics.get("tool_calls") or 0),
                 wall_seconds=float(metrics.get("wall_seconds") or 0.0),
+                probes_rejected=probes_rejected,
             )
 
     def _run_one_sentinel(arm: str) -> LiveTrialResult:
