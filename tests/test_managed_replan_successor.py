@@ -215,3 +215,59 @@ def test_claim_recovery_keeps_pending_publication_receipt(tmp_path, monkeypatch,
             runtime_root_arg=str(root), goal_id=goal, agent_id=agent) == expected
     scenario._assert_successor_published(registry, root, staged)
     assert calls == {"host": 1}
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("has_competing_open", [False, True])
+def test_managed_continuation_reopens_due_deferred_successor_e2e(
+    steward, tmp_path, monkeypatch, provider, has_competing_open,
+):
+    import sys
+
+    service, row, owner, open_p1_task, _, _capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
+    runtime = steward[1]
+    sid, agent = row["session_id"], owner["agent_id"]
+    if not has_competing_open:
+        parked = cli(
+            runtime, "todo", "update", "--goal-id", owner["goal_id"], "--todo-id", open_p1_task,
+            "--agent-id", agent, "--status", "deferred", "--resume-when", "resume_at:2099-01-01T00:00:00Z",
+            "--reason", "Wait for scheduled follow-up.",
+        )
+        assert parked["ok"] is True
+    added = cli(
+        runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--priority", "P0", "--text", "Deliver scheduled verification summary.",
+        "--action-kind", "validate", "--claimed-by", agent,
+        "--status", "deferred", "--resume-when", "resume_at:2000-01-01T00:00:00Z",
+        "--target-key", "scheduled-deferred-e2e",
+        "--continuation-policy", "same_agent_non_delivery",
+        "--validation-command-json", json.dumps([sys.executable, "-c", "print('ok')"]),
+    )
+    assert added["ok"] is True
+    due_todo_id = added["todo"]["todo_id"]
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+
+    # Preview must stay read-only while surfacing successor_replan_required as eligible.
+    continuation.check_continuation(service, actor, (), session=service.store.load_session(sid), enrolling=True)
+    preview_status = continuation.continuation_status(service.controller, {"session_id": sid})
+    assert preview_status["state"] == "eligible"
+    assert preview_status["action"] == "successor_replan_required"
+    before_todos = {item["todo_id"]: item for item in cli(runtime, "todo", "list", "--goal-id", owner["goal_id"])["todos"]}
+    assert before_todos[due_todo_id]["status"] == "deferred"
+
+    # Idle continuation must reopen the due P0 deferred Todo and immediately dispatch it.
+    pending = continuation.advance_idle_session(service, actor)
+    assert pending is not None
+    loopx_request = pending.get("loopx_request") or {}
+    after_todos = {item["todo_id"]: item for item in cli(runtime, "todo", "list", "--goal-id", owner["goal_id"])["todos"]}
+    assert after_todos[due_todo_id]["status"] == "open"
+    assert not after_todos[due_todo_id].get("resume_when")
+    if has_competing_open:
+        assert due_todo_id in (loopx_request.get("advancement_choices") or {})
+        finish(runtime, pending)
+    else:
+        assert loopx_request.get("todo_id") == due_todo_id
+        assert after_todos[open_p1_task]["status"] == "deferred"
+        settled = finish(runtime, pending)
+        assert settled["response"]["native_loopx"]["status"] == "committed", settled["response"]["native_loopx"]

@@ -1929,3 +1929,206 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
         )
         is None
     )
+
+
+def _ready_deferred_successor_guard(*, agent_id: str = "employee", todo_id: str = "todo_sched_001") -> dict:
+    selected = {
+        "todo_id": todo_id,
+        "priority": "P0",
+        "status": "deferred",
+        "task_class": "advancement_task",
+        "action_kind": "validate",
+        "claimed_by": agent_id,
+        "resume_when": "resume_at:2026-01-01T01:30:00Z",
+        "resume_ready": True,
+        "resume_condition": {
+            "schema_version": "todo_resume_condition_v0",
+            "resume_when": "resume_at:2026-01-01T01:30:00Z",
+            "kind": "resume_at",
+            "satisfied": True,
+            "resume_receipt": {
+                "idempotency_key": "resume_at_abc123",
+            },
+        },
+    }
+    return {
+        "should_run": True,
+        "effective_action": "successor_replan_required",
+        "selected_todo": selected,
+        "agent_scope_frontier": {
+            "action": "successor_replan_required",
+            "requires_replan": True,
+            "deferred_resume_candidates": [selected],
+        },
+    }
+
+
+def test_ready_deferred_successor_reopen_candidate_contract():
+    from loopx.control_plane.agents.agent_scope_frontier import ready_deferred_successor_reopen_candidate
+
+    guard = _ready_deferred_successor_guard()
+    assert ready_deferred_successor_reopen_candidate(guard, agent_id="employee") == {
+        "todo_id": "todo_sched_001",
+        "resume_when": "resume_at:2026-01-01T01:30:00Z",
+        "reason": "resume_condition_satisfied:resume_at_abc123",
+    }
+    # Peer-owned deferred Todo must never be reopened by another agent.
+    assert ready_deferred_successor_reopen_candidate(guard, agent_id="peer") is None
+    # Unsatisfied resume_condition fails closed.
+    unsatisfied = _ready_deferred_successor_guard()
+    unsatisfied["selected_todo"]["resume_condition"]["satisfied"] = False
+    assert ready_deferred_successor_reopen_candidate(unsatisfied, agent_id="employee") is None
+    # Non-deferred frontier (dependency cycle / monitor gate) fails closed even if selected_todo looks deferred.
+    cycle_guard = _ready_deferred_successor_guard()
+    cycle_guard["agent_scope_frontier"] = {
+        "action": "successor_replan_required",
+        "dependency_cycle_candidates": [{"todo_id": "todo_sched_001"}],
+    }
+    assert ready_deferred_successor_reopen_candidate(cycle_guard, agent_id="employee") is None
+    # Non-advancement task class fails closed.
+    monitor_guard = _ready_deferred_successor_guard()
+    monitor_guard["selected_todo"]["task_class"] = "continuous_monitor"
+    assert ready_deferred_successor_reopen_candidate(monitor_guard, agent_id="employee") is None
+
+
+def test_check_continuation_marks_ready_deferred_successor_eligible_without_mutating(monkeypatch):
+    commands: list[list[str]] = []
+    ready_guard = _ready_deferred_successor_guard()
+    cycle_guard = {
+        "should_run": True,
+        "effective_action": "successor_replan_required",
+        "selected_todo": None,
+        "agent_scope_frontier": {"action": "successor_replan_required", "dependency_cycle_candidates": [{"todo_id": "todo_x"}]},
+    }
+    guards = iter([ready_guard, cycle_guard])
+
+    def fake_native(_controller, argv, **_kwargs):
+        commands.append(list(argv))
+        return next(guards)
+
+    monkeypatch.setattr(continuation, "native_command", fake_native)
+    service = Mock()
+    service.controller.registry_path = None
+    service.controller._managed_continuation_checks = {}
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "employee",
+        "session_id": "sess_deferred",
+    }
+    continuation.check_continuation(service, actor, (), session={"continue_goal": True}, enrolling=True)
+    first_status = continuation.continuation_status(service.controller, {"session_id": "sess_deferred"})
+    assert first_status["state"] == "eligible"
+    assert first_status["action"] == "successor_replan_required"
+
+    continuation.check_continuation(service, actor, (), session={"continue_goal": True}, enrolling=True)
+    second_status = continuation.continuation_status(service.controller, {"session_id": "sess_deferred"})
+    assert second_status["state"] == "blocked"
+    assert second_status["action"] == "successor_replan_required"
+    # Preview must remain strictly read-only (only quota should-run calls, zero todo mutations).
+    assert all(argv[:2] == ["quota", "should-run"] for argv in commands)
+
+
+def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_normal_run(monkeypatch):
+    reopened_todo = {
+        "todo_id": "todo_sched_001",
+        "role": "agent",
+        "priority": "P0",
+        "status": "open",
+        "task_class": "advancement_task",
+        "action_kind": "validate",
+        "claimed_by": "employee",
+        "text": "Deliver scheduled milestone summary.",
+        "target_key": "scheduled-summary:v1",
+    }
+    reopened_guard = {
+        "should_run": True,
+        "effective_action": "normal_run",
+        "selected_todo": reopened_todo,
+    }
+    calls: list[list[str]] = []
+    guard_state = {"reopened": False}
+
+    def fake_native(_controller, argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["quota", "should-run"]:
+            return reopened_guard if guard_state["reopened"] else _ready_deferred_successor_guard()
+        if argv[:2] == ["todo", "update"]:
+            guard_state["reopened"] = True
+            return {"ok": True, "todo": reopened_todo}
+        raise AssertionError(f"unexpected native_command: {argv}")
+
+    monkeypatch.setattr(continuation, "native_command", fake_native)
+    monkeypatch.setattr(continuation, "native_agent_todos", lambda *_args, **_kwargs: [reopened_todo])
+    service = Mock()
+    service.controller.registry_path = None
+    service.controller._managed_continuation_checks = {}
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    service.store.turn_for_client.return_value = None
+    service.submit.return_value = ({"turn_id": "turn_reopened"}, True)
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "employee",
+        "session_id": "sess_deferred",
+    }
+
+    accepted = continuation.advance_idle_session(service, actor)
+    assert accepted == {"turn_id": "turn_reopened"}
+    update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    assert update_calls == [[
+        "todo", "update",
+        "--goal-id", "example",
+        "--todo-id", "todo_sched_001",
+        "--agent-id", "employee",
+        "--status", "open",
+        "--clear-resume-when",
+        "--reason", "resume_condition_satisfied:resume_at_abc123",
+    ]]
+    assert service.submit.call_count == 1
+    assert service.submit.call_args.kwargs["todo_id"] == "todo_sched_001"
+    assert service.submit.call_args.kwargs["_automatic"] is True
+
+
+@pytest.mark.parametrize("failure_mode", ["update_rejected", "update_raises", "still_successor_replan", "cycle_only"])
+def test_advance_idle_session_deferred_successor_reopen_fails_closed(monkeypatch, failure_mode):
+    calls: list[list[str]] = []
+
+    def fake_native(_controller, argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["quota", "should-run"]:
+            if failure_mode == "cycle_only":
+                return {
+                    "should_run": True,
+                    "effective_action": "successor_replan_required",
+                    "selected_todo": None,
+                    "agent_scope_frontier": {"action": "successor_replan_required", "dependency_cycle_candidates": [{"todo_id": "todo_a"}]},
+                }
+            return _ready_deferred_successor_guard()
+        if argv[:2] == ["todo", "update"]:
+            if failure_mode == "update_raises":
+                raise ValueError("active lease blocks deferred reopen")
+            if failure_mode == "update_rejected":
+                return {"ok": False, "error": "conflict"}
+            return {"ok": True}
+        raise AssertionError(f"unexpected native_command: {argv}")
+
+    monkeypatch.setattr(continuation, "native_command", fake_native)
+    service = Mock()
+    service.controller.registry_path = None
+    service.controller._managed_continuation_checks = {}
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "employee",
+        "session_id": "sess_fail_closed",
+    }
+
+    assert continuation.advance_idle_session(service, actor) is None
+    service.submit.assert_not_called()
+    status = continuation.continuation_status(service.controller, {"session_id": "sess_fail_closed"})
+    assert status["state"] == "blocked"
+    assert status["action"] == "successor_replan_required"
+    update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
+    assert len(update_calls) == (0 if failure_mode == "cycle_only" else 1)
