@@ -301,7 +301,9 @@ def _parse_score_from_mapping(
         if not _is_finite_number(val):
             return None, f"score_key_non_numeric:{score_key}"
         return float(val), None
-    if "score" in payload and _is_finite_number(payload["score"]):
+    if "score" in payload:
+        if not _is_finite_number(payload["score"]):
+            return None, "score_key_non_numeric:score"
         return float(payload["score"]), None
     numeric_keys = [k for k, v in payload.items() if _is_finite_number(v)]
     if len(numeric_keys) == 1:

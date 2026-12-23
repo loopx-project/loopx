@@ -590,3 +590,60 @@ def test_reward_file_mode_clears_stale_candidate_output_and_requires_fresh_write
             score_mode="reward_file",
             reward_file="judge.py",
         )
+
+
+def test_stdout_json_explicit_null_score_does_not_fallback_to_other_numeric_key(
+    tmp_path: Path,
+) -> None:
+    cand_dir = tmp_path / "cand"
+    judge_dir = tmp_path / "judge"
+    cand_dir.mkdir()
+    judge_dir.mkdir()
+    (cand_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+
+    # 1. Explicit `"score": null` alongside another numeric key `cases: 12` MUST fail closed (never adopt 12).
+    (judge_dir / "judge.py").write_text(
+        "import json\nprint(json.dumps({'score': None, 'cases': 12}))\n",
+        encoding="utf-8",
+    )
+    null_score_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=[sys.executable, "judge.py"],
+        judge_relpaths=["judge.py"],
+        score_mode="stdout_json",
+        repeats=2,
+    )
+    assert null_score_report["passed"] is False
+    assert null_score_report["reverification"]["scores"] == []
+    assert "pass_1:score_key_non_numeric:score" in null_score_report["failure_reasons"]
+    assert "pass_2:score_key_non_numeric:score" in null_score_report["failure_reasons"]
+
+    # 2. Explicit --score-key still takes priority over `"score": null`.
+    explicit_key_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=[sys.executable, "judge.py"],
+        judge_relpaths=["judge.py"],
+        score_mode="stdout_json",
+        score_key="cases",
+        repeats=2,
+    )
+    assert explicit_key_report["passed"] is True
+    assert explicit_key_report["reverification"]["scores"] == [12.0, 12.0]
+
+    # 3. Without `"score"` key at all, single numeric key fallback still works.
+    (judge_dir / "judge.py").write_text(
+        "import json\nprint(json.dumps({'cycles': 1098.0, 'label': 'ok'}))\n",
+        encoding="utf-8",
+    )
+    single_num_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=[sys.executable, "judge.py"],
+        judge_relpaths=["judge.py"],
+        score_mode="stdout_json",
+        repeats=2,
+    )
+    assert single_num_report["passed"] is True
+    assert single_num_report["reverification"]["scores"] == [1098.0, 1098.0]
