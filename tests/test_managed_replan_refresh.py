@@ -340,12 +340,12 @@ def _read_only_review_prompt(capture):
     return starts[-1]["input"][0]["text"]
 
 
-@pytest.mark.parametrize("provider,reject_again", [("file", False), ("sqlite", False), ("sqlite", True)])
+@pytest.mark.parametrize("provider,reject_again", [("file", False), ("sqlite", False), ("file", True), ("sqlite", True)])
 def test_new_inbox_revision_reopens_rejected_periodic_review_once(
     steward, tmp_path, monkeypatch, provider, reject_again,
 ):
     from tests.capabilities.test_managed_turn_operator_inbox import _deliver
-    from loopx.control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+    from loopx.control_plane.quota.live_decision_turn_reads import pending_delegation_revision, review_delegations
 
     store, runtime, *_ = steward
     service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
@@ -409,6 +409,29 @@ def test_new_inbox_revision_reopens_rejected_periodic_review_once(
     assert calls == [packet["stride_control"]["reference_context_id"]] * 2
     assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
     assert next_replan_attempt(service, actor, fresh, packet["obligation_id"], now_ms=2**53) == (None, None)
+    if reject_again:
+        from loopx.control_plane.collaboration.peers import request
+
+        # A second independent request must survive the previous refusal in
+        # either storage order without replacing the ordinary planning hint.
+        second = request(runtime.coordination_runtime_root, runtime.registry_path, actor["goal_id"], "peer",
+                         agent, "another-review", {
+                             "schema_version": "collaboration_brief_v0", "purpose": "Verify the next artifact",
+                             "context": "Inspect the independent report", "constraints": [], "inputs": [],
+                             "acceptance": ["Verify the report"], "return_requirement": "Return the findings",
+                         })
+        assert second["request_id"] != incoming["request_id"]
+        updated = current()
+        revisions = review_delegations(updated, agent)
+        assert isinstance(revisions, list) and set(revisions) == {r["request_id"] + ":1" for r in (incoming, second)}
+        assert pending_delegation_revision(updated, agent) == revisions[0]
+        assert review_delegations(updated, "other") is None
+        assert updated["replan_action_packet"]["stride_control"] == packet["stride_control"]
+        completed = parse_timestamp(store.load_turn(sid, retry["turn_id"])["completed_at"])
+        due = int((completed.timestamp() + 120) * 1000)
+        assert next_replan_attempt(service, actor, updated, packet["obligation_id"], now_ms=due - 1) == (None, due)
+        candidate, delay = next_replan_attempt(service, actor, updated, packet["obligation_id"], now_ms=due)
+        assert candidate == failed["client_turn_id"].removeprefix("managed.") + ".review.2" and delay is None
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
