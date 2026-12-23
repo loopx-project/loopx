@@ -1018,3 +1018,46 @@ test("cadence continuation requires attributable subsequent delivery beyond the 
   assert.equal(replay({...work, progress_observation: {...progress, result_class: "advanced", evidence_ids: [alias]}},
     alias).evidence_ref, null);
 });
+
+test("periodic review can compare successful work before a metric or a repair fails", () => {
+  const work = (time: number, todo: string): SourcedRow => ({...pair(time, todo)[0], delivery_outcome: "outcome_progress",
+    progress_observation: null, health_check: "Imported sample " + time});
+  const first = work(1, "todo_alpha"), second = work(2, "todo_beta"), third = work(3, "todo_beta");
+  const trigger = {kind: "periodic_review_due", agent_id: request.agent_id,
+    oldest_counted_generated_at: second.generated_at, latest_generated_at: third.generated_at};
+  const review = (rows: JsonObject[], triggers: JsonObject[] = [trigger]) =>
+    projectReplanContext({...request, rows, obligation: {...request.obligation, triggers}});
+  const sample = (context: JsonObject) => ((context.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  const input = [first, second, third, pair(3, "todo_beta")[1], third];
+  const result = review(input);
+  const examples = sample(result);
+  assert.deepEqual(examples.map(item => item.todo_id), ["todo_beta", "todo_alpha", "todo_beta"]);
+  assert.deepEqual(examples.map(item => evidenceRows(result).find(entry => entry.evidence_ref === item.evidence_ref)?.generated_at), [third.generated_at, first.generated_at, second.generated_at]);
+  assert.deepEqual(evidenceRows(result).map(item => item.evidence_ref),
+    evidenceRows(review(input, [])).map(item => item.evidence_ref));
+  for (const item of examples) {
+    const original = resolvedEvidence(projectReplanContext({...request, operation: "resolve", rows: input,
+      evidence_ref: item.evidence_ref}));
+    assert.equal(original.todo_id, item.todo_id);
+    assert.equal(original._source_facts, undefined);
+  }
+  assert.deepEqual(sample(review([second, third])).map(item => item.todo_id), ["todo_beta", "todo_beta"]);
+  assert.deepEqual(sample(review([first, third])).map(item => item.todo_id), ["todo_beta", "todo_alpha"]);
+  assert.deepEqual(sample(review(input, [])), []);
+  assert.deepEqual(sample(review(input, [{...trigger, agent_id: "peer"}])), []);
+  assert.deepEqual(sample(review([third, {...second, health_check: third.health_check}])), []);
+  assert.deepEqual(sample(review([third, {...second, progress_observation: {...progress,
+    work_item_id: "todo_beta", result_class: "advanced"}}])).length, 2);
+  assert.match(String((result.work_comparison as JsonObject).question), /unseen variant and a negative control/);
+  assert.deepEqual(sample(review(input, [{...trigger, oldest_counted_generated_at: row(5).generated_at,
+    latest_generated_at: row(6).generated_at}])), []);
+  for (const other of [third, {...third, generated_at: second.generated_at, observed_at: 2, health_check: "Retry"},
+    pair(2, "todo_beta")[1], {...second, classification: "quota_monitor_poll"},
+    {...second, delivery_outcome: "outcome_gap"}, {...second, agent_id: "peer"},
+    {...second, goal_id: "elsewhere"}, {...second, _source_facts: null},
+    {...second, _source_facts: {...second._source_facts, goal_ref: {goal_id: "goal-a", goal_instance_id: "retired"}}},
+    {...second, progress_observation: {...progress, work_item_id: "todo_beta", result_class: "blocked"}},
+    {...second, progress_observation: {...progress, work_item_id: "todo_alpha", result_class: "advanced"}}]) {
+    assert.deepEqual(sample(review([third, other])), []);
+  }
+});
