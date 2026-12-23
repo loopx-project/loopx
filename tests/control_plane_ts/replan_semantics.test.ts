@@ -1690,3 +1690,18 @@ test("handoff preserves v0 identity, explicit review and bounded executor histor
   assert.equal(projectReplanSemantics({operation, event: "pending",
     ledger: {...active, acknowledged_revisions: acks}}).review, null);
 });
+
+test("the first required Vision cannot discharge its obligation with another review's context", () => {
+  const current = {...obligation, replan_context: {context_id: defaultContextId}};
+  const qualify = (id: string) => projectReplanSemantics({operation: "qualify", obligation: current,
+    agent_vision: {...vision, stride_decision: strideDecision(defaultObligationId, id)}});
+  const foreign = "replan-context-" + "2".repeat(24);
+  const rejected = qualify(foreign);
+  assert.equal(rejected.accepted, false);
+  assert.equal(rejected.reason_code, "stride_review_basis_mismatch");
+  assert.deepEqual(rejected.satisfying_outcomes, []);
+  const recovery = rejected.context_recovery as JsonObject;
+  assert.equal(recovery.received_context_id, foreign);
+  assert.deepEqual(recovery.replan_context, current.replan_context);
+  assert.deepEqual(qualify(defaultContextId).satisfying_outcomes, ["fresh_vision_path_outcome"]);
+});

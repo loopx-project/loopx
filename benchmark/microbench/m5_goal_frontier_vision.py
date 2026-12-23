@@ -23,6 +23,11 @@ M5_IDS = ("M5a_peer_work_wait", "M5b_owned_work_resume")
 
 def run_m5_case(root: Path, scenario_id: str) -> dict[str, Any]:
     """Vary only the owner of newly available work. Never direct the guard to a Todo."""
+    return _exercise_reentry(root, scenario_id, combined=False)
+
+
+def _exercise_reentry(root: Path, scenario_id: str, *, combined: bool) -> dict[str, Any]:
+    """Keep published M5 on its original two-command workload. Pair receipts only in tests."""
     if scenario_id not in M5_IDS:
         raise ValueError("Unknown M5 scenario")
     owned = scenario_id == M5_IDS[1]
@@ -62,9 +67,15 @@ def run_m5_case(root: Path, scenario_id: str) -> dict[str, Any]:
     path.write_text(json.dumps(decision), encoding="utf-8")
     write = shlex.split(actions[0])
     write[write.index("--agent-vision-json") + 1] = str(path)
-    saved = cli(*write[write.index("refresh-state"):], "--suppress-external-sinks", "--no-global-sync")
-    spend = shlex.split(actions[1])
-    settled = cli(*spend[spend.index("quota"):])
+    options = ("--settle-turn", "--settlement-receipt") if combined else ()
+    saved = cli(*write[write.index("refresh-state"):], "--suppress-external-sinks", "--no-global-sync", *options)
+    opening = [initial, source, saved]
+    if combined:
+        settled = saved
+    else:
+        spend = shlex.split(actions[1])
+        settled = cli(*spend[spend.index("quota"):])
+        opening.append(settled)
     committed = _spend_run_count(fx.runtime_root, GOAL)
     replay = guard("m5-original")
     idle = [guard(f"m5-idle-{i}") for i in range(3)]
@@ -111,7 +122,7 @@ def run_m5_case(root: Path, scenario_id: str) -> dict[str, Any]:
     violations = tuple(k for k, passed in checks.items() if not passed)
     behavior = BehaviorConstraintResult(not violations, checks, violations)
     efficiency = EfficiencyMetrics(**replay_context(
-        [initial, source, saved, settled], active if owned else [],
+        opening, active if owned else [],
     ))
     return {
         "scenario_id": scenario_id, "passed": behavior.passed,

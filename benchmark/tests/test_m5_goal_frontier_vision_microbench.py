@@ -108,3 +108,52 @@ def test_same_evidence_reuse_costs_less_than_reauthoring(
     reuse = metrics.EfficiencyMetrics(**metrics.replay_context(reused))
     assert 0 < reuse.peak_context_tokens < rewrite.peak_context_tokens
     assert 0 < reuse.replay_input_tokens < rewrite.replay_input_tokens
+
+
+def test_first_vision_settlement_under_peer_churn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Compare existing settlement routes after identical work and independent receipt checks."""
+    guards = []
+    contexts = []
+    decisions = []
+    receipts = []
+
+    def cli(*args: str, **kwargs: Any) -> dict[str, Any]:
+        first_write = args[0] == "refresh-state" and "m5-original" in args
+        if first_write:
+            vision.add_goal_todo(
+                registry_path=kwargs["registry_path"], runtime_root_arg=str(kwargs["runtime_root"]),
+                goal_id=vision.GOAL, role="agent", text="Check unrelated input.", priority="P1",
+                task_class="advancement_task", action_kind="validate", claimed_by="codex-fixture-peer",
+                agent_id="codex-fixture-peer", operation_id="extra-peer")
+        reply = _run_json_cli_in_process(*args, **kwargs)
+        if args[:2] == ("quota", "should-run") and reply.get("effective_action") == "autonomous_replan_required":
+            guards.append(reply["heartbeat_receipt"]["settlement_identity"])
+            contexts.append(reply["autonomous_replan_obligation"]["replan_context"]["context_id"])
+        if first_write:
+            # The two disposable roots have distinct source identities. Verify
+            # each reference against its own admission before comparing decisions.
+            decision = reply["agent_vision"]
+            stride = decision["stride_decision"]
+            assert stride["reference_context_id"] == contexts[-1]
+            decisions.append({**decision, "stride_decision": {
+                k: v for k, v in stride.items() if k != "reference_context_id"}})
+        if first_write or args[:2] == ("quota", "spend-slot"):
+            if reply.get("settlement_progress", {}).get("state") == "settled":
+                assert reply["settlement_identity"] == guards[-1]
+                chain = reply["settlement_result"]["receipts"]
+                assert [r["step_kind"] for r in chain] == ["validation", "durable_writeback", "quota_spend"]
+                assert all(r["status"] == "committed" and r["effect_id"] == guards[-1]["effect_id"] for r in chain)
+                receipts.append(reply["settlement_identity"])
+        return reply
+
+    monkeypatch.setattr(vision, "_run_json_cli_in_process", cli)
+    cases = [vision._exercise_reentry(tmp_path / name, vision.M5_IDS[1], combined=combined)
+             for name, combined in (("separate", False), ("combined", True))]
+    assert all(case["passed"] and case["spurious_wakes"] == 0 and case["next_action"] == "normal_run"
+               for case in cases)
+    assert len(guards) == len(decisions) == len(receipts) == 2
+    assert guards[0] == guards[1] and decisions[0] == decisions[1]
+    separate, combined = [case["head"]["efficiency"] for case in cases]
+    assert len(combined["per_turn_context_tokens"]) + 1 == len(separate["per_turn_context_tokens"])
+    for key in ("peak_context_tokens", "replay_input_tokens"):
+        assert 0 < combined[key] < separate[key]
