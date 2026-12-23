@@ -286,16 +286,33 @@ def evaluate_abba_block(
         if a_arms == b_arms and None not in a_arms:
             disqualification_reasons.append("treatment_arm_identical_to_baseline")
 
-        # Optional explicit factor diff check (fail closed if >1 factor changed).
-        a_cfg = slot_map["A1"].get("factor_config")
-        b_cfg = slot_map["B1"].get("factor_config")
-        if isinstance(a_cfg, Mapping) and isinstance(b_cfg, Mapping):
-            all_keys = set(a_cfg.keys()) | set(b_cfg.keys())
-            changed_keys = sorted(k for k in all_keys if a_cfg.get(k) != b_cfg.get(k))
-            if len(changed_keys) != 1:
+        # Optional explicit factor diff check across all 4 slots (fail closed if A1!=A2, B1!=B2,
+        # partially missing configs, >1 factor changed, or changed key != declared factor_name).
+        cfg_by_pos = {pos: slot_map[pos].get("factor_config") for pos in ("A1", "B1", "B2", "A2")}
+        present_cfgs = {pos: cfg for pos, cfg in cfg_by_pos.items() if isinstance(cfg, Mapping)}
+        if present_cfgs:
+            if len(present_cfgs) != 4:
+                missing_cfgs = sorted(p for p in ("A1", "B1", "B2", "A2") if p not in present_cfgs)
                 disqualification_reasons.append(
-                    f"single_factor_violation:changed_keys={','.join(changed_keys) or 'none'}"
+                    f"incomplete_factor_config:{','.join(missing_cfgs)}"
                 )
+            else:
+                a1_cfg, a2_cfg = present_cfgs["A1"], present_cfgs["A2"]
+                b1_cfg, b2_cfg = present_cfgs["B1"], present_cfgs["B2"]
+                if dict(a1_cfg) != dict(a2_cfg):
+                    disqualification_reasons.append("inconsistent_baseline_factor_config:A1!=A2")
+                if dict(b1_cfg) != dict(b2_cfg):
+                    disqualification_reasons.append("inconsistent_treatment_factor_config:B1!=B2")
+                all_keys = set(a1_cfg.keys()) | set(b1_cfg.keys())
+                changed_keys = sorted(k for k in all_keys if a1_cfg.get(k) != b1_cfg.get(k))
+                if len(changed_keys) != 1:
+                    disqualification_reasons.append(
+                        f"single_factor_violation:changed_keys={','.join(changed_keys) or 'none'}"
+                    )
+                elif factor_name != "unknown_factor" and changed_keys[0] != factor_name:
+                    disqualification_reasons.append(
+                        f"changed_key_mismatch:expected={factor_name}:observed={changed_keys[0]}"
+                    )
 
     # Local fixed subscription & desktop-unchanged enforcement.
     for pos, slot in slot_map.items():

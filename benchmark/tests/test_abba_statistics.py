@@ -500,3 +500,42 @@ def test_cross_pr_prefixed_overhead_metric_direction_and_study_manifest_cli(tmp_
     assert rep["campaign_id"] == "study_vliw_cli"
     assert rep["overview"]["formal_8h_blocks"] == 1
     assert rep["factor_summaries"]["auto_fold"]["formal_mean_signed_improvement"] == pytest.approx(8.0)
+
+
+def test_repeated_arm_factor_config_drift_in_b2_or_a2_disqualifies_formal_block() -> None:
+    # Positive control: A1==A2 and B1==B2 with sole diff on declared factor `auto_fold`.
+    clean_block = _make_block("clean-1", (10.0, 12.0, 12.0, 10.0), factor_name="auto_fold")
+    clean_ev = evaluate_abba_block(clean_block)
+    assert clean_ev["qualification"] == "formal_8h_abba"
+    clean_camp = evaluate_abba_campaign([clean_block], campaign_id="clean-camp")
+    assert clean_camp["overview"]["formal_8h_blocks"] == 1
+    assert clean_camp["overview"]["formal_claim_eligible"] is True
+
+    # Introducing a second factor (`session_retrieval=True`) in B1, B2, OR A2 MUST disqualify formal eligibility.
+    for pos in ("B1", "B2", "A2"):
+        is_b = pos in {"B1", "B2"}
+        confounded = _make_block(
+            f"confounded-{pos}",
+            (10.0, 12.0, 12.0, 10.0),
+            factor_name="auto_fold",
+            slot_overrides={
+                pos: {
+                    "factor_config": {
+                        "auto_fold": is_b,
+                        "stride": "default",
+                        "session_retrieval": True,
+                    }
+                }
+            },
+        )
+        ev = evaluate_abba_block(confounded)
+        assert ev["qualification"] == "disqualified", (pos, ev["disqualification_reasons"])
+        camp = evaluate_abba_campaign([confounded], campaign_id=f"camp-{pos}")
+        assert camp["overview"]["formal_8h_blocks"] == 0
+        assert camp["overview"]["formal_claim_eligible"] is False
+
+    # Sole changed key mismatching declared factor_name must also fail closed.
+    wrong_key = _make_block("wrong-key", (10.0, 12.0, 12.0, 10.0), factor_name="stride")
+    wrong_ev = evaluate_abba_block(wrong_key)
+    assert wrong_ev["qualification"] == "disqualified"
+    assert any("changed_key_mismatch" in r for r in wrong_ev["disqualification_reasons"])
