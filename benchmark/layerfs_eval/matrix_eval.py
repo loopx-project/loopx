@@ -268,7 +268,23 @@ def evaluate_matrix(
     bootstrap_samples: int = 1000,
     seed: int = 42,
 ) -> MatrixReport:
-    """Aggregate paired records into an RFC-compliant M2/M3 MatrixReport."""
+    """Aggregate paired records into an RFC-compliant M2/M3 MatrixReport.
+
+    Enforces a single fixed aggregate budget across all records so cell over-budget
+    counts, warnings, and Markdown headers always share one denominator and threshold.
+    """
+    mismatched = [
+        (r.task_id, r.seed, _cell_key(r.policy, r.substrate), r.budget_limit_usd)
+        for r in records
+        if abs(r.budget_limit_usd - budget_limit_usd) > 1e-9
+    ]
+    if mismatched:
+        sample_task, sample_seed, sample_cell, sample_limit = mismatched[0]
+        raise ValueError(
+            f"mismatched budget_limit_usd: study limit {budget_limit_usd:.4f} USD != "
+            f"record limit {sample_limit:.4f} USD at ({sample_task}, seed={sample_seed}, cell={sample_cell})"
+        )
+
     grouped: dict[str, list[AttemptRecord]] = {}
     for r in records:
         key = _cell_key(r.policy, r.substrate)
