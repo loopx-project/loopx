@@ -119,11 +119,17 @@ def _signed_improvement(raw_delta: float, polarity: str) -> float:
 
 
 def _normalize_overhead_dimension(slot: Mapping[str, Any], key: str) -> float | None:
+    prefixed = f"control_plane_{key}"
     overhead = slot.get("control_plane_overhead")
-    if isinstance(overhead, Mapping) and key in overhead:
-        return _non_negative_float(overhead.get(key))
+    if isinstance(overhead, Mapping):
+        if key in overhead:
+            return _non_negative_float(overhead.get(key))
+        if prefixed in overhead:
+            return _non_negative_float(overhead.get(prefixed))
     if key in slot:
         return _non_negative_float(slot.get(key))
+    if prefixed in slot:
+        return _non_negative_float(slot.get(prefixed))
     if key == "wall_overhead_ratio":
         ratio = _non_negative_float(slot.get("control_plane_overhead_ratio"))
         if ratio is not None:
@@ -590,6 +596,25 @@ def audit_campaign_diversity(blocks: Sequence[Mapping[str, Any]]) -> dict[str, A
     }
 
 
+def _resolve_summary_polarity(summary: Mapping[str, Any]) -> str:
+    """Resolve score polarity from score_polarity, PR #12102 metric_direction/higher_is_better, or PR #12155 metadata."""
+    for candidate in (summary.get("score_polarity"), summary.get("metric_direction")):
+        val = _non_empty_str(candidate)
+        if val in VALID_POLARITIES:
+            return val
+    hib = summary.get("higher_is_better")
+    if isinstance(hib, bool):
+        return "higher_is_better" if hib else "lower_is_better"
+    ckpt = summary.get("checkpoint_info")
+    if isinstance(ckpt, Mapping):
+        for nested in (ckpt, ckpt.get("paired_eligibility")):
+            if isinstance(nested, Mapping):
+                val = _non_empty_str(nested.get("score_polarity"))
+                if val in VALID_POLARITIES:
+                    return val
+    return "higher_is_better"
+
+
 def adapt_ckpt_ablation_summary(
     summary: Mapping[str, Any],
     *,
@@ -597,9 +622,12 @@ def adapt_ckpt_ablation_summary(
     benchmark_family: str,
     case_id: str,
     signal_axis: str = "uplift_discriminator",
-    score_polarity: str = "higher_is_better",
+    score_polarity: str | None = None,
 ) -> list[dict[str, Any]]:
     """Convert raw ckpt_ablation.py output into canonical ABBA block records."""
+    resolved_polarity = (
+        score_polarity if score_polarity is not None else _resolve_summary_polarity(summary)
+    )
     slot_results = summary.get("slot_results")
     if not isinstance(slot_results, Sequence) or isinstance(slot_results, (str, bytes)):
         raise ValueError("ckpt_ablation summary must contain a 'slot_results' sequence")
@@ -646,7 +674,7 @@ def adapt_ckpt_ablation_summary(
                 "benchmark_family": benchmark_family,
                 "case_id": case_id,
                 "signal_axis": signal_axis,
-                "score_polarity": score_polarity,
+                "score_polarity": resolved_polarity,
                 "slots": slots,
             }
         )
@@ -816,11 +844,66 @@ def render_abba_report_markdown(report: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _adapt_study_manifest_groups(data: Mapping[str, Any]) -> list[dict[str, Any]]:
+    blocks: list[dict[str, Any]] = []
+    for group in data.get("groups", []):
+        if not isinstance(group, Mapping):
+            continue
+        raw_slots = group.get("slots")
+        if not isinstance(raw_slots, list) or len(raw_slots) != 4:
+            continue
+        if any(not isinstance(s, Mapping) or s.get("status") != "completed" for s in raw_slots):
+            continue
+        min_sec = _non_negative_float(group.get("min_active_compute_seconds")) or FORMAL_SLOT_ACTIVE_SECONDS_MIN
+        budget_policy = f"pure_active_ge_{int(round(min_sec))}s"
+        factor = _non_empty_str(group.get("factor")) or "unspecified_factor"
+        blocks.append(
+            {
+                "block_id": _non_empty_str(group.get("group_id")) or "unknown-group",
+                "factor_name": factor,
+                "benchmark_family": _non_empty_str(group.get("benchmark_family")) or "checkpoint_abba",
+                "case_id": _non_empty_str(group.get("task_id")) or "unknown_case",
+                "signal_axis": _non_empty_str(group.get("stage")) or "unspecified",
+                "score_polarity": _non_empty_str(group.get("score_polarity")) or "higher_is_better",
+                "slots": [
+                    {
+                        "abba_position": s.get("position"),
+                        "arm_id": f"{factor}:{group.get('baseline_value') if s.get('arm') == 'baseline' else group.get('treatment_value')}",
+                        "factor_config": s.get("factor_settings"),
+                        "checkpoint_sha256": group.get("checkpoint_sha256"),
+                        "model": group.get("model_id"),
+                        "reasoning_effort": group.get("reasoning_effort"),
+                        "budget_policy": budget_policy,
+                        "frozen_judge_digest": s.get("observed_frozen_judge_digest", group.get("frozen_judge_digest")),
+                        "compute_origin": "local_fixed_subscription",
+                        "desktop_unchanged": True,
+                        "active_compute_seconds": s.get("active_compute_seconds"),
+                        "excluded_non_active_seconds": s.get("excluded_non_active_seconds"),
+                        "score": s.get("score"),
+                        "control_plane_wall_overhead_ratio": s.get("control_plane_wall_overhead_ratio"),
+                        "control_plane_context_overhead_ratio": s.get("control_plane_context_overhead_ratio"),
+                        "control_plane_tool_overhead_ratio": s.get("control_plane_tool_overhead_ratio"),
+                        "billing_usd": s.get("billing_usd", "unknown"),
+                    }
+                    for s in raw_slots
+                ],
+            }
+        )
+    return blocks
+
+
 def _load_blocks_from_json(path: Path) -> tuple[str, list[dict[str, Any]]]:
     data = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(data, Mapping) and "blocks" in data and isinstance(data["blocks"], list):
         campaign_id = _non_empty_str(data.get("campaign_id")) or path.stem
         return campaign_id, data["blocks"]
+    if (
+        isinstance(data, Mapping)
+        and data.get("schema_version") == "benchmark_abba_study_manifest_v0"
+        and isinstance(data.get("groups"), list)
+    ):
+        campaign_id = _non_empty_str(data.get("study_id")) or path.stem
+        return campaign_id, _adapt_study_manifest_groups(data)
     if isinstance(data, Mapping) and "slot_results" in data:
         campaign_id = _non_empty_str(data.get("campaign_id")) or path.stem
         blocks = adapt_ckpt_ablation_summary(
@@ -829,12 +912,14 @@ def _load_blocks_from_json(path: Path) -> tuple[str, list[dict[str, Any]]]:
             benchmark_family=_non_empty_str(data.get("benchmark_family")) or "unknown",
             case_id=_non_empty_str(data.get("case_id")) or path.stem,
             signal_axis=_non_empty_str(data.get("signal_axis")) or "uplift_discriminator",
-            score_polarity=_non_empty_str(data.get("score_polarity")) or "higher_is_better",
+            score_polarity=_resolve_summary_polarity(data),
         )
         return campaign_id, blocks
     if isinstance(data, list):
         return path.stem, data
-    raise ValueError("Input JSON must contain 'blocks', 'slot_results', or a top-level list of blocks")
+    raise ValueError(
+        "Input JSON must contain 'blocks', 'slot_results', benchmark_abba_study_manifest_v0 'groups', or a top-level list of blocks"
+    )
 
 
 def _parser() -> argparse.ArgumentParser:

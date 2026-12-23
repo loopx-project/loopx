@@ -388,3 +388,115 @@ def test_adapt_ckpt_ablation_summary_and_cli_entrypoint(tmp_path: Path) -> None:
     emitted = json.loads(out.read_text(encoding="utf-8"))
     assert emitted["overview"]["formal_8h_blocks"] == 1
     assert emitted["factor_summaries"]["session_retrieval"]["formal_mean_signed_improvement"] == pytest.approx(6.0)
+
+
+def test_cross_pr_prefixed_overhead_metric_direction_and_study_manifest_cli(tmp_path: Path) -> None:
+    """Verify PR #12184 control_plane_* overhead keys, PR #12102 metric_direction, and PR #12180 study manifests."""
+    # 1. PR #12102 summary with metric_direction='lower_is_better' and PR #12184 control_plane_*_overhead_ratio keys.
+    vliw_summary = {
+        "campaign_id": "vliw-lower-is-better",
+        "factor_name": "auto_fold",
+        "benchmark_family": "edgebench",
+        "case_id": "vliw_kernel_optimization",
+        "metric_direction": "lower_is_better",
+        "higher_is_better": False,
+        "checkpoint_info": {"checkpoint_sha256": "a" * 64, "frozen_judge_digest": "b" * 64},
+        "plan": {
+            "model": "gpt-5.4",
+            "reasoning_effort": "xhigh",
+            "budget_policy": "active_8h_per_slot",
+            "compute_origin": "local_fixed_subscription",
+            "desktop_unchanged": True,
+        },
+        "slot_results": [
+            {
+                "pair_id": "vliw-pair-1",
+                "abba_position": pos,
+                "arm_id": "arm1_auto_fold" if pos in {"B1", "B2"} else "arm0_baseline",
+                "peak_score": sc,
+                "active_compute_seconds": 41_803.867,
+                "control_plane_overhead": {
+                    "control_plane_wall_overhead_ratio": 0.000321,
+                    "control_plane_context_overhead_ratio": 0.000441,
+                    "control_plane_tool_overhead_ratio": 0.001211,
+                },
+                "billing_usd": "unknown",
+            }
+            for pos, sc in (("A1", 1098.0), ("B1", 1090.0), ("B2", 1090.0), ("A2", 1098.0))
+        ],
+    }
+    adapted = adapt_ckpt_ablation_summary(
+        vliw_summary,
+        factor_name="auto_fold",
+        benchmark_family="edgebench",
+        case_id="vliw_kernel_optimization",
+    )
+    ev = evaluate_abba_block(adapted[0])
+    assert ev["qualification"] == "formal_8h_abba"
+    assert ev["disqualification_reasons"] == []
+    assert ev["diagnostic_reasons"] == []
+    assert ev["statistics"]["score_polarity"] == "lower_is_better"
+    assert ev["statistics"]["signed_improvement"] == pytest.approx(8.0)
+
+    # 2. Exceeding 5% on PR #12184 control_plane_context_overhead_ratio (like real Dec-18 Grid 7.67%) must disqualify!
+    grid_over = json.loads(json.dumps(adapted[0]))
+    grid_over["slots"][1]["control_plane_overhead"]["control_plane_context_overhead_ratio"] = 0.076662
+    ev_over = evaluate_abba_block(grid_over)
+    assert ev_over["qualification"] == "disqualified"
+    assert any("control_plane_overhead_ge_5pct" in r for r in ev_over["disqualification_reasons"])
+
+    # 3. CLI evaluate directly consuming a PR #12180 benchmark_abba_study_manifest_v0 JSON file.
+    manifest_json = {
+        "schema_version": "benchmark_abba_study_manifest_v0",
+        "study_id": "study_vliw_cli",
+        "groups": [
+            {
+                "group_id": "auto_fold__vliw_deep_1098",
+                "factor": "auto_fold",
+                "task_id": "vliw_kernel_optimization",
+                "stage": "deep_high_context",
+                "checkpoint_sha256": "a" * 64,
+                "frozen_judge_digest": "b" * 64,
+                "model_id": "gpt-5.4",
+                "reasoning_effort": "xhigh",
+                "min_active_compute_seconds": 28800.0,
+                "baseline_value": "off",
+                "treatment_value": "watermark_75pct",
+                "score_polarity": "lower_is_better",
+                "slots": [
+                    {
+                        "position": pos,
+                        "arm": "treatment" if pos in {"B1", "B2"} else "baseline",
+                        "status": "completed",
+                        "factor_settings": {
+                            "auto_fold": "watermark_75pct" if pos in {"B1", "B2"} else "off",
+                            "stride": "fixed_default",
+                            "session_retrieval": "off",
+                            "turn_memory": "off",
+                        },
+                        "active_compute_seconds": 29000.0,
+                        "excluded_non_active_seconds": 1200.0,
+                        "score": 1090.0 if pos in {"B1", "B2"} else 1098.0,
+                        "observed_frozen_judge_digest": "b" * 64,
+                        "control_plane_wall_overhead_ratio": 0.01,
+                        "control_plane_context_overhead_ratio": 0.015,
+                        "control_plane_tool_overhead_ratio": 0.012,
+                        "billing_usd": "unknown",
+                    }
+                    for pos in ("A1", "B1", "B2", "A2")
+                ],
+            }
+        ],
+    }
+    m_path = tmp_path / "study-manifest.json"
+    m_path.write_text(json.dumps(manifest_json), encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-m", "benchmark.runtime.abba_statistics", "evaluate", "--input", str(m_path)],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    rep = json.loads(proc.stdout)
+    assert rep["campaign_id"] == "study_vliw_cli"
+    assert rep["overview"]["formal_8h_blocks"] == 1
+    assert rep["factor_summaries"]["auto_fold"]["formal_mean_signed_improvement"] == pytest.approx(8.0)
