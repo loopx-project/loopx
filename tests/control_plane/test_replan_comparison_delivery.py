@@ -83,3 +83,79 @@ def test_review_keeps_all_work_but_defers_extra_validation_to_exact_read(tmp_pat
     assert report["validation_evidence_omitted"] == 1
     full = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]["agent_report"]
     assert full["validation_evidence"] == ["One observation.", "Additional detail."]
+
+
+def test_historical_surface_diversity_does_not_starve_recent_journaled_work_reports(tmp_path):
+    def change(i, work, journal):
+        if i < 28:
+            work.pop("turn_journal_key", None)
+            work["todo_id"] = f"todo_hist_{i:02d}"
+            work["settlement_identity"]["todo_id"] = work["todo_id"]
+            work["settlement_identity"]["effect_id"] = (
+                f"{GOAL_ID}:{work['agent_id']}:{work['todo_id']}:patch-{i}"
+            )
+            work["health_check"] = f"Historical surface check {i}."
+            work["progress_observation"] = {
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "advanced",
+                "surface_id": f"surface_{i:02d}",
+                "work_item_id": work["todo_id"],
+                "fingerprint": f"{i:016x}",
+            }
+
+    review, args = _review(tmp_path, change=change, count=30)
+    examples = review["work_comparison"]["examples"]
+    assert len(review["evidence"]) == 24
+    recent_items = [item for item in examples if "agent_report" in item]
+    assert [item["agent_report"]["work_evidence"][1] for item in recent_items] == [
+        "Added exception 29 for short edits.",
+        "Added exception 28 for short edits.",
+    ]
+    for item in recent_items:
+        read = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]
+        assert read["agent_report"]["work_evidence"] == item["agent_report"]["work_evidence"]
+
+
+def test_pre_window_leads_only_fill_remaining_slots_without_displacing_in_window_repairs(tmp_path):
+    def change(i, work, journal):
+        if i == 1:
+            work["todo_id"] = "todo_pre_other"
+            work["settlement_identity"]["todo_id"] = "todo_pre_other"
+            work["settlement_identity"]["effect_id"] = (
+                f"{GOAL_ID}:{work['agent_id']}:todo_pre_other:patch-{i}"
+            )
+            work.pop("turn_journal_key", None)
+        elif i == 3:
+            work["classification"] = "quota_monitor_poll"
+            work.pop("turn_journal_key", None)
+
+    review, args = _review(tmp_path, change=change, count=8)
+    # Re-project with the last 6 runs (i=2..7) as the active periodic window so i=0 (same Todo)
+    # and i=1 (other Todo) are pre-window while i=2,4,5,6,7 are 5 in-window journaled repairs.
+    from loopx.control_plane.work_items.replan_context_codec import project_replan_context as _project
+    obligation = {
+        "schema_version": "autonomous_replan_obligation_v0",
+        "obligation_id": "replan-" + "b" * 16,
+        "triggers": [{
+            "kind": "periodic_review_due",
+            "agent_id": args["agent_id"],
+            "oldest_counted_generated_at": "2026-08-18T01:00:02Z",
+            "latest_generated_at": "2026-08-18T01:00:07.500Z",
+        }],
+    }
+    ctx = _project(**args, obligation=obligation)
+    examples = ctx["work_comparison"]["examples"]
+    assert len(examples) == 6
+    shown_refs = {row["evidence_ref"] for row in ctx["evidence"]}
+    for item in examples:
+        assert item["evidence_ref"] in shown_refs
+    journaled_notes = {
+        item["agent_report"]["work_evidence"][1]
+        for item in examples
+        if "agent_report" in item
+    }
+    expected_in_window = {
+        f"Added exception {idx} for short edits."
+        for idx in (2, 4, 5, 6, 7)
+    }
+    assert expected_in_window.issubset(journaled_notes), journaled_notes
