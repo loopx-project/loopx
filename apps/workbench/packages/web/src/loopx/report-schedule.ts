@@ -36,7 +36,7 @@ export function scheduleFields(config: Configuration): ScheduleFields | null {
     || !/^\d{1,2}$/.test(r.BYMINUTE ?? '0') || Number(r.BYMINUTE ?? 0) > 59
     || (r.FREQ === 'DAILY' ? r.BYDAY !== undefined : !canonicalDays(r.BYDAY ?? ''))
     || (s.start_date !== undefined && (typeof s.start_date !== 'string' || !validDate(s.start_date)))) return null;
-  return { frequency: r.FREQ as ScheduleFields['frequency'], day: r.BYDAY ? canonicalDays(r.BYDAY)! : 'MO',
+  return { frequency: r.FREQ as ScheduleFields['frequency'], day: r.BYDAY ? canonicalDays(r.BYDAY)! : '',
     time: `${r.BYHOUR.padStart(2, '0')}:${(r.BYMINUTE ?? '0').padStart(2, '0')}`, startDate: String(s.start_date ?? '') };
 }
 export function changeReportSchedule(config: Configuration, fields: ScheduleFields): Configuration {
