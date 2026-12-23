@@ -1058,6 +1058,8 @@ test("periodic review can compare successful work before a metric or a repair fa
   const question = String((result.work_comparison as JsonObject).question);
   assert.match(question, /unseen variant and a negative control/);
   assert.match(question, /only the fact that should change/);
+  assert.match(question, /wrong fix.*pass/);
+  assert.match(question, /retain.*executable/i);
   assert.match(question, /Unrelated work needs no joint action/);
   assert.doesNotMatch(question, /next_probe/); // Authoring belongs to writeback.
   const obligation = "replan-" + "a".repeat(16);

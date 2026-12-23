@@ -70,3 +70,16 @@ def test_recreated_goal_cannot_read_a_prior_lifetime_report(tmp_path):
     assert "agent_report" in item
     with pytest.raises(ValueError, match="evidence reference is unavailable"):
         project_replan_context(**args, evidence_ref=item["evidence_ref"])
+
+
+def test_review_keeps_all_work_but_defers_extra_validation_to_exact_read(tmp_path):
+    def change(i, work, journal):
+        journal["host_result"]["validation_evidence"] = ["One observation.", "Additional detail."]
+    review, args = _review(tmp_path, change=change)
+    item = review["work_comparison"]["examples"][0]
+    report = item["agent_report"]
+    assert len(report["work_evidence"]) == 2
+    assert report["validation_evidence"] == ["One observation."]
+    assert report["validation_evidence_omitted"] == 1
+    full = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]["agent_report"]
+    assert full["validation_evidence"] == ["One observation.", "Additional detail."]
