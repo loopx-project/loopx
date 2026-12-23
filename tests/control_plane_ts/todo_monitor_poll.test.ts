@@ -397,6 +397,17 @@ test("timezone-less monitor observation stamps successor clocks in UTC", async (
     const utc = await observe("2026-09-01T12:00:00Z");
     assert.equal(utc.monitor.next_due_at, "2026-09-01T13:00:00Z");
     assert.equal(utc.successor.updated_at, "2026-09-01T12:00:00Z");
+    const padded = await observe("2026-09-01 12:00:00+00:00 ");
+    assert.equal(padded.monitor.next_due_at, "2026-09-01T13:00:00Z");
+    assert.equal(padded.successor.updated_at, "2026-09-01T12:00:00Z");
+    const {store, request} = await seeded();
+    const before = await store.loadAuthority();
+    const rejected = await executeCoordinationMonitorPoll(store, {
+      ...request, observation: {...request.observation, generated_at: "not-a-timestamp"},
+    });
+    assert.equal(rejected.status, "failed");
+    assert.match(String(rejected.reason), /generated_at must be an ISO timestamp/);
+    assert.deepEqual(await store.loadAuthority(), before);
   } finally {
     if (previousTz === undefined) delete process.env.TZ;
     else process.env.TZ = previousTz;

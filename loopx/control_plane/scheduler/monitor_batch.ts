@@ -133,10 +133,12 @@ function planWriteback(input: MonitorBatchInput) {
       if (todo.task_class === "user_gate") Object.assign(todo, {action_kind: "gate", unblocks_todo_id: monitor.todo_id});
     }
     const observedAt = String(observation.generated_at);
-    // parseTodoTimestampMicros matches monitor metadata: a missing offset is UTC.
-    // Date.parse/new Date treat that same token as local time, so successor
-    // updated_at would otherwise drift with the host timezone.
-    const observedMicros = parseTodoTimestampMicros(observedAt);
+    // parseTodoTimestampMicros matches monitor metadata: stripPythonWhitespace
+    // first, and a missing offset is UTC. Date.parse/new Date treat a
+    // timezone-less token as local time, so successor updated_at would
+    // otherwise drift with the host timezone. Keep the original observedAt
+    // on writeback and successor observed_at fields.
+    const observedMicros = parseTodoTimestampMicros(stripPythonWhitespace(observedAt));
     if (observedMicros === null) {
       throw new EffectRuntimeRequestError("generated_at must be an ISO timestamp");
     }
