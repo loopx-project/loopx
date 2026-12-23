@@ -146,7 +146,6 @@
 
 /* ---------- The surface ---------- */
 .gs-canvas, .gs-stack { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
-.gs .acceptance-tree-m1-note { color: var(--gs-warn-ink); }
 .gs .acceptance-tree-curve .curve-point.is-diagnostic_only { stroke: var(--gs-warn-ink); }
 .gs-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; min-width: 0; }
 .gs-grid[data-columns='1'] { grid-template-columns: minmax(0, 1fr); }
@@ -461,8 +460,6 @@ pre.gs-json { min-height: 0; max-height: none; border: 0; padding: 4px 0 8px 24p
 .gs-loop-facts { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-block-end: 14px; color: var(--gs-ink-2); font-size: 13px; }
 .gs-loop-facts > svg { color: var(--gs-ink-2); }
 .gs-loop-facts .ghost { width: auto; min-height: 32px; padding: 0 12px; font-size: 13px; }
-.gs-loop-error { display: flex; align-items: flex-start; gap: 8px; margin-block-end: 12px; color: var(--gs-warn-ink); font-size: 13px; line-height: 1.5; }
-.gs-loop-error > svg { margin-top: 2px; color: var(--warn); }
 .gs-loop-dialog .dialog-actions button { width: auto; }
 
 /* ---------- Narrower: one column, then the bar in two rows ---------- */
