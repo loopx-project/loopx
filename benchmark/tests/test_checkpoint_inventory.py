@@ -683,3 +683,82 @@ def test_root_discovery_flags_sealed_bench_ckpt_missing_components_dir(tmp_path:
     bundle_report = json.loads(bundle_proc.stdout)
     assert bundle_report["summary"]["failed_bundles"] == 1
     assert good_bundle.exists()
+
+
+def test_missing_active_compute_seconds_requires_reseal_while_recorded_zero_is_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import benchmark.runtime.checkpoint_inventory as ci_mod
+
+    tool_sha = _sha256("active-gate-tool")
+    judge_sha = _sha256("active-gate-judge")
+
+    missing_dir = tmp_path / "missing-active" / "bundle"
+    missing_dir.mkdir(parents=True)
+    zero_dir = tmp_path / "zero-active" / "bundle"
+    zero_dir.mkdir(parents=True)
+
+    def _make_verified(active_val: float | None, ckpt_tag: str) -> dict[str, Any]:
+        pm: dict[str, Any] = {
+            "native_session": {"tool_schema_sha256": tool_sha},
+            "score_receipt": {"frozen_judge_digest": judge_sha},
+            "paired_eligibility": {"paired_eligible": True, "score_polarity": "lower_is_better"},
+        }
+        if active_val is not None:
+            pm["active_compute_seconds"] = active_val
+        return {
+            "ok": True,
+            "integrity_verified": True,
+            "entity_archive_verified": True,
+            "checkpoint_sha256": _sha256(ckpt_tag),
+            "task_id": "vliw_kernel_optimization",
+            "stage": "mid_progress",
+            "score": 1098.0,
+            "turn_id": "t10",
+            "seq": 10,
+            "visible_history_sha256": _sha256(f"hist-{ckpt_tag}"),
+            "workspace_file_count": 4,
+            "settled_effect_ids": ["e1"],
+            "dead_end_fingerprints": [],
+            "manifest": {"point_metadata": pm, "artifact_witness": {"external_state": []}},
+        }
+
+    # 1. Missing active_compute_seconds (None) MUST stay reseal_recommended & fail strict CLI (exit 3).
+    rec_missing = audit_checkpoint_bundle(
+        missing_dir,
+        root=tmp_path,
+        verify_fn=lambda _p: _make_verified(None, "ckpt-missing-active"),
+    )
+    assert rec_missing.ok is True
+    assert rec_missing.paired_eligible is True
+    assert rec_missing.active_compute_seconds is None
+    assert rec_missing.upgrade_actions == ("record_active_compute_seconds",)
+    assert rec_missing.readiness_status == "reseal_recommended"
+
+    orig_build = ci_mod.build_checkpoint_inventory
+    monkeypatch.setattr(
+        ci_mod,
+        "build_checkpoint_inventory",
+        lambda *a, **kw: orig_build(*a, verify_fn=lambda _p: _make_verified(None, "ckpt-missing-active"), **kw),
+    )
+    assert ci_mod.main(["--bundle", str(missing_dir), "--fail-on-reseal-needed"]) == 3
+
+    # 2. Explicitly recorded 0.0 active_compute_seconds IS distinguished from None & stays ready_for_abba (exit 0).
+    rec_zero = audit_checkpoint_bundle(
+        zero_dir,
+        root=tmp_path,
+        verify_fn=lambda _p: _make_verified(0.0, "ckpt-zero-active"),
+    )
+    assert rec_zero.ok is True
+    assert rec_zero.paired_eligible is True
+    assert rec_zero.active_compute_seconds == 0.0
+    assert rec_zero.upgrade_actions == ()
+    assert rec_zero.readiness_status == "ready_for_abba"
+
+    monkeypatch.setattr(
+        ci_mod,
+        "build_checkpoint_inventory",
+        lambda *a, **kw: orig_build(*a, verify_fn=lambda _p: _make_verified(0.0, "ckpt-zero-active"), **kw),
+    )
+    assert ci_mod.main(["--bundle", str(zero_dir), "--fail-on-reseal-needed"]) == 0
+

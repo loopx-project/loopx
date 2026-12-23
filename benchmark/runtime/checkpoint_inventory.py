@@ -519,7 +519,9 @@ def audit_checkpoint_bundle(
         if active_compute_seconds is None:
             upgrade_actions.append("record_active_compute_seconds")
         readiness_status = (
-            "ready_for_abba" if (has_tool_schema and has_frozen_judge) else "reseal_recommended"
+            "ready_for_abba"
+            if (has_tool_schema and has_frozen_judge and active_compute_seconds is not None)
+            else "reseal_recommended"
         )
 
     return CheckpointBundleRecord(
