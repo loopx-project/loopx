@@ -389,13 +389,16 @@ def _refused_launch_facts(
         return None
 
 
-def _retry_observation(prior: Mapping[str, Any]) -> dict[str, Any]:
+def _retry_observation(
+    prior: Mapping[str, Any], projected: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     # Omit raw prompts, hook dispatches, message bodies and provider diagnostics.
     observed = {key: prior.get(key) for key in (
         "session_id", "client_turn_id", "origin", "loopx_execution", "status", "loopx_request",
         "delta_count", "upstream_turn_id", "created_at", "started_at", "first_event_at", "error_code", "completed_at",
     )}
     observed["has_error"] = prior.get("error") is not None
+    observed["response"] = {"native_loopx": projected} if projected is not None else None
     # Retaining an ambiguous wait and authorizing a retry require
     # different evidence. Do not infer automatic origin from a caller ID.
     if "_automatic_continuation" in prior:
@@ -447,8 +450,7 @@ def unstarted_handoff_review(controller: Any, session: Mapping[str, Any], prior:
     journal = _inspect_turn_native_journals(
         root, actor=actor, turn=prior, attempt_turn_instance_id=request["turn_instance_id"],
         primary_resume_keys=[native["resume_turn_key"]], replan_resume_keys=[], exact_attempt=True)
-    observed = _retry_observation(prior)
-    observed["response"] = {"native_loopx": _retry_result(native)}
+    observed = _retry_observation(prior, _retry_result(native))
     result = ChatConversationBindings._core("collaboration.session.managed_turn.admit", {
         "session": session, "request": request, "goal": _registered_goal_identity(goal),
         "goal_active": bool(goal and goal.get("status") == "active" and not goal_is_stopped(goal)),
@@ -593,9 +595,8 @@ def recovery_probe(
                 except (OSError, ValueError):
                     # Rotation, a partial write or a read timeout leaves dispatch unknown.
                     idle_thread = None
-        observed = _retry_observation(prior)
         projected = _retry_result(native)
-        observed["response"] = None if preparing or interrupted else {"native_loopx": projected}
+        observed = _retry_observation(prior, None if preparing or interrupted else projected)
         source = None
         selection_quota_recovery = False
         if selection_only and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
@@ -645,7 +646,6 @@ def quota_recovery_probe(
         _, root = native_goal_source(service.controller, actor["goal_id"])
         if root is None:
             return None
-        observed = _retry_observation(prior)
         source = None
         if pre_dispatch and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
             # A subsequent direct reply owns the gap. Never resurrect an older
@@ -659,7 +659,7 @@ def quota_recovery_probe(
                 )
                 if not _preparation_failure(failed, events):
                     return None
-            source = {**_retry_observation(first), "response": None}
+            source = _retry_observation(first)
         selection_only = bool(choices and _quota_exhausted_unbound_choice(operation, prior))
         native = native or {}
         key = native.get("resume_turn_key")
@@ -692,7 +692,7 @@ def quota_recovery_probe(
         reset = _quota_reset_seconds(native)
         if reset is not None:
             projected["quota_reset_seconds"] = reset
-        observed["response"] = None if pre_dispatch else {"native_loopx": projected}
+        observed = _retry_observation(prior, None if pre_dispatch else projected)
         candidate, due = _delayed_retry(
             service, request, slot, observed, journal, now_ms=time.time_ns() // 1_000_000,
             pre_dispatch_recovery=pre_dispatch, inspection=inspection,
@@ -1197,31 +1197,47 @@ def _review_retry(
         if (not prior.get("turn_id") or prior.get("session_id") != sid
                 or prior.get("client_turn_id") != "managed." + operation
                 or prior.get("loopx_request") != request or prior.get("_automatic_continuation") is not True
-                or not _is_zero_effect_pre_dispatch_failed_turn(prior) or has_steward_delivery_output(prior)):
+                or has_steward_delivery_output(prior)):
+            break
+        # A numbered attempt can reach Core and still be refused before dispatch.
+        native = completed_native_execution(prior)
+        if native is None:
+            if not _is_zero_effect_pre_dispatch_failed_turn(prior):
+                break
+        elif (native.get("ok") is not False or prior.get("upstream_turn_id") is not None
+              or prior.get("execution_dispatch") is not None or prior.get("native_context_preparation") is not None
+              or not _zero_write_hook_rows(native) or classify_native_payload_effects(native) != "zero_write"):
             break
         existing = service.store.turn_for_client(sid, "managed." + token, observe_client=observe)
         if existing is None:
             # A lookup miss inspected the entire session. Only the contiguous
             # prefix just read is expected. Other suffixes imply a gap or fork.
             retries.difference_update(seen)
-            if retries or next(service.store.previous_reply_turns(sid, errors_only=True), None) != prior:
+            if retries or next(service.store.previous_reply_turns(sid, errors_only=native is None), None) != prior:
                 break
             events = service.store.recovery_events(
                 sid, prior["turn_id"], compaction_revision=prior.get("event_compaction_revision"),
             )
-            _, root = native_goal_source(service.controller, actor["goal_id"])
-            if root is None or not _preparation_failure(prior, events):
+            if native is None:
+                if not _preparation_failure(prior, events):
+                    break
+            elif (not _only_selection_or_preparation(events, native)
+                  or events[-1].get("payload") != {"response": prior.get("response")}):
                 break
+            _, root = native_goal_source(service.controller, actor["goal_id"])
+            if root is None:
+                break
+            key = native.get("resume_turn_key") if native else None
             journal = _inspect_turn_native_journals(
                 root, actor=actor, turn=prior, attempt_turn_instance_id="managed-session." + slot,
-                primary_resume_keys=[], replan_resume_keys=[], exact_attempt=True,
+                primary_resume_keys=[key] if key else [], replan_resume_keys=[], exact_attempt=True,
             )
             parent = None
             if source is not None:
-                parent = _retry_observation(source)
-                parent["response"] = {"native_loopx": _retry_result(completed_native_execution(source) or {})}
+                parent = _retry_observation(source, _retry_result(completed_native_execution(source) or {}))
+            observed = _retry_observation(prior, _retry_result(native) if native else None)
             candidate, due = _delayed_retry(
-                service, request, slot, {**_retry_observation(prior), "response": None}, journal,
+                service, request, slot, observed, journal,
                 now_ms=now_ms, obligation=obligation, pre_dispatch_recovery=True, preparation_source=parent,
             )
             return candidate, due, prior

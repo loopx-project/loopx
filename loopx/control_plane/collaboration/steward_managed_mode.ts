@@ -909,11 +909,15 @@ function resumeFailureAfterRefusal(
   if (basis.obligation == null) {
     return failedBeforeDispatch(first) && first.started_at === null && first.error_code === "resume_failed";
   }
-  const result = jsonObject(jsonObject(first.response)?.native_loopx);
+  return refusedReviewStart(first, basis.journal);
+}
+
+function refusedReviewStart(prior: JsonObject, journal: unknown): boolean {
+  const result = jsonObject(jsonObject(prior.response)?.native_loopx);
   const effects = jsonObject(result?.effects);
-  return first.delta_count === 0 && first.upstream_turn_id === null && result !== null && effects !== null
+  return prior.delta_count === 0 && prior.upstream_turn_id === null && result !== null && effects !== null
     && preHostRefusalCode(result.error_code)
-    && repeatableFailure(first, result) && refusedBeforeHost(result, effects, basis.journal);
+    && repeatableFailure(prior, result) && refusedBeforeHost(result, effects, journal);
 }
 
 /** One delayed retry sequence per slot, including automatic reviews. */
@@ -949,10 +953,12 @@ function quotaRecoveryAttempt(
   const slot = numbered?.[1] ?? preliminary?.[1] ?? operation;
   const ordinal = Number(numbered?.[2] ?? 0);
   const choices = request.advancement_choices !== undefined;
+  const refusedReview = review && numbered !== null && refusedReviewStart(prior, basis.journal);
   if (review) {
     if (choices || request.material_review_page_ref !== undefined
-        || basis.pre_dispatch_recovery !== true || prior.started_at !== null
-        || prior.error_code !== "resume_failed" || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
+        || basis.pre_dispatch_recovery !== true
+        || (!refusedReview && (prior.started_at !== null || prior.error_code !== "resume_failed"))
+        || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
       return {retry_allowed: false};
     }
   } else {
@@ -975,7 +981,7 @@ function quotaRecoveryAttempt(
     const validTarget = review || choices
       ? request.todo_id === null
       : typeof request.todo_id === "string" && !!request.todo_id;
-    if (!sameRequest || !validTarget || basis.journal !== "absent" || !failedBeforeDispatch(prior)) {
+    if (!sameRequest || !validTarget || basis.journal !== "absent" || (!refusedReview && !failedBeforeDispatch(prior))) {
       return {retry_allowed: false};
     }
     if (preliminary && (preliminary[2] !== "precommit-retry"
