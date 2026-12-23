@@ -163,6 +163,7 @@ def refresh_turn_candidate(
         delivery_workspace_path=delivery_workspace_path, todo_id=settlement_identity.todo_id,
         replan_obligation_id=settlement_identity.replan_obligation_id, turn_instance_id=settlement_identity.turn_instance_id,
         agent_id=agent_id, progress_scope="goal",
+        turn_journal_key=result.get("turn_key"),
         autonomous_replan_recorded=result_kind == "replan_required" and not same_path_progress,
         progress_observation=_replan_progress_observation(result, obligation_id=settlement_identity.replan_obligation_id),
         agent_vision_packet=vision, explore_result=explore_result,

@@ -38,7 +38,7 @@ def _blocked_review_ack_rows(
 # Inputs to replan_evidence_rows only. Never retain whole runs or other lanes.
 _REPLAN_RUN_FIELDS = (
     *_BLOCKED_REVIEW_ACK_FIELDS, "progress_observation", "classification", "delivery_outcome",
-    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path",
+    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path", "turn_journal_key",
 )
 
 
@@ -210,6 +210,8 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
 
                 if ordered_history:
                     source["history_position"] = history_position
+                if "turn_journal_key" in run:
+                    source["turn_journal_key"] = run["turn_journal_key"]
                 source["json_path"] = run.get("json_path")
                 source["agent_vision"] = run.get("agent_vision")
                 vision = run.get("agent_vision")
@@ -381,7 +383,7 @@ def project_replan_context(
                 include_decisions=bool(agent_id),
                 history_newest_first=history_newest_first),
             **({"settlement_runtime_root": str(Path(str(source_status["runtime_root"])).resolve())}
-               if evidence_ref is None and source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
+               if source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
             # Canonical caller-owned facts only (retaining `done` anchors for
             # in-process TS backlog hygiene triage). TypeScript joins the
             # declared work with the accepted decision and causally later

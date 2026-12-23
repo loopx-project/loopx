@@ -390,13 +390,24 @@ cannot inspect a peer's private history by virtue of sharing the Goal.
 | Would acceptance detect the difference? | Replay both implementations on the original suite and a separate challenge set. Check that the intended path ran. Split discovery examples from unseen variants before tuning. Record route coverage, failures, cost and uncertainty separately. Missing access or a path never exercised leaves transfer unknown. |
 | What changes next? | Use the existing stride decision for the predicted difference, minimum evidence and cost bound. If warranted, add a counterexample to the shared tree under the rules above. Reusable verification belongs in the domain Verify Tree. Read back the new basis and compare the next intervention against a remeasured incumbent. Keep the original suite as a regression control. |
 
-**First slice.** At periodic review, offer up to three scoped references from the
-bounded evidence view. Pair the latest work with a different Todo and the
-earliest distinct work on the same Todo when available. The newest example
-must be recent to this review. These are leads
-for reading, never proof of recurrence or substitutes for bound delivery
-evidence. A reviewer can decline, wait, retain or propose a different route.
-No change to review cadence, completion, evaluator authority or tree writes.
+**Periodic review.** A managed Turn already records what the agent changed
+and tested. Keep its journal key with the work record. Do not ask for another
+summary or interpret the next action as a description of the repair.
+
+Compare up to six distinct work Turns from the acting agent's bounded evidence
+view. Start with the current window, including intermediate work even when
+several actions say “await review”. A short window can draw on another Todo
+and earlier work on the same Todo. The newest example must be in this window.
+Resolve only those keys against committed journals with matching Goal lifetime,
+agent, Todo and settlement. Show whole work and validation items with omission
+counts. The same evidence reference opens the longer report and original
+summary. Missing locators or mismatched records leave references alone.
+Never scan all journals or rewrite old receipts to infer a match.
+
+Reports are leads. They cannot prove recurrence, independent validation or
+delivery on another Todo. Test a plausible common rule on an unseen variant
+and a negative control. The agent can decline, wait, retain or change course.
+Review cadence, completion, evaluator authority and tree writes are unchanged.
 
 **Review example.** After a decision to continue A, a repair on B may expose a
 shared blind spot in the test suite. Use it to propose a discriminating case.

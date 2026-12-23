@@ -388,6 +388,7 @@ def refresh_state_run(
     agent_id: str | None = None,
     agent_lane: str | None = None,
     progress_scope: str | None = None,
+    turn_journal_key: str | None = None,
     autonomous_replan_recorded: bool = False,
     repair_delta_kinds: Sequence[str] | None = None,
     agent_vision_packet: Mapping[str, object] | None = None,
@@ -689,6 +690,13 @@ def refresh_state_run(
             markdown_path=markdown_path, index_path=index_path, dry_run=dry_run,
             autonomous_replan_recorded_requested=bool(autonomous_replan_recorded),
         )
+        # The journal owns the validated Host reply. Store only its locator on
+        # the original work record, never on the spend or as a mutation input.
+        if isinstance(turn_journal_key, str) and todo_id:
+            from .control_plane.turn_driver.journal_store import TURN_KEY_RE
+
+            if TURN_KEY_RE.fullmatch(turn_journal_key):
+                record["turn_journal_key"] = index_record["turn_journal_key"] = turn_journal_key
         if goal_ref is not None:
             for projection in (record, index_record, payload):
                 projection["goal_ref"] = dict(goal_ref)
