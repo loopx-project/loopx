@@ -13,6 +13,7 @@
   "runtime.trajectory_hygiene.project",
   "coordination.local_authority.todo_source",
   "coordination.local_authority.todo_snapshot",
+  "coordination.local_authority.todo_read",
   "todo.context.page",
   "work_item.context.project",
   "work_item.yardstick.presentation",

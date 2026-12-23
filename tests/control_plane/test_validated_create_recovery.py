@@ -372,13 +372,13 @@ add_goal_todo(registry_path=Path(sys.argv[1]), goal_id="goal-a", role="agent",
 def test_create_transaction_does_not_prefetch_the_complete_source(promoted, monkeypatch):
     registry, runtime, _ = promoted
     reads = []
-    real = provider_create.read_canonical_todos_if_promoted
+    real = provider_create.read_canonical_todo
 
     def observe(**kwargs):
         reads.append(kwargs)
         return real(**kwargs)
 
-    monkeypatch.setattr(provider_create, "read_canonical_todos_if_promoted", observe)
+    monkeypatch.setattr(provider_create, "read_canonical_todo", observe)
     created = add_goal_todo(**intent(registry))
     current = read(runtime)
     assert current["todos"][0]["todo_id"] == created["todo_id"]
@@ -388,6 +388,7 @@ def test_create_transaction_does_not_prefetch_the_complete_source(promoted, monk
     assert reads == []
     add_goal_todo(**intent(registry))
     assert len(reads) == 1  # Validator replay still verifies the current digest.
+    assert reads[0]["todo_id"] == created["todo_id"]
     assert read(runtime) == current
 
 

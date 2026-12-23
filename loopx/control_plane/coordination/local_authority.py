@@ -31,6 +31,10 @@ from .coordination_state_contract import (
     TODO_ITEM_SCHEMA_VERSION,
 )
 from .canonical_snapshot import read_canonical_snapshot
+from .coordination_state_contract_generated import (
+    LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
+    LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA,
+)
 
 
 LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS = 15.0
@@ -400,6 +404,46 @@ def read_canonical_todos_if_promoted(
         from ..todos.goal_todo_projection import restore_todo_field_evaluations
         payload["_todo_fields"] = restore_todo_field_evaluations(projected)
     return payload
+
+
+def read_canonical_todo(
+    *, runtime_root: Path, goal_id: str, todo_id: str,
+) -> dict[str, Any] | None:
+    """Read one full canonical record; only a validated missing target is None.
+
+    The existing TS reader validates the complete provider snapshot. Do not
+    transport unrelated Todo prose or use display projections for write inputs.
+    """
+    result = effect_runtime_result("coordination.local_authority.todo_read", {
+        "schema_version": LOCAL_COORDINATION_TODO_READ_REQUEST_SCHEMA,
+        "runtime_root": str(runtime_root.expanduser().resolve(strict=False)),
+        "goal_id": goal_id, "todo_id": todo_id,
+    }, timeout=LOCAL_COORDINATION_TODO_LIST_TIMEOUT_SECONDS, large_local_snapshot=True)
+    payload = dict(result) if isinstance(result, Mapping) else {}
+    if payload.get("reason_code") == "canonical_authority_required":
+        raise CanonicalAuthorityRequired(goal_id=goal_id, operation="todo_read", payload=payload)
+    todo = payload.get("todo")
+    if (
+        payload.get("schema_version") != LOCAL_COORDINATION_TODO_READ_RESULT_SCHEMA
+        or payload.get("source_authority") not in LOCAL_AUTHORITY_SOURCES
+        or payload.get("decision_read_from_provider") is not True
+        or payload.get("legacy_fallback_used") is not False
+        or payload.get("todo_id") != todo_id
+        or not all(isinstance(payload.get(key), str) and payload[key] for key in ("provider_revision", "cursor"))
+        or not (
+            payload.get("status") == "missing" and "todo" not in payload
+            or payload.get("status") == "found" and isinstance(todo, Mapping) and todo.get("todo_id") == todo_id
+        )
+    ):
+        raise LocalCoordinationAuthorityUnavailable(
+            str(payload.get("reason") or "canonical Todo authority is unavailable"),
+            code=str(payload.get("reason_code") or (
+                "local_authority_todo_list_unavailable" if payload.get("status") == "missing"
+                else "local_authority_todo_read_invalid_result"
+            )),
+            payload=payload,
+        )
+    return dict(todo) if isinstance(todo, Mapping) else None
 
 
 class CanonicalTodoSnapshot:
