@@ -1689,6 +1689,8 @@ export interface SessionLoopx {
   /** `core`: the core's external-session bindings; `content`: the session's own text; `workbench`: started here. */
   basis: 'core' | 'content' | 'workbench';
   source: string;
+  /** Registered Goal member from a Core scan, which can differ from the executor. */
+  agentId?: string;
   goals?: string[];
 }
 
