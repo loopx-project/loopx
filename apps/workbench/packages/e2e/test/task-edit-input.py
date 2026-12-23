@@ -1,8 +1,10 @@
-"""Correct copied priority prefixes before previewing in packaged Workbench."""
+"""Exercise ordinary task input and unsaved drafts in packaged Workbench."""
 import json
 from pathlib import Path
 import subprocess
 import threading
+
+import pytest
 
 from loopx.chat.actions import ChatActionService
 from loopx.control_plane.collaboration.action_store import ChatActionStore
@@ -14,11 +16,13 @@ from tests.control_plane.canonical_authority_fixture import managed_module_sqlit
 ROOT = Path(__file__).resolve().parents[5]
 
 
-def test_packaged_task_edit_input(tmp_path, tmp_path_factory):
+@pytest.mark.parametrize("scenario", ["input", "draft"])
+def test_packaged_task_edit_input(tmp_path, tmp_path_factory, scenario):
     with managed_module_sqlite_runtime(tmp_path_factory, prefix="workbench-task-edit-input-"):
         goal = "goal-a"
         registry, runtime, _ = promoted_create_fixture(tmp_path, provider="sqlite", goal_id=goal, registered_agents=["agent-alpha"])
         todo = add_goal_todo(registry_path=registry, goal_id=goal, role="agent", text="Original requirement", priority="P2", agent_id="agent-alpha")["todo_id"]
+        other = add_goal_todo(registry_path=registry, goal_id=goal, role="agent", text="Other requirement", priority="P2", agent_id="agent-alpha")["todo_id"]
         calls = []
         def canonical():
             return read_canonical_todos_if_promoted(runtime_root=runtime, goal_id=goal)
@@ -51,9 +55,9 @@ def test_packaged_task_edit_input(tmp_path, tmp_path_factory):
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         manifest = tmp_path / "fixture.json"
-        manifest.write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_port}", "goalId": goal, "todoId": todo}))
+        manifest.write_text(json.dumps({"origin": f"http://127.0.0.1:{server.server_port}", "goalId": goal, "todoId": todo, "otherTodoId": other}))
         try:
-            run = subprocess.run(["node", "apps/workbench/packages/e2e/test/task-edit-input.mjs", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=240)
+            run = subprocess.run(["node", f"apps/workbench/packages/e2e/test/task-edit-{scenario}.mjs", str(manifest)], cwd=ROOT, capture_output=True, text=True, timeout=240)
             print(run.stdout, end="")
             assert run.returncode == 0, run.stdout + run.stderr
             assert all(c["path"] == "/api/actions/preview" for c in calls if c["method"] == "POST")

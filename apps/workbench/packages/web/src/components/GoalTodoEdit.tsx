@@ -8,7 +8,8 @@ import { DialogSurface } from './Dialog';
 // cross-window coordination: a new instance waits, then reads its own canonical detail.
 const pendingWrites = new Map<string, Promise<unknown>>();
 const priorities = ['', 'P0', 'P1', 'P2', 'P3', 'P4'];
-interface Props { contextId: string; token?: string; goalId: string; detail: TodoDetail; agentId: string; disabled: boolean; onSaved: () => void }
+export interface TaskEditDraftSlot { current: { scope: string; text: string; priority: string } | null }
+interface Props { contextId: string; token?: string; goalId: string; detail: TodoDetail; agentId: string; disabled: boolean; draft: TaskEditDraftSlot; onSaved: () => void }
 
 export function GoalTodoEdit(props: Props) {
   const hostId = getLoopxHostId();
@@ -17,14 +18,14 @@ export function GoalTodoEdit(props: Props) {
   const [changed, setChanged] = useState(false);
   useEffect(() => { setOpened(null); setChanged(false); }, [scope]);
   if (!props.agentId || !priorities.includes(props.detail.priority ?? '')) return null;
-  const close = () => { setOpened(null); if (changed) { setChanged(false); props.onSaved(); } };
+  const close = () => { props.draft.current = null; setOpened(null); if (changed) { setChanged(false); props.onSaved(); } };
   return <>
-    <button type="button" className="ghost" disabled={props.disabled} onClick={() => setOpened(scope)}>{t('loopx.tasks.edit.open')}</button>
+    <button type="button" className="ghost" disabled={props.disabled} onClick={() => setOpened(scope)}>{t(props.draft.current?.scope === scope ? 'loopx.tasks.edit.resumeDraft' : 'loopx.tasks.edit.open')}</button>
     {opened === scope && <TaskEditor key={scope} {...props} hostId={hostId} scope={scope} onChanged={() => setChanged(true)} onClose={close} />}
   </>;
 }
 
-function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, onClose }: Props & {
+function TaskEditor({ token, goalId, detail, agentId, hostId, scope, draft, onChanged, onClose }: Props & {
   hostId: string | null; scope: string; onChanged: () => void; onClose: () => void;
 }) {
   const [basis, setBasis] = useState<TodoDetail | null>(null);
@@ -32,6 +33,13 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
   const [priority, setPriority] = useState('');
   const hasPriorityPrefix = text !== editableTaskText(text);
   const [plan, setPlan] = useState<TodoActionProposal | null>(null);
+  const [restorable, setRestorable] = useState(() => draft.current?.scope === scope ? draft.current : null);
+  // Only local input is retained. Preview/confirmation state is never restored.
+  useEffect(() => { if (plan) { draft.current = null; setRestorable(null); } }, [plan, draft]);
+  const editDraft = (nextText: string, nextPriority: string) => {
+    draft.current = { scope, text: nextText, priority: nextPriority };
+    setText(nextText); setPriority(nextPriority); setRestorable(null);
+  };
   const [busy, setBusy] = useState(true);
   const [writing, setWriting] = useState(false);
   const [needsRead, setNeedsRead] = useState(false);
@@ -123,10 +131,12 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
     {error && <p role="alert">{error}</p>}
     {saved ? <p role="status">{t('loopx.tasks.edit.saved')}</p> : <>
       <fieldset disabled={busy || !!plan || needsRead}>
-        <label className="dialog-field"><span>{t('loopx.tasks.edit.text')}</span><textarea aria-label={t('loopx.tasks.edit.text')} aria-invalid={hasPriorityPrefix || undefined} aria-describedby={hasPriorityPrefix ? 'task-edit-priority-hint' : undefined} ref={field} rows={6} value={text} onChange={e => setText(e.target.value)} /></label>
+        {restorable && <div><p role="status">{t('loopx.tasks.edit.draftHint')}</p>
+          <button type="button" className="ghost" onClick={() => { editDraft(restorable.text, restorable.priority); field.current?.focus(); }}>{t('loopx.tasks.edit.useDraft')}</button></div>}
+        <label className="dialog-field"><span>{t('loopx.tasks.edit.text')}</span><textarea aria-label={t('loopx.tasks.edit.text')} aria-invalid={hasPriorityPrefix || undefined} aria-describedby={hasPriorityPrefix ? 'task-edit-priority-hint' : undefined} ref={field} rows={6} value={text} onChange={e => editDraft(e.target.value, priority)} /></label>
         {hasPriorityPrefix && <p id="task-edit-priority-hint" role="alert">{t('loopx.tasks.edit.priorityPrefix')}</p>}
         <div role="radiogroup" aria-label={t('loopx.tasks.create.priorityLabel')} className="goal-task-edit-priorities">
-          {priorities.map(value => <label key={value}><input type="radio" name="task-edit-priority" value={value} checked={priority === value} onChange={() => setPriority(value)} />{value || t('loopx.tasks.create.priorityNone')}</label>)}
+          {priorities.map(value => <label key={value}><input type="radio" name="task-edit-priority" value={value} checked={priority === value} onChange={() => editDraft(text, value)} />{value || t('loopx.tasks.create.priorityNone')}</label>)}
         </div>
       </fieldset>
       {plan && <><h3 tabIndex={-1} ref={confirmation}>{t('loopx.tasks.edit.confirmHint')}</h3>

@@ -1,4 +1,5 @@
-import { GoalTodoEdit } from './GoalTodoEdit';
+import { GoalTodoEdit, type TaskEditDraftSlot } from './GoalTodoEdit';
+import { getLoopxHostId } from '../loopx/host-url';
 import { TaskReturns } from './TaskReturns';
 import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
@@ -248,6 +249,12 @@ export function GoalTodoInspector({
     sharedOutcomeBaselineRef.current = currentSharedOutcomeSeq;
   }
   const selectionEpoch = selectionEpochRef.current;
+  const draftHost = getLoopxHostId();
+  // The selected inspector owns plain input across transient editor unmounts, never across selections.
+  const draftKey = JSON.stringify([token, draftHost, scopeKey, selectionEpoch, editContext, readOnly]);
+  const draftOwner = useRef({ key: draftKey, slot: { current: null } as TaskEditDraftSlot });
+  if (draftOwner.current.key !== draftKey) draftOwner.current = { key: draftKey, slot: { current: null } };
+  const editDraft = draftOwner.current.slot;
   const actionTokenRef = useRef(0);
   const mountedRef = useRef(true);
   const mountAbortRef = useRef<AbortController | null>(null);
@@ -748,6 +755,7 @@ export function GoalTodoInspector({
                 {editContext && !readOnly && !refreshing && detail.role === 'agent' && detail.taskClass === 'advancement_task'
                   && detail.state !== 'done' && detail.archiveState === 'active' && <GoalTodoEdit
                     key={`${token}:${scopeKey}:${selectionEpoch}:${editContext}`} contextId={editContext} token={token} goalId={goalId} detail={detail}
+                    draft={editDraft}
                     agentId={defaultTodoActorAgent(detail, availableAgents, hasExplicitRegisteredAgents)}
                     disabled={Boolean(pending || sharedMonitorRun?.busy) || noRegisteredAgents}
                     onSaved={() => { setReloadNonce(n => n + 1); onMutated(); }} />}
