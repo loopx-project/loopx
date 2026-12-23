@@ -506,7 +506,48 @@ def test_large_history_uses_bounded_projection_snapshot_for_both_selectors(monke
     assert context["latest_agent_vision_run"] is early_record
     assert context["latest_autonomous_replan_ack_run"] is early_record
 
+    # An oversized *consumed* input still uses the snapshot path in both selectors.
+    wide = [{**run, "classification": padding} for run in runs]
+    assert latest_runs_with_agent_context(wide, limit=3, agent_lane_id=AGENT_ID)[0] is wide[0]
+    assert _agent_context(goal_semantic_history_from_runs(wide), AGENT_ID)["latest_agent_vision_run"] is wide[-2]
+
     monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
-    with pytest.raises(EffectRuntimeRejected) as exc_info:
-        goal_semantic_history_from_runs(runs)
-    assert exc_info.value.diagnostic_code == "request_too_large"
+    # Unused display and evidence text must not be serialized just to select indexes.
+    assert latest_runs_with_agent_context(runs, limit=3, agent_lane_id=AGENT_ID)[0] is runs[0]
+    assert _agent_context(goal_semantic_history_from_runs(runs), AGENT_ID)["latest_agent_vision_run"] is early_record
+    for select in (goal_semantic_history_from_runs, lambda rows: latest_runs_with_agent_context(
+        rows, limit=3, agent_lane_id=AGENT_ID,
+    )):
+        with pytest.raises(EffectRuntimeRejected) as exc_info:
+            select(wide)
+        assert exc_info.value.diagnostic_code == "request_too_large"
+
+
+def test_selectors_leave_nested_material_on_original_rows(monkeypatch) -> None:
+    import json
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    calls = []
+    real = retention.effect_runtime_projection_result
+
+    def observe(method, params, **kwargs):
+        calls.append(params["operation"])
+        assert "local-only" not in json.dumps(params)
+        return real(method, params, **kwargs)
+
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe)
+    detail = {"note": "local-only"}
+    latest = _run("2026-08-09T00:10:00Z", agent_id=OTHER_AGENT_ID)
+    old = _run(
+        "2026-08-09T00:01:00Z", agent_id="",
+        agent_vision={"agent_id": AGENT_ID, "vision_patch": detail},
+        human_reward=detail, replan_ack_feedback=detail,
+        monitor_event={"monitor_target": {"agent_id": AGENT_ID, **detail}},
+    )
+    history = goal_semantic_history_from_runs([latest, old])
+    context = _agent_context(history, AGENT_ID)
+    assert history["latest_owner_correction_run"] is old
+    assert context["latest_replan_ack_feedback_run"] is old
+    assert context["latest_agent_vision_run"] is old
+    assert latest_runs_with_agent_context([latest, old], limit=1, agent_lane_id=AGENT_ID)[1] is old
+    assert calls == ["select_semantic_history", "select_latest_runs_window"]
