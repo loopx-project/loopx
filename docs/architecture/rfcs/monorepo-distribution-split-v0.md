@@ -933,6 +933,49 @@ resumed the same nonempty Session ID and recalled a random marker omitted from
 the second request. This covers host restart between completed Turns. Mid-turn
 native interruption, end-to-end managed Todo settlement and full R1 remain open.
 
+The Split Release Candidate workflow installs a clean `loopx-core` environment
+from the verified wheelhouse and runs the existing installed first-checked-task
+and process-loss recovery tests with a synthetic generic-cli host and independent
+validator. The first task checks Todo readback, one host invocation and one
+settlement, original-Turn replay without repeated effects, and refusal of an
+unrelated continuation. The same step also runs the independent-checks and
+replay-once journey, including checkpoint vision outcomes and journal
+inspection, plus the installed Core context continuity suite: composed
+settlement through the Core entrypoint, late dependent successor recovery,
+operation-inbox reads and partial delivery revision compaction. The recovery
+cases kill the owning CLI after a confirmed
+host result is durable and during validation; a resume without a validator
+refuses before writes and preserves the journal, an original-Turn resume with
+the validator settles once without another host invocation and replays without
+repeated effects, and lease changes refuse settlement.
+
+The same clean Core environment verifies the minimal-kernel off-state
+boundaries: without Node or a running Effect runtime, help and empty status
+succeed, `connect` reports `node_unavailable` before writing a registry, and
+`capability list` reports absent capability packages as unavailable while Core
+commands remain available. Deep Doctor also verifies Core distribution
+ownership and rejects a copied executable or a missing runtime file.
+
+The same step runs the installed Standard distribution tests against that
+wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
+capability wheels, preserves a pending task across companion removal and replay,
+distinguishes Doctor fingerprints and commands, and rejects tampered files or
+invalid companion metadata.
+
+The workflow also runs the installed Workspace distribution suite: Doctor and
+bundle ownership, peer context, the attached-session broker, and the File and
+SQLite readback/replay journey where a Core task is accepted, `loopx-workspace`
+reads the original task, and removing Workspace preserves Core replay without
+repeated effects.
+
+The metapackage installation step verifies the compatibility CLI: `loopx canary
+release-qualification` is present and refuses an unreadable manifest without
+invoking release mutation, and the installed `loopx` entrypoint serves `--help`
+and `--version`. These qualify deterministic Core first-task/recovery, minimal
+off-state, Standard and Workspace installation journeys on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1, full R2 and public
+release remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags
@@ -1001,6 +1044,7 @@ optional. Add providers, fields or frameworks only for real callers and report
 the applied or deferred adjacent refactor in each PR.
 
 - Checkpoint moved to the execution ledger: [Core discovery checkpoint (2026-11-19)](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.md).
+- [Core Goal-source installation checkpoint (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.md).
 
 <a id="subtraction-gate"></a>
 

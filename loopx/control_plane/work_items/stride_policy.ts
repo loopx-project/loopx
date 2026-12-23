@@ -566,14 +566,26 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
     return goal !== null && goal.resolution === undefined ? [goal] : [];
   }) : [];
   const hasMeasuredQuestion = openMetaGoals.some(goal => jsonObject(goal.measurement_basis)?.verification != null);
+  // Compact and full writebacks must carry the same testable contrast even
+  // when the next worker sees only the plan. Examples never gate a decision.
+  const contrast = context.work_comparison ? {
+    scope: "Compare methods on the same pair: vary one fact so the new case should change and the control should hold.",
+    minimum_evidence: "Target path reached, both outcomes per method and cost. Propose missing coverage. Unrun cases stay unknown.",
+  } : undefined;
+  const cost_bound = "Bound all implementation and validation costs.";
+  const nextProbe = contrast ? {...contrast,
+    prediction: "The shortcut misses the new case or breaks the control.",
+    adoption_criterion: "Prefer the simplest method that fixes the miss and preserves the control within budget.", cost_bound,
+  } : {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
+    adoption_criterion: "Applicable evidence supports the next slice.", cost_bound,
+    minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."};
   const example: JsonObject = {schema_version: decisionSchema.schema_version, strategy_version: LIVE_STRIDE_STRATEGY,
     reference_context_id: context.context_id ?? null, reference_obligation_id: obligationId,
     basis: "uncertain_evidence", action: "verify", axes: {
       work_slice: {plan: "Complete the work and checks for the adoption decision.", reason: "Resolve adoption uncertainty before expanding."},
       route_distance: {plan: "Vary only the unresolved assumption in the current method.", reason: "Evidence leaves the replacement route uncertain."},
       validation_scope: {plan: "Verify the disputed outcome and failure case under the same constraints.", reason: "Obtain new independent evidence."}},
-    next_probe: {scope: "One complete decision-relevant check.", prediction: "Distinguish the remaining explanations.",
-      adoption_criterion: "Applicable evidence supports the next slice.", cost_bound: "Bound all implementation and validation costs.", minimum_evidence: "Verified outcome, relevant failure evidence and attributable cost."}};
+    next_probe: nextProbe};
   if (previous) example.previous_review = {reference_decision_ref: previous,
     adoption: "unknown", information_gain: reviewEvidenceRefs.length ? "new_evidence" : "unknown", goal_gain: "unknown",
     evidence_refs: reviewEvidenceRefs, lesson: reviewEvidenceRefs.length
@@ -587,7 +599,7 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
       work_slice: "Complete bounded slice and checks.",
       route_distance: "Vary unresolved assumption only.",
       validation_scope: "Verify outcome and failure case."},
-    next_probe: {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
+    next_probe: contrast ?? {scope: "One decisive check.", minimum_evidence: "Verified outcome and failure evidence."}};
   if (previous) compactExample.previous_review = example.previous_review;
   if (basis) compactExample.explore_review = example.explore_review;
   const compactRequiredFields = ["schema_version", "reference_context_id", "reference_obligation_id",

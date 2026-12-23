@@ -1929,3 +1929,189 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
         )
         is None
     )
+
+
+def test_material_review_unknown_or_nonzero_effects_escalates_without_retry():
+    import pytest
+
+    page_ref = "sha256:" + "d" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    unknown_effect_turns = [
+        {
+            "status": "completed",
+            "completed_at": "2020-01-01T00:00:00Z",
+            "response": {
+                "native_loopx": {
+                    "status": "failed",
+                    "effects": {"host_invoked": True, "state_written": None, "quota_spent": False},
+                }
+            },
+        },
+        {
+            "status": "completed",
+            "completed_at": "2020-01-01T00:00:00Z",
+            "response": {
+                "native_loopx": {
+                    "status": "failed",
+                    "effects": {"state_written": True, "quota_spent": False},
+                }
+            },
+        },
+        {
+            "status": "completed",
+            "completed_at": "2020-01-01T00:00:00Z",
+            "response": {"native_loopx": {"status": "failed", "effects": {}}},
+        },
+        {"status": "failed", "completed_at": "2020-01-01T00:00:00Z"},
+    ]
+    for failed_turn in unknown_effect_turns:
+        class _Store:
+            def turn_for_client(self, _sid, cid, _turn=failed_turn):
+                return _turn if cid == "managed." + base_op else None
+
+        with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as exc_info:
+            continuation._resolve_material_review_operation_id(_Store(), "s1", page_ref)
+        assert exc_info.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+        assert exc_info.value.page_ref == page_ref
+
+    # Mid-recovery crash with unknown effects stops immediately instead of launching .recovery.2.
+    zero_write_turn = {
+        "status": "completed",
+        "completed_at": "2020-01-01T00:00:00Z",
+        "response": {
+            "native_loopx": {
+                "status": "failed",
+                "effects": {"state_written": False, "quota_spent": False},
+            }
+        },
+    }
+    turns = {
+        "managed." + base_op: zero_write_turn,
+        f"managed.{base_op}.recovery": unknown_effect_turns[0],
+    }
+
+    class _MidRecoveryStore:
+        def turn_for_client(self, _sid, cid):
+            return turns.get(cid)
+
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as mid_exc:
+        continuation._resolve_material_review_operation_id(_MidRecoveryStore(), "s1", page_ref)
+    assert mid_exc.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # In-flight or cleanly committed turns must still return None without raising.
+    for non_failed_turn in (
+        {"status": "queued"},
+        {"status": "running"},
+        {"status": "completed", "response": {"native_loopx": {"status": "committed"}}},
+    ):
+        class _OkStore:
+            def turn_for_client(self, _sid, cid, _turn=non_failed_turn):
+                return _turn if cid == "managed." + base_op else None
+
+        assert continuation._resolve_material_review_operation_id(_OkStore(), "s1", page_ref) is None
+
+
+def test_submit_idle_replan_surfaces_idempotent_notice_on_unknown_effects_material_review_failure(
+    monkeypatch,
+    tmp_path,
+):
+    from types import SimpleNamespace
+
+    import pytest
+
+    from loopx.cli_commands import lark_inbox as lark_inbox_mod
+
+    page_ref = "sha256:" + "e" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    failed_turn = {
+        "status": "completed",
+        "completed_at": "2020-01-01T00:00:00Z",
+        "response": {
+            "native_loopx": {
+                "status": "failed",
+                "effects": {"host_invoked": True, "state_written": None, "quota_spent": False},
+            }
+        },
+    }
+    appended: list[dict[str, object]] = []
+    submitted: list[dict[str, object]] = []
+
+    class _Store:
+        def load_session(self, _sid):
+            return {"session_id": "s1"}
+
+        def turn_for_client(self, _sid, cid):
+            return failed_turn if cid == "managed." + base_op else None
+
+        def messages(self, _sid):
+            return list(appended)
+
+        def append_message(self, _sid, **kwargs):
+            appended.append(kwargs)
+
+    class _Service:
+        store = _Store()
+        controller = SimpleNamespace(registry_path=tmp_path / "registry.json", coordination_runtime_root=tmp_path)
+
+        def submit(self, session_id, **kwargs):
+            submitted.append({"session_id": session_id, **kwargs})
+            return {"turn_id": "t-new"}, True
+
+    monkeypatch.setattr(
+        continuation,
+        "_should_run_guard",
+        lambda *_a, **_kw: {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {"material_review_page_ref": page_ref, "drain_limit": 12},
+        },
+    )
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_a, **_kw: (tmp_path / "registry.json", tmp_path))
+    monkeypatch.setattr(
+        lark_inbox_mod,
+        "capture_material_review_work_lane",
+        lambda **_kw: {
+            "page": {"items": [{"message_id": "om_done_1"}, {"message_id": "om_todo_2"}]},
+            "unacked": [{"message_id": "om_done_1", "receipt_kind": "material_review"}],
+        },
+    )
+    actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
+
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as first_exc:
+        continuation._submit_idle_replan(_Service(), actor)
+    assert first_exc.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+    assert first_exc.value.recovery_message_id == continuation._material_review_recovery_notice_id(page_ref)
+    assert submitted == []
+    assert len(appended) == 1
+    notice_text = str(appended[0]["text"])
+    assert continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE in notice_text
+    assert "unknown or non-zero effects" in notice_text
+    assert "om_done_1 (material_review)" in notice_text
+    assert "Remaining unreviewed message IDs on original page (review before ACK): om_todo_2" in notice_text
+    assert f"--limit 12 --expect-material-page {page_ref}" in notice_text
+    assert "loopx lark-inbox ack --goal-id g1 --agent-id worker --message-id om_done_1 --execute" in notice_text
+
+    # Repeated idle check stays idempotent: still raises, still 0 duplicate turns, still 1 notice.
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as second_exc:
+        continuation._submit_idle_replan(_Service(), actor)
+    assert second_exc.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+    assert submitted == []
+    assert len(appended) == 1
+
+    # Once the operator advances the page_ref, automatic submission resumes cleanly on the new page.
+    next_page_ref = "sha256:" + "f" * 64
+    monkeypatch.setattr(
+        continuation,
+        "_should_run_guard",
+        lambda *_a, **_kw: {
+            "should_run": True,
+            "effective_action": "operator_inbox_material_review_due",
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+            "work_lane_contract": {"material_review_page_ref": next_page_ref, "drain_limit": 12},
+        },
+    )
+    resumed = continuation._submit_idle_replan(_Service(), actor)
+    assert resumed == {"turn_id": "t-new"}
+    assert len(submitted) == 1
+    assert submitted[0]["_material_review_page_ref"] == next_page_ref

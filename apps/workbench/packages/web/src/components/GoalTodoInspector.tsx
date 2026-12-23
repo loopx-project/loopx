@@ -3,7 +3,7 @@ import { TaskHandoffReview } from './TaskHandoffReview';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
 import { IconChevron } from './icons';
-import { useContext, useEffect, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
   classifyTodoScopeError,
@@ -214,6 +214,7 @@ export function GoalTodoInspector({
   sharedMonitorRun,
   onClose,
   onMutated,
+  navigation,
   onSelectTodo,
 }: {
   token: string | undefined;
@@ -229,6 +230,7 @@ export function GoalTodoInspector({
   sharedMonitorRun?: SharedMonitorRunProps;
   onClose: () => void;
   onMutated: () => void;
+  navigation?: ReactNode;
   onSelectTodo?: (nextTodoId: string, nextRole?: TaskRole) => void;
 }) {
   const scopeKey = `${goalId}:${todoId}:${role ?? ''}`;
@@ -563,6 +565,7 @@ export function GoalTodoInspector({
         <button type="button" className="goal-task-btn" onClick={handleClose}>{t('loopx.tasks.inspector.close')}</button>
       </header>
 
+      {navigation}
       {showLoading ? <p className="goal-task-empty" role="status">{t('common.loading')}</p> : null}
       {activeRunReceipt && !pending && (
         <p className="goal-task-run-receipt" role="status" data-monitor-run-receipt={detail?.todoId}>

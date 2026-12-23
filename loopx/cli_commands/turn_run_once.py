@@ -455,6 +455,19 @@ def execute_turn_run_once(
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
+                # A prepared lease alone cannot identify a recoverable result.
+                # Once progress is validated, give Quota the original journal
+                # before refresh can lose the lease or encounter a busy writer.
+                if (
+                    native_host_runner is not None and task_lease_proof
+                    and settlement_identity.todo_id and not replan_obligation_id
+                    and result.get("result_kind") in (
+                        LoopXTurnResultKind.VALIDATED_PROGRESS.value, LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    )
+                ):
+                    bind_heartbeat_settlement_receipt(
+                        host_dispatch_turn_key=transaction["turn_key"], progress_writeback_only=True,
+                    )
             staged_successor, materialization_failure = (
                 materialize_replan_successor_before_refresh(
                     payload,

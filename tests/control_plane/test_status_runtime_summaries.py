@@ -183,3 +183,57 @@ def test_compact_quota_monitor_event_keeps_only_bounded_scalar_fields() -> None:
         "material_change": True,
         "monitor_event": {"material_change": False, "monitor_mode": "x" * 1000},
     }) == {"todo_id": "todo_mon_1", "material_change": True}
+
+
+def test_history_shares_only_equivalent_lifecycle_reads(monkeypatch: Any) -> None:
+    from loopx import status
+    from loopx.control_plane.work_items import lifecycle
+
+    requests: list[dict[str, Any]] = []
+    real = lifecycle.effect_runtime_result
+
+    def record(method: str, params: dict[str, Any]) -> Any:
+        requests.append(params)
+        return real(method, params)
+
+    monkeypatch.setattr(lifecycle, "effect_runtime_result", record)
+    runs: list[dict[str, Any]] = [
+        {"run_id": str(i), "classification": "ok", "detail_blob": "unused"} for i in range(64)
+    ]
+    runs.extend([
+        {"classification": "ok", "project_map": {}},
+        {"classification": "ok", "project_map": {"detail_blob": "unused"}},
+        {"classification": "state_refreshed", "project_map": {}},
+        {"run_id": "no-classification"},
+    ])
+    goal = {"id": "one", "status": "planned", "latest_runs": runs}
+
+    def project() -> list[dict[str, Any]]:
+        result = build_run_history(
+            {"goals": [goal], "runs": runs},
+            latest_run=lambda _: runs[0],
+            goal_lifecycle_fields=status.goal_lifecycle_fields,
+            subagent_activity_for_goal=lambda _: None,
+            compact_run=status.compact_run,
+            quota_status=lambda _: {},
+        )
+        rows = result["recent_runs"]
+        assert result["goals"][0]["latest_runs"] == rows
+        return rows
+
+    rows = project()
+    assert len(requests) <= 9  # One Goal and four distinct flag/phase pairs.
+    assert [row["run_id"] for row in rows[:64]] == [str(i) for i in range(64)]
+    assert [row["lifecycle_phase"] for row in rows[-4:]] == [
+        "mapped", "mapped", "refreshed", "run_recorded",
+    ]
+    rows[0]["lifecycle_flags"].clear()
+    assert rows[1]["lifecycle_flags"] == ["adapter_inspected"]
+    requests.clear()
+    assert project()[0]["lifecycle_flags"] == ["adapter_inspected"]
+    assert any(item["operation"] == "run_flags" for item in requests)
+    assert status.goal_lifecycle_fields(goal, {})["lifecycle_phase"] == "planned"
+    assert status.goal_lifecycle_fields(goal, runs[-1])["lifecycle_phase"] == "run_recorded"
+    assert status.run_lifecycle_phase(runs[-3]) == "mapped"
+    assert "latest_runs" not in str(requests)
+    assert "detail_blob" not in str(requests)
