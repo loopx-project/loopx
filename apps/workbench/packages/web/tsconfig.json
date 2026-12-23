@@ -4,7 +4,6 @@
     "module": "ESNext",
     "moduleResolution": "Bundler",
     "allowImportingTsExtensions": true,
-    "baseUrl": ".",
     "paths": {
       "@loopx/lark": ["../../../../packages/loopx-lark/src/index.ts"],
       "@loopx/lark/*": ["../../../../packages/loopx-lark/src/*.ts", "../../../../packages/loopx-lark/src/*"]

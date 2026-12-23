@@ -11,6 +11,7 @@ import {planMonitorMetadata, TODO_MONITOR_METADATA_REQUEST_SCHEMA} from "../todo
 import {planMonitorSuccessor, selectMonitorTodo, MONITOR_SUCCESSOR_REQUEST_SCHEMA} from "./monitor_successor.ts";
 import {optionalNonEmptyString, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {planTodoAuthoringScope, TODO_AUTHORING_SCOPE_REQUEST_SCHEMA} from "../todos/authoring_scope.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import type {TaskLeaseProof} from "../coordination/task_lease_proof.ts";
 
 export const MONITOR_BATCH_PLAN_REQUEST_SCHEMA = "loopx_monitor_batch_plan_request_v0";
@@ -132,9 +133,18 @@ function planWriteback(input: MonitorBatchInput) {
       if (todo.task_class === "user_gate") Object.assign(todo, {action_kind: "gate", unblocks_todo_id: monitor.todo_id});
     }
     const observedAt = String(observation.generated_at);
+    // parseTodoTimestampMicros matches monitor metadata: stripPythonWhitespace
+    // first, and a missing offset is UTC. Date.parse/new Date treat a
+    // timezone-less token as local time, so successor updated_at would
+    // otherwise drift with the host timezone. Keep the original observedAt
+    // on writeback and successor observed_at fields.
+    const observedMicros = parseTodoTimestampMicros(stripPythonWhitespace(observedAt));
+    if (observedMicros === null) {
+      throw new EffectRuntimeRequestError("generated_at must be an ISO timestamp");
+    }
     const created = planCoordinationTodoCreate({goal_id: input.goal_id, operation_id: input.operation_id,
       actor_agent_id: actor, registered_agents: input.registered_agents, dry_run: input.dry_run,
-      now: new Date(observedAt), observed_at: observedAt, todo}, plannedTodos,
+      now: new Date(Number(observedMicros / 1000n)), observed_at: observedAt, todo}, plannedTodos,
       input.read_model_schema ?? TODO_DOMAIN_READ_RECORD_SCHEMA,
       role === "agent" && (intent.next_target_key || scopedEffectId) ? "role_target" : "role_text", "actor_owned");
     if (created.status !== "planned" && created.status !== "no_change") throw new EffectRuntimeRequestError(String(created.reason));

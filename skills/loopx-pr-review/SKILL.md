@@ -86,22 +86,19 @@ For every actionable PR:
 1. Record the packet's exact head, then follow `review_execution_contract.decision_procedure`:
    the current goal and `problem_context` delivery judgment first, including on re-review,
    then `evidence_commands` and repository-native validation.
-2. Fill `review_plan.result_template`; missing evidence stays `unverified`; never infer `verified` from metadata or CI.
+2. Use a private directory per repository and exact head. Copy the actionable `review_plan.result_template` to `review-draft.json` and fill evidence as you verify it. Leave missing evidence `unverified`. Never infer `verified` from metadata or CI.
    Execute repository-reuse, default-off, authority and real-path counterfactuals, not prose declarations.
    Fill `result.reviewer` per `review_execution_contract.reviewer_declaration`; open with its `body_marker` line.
    Read `problem_context.spec_basis`'s specification before the diff, plus any `repository_experience` advice.
    In `problem_context`, state adoption, rejection or irrelevance with current-head evidence; do not inherit a case verdict or treat context delivery as semantic application or demonstrated utility.
-3. Apply `completion_gate` literally: save final Markdown in `review_body`, then check
-   evidence and that exact body. Follow capability-owned floors and scope counterfactuals;
-   prose cannot replace missing execution:
-
+3. Apply `completion_gate` literally, including body floors and scope counterfactuals. Prose cannot replace missing execution.
+   Save final Markdown in `review.md`. Keep evidence and Markdown out of generated scripts. For example, with the saved packet in the same directory (add the managed flags below when applicable):
    ```bash
-   loopx --format json pr-review --check-result review-result.json --packet review-packet.json
+   jq -e --rawfile body review.md '.review_body = $body' review-draft.json > review-result.json &&
+     loopx --format json pr-review --check-result review-result.json --packet review-packet.json
    ```
-
-   Fix contradictory verdicts, not evidence labels. It cannot verify evidence truth,
-   architecture, freshness or a relabeled old result.
-4. Publish the checked `review_body`; recheck after edits. Replace `result.review_body`
+   For a same-head correction, edit the affected draft fields or Markdown in place and rerun both steps. Fix contradictory verdicts without relabeling evidence. The checker cannot verify evidence truth, architecture, freshness or a relabeled old result.
+4. Publish only the checked `review_body`. Recheck after edits. Replace `result.review_body`
    with the remote readback and rerun `--check-result`; matching does not certify reasoning.
 5. Re-read the remote head immediately before verdict and publication; restart evidence if it changed.
 

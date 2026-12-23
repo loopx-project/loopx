@@ -78,7 +78,7 @@ versioned or optional functionality.
 - Source format: Markdown
 - Site generator: MkDocs Material
 - Hosting: GitHub Pages
-- LoopX release anchor: `v2.4.4`
+- LoopX release anchor: `v2.4.5`
 - Runtime prerequisites: Python 3.11+ and Node.js 24.21.0+
 
 The official public protocols remain authoritative for protocol facts. Commands that change across

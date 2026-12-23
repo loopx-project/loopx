@@ -4,7 +4,7 @@
 - Supersedes / closes: none
 - Proposed by: LoopX maintainers
 - Date: 2026-08-15
-- Last revised: 2026-12-19
+- Last revised: 2026-12-20
 - Scope: an incremental, replacement-first migration of the LoopX control-plane
   core from Python to TypeScript without maintaining two semantic
   implementations
@@ -14,6 +14,23 @@
   English version are semantic mirrors. A difference between them is a defect.
 
 ---
+
+### Todo Markdown confirmation omits repeated rows (2026-12-20)
+
+After durable Markdown readback, the existing canonical snapshot request opts
+into `omit_confirmed_todos`. The TypeScript snapshot owner still validates the
+complete provider source and reuses `confirmProjectionReadback`; only matching
+`delivered`/`current` results omit transported Todo rows. Source identity,
+revision, cursor and full read-model population remain. Every `pending` result
+retains the complete retry source, including pinned and attempt-bound finishes.
+Python validates this explicit proof without adding a confirmation policy.
+Ordinary reads, Markdown content, transaction ownership and retry bounds stay
+unchanged; no RPC, cache, dependency or persisted format is added. The private
+request extension requires matching Python/TS versions and rejects old owners
+without fallback. File/SQLite production RPC, CLI replay, concurrent revision
+advance and malformed-source tests cover the slice. Provider reads and complete
+source validation still run twice; reduced transport does not establish lower
+whole-task cost, latency, installed-platform or real-model qualification.
 
 ### Primary-action instruction selection converges in TypeScript (2026-10-27)
 
@@ -41,6 +58,10 @@ The existing `todo.context.page` owns standalone summary/planning source
 selection, display normalization and handoff composition. Quota planning
 composes display in process; Python retains JSON/Python-value compatibility,
 bounded transport, mutable-row attachment and the text-revision codec.
+Notification freshness uses that same bounded batch for expected/current Todo
+pairs: the continuation display portion takes one request per byte-bounded batch
+instead of two per related Todo. Canonical reads, audience checks and stale-fact
+rejection remain; this does not qualify model execution or whole-notice latency.
 Completion and display share the registered scoped-decision receipt version;
 no persisted format or authority boundary changes. Both planning decisions
 remain. The [original source checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.md)
@@ -249,6 +270,21 @@ remain. This implements one R3/T1–T2 return transaction cutover, not Inbox acc
 source-grant migration, installed adoption or live-provider qualification.
 
 ### Todo read transaction source checkpoint
+
+Todo mutation preparation now reuses the existing
+`coordination.local_authority.todo_read` owner for completion/supersession preflight,
+validation-revision CAS inputs, create-replay declaration recovery, update publication
+recovery and external-wait diagnostics.
+Python receives the full selected record instead of all Todo records; TS still
+loads and validates the complete provider snapshot. The adapter checks the source,
+target and revision envelope, distinguishes a missing target from unavailable
+authority, and uses the existing private snapshot transport for large records.
+No RPC, business-rule owner or write transaction is added. Revision receipts,
+expected digests, lease admission and replay semantics remain with their existing
+owners. Complete Markdown delivery and archive revision reads still use full
+snapshots. File/SQLite source checks cover selected-record transport and records above
+the ordinary 8 MiB response limit; this is a transport reduction, not indexed
+provider access, installed qualification or an end-to-end latency claim.
 
 `todo.read` now composes canonical provider reads, full-source resume and
 succession evidence, standing decisions, both role summaries, selection and the

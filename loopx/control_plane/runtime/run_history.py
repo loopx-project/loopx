@@ -5,6 +5,7 @@ from typing import Any, Callable, Optional
 from ...boundary_authority import checkpointed_boundary_authority_display_summary
 from ...orchestration import compact_orchestration_policy
 from ..presentation.goal_metadata import goal_parent_fields
+from ..work_items.lifecycle import lifecycle_history_scope
 from .run_context_retention import (
     compact_goal_semantic_history,
     latest_runs_with_agent_context,
@@ -52,6 +53,7 @@ def compact_goal_coordination(coordination: Any) -> dict[str, Any] | None:
     return compact
 
 
+@lifecycle_history_scope()
 def build_run_history(
     history: dict[str, Any],
     *,
@@ -63,6 +65,7 @@ def build_run_history(
     display_limit: int | None = None,
     recent_run_limit: int | None = None,
     include_goal_subagent_configuration: bool = False,
+    agent_lane_id: str | None = None,
 ) -> dict[str, Any]:
     display_limit = None if display_limit is None else max(0, display_limit)
     goals: list[dict[str, Any]] = []
@@ -72,16 +75,12 @@ def build_run_history(
         current_run = latest_run(goal)
         lifecycle_fields = goal_lifecycle_fields(goal, current_run)
         subagent_activity = subagent_activity_for_goal(goal)
-        latest_runs = [
-            compact_run(run)
-            for run in goal.get("latest_runs") or []
-            if isinstance(run, dict)
-        ]
+        retained = [run for run in goal.get("latest_runs") or [] if isinstance(run, dict)]
         if display_limit is not None:
-            latest_runs = latest_runs_with_agent_context(
-                latest_runs,
-                limit=display_limit,
+            retained = latest_runs_with_agent_context(
+                retained, limit=display_limit, agent_lane_id=agent_lane_id,
             )
+        latest_runs = [compact_run(run) for run in retained]
         semantic_history = compact_goal_semantic_history(
             goal.get("semantic_history"),
             compact_run=compact_run,
@@ -129,14 +128,11 @@ def build_run_history(
         if semantic_history is not None:
             goals[-1]["semantic_history"] = semantic_history
 
-    recent_runs = [
-        compact_run(run)
-        for run in history.get("runs") or []
-        if isinstance(run, dict)
-    ]
+    recent = [run for run in history.get("runs") or [] if isinstance(run, dict)]
     recent_limit = recent_run_limit if recent_run_limit is not None else display_limit
     if recent_limit is not None:
-        recent_runs = recent_runs[: max(0, recent_limit)]
+        recent = recent[: max(0, recent_limit)]
+    recent_runs = [compact_run(run) for run in recent]
     return {
         "available": True,
         "goal_count": history.get("goal_count"),

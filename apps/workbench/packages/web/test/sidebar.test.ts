@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ExternalSession, Section, Thread } from '../src/api.js';
-import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
+import { boardStage, buildActivity, buildMerged, buildSidebar, buildWorkspaceChips, clampSidebarWidth, compareBranches, externalThreadRow, forkGroupsByRoot, groupLoopsByGoal, initialDraftMain, isHotFork, isLoopxRow, isSecondaryWorkspace, layoutWorkspaceStrip, locateThreadInSidebar, markTerms, ownRows, navOverflow, defaultSidebarWidth, partitionLoopGoalGroups, partitionSidebarStatusGroups, resolveSidebarTabKind, savedKindFilter, savedSidebarWidth, searchTerms, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, sidebarAttentionCount, sliceParallelBranches, snoozeTimeLabel, taggedAgents, teamMembersByRoot, threadAttention, threadSidebarKind, visibleWorkspaceChips, withExternalSessions, type HostSource, type WorkspaceChip } from '../src/sidebar.js';
 import { folderName } from '../src/paths.js';
 import { threadMark } from '../src/notices.js';
 
@@ -617,4 +617,20 @@ test('loop groups disambiguate cleaned titles without editing the suffix or appe
   })), goals);
   assert.deepEqual(groups.map(g => g.title), ['SPEC.md · one', 'SPEC.md · two', 'three', 'three · four']);
   assert.deepEqual(groups.map(g => g.editableTitle), ['SPEC.md', 'SPEC.md', 'three', 'three']);
+});
+
+test('partitionLoopGoalGroups folds explicitly stopped Goals away from active and unknown Goals', () => {
+  const loop = (id: string, goalId: string, missing = false) => ({
+    hostId: null,
+    thread: thread(id, { loopxInfo: { goalId, goalTitle: goalId, missing, basis: 'core', source: 'binding' } }),
+  });
+  const groups = groupLoopsByGoal(
+    [loop('t-stopped', 'g-stopped'), loop('t-active', 'g-active'), loop('t-unknown', 'g-unknown'), loop('t-missing', 'g-stopped', true)],
+    [{ goalId: 'g-stopped', title: 'Stopped Goal' }, { goalId: 'g-active', title: 'Active Goal' }],
+  );
+  const partitioned = partitionLoopGoalGroups(groups, new Set(['g-stopped']));
+  assert.deepEqual(partitioned.active.map(g => g.goalId), ['g-active', 'g-unknown', 'g-stopped']);
+  assert.deepEqual(partitioned.active.map(g => g.available), [true, false, false], 'unavailable or missing-binding Goals are never folded as stopped');
+  assert.deepEqual(partitioned.stopped.map(g => g.goalId), ['g-stopped']);
+  assert.equal(partitioned.stopped[0]?.available, true);
 });

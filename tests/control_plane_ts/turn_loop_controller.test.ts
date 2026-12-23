@@ -457,7 +457,7 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     assert.deepEqual((res.value as JsonObject).followups, [{}]);
   }
 
-  const choiceDecision = signDecision({
+  const choiceSource = {
     ok: true,
     goal_id: identity.goal_id,
     agent_id: identity.agent_id,
@@ -486,7 +486,8 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     automation_cadence_readback: {goal_id: identity.goal_id, agent_id: identity.agent_id,
       min_interval_minutes: 3, configuration_revision: 1, automation_id: null,
       eligibility: {state: "eligible", reason: "owner_minimum_interval", eligible_now: true, next_eligible_at_ms: null}},
-  });
+  };
+  const choiceDecision = signDecision(choiceSource);
   const choiceReceipt = {
     schema_version: "loopx_turn_receipt_validation_v0",
     ok: true,
@@ -562,6 +563,30 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
       target: host, journal_host: host, source: host, host: {kind: host, executable: "built-in"}, attempt: 1,
       has_result: false, has_usage: false, has_attempted_effect: false, settlement_matches: false, completed_phases: []};
     assert.deepEqual(checkWait(evidence, launch), [{resume_todo_id: identity.todo_id}]);
+    // The original transport lost the checkpoint reply. A subsequent
+    // same-Turn recovery closed it as a wait without calling the host.
+    const phases = ["host_execute", "typed_result", "validation"];
+    const late = {...evidence, receipt: {...receipt, completed_phases: phases}, has_result: true,
+      completed_phases: phases, inspection: {...inspection, completed_phases: phases},
+      task_validation: {ok: true, status: "not_required", validator_kind: "stop_result"}};
+    const lost = {...launch, error_code: undefined,
+      journal_observation: {...launch.journal_observation, completed_phases: phases.slice(0, 2),
+        recorded_effects: zero, recovery_decision: {action: "continue", can_continue: true,
+          resume_from: "validation", reinvoke_host: false}}};
+    assert.deepEqual(checkWait(late, lost), [{resume_todo_id: identity.todo_id}]);
+    assert.deepEqual(checkWait({...late, observed_at_ms: due - 1}, lost), [{...held, next_eligible_at_ms: due}]);
+    for (const patch of [{bound_todo: "other"}, {planned_todo: "other"}, {attempt: 2}, {automatic: false},
+      {request_instance: "other"}, {task_validation: null}, {has_attempted_effect: true},
+      {receipt: {...late.receipt, result_kind: "user_action_required"}},
+      {receipt: {...late.receipt, settlement_effect_id: "other"}},
+      {receipt: {...late.receipt, commit_eligibility: {...receipt.commit_eligibility, quota_spend: true}}},
+      {inspection: {...inspection, recorded_effects: {...zero, state_written: true}}},
+      {inspection: {...inspection, journal_status: "in_progress"}}, {target: "different"}]) {
+      assert.deepEqual(checkWait({...late, ...patch}, lost), [{}]);
+    }
+    assert.deepEqual(checkWait(late, {...lost, resume_turn_key: "other"}), [{}]);
+    assert.deepEqual(checkWait(late, {...lost, effects: zero}), [{}]);
+
     assert.deepEqual(checkWait({...evidence, observed_at_ms: due - 1}, launch), [{...held, next_eligible_at_ms: due}]);
     for (const patch of [{receipt}, {automatic: false}, {planned_todo: "other"}, {bound_todo: "other"},
       {request_instance: "other"}, {turn_key: "other"}, {source: "other"}, {target: "other"}, {attempt: 2},
@@ -654,6 +679,28 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
   assert.deepEqual(checkWait({...closed, receipt}, repair), [held]);
   assert.deepEqual(checkWait(closed, {...repair, replayed: true}), [{}]);
   assert.deepEqual(checkWait(closed, {...repair, agent_selection: {...gap.agent_selection, todo_id: "other"}}), [{}]);
+  // Steering may replace one default poll, never the configured minimum or the journal.
+  const early = {...observed, poll_interval_ms: 60000, observed_at_ms: Date.parse(stop) + 1};
+  const steered = {...early, delivered_live_steer: true};
+  assert.deepEqual(checkWait(steered, direct), [{...held, next_eligible_at_ms: due}]);
+  const noFloor = signDecision({...choiceSource, automation_cadence_readback: {
+    ...choiceSource.automation_cadence_readback, min_interval_minutes: 0, configuration_revision: 0,
+    eligibility: {state: "unconfigured", reason: "unconfigured", eligible_now: null, next_eligible_at_ms: null},
+  }});
+  const outcomes = (controllerRequest({operation: "scheduled_followup", decision: noFloor, actor: identity,
+    checks: [
+      {execution: direct, stop_observation: early},
+      {execution: direct, stop_observation: steered},
+      {execution: waiting, stop_observation: steered},
+      {execution: direct, stop_observation: {...steered, automatic: false}},
+      {execution: direct, stop_observation: {...steered, inspection: null}},
+      {execution: {...direct, replayed: true}, stop_observation: steered},
+      {execution: {...direct, quota_slot_spend_count: 1}, stop_observation: steered},
+      {execution: bound, stop_observation: {...steered, receipt: noDebit, inspection: window.inspection}},
+    ]}).value as JsonObject).followups;
+  assert.deepEqual(outcomes, [{...held, next_eligible_at_ms: Date.parse(stop) + 60000},
+    {resume_todo_id: identity.todo_id}, {resume_todo_id: identity.todo_id}, {}, {}, {}, {},
+    {...held, next_eligible_at_ms: Date.parse(stop) + 60000}]);
   assert.deepEqual(checkWait(observed, direct), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait(observed), [{resume_todo_id: identity.todo_id}]);
   assert.deepEqual(checkWait({...observed, observed_at_ms: due - 1}, direct), [{...held, next_eligible_at_ms: due}]);
@@ -713,7 +760,7 @@ test("wake inventory only narrows claims, including blocked summaries, duplicate
     {ids: ["watch", "next", "first", "free", "later", "primary"]});
 });
 
-test("a later settlement can release quota exhaustion only across a witnessed cutover with an unspent journal", () => {
+test("only independent same-task progress can supersede a verified unspent host failure", () => {
   const request_instance = "fixture-instance", binding = settlementIdentityPayload({...identity, turn_instance_id: request_instance});
   const base = {schema_version: "loopx_turn_execution_v0", execution_mode: "isolated-headless", dry_run: false, replayed: false};
   const receipt = {schema_version: "loopx_turn_receipt_validation_v0", ok: true, turn_key: "failed", lineage: identity,
@@ -738,6 +785,50 @@ test("a later settlement can release quota exhaustion only across a witnessed cu
     stop: "01", start: "02", end: "03", upper: "04", source: "a", target: "b", transitions: [edge], indexed: true, ...patch,
   }).value;
   assert.deepEqual(check({}), {eligible: true});
+  const host = {kind: "a", executable: "built-in"};
+  const timeout = {schema_version: "loopx_turn_host_failure_v0", kind: "executor_timeout", attempt: 1,
+    retryable: true, retry: {strategy: "same_configuration", max_attempts: 2, backoff_seconds: 5}};
+  const failed = {...receipt, completed_phases: [], failed_phase: "host_execute"};
+  const observed = {...stop_observation, receipt: failed, host, host_failure: timeout, attempt: 1,
+    completed_phases: [], has_result: false, has_attempted_effect: false};
+  const prior = {...execution, receipt: failed, host, mode: "run_once", resume_turn_key: failed.turn_key,
+    error_code: null, host_failure: timeout};
+  const recovered = {execution: prior, stop_observation: observed, target: "a", transitions: []};
+  assert.deepEqual(check(recovered), {eligible: true});
+  // A host may have run. Retiring a stale selection must never grant a retry.
+  const unknown = {schema_version: timeout.schema_version, kind: "unknown", attempt: 1, retryable: false};
+  const unresolved = {...prior, host_failure: unknown};
+  const journal = {...observed, host_failure: unknown};
+  const retired = {execution: unresolved, stop_observation: journal};
+  assert.deepEqual(check(retired), {eligible: true});
+  for (const invalid of [{...unknown, retryable: true}, {...unknown, kind: "auth_failed"}, {kind: "unknown"}]) {
+    assert.deepEqual(check({execution: {...unresolved, host_failure: invalid},
+      stop_observation: {...journal, host_failure: invalid}}), {eligible: false});
+  }
+  assert.deepEqual(check({...retired, target: "a", transitions: []}), {eligible: true});
+  for (const bad of [
+    {progress: undefined}, {indexed: false}, {transitions: []}, {start: "01"},
+    {execution: {...unresolved, error_code: "quota_exhausted"}},
+    {execution: {...unresolved, host_failure: {...unknown, retryable: true}}},
+    {stop_observation: {...journal, has_attempted_effect: true}},
+    {stop_observation: {...journal, inspection: {...inspection, recorded_effects: {...zero, state_written: true}}}},
+    {progress: {...progress, receipt: {...progress.receipt, turn_key: failed.turn_key}}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+    {progress: {...progress, replayed: true}},
+  ]) assert.deepEqual(check({...retired, ...bad}), {eligible: false});
+  const malformed = {...timeout, retryable: false};
+  for (const bad of [
+    {execution: {...prior, host_failure: malformed}, stop_observation: {...observed, host_failure: malformed}},
+    {stop_observation: {...observed, has_attempted_effect: true}},
+    {stop_observation: {...observed, has_result: true}},
+    {stop_observation: {...observed, attempt: 2}},
+    {stop_observation: {...observed, host_failure: {kind: "unknown"}}},
+    {execution: {...prior, host_failure: {kind: "unknown"}}},
+    {execution: {...prior, agent_selection: undefined}},
+    {execution: {...prior, quota_slot_spend_count: 1}},
+    {progress: {...progress, replayed: true}},
+    {progress: {...progress, receipt: {...progress.receipt, lineage: {...identity, todo_id: "other"}}}},
+  ]) assert.deepEqual(check({...recovered, ...bad}), {eligible: false});
   for (const bad of [
     {transitions: []}, {transitions: [{...edge, at: "01"}]}, {transitions: [{...edge, source: "other"}]},
     {start: "01"}, {upper: "02"}, {stop_observation: null}, {progress: {...progress, replayed: true}},
