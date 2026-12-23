@@ -932,12 +932,27 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
                   effects_scope="current_invocation", error_code="lock_acquire_timeout")
     parent["response"] = {"native_loopx": native}
     assert effect_runtime_result(method, review_pair)["retry_operation"] == slot + ".quota-retry.1"
+    numbered = make_params(now_ms=completed_ms + 120_000, op=slot + ".quota-retry.1")
+    numbered["request"]["todo_id"] = None
+    retry = numbered["continuation_retry"]
+    retry.update(obligation="current", quota_attempt=2)
+    refused = retry["prior"]
+    refused.update(status="completed", error_code=None, has_error=False, started_at=completed_at,
+                   response={"native_loopx": {**native, "error_code": "quota_canonical_source_changed"}})
+    assert effect_runtime_result(method, numbered)["retry_operation"] == slot + ".quota-retry.2"
+    for change in ({"obligation": "another"}, {"journal": "unknown"}, {"quota_attempt": 1},
+                   {"prior": {**refused, "upstream_turn_id": "ran"}}):
+        assert not effect_runtime_result(method, {**numbered, "continuation_retry": {**retry, **change}})["retry_allowed"]
+
     for delta in ({"client_turn_id": "managed.other"}, {"completed_at": completed_at}, {"upstream_turn_id": "ran"},
                   {"automatic_advancement": False}, {"loopx_request": req},
                   *({"response": {"native_loopx": {**native, **change}}} for change in (
                       {"error_code": "input_too_large"}, {"replayed": True}, {"receipt": {}},
                       *({"effects": {**effects, key: True}} for key in effects),
                   ))):
+        if "completed_at" not in delta:
+            attempt = {**numbered, "continuation_retry": {**retry, "prior": {**refused, **delta}}}
+            assert not effect_runtime_result(method, attempt)["retry_allowed"]
         changed = {**proof, "preparation_source": {**parent, **delta}}
         assert not effect_runtime_result(method, {**review_pair, "continuation_retry": changed})["retry_allowed"]
 

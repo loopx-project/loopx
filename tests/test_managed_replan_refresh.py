@@ -390,6 +390,23 @@ def test_automatic_review_refreshes_changed_evidence_once(
             patch.setattr(store, "recovery_events", lambda *a, **kw: [])
             assert check(due) == (None, None)
         monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
+        # A numbered attempt may connect to Chat but still lose its Quota
+        # snapshot before any executor dispatch. Preserve the same review.
+        code = StaleCanonicalQuotaSourceError.code
+        with monkeypatch.context() as patch:
+            patch.setattr(turn_cli, "handle_turn_command", refuse_before_host)
+            refused = finish(runtime, continuation.advance_idle_session(service, actor))
+        assert refused["client_turn_id"] == base + suffix
+        assert refused["response"]["native_loopx"]["error_code"] == code
+        assert not calls
+        due = int(parse_timestamp(refused["completed_at"]).timestamp() * 1000) + 120_000
+        suffix = ".quota-retry.2"
+        assert check(due - 1) == (None, due)
+        assert check(due) == (base.removeprefix("managed.") + suffix, None)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "recovery_events", lambda *a, **kw: [])
+            assert check(due) == (None, None)
+
     pending = continuation.advance_idle_session(service, actor)
     assert pending and pending["client_turn_id"] == base + suffix
     done = finish(runtime, pending)
