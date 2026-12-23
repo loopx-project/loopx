@@ -14,7 +14,7 @@ from ..control_plane.goals.first_party_host_admission import (
     FirstPartyHostGoalAdmission,
     FirstPartyHostRuntimeRejected,
 )
-from ..control_plane.quota.error_codes import QuotaRunIndexConflict
+from ..control_plane.quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..control_plane.quota.settlement import (
     SettlementIdentity,
     SettlementStepKind,
@@ -23,7 +23,6 @@ from ..control_plane.quota.settlement import (
 from ..control_plane.quota.live_decision import read_live_quota_snapshot
 from ..control_plane.quota.settlement_workspace_causality import build_delivery_workspace_causality
 from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context
-from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.turn_driver import inspect_loopx_turn_journal
 from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
@@ -735,10 +734,7 @@ def build_turn_settlement_callbacks(
         else:
             # Quota can also reject the snapshot before entering the debit
             # writer. Require its exact typed refusal for this original effect.
-            retry = (native_task and spent.get("ok") is False and spent.get("appended") is False
-                     and spent.get("mode") == "spend-slot" and spent.get("dry_run") is False
-                     and spent.get("error_code") == StaleCanonicalQuotaSourceError.code
-                     and spent.get("effect_ref") == effect_ref and spent.get("settlement_identity") == work.as_dict())
+            retry = native_task and stale_spend_preview(spent, work.as_dict(), effect_ref)
         if retry:
             # One shared budget across refusal kinds. Rebuild status and
             # repeat full admission for the original effect, outside all locks.
