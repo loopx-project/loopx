@@ -297,6 +297,8 @@ def governance_replan_context(
                 "objective": core_goal.get("objective") if core_goal is not None else None,
                 "triggers": review_view.get("triggers"),
                 "recent_evidence": recent_evidence,
+                **({key: review_view[key] for key in ("work_comparison", "evidence_read_action_template")
+                    if key in review_view} if "work_comparison" in review_view else {}),
                 **({} if staged else {"decision_followthrough": review_view.get("decision_followthrough")}),
                 **_review_deferred(review_view, actor.get("agent_id")),
                 **({"todo_meta_goals": review_view["todo_meta_goals"]} if "todo_meta_goals" in review_view else {}),

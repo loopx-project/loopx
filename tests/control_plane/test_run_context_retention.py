@@ -462,3 +462,51 @@ def test_latest_runs_with_agent_context_handles_unattributed_prefix_before_lane(
     assert window[0] is unattributed[0]
     assert window[-1] is unattributed[AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK - 1]
     assert latest_runs_with_agent_context(unattributed, limit=2, agent_lane_id=AGENT_ID) == unattributed[:2]
+
+
+def test_large_history_uses_bounded_projection_snapshot_for_both_selectors(monkeypatch) -> None:
+    import json
+    import pytest
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+
+    padding = "汉" * 650
+    runs = [
+        _run(
+            f"2026-08-09T{idx // 3600:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}Z",
+            agent_id=AGENT_ID,
+            classification="progress",
+            todo_id=f"todo_{idx:04d}",
+            summary=padding,
+        )
+        for idx in reversed(range(4500))
+    ]
+    early_record = runs[-2]
+    early_record["agent_vision"] = {
+        "agent_id": AGENT_ID,
+        "state": "vision_replanned",
+        "vision_patch": {"acceptance_summary": "Preserve early vision across >8 MiB history."},
+    }
+    early_record["autonomous_replan_ack"] = {
+        "recorded": True,
+        "semantic_delta": {"accepted": True, "outcomes": ["fresh_vision_path_outcome"]},
+    }
+    assert len(json.dumps(runs, ensure_ascii=False).encode("utf-8")) > effect_runtime.MAX_REQUEST_BYTES
+
+    small_window = latest_runs_with_agent_context(runs[:2], limit=2, agent_lane_id=AGENT_ID)
+    assert len(small_window) == 2 and small_window[0] is runs[0] and small_window[1] is runs[1]
+
+    window = latest_runs_with_agent_context(runs, limit=3, agent_lane_id=AGENT_ID)
+    assert len(window) >= 3
+    assert window[:3] == runs[:3]
+    assert window[0] is runs[0]
+
+    semantic_history = goal_semantic_history_from_runs(runs)
+    context = _agent_context(semantic_history, AGENT_ID)
+    assert context["latest_agent_vision_run"] is early_record
+    assert context["latest_autonomous_replan_ack_run"] is early_record
+
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
+    with pytest.raises(EffectRuntimeRejected) as exc_info:
+        goal_semantic_history_from_runs(runs)
+    assert exc_info.value.diagnostic_code == "request_too_large"

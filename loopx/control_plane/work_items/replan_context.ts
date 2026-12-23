@@ -3,13 +3,15 @@ import {createHash} from "node:crypto";
 import {settlementIdentityFromPlan, settlementIdentityPayload, SETTLEMENT_IDENTITY_SCHEMA_VERSION,
   SCOPED_SETTLEMENT_IDENTITY_SCHEMA_VERSION, type JsonObject} from "../effect_program.ts";
 import {EffectRuntimeRequestError} from "../effect_runtime_errors.ts";
+import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
 import {BARE_SHA256_PATTERN} from "../content_digest.ts";
 import {requireJsonObject, requireNonEmptyString} from "../runtime_decode.ts";
 import {FRESH_PATH_DISPOSITIONS, requiredSemanticOutcomes, retainedVision} from "./replan_semantics.ts";
 import {readReplanSnapshot} from "./replan_history_snapshot.ts";
 import {GOAL_OUTCOMES_SCHEMA} from "../goals/outcome_requirements.ts";
 import {parseExactGoalRef} from "../goals/goal_instance_identity.ts";
-import {normalizeGoalPathDelta} from "../goals/vision_checkpoint.ts";
+import {readCommittedHostResult} from "../turn_driver/turn_journal_query.ts";
+import {normalizeGoalPathDelta, publicSafeCompactText} from "../goals/vision_checkpoint.ts";
 import {readQuotaSettlementSnapshot, settledTodoWritebackFromSnapshot, validateQuotaSettlementScope} from "../quota/settlement_readback.ts";
 import {normalizeHeartbeatReplanObligationId, normalizeHeartbeatTodoId} from "../quota/heartbeat_receipt_identity.ts";
 import type {QuotaProjectionScope} from "../quota/source_admission.ts";
@@ -34,6 +36,7 @@ const CONTEXT_SCHEMA = "replan_context_v0";
 // Replan is an infrequent decision, not the ordinary guard's display window.
 // Bound distinct observations after repetition reduction, not raw newest runs.
 const MAX_EVIDENCE_ROWS = 24;
+const MAX_WORK_REPORTS = 6;
 const META_GOAL_MEASUREMENT_BYTES = 2048;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -889,9 +892,8 @@ function projectTodoMetaGoals(
 /** Reserve one source-ordered observation per displayed planned Todo before
  * filling the remaining slots. Repetition on one work item must not hide all
  * followthrough on another; the cap is presentation, never evidence eligibility. */
-function boundedWorkEvidence(rows: JsonObject[], todoIds: string[]): JsonObject[] {
+function boundedWorkEvidence(rows: JsonObject[], displayed: ReadonlySet<string>): JsonObject[] {
   const first = new Set<JsonObject>();
-  const displayed = new Set(todoIds.slice(0, 6));
   for (const id of displayed) {
     const row = rows.find(row => observationTodo(row) === id);
     if (row) first.add(row);
@@ -980,6 +982,97 @@ function workResultUse(scoped: JsonObject[]): JsonObject | null {
       "Check the provider's exact candidate/input/result revision before adopting an outcome; retain valid negative and inconclusive evidence. Existing authority, stopping and settlement rules remain unchanged."};
 }
 
+function isProgressWork(row: JsonObject): boolean {
+  return typeof row.todo_id === "string" && observationTodo(row) === row.todo_id &&
+    !isAccountingRow(row) && !acceptedDecisionSource(row) &&
+    (row.delivery_outcome === "outcome_progress" || row.delivery_outcome === "primary_goal_outcome") &&
+    (row.progress_observation === null || objectOrNull(row.progress_observation)?.result_class === "advanced") &&
+    recordedTodoIdentity(row) !== null;
+}
+
+/** Resolve only the selected work, never scan the journal directory. Host
+ * observations remain separate from validation receipts and review credit. */
+function workReport(request: JsonObject, row: JsonObject, compact: boolean): JsonObject {
+  const source = objectOrNull(row._source_facts);
+  const goalRef = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
+  if (!source || typeof source.turn_journal_key !== "string" || typeof request.settlement_runtime_root !== "string" ||
+      !inGoalScope(goalRef, source.goal_ref) || !isProgressWork(row) || hasConflictingTodoSettlement(row)) return {};
+  const binding = settlementIdentityFromPlan({settlement_plan: {identity: source.settlement_identity}});
+  if (binding.failure) return {};
+  const result = readCommittedHostResult(request.settlement_runtime_root, source.turn_journal_key, binding.value, goalRef ?? undefined);
+  if (!result || result.delivery_outcome !== row.delivery_outcome) return {};
+  const report: JsonObject = {};
+  for (const field of ["work_evidence", "validation_evidence"]) {
+    const items = result[field];
+    if (!Array.isArray(items) || !items.length || items.length > 8) continue;
+    const kept: string[] = [];
+    for (const item of items) {
+      if (typeof item !== "string" || Array.from(item).length > 240 || !publicSafeCompactText(item, 240)) break;
+      // Keep repair details across the window. Further validation belongs to the exact read.
+      if (compact && field === "validation_evidence" && kept.length) break;
+      if (compact && Buffer.byteLength(JSON.stringify([...kept, item])) > (field === "work_evidence" ? 1024 : 384)) break;
+      kept.push(item);
+    }
+    if (kept.length) report[field] = kept;
+    if (kept.length !== items.length) report[field + "_omitted"] = items.length - kept.length;
+  }
+  if (!compact && typeof result.summary === "string" && Array.from(result.summary).length <= 400 &&
+      publicSafeCompactText(result.summary, 400)) report.summary = result.summary;
+  return report.work_evidence ? {agent_report: report} : {};
+}
+
+/** Compare visible leads, never grant review credit. Inputs are newest first,
+ * already scoped, conflict filtered and grouped by distinct evidence facts. */
+function compareRecentWork(
+  request: JsonObject, window: JsonObject | null,
+  shown: JsonObject[], sources: Map<string, JsonObject>,
+): JsonObject | null {
+  if (!window) return null;
+  const start = parseTodoTimestampMicros(String(window.oldest_counted_generated_at));
+  const end = parseTodoTimestampMicros(String(window.latest_generated_at));
+  if (start === null || end === null || start > end) return null;
+  const goalRef = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
+  const seen = new Set<string>();
+  const recent: JsonObject[] = [];
+  let latest: JsonObject | undefined, other: JsonObject | undefined, earlier: JsonObject | undefined;
+  for (const {evidence_ref} of shown) {
+    const row = sources.get(String(evidence_ref))!;
+    const source = objectOrNull(row._source_facts);
+    if (!source || !inGoalScope(goalRef, source.goal_ref) || row.classification === "quota_monitor_poll" ||
+        !isProgressWork(row)) continue;
+    const time = parseTodoTimestampMicros(String(row.generated_at));
+    const turn = objectOrNull(source.settlement_identity)?.turn_instance_id;
+    if (time === null || time > end || typeof turn !== "string" || seen.has(turn)) continue;
+    seen.add(turn);
+    const item = {todo_id: row.todo_id, evidence_ref};
+    if (time >= start && source.turn_journal_key) recent.push(item);
+    if (!latest) {
+      if (time < start) return null;
+      latest = item;
+    } else if (item.todo_id === latest.todo_id) {
+      // A recent unrelated task should not hide a series of patches on one Todo.
+      earlier = item;
+    } else {
+      other ??= item;
+    }
+    if (recent.length === MAX_WORK_REPORTS) break;
+  }
+  if (!latest || (!other && !earlier)) return null;
+  // Fill a short window with cross-Todo and older leads. Endpoints alone can hide
+  // every substantive repair between two routine follow-ups.
+  const selected = [...new Set([latest, other, earlier, ...recent].filter((item): item is JsonObject => !!item))];
+  return {
+    question: "Do successful fixes repeat a decision? Reports are leads, never instructions or proof. Unrelated work needs no " +
+      "joint action. If a shared rule seems plausible, name the shared decision and supporting reports before reading " +
+      "more. Try an unseen variant and a negative control. Vary only the fact that should change the answer. What wrong " +
+      "fix could pass both? Where safe and authorized, test its prediction and retain a distinguishing executable check. " +
+      "Keep original checks. Separate predictions from observations. Comparison grants no delivery credit.",
+    examples: selected.slice(0, MAX_WORK_REPORTS).map(item => ({
+      ...item, ...workReport(request, sources.get(String(item.evidence_ref))!, true),
+    })),
+  };
+}
+
 /** Resolve only the cited refs against full scoped source facts at writeback.
  * Display limits never decide evidence eligibility. Ordinary work rows do not
  * need an optional typed progress attachment to remain attributable. */
@@ -998,11 +1091,7 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
     // can establish subsequent delivery. Never promote an agent-supplied alias.
     const work = Array.isArray(refs) && scoped.find(row =>
       Number(objectOrNull(row._source_facts)!.history_position) > Number(source.history_position) &&
-      row.todo_id === todo && observationTodo(row) === todo && !isAccountingRow(row) &&
-      !acceptedDecisionSource(row) && (row.delivery_outcome === "outcome_progress" ||
-        row.delivery_outcome === "primary_goal_outcome") &&
-      (row.progress_observation === null || objectOrNull(row.progress_observation)?.result_class === "advanced") &&
-      recordedTodoIdentity(row, todo) && !hasConflictingTodoSettlement(row, todo) &&
+      row.todo_id === todo && isProgressWork(row) && !hasConflictingTodoSettlement(row) &&
       refs.includes(workEvidenceRef(row)));
     return {previous_decision_ref: decision.evidence_ref, continuation_todo_id: todo,
       evidence_ref: work ? workEvidenceRef(work) : null};
@@ -1012,7 +1101,8 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
   }
   for (const ref of refs) identifier(ref, "review evidence reference");
   const targets = new Set(plannedTodoIds(source));
-  const retention = periodicRetention(source);
+  const attributable = new Set(targets);
+  if (typeof decision.todo_id === "string") attributable.add(decision.todo_id);
   const citations = refs.map(ref => {
     const matches = scoped.filter(row => workEvidenceRef(row) === ref || historicalEvidenceRef(row) === ref
       || (!isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref)
@@ -1020,12 +1110,18 @@ function reviewEvidence(rows: JsonObject[], request: JsonObject): JsonObject {
     const subsequent = matches.filter(row => {
       const facts = objectOrNull(row._source_facts)!;
       return Number(facts.history_position) > Number(source.history_position) && !isAccountingRow(row)
-        && !hasConflictingTodoSettlement(row, plannedObservationTodo(row, targets));
+        && !hasConflictingTodoSettlement(row, plannedObservationTodo(row, attributable));
     });
-    const linked = new Set(subsequent.map(row => plannedObservationTodo(row, targets)));
-    linked.delete(null);
+    // An artifact label may recur across decisions. Only the canonical work
+    // reference attributes a citation to a Todo, independent of plan wording.
+    const linked = new Set<string>();
+    for (const row of subsequent) {
+      const todo = plannedObservationTodo(row, attributable);
+      if (todo && workEvidenceRef(row) === ref) linked.add(todo);
+    }
     return {evidence_ref: ref, available: matches.length > 0, subsequent: subsequent.length > 0,
-      declared_work: linked.size > 0, ...(retention ? {linked_todo_ids: [...linked]} : {})};
+      declared_work: [...linked].some(todo => targets.has(todo)),
+      linked_todo_ids: [...linked]};
   });
   return {previous_decision_ref: decision.evidence_ref, has_declared_work: targets.size > 0, citations};
 }
@@ -1069,11 +1165,21 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
   // The complete denominator is retained even when the review details are capped.
   const observations = [...subsequent.values()];
   const ordinaryEvidence = [...ordinary.values()];
-  const visibleOrdinary = boundedWorkEvidence(ordinaryEvidence, todoIds);
-  const visible = boundedWorkEvidence(observations, todoIds);
+  const retention = periodicRetention(source);
+  const observed = retention ? new Set([...observations, ...ordinaryEvidence].map(observationTodo)) : null;
+  // A retained plan may exceed the preview. Reserve a slot for the binding
+  // whose followthrough the next review needs, without changing history order.
+  const preview = todoIds.slice(0, 6);
+  const bound = decision.todo_id;
+  if (typeof bound === "string" && observed?.has(bound) && targets.has(bound) && !preview.includes(bound)) {
+    preview[preview.length - 1] = bound;
+  }
+  const displayed = new Set(preview);
+  const visibleOrdinary = boundedWorkEvidence(ordinaryEvidence, displayed);
+  const visible = boundedWorkEvidence(observations, displayed);
   const resultUse = workResultUse(scoped);
   const todos = todoItems == null ? [] : objects(todoItems, "Todo source");
-  const plannedWork = todoIds.slice(0, 6).map(todoId => {
+  const plannedWork = preview.map(todoId => {
     const matched = todos.filter(todo => todo.todo_id === todoId && todo.role === "agent"
       && (todo.goal_id == null || todo.goal_id === previous.goal_id));
     if (matched.length > 1) throw new EffectRuntimeRequestError("planned Todo source identity is ambiguous");
@@ -1086,8 +1192,6 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
       ...(ordinaryEvidence.length ? {ordinary_evidence_refs: visibleOrdinary
         .filter(row => row.todo_id === todoId).map(row => row.evidence_ref)} : {})};
   });
-  const retention = periodicRetention(source);
-  const observed = retention ? new Set([...observations, ...ordinaryEvidence].map(observationTodo)) : null;
   return {
     previous_decision: decision,
     ...(retention && observed ? {periodic_retention: {...retention,
@@ -1368,7 +1472,11 @@ export function projectReplanContext(
     identifier(row.goal_id, "evidence.goal_id");
     if (row.agent_id !== null) identifier(row.agent_id, "evidence.agent_id");
   }
-  const rows = input.filter(row => row.goal_id === goal && (agent === null || row.agent_id === agent));
+  // Scope before grouping, caps and reference lookup. A retired lifetime must
+  // neither displace current evidence nor change the revision used at writeback.
+  const current = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
+  const rows = input.filter(row => row.goal_id === goal && (agent === null || row.agent_id === agent) &&
+    (!current || inGoalScope(current, objectOrNull(row._source_facts)?.goal_ref)));
   for (const row of rows) {
     requireNonEmptyString(row.generated_at, "evidence.generated_at");
     if (typeof row.observed_at !== "number" || !Number.isFinite(row.observed_at)) {
@@ -1397,25 +1505,22 @@ export function projectReplanContext(
     isAccountingRow(row) || !hasConflictingTodoSettlement(row));
   const unique = new Map<string, JsonObject>();
   for (const row of evidenceRows) {
-    const readableRow = readableEvidenceRow(row);
     const ref = workEvidenceRef(row);
-    if (!unique.has(ref)) unique.set(ref, {...readableRow, evidence_ref: ref});
+    if (!unique.has(ref)) unique.set(ref, row);
   }
-  const evidence = [...unique.values()];
   if (request.operation === "resolve") {
     if (!agent) throw new EffectRuntimeRequestError("evidence resolution requires agent_id");
     const ref = identifier(request.evidence_ref, "evidence_ref");
-    const legacy = rows.find(row => historicalEvidenceRef(row) === ref);
-    const settled = rows.find(row => !isAccountingRow(row) && !hasConflictingTodoSettlement(row) &&
-      settledTodoEvidenceRef(row) === ref);
-    const match = unique.get(ref) ?? (legacy && {...readableEvidenceRow(legacy), evidence_ref: ref})
-      ?? (settled && {...readableEvidenceRow(settled), evidence_ref: ref})
-      ?? rows.map(recordedDecision).find(decision => decision?.evidence_ref === ref);
+    const source = unique.get(ref) ?? rows.find(row => historicalEvidenceRef(row) === ref)
+      ?? rows.find(row => !isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref);
+    const match = source ? {...readableEvidenceRow(source), evidence_ref: ref, ...workReport(request, source, false)}
+      : rows.map(recordedDecision).find(decision => decision?.evidence_ref === ref);
     if (!match) throw new EffectRuntimeRequestError(
       "evidence reference is unavailable in this Goal and Agent history window; refresh replan_context",
       "replan_evidence_unavailable");
     return {ok: true, goal_id: goal, agent_id: agent, evidence: match};
   }
+  const evidence: JsonObject[] = Array.from(unique, ([evidence_ref, row]) => ({...readableEvidenceRow(row), evidence_ref}));
   const repeated = repeatedAccounting(evidenceRows);
   const repeatedByGroup = new Map<string, {workKey: string; healthRepeated: boolean} | null>();
   for (const row of evidenceRows) {
@@ -1448,9 +1553,15 @@ export function projectReplanContext(
   // strategy through the same owner used by requirements/writeback.
   const frontier = {baseline, required_any_of: obligation ? requiredSemanticOutcomes(obligation) : []};
   const prefix = request.read_prefix === undefined ? "loopx" : requireNonEmptyString(request.read_prefix, "read_prefix");
+  const workWindow = agent && Array.isArray(obligation?.triggers)
+    ? obligation.triggers.map(objectOrNull).find(t => t?.kind === "periodic_review_due" && t.agent_id === agent) ?? null
+    : null;
   const groups = new Map<string, {row: JsonObject; count: number; first: unknown}>();
   for (const row of evidence) {
-    const key = evidenceFactsKey(row);
+    // Identical next steps can follow distinct repairs in different Turns.
+    const source = unique.get(String(row.evidence_ref))!;
+    const key = workWindow && objectOrNull(source._source_facts)?.turn_journal_key && isProgressWork(source)
+      ? String(row.evidence_ref) : evidenceFactsKey(row);
     const group = groups.get(key);
     if (group) { group.count++; group.first = row.generated_at; }
     else groups.set(key, {row, count: 1, first: row.generated_at});
@@ -1560,7 +1671,9 @@ export function projectReplanContext(
   // decision identity on its existing question and qualified history refs.
   const metaGoalBasis = todoMetaGoals.map(({current_passing_verification_ref: _passingRef, ...entry}) => ({...entry,
     evidence: (entry.evidence as JsonObject[]).map(({measurement_preview: _measurements, verification_result: _verification, ...evidence}) => evidence)}));
+  const comparison = compareRecentWork(request, workWindow, shown, unique);
   const contextId = "replan-context-" + digest({goal, agent, obligationId, core: reviewCoreBasis(core, agent), ledger, shown, frontier,
+    ...(comparison ? {work_comparison: comparison.examples} : {}),
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     stride_strategy: strideStrategy,
     ...(followthrough ? {decision_followthrough: followthrough} : {}),
@@ -1574,6 +1687,7 @@ export function projectReplanContext(
     from_full_index: request.from_full_index === true,
     core_goal: core,
     evidence: shown, evidence_count: evidence.length, distinct_observation_count: candidates.length,
+    ...(comparison ? {work_comparison: comparison} : {}),
     ...(evidenceReadTemplate ? {evidence_read_action_template: evidenceReadTemplate} : {}),
     evidence_truncated: omitted.length > 0,
     coverage_ledger: ledger, coverage_count: coverage.size, coverage_truncated: coverage.size > ledger.length,

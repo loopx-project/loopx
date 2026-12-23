@@ -421,12 +421,12 @@ export async function originalHistory(target: OriginalConversation, token: strin
 export async function readOriginalHistory(
   target: OriginalConversation, token: string | undefined, signal: AbortSignal, previousRevision?: string | null,
   onSession?: (session: OriginalConversation) => void,
-  page?: { limit: number; cursor?: string },
+  page?: { limit: number; cursor?: string; turnId?: string },
 ) {
   // Registration or the Goal lifetime can change between opening the list and selecting a row.
   const endpoint = loopxApiPath(base);
   // An explicit executor or subscription must still be checked before requesting history.
-  const opening = !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
+  const opening = !page?.turnId && !page?.cursor && previousRevision == null && !target.executorId && target.subscriptionSlot === undefined;
   const { rows: current, history } = await readManagedDirectory(target.goalId, target.agentId, token, signal,
     undefined, target.sessionId, opening ? target.instance : undefined, page?.limit);
   signal.throwIfAborted();
@@ -443,15 +443,24 @@ export async function readOriginalHistory(
     return null;
   }
   // Legacy directories that ignore the inline preference keep their original full read.
-  const query = page && !opening ? `?${managerHistoryQuery(page)}` : '';
+  const params = page && !opening ? managerHistoryQuery(page) : null;
+  if (page?.turnId) params?.set('turn_id', page.turnId);
+  const query = params ? `?${params}` : '';
   const detail = `${base}/${encodeURIComponent(target.sessionId)}`;
   // Only a rejected tail preference can fall back to the same verified session.
   // A bad cursor must never substitute a full transcript for an earlier page.
-  const legacy = query && !page?.cursor ? detail : undefined;
+  const legacy = query && !page?.cursor && !page?.turnId ? detail : undefined;
   const snapshot = opening && history !== undefined
     ? history : await get(detail + query, token, signal, getLoopxHostId(), 'high', legacy);
   if (!object(snapshot) || snapshot.ok !== true || snapshot.schema_version !== 'loopx_chat_store_v1' || !matches(snapshot.session, target.goalId, target.agentId, target.instance)
     || snapshot.session.session_id !== target.sessionId || !Array.isArray(snapshot.messages)) throw new OriginalSessionUnavailableError('Unverified conversation history');
+  if (page?.turnId && (!object(snapshot.message_page) || snapshot.message_page.turn_id !== page.turnId)) {
+    throw new OriginalSessionUnavailableError('Turn selection was not confirmed');
+  }
+  const input = page?.turnId ? snapshot.messages.filter(message => object(message)
+    && message.role === 'user' && message.turn_id === page.turnId && message.queue_input_cancelled !== true) : [];
+  const queuedInput = input.length === 1 && object(input[0]) && typeof input[0].text === 'string'
+    ? { text: input[0].text, revision: input[0].queue_input_revision ?? 0 } : null;
   const snapshotRevision = parseTranscriptRevision(snapshot.session.transcript_revision);
   const observed = parseOriginalRow(snapshot.session, target.goalId, target.agentId, target.instance);
   if (endpoint !== loopxApiPath(base) || observed.executorId !== row.executorId || observed.subscriptionSlot !== row.subscriptionSlot
@@ -468,6 +477,7 @@ export async function readOriginalHistory(
   // Legacy image support allows an ordinary image turn, never a live steer by itself.
   const imagesEnabled = snapshot.session.input_images === true || snapshot.session.steering_images === true;
   return {
+    queuedInput,
     historyPage: parseManagerHistoryPage(snapshot.message_page),
     imagesEnabled, steering: sessionSteering(snapshot.session),
     messages: parseManagerHistory(snapshot.messages, { goalId: target.goalId, includeImages: imagesEnabled }),
@@ -1428,6 +1438,21 @@ export async function readOriginalQueue(
   const activeTurnId = typeof result.active_turn_id === 'string' && result.active_turn_id.trim()
     ? result.active_turn_id.trim() : null;
   return { activeTurnId, turns };
+}
+
+/** An edit starts from the complete, revision-matched input, never its queue preview. */
+export async function readOriginalQueuedInput(
+  target: OriginalConversation, turn: OriginalQueuedTurn, token: string | undefined, signal: AbortSignal,
+): Promise<string> {
+  const snapshot = await readOriginalHistory(target, token, signal, undefined, undefined,
+    { limit: 200, turnId: turn.turnId });
+  signal.throwIfAborted();
+  const input = snapshot?.queuedInput;
+  if (!turn.inputMutationAllowed || !input || input.revision !== turn.inputRevision
+    || Array.from(input.text).length !== turn.characterCount) {
+    throw new Error('Queued input changed or is unavailable');
+  }
+  return input.text;
 }
 
 export class OriginalQueueMutationError extends Error {

@@ -1049,15 +1049,31 @@ qualification.
 Live queue details request `headRefOid` and `baseRefOid` together with the
 computed merge fields, matching the versioned readiness read. An unversioned
 GitHub detail request can return `UNKNOWN` despite a known exact-head merge
-state, repeatedly reopening an unchanged observation. Head/base drift between
-the list and detail reads makes the source incomplete; rerun discovery before
-selecting work. A genuinely unknown state still requires fresh qualification,
-and the immediately-before-merge gate remains mandatory.
+state, repeatedly reopening an unchanged observation. When an open non-draft PR
+still returns `UNKNOWN` for `mergeStateStatus` or `mergeable`, the detail reader
+performs at most one bounded version-checked confirmation re-read; head/base
+drift between the list and detail reads makes the source incomplete, so rerun
+discovery before selecting work. If `merge_state` or `mergeability` remains
+transiently `UNKNOWN` while every other material input (head, base, review
+decision/conclusion, checks, review threads, CI policy, visual evidence, review
+profile, and any known merge field) matches a verified prior readiness
+observation, queue scheduling marks `transient_unknown_deferred` with
+`merge_readiness_confirmed=false` so the unchanged PR does not repeatedly claim
+forward review slots. Any real change (conflict, dirty state, base advance,
+check/thread change, or unobserved head) immediately re-enters qualification,
+and the explicit `--check-merge-readiness` gate continues to fail closed on
+`UNKNOWN`—never using a prior observation to declare mergeability.
 
 完整队列的详情请求同时读取 head/base OID 和合并状态；缺少版本的 GitHub
-详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。列表与详情之间的
-版本漂移会使来源不完整，须重新发现后再选择工作。真实未知状态仍需核验，
-合并前的精确版本检查和独立授权要求保持。
+详情读取可能返回 `UNKNOWN`，误使已核验项目反复排入队首。若开放中的非草稿 PR
+仍返回 `UNKNOWN` 的 `mergeStateStatus` 或 `mergeable`，详情读取器会执行至多一次
+带版本校验的有界确认重读；列表与详情之间的版本漂移会使来源不完整，须重新发现后
+再选择工作。若 `merge_state` 或 `mergeability` 仍为暂态 `UNKNOWN`，而其余全部
+实质输入与已核验的先前就绪观测一致，则队列调度标记 `transient_unknown_deferred`
+并显式置 `merge_readiness_confirmed=false`，暂缓重复占坑；任何真实变化（冲突、
+`DIRTY`、基线推进、检查/线程变化或无历史观测）都会立即重新触发核验，且合并前
+的显式 `--check-merge-readiness` 门禁对 `UNKNOWN` 保持 fail-closed，绝不以旧观测
+宣告可合并。
 
 GitHub 检查汇总只有数字矩阵作业显示名时，旧取消占位和失败分片继续参与合并门禁。
 在精确提交上取得完整的 GitHub 检查套件证据后，同一工作流和事件的成功替代套件可以
@@ -1474,6 +1490,50 @@ A first implementation is acceptable when:
 - live GitHub reads and fixture-based smokes share the same schema;
 - no raw logs, private payloads, credentials, local paths, or private source
   bodies are recorded.
+
+## Opt-in slow-lane anti-entropy checklist / 可选慢车道反熵增审查清单
+
+Anti-entropy semantic review guidance is explicit opt-in and off by default.
+Without `--anti-entropy-review`, `classifyPrReviewRiskLane` output and the
+packet are unchanged for both `fast_lane` and `slow_lane`: no checklist field,
+request marker, or risk note is attached.
+
+Enable with the CLI flag, or pass `anti_entropy_review=True` to
+`build_pr_review_packet` / `anti_entropy_review: true` to the
+`capabilities.pr_review.risk_lane.classify` effect request:
+
+```bash
+# OFF (baseline): unchanged packet
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json
+# ON (treatment): slow_lane rows get the 4-item checklist
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --anti-entropy-review
+```
+
+When enabled, only `slow_lane` rows receive
+`pull_requests[].risk_lane.anti_entropy_review_checklist` with four advisory
+items, a `[Slow-Lane Anti-Entropy Review]` intro risk note requiring a
+per-item PASS/FINDING verification section against repository owners outside
+the diff, and matching `risk_notes` entries prefixed
+`[Slow-Lane Anti-Entropy:<id>]`:
+
+- `cross_stack_duplicate_implementation` — search other language stacks and
+  shared packages for an existing owner; report a parallel implementation
+  without an owner-backed convergence reason
+- `single_authority_source` — search for mirrored or derived state, policy,
+  schema, constants, or protocol definitions and cite both locations
+- `delete_first` — inspect the full diff for the superseded implementation or
+  leftover compatibility shim; list deleted symbols or report a finding
+- `temporary_directory_ttl` — search for temp/cache directories, temp-file
+  helpers, lock directories, and persisted local state; verify owner, cleanup
+  path, and bounded TTL
+
+`fast_lane` rows stay byte-for-byte unchanged even when the option is enabled.
+The checklist never changes lane thresholds or routing and adds no blocking
+gate. `loopx/control_plane/capabilities/pr_review_approval_closeout.ts` owns
+the checklist text; `loopx/capabilities/pr_review_queue/approval_closeout.py`
+requires the exact four distinct canonical ids, exact `id`/`label`/`instruction`
+fields, and non-empty strings before `loopx/pr_review.py` maps items into
+`risk_notes`.
 
 ## Configure CI waiting / 配置是否等待 CI
 

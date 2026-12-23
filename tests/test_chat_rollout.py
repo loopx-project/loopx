@@ -1,4 +1,4 @@
-"""Exercise the real Chat HTTP and Session queue across two POSIX processes."""
+"""Exercise the real Chat HTTP and Session queue across consecutive POSIX worker handoffs."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 import http.client
@@ -16,7 +16,6 @@ import pytest
 from loopx.chat.store import ChatSessionStore
 from loopx.hosts import chat_rollout
 from loopx.release_manifest import release_runtime_identity
-from loopx.runtime_activation import RuntimeActivationDeferred
 from test_chat_ordinary_project import ordinary as ordinary_fixture
 
 ordinary = ordinary_fixture
@@ -50,7 +49,7 @@ def run_roll(ordinary, tmp_path, late_failure):
     binding = "a" * 32
     script = fake.read_text()
     targets = {}
-    for name in ("first", "second", "broken"):
+    for name in ("first", "second", "third", "broken"):
         version = root / name
         (version / "scripts").mkdir(parents=True)
         (version / "loopx/hosts").mkdir(parents=True)
@@ -105,6 +104,7 @@ else:
     serve_chat(registry_path=Path({str(tmp_path / "absent.json")!r}), runtime_root_override=Path({str(runtime)!r}),
                host='127.0.0.1', port={port}, assets_dir=Path({str(version)!r}), codex_bin={str(adapter)!r},
                scan_roots=[Path({str(workspace)!r})], project_workspace_grant="workspace_read")
+    Path({str(version / "exited")!r}).touch()
 """)
         launcher.chmod(0o700)
 
@@ -160,10 +160,6 @@ else:
         else:
             chat_rollout.request_roll(binding, proc.pid, targets["second"])
             chat_rollout.check_roll(binding, proc.pid, targets["second"])
-            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
-                chat_rollout.check_roll(binding, proc.pid, targets["first"])
-            with pytest.raises(RuntimeActivationDeferred, match="chat_work_pending"):
-                chat_rollout.request_roll(binding, proc.pid, targets["first"])
         selected = targets["first" if late_failure else "second"]
         assert request("readiness")["runtime_identity"] == selected
         verify_connections(selected)
@@ -188,6 +184,36 @@ else:
             completed(reserved, head["turn_id"])
             until(lambda: store.load_session(victim)["active_turn_id"] is None)
             assert store.load_turn(victim, lost)["status"] == "failed"
+
+            # Roll again while two different versions each own a live Turn.
+            mid = create()
+            running = submit(mid, "wait for interrupt")
+            until(lambda: store.load_turn(mid, running).get("upstream_turn_id"))
+            queued_mid = submit(mid, "after middle")
+            selected = targets["third"]
+            with pytest.raises(RuntimeError):
+                chat_rollout.check_roll(binding, proc.pid, dict(selected, source_revision="wrong"))
+            chat_rollout.check_roll(binding, proc.pid, selected)
+            assert request("readiness")["runtime_identity"] == targets["second"]
+            # Drop the acknowledgement. Reconcile by identity and repeat
+            # the same selection without replacing the new owner twice.
+            with socket.socket(socket.AF_UNIX) as client:
+                client.connect(str(chat_rollout.directory(binding) / "control"))
+                chat_rollout.send(client, {"pid": proc.pid, "identity": selected})
+            until(lambda: request("readiness")["runtime_identity"] == selected)
+            chat_rollout.request_roll(binding, proc.pid, selected)
+            with pytest.raises(RuntimeError):
+                chat_rollout.request_roll(binding, proc.pid, targets["broken"])
+            assert request("readiness")["runtime_identity"] == selected
+            fresh = create()
+            completed(fresh, submit(fresh, "new work"))
+            assert store.load_turn(mid, queued_mid)["status"] == "queued"
+            request(f"sessions/{mid}/turns/{running}/interrupt", {})
+            completed(mid, queued_mid)
+            assert store.load_turn(mid, running)["status"] == "interrupted"
+            until(lambda: (root / "second/exited").exists())
+            assert not (root / "first/exited").exists()
+            assert not (root / "third/exited").exists()
         assert store.load_turn(a, later)["status"] == "queued"
         request(f"sessions/{a}/turns/{first}/steer", {"message": "Continue", "client_ingress_id": "adjust-one"})
         completed(a, first)
@@ -203,7 +229,10 @@ else:
             calls = root / name / "calls"
             return sum(json.loads(line).get("method") == "turn/start"
                        for line in calls.read_text().splitlines()) if calls.exists() else 0
-        assert (count("first"), count("second")) == ((4, 0) if late_failure else (2, 5))
+        if not late_failure:
+            until(lambda: (root / "first/exited").exists())
+        assert (count("first"), count("second"), count("third")) == (
+            (4, 0, 0) if late_failure else (2, 5, 3))
         assert len([m for m in store.messages(a) if m["role"] == "agent"]) == 2
         assert json.loads((chat_rollout.directory(binding) / "active.json").read_text()) == selected
     finally:

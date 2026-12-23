@@ -344,10 +344,12 @@ def managed_module_sqlite_runtime(tmp_path_factory, prefix: str):
     import pytest
     from tests.managed_effect_runtime_fixture import (
         capture_disposable_effect_runtimes,
+        inherit_implicit_tokenizer_cache,
         stop_disposable_effect_runtimes,
     )
 
     runtime_tmp = tmp_path_factory.mktemp(prefix)
+    inherit_implicit_tokenizer_cache(runtime_tmp)
     mp = pytest.MonkeyPatch()
     isolate_sqlite_runtime(runtime_tmp, mp)
     try:

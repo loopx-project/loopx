@@ -64,6 +64,7 @@ SAFE_PROFILE_PATTERN = re.compile(r"[A-Za-z0-9._-]{1,100}")
 REACTION_EMOJI_PATTERN = re.compile(r"[A-Za-z0-9_]{1,64}")
 REPLY_PLACEMENT_POLICIES = {"source_thread", "source_context"}
 REPLY_EDITORIAL_STYLES = {"concise", "bullet_points_preferred"}
+REPLY_CONTENT_FORMATS = {"text", "markdown"}
 ROUTE_KEY_PATTERN = re.compile(r"[a-z0-9][a-z0-9._-]{0,79}")
 SENDER_TYPE_PATTERN = re.compile(r"[a-z][a-z0-9_-]{0,31}")
 ADDRESSING_SOURCES = {"provider_mention", "verified_reply", "legacy_text"}
@@ -122,9 +123,7 @@ def load_lark_event_inbox_config(
     topic_root_message_id = str(
         payload.get("topic_root_message_id") or ""
     ).strip()
-    if topic_root_message_id and not MESSAGE_ID_PATTERN.fullmatch(
-        topic_root_message_id
-    ):
+    if topic_root_message_id and not MESSAGE_ID_PATTERN.fullmatch(topic_root_message_id):
         raise ValueError("lark inbox topic_root_message_id is invalid")
     reply_payload = payload.get("reply")
     if reply_payload is not None and not isinstance(reply_payload, Mapping):
@@ -133,39 +132,30 @@ def load_lark_event_inbox_config(
     reply_enabled = reply_payload.get("enabled") is True
     sender_profile = str(reply_payload.get("sender_profile") or "").strip()
     sender_identity = str(reply_payload.get("sender_identity") or "").strip()
-    bot_display_name = " ".join(
-        str(reply_payload.get("bot_display_name") or "").split()
-    )[:100]
+    bot_display_name = " ".join(str(reply_payload.get("bot_display_name") or "").split())[:100]
     bot_app_id = str(reply_payload.get("bot_app_id") or "").strip()
     bot_open_id = str(reply_payload.get("bot_open_id") or "").strip()
     chat_id = str(reply_payload.get("chat_id") or "").strip()
-    placement_policy = str(
-        reply_payload.get("placement_policy") or "source_thread"
-    ).strip()
+    placement_policy = str(reply_payload.get("placement_policy") or "source_thread").strip()
     editorial_style = str(reply_payload.get("editorial_style") or "concise").strip()
+    default_content_format = str(reply_payload.get("default_content_format") or "text").strip()
     if placement_policy not in REPLY_PLACEMENT_POLICIES:
-        raise ValueError(
-            "lark inbox placement_policy must be source_thread or source_context"
-        )
+        raise ValueError("lark inbox placement_policy must be source_thread or source_context")
     if editorial_style not in REPLY_EDITORIAL_STYLES:
-        raise ValueError(
-            "lark inbox editorial_style must be concise or bullet_points_preferred"
-        )
+        raise ValueError("lark inbox editorial_style must be concise or bullet_points_preferred")
+    if default_content_format not in REPLY_CONTENT_FORMATS:
+        raise ValueError("lark inbox default_content_format must be text or markdown")
     # A reply-capable Inbox acknowledges Agent consumption by default.  Keep
     # the missing field distinct from an explicit empty value so operators can
     # disable the provider write without inventing a second config switch.
     if "received_reaction_emoji" in reply_payload:
-        received_reaction_emoji = str(
-            reply_payload.get("received_reaction_emoji") or ""
-        ).strip()
+        received_reaction_emoji = str(reply_payload.get("received_reaction_emoji") or "").strip()
     else:
         received_reaction_emoji = "Get" if reply_enabled else ""
     received_reaction_policy = reply_payload.get("received_reaction_policy", "retain")
     if received_reaction_policy not in ("transient", "retain"):
         raise ValueError("lark inbox received_reaction_policy must be transient or retain")
-    processing_reaction_emoji = str(
-        reply_payload.get("processing_reaction_emoji") or ""
-    ).strip()
+    processing_reaction_emoji = str(reply_payload.get("processing_reaction_emoji") or "").strip()
     for field, emoji_type in (
         ("received_reaction_emoji", received_reaction_emoji),
         ("processing_reaction_emoji", processing_reaction_emoji),
@@ -239,6 +229,7 @@ def load_lark_event_inbox_config(
             "chat_id": chat_id,
             "placement_policy": placement_policy,
             "editorial_style": editorial_style,
+            "default_content_format": default_content_format,
             "received_reaction_emoji": received_reaction_emoji,
             "received_reaction_policy": received_reaction_policy,
             "processing_reaction_emoji": processing_reaction_emoji,
@@ -1507,6 +1498,7 @@ def inspect_loaded_inbox(
         "reply_guidance": {
             "placement_policy": config["reply"]["placement_policy"],
             "editorial_style": config["reply"]["editorial_style"],
+            "default_content_format": config["reply"]["default_content_format"],
         },
         "coverage_warning": (
             None

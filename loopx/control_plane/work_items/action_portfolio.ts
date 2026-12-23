@@ -207,7 +207,13 @@ function projectQuotaActionPortfolioV1(
     ? requireStringArray(choice!.progress_todo_ids, "progress_todo_ids") : null;
   if (progress && sibling) rawCandidates.unshift(sibling);
   const seen = new Set<string>([candidateIdentity(primary)]);
-  const alternativeActions: ActionCandidate[] = [];
+  // A session may retain attempts that are still runnable globally. Apply its
+  // display restriction before the cap, without changing inventory or binding.
+  const automatic = request.automatic_todo_ids === undefined ? null
+    : new Set(requireStringArray(request.automatic_todo_ids, "automatic_todo_ids"));
+  const showPrimary = !automatic || automatic.has(primary.todo_id);
+  const alternativeLimit = showPrimary ? maximum : Math.min(maximum + 1, MAX_ALTERNATIVE_ACTIONS);
+  const alternatives: ActionCandidate[] = [];
   for (const [index, rawCandidate] of rawCandidates.entries()) {
     const candidate = actionCandidate(
       rawCandidate,
@@ -220,8 +226,9 @@ function projectQuotaActionPortfolioV1(
     const identity = candidateIdentity(candidate);
     if (seen.has(identity)) continue;
     seen.add(identity);
-    alternativeActions.push(candidate);
-    if (alternativeActions.length >= maximum) break;
+    if (automatic && !automatic.has(identity)) continue;
+    alternatives.push(candidate);
+    if (alternatives.length >= alternativeLimit) break;
   }
 
   const rawUnavailable = inventory.items.filter(
@@ -248,13 +255,14 @@ function projectQuotaActionPortfolioV1(
     if (unavailableHigherPriority.length >= MAX_ALTERNATIVE_ACTIONS) break;
   }
 
-  // A recommendation is not acceptance of unclaimed work, even when it is
-  // the only runnable candidate. Reuse the existing explicit-choice boundary.
+  // Count distinct runnable identities before session filtering. Hiding an
+  // alternative cannot turn an explicit choice into a direct delivery.
   const requiresExplicitTurnBinding = requirePlanningChoice ||
-    primary.claim_required_before_work === true || alternativeActions.length > 0;
+    primary.claim_required_before_work === true || seen.size > 1;
   if (!requiresExplicitTurnBinding && unavailableHigherPriority.length === 0) {
     return null;
   }
+  const suggestions = showPrimary ? [primary, ...alternatives] : alternatives;
   return {
     schema_version: ACTION_PORTFOLIO_SCHEMA_VERSION,
     ...(progress ? {} : {primary: primaryProjection(primary)}),
@@ -268,19 +276,18 @@ function projectQuotaActionPortfolioV1(
         : "only_runnable_action",
       requires_explicit_turn_binding: requiresExplicitTurnBinding,
       direct_delivery_before_selection: !requiresExplicitTurnBinding,
-      max_alternative_actions: maximum,
+      max_alternative_actions: alternativeLimit,
       candidate_scope: "current_authoritative_eligible_todos",
       suggestions_exhaustive: false,
     },
-    suggested_actions: progress ? [primary, ...alternativeActions]
-      .sort((a, b) => a.todo_id.localeCompare(b.todo_id))
-      .map(candidate => ({...suggestedActionProjection(candidate),
-        recent_progress_turns: progress.filter(id => id === candidate.todo_id).length})) : [
-      allowedActionProjection(primary, "recommended"),
-      ...alternativeActions.map((candidate) =>
-        allowedActionProjection(candidate, "alternative")
+    suggested_actions: progress
+      ? suggestions.sort((a, b) => a.todo_id.localeCompare(b.todo_id)).map(candidate => ({
+        ...suggestedActionProjection(candidate),
+        recent_progress_turns: progress.filter(id => id === candidate.todo_id).length,
+      }))
+      : suggestions.map(candidate =>
+        allowedActionProjection(candidate, candidate === primary ? "recommended" : "alternative")
       ),
-    ],
     unavailable_higher_priority: unavailableHigherPriority.map(
       unavailableProjection,
     ),
@@ -328,6 +335,7 @@ function projectQuotaPlanningPacket(request: JsonObject): JsonObject {
       schema_version: ACTION_PORTFOLIO_REQUEST_SCHEMA_VERSION,
       planning_inventory: inventory,
       advancement_choice: request.advancement_choice,
+      automatic_todo_ids: request.automatic_todo_ids,
       max_alternative_actions: DEFAULT_MAX_ALTERNATIVE_ACTIONS,
     }, requirePlanningChoice);
     if (portfolio !== null) projected.action_portfolio = portfolio;

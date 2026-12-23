@@ -903,6 +903,21 @@ def test_semantic_contract_rejects_operational_keys_and_invalid_inputs(
         )
 
 
+def test_input_free_briefs_do_not_probe_receiver_repository(scenario, monkeypatch):
+    root, registry, brief, *_ = scenario
+    receiver = root / "receiver"
+    receiver.mkdir()
+
+    def unexpected_probe(*args):
+        pytest.fail("no input paths require a Git worktree check")
+
+    monkeypatch.setattr("loopx.project_alias.worktree_shares_repository", unexpected_probe)
+    empty = dict(brief, inputs=[])
+    assert input_readiness(registry, "delivery", empty, workspace=receiver) == []
+    del empty["inputs"]
+    assert input_readiness(registry, "delivery", empty, workspace=receiver) == []
+
+
 def test_changed_missing_and_escaping_artifacts_are_explicit(scenario, tmp_path):
     root, registry, brief, *_ = scenario
     (root / "inputs/demand.csv").write_text("changed")

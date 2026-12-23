@@ -45,7 +45,8 @@ def _read_pinned_selection(command, selector, *, paginated=True):
     data = bytearray()
     pin = command[command.index("--capture-sha256") + 1]
     for i in range(10):
-        assert current[current.index("--select") + 1] == selector
+        selectors = [current[j + 1] for j, key in enumerate(current) if key == "--select"]
+        assert sorted(selectors) == (sorted(selector) if isinstance(selector, list) else [selector])
         assert current[current.index("--capture-sha256") + 1] == pin
         page = json.loads(subprocess.check_output(current, text=True))
         if i == 0:
@@ -61,9 +62,104 @@ def _read_pinned_selection(command, selector, *, paginated=True):
     assert (i > 0) == paginated
     assert page["eof"] and len(data) == page["total_bytes"]
     assert hashlib.sha256(data).hexdigest() == digest
+    if isinstance(selector, list):
+        return {row["pointer"]: row["value"] for row in json.loads(data)["selections"]}
     selected = json.loads(data)["selections"][0]
     assert selected["pointer"] == selector
     return selected["value"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_oversized_replan_opening_offloads_sections_under_budget_with_lossless_pinned_recovery(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    replan_context = {
+        "schema_version": "replan_context_v0",
+        "obligation_id": "replan-cutover",
+        "evidence_count": 12,
+        "evidence": [{"id": "e1", "summary": "核" * 18000}],
+        "coverage_ledger": [{"id": "c1", "detail": "覆" * 5000}],
+        "decision_followthrough": {"detail": "跟" * 4000},
+    }
+    candidates = [
+        {"todo_id": "todo_first", "summary": "候" * 14000},
+        {"todo_id": "todo_second", "summary": "选" * 14000},
+    ]
+    blocked_items = [{"todo_id": "todo_gate", "reason": "门" * 6000}]
+    sources = [
+        {"source": "turn_start_capability_hook", "ordering": "before_work", "content": {"status": "ok", "payload": "钩" * 8000}},
+        {"source": "goal_state", "ordering": "before_work", "content": {"status": "loaded", "revision": 7, "text": "态" * 10000}},
+    ]
+    packet = {
+        "turn_key": "replan-example",
+        "detail_ref": {"context_read": "read original"},
+        "task_context": {
+            "autonomous_replan_obligation": {
+                "required": True,
+                "obligation_id": "replan-cutover",
+                "replan_context": replan_context,
+            },
+            "capability_gate": {
+                "schema_version": "capability_gate_v0",
+                "runnable_count": 2,
+                "runnable_candidates": candidates,
+            },
+            "blocked_priority_fallback": {
+                "schema_version": "blocked_fallback_v0",
+                "severity": "high",
+                "blocked_items": blocked_items,
+            },
+            "interaction_contract": {"agent_channel": {"work_context": {"sources": sources}}},
+        },
+    }
+    before = copy.deepcopy(packet)
+    instructions = "Complete post-handoff replan before work.\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    assert len(full.encode()) > 185000
+
+    render = managed_session_model_delivery(
+        root=tmp_path / "delivery",
+        host="oar",
+        native_session="agy-thread",
+        session_id="test-session",
+        identity={"goal_id": "g", "agent_id": "a"},
+        policy={"type": "readOnly"},
+        capture_id="replan-initial",
+        epoch="start",
+    )
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert render(instructions, packet, full) == full
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    shown = render(instructions, packet, full)
+    assert len(shown.encode()) <= 110000
+    assert packet == before
+    assert "next_command" in shown and "before" in shown
+
+    wire = json.loads(shown.split("Turn request:\n", 1)[1])
+    task = wire["task_context"]
+    review = task["autonomous_replan_obligation"]["replan_context"]
+    assert review["obligation_id"] == "replan-cutover"
+    assert task["capability_gate"]["runnable_count"] == 2
+    assert task["blocked_priority_fallback"]["severity"] == "high"
+    assert "evidence" not in review and "runnable_candidates" not in task["capability_gate"]
+    args = shlex.split(task.pop("read_before_work_command"))
+    task.pop("read_instruction")
+    selectors = [args[j + 1] for j, key in enumerate(args) if key == "--select"]
+    recovered = _read_pinned_selection(args, selectors)
+    assert len(recovered) == len(selectors) >= 2
+    for pointer, value in recovered.items():
+        parent = wire
+        _, root, *path, field = pointer.split("/")
+        assert root == "request"
+        for key in path:
+            parent = parent[int(key)] if isinstance(parent, list) else parent[key]
+        parent["offloaded_fields"].remove(field)
+        if not parent["offloaded_fields"]:
+            del parent["offloaded_fields"]
+        assert field not in parent
+        parent[field] = value
+    assert wire == before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
@@ -113,7 +209,7 @@ def test_large_required_outcomes_stay_mandatory_and_recoverable_across_sessions(
         digest = args[args.index("--capture-sha256") + 1]
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
         assert json.loads(path.read_bytes())["request"] == before
-        assert "before work" in requirements.pop("read_instruction")
+        assert "Before work, read all outcomes" in requirements.pop("read_instruction")
         selector = args[args.index("--select") + 1]
         requirements["outcomes"] = (
             _read_pinned_selection(args, selector, paginated=count == 34)
@@ -1385,3 +1481,60 @@ def test_manual_managed_advance_bypasses_minimum_interval_wait(steward, tmp_path
     native = finished["response"]["native_loopx"]
     assert native["status"] == "committed", native
     assert native["result_kind"] == "validated_progress", native
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+@pytest.mark.parametrize(("unbound", "small"), [(True, False), (False, False), (False, True)])
+def test_managed_opening_uses_current_outcome_index_across_cold_and_warm_turns(tmp_path, monkeypatch, unbound, small):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    rows = [{"id": f"result-{i}", "objective": f"Target {i}", "revision": 3,
+             "requirements": [{"description": "Check before changing. " * 480}]} for i in range(12)]
+    if small:
+        rows[4]["requirements"] = [{"description": "Stop if the change lacks approval."}]
+    identity = {"goal_id": "g", "agent_id": "worker"}
+    navigation = {**identity, "schema_version": "outcome_context_navigation_v1", "todo_id": "task",
+        "coverage_complete": not unbound, "limitations": ["selected_work_unbound"] if unbound else [],
+        "provider_revision": "rev", "outcome_revision": 3,
+        "suggested_outcome_ids": [row["id"] for row in rows] if unbound else ["result-4"]}
+    source = {"source": "goal_acceptance", "ordering": "before_work", "content": {
+        "status": "loaded", "provider_revision": "rev", "decision_read_from_provider": True,
+        "legacy_fallback_used": False, "outcome_context": navigation,
+        "goal_acceptance_contract": {"goal_objective": "Stop before publishing.",
+            "outcome_requirements": {"schema_version": "loopx_goal_outcomes_v0", "current_lifetime": True,
+                                     "revision": 3, "outcomes": rows, "acceptance_gaps": ["open"]}}}}
+    packet = {"turn_key": "example", "detail_ref": {"context_read": "read original"},
+        "task_context": {**identity, "effective_action": "normal_run", "normal_delivery_allowed": True,
+            "selected_todo": {"todo_id": "task", "text": "Keep current approvals."},
+            "interaction_contract": {"agent_channel": {"delivery_allowed": True, "work_context": {"sources": [source]}}}}}
+    before = copy.deepcopy(packet)
+    instructions = "Observe the current boundary. " * 300 + "\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet)
+    for i, epoch in enumerate(("start", "start", "reset")):
+        render = managed_session_model_delivery(root=tmp_path / "delivery", host="codex", native_session="thread",
+            session_id="member", identity=identity, policy={"type": "readOnly"}, capture_id=f"attempt-{i}", epoch=epoch)
+        shown = render(instructions, packet, full)
+        assert "Read all 12 outcomes" not in shown and "recover any missing required outcomes" not in shown
+        assert "before dependent work" in shown and "result-11" in shown
+        assert "Check before changing." not in shown
+        assert packet == before
+        if i == 1:
+            delta = json.loads(shown.split("\n", 1)[1])
+            assert delta["mode"] == "delta"
+            reader = delta["recovery"]["command"]
+        else:
+            task = json.loads(shown.split("Turn request:\n", 1)[1])["task_context"]
+            content = task["interaction_contract"]["agent_channel"]["work_context"]["sources"][0]["content"]
+            contract = content["goal_acceptance_contract"]
+            assert contract["goal_objective"] == "Stop before publishing."
+            requirements = contract["outcome_requirements"]
+            assert requirements["acceptance_gaps"] == ["open"] and "outcomes" not in requirements
+            assert requirements.get("opening_outcomes", []) == ([rows[4]] if small else [])
+            reader = requirements["read_command"]
+        selector = "/request/task_context/interaction_contract/agent_channel/work_context/sources/0/" \
+                   "content/goal_acceptance_contract/outcome_requirements/outcomes/4"
+        assert (selector in shown) == (not unbound)
+        if not unbound:
+            assert "missing or uncertain" in shown
+        assert _read_pinned_selection(shlex.split(reader) + ["--select", selector], selector, paginated=False) == rows[4]
