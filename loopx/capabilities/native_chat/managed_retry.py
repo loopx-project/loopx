@@ -212,9 +212,11 @@ def retry_candidate(
                 attempts.append((retry, existing))
                 continue
         if (operation.startswith("replan.") and existing.get("_automatic_continuation") is True
-                and _review_needs_journal(existing_native)):
-            # Startup recovery is exhausted. Return the executed review to
-            # the original ownership, journal and changed-basis checks.
+                and (_review_needs_journal(existing_native)
+                     or (suffix == ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX and existing.get("status") == "failed"
+                         and existing.get("error_code") == "resume_failed"))):
+            # A failed preparation still belongs to this review slot. Let
+            # its owner distinguish backoff from an executed review.
             return None, existing
         if (operation.startswith("monitor.") and expected.get("registered_watch")
                 and (existing_native.get("result_kind") == "host_failure"
@@ -1182,16 +1184,18 @@ def replan_operation(obligation: str) -> str:
 
 def _review_retry(
     service: Any, actor: dict[str, Any], slot: str, prior: Mapping[str, Any], obligation: str,
-    now_ms: int, observe: Callable[[str], None], retries: set[str],
+    now_ms: int, observe: Callable[[str], None], retries: set[str], *, source: Mapping[str, Any] | None,
 ) -> tuple[str | None, int | None, Mapping[str, Any]]:
     """Follow contiguous preparation attempts without counting them as reviews."""
     sid = actor["session_id"]
-    request = service._request(sid, actor["agent_id"], slot)
+    operation = slot + ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX if source is not None else slot
+    request = service._request(sid, actor["agent_id"], operation)
     if actor != request["actor"]:
         return None, None, prior
-    seen: set[str] = set()
+    seen = {operation} if source is not None else set()
     for token in numbered_retry_operations(slot):
         if (not prior.get("turn_id") or prior.get("session_id") != sid
+                or prior.get("client_turn_id") != "managed." + operation
                 or prior.get("loopx_request") != request or prior.get("_automatic_continuation") is not True
                 or not _is_zero_effect_pre_dispatch_failed_turn(prior) or has_steward_delivery_output(prior)):
             break
@@ -1212,13 +1216,17 @@ def _review_retry(
                 root, actor=actor, turn=prior, attempt_turn_instance_id="managed-session." + slot,
                 primary_resume_keys=[], replan_resume_keys=[], exact_attempt=True,
             )
+            parent = None
+            if source is not None:
+                parent = _retry_observation(source)
+                parent["response"] = {"native_loopx": _retry_result(completed_native_execution(source) or {})}
             candidate, due = _delayed_retry(
                 service, request, slot, {**_retry_observation(prior), "response": None}, journal,
-                now_ms=now_ms, obligation=obligation, pre_dispatch_recovery=True,
+                now_ms=now_ms, obligation=obligation, pre_dispatch_recovery=True, preparation_source=parent,
             )
             return candidate, due, prior
         seen.add(token)
-        prior = existing
+        operation, prior, source = token, existing, None
         request = {**request, "turn_instance_id": "managed-session." + token}
     return None, None, prior
 
@@ -1264,10 +1272,13 @@ def next_replan_attempt(
             candidate, previous = retry_candidate(
                 service.store, actor, operation, prior, recover, observe_client=observe,
             )
-            if (previous is prior and prior.get("status") == "failed" and not candidate and evidence is None
+            if (previous.get("status") == "failed" and not candidate and evidence is None
                     and (guard.get("replan_action_packet") or {}).get("obligation_id") == obligation):
+                source = prior if previous is not prior else None
+                if source is not None and (previous.get("error_code") != "resume_failed" or not recover(operation, source)):
+                    return None, None
                 candidate, due, previous = _review_retry(
-                    service, actor, operation, prior, obligation, now_ms, observe, retries,
+                    service, actor, operation, previous, obligation, now_ms, observe, retries, source=source,
                 )
                 if due is not None and not later:
                     return None, due
