@@ -2687,3 +2687,102 @@ def test_routed_drain_prioritizes_explicit_mention_across_routes_and_joined_chat
     assert [item["message_id"] for item in selected_with_joined] == [
         "om_explicit_mention", "om_direct_reply", "om_old_00",
     ]
+
+
+@pytest.mark.parametrize("context_flag", ["bot_loop_guarded", "worker_co_addressed"])
+def test_context_only_degraded_mentions_cannot_displace_live_mention_in_routed_or_single_drain(
+    tmp_path: Path, context_flag: str,
+):
+    from loopx.extensions.lark import event_inbox, routed_inbox
+
+    degraded_route_items = [
+        {
+            "route_key": "route-degraded-context",
+            "message_id": f"om_ctx_{idx:02d}",
+            "create_time": f"{1000 + idx}",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+            context_flag: True,
+        }
+        for idx in range(20)
+    ]
+    live_mention = {
+        "route_key": "route-live-mention",
+        "message_id": "om_live_mention",
+        "create_time": "2000",
+        "addressed_to_bot": True,
+        "addressing_source": "provider_mention",
+        "reply_to_bot": False,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+
+    for row in degraded_route_items:
+        assert event_inbox.event_drain_urgency(row) == 0
+    assert event_inbox.event_drain_urgency(live_mention) == 2
+
+    selected = routed_inbox._select_bounded_routed_items(
+        [*degraded_route_items, live_mention], [], limit=20,
+    )
+    assert len(selected) == 20
+    assert selected[0]["message_id"] == "om_live_mention"
+    assert selected[1]["message_id"] == "om_ctx_00"
+
+    # Single-inbox read and material_only=True behavior remain consistent.
+    project = tmp_path / "project"
+    project.mkdir()
+    cfg_rel = _write_inbox(project, name="ctx-guard-route", chat_id="oc_ctxguard01")
+    cfg_path = project / cfg_rel
+    cfg_payload = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_payload["material_review"] = {"enabled": True, "drain_limit": 20}
+    cfg_path.write_text(json.dumps(cfg_payload), encoding="utf-8")
+    loaded = event_inbox.load_lark_event_inbox_config(project=project, config_path=cfg_rel)
+    inbox_dir = Path(loaded["inbox_path"])
+    inbox_dir.mkdir(parents=True, exist_ok=True)
+    (inbox_dir / ".state").mkdir(exist_ok=True)
+    for idx, row in enumerate(degraded_route_items):
+        payload = {
+            "schema_version": "lark_event_inbox_event_v0",
+            "event_id": row["message_id"],
+            "message_id": row["message_id"],
+            "route_key": "ctx-guard-route",
+            "create_time": row["create_time"],
+            "content": f"degraded context {idx}",
+            "attachment_count": 0,
+            "sender_type": "user",
+            "addressed_to_bot": False,
+            "reply_to_bot": False,
+            "provider_mention_count": 1,
+            "target_mention_count": 1,
+            context_flag: True,
+        }
+        (inbox_dir / f"{row['message_id']}.json").write_text(json.dumps(payload), encoding="utf-8")
+    live_payload = {
+        "schema_version": "lark_event_inbox_event_v0",
+        "event_id": "om_live_mention",
+        "message_id": "om_live_mention",
+        "route_key": "ctx-guard-route",
+        "create_time": "2000",
+        "content": "@bot live request",
+        "attachment_count": 0,
+        "sender_type": "user",
+        "addressed_to_bot": True,
+        "addressing_source": "provider_mention",
+        "reply_to_bot": False,
+        "provider_mention_count": 1,
+        "target_mention_count": 1,
+    }
+    (inbox_dir / "om_live_mention.json").write_text(json.dumps(live_payload), encoding="utf-8")
+
+    drained = event_inbox.inspect_loaded_inbox(loaded, limit=20)
+    assert drained["returned_count"] == 20
+    assert drained["items"][0]["message_id"] == "om_live_mention"
+    assert drained["items"][1]["message_id"] == "om_ctx_00"
+
+    material = event_inbox.inspect_loaded_inbox(loaded, limit=20, material_only=True)
+    assert material["returned_count"] == 20
+    assert [item["message_id"] for item in material["items"]] == [
+        f"om_ctx_{idx:02d}" for idx in range(20)
+    ]

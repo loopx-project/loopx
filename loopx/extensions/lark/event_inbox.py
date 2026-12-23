@@ -33,6 +33,7 @@ from .goal_channel_transport import (
     lark_provider_mention_identities,
 )
 from .inbox_urgency import event_drain_urgency as event_drain_urgency  # noqa: F401
+from .inbox_urgency import is_context_only_event as _context_only
 from .inbox_urgency import select_bounded_pending_events
 from .group_history_cursor import (  # noqa: F401
     _CREATE_TIME_TZ_PATTERN,
@@ -644,14 +645,6 @@ def project_loaded_inbox_urgency(
     urgency["schema_version"] = "lark_event_inbox_urgency_v0"
     urgency["reply_to_bot_count"] = urgency.pop("reply_to_operator_count")
     return urgency
-
-
-def _context_only(event: Mapping[str, Any]) -> bool:
-    return (
-        event.get("historical_context_only") is True
-        or event.get("worker_co_addressed") is True
-        or event.get("bot_loop_guarded") is True
-    )
 
 
 def _event_attention_kind(

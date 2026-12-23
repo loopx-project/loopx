@@ -7,13 +7,22 @@ from pathlib import Path
 from typing import Any
 
 
+def is_context_only_event(event: Mapping[str, Any]) -> bool:
+    """Return True when an event was degraded to ambient context-only."""
+    return (
+        event.get("historical_context_only") is True
+        or event.get("worker_co_addressed") is True
+        or event.get("bot_loop_guarded") is True
+    )
+
+
 def event_drain_urgency(event: Mapping[str, Any]) -> int:
     """Rank pending events so explicit bot mentions never starve behind ambient backlog.
 
     Returns 2 for explicit bot mentions, 1 for verified direct replies to the bot
     that do not solely mention another member, and 0 for ambient group messages.
     """
-    if event.get("historical_context_only") is True:
+    if is_context_only_event(event):
         return 0
     target_mentions = event.get("target_mention_count")
     if (
