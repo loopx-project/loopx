@@ -1282,3 +1282,88 @@ def test_arm_switch_contract_reuses_real_worker_and_core_product_owners(tmp_path
     assert b2a["unwired_or_always_on_factors"] == {
         "session_retrieval_t_gated": "not_wired_on_turn_cli_path"
     }
+
+
+def test_run_ckpt_ablation_blocks_unwired_arms_before_restore_and_passes_worker_env(tmp_path: Path) -> None:
+    from benchmark.runtime.codex import (
+        LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV,
+        LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV,
+    )
+
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = tmp_path / "ckpt"
+    sealed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+
+    observed_envs: dict[str, dict[str, str]] = {}
+
+    def _custom_driver(slot: dict, clone_info: dict, verified: dict) -> dict:
+        observed_envs[slot["arm_id"]] = dict(slot["worker_env"])
+        base = float(clone_info["restored_score"])
+        score = base + (4.0 if slot["arm_id"] == "arm1_auto_fold" else 1.0)
+        return {
+            "status": "completed",
+            "stop_reason": "completed_budget",
+            "effective_turns": 8,
+            "attempted_fingerprints": [f"fp-{slot['slot_index']}"],
+            "final_score": score,
+            "peak_score": score,
+            "active_compute_seconds": 28800.0,
+            "control_plane_seconds": 50.0,
+            "total_wall_seconds": 28900.0,
+            "total_tool_calls": 200,
+            "control_plane_tool_calls": 2,
+            "total_context_tokens": 500_000,
+            "control_plane_context_tokens": 5_000,
+            "mechanism_activation": {
+                "activated": None if slot["arm_id"] == "arm0_baseline" else True,
+                "triggered_count": 0 if slot["arm_id"] == "arm0_baseline" else 2,
+            },
+            "billing_usd": "unknown",
+        }
+
+    # Always-on stride or unwired session_retrieval must fail closed before creating output_dir.
+    for bad_arm in ("arm3a_stride_only", "arm2a_session_retrieval_only"):
+        blocked_out = tmp_path / f"blocked-{bad_arm}"
+        with pytest.raises(ValueError, match="unwired_or_always_on_ablation_arm"):
+            run_ckpt_ablation(
+                checkpoint_root=ckpt_dir,
+                expected_sha256=sealed["checkpoint_sha256"],
+                output_dir=blocked_out,
+                arm_ids=["arm0_baseline", bad_arm],
+                env={"PATH": "/usr/bin:/bin"},
+                arm_driver=_custom_driver,
+                evidence_tier="long_horizon_real_subscription",
+            )
+        assert not blocked_out.exists()
+
+    # Wired arm1_auto_fold succeeds and receives exact TS-validated worker_env on dispatch.
+    ok_out = tmp_path / "ok-arm1"
+    summary = run_ckpt_ablation(
+        checkpoint_root=ckpt_dir,
+        expected_sha256=sealed["checkpoint_sha256"],
+        output_dir=ok_out,
+        arm_ids=["arm0_baseline", "arm1_auto_fold"],
+        env={"PATH": "/usr/bin:/bin"},
+        arm_driver=_custom_driver,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert summary["all_pairs_formal_eligible"] is True
+    assert observed_envs["arm0_baseline"] == {LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV: "off"}
+    assert observed_envs["arm1_auto_fold"][LOOPX_BENCHMARK_CONTEXT_STRATEGY_MODE_ENV] == "off"
+    assert json.loads(observed_envs["arm1_auto_fold"][LOOPX_BENCHMARK_SEMANTIC_UNIT_FOLD_ENV]) == {
+        "enabled": True,
+        "high_watermark_ratio": 0.75,
+        "mode": "high_watermark",
+    }

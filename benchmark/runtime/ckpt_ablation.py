@@ -1577,12 +1577,28 @@ def run_ckpt_ablation(
         else None
     )
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
+    resolve_metric_direction(verified, higher_is_better=higher_is_better)
     plan = build_abba_schedule(
         checkpoint_sha256=expected_sha256,
         arm_ids=arm_ids,
         blocks=blocks,
         restore_mode=restore_mode,
     )
+    arm_bindings = {
+        aid: CANONICAL_ABLATION_ARMS[aid].resolve_worker_runtime_binding()
+        for aid in sorted({slot["arm_id"] for slot in plan["slots"]})
+    }
+    if evidence_tier == "long_horizon_real_subscription":
+        unwired = {
+            aid: binding["unwired_or_always_on_factors"]
+            for aid, binding in arm_bindings.items()
+            if binding["unwired_or_always_on_factors"]
+        }
+        if unwired:
+            raise ValueError(
+                "unwired_or_always_on_ablation_arm: cannot launch formal long_horizon_real_subscription "
+                f"ABBA for arm(s) that would degrade to silent baseline no-ops: {unwired}"
+            )
     output_dir = Path(output_dir).resolve()
     if output_dir.exists():
         raise ValueError(f"Ablation output directory already exists: {output_dir}")
@@ -1601,8 +1617,14 @@ def run_ckpt_ablation(
             mode=slot["restore_mode"],
             clone_id=f"s{slot['slot_index']:02d}-{slot['abba_position'].lower()}-{slot['arm_id']}",
         )
+        binding = arm_bindings[slot["arm_id"]]
+        dispatched_slot = {
+            **slot,
+            "worker_env": dict(binding["worker_env"]),
+            "machine_config_requirements": list(binding["machine_config_requirements"]),
+        }
         with clone_exclusive_lock(clone_dir):
-            run_result = driver(slot, clone_info, verified)
+            run_result = driver(dispatched_slot, clone_info, verified)
         slot_results.append({
             "slot_index": slot["slot_index"],
             "pair_id": slot["pair_id"],
