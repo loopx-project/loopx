@@ -285,13 +285,29 @@ def _is_non_bench_ckpt_wrapper(checkpoint_json: Path) -> bool:
     return "bench_ckpt" in comp_ids and "workspace" not in comp_ids
 
 
+def _is_bench_ckpt_manifest_file(checkpoint_json: Path) -> bool:
+    """Return True when regular file checkpoint.json identifies a bench_ckpt_manifest_v0 entity."""
+    if checkpoint_json.is_symlink() or not checkpoint_json.is_file():
+        return False
+    try:
+        payload = json.loads(checkpoint_json.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(payload, Mapping):
+        return False
+    if payload.get("schema_version") != "loopx_checkpoint_artifact_set_v0":
+        return False
+    point_meta = payload.get("point_metadata")
+    return isinstance(point_meta, Mapping) and point_meta.get("schema_version") == "bench_ckpt_manifest_v0"
+
+
 def discover_checkpoint_bundles(
     root: Path,
     *,
     max_depth: int = 3,
     include_non_bench_ckpt_wrappers: bool = False,
 ) -> list[Path]:
-    """Discover physical directories containing bench_ckpt checkpoint.json + components/."""
+    """Discover physical directories containing bench_ckpt checkpoint.json (+ components/ or broken entity)."""
     if max_depth < 0:
         raise ValueError("max_depth must be >= 0")
     resolved_root = Path(root).resolve(strict=True)
@@ -308,13 +324,17 @@ def discover_checkpoint_bundles(
             name for name in dirs
             if not (current_path / name).is_symlink() and not name.startswith(".")
         )
-        if "checkpoint.json" in files and "components" in dirs:
-            if include_non_bench_ckpt_wrappers or not _is_non_bench_ckpt_wrapper(
-                current_path / "checkpoint.json"
-            ):
+        if "checkpoint.json" in files:
+            ckpt_json = current_path / "checkpoint.json"
+            if "components" in dirs:
+                if include_non_bench_ckpt_wrappers or not _is_non_bench_ckpt_wrapper(ckpt_json):
+                    found.append(current_path)
+                dirs.clear()
+                continue
+            if _is_bench_ckpt_manifest_file(ckpt_json):
                 found.append(current_path)
-            dirs.clear()
-            continue
+                dirs.clear()
+                continue
         if depth >= max_depth:
             dirs.clear()
     found.sort(key=lambda item: item.relative_to(resolved_root).as_posix() if item != resolved_root else "")

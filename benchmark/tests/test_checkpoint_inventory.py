@@ -594,3 +594,92 @@ def test_nested_bench_ckpt_v0_point_metadata_and_pending_turn_classification(tmp
     assert pending_rec.paired_ineligible_reason == "pending_benchmark_turn"
     assert pending_rec.upgrade_actions == ("recapture_at_settled_turn",)
     assert pending_rec.score_polarity is None
+
+
+def test_root_discovery_flags_sealed_bench_ckpt_missing_components_dir(tmp_path: Path) -> None:
+    import shutil
+
+    # 1. Valid sealed bundle + valid joint wrapper under same root.
+    good_bundle = _create_sealed_bundle(
+        tmp_path / "good-root",
+        name="good-vliw",
+        task_id="vliw_kernel_optimization",
+        stage="mid_plateau",
+        score=1108.0,
+    )
+    joint_dir = tmp_path / "good-root" / "inventory" / "joint-wrapper"
+    (joint_dir / "components").mkdir(parents=True)
+    (joint_dir / "checkpoint.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "loopx_checkpoint_artifact_set_v0",
+                "components": [{"id": "bench_ckpt"}, {"id": "codex_history"}],
+                "point_metadata": {"task_id": "vliw_kernel_optimization", "score": 1108},
+            }
+        ),
+        encoding="utf-8",
+    )
+    good_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.checkpoint_inventory",
+            "--root",
+            str(tmp_path / "good-root" / "inventory"),
+            "--fail-on-unverified",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert good_proc.returncode == 0, good_proc.stderr
+    assert json.loads(good_proc.stdout)["summary"]["verified_bundles"] == 1
+
+    # 2. Sealed bench_ckpt whose entire components/ directory was lost during interrupted copy.
+    broken_bundle = _create_sealed_bundle(
+        tmp_path / "broken-root",
+        name="broken-vliw",
+        task_id="vliw_kernel_optimization",
+        stage="deep_high_context",
+        score=1098.0,
+    )
+    shutil.rmtree(broken_bundle / "components")
+    assert not (broken_bundle / "components").exists()
+    assert (broken_bundle / "checkpoint.json").is_file()
+
+    # Both --root and --bundle MUST report 1 failed bundle and exit 2.
+    root_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.checkpoint_inventory",
+            "--root",
+            str(tmp_path / "broken-root" / "inventory"),
+            "--fail-on-unverified",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert root_proc.returncode == 2
+    root_report = json.loads(root_proc.stdout)
+    assert root_report["summary"]["total_bundles"] == 1
+    assert root_report["summary"]["failed_bundles"] == 1
+
+    bundle_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.checkpoint_inventory",
+            "--bundle",
+            str(broken_bundle),
+            "--fail-on-unverified",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bundle_proc.returncode == 2
+    bundle_report = json.loads(bundle_proc.stdout)
+    assert bundle_report["summary"]["failed_bundles"] == 1
+    assert good_bundle.exists()
