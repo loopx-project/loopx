@@ -28,6 +28,7 @@ from .managed_retry import (
     recent_automatic_turns, recovery_probe, retained_choice_owner, retry_candidate, scheduled_followup,
     needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
 )
+from .startup_timing import slow_startup
 from .steward_commands import native_agent_todos, native_command, native_goal_source
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, ADVANCEMENT_QUOTA_RETRY_PREFIX,
@@ -85,6 +86,7 @@ class MaterialReviewRecoveryExhaustedError(RuntimeError):
         self.recovery_message_id = recovery_message_id
 
 
+@slow_startup("quota_guard")
 def _should_run_guard(
     controller: Any,
     *,
@@ -458,6 +460,7 @@ def _replan_obligation(guard: Mapping[str, Any]) -> str | None:
     return key if isinstance(key, str) and key else None
 
 
+@slow_startup("replan_history")
 def _pending_replan(
     service: ManagedSessionTurn, actor: dict[str, Any], guard: Mapping[str, Any], obligation: str,
     *, evidence: dict[str, str] | None = None,

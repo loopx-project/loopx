@@ -526,8 +526,9 @@ if (!process.argv.includes("acp")) {
   process.exit(0);
 }
 const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
-const { first, next } = JSON.parse(readFileSync("scenario", "utf8"));
-const configOptions = readFileSync(log, "utf8").includes("session/resume") ? next : first;
+const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts];
 for await (const line of createInterface({input: process.stdin})) {
   const {id, method, params} = JSON.parse(line);
   if (id == null) continue;
@@ -551,9 +552,11 @@ for await (const line of createInterface({input: process.stdin})) {
     runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
     model: "carbon", effort: "high", sessionKey: "pin",
   });
-  for (const { first, next, attempts, allowed } of [
+  for (const { first, next, last = live, attempts, allowed } of [
     { first: [], next: live, attempts: 2, allowed: true },
-    { first: [], next: [], attempts: 2, allowed: false },
+    { first: [], next: [], attempts: 3, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
     { first: [], next: [model], attempts: 2, allowed: false },
     { first: [], next: [other, effort], attempts: 2, allowed: false },
     { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
@@ -562,7 +565,7 @@ for await (const line of createInterface({input: process.stdin})) {
     { first: live, next: live, attempts: 2, allowed: true },
   ]) {
     await writeFile(requestLog, "");
-    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next }));
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
     if (allowed) {
       const opened = await hub.openSession(request);
       assert.equal(opened.native_session_id, resume);
