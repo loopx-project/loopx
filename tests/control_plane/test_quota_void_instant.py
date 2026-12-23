@@ -12,6 +12,8 @@ from loopx.control_plane.quota.slot_accounting import (
     build_quota_slot_void_preview_for_decision,
     commit_quota_slot_void,
 )
+from loopx.control_plane.quota.usage_summary import build_usage_summary
+from loopx.control_plane.runtime.time import parse_timestamp
 from loopx.quota import goal_quota_with_spend_ledger
 
 
@@ -211,3 +213,112 @@ def test_ledger_cancels_a_void_whose_target_spelling_differs() -> None:
     now = datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc)
     assert goal_quota_with_spend_ledger(goal, [spend], now=now)["spent_slots"] == 2
     assert goal_quota_with_spend_ledger(goal, [spend, void], now=now)["spent_slots"] == 0
+    summary = build_usage_summary(
+        {"runs": [spend, void]},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+    assert summary["totals"]["quota_spend_slots_24h"] == 0
+    assert summary["totals"]["quota_spend_slots_7d"] == 0
+    assert summary["goals"][0]["quota_spend_slots_24h"] == 0
+
+
+def _quota_run(
+    goal_id: str,
+    generated_at: str,
+    classification: str,
+    *,
+    slots: int = 2,
+    voided_run_generated_at: str | None = None,
+) -> dict[str, Any]:
+    event: dict[str, Any] = {"event_type": classification, "slots": slots}
+    if voided_run_generated_at is not None:
+        event["voided_run_generated_at"] = voided_run_generated_at
+    return {
+        "generated_at": generated_at,
+        "goal_id": goal_id,
+        "classification": classification,
+        "quota_event": event,
+    }
+
+
+def test_usage_summary_matches_ledger_for_equivalent_void_spellings() -> None:
+    now = datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc)
+    spend = _quota_run(GOAL_ID, STORED_AT, "quota_slot_spent")
+    void = _quota_run(
+        GOAL_ID,
+        "2026-08-31T09:05:00+08:00",
+        "quota_slot_voided",
+        voided_run_generated_at=UTC_Z,
+    )
+    other = _quota_run("quota-void-other", STORED_AT, "quota_slot_spent")
+    runs = [spend, void, other]
+    summary = build_usage_summary(
+        {"runs": runs},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+    goals = {row["goal_id"]: row for row in summary["goals"]}
+
+    assert goal_quota_with_spend_ledger(
+        {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}},
+        [spend, void],
+        now=now,
+    )["spent_slots"] == 0
+    assert goal_quota_with_spend_ledger(
+        {"id": "quota-void-other", "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}},
+        [other],
+        now=now,
+    )["spent_slots"] == 2
+    assert goals[GOAL_ID]["quota_spend_slots_24h"] == 0
+    assert goals[GOAL_ID]["quota_spend_slots_7d"] == 0
+    assert goals["quota-void-other"]["quota_spend_slots_24h"] == 2
+    assert goals["quota-void-other"]["quota_spend_slots_7d"] == 2
+    assert summary["totals"]["quota_spend_slots_24h"] == 2
+    assert summary["totals"]["quota_spend_slots_7d"] == 2
+
+
+def test_usage_summary_keeps_ambiguous_and_adjacent_spends_charged() -> None:
+    now = datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc)
+    ambiguous_runs = [
+        _quota_run(GOAL_ID, STORED_AT, "quota_slot_spent"),
+        _quota_run(GOAL_ID, UTC_Z, "quota_slot_spent"),
+        _quota_run(
+            GOAL_ID,
+            "2026-08-31T09:05:00+08:00",
+            "quota_slot_voided",
+            voided_run_generated_at=UTC_OFFSET,
+        ),
+    ]
+    adjacent_spend = _quota_run(
+        GOAL_ID,
+        "2026-08-31T09:00:00.123456+08:00",
+        "quota_slot_spent",
+    )
+    adjacent_void = _quota_run(
+        GOAL_ID,
+        "2026-08-31T09:05:00+08:00",
+        "quota_slot_voided",
+        voided_run_generated_at="2026-08-31T01:00:00.123457Z",
+    )
+    goal = {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}}
+
+    ambiguous = build_usage_summary(
+        {"runs": ambiguous_runs},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+    adjacent = build_usage_summary(
+        {"runs": [adjacent_spend, adjacent_void]},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+
+    assert goal_quota_with_spend_ledger(goal, ambiguous_runs, now=now)["spent_slots"] == 4
+    assert ambiguous["totals"]["quota_spend_slots_24h"] == 4
+    assert ambiguous["goals"][0]["quota_spend_slots_24h"] == 4
+    assert goal_quota_with_spend_ledger(
+        goal, [adjacent_spend, adjacent_void], now=now
+    )["spent_slots"] == 2
+    assert adjacent["totals"]["quota_spend_slots_24h"] == 2
+    assert adjacent["goals"][0]["quota_spend_slots_24h"] == 2
