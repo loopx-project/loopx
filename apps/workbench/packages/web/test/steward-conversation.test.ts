@@ -3356,3 +3356,97 @@ test('explicit executor override (user_explicit with configured_endpoint null) s
   assert.deepEqual(opens, [{ context_kind: 'manager' }]);
   assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
 });
+
+for (const goalScoped of [false, true]) {
+  test(`HTTP 403 read-only link denial surfaces a clear read-only message without probing capabilities (goalScope=${goalScoped})`, async ctx => {
+    const saved = globalThis.fetch;
+    const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    const calls: string[] = [];
+    let ui!: ReactTestRenderer;
+    ctx.after(async () => {
+      await act(async () => ui?.unmount());
+      globalThis.fetch = saved;
+      if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+    });
+    globalThis.fetch = async url => {
+      const path = new URL(String(url), 'http://localhost').pathname;
+      calls.push(path);
+      if (path.endsWith('/api/chat/sessions')) {
+        return new Response(JSON.stringify({ error: 'read-only link token cannot perform write actions' }), {
+          status: 403,
+          headers: { 'content-type': 'application/json' },
+        });
+      }
+      throw new Error(`unexpected request: ${path}`);
+    };
+    const goalScope = goalScoped ? { goalId: 'goal-ro', title: 'Read-only goal' } : undefined;
+    await act(async () => {
+      ui = create(createElement(StewardPage, { token: 'wl_read_only', failure: null, goalScope } as Parameters<typeof StewardPage>[0]));
+      for (let i = 0; i < 6; i++) await tick();
+    });
+    const rendered = JSON.stringify(ui.toJSON());
+    assert.ok(rendered.includes(t('loopx.goalSteward.readOnly')), `expected read-only message, got: ${rendered}`);
+    assert.ok(!rendered.includes(t('loopx.goalSteward.unavailable')), 'must not collapse 403 into model/goal unavailability');
+    assert.equal(calls.filter(path => path.endsWith('/capabilities')).length, 0, 'must not probe capabilities after 403');
+  });
+}
+
+test('non-403 goal steward open error still shows goalSteward.unavailable', async ctx => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  });
+  globalThis.fetch = async url => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/sessions')) {
+      return new Response(JSON.stringify({ error: 'internal error' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'owner', failure: null, goalScope: { goalId: 'goal-err', title: 'Err goal' } } as Parameters<typeof StewardPage>[0]));
+    for (let i = 0; i < 6; i++) await tick();
+  });
+  assert.ok(JSON.stringify(ui.toJSON()).includes(t('loopx.goalSteward.unavailable')));
+});
+
+test('non-link-token HTTP 403 preserves server error detail in goal steward', async ctx => {
+  const saved = globalThis.fetch;
+  const oldLocation = Object.getOwnPropertyDescriptor(globalThis, 'location');
+  Object.defineProperty(globalThis, 'location', { configurable: true, value: { origin: 'http://localhost' } });
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  let ui!: ReactTestRenderer;
+  ctx.after(async () => {
+    await act(async () => ui?.unmount());
+    globalThis.fetch = saved;
+    if (oldLocation) Object.defineProperty(globalThis, 'location', oldLocation); else Reflect.deleteProperty(globalThis, 'location');
+  });
+  globalThis.fetch = async url => {
+    const path = new URL(String(url), 'http://localhost').pathname;
+    if (path.endsWith('/api/chat/sessions')) {
+      return new Response(JSON.stringify({ error: 'Local owner access required' }), {
+        status: 403,
+        headers: { 'content-type': 'application/json' },
+      });
+    }
+    throw new Error(`unexpected request: ${path}`);
+  };
+  await act(async () => {
+    ui = create(createElement(StewardPage, { token: 'wl_op', failure: null, goalScope: { goalId: 'goal-op', title: 'Op goal' } } as Parameters<typeof StewardPage>[0]));
+    for (let i = 0; i < 6; i++) await tick();
+  });
+  const rendered = JSON.stringify(ui.toJSON());
+  assert.ok(rendered.includes('Local owner access required'), `expected server 403 detail, got: ${rendered}`);
+  assert.ok(!rendered.includes(t('loopx.goalSteward.unavailable')));
+});
