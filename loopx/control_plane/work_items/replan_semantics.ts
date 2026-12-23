@@ -246,11 +246,16 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
   if (typeof value !== "string" || value.length > 240) return null;
   const checkpoints: JsonObject[] = [];
   const kinds = new Set<string>();
+  let hasVision = false;
   for (const entry of value.split(",")) {
     const separator = entry.indexOf(":");
     const kind = separator === -1 ? entry : entry.slice(0, separator);
     const revision = separator === -1 ? null : entry.slice(separator + 1);
-    const vision = kind === "vision_acceptance_gap" && revision === null;
+    // The first checkpoint and a later gap carry different obligations.
+    // Preserve the admitted kind even when the writeback fills the gap.
+    const vision = kind === "vision_acceptance_gap" || kind === "vision_checkpoint_missing";
+    if (vision && (hasVision || revision !== null)) return null;
+    if (vision) hasVision = true;
     const outcome = kind === "goal_outcome_uncovered" && revision !== null && BARE_SHA256_PATTERN.test(revision);
     const delegation = readDelegationReviewFrontierRevision(kind, revision) !== null;
     if (!(vision || outcome || delegation) || kinds.has(kind)) return null;
@@ -258,7 +263,7 @@ export function parseDelegationReviewCheckpoints(value: unknown): JsonObject[] |
     checkpoints.push({kind, ...(revision === null ? {} : {frontier_revision: revision})});
   }
   if (!kinds.has(INCOMING_DELEGATION_REVIEW_KIND)) return null;
-  return kinds.size === 1 || kinds.has("vision_acceptance_gap") ? checkpoints : null;
+  return kinds.size === 1 || hasVision ? checkpoints : null;
 }
 
 export function parseReceiptReviewCheckpoints(kind: unknown, value: unknown): JsonObject[] | null {

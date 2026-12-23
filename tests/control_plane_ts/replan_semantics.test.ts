@@ -423,6 +423,20 @@ test("linking an incoming delegation keeps its original Vision review settleable
   assert.equal(projectReplanSemantics({operation: "qualify", obligation: recovered,
     agent_vision: vision}).accepted, true);
   assert.throws(() => projectReplanSemantics({...recovery, guard_scoped: false}), /identity conflicts/);
+  const missing = {kind: "vision_checkpoint_missing"};
+  assert.equal(projectReplanSemantics({...request, obligation: {...source,
+    trigger_count: 3, triggers: [...source.triggers, missing]}}).review_source, null);
+  const first = {...source, triggers: [missing, delegation]};
+  const initial = projectReplanSemantics({...request, obligation: first}).review_source;
+  const restored = projectReplanSemantics({...recovery, receipt_review: initial}).obligation as JsonObject;
+  assert.deepEqual(restored.triggers, [missing,
+    {kind: delegation.kind, frontier_revision: delegation.frontier_revision}]);
+  assert.deepEqual(requiredSemanticOutcomes(restored), requiredSemanticOutcomes(first));
+  assert.equal(projectReplanSemantics({operation: "qualify", obligation: restored}).accepted, false);
+  for (const other of [{...missing, frontier_revision: "unexpected"}, {kind: "vision_successor_required"}]) {
+    assert.equal(projectReplanSemantics({...request, obligation: {...first,
+      triggers: [other, delegation]}}).review_source, null);
+  }
   for (const malformed of [
     {...delegation, agent_id: "different-agent"},
     {...delegation, frontier_revision: "unknown"},
