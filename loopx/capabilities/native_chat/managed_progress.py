@@ -550,4 +550,9 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
         store.append_event(sid, tid, kind="native_loopx.result", payload=result)
+        if not later:
+            # The original Chat reply still records the failure. Signal only
+            # after publishing the verified result for the latest turn.
+            from .steward_monitor_pump import wake_managed_continuation
+            wake_managed_continuation(controller, sid, turn, recovered=result)
         return True

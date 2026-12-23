@@ -213,9 +213,11 @@ def verify_idle_review(
         raise ValueError("the incoming delegation or ordinary task set changed before launch")
 
 
-def should_wake_managed_continuation(turn: Mapping[str, Any], *, store: object = None) -> bool:
+def should_wake_managed_continuation(
+    turn: Mapping[str, Any], *, store: object = None, recovered: Mapping[str, object] | None = None,
+) -> bool:
     """A fresh settlement can request one earlier admission check, never another budget."""
-    result = _completed_native_execution(turn)
+    result = recovered if recovered is not None else _completed_native_execution(turn)
     if (not result or result.get("status") != "committed" or result.get("replayed")
             or result.get("result_kind") not in ("validated_progress", "replan_required")):
         return steered_wait(store, turn)
