@@ -557,7 +557,7 @@ class _ReplyIntent(NamedTuple):
 
 
 def _prepare_inbox_reply(
-    *, config: Mapping[str, Any], message_id: str | None, text: str, content_format: str,
+    *, config: Mapping[str, Any], message_id: str | None, text: str, content_format: str | None,
     reply_placement: str | None, delivery_id: str | None, attachment_keys: tuple[str, ...],
     image_keys: tuple[str, ...], short_message_limit: int | None = DEFAULT_LARK_TEXT_LIMIT,
 ) -> _ReplyIntent:
@@ -575,12 +575,17 @@ def _prepare_inbox_reply(
         reply_placement not in {"chat_root", "source_thread"} or source_event is None
     ):
         raise ValueError("a new result requires its captured authorization source")
-    if content_format not in {"text", "markdown"}:
-        raise ValueError("unsupported Lark reply content format")
     reply_config = config["reply"]
+    resolved_content_format = (
+        str(reply_config.get("default_content_format") or "text")
+        if content_format is None
+        else content_format
+    )
+    if resolved_content_format not in {"text", "markdown"}:
+        raise ValueError("unsupported Lark reply content format")
     reply = prepare_lark_reply(
         text, source=source_event, policy=reply_config["placement_policy"],
-        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=content_format == "markdown",
+        topic_root=config.get("topic_root_message_id"), limit=short_message_limit, markdown=resolved_content_format == "markdown",
     )
     markdown = reply["contentFormat"] == "markdown"
     if attachment_keys and (not markdown or len(attachment_keys) > 4
@@ -628,7 +633,7 @@ def _deliver_lark_inbox_outbound(
     config_path: str | Path,
     message_id: str | None,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     reply_placement: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
@@ -1106,7 +1111,7 @@ def reply_lark_event_inbox(
     config_path: str | Path,
     message_id: str,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     reply_placement: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
@@ -1558,7 +1563,7 @@ def send_lark_inbox_message(
     project: str | Path,
     config_path: str | Path,
     text: str,
-    content_format: str = "text",
+    content_format: str | None = None,
     delivery_id: str | None = None,
     execute: bool = False,
     provider_preflight: bool = False,

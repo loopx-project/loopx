@@ -295,6 +295,7 @@ export function createEffectRuntimeHandlers(
         return resolveCodexRoleConfiguration(request.predecessor, request.requested, request.operator_input);
       })],
     ["turn_journal.write", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({commitTurnJournal}) => commitTurnJournal)],
+    ["turn_journal.confirm", lazyHandler(() => import("./turn_driver/turn_journal_effects.ts"), ({confirmTurnJournal}) => confirmTurnJournal)],
     ["turn_journal.controller_input", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({queueControllerInput}) => queueControllerInput)],
     ["turn_journal.controller_input.advance", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({advanceControllerInput}) => advanceControllerInput)],
     ["turn_journal.controller_input.project", lazyHandler(() => import("./turn_driver/controller_input.ts"), ({projectControllerInput}) => projectControllerInput)],
@@ -388,6 +389,7 @@ export function createEffectRuntimeHandlers(
     ["work_item.delivery_response.project", lazyHandler(() => import("./work_items/delivery_history.ts"), ({projectDeliveryResponse}) => projectDeliveryResponse)],
     ["work_item.delivery_claim.validate", lazyHandler(() => import("./work_items/delivery_outcome.ts"), ({validateDeliveryClaim}) => validateDeliveryClaim)],
     ["work_item.autonomous_replan_ack_history.project", lazyHandler(() => import("./work_items/autonomous_replan_ack_history_policy.ts"), ({evaluateAutonomousReplanAckHistoryPolicy}) => evaluateAutonomousReplanAckHistoryPolicy)],
+    ["work_item.goal_route_hint.project", lazyHandler(() => import("./work_items/goal_route_hint_policy.ts"), ({projectGoalRouteHint}) => projectGoalRouteHint)],
     ["goal.vision_checkpoint.evaluate", lazyHandler(() => import("./goals/vision_checkpoint.ts"), ({buildVisionCheckpoint}) => buildVisionCheckpoint)],
     ["goal.checkpoint_read_context.resolve", lazyHandler(() => import("./goals/checkpoint_authority.ts"), ({resolveCheckpointReadContext}) => resolveCheckpointReadContext)],
     ["goal.checkpoint_read_context.commit", lazyHandler(() => import("./goals/checkpoint_commit.ts"), ({commitCheckpoint}) => commitCheckpoint)],
@@ -766,6 +768,7 @@ export function createEffectRuntimeHandlers(
     ["collaboration.request.assess", lazyHandler(() => import("./collaboration/request_control.ts"), ({recordControlledRequestAssessment}) => recordControlledRequestAssessment)],
     ["collaboration.request.amendment_readback", lazyHandler(() => import("./collaboration/request_control.ts"), ({requestAmendmentReadback}) => requestAmendmentReadback)],
     ["goal.amendment.request_receipt", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({projectRequestAmendmentReceipt}) => projectRequestAmendmentReceipt)],
+    ["goal.vision_packet.compact", lazyHandler(() => import("./goals/goal_vision_packet_policy.ts"), ({evaluateGoalVisionPacketCompact}) => evaluateGoalVisionPacketCompact)],
     ["collaboration.inbox.attention", lazyHandler(() => import("./collaboration/inbox_attention.ts"), ({planInboxAttention}) => planInboxAttention)],
     ["collaboration.inbox.read", lazyHandler(() => import("./collaboration/inbox_read.ts"), ({readCollaborationInbox}) => readCollaborationInbox)],
     ["multi_subagent.native_result_inbox", lazyHandler(() => import("./capabilities/native_child_result_inbox.ts"), ({nativeChildResultInbox}) => nativeChildResultInbox)],

@@ -264,6 +264,32 @@ def test_status_inspects_members_and_boundary_at_the_same_revision(tmp_path: Pat
     assert any("registry boundary: shared_local_registry" in c for c in second["contract"]["checks"])
 
 
+def test_history_batches_digest_without_changing_physical_rows(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from loopx.control_plane.runtime import run_index_source as source
+
+    path = tmp_path / "index.jsonl"
+    rows = [json.dumps({"generated_at": str(i), "text": "x" * 4096}).encode() for i in range(600)]
+    rows.insert(300, json.dumps({"generated_at": "large", "text": "大" * 400_000}, ensure_ascii=False).encode())
+    # Overlay the first row after several batches, with blank and damaged rows
+    # in the source and no final newline. All bytes belong to the snapshot.
+    raw = b"\r\n".join(rows) + b'\n\n\xff\n{\n{"generated_at":"0","note":"last"}'
+    path.write_bytes(raw)
+    digest = Mock(wraps=hashlib.sha256())
+    monkeypatch.setattr(source, "hashlib", Mock(sha256=Mock(return_value=digest)))
+    snapshot = source.read_run_index_snapshot(
+        path, tolerate_undecodable=True, skip_invalid_encoding=False, observe_source_revision=True,
+    )
+
+    assert snapshot.digest == "sha256:" + hashlib.sha256(raw).hexdigest()
+    assert (snapshot.raw_count, snapshot.invalid_count, snapshot.undecodable_count) == (604, 2, 1)
+    assert snapshot.source_revision is not None and not snapshot.rows_preserved
+    assert snapshot.records == [{**json.loads(rows[0]), "note": "last"}, *map(json.loads, rows[1:])]
+    # Bound transitions into the digest provider without a wall-clock threshold.
+    assert 1 < digest.update.call_count < len(rows) // 10
+
+
 def test_status_projects_the_exact_run_index_digest(tmp_path: Path) -> None:
     registry_path, runtime_root = _write_fixture(tmp_path)
     index_path = (
@@ -821,7 +847,14 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
         revision = source.run_index_source_revision(path)
         with monkeypatch.context() as same_stat:
             same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            # A change between selection and the deferred read must also
+            # invalidate the snapshot, even before another status collection.
+            selected = collect_status(
+                registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+                agent_lane_id="agent-a", include_presentation_projections=False,
+            )
             path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            assert codec._current_index(selected, goal, "agent-a") is None
             assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
         assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
         with path.open("ab") as stream:

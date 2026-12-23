@@ -2778,3 +2778,60 @@ fn workbench_launch_url_parser_validates_loopback_origin_and_errors() {
         assert!(!runtime_alignment_error(code));
     }
 }
+
+#[test]
+fn foreign_listener_on_shared_port_returns_service_port_occupied_without_stopping_it() {
+    let fixture_root = std::env::temp_dir().join(format!(
+        "loopx-foreign-port-occupied-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&fixture_root).expect("create foreign fixture dir");
+    let foreign_executable = fixture_root.join("foreign-server");
+    let (mut foreign, port) =
+        spawn_listener_fixture(&foreign_executable, "chat", r#"{"detail":"Not Found"}"#);
+    wait_for_probe(ServiceKind::Chat, port, None, Probe::Foreign);
+
+    let runtime = SelectedRuntime {
+        executable: fixture_root.join("loopx").to_string_lossy().into_owned(),
+        identity: None,
+    };
+    let mut owned = None;
+    let mut healed = false;
+    let mut notice = None;
+    let error = connect_service_on_port(
+        ServiceKind::Chat,
+        port,
+        &runtime,
+        None,
+        &mut owned,
+        &mut healed,
+        &mut notice,
+    )
+    .expect_err("foreign listener must return service_port_occupied");
+    assert_eq!(error.to_string(), "service_port_occupied");
+    assert_eq!(
+        activation_error_code(&error.to_string()),
+        Some("service_port_occupied")
+    );
+    assert!(!terminal_service_error("service_port_occupied"));
+    assert!(!runtime_alignment_error("service_port_occupied"));
+    assert!(retry_backoff_service_error("service_port_occupied"));
+    assert!(owned.is_none());
+    assert!(!healed);
+    assert!(notice.is_none());
+    assert!(
+        foreign
+            .try_wait()
+            .expect("foreign listener status")
+            .is_none(),
+        "LoopX must never stop a non-LoopX listener"
+    );
+
+    foreign.kill().expect("stop foreign fixture");
+    foreign.wait().expect("reap foreign fixture");
+    fs::remove_dir_all(&fixture_root).expect("remove foreign fixture dir");
+}

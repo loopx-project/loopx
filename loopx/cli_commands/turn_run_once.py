@@ -161,7 +161,16 @@ def execute_turn_run_once(
             goal_admission=goal_admission if args.execute else None,
             terminal_role_replay=terminal_role_replay)
         selected_todo = execution_context["selected_todo"]
-        if task_validator is None and getattr(args, "role_task_validation", None) is None and native_host_runner is None and args.agent_id:
+        # Adapter-free recovery must let the locked journal decide whether
+        # the saved result still needs an explicit validation command.
+        adapter_free_resume = args.host == "generic-cli" and raw_argv is None
+        if (
+            task_validator is None
+            and getattr(args, "role_task_validation", None) is None
+            and native_host_runner is None
+            and args.agent_id
+            and not adapter_free_resume
+        ):
             from ..control_plane.coordination.local_authority import local_authority_is_promoted
             from ..control_plane.turn_driver.command_validation import CanonicalTaskValidationUnavailable, CanonicalTurnTaskValidation
             from ..control_plane.work_items.interaction_contract import operator_inbox_material_review_lane_fields
@@ -363,6 +372,10 @@ def execute_turn_run_once(
                     refresh_state_run, original=settlement_identity, root=runtime_root, **params,
                 ),
                 split_vision_fn=split_candidate_vision,
+                ordinary_todo=(
+                    execution_context["effective_action"] == EffectiveAction.NORMAL_RUN.value
+                    and execution_context["replan_action_packet"] is None and bool(settlement_identity.todo_id)
+                ),
                 registry_path=registry_path,
                 runtime_root_arg=runtime_root_arg,
                 goal_id=args.goal_id,

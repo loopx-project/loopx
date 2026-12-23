@@ -1134,6 +1134,7 @@ export interface ChildTaskReport {
 }
 
 export interface QueuedMessage {
+  recovered?: boolean;
   prioritize?: boolean;
   channel?: TurnChannel;
   childTaskReport?: ChildTaskReport;
@@ -1747,7 +1748,17 @@ export interface TerminalInfo {
 export type TerminalFrame = { type: 'backlog'; data: string } | { type: 'out'; data: string } | { type: 'exit'; code: number };
 
 /** Connection and operation errors from another machine. */
-export type HostFailure = 'not_joined' | 'relay_lost' | 'unreachable' | 'host_offline' | 'too_large';
+export type HostFailure =
+  | 'not_joined'
+  | 'relay_lost'
+  | 'no_ssh'
+  | 'host_key'
+  | 'auth'
+  | 'unreachable'
+  | 'forward_denied'
+  | 'ssh_failed'
+  | 'host_offline'
+  | 'too_large';
 
 /** A folder an agent reads skills from. `agents` are the instances that see it. */
 export interface SkillLocation {
@@ -1859,10 +1870,26 @@ export interface HostInfo {
   /** The name reported by the node. */
   target: string;
   status: 'connecting' | 'online' | 'offline';
+  transport?: 'relay' | 'ssh_relay';
+  sshAlias?: string;
+  tunnelStatus?: 'connecting' | 'connected' | 'error';
   code?: HostFailure;
   /** The connection failure reported by the hub. */
   error?: string;
   version?: string;
+}
+
+export interface SshHostProbeResult {
+  alias: string;
+  ok: boolean;
+  code?: string;
+  error?: string;
+  remediationCommand?: string;
+  details?: {
+    loopxPath?: string;
+    nodeVersion?: string;
+    workbenchState?: string;
+  };
 }
 
 /** Where a path of the API is when another machine answers it: the same path, behind the hub's proxy. */
@@ -2050,6 +2077,21 @@ export class Api {
   /** Adds a machine that will connect out to the hub; the answer's token is shown this once. */
   addHost(label: string): Promise<HostInfo & { token: string }> {
     return this.send('POST', `${this.base}/api/hosts`, { label });
+  }
+
+  /** Explicit Host aliases configured in the hub machine's OpenSSH config. */
+  sshHostAliases(): Promise<{ aliases: string[] }> {
+    return this.send('GET', `${this.base}/api/hosts/ssh/aliases`);
+  }
+
+  /** Read-only pre-flight check of a configured SSH host before joining it. */
+  probeSshHost(alias: string): Promise<SshHostProbeResult> {
+    return this.send('POST', `${this.base}/api/hosts/ssh/probe`, { alias });
+  }
+
+  /** Joins a configured SSH host as an interactive relay node over a supervised SSH reverse tunnel. */
+  addSshHost(alias: string, label?: string): Promise<HostInfo> {
+    return this.send('POST', `${this.base}/api/hosts/ssh`, { alias, ...(label ? { label } : {}) });
   }
 
   removeHost(id: string): Promise<void> {

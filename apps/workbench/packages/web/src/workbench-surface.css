@@ -804,6 +804,11 @@
     padding-right: 24px;
   }
 
+  /* Balance scrollbar gutters so .thread stays centered with .composer-slot across classic and overlay scrollbars. */
+  .main:has(> .composer-slot) > .scroller {
+    scrollbar-gutter: stable both-edges;
+  }
+
   .banner,
   .demo-bar,
   .notice-row,

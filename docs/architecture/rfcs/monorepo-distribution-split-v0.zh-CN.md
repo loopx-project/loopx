@@ -813,16 +813,47 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
    已有的 `node` 命令，卸载时该命令也被删除。在 macOS 同时提供同版本的
    通用和内置 Node 的 Core wheel 时，uv 安装裸 Core 也选中了内置版本。
 
-   **发布缺口。** 用本地测试 wheel 和源码包验证时，若仅由 Core 的 `runtime`
+   **历史发布缺口。** 用本地测试 wheel 和源码包验证时，若仅由 Core 的 `runtime`
    extra 固定伴包版本，缺少伴包仍能通过拆包摘要校验，随后离线选装失败。
    将伴包制品放入同一目录又会触发额外文件检查。Meta 的条件依赖被拒绝。
    改成无条件依赖虽能通过校验，但每次安装 Meta 都会装入伴包。
+
+   制品校验还会比较每个 wheel 与静态源码包的同版依赖所请求的 extra 和 marker
+   文本。可选变默认、平台条件改变或请求 extra 改变，均在写摘要或归档前拒绝。
+   包名、extra 名与版本固定写法会归一化；marker 文本保守比较，不按构建主机
+   求值，也不证明语义等价。Meta 和伴包的每个 wheel 还须保留源码包的静态
+   `Requires-Python` 声明；遗漏或改变该声明、重复头或动态源码声明均在写入前拒绝。
+   版本范围按文本比较，不按校验主机的解释器版本判断兼容性，也不求解语义等价。
+
+   校验器现在递归跟随静态、精确同版依赖，包括 extra 与平台 marker，不在构建
+   主机上求值，也不改变 Meta 必装清单。每个引用伴包必须有源码包和至少一个 wheel；
+   每个 wheel 保留身份、Python 支持与依赖选择检查。循环只遍历一次，并以完整
+   清单拒绝冲突版本，结果不依赖遍历顺序。缺少制品在归档规范化或摘要写入前拒绝，
+   未引用制品仍被拒绝。本地 synthetic wheel 通过真实离线安装器：裸 Core 与
+   Meta 不装 helper，显式 Core extra 安装 helper 及传递数据包，卸载后 Core
+   与已有命令保留。这只验收制品清单与选择，不代表真实 Node 包、各平台执行、
+   candidate workflow 的可选制品生产或公开解析。
+   candidate workflow 的 pip 报告现在也复用同一发布校验器。必装项来自已验证
+   Meta wheel，不再把摘要中的所有 wheel 或报告自述的依赖当成必装清单。
+   实际安装的每个 LoopX 包必须匹配已验证 wheel hash 和发行版本；缺少必装项、
+   重复项、未知 LoopX 包或额外请求根均拒绝，未选的可选制品可以不安装。
+   workflow 保留 `pip check` 验证依赖，校验器不另建 marker 解析器。
+   synthetic 包生成的真实离线 pip 报告复现了旧版对可选缺席的误拒绝，并在
+   Python 3.11 无 site packages 下通过新入口。这不代表公开包验收或未来运行时伴包生产。
 
    对于选项 (c)，建议评审同版平台伴包方案。通过 `LOOPX_NODE_BIN` 显式选择
    私有可执行文件，区分 Node 版本与发行包版本。将可选制品与 Meta 必装清单
    分开校验。M3 前需证明裸 Core 和 Meta 都不安装该伴包，各支持平台选装时
    均能解析到已校验的匹配 wheel，且卸载后原有命令保留。切换后还应核实运行中
    的可执行文件，探测新二进制不会重启已有服务。D1 仍待决策。
+
+   Doctor 现在会在调用方下一次启动所用的 Node 探测失败时，保留既有已验证运行时的
+   Node／SQLite 身份。`ready=false`、原始诊断和未执行的语义探测仍明确保留；身份是
+   观察结果，不代表可以启动。TCP 提示先修复所选 Node，再执行既有显式重启；stdio
+   提示通过下一次调用使用修复后的 Node。不增加自动切换、服务身份或运行时伴包。
+   真实 TCP／stdio 测试覆盖缺失／不支持的启动程序以及有效的替换探针：两种情况下
+   运行中的服务身份与 PID 都保持不变，直到显式停止／重启，并覆盖无运行实例回读与恢复。
+   这关闭 D1 的诊断缺口，不决定运行时打包，也不扩大平台资格。
 
 2. **D2 — 哪些 capability 留在 core。** 负责人：内核 + capability maintainers。在目标版本上重新核对第 2 节的 import 清单。建议：只保留 Turn driver、quota 或 heartbeat prompt 在运行时需要的 capability，其余全部成包。偶然的 eager import 应经 registry 解耦，不能把其存在直接当作 core 必需性的证据。记录 minimal/standard 的精确安装/加载/激活闭包。截止：所选装配在 R1/M3 前，全量盘点在 M4 前。
    默认关闭的 context strategy 解析相同配置时不加载会话交接与结算执行代码；
@@ -846,6 +877,8 @@ R3/R4 可选。仅为真实调用方增加 provider、字段或框架，每个 P
 ---
 
 ## 附录 A：执行台账（非规范）
+
+- [独立 Core 中断检查点核验](ledger/monorepo-distribution-split-v0/2026-12-20-core-checkpoint-parser.zh-CN.md)。
 
 ### 2026-09-26 — RFC 开启
 

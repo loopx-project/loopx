@@ -914,6 +914,48 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
     for delta in ({"journal": "unknown"}, {"preparation_source": {**source, "completed_at": completed_at}}):
         assert effect_runtime_result(method, {**pair, "continuation_retry": {**basis, **delta}}) == {"retry_allowed": False}
 
+    # A review can reach the short retry through a native refusal, not through a pair of resume failures.
+    slot = mr.replan_operation("current") + ".review.2"
+    review_pair = make_params(now_ms=completed_ms + 60_000, op=slot + ".precommit-retry")
+    review_pair["request"]["todo_id"] = None
+    proof = review_pair["continuation_retry"]
+    proof.pop("quota_attempt")
+    proof["obligation"] = "current"
+    proof["prior"]["created_at"] = "2026-01-15T09:59:45Z"
+    assert not effect_runtime_result(method, review_pair)["retry_allowed"]
+    parent = proof["preparation_source"] = {
+        **source, "client_turn_id": "managed." + slot, "status": "completed", "error_code": None, "has_error": False,
+        "loopx_request": {**review_pair["request"], "turn_instance_id": "managed-session." + slot},
+    }
+    effects = dict(host_invoked=False, state_written=False, quota_spent=False, scheduler_acknowledged=False)
+    native = dict(schema_version="loopx_turn_execution_v0", mode="run_once", ok=False, effects=effects,
+                  effects_scope="current_invocation", error_code="lock_acquire_timeout")
+    parent["response"] = {"native_loopx": native}
+    assert effect_runtime_result(method, review_pair)["retry_operation"] == slot + ".quota-retry.1"
+    numbered = make_params(now_ms=completed_ms + 120_000, op=slot + ".quota-retry.1")
+    numbered["request"]["todo_id"] = None
+    retry = numbered["continuation_retry"]
+    retry.update(obligation="current", quota_attempt=2)
+    refused = retry["prior"]
+    refused.update(status="completed", error_code=None, has_error=False, started_at=completed_at,
+                   response={"native_loopx": {**native, "error_code": "quota_canonical_source_changed"}})
+    assert effect_runtime_result(method, numbered)["retry_operation"] == slot + ".quota-retry.2"
+    for change in ({"obligation": "another"}, {"journal": "unknown"}, {"quota_attempt": 1},
+                   {"prior": {**refused, "upstream_turn_id": "ran"}}):
+        assert not effect_runtime_result(method, {**numbered, "continuation_retry": {**retry, **change}})["retry_allowed"]
+
+    for delta in ({"client_turn_id": "managed.other"}, {"completed_at": completed_at}, {"upstream_turn_id": "ran"},
+                  {"automatic_advancement": False}, {"loopx_request": req},
+                  *({"response": {"native_loopx": {**native, **change}}} for change in (
+                      {"error_code": "input_too_large"}, {"replayed": True}, {"receipt": {}},
+                      *({"effects": {**effects, key: True}} for key in effects),
+                  ))):
+        if "completed_at" not in delta:
+            attempt = {**numbered, "continuation_retry": {**retry, "prior": {**refused, **delta}}}
+            assert not effect_runtime_result(method, attempt)["retry_allowed"]
+        changed = {**proof, "preparation_source": {**parent, **delta}}
+        assert not effect_runtime_result(method, {**review_pair, "continuation_retry": changed})["retry_allowed"]
+
     # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
     for bad in [
         make_params(now_ms=completed_ms + 10_000_000, op="advancement." + "c" * 40 + ".precommit-retry"),
