@@ -518,6 +518,7 @@ def finalize_turn_run_once_result(
     goal_ref: Mapping[str, object] | None,
     wiring: TurnExecutionWiring,
     writeback_abort_metadata: Mapping[str, object],
+    resolved_exec_config: Mapping[str, Any] | None = None,
     run_once_module: Any,
 ) -> dict[str, Any]:
     """Attach post-execution journal observations, successor state, and failure metadata."""
@@ -581,6 +582,38 @@ def finalize_turn_run_once_result(
             result["staged_replan_successor"] = writeback_abort_metadata["staged_replan_successor"]
         if "cleanup_diagnostics" in writeback_abort_metadata:
             result["cleanup_diagnostics"] = writeback_abort_metadata["cleanup_diagnostics"]
+    if (
+        isinstance(resolved_exec_config, Mapping)
+        and resolved_exec_config.get("active") is True
+        and isinstance(result, dict)
+    ):
+        result["turn_execution_config"] = dict(resolved_exec_config["projection"])
+    if (
+        args.execute
+        and args.agent_id
+        and isinstance(result, Mapping)
+        and not result.get("replayed")
+    ):
+        from ..control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
+        from ..control_plane.turn_driver.session_recovery import observe_turn_executor_activity
+
+        effects = result.get("effects")
+        committed = result.get("status") == "committed"
+        obligation, _ = admitted_replan_obligation_and_packet(payload)
+        observe_turn_executor_activity(
+            runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
+            runtime_id=getattr(args, "oar_runtime", None),
+            work_attempted=bool(
+                isinstance(effects, Mapping)
+                and effects.get("host_invoked") is True
+                and selected_todo.get("todo_id")
+            ),
+            turn_committed=committed,
+            committed_replan=obligation if (
+                committed and settlement_identity.replan_obligation_id
+                and obligation.get("obligation_id") == settlement_identity.replan_obligation_id
+            ) else None,
+        )
     return result
 
 

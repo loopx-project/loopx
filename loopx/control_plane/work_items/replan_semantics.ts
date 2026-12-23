@@ -133,16 +133,30 @@ export function readDelegationReviewFrontierRevision(kind: unknown, value: unkno
   return Number.isSafeInteger(revision) ? value : null;
 }
 
-/** A null prior records no outstanding request. Missing evidence is not that observation. */
+function delegationVersions(value: unknown): Map<string, number> | null {
+  const versions = new Map<string, number>();
+  for (const item of Array.isArray(value) ? value : [value]) {
+    const key = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, item);
+    if (!key) return null;
+    const [id, revision] = key.split(":");
+    if (versions.has(id)) return null;
+    versions.set(id, Number(revision));
+  }
+  return versions.size ? versions : null;
+}
+
+/** Only an addition or a higher revision can reopen review. A null prior
+ * records no outstanding request. Missing evidence is not that observation. */
 export function newDelegationReview(prior: unknown, pending: unknown): boolean {
-  const next = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, pending);
+  const next = delegationVersions(pending);
   if (!next) return false;
   if (prior === null) return true;
-  const previous = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, prior);
+  const previous = delegationVersions(prior);
   if (!previous) return false;
-  const [id, revision] = next.split(":");
-  const [priorId, priorRevision] = previous.split(":");
-  return id !== priorId || Number(revision) > Number(priorRevision);
+  for (const [id, revision] of next) {
+    if (revision > (previous.get(id) ?? 0)) return true;
+  }
+  return false;
 }
 
 export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID = "autonomous_replan_default_v0";

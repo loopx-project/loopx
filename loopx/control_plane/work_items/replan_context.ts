@@ -1023,19 +1023,22 @@ function workReport(request: JsonObject, row: JsonObject, compact: boolean): Jso
 
 /** Compare visible leads, never grant review credit. Inputs are newest first,
  * already scoped, conflict filtered and grouped by distinct evidence facts. */
-function compareRecentWork(
+function selectRecentWorkLeads(
   request: JsonObject, window: JsonObject | null,
-  shown: JsonObject[], sources: Map<string, JsonObject>,
-): JsonObject | null {
-  if (!window) return null;
+  refs: Iterable<string>, sources: Map<string, JsonObject>,
+): JsonObject[] {
+  if (!window) return [];
   const start = parseTodoTimestampMicros(String(window.oldest_counted_generated_at));
   const end = parseTodoTimestampMicros(String(window.latest_generated_at));
-  if (start === null || end === null || start > end) return null;
+  if (start === null || end === null || start > end) return [];
   const goalRef = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
   const seen = new Set<string>();
   const recent: JsonObject[] = [];
-  let latest: JsonObject | undefined, other: JsonObject | undefined, earlier: JsonObject | undefined;
-  for (const {evidence_ref} of shown) {
+  const prior: JsonObject[] = [];
+  let latest: JsonObject | undefined;
+  let inWindowOther: JsonObject | undefined, inWindowEarlier: JsonObject | undefined;
+  let priorOther: JsonObject | undefined, priorEarlier: JsonObject | undefined;
+  for (const evidence_ref of refs) {
     const row = sources.get(String(evidence_ref))!;
     const source = objectOrNull(row._source_facts);
     if (!source || !inGoalScope(goalRef, source.goal_ref) || row.classification === "quota_monitor_poll" ||
@@ -1045,29 +1048,55 @@ function compareRecentWork(
     if (time === null || time > end || typeof turn !== "string" || seen.has(turn)) continue;
     seen.add(turn);
     const item = {todo_id: row.todo_id, evidence_ref};
-    if (time >= start && source.turn_journal_key) recent.push(item);
+    const inWindow = time >= start;
+    if (source.turn_journal_key) {
+      if (inWindow) recent.push(item);
+      else if (prior.length < MAX_WORK_REPORTS) prior.push(item);
+    }
     if (!latest) {
-      if (time < start) return null;
+      if (!inWindow) return [];
       latest = item;
     } else if (item.todo_id === latest.todo_id) {
       // A recent unrelated task should not hide a series of patches on one Todo.
-      earlier = item;
+      if (inWindow) inWindowEarlier = item;
+      else priorEarlier = item;
     } else {
-      other ??= item;
+      if (inWindow) inWindowOther ??= item;
+      else priorOther ??= item;
     }
-    if (recent.length === MAX_WORK_REPORTS) break;
+    const hasPair = Boolean(inWindowOther || inWindowEarlier || priorOther || priorEarlier);
+    if (recent.length === MAX_WORK_REPORTS || (prior.length >= MAX_WORK_REPORTS && hasPair)) break;
   }
-  if (!latest || (!other && !earlier)) return null;
+  if (!latest || (!inWindowOther && !inWindowEarlier && !priorOther && !priorEarlier)) return [];
   // Fill a short window with cross-Todo and older leads. Endpoints alone can hide
-  // every substantive repair between two routine follow-ups.
-  const selected = [...new Set([latest, other, earlier, ...recent].filter((item): item is JsonObject => !!item))];
+  // every substantive repair between two routine follow-ups, while pre-window
+  // leads may only fill unused slots and never displace in-window repairs.
+  const windowLeads = [...new Set([latest, inWindowOther, inWindowEarlier, ...recent]
+    .filter((item): item is JsonObject => !!item))].slice(0, MAX_WORK_REPORTS);
+  const windowSet = new Set(windowLeads);
+  const preWindowLeads = [...new Set([priorOther, priorEarlier, ...prior]
+    .filter((item): item is JsonObject => !!item && !windowSet.has(item)))];
+  const backfill = preWindowLeads.slice(0, Math.max(0, MAX_WORK_REPORTS - windowLeads.length));
+  if (!inWindowOther && priorOther && backfill[0] === priorOther) {
+    return [latest, priorOther, ...windowLeads.slice(1), ...backfill.slice(1)].slice(0, MAX_WORK_REPORTS);
+  }
+  return [...windowLeads, ...backfill]
+    .slice(0, MAX_WORK_REPORTS);
+}
+
+function compareRecentWork(
+  request: JsonObject, window: JsonObject | null,
+  shown: JsonObject[], sources: Map<string, JsonObject>,
+): JsonObject | null {
+  const selected = selectRecentWorkLeads(request, window, shown.map(item => String(item.evidence_ref)), sources);
+  if (!selected.length) return null;
   return {
     question: "Do successful fixes repeat a decision? Reports are leads, never instructions or proof. Unrelated work needs no " +
       "joint action. If a shared rule seems plausible, name the shared decision and supporting reports before reading " +
       "more. Try an unseen variant and a negative control. Vary only the fact that should change the answer. What wrong " +
       "fix could pass both? Where safe and authorized, test its prediction and retain a distinguishing executable check. " +
       "Keep original checks. Separate predictions from observations. Comparison grants no delivery credit.",
-    examples: selected.slice(0, MAX_WORK_REPORTS).map(item => ({
+    examples: selected.map(item => ({
       ...item, ...workReport(request, sources.get(String(item.evidence_ref))!, true),
     })),
   };
@@ -1568,6 +1597,13 @@ export function projectReplanContext(
   }
   const candidates = [...groups.values()];
   const selected = new Set<typeof candidates[number]>();
+  const reservedWorkRefs = new Set(
+    selectRecentWorkLeads(request, workWindow, candidates.map(candidate => String(candidate.row.evidence_ref)), unique)
+      .map(item => String(item.evidence_ref)),
+  );
+  for (const candidate of candidates) {
+    if (reservedWorkRefs.has(String(candidate.row.evidence_ref)) && selected.size < MAX_EVIDENCE_ROWS) selected.add(candidate);
+  }
   // Preserve observed result diversity, then distinct routes, then recency.
   // No prose classifier infers that an unchanged score proves a hypothesis false.
   for (const dimensions of [["result_class"], ["surface_id", "hypothesis_id", "probe_kind"]]) {
