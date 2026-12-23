@@ -37,6 +37,7 @@
 | [RFC: Goal Channel 协作模型 v0](goal-channel-collaboration-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal 契约演化与有界工作上下文（v0）](goal-contract-evolution-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：Goal Direction Baseline（目标方向基线）v0](goal-direction-baseline-v0.zh-CN.md) | 已接受 | 无 | — |
+| [RFC：以验收证据驱动 Goal Frontier 与 Agent Vision（v0）](goal-frontier-evidence-and-vision-v0.zh-CN.md) | 已接受 | 无 | — |
 | [后续设计：重启与实例替换中的 Goal 连续性](goal-immutability-coherence-defense-v0.zh-CN.md) | 已接受 | none | — |
 | [Goal 实例身份与孤儿状态恢复（v0）](goal-instance-identity-and-orphan-recovery-v0.zh-CN.md) | 已接受 | 无 | — |
 | [RFC：面向目标的多 Agent 自主协同协议（v0）](goal-oriented-multi-agent-coordination-v0.zh-CN.md) | 已接受 | 无 | — |
