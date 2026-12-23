@@ -444,3 +444,104 @@ def test_cli_pack_verify_qualify_roundtrip_with_new_flags(
             scorer_argv=fx["scorer_argv"],
             score_polarity="sideways",
         )
+
+
+def test_frozen_judge_digest_hashes_key_value_config_file_arguments(tmp_path: Path) -> None:
+    fx = _build_fixture(tmp_path, score_value=1.0)
+    ws = fx["workspace"]
+    ext = fx["external_state"]
+    points_file = ext / "points.txt"
+    points_file.write_text("1\n", encoding="utf-8")
+
+    cfg_scorer = ext / "score_with_points.py"
+    cfg_scorer.write_text(
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "p_path = next((a.split('=', 1)[1] for a in args if a.startswith('--points=')), args[0])\n"
+        "val = float(Path(p_path).read_text(encoding='utf-8').strip())\n"
+        "print(json.dumps({'score': val, 'passed': True}))\n",
+        encoding="utf-8",
+    )
+
+    kv_argv = [sys.executable, str(cfg_scorer), f"--points={points_file}"]
+    pos_argv = [sys.executable, str(cfg_scorer), str(points_file)]
+
+    # 1. Pack with points=1 under both `--points=<path>` and standalone `<path>`.
+    pack_kv_1 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "kv-1",
+        task_id="kv_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=kv_argv,
+    )
+    pack_pos_1 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "pos-1",
+        task_id="kv_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=pos_argv,
+    )
+
+    # Relocating the exact same files to another directory MUST preserve the key=value digest.
+    ext_reloc = tmp_path.resolve() / "reloc-ext"
+    ws_reloc = tmp_path.resolve() / "reloc-ws"
+    ext_reloc.mkdir()
+    ws_reloc.mkdir()
+    (ws_reloc / "kernel.py").write_text((ws / "kernel.py").read_text(encoding="utf-8"), encoding="utf-8")
+    (ext_reloc / "score_with_points.py").write_text(cfg_scorer.read_text(encoding="utf-8"), encoding="utf-8")
+    (ext_reloc / "points.txt").write_text("1\n", encoding="utf-8")
+    pack_kv_reloc = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "kv-reloc",
+        task_id="kv_judge_test",
+        stage="mid",
+        workspace=ws_reloc,
+        external_state=ext_reloc,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=[sys.executable, str(ext_reloc / "score_with_points.py"), f"--points={ext_reloc / 'points.txt'}"],
+    )
+    assert pack_kv_reloc["frozen_judge_digest"] == pack_kv_1["frozen_judge_digest"]
+
+    # 2. Mutating 1 byte in points.txt (1 -> 2) MUST change frozen_judge_digest under BOTH argument forms.
+    points_file.write_text("2\n", encoding="utf-8")
+    pack_kv_2 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "kv-2",
+        task_id="kv_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=kv_argv,
+    )
+    pack_pos_2 = pack_bench_ckpt(
+        destination=tmp_path.resolve() / "pos-2",
+        task_id="kv_judge_test",
+        stage="mid",
+        workspace=ws,
+        external_state=ext,
+        rollout_path=fx["rollout"],
+        turn_id="turn-2",
+        seq=2,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=pos_argv,
+    )
+    assert pack_kv_1["score"] == pytest.approx(1.0)
+    assert pack_kv_2["score"] == pytest.approx(2.0)
+    assert pack_kv_2["frozen_judge_digest"] != pack_kv_1["frozen_judge_digest"]
+    assert pack_pos_2["frozen_judge_digest"] != pack_pos_1["frozen_judge_digest"]

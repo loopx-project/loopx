@@ -192,20 +192,30 @@ def compute_frozen_judge_digest(
         if idx == 0:
             # Executable token (e.g. @PYTHON or /usr/bin/env) is already captured in scorer_template_argv.
             continue
-        cand = Path(raw_tok)
-        if not cand.is_absolute():
-            ws_cand = ws_root / cand
-            ext_cand = ext_root / cand
-            if ws_cand.is_file() and not ws_cand.is_symlink():
-                cand = ws_cand
-            elif ext_cand.is_file() and not ext_cand.is_symlink():
-                cand = ext_cand
-        if cand.is_file() and not cand.is_symlink():
+        candidate_raws = [raw_tok]
+        if "=" in raw_tok and not raw_tok.startswith(("/", "=")):
+            _, value_part = raw_tok.split("=", 1)
+            if value_part:
+                candidate_raws.append(value_part)
+        resolved_file: Path | None = None
+        for raw_candidate in candidate_raws:
+            cand = Path(raw_candidate)
+            if not cand.is_absolute():
+                ws_cand = ws_root / cand
+                ext_cand = ext_root / cand
+                if ws_cand.is_file() and not ws_cand.is_symlink():
+                    cand = ws_cand
+                elif ext_cand.is_file() and not ext_cand.is_symlink():
+                    cand = ext_cand
+            if cand.is_file() and not cand.is_symlink():
+                resolved_file = cand
+                break
+        if resolved_file is not None:
             file_hashes.append(
                 {
                     "index": idx,
                     "template_token": tpl_tok,
-                    "file_sha256": _sha256_file(cand),
+                    "file_sha256": _sha256_file(resolved_file),
                 }
             )
     return _canonical_sha256(
