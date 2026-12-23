@@ -334,6 +334,83 @@ def test_automatic_replan_corrects_only_the_public_result(steward, tmp_path, mon
         assert guard["effective_action"] == "normal_run"
 
 
+def _read_only_review_prompt(capture):
+    starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
+    assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
+    return starts[-1]["input"][0]["text"]
+
+
+@pytest.mark.parametrize("provider,reject_again", [("file", False), ("sqlite", False), ("sqlite", True)])
+def test_new_inbox_revision_reopens_rejected_periodic_review_once(
+    steward, tmp_path, monkeypatch, provider, reject_again,
+):
+    from tests.capabilities.test_managed_turn_operator_inbox import _deliver
+    from loopx.control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+
+    store, runtime, *_ = steward
+    service, sid, owner, capture = _due_review(steward, tmp_path, monkeypatch, provider)
+    agent = owner["agent_id"]
+    cli(runtime, "todo", "add", "--goal-id", owner["goal_id"], "--role", "agent",
+        "--text", "Check the retained work.", "--action-kind", "validate", "--claimed-by", agent, "--execute")
+    service.configure_continuation(sid, agent_id=agent, continue_goal=True)
+    actor = service._request(sid, agent, "preview")["actor"]
+
+    def current():
+        return continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+    calls = []
+
+    def answer(host, **kwargs):
+        text = _read_only_review_prompt(capture)
+        prompt = text.split("Steward governance replan context (data):\n", 1)[1]
+        context, _ = json.JSONDecoder().raw_decode(prompt)
+        reply = _decision(context)
+        calls.append(context["review"]["context_id"])
+        if len(calls) == 1 or reject_again:
+            vision = json.loads(reply["agent_vision_json"])
+            vision["path_delta"]["outcome"] = "continue"
+            reply["agent_vision_json"] = json.dumps(vision)
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    monkeypatch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+    before = current()
+    failed = finish(runtime, continuation.advance_idle_session(service, actor))
+    original = failed["response"]["native_loopx"]
+    assert original["validation_stage"] == "host_result_contract" and original["quota_slot_spend_count"] == 0
+    assert continuation.advance_idle_session(service, actor) is None
+    incoming = _deliver(runtime, actor)
+    fresh = current()
+    packet = fresh["replan_action_packet"]
+    assert packet["stride_control"] == before["replan_action_packet"]["stride_control"]
+    assert pending_delegation_revision(fresh, agent) == incoming["request_id"] + ":1"
+    proof = _journal_observation(runtime, actor, failed, original, review=True)
+    assert proof and proof["pending_delegation"] is None
+    check = ScheduledTurnCheck(original, review_observation=proof)
+
+    def follow(candidate):
+        return scheduled_turn_followups(fresh, [candidate], actor=actor, obligation=packet["obligation_id"], wait_count=1)
+
+    assert follow(check) == [{"recheck_after_seconds": 0}]
+    assert follow(check._replace(review_observation={**proof, "pending_delegation": incoming["request_id"] + ":1"})) == [{}]
+    uncertain = {**original, "effects": {**original["effects"], "quota_spent": None}}
+    assert follow(check._replace(execution=uncertain)) == [{}]
+    assert next_replan_attempt(service, {**actor, "agent_id": "other"}, fresh,
+                               packet["obligation_id"], now_ms=2**53) == (None, None)
+    retry = continuation.advance_idle_session(service, actor)
+    assert retry["client_turn_id"] == failed["client_turn_id"] + ".review.1"
+    result = finish(runtime, retry)["response"]["native_loopx"]
+    if reject_again:
+        assert result["validation_stage"] == "host_result_contract" and result["quota_slot_spend_count"] == 0
+        assert continuation.advance_idle_session(service, actor) is None
+    else:
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert current()["effective_action"] == "normal_run"
+    assert calls == [packet["stride_control"]["reference_context_id"]] * 2
+    assert store.load_turn(sid, failed["turn_id"])["response"]["native_loopx"] == original
+    assert next_replan_attempt(service, actor, fresh, packet["obligation_id"], now_ms=2**53) == (None, None)
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("auth,contract,first_refusal", [
     (False, False, None), (True, False, None), (False, True, None), ("resume", False, None),
@@ -376,9 +453,7 @@ def test_automatic_review_refreshes_changed_evidence_once(
 
     def answer(host, **kwargs):
         assert kwargs["governance_work"]
-        starts = [c["params"] for c in map(json.loads, capture.read_bytes().splitlines()) if c["method"] == "turn/start"]
-        assert starts[-1]["sandboxPolicy"]["type"] == "readOnly"
-        text = starts[-1]["input"][0]["text"]
+        text = _read_only_review_prompt(capture)
         if not calls:
             # The model must not have to retrieve the complete interaction or
             # replan obligation to discover its required work sources.

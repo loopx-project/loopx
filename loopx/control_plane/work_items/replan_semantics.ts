@@ -132,6 +132,19 @@ export function readDelegationReviewFrontierRevision(kind: unknown, value: unkno
   const revision = Number(value.slice(65));
   return Number.isSafeInteger(revision) ? value : null;
 }
+
+/** A null prior records no outstanding request. Missing evidence is not that observation. */
+export function newDelegationReview(prior: unknown, pending: unknown): boolean {
+  const next = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, pending);
+  if (!next) return false;
+  if (prior === null) return true;
+  const previous = readDelegationReviewFrontierRevision(INCOMING_DELEGATION_REVIEW_KIND, prior);
+  if (!previous) return false;
+  const [id, revision] = next.split(":");
+  const [priorId, priorRevision] = previous.split(":");
+  return id !== priorId || Number(revision) > Number(priorRevision);
+}
+
 export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONTRACT_ID = "autonomous_replan_default_v0";
 export const AUTONOMOUS_REPLAN_DEFAULT_STOP_CONDITION =
   "stop only the affected path when required access, destructive git, production actions, " +

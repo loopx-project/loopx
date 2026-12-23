@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...control_plane.effect_program import ReceiptBoundReplayPhase, SettlementIdentity
+from ...control_plane.quota.error_codes import QuotaRunIndexConflict
 from ...control_plane.quota.settlement import QuotaSettlementReadback
 from ...control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ...control_plane.turn_driver.journal_store import load_turn_journal, turn_journal_path
@@ -335,6 +336,8 @@ def _settlement_facts(
             if scheduler:
                 basis["journal"].update(_fields(journal, "scheduler", "effect_attempts"))
             else:
+                refusal = (journal.get("settlement_result") or {}).get("failure") or {}
+                basis["spend_refusal"] = _fields(refusal, "kind", "step_kind", "effect_ref", "error_code")
                 basis["attempt"] = attempts.get("quota_spend")
                 basis["writeback_confirmed"] = readback.delivery.failure is None
                 basis["pending_spend"] = readback.pending_spend_for(bound)
@@ -362,7 +365,7 @@ def _settlement_facts(
     return basis
 
 
-def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry: Path, root: Path) -> dict[str, Any]:
+def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry: Path, root: Path) -> dict[str, Any] | None:
     from ...cli_commands.turn import handle_turn_command
     from ...cli_runtime import _build_selected_parser
     from .steward_turn import StewardTurnHost
@@ -409,9 +412,16 @@ def _resume(service: Any, turn: dict[str, Any], facts: dict[str, Any], registry:
             }) if lease else None,
         )
     kind = facts["journal"]["host_result_kind"]
-    if (result.get("resume_turn_key") != key or result.get("result_kind") != kind
+    matches = (result.get("resume_turn_key") == key
+               and (result.get("receipt") or {}).get("settlement_effect_id") == facts["identity"]["effect_id"])
+    if (matches and facts.get("retry_spend") is True and result.get("status") == "failed"
+            and result.get("result_kind") == "quota_spend_failed" and result.get("ok") is False
+            and result.get("error_code") in (StaleCanonicalQuotaSourceError.code, QuotaRunIndexConflict.reason_code)):
+        # This check consumed its bounded attempt. The next check must
+        # re-read the journal and acquire fresh admission before any debit.
+        return None
+    if (not matches or result.get("result_kind") != kind
             or result.get("status") != "committed" or result.get("ok") is not True
-            or (result.get("receipt") or {}).get("settlement_effect_id") != facts["identity"]["effect_id"]
             or (kind == "validated_progress"
                 and not committed_steward_result_matches_request(result, selected, runtime_root=root))):
         raise ValueError("the original progress settlement has no confirmed receipt")
@@ -473,7 +483,7 @@ def settle_displaced_progress(
 
 
 def settle_idle_progress(service: Any, actor: dict[str, Any]) -> bool:
-    """Resolve interrupted progress before another automatic operation can replace its evidence."""
+    """True reserves this check for settlement. Only a committed result wakes the next operation."""
     previous = service.store.previous_reply_turn(actor["session_id"])
     if not previous or not _failure(previous):
         return False
@@ -523,10 +533,15 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         if admission.get("resume_progress") is not True:
             return False
         result = _resume(service, turn, {**facts, **admission}, registry, root)
+        if result is None:
+            return True
         key = result["resume_turn_key"]
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
             raise ValueError("the original progress journal is not committed")
+        # Chat may need a replay of the full journal. The wake policy needs
+        # the actual outcome of this invocation, including its replay flag.
+        published = result
         if saved["result_kind"] != "validated_progress":
             from ...cli_commands.turn_settlement_probes import read_original_settlement
 
@@ -543,13 +558,13 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             # committed journal so consumers see the complete receipt chain.
             from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
-            result = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
-            ValidatedTurnReceipt.from_execution(result, original_task=_original_task(turn, failure))
+            published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
+            ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
-        store.append_event(sid, tid, kind="native_loopx.result", payload=result)
+        store.append_event(sid, tid, kind="native_loopx.result", payload=published)
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.
