@@ -121,6 +121,15 @@ def test_partial_dimensions_and_invalid_values_preserve_na_and_filter_legacy_row
                 },
             ),
             _make_run(
+                case_id="partial_fail_case",
+                arm_role="treatment",
+                arm_id="partial_fail",
+                effort={
+                    "active_compute_ms": 30_600_000,
+                    "control_plane_context_overhead_ratio": 0.0767,
+                },
+            ),
+            _make_run(
                 case_id="invalid_case",
                 arm_role="treatment",
                 arm_id="invalid",
@@ -135,5 +144,7 @@ def test_partial_dimensions_and_invalid_values_preserve_na_and_filter_legacy_row
     rendered = render_benchmark_experiment_board_markdown(board)
     section = rendered.split("## Active-Clock & Control-Plane Overhead", 1)[1].split("## Comparisons", 1)[0]
     assert "legacy_case" not in section
-    assert "| partial_case | treatment | partial | 8.50h | n/a | pass | 2.50% | n/a | n/a | pass |" in section
+    # Partial <5% dimensions must never fail open as pass; partial >=5% must still fail closed.
+    assert "| partial_case | treatment | partial | 8.50h | n/a | pass | 2.50% | n/a | n/a | incomplete |" in section
+    assert "| partial_fail_case | treatment | partial_fail | 8.50h | n/a | pass | n/a | 7.67% | n/a | fail |" in section
     assert "| invalid_case | treatment | invalid | n/a | n/a | n/a | n/a | n/a | n/a | n/a |" in section

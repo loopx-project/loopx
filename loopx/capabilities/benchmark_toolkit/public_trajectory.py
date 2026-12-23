@@ -306,6 +306,14 @@ def _active_clock_and_overhead_rows(runs: Sequence[object]) -> list[list[str]]:
         ctx_r = _as_non_neg_number(effort.get("control_plane_context_overhead_ratio"))
         tool_r = _as_non_neg_number(effort.get("control_plane_tool_overhead_ratio"))
         ratios = [r for r in (wall_r, ctx_r, tool_r) if r is not None]
+        if not ratios:
+            cp_gate = "n/a"
+        elif max(ratios) >= _CONTROL_PLANE_OVERHEAD_MAX_RATIO:
+            cp_gate = "fail"
+        elif len(ratios) < 3:
+            cp_gate = "incomplete"
+        else:
+            cp_gate = "pass"
         rows.append(
             [
                 str(row.get("case_id")),
@@ -317,7 +325,7 @@ def _active_clock_and_overhead_rows(runs: Sequence[object]) -> list[list[str]]:
                 "n/a" if wall_r is None else f"{wall_r * 100:.2f}%",
                 "n/a" if ctx_r is None else f"{ctx_r * 100:.2f}%",
                 "n/a" if tool_r is None else f"{tool_r * 100:.2f}%",
-                "n/a" if not ratios else ("pass" if max(ratios) < _CONTROL_PLANE_OVERHEAD_MAX_RATIO else "fail"),
+                cp_gate,
             ]
         )
     return rows
