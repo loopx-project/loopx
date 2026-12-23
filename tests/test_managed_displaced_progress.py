@@ -13,8 +13,9 @@ from test_native_steward_turn_host import cli
 steward = steward_fixture
 
 
-def _add_sibling(runtime, actor):
+def _add_sibling(runtime, actor, *, priority=None):
     return cli(runtime, "todo", "add", "--goal-id", actor["goal_id"], "--role", "agent",
+                *(["--priority", priority] if priority else []),
                 "--text", "Independently check the next signal.", "--claimed-by", actor["agent_id"],
                 "--action-kind", "validate", "--continuation-policy", "same_agent_non_delivery", "--execute")["todo_id"]
 
@@ -633,6 +634,34 @@ def test_bound_repair_uses_a_fresh_window(steward, tmp_path, monkeypatch, provid
     assert result["result_kind"] == "repair_required" and result["quota_slot_spend_count"] == 1
     assert continuation.advance_idle_session(service, actor) is None
     _expect_fresh_task(actor, first, task, runtime, capture, monkeypatch)
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_due_repair_rejoins_selection_when_quota_suggests_a_sibling(steward, tmp_path, monkeypatch, provider):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry
+    from test_managed_progress_recovery import _managed_progress
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, _ = _managed_progress(steward, tmp_path, monkeypatch, provider, kind="repair_required")
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    first = finish(runtime, continuation.advance_idle_session(service, actor))
+    repair = first["response"]["native_loopx"]
+    assert repair["result_kind"] == "repair_required" and repair["quota_slot_spend_count"] == 1
+    sibling = _add_sibling(runtime, actor, priority="P0")
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    assert guard["selected_todo"]["todo_id"] == sibling
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+    calls = _select_task(monkeypatch, sibling)
+    offered = continuation.advance_idle_session(service, actor)
+    result = finish(runtime, offered)["response"]["native_loopx"]
+    assert set(offered["loopx_request"].get("advancement_choices", {})) == {task, sibling}
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert result["receipt"]["lineage"]["todo_id"] == sibling
+    assert result["quota_slot_spend_count"] == 1
+    assert store.load_turn(sid, first["turn_id"])["response"]["native_loopx"] == repair
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])

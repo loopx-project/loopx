@@ -590,7 +590,7 @@ def _next_advancement(
     def observe_stop(receipt: ValidatedTurnReceipt | None) -> None:
         # A journal can close an attempt without providing a progress receipt.
         nonlocal due
-        if receipt is None or receipt.status == "stopped" or receipt.result_kind == "repair_required":
+        if receipt is None or receipt.status == "stopped":
             last = executions[-1]
             if receipt and receipt.status == "stopped" and last is not _completed_native_execution(attempts[-1][1]):
                 return

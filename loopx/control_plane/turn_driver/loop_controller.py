@@ -542,8 +542,7 @@ def resolve_validated_progress_continuation_step(
         except (ValueError, KeyError, TypeError):
             return None
         final = receipts[expected_todo]
-        if (final.status == "stopped" or final.result_kind == LoopXTurnResultKind.REPAIR_REQUIRED
-                or history.get("exhausted") is True):
+        if final.status == "stopped" or history.get("exhausted") is True:
             if on_stop is not None:
                 on_stop(final)
             return None
