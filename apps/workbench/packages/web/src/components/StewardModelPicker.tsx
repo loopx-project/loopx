@@ -20,7 +20,7 @@ import {
 import { getLoopxHostId } from '../loopx/host-url';
 import { useIsNarrow } from '../hooks';
 import { EFFORT_LABELS } from '../permissions';
-import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh } from './icons';
+import { IconCheck, IconChevron, IconChevronRight, IconEffortGauge, IconRefresh, IconSearch } from './icons';
 import { EffortSlider } from './EffortSlider';
 import { Popover } from './Popover';
 
@@ -139,6 +139,7 @@ export function StewardModelPicker({
   const [modelsError, setModelsError] = useState('');
   const [status, setStatus] = useState('');
   const [showModels, setShowModels] = useState(false);
+  const [query, setQuery] = useState('');
   const [preview, setPreview] = useState<string | null>();
   const narrow = useIsNarrow();
   const discovery = useRef<AbortController>();
@@ -258,6 +259,7 @@ export function StewardModelPicker({
     setError('');
     setStatus('');
     setPreview(undefined);
+    setQuery('');
     setShowModels(false);
     return () => {
       if (revisionKind.current === 'open') {
@@ -436,6 +438,10 @@ export function StewardModelPicker({
   const availableExecutors = visibleStewardExecutors(
     [...new Set([...ids, choice.endpoint])].map(value => ({ value, available: ready.has(value) })), choice.endpoint);
   const models = catalogs[choice.endpoint] ?? [];
+  const normalizedQuery = models.length > 10 ? query.trim().toLowerCase() : '';
+  const filteredModels = normalizedQuery
+    ? models.filter(row => `${row.label} ${row.value}`.toLowerCase().includes(normalizedQuery))
+    : models;
   const selectedModel = models.find(row => row.value === choice.model);
   const levels = selectedModel?.efforts ?? [];
   const modelName = selectedModel?.label || choice.model || t('pickers.defaultModel');
@@ -474,6 +480,7 @@ export function StewardModelPicker({
       setStatus('');
       setModelsError('');
       setPreview(undefined);
+      setQuery('');
       refreshDefaults('open');
       void fetchModels(choice.endpoint);
     }}
@@ -482,7 +489,7 @@ export function StewardModelPicker({
     {close => showModels ? <>
       <div className="model-list-head">
         <button type="button" className="icon-btn model-back" data-testid="steward-model-back"
-          aria-label={t('pickers.backToEffort')} onClick={() => setShowModels(false)}>
+          aria-label={t('pickers.backToEffort')} onClick={() => { setQuery(''); setShowModels(false); }}>
           <IconChevron size={16} />
         </button>
         <span className="model-list-title">{t('pickers.chooseModel')}</span>
@@ -496,14 +503,21 @@ export function StewardModelPicker({
       </div>
       {modelsError && <p className="steward-model-error" role="alert">{modelsError}</p>}
       {loadingEndpoint === choice.endpoint && <p className="steward-model-hint">{t('common.loading')}</p>}
+      {models.length > 10 && (
+        <label className="pop-search">
+          <IconSearch size={15} />
+          <input data-testid="steward-model-search" aria-label={t('personal.searchModels')}
+            placeholder={t('personal.searchModels')} value={query} onChange={e => setQuery(e.target.value)} />
+        </label>
+      )}
       <div className="pop-scroll steward-model-list" aria-busy={loadingEndpoint === choice.endpoint}>
-        {models.map(row => {
+        {filteredModels.map(row => {
           const active = row.value === choice.model;
           return <button key={row.value} type="button" role="menuitemradio"
             className={`pop-item compact steward-model-row${active ? ' active' : ''}`}
             data-testid={`steward-model-option-${row.value}`}
             aria-checked={active} disabled={locked}
-            onClick={() => { changeModel(row); setPreview(undefined); setShowModels(false); }}>
+            onClick={() => { changeModel(row); setPreview(undefined); setQuery(''); setShowModels(false); }}>
             <span className="pop-item-text">
               <span className="pop-item-label">{row.label}</span>
               {row.label !== row.value && <span className="pop-item-hint">{row.value}</span>}
@@ -513,6 +527,8 @@ export function StewardModelPicker({
         })}
         {!modelsError && loadingEndpoint !== choice.endpoint && !models.length &&
           <p className="steward-model-hint">{t('pickers.noModels')}</p>}
+        {!modelsError && loadingEndpoint !== choice.endpoint && models.length > 0 && !filteredModels.length &&
+          <p className="steward-model-hint">{t('common.noMatch')}</p>}
       </div>
       {error && <p className="steward-model-error" role="alert">{error}</p>}
     </> : <div className="effort-card steward-effort-card">
