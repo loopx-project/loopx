@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import {
   EXECUTION_PREPARATION_SCHEMA_VERSION, isKnownReadyLeasePreparation,
 } from "../work_items/execution_preparation.ts";
+import {visionDecisionBasis} from "../goals/goal_vision_packet_policy.ts";
 import { leaseEpoch } from "../work_items/task_lease_record.ts";
 import { capturedContextSelection } from "./context_selection.ts";
 import {
@@ -2368,7 +2369,13 @@ export function evaluateTurnEnvelope(value: unknown): JsonObject {
     }
     if (request.task_title === true) payload = referenceCurrentTaskTitle(payload);
     if (request.explore_guidance === true) payload = referenceExploreGuidance(payload);
-    if (request.refresh_result === true) payload = referenceExploreResultDelivery(payload, request.source_number_tokens);
+    if (request.refresh_result === true) {
+      payload = referenceExploreResultDelivery(payload, request.source_number_tokens);
+      const vision = jsonObject(payload.agent_vision);
+      if (vision?.schema_version === "goal_vision_replan_contract_v0") {
+        payload = {...payload, agent_vision: visionDecisionBasis(vision)};
+      }
+    }
     // References and diagnostic caps share one edit transport. Untouched facts
     // stay in the original caller, including numbers JSON.parse cannot retain.
     return contextProjectionChanges(source, payload);

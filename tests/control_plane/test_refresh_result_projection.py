@@ -88,3 +88,29 @@ def test_disabled_path_needs_no_projection_and_display_failure_retains_committed
     source = packet()
     assert compact_refresh_state_cli_payload(source) is source
     assert len(calls) == 1
+
+
+def test_vision_receipt_shares_the_decision_basis_without_reprinting_authoring_limits():
+    source = packet()
+    budget = {"schema_version": "goal_vision_budget_v0", "status": "ok",
+              "field_limits": {"vision_summary": 420}, "field_usage": {"vision_summary": 40},
+              "total_usage": 40, "total_limit": 1800}
+    vision = {"schema_version": "goal_vision_replan_contract_v0", "vision_budget": budget,
+              "path_delta": {"outcome": "continue", "evidence_refs": ["verified:result"]},
+              "stride_decision": {"reference_context_id": "review-a"}, "future": 2**60 + 1}
+    source["agent_vision"] = vision
+    before = deepcopy(source)
+    expected = deepcopy(vision)
+    del expected["vision_budget"]["field_limits"]
+    projected = compact_refresh_state_cli_payload(source)
+    assert projected["agent_vision"] == expected
+    assert intent_payload(projected)["attachment_ref"] == "$.explore_result"
+    assert source == before
+    assert compact_refresh_state_cli_payload(projected) == projected
+    single = {"ok": True, "agent_vision": vision}
+    assert compact_refresh_state_cli_payload(single)["agent_vision"] == expected
+    for change in ({"ok": False}, {"dry_run": True}, {"agent_vision": {**vision, "schema_version": "future"}},
+                   {"agent_vision": {**vision, "vision_budget": {**budget, "status": "rejected"}}},
+                   {"agent_vision": {**vision, "vision_budget": {**budget, "schema_version": "future"}}}):
+        original = {**single, **change}
+        assert compact_refresh_state_cli_payload(original) == original
