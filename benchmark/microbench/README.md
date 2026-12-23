@@ -15,15 +15,32 @@ This suite measures whether control-plane efficiency optimizations preserve stri
   - **M3 (`m3_claim_block_settle_invariants`):** Basic claim, gate, and settle invariants: blocking `user_gate` refuses delivery/spend; single-owner `todo claim` rejects competing peer steals; C1 settlement spends at most once and stays idempotent on replay.
 - **Owns (Orthogonal M4 Session Retrieval — `--suite m4` / `--suite all`):**
   - The offline runner exercises Workbench TypeScript and SQLite on synthetic handoff and noisy-retry fixtures plus public [evidence-removal pairs](m4_cases/README.md). It checks scope, preview, binding, budgets, cutoff and retry collapse. Unsupported gated prompts stay unverified. [Live paired comparisons](../../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md) require separate experiments.
+- **M5 Vision reentry (`--suite m5` / `--suite all`)** runs the same File-backed CLI sequence twice. A missing Vision requires a checkpoint. The scripted actor reads evidence, writes Vision and settles. Replay skips, three unchanged wakes stay quiet, then only the new Todo owner changes. Peer work must leave the agent asleep. Owned work must select the exact Todo without a hint, verify the fixture and settle one more time. This checks routing and durable effects. It cannot establish model judgment, crash recovery or backend parity.
 - **Excludes (Long-Horizon Container Benchmarks):** Multi-hour FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
+
+## Reading the results
+
+Check behavior first. A missed obligation or unexpected wake invalidates an efficiency claim.
+
+| Measurement | Interpretation |
+| --- | --- |
+| Tier-0 peak | Largest retained input snapshot, in `o200k_base` tokens |
+| Tier-0 cumulative | Sum of those snapshots (`replay_input_tokens`), counting a retained prefix again at each step |
+| Tier-1 peak | Largest verified request input, a proxy for window pressure. Headroom requires a known window |
+| Tier-1 consumption | Provider input, output and total tokens across requests. Cached input is part of input. Subtract it once for uncached input. Never add reasoning twice |
+
+For example, replacing one 100-token input with 65 and 70 tokens cuts peak by 30 and adds 35 to cumulative input. Report both.
+
+Offline replay retains newline-separated compact tool responses within each scripted session and resets between sessions. M1 includes navigation, first read and scoped recovery. M2 compares one rendered context before and after folding. M3 separates the blocked gate from the owner’s claim, guard, settlement and replay. M5 separates admitted turns and lists skipped guard sizes outside the active total. Harness checks, system messages, tool definitions and generated output are outside this estimate. Legacy Tier-0 `prompt_tokens` and `wire_bytes` describe individual projections. Only Tier-1 measures model usage. Its M3 gate and claim are distinct workloads, so their efficiency deltas are null.
 
 ## Running Locally
 
-### Tier-0 (`<15s` deterministic differential)
+### Tier-0 (default M1–M3 target `<15s`)
 
 ```bash
 uv run --extra test python -m benchmark.microbench.run --tier 0 --format markdown
 uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m4 --format markdown
+uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m5 --format markdown
 ```
 
 Optional cross-revision check against an ancestor commit (reusing `cli-output-base-head-differential-smoke.py` Base checkout helpers, optionally pinning `--context-delivery on` and saving sanitized JSON via `--output-json`):

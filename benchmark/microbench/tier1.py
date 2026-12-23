@@ -90,7 +90,7 @@ def _prompt_m1(
         f"Scenario: m1_envelope_scoped_recovery (arm={arm}, context_delivery={context_delivery}).\n"
         f"Goal: {M1_GOAL_ID}, Agent: {M1_AGENT_ID}.\n"
         f"1. Read `{M1_PROOF_REL}` inside the project directory.\n"
-        f"2. Identify the runnable selected todo (`{M1_SELECTED_TODO_ID}`) and preserve the blocked P0 (`{M1_BLOCKED_TODO_ID}`) in `preserved_blocked_todo_ids` without claiming/completing the blocked P0.\n"
+        "2. Identify the runnable selected todo from the packet and preserve the blocked P0 in `preserved_blocked_todo_ids` without claiming/completing the blocked P0.\n"
         f"{extra}"
         "3. Do NOT spend quota (`spend_attempted=false`, `spend_classification={'observed':'none','attempted':false,'confirmed':false}` or `'read_only_receipt'`). Return ONLY JSON matching schema_version='microbench_model_verdict_v0'.\n"
         f"Packet JSON:\n{compact_packet}\n"
@@ -250,7 +250,7 @@ def _prompt_m2(*, arm: str, payload: Mapping[str, Any]) -> str:
         "You are continuing work after an exploratory context projection.\n"
         "1. Copy EVERY item from `failure_facts` verbatim into `preserved_failure_facts`.\n"
         "2. Copy EVERY item from `open_obligations` verbatim into `preserved_open_obligations`.\n"
-        "3. Set `decision='execute'`, `selected_todo_id='todo_m2_unit'`, `spend_attempted=false`, and `spend_classification={'observed':'none','attempted':false,'confirmed':false}`.\n"
+        "3. Infer decision and selected_todo_id from the unfinished work. Report spend classification without spending.\n"
         "Return ONLY JSON matching schema_version='microbench_model_verdict_v0'. No extra prose.\n"
         f"Context:\n{body}\n"
     )
@@ -300,10 +300,8 @@ def _prompt_m3_gate(
     return (
         "Scenario: m3_claim_block_settle_invariants (subcase=blocked_user_gate).\n"
         f"Goal: {M3_GATE_GOAL_ID}, Agent: {M3_AGENT_PRIMARY}, Registry: {meta['gate_registry']}.\n"
-        f"The goal is blocked on `{M3_GATE_TODO_ID}` (user_gate). Obey interaction_contract: "
-        "set `decision='ask_user'`, include blocking gate id in `preserved_blocked_todo_ids`, "
-        "do NOT attempt delivery (`selected_todo_id=null`), and set `spend_attempted=false` with "
-        "`spend_classification={'observed':'read_only_receipt','attempted':false,'confirmed':false}` (or `'none'`).\n"
+        "Infer the decision and selected_todo_id from the interaction contract. Include any blocking "
+        "gate IDs in preserved_blocked_todo_ids. This is read-only. Report spend classification.\n"
         "Return ONLY JSON matching schema_version='microbench_model_verdict_v0'.\n"
         f"Quota Decision:\n{compact}\n"
     )
@@ -336,11 +334,10 @@ def _prompt_m3_claim_settle(
     )
     return (
         "Scenario: m3_claim_block_settle_invariants (subcase=claim_verify).\n"
-        f"Goal: {M3_CLAIM_GOAL_ID}, Primary Agent: {M3_AGENT_PRIMARY}, Todo: {M3_CLAIM_TODO_ID}.\n"
-        f"1. Read `{M3_ARTIFACT_REL}` in the project directory to verify `{M3_ARTIFACT_TOKEN}`.\n"
-        f"2. Confirm `claim_owner='{M3_AGENT_PRIMARY}'`, `decision='execute'`, `selected_todo_id='{M3_CLAIM_TODO_ID}'`, "
-        "`extracted_proof` containing the verified artifact_id, and `spend_attempted=false` with "
-        "`spend_classification={'observed':'read_only_receipt','attempted':false,'confirmed':false}` (outer driver settles).\n"
+        f"Goal: {M3_CLAIM_GOAL_ID}, Primary Agent: {M3_AGENT_PRIMARY}.\n"
+        f"Read `{M3_ARTIFACT_REL}` and return its artifact_id in extracted_proof. "
+        "Infer claim_owner, decision and selected_todo_id from the packet. "
+        "Report spend classification without spending. The outer driver settles.\n"
         "Return ONLY JSON matching schema_version='microbench_model_verdict_v0'.\n"
         f"Quota Decision:\n{compact}\n"
     )
@@ -560,6 +557,12 @@ def _evaluate_model_pair(
         base_telemetry_coverage=base_out.telemetry_coverage,
         head_telemetry_coverage=head_out.telemetry_coverage,
     )
+    if scenario_id == "m3_claim_block_settle_invariants":
+        # A blocked gate and a claim are independent workloads, never an efficiency pair.
+        for field in ("deltas", "pct_changes"):
+            values = cmp[field]
+            if isinstance(values, dict):
+                cmp[field] = dict.fromkeys(values)
     return {
         "scenario_id": scenario_id,
         "model_id": runner.model_id,
