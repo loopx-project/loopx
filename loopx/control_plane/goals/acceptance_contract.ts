@@ -2,7 +2,7 @@ import {NON_WORK_FIELDS, goalAcceptanceTodoDigest} from "./acceptance_work_basis
 export {goalAcceptanceTodoDigest} from "./acceptance_work_basis.ts";
 import {goalOutcomeCheckBasis, projectGoalOutcomes} from "./outcome_requirements.ts";
 import {projectGoalObjective, currentGoalObjective} from "./goal_objective.ts";
-import {projectGoalAcceptanceTree} from "./acceptance_tree.ts";
+import {GOAL_ACCEPTANCE_TREE_SCHEMA, projectGoalAcceptanceTree} from "./acceptance_tree.ts";
 /** Owner-configured acceptance basis.
  *  The Todo manifest is unchanged. */
 import type {JsonObject} from "../effect_program.ts";
@@ -85,6 +85,15 @@ export function clearedGoalAcceptance(revision: number, goalRef: WireExactGoalRe
 export function configuredGoalChecks(value: JsonObject | null | undefined): JsonObject | null {
   return value && value.enabled !== false && Array.isArray(value.criteria) ? value : null;
 }
+
+/** A public tree informs work even in the absence of executable checks.
+ * Only configuredGoalChecks may activate the Todo guards. */
+export function hasGoalAcceptanceBasis(value: JsonObject | null | undefined): boolean {
+  const tree = value?.acceptance_tree as JsonObject | undefined;
+  return !!(configuredGoalChecks(value) || value?.outcome_requirements || value?.goal_objective ||
+    tree?.schema_version === GOAL_ACCEPTANCE_TREE_SCHEMA);
+}
+
 export type AcceptanceBindingState = "ready" | "unbound" | "stale";
 export interface AcceptanceTask extends JsonObject {
   todo_id: string;

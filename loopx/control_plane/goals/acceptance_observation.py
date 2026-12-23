@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .acceptance_readback import configured_checks
+from .acceptance_readback import attached_acceptance_contract
 
 from ..todos.user_gate import open_user_gate_todo_items
 from ..todos.contract import normalize_todo_decision_scope
@@ -62,18 +62,6 @@ def _text(value: Any) -> str | None:
     except ValueError:
         return None
     return public_safe_compact_text(value, limit=420)
-
-
-def _resolve_attached_contract(item: dict[str, Any], asset: dict[str, Any]) -> dict[str, Any] | None:
-    keys = {"outcome_requirements", "goal_objective", "acceptance_tree"}
-    for candidate in (
-        item.get("goal_acceptance_contract"), asset.get("goal_acceptance_contract"),
-        _dict(item.get("agent_todos")).get("goal_acceptance_contract"),
-        _dict(asset.get("agent_todos")).get("goal_acceptance_contract"),
-    ):
-        if isinstance(candidate, dict) and (configured_checks(candidate) is not None or any(candidate.get(k) for k in keys)):
-            return candidate
-    return None
 
 
 _INFEASIBLE_BUDGET_STATUSES = frozenset(
@@ -402,7 +390,7 @@ def build_goal_acceptance_observation(
             (bool(item.get("stale_latest_run_warning")), "current_run"),
         ) if cond
     ]
-    acceptance_contract = _resolve_attached_contract(item, asset)
+    acceptance_contract = attached_acceptance_contract(item, asset)
     _append_tree_guidance_observations(acceptance_contract, gaps, guards)
     return {
         "schema_version": GOAL_ACCEPTANCE_OBSERVATION_SCHEMA_VERSION,

@@ -14,7 +14,7 @@ from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
-from ..goals.acceptance_readback import configured_checks
+from ..goals.acceptance_readback import has_acceptance_readback
 
 if TYPE_CHECKING:
     from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
@@ -270,7 +270,7 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
                 metadata, _ = split_state_frontmatter(state)
                 objective = active_state_section_text(state, "Objective") or metadata.get("objective")
                 facts["active_state_objective"] = goal_text(objective)
-    if acceptance and (configured_checks(acceptance) is not None or acceptance.get("outcome_requirements") or acceptance.get("goal_objective")):
+    if acceptance and has_acceptance_readback(acceptance):
         # This is the acceptance owner's public projection, including its scope.
         # It must never be mistaken for the whole Goal's original objective.
         # Default outcome review exists without executable checks. Carry its
