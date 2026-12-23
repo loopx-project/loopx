@@ -261,6 +261,33 @@ def test_missing_cost_telemetry_reports_unknown_instead_of_depressing_mean() -> 
     assert "1.000" in md_default
 
 
+def test_evaluate_matrix_rejects_mismatched_record_budget_limit() -> None:
+    def make_rec(seed: int, cost: float, limit: float) -> AttemptRecord:
+        return AttemptRecord(
+            task_id="t1",
+            seed=seed,
+            policy=ControlPolicy.GOVERNED,
+            substrate=WorkspaceSubstrate.LAYERFS,
+            accepted_repair=True,
+            status="accepted",
+            branch_count=2,
+            budget_limit_usd=limit,
+            costs=SpendCostBreakdown(billed_model_cost_usd=cost, cost_complete=True),
+        )
+
+    # Matching fixed budget -> consistent cell count, warning, and Markdown header
+    matching = [make_rec(0, 1.5, 2.0), make_rec(1, 2.5, 2.0)]
+    report = evaluate_matrix(matching, study_label="matched-budget", budget_limit_usd=2.0, bootstrap_samples=100)
+    assert report.cells["governed:layerfs"]["over_budget_count"] == 1
+    assert any("1 attempt(s) exceeded declared aggregate budget 2.0000 USD" in w for w in report.warnings)
+    assert "Budget limit: `$2.00`" in render_markdown_report(report)
+
+    # Mismatched record budget_limit_usd -> rejected deterministically before aggregation
+    mismatched = [make_rec(0, 1.5, 2.0), make_rec(1, 2.5, 5.0)]
+    with pytest.raises(ValueError, match="mismatched budget_limit_usd"):
+        evaluate_matrix(mismatched, study_label="mismatched-budget", budget_limit_usd=2.0, bootstrap_samples=100)
+
+
 def test_break_even_branches_calculation() -> None:
     assert estimate_break_even_branches(
         worktree_cold_setup_s=3.0,
