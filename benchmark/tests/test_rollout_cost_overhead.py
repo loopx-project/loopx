@@ -14,6 +14,7 @@ from benchmark.runtime.rollout_cost_overhead import (
     analyze_rollout_lines,
     is_control_plane_tool_call,
     render_rollout_cost_markdown,
+    to_experiment_board_effort,
 )
 from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
 
@@ -420,3 +421,78 @@ def test_malformed_jsonl_fails_closed_when_requested(tmp_path: Path) -> None:
         env=env,
     )
     assert proc.returncode == 2
+
+
+def test_partial_3d_overhead_fails_closed_and_still_fails_on_exceeded() -> None:
+    # Build tool calls without timestamps so wall overhead cannot be measured (None),
+    # while tool and context dimensions ARE measured.
+    base_records: list[dict[str, object]] = []
+    for idx in range(25):
+        base_records.append(
+            {
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call", "call_id": f"s_{idx}", "name": "exec", "input": "python3 solve.py"},
+            }
+        )
+        base_records.append(
+            {
+                "type": "response_item",
+                "payload": {"type": "custom_tool_call_output", "call_id": f"s_{idx}", "output": "x" * 200},
+            }
+        )
+    # 1 tiny CP call (tool=1/26=3.8%, context < 5%, wall=None) -> MUST NOT certify under_limit=True!
+    partial_under = list(base_records) + [
+        {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "call_id": "cp_small", "name": "exec", "input": "loopx status"},
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call_output", "call_id": "cp_small", "output": "ok"},
+        },
+    ]
+    rep_partial = analyze_rollout_lines(_jsonl(partial_under))
+    ovh_p = rep_partial["control_plane_overhead"]
+    assert ovh_p["control_plane_wall_overhead_ratio"] is None
+    assert ovh_p["missing_dimensions"] == ["wall"]
+    assert ovh_p["exceeded_dimensions"] == []
+    assert ovh_p["under_limit"] is None
+    assert "INCOMPLETE (missing: wall)" in render_rollout_cost_markdown(rep_partial)
+
+    # Even with wall=None, a >=5% context violation MUST fail closed as under_limit=False!
+    partial_over = list(base_records) + [
+        {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call", "call_id": "cp_big", "name": "exec", "input": "loopx quota context-read"},
+        },
+        {
+            "type": "response_item",
+            "payload": {"type": "custom_tool_call_output", "call_id": "cp_big", "output": "c" * 2000},
+        },
+    ]
+    rep_over = analyze_rollout_lines(_jsonl(partial_over))
+    ovh_o = rep_over["control_plane_overhead"]
+    assert ovh_o["missing_dimensions"] == ["wall"]
+    assert ovh_o["exceeded_dimensions"] == ["context"]
+    assert ovh_o["under_limit"] is False
+
+
+def test_to_experiment_board_effort_preserves_invariants_and_omits_unknown_billing() -> None:
+    report = analyze_rollout_lines(_jsonl(_synthetic_rollout_records(heavy_control_plane=False)))
+    effort = to_experiment_board_effort(report)
+    assert effort["duration_ms"] >= effort["active_compute_ms"] + effort["excluded_non_active_ms"]
+    assert effort["active_compute_ms"] == 511_000
+    assert effort["excluded_non_active_ms"] == 720_000
+    assert effort["token_count"] == 102_000
+    assert "estimated_cost_usd" not in effort
+    assert effort["control_plane_wall_overhead_ratio"] < 0.05
+    assert effort["control_plane_context_overhead_ratio"] < 0.05
+    assert effort["control_plane_tool_overhead_ratio"] < 0.05
+
+    # Missing dimensions must stay omitted rather than coerced to 0.0.
+    empty_report = analyze_rollout_lines(_jsonl([{"type": "session_meta", "timestamp": "2026-12-22T00:00:00Z", "payload": {}}]))
+    empty_effort = to_experiment_board_effort(empty_report)
+    assert "control_plane_wall_overhead_ratio" not in empty_effort
+    assert "control_plane_context_overhead_ratio" not in empty_effort
+    assert "control_plane_tool_overhead_ratio" not in empty_effort
+    assert "token_count" not in empty_effort

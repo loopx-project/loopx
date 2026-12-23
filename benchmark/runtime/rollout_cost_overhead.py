@@ -593,13 +593,18 @@ def analyze_rollout_lines(
     if cp_wall_ratio is not None:
         measured_dims["wall"] = cp_wall_ratio
 
+    missing_dimensions = [
+        name for name in ("tool", "context", "wall") if name not in measured_dims
+    ]
     exceeded_dimensions = [
         name for name, ratio in measured_dims.items() if ratio >= max_control_plane_overhead_ratio
     ]
-    if not measured_dims:
-        overhead_under_limit: bool | None = None
+    if exceeded_dimensions:
+        overhead_under_limit: bool | None = False
+    elif missing_dimensions:
+        overhead_under_limit = None
     else:
-        overhead_under_limit = len(exceeded_dimensions) == 0
+        overhead_under_limit = True
 
     avg_ttft_ms = (
         round(sum(ttft_ms_values) / len(ttft_ms_values), 1) if ttft_ms_values else None
@@ -681,6 +686,7 @@ def analyze_rollout_lines(
             "control_plane_wall_overhead_ratio": cp_wall_ratio,
             "under_limit": overhead_under_limit,
             "exceeded_dimensions": exceeded_dimensions,
+            "missing_dimensions": missing_dimensions,
             "top_tool_names": dict(tool_name_counts.most_common(10)),
             "control_plane_tool_names": dict(control_plane_tool_name_counts.most_common(10)),
         },
@@ -710,6 +716,38 @@ def analyze_rollout_file(
         )
 
 
+def to_experiment_board_effort(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Export an experiment_board-compatible effort payload without fabricating unknown billing."""
+    clk = _as_map(report.get("active_clock"))
+    ovh = _as_map(report.get("control_plane_overhead"))
+    tok = _as_map(report.get("token_and_cache"))
+
+    active_ms = _as_non_neg_int(clk.get("active_compute_ms")) or 0
+    excluded_ms = _as_non_neg_int(clk.get("excluded_non_active_ms")) or 0
+    raw_wall_sec = _as_non_neg_float(clk.get("raw_wall_span_seconds")) or 0.0
+    raw_wall_ms = int(round(raw_wall_sec * 1000.0))
+    # Guarantee active_compute_ms + excluded_non_active_ms <= duration_ms against +/-1ms rounding drift.
+    duration_ms = max(raw_wall_ms, active_ms + excluded_ms)
+
+    effort: dict[str, Any] = {
+        "duration_ms": duration_ms,
+        "active_compute_ms": active_ms,
+        "excluded_non_active_ms": excluded_ms,
+    }
+    total_tokens = _as_non_neg_int(tok.get("total_tokens"))
+    if total_tokens is not None and total_tokens > 0:
+        effort["token_count"] = total_tokens
+    for field in (
+        "control_plane_wall_overhead_ratio",
+        "control_plane_context_overhead_ratio",
+        "control_plane_tool_overhead_ratio",
+    ):
+        ratio = _as_non_neg_float(ovh.get(field))
+        if ratio is not None:
+            effort[field] = ratio
+    return effort
+
+
 def _fmt_pct(ratio: float | None) -> str:
     if ratio is None:
         return "unmeasured"
@@ -726,11 +764,15 @@ def render_rollout_cost_markdown(report: Mapping[str, Any]) -> str:
 
     models = ", ".join(str(m) for m in (meta.get("models") or [])) or "unknown"
     under_limit = ovh.get("under_limit")
-    verdict = (
-        "PASS (<5%)"
-        if under_limit is True
-        else ("FAIL (>=5%)" if under_limit is False else "UNMEASURED")
-    )
+    missing_dims = [str(d) for d in (ovh.get("missing_dimensions") or [])]
+    if under_limit is True:
+        verdict = "PASS (<5%)"
+    elif under_limit is False:
+        verdict = "FAIL (>=5%)"
+    elif missing_dims and len(missing_dims) < 3:
+        verdict = f"INCOMPLETE (missing: {', '.join(missing_dims)})"
+    else:
+        verdict = "UNMEASURED"
 
     lines = [
         f"# Rollout Cost & 3D Control-Plane Overhead: `{report.get('rollout_label', 'rollout.jsonl')}`",
