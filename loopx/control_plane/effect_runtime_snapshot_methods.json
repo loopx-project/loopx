@@ -15,6 +15,7 @@
   "coordination.local_authority.todo_snapshot",
   "coordination.local_authority.todo_read",
   "todo.context.page",
+  "todo.markdown.render",
   "work_item.context.project",
   "work_item.yardstick.presentation",
   "work_item.lifecycle.evaluate",
