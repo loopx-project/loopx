@@ -125,17 +125,17 @@ function progressHistory(params: JsonObject): JsonObject {
     const key = text(receipt.turn_key), effect = text(receipt.settlement_effect_id);
     requireThat(!turns.has(key), "progress history cannot reuse a Turn");
     turns.add(key);
-    if (receipt.result_kind === "repair_required" || receipt.result_kind === "wait"
-        || receipt.result_kind === "user_action_required") {
-      // A verified boundary can precede another admission for the same
-      // task. Neither a wait nor a repair supplies progress credit.
+    const repair = receipt.result_kind === "repair_required";
+    if (repair || receipt.result_kind === "wait" || receipt.result_kind === "user_action_required") {
+      // A committed repair needs a fresh task window. Stops retain their own receipt.
       const final = index === runs.length - 1;
       const proof = object(final ? params.stop_observation : object(params.closed_windows)[key]);
-      requireThat(receipt.result_kind === "repair_required"
+      requireThat(repair
         ? ids.length === 1 && closedBoundWindow(run, bounds.lineage, proof)
         : originalScheduledExecution(run, bounds.lineage) && unspentStop(run, proof)
           && (final || (ids.length === 1 && closedTaskWindow(run, proof))),
       "only a verified stop may close a task window");
+      if (final && repair) return {requires_window: true};
     } else {
       requireThat((receipt.result_kind === "validated_progress" || receipt.result_kind === "replan_required")
         && receipt.status === "committed" && run.status === "committed"

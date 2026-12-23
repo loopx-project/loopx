@@ -630,6 +630,9 @@ test("scheduled_followup backs off zero-write quota_exhausted replans and exclud
     budget: {lineage: identity, max_turns: "2", completed_turns: "1"},
   });
   assert.equal(controllerRequest({operation: "receipt", execution: blocked}).ok, false);
+  assert.equal(history(bound).ok, false);
+  assert.deepEqual(history(bound, window).value, {requires_window: true});
+  assert.deepEqual(history(direct, observed).value, {latest: [controllerRequest({operation: "receipt", execution: direct}).value], exhausted: false});
   assert.equal(history(blocked).ok, false);
   assert.deepEqual(history(blocked, blockedWindow).value, {requires_window: true});
   const after = (next: JsonObject, evidence?: JsonObject) => controllerRequest({
