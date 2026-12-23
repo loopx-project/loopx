@@ -1515,6 +1515,14 @@ export function createHttpServer(deps: HttpDeps): Server {
       }));
     }
 
+    const approvalDetail = /^\/api\/steward\/plans\/([^/]+)$/.exec(path);
+    if (method === 'GET' && approvalDetail) {
+      if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
+      return sendJson(res, 200, deps.stewardLedger.inbox.readApprovalPlan(decodeURIComponent(approvalDetail[1]!), {
+        goalId: url.searchParams.get('goalId'), parentThreadId: url.searchParams.get('parentThreadId'),
+      }));
+    }
+
     const stewardPlanMatch = /^\/api\/steward\/plans\/([^/]+)\/(approve|reject)$/.exec(path);
     if (method === 'POST' && stewardPlanMatch) {
       if (!deps.stewardLedger) throw new HttpError(404, 'steward dispatch unavailable');
@@ -1603,6 +1611,7 @@ export function createHttpServer(deps: HttpDeps): Server {
         res,
         200,
         await deps.stewardLedger.inbox.surface({
+          ...(url.searchParams.get('planDetails') === 'summary' ? { planDetails: 'summary' } : {}),
           ...(core !== undefined ? { coreUrl: core } : {}),
           ...(goalId ? { goalId } : {}),
           ...(parentThreadId ? { parentThreadId } : {}),

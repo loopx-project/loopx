@@ -7,7 +7,7 @@ import type { LoopxService } from './adapters/loopx/service.js';
 import { HttpError } from './errors.js';
 import type { Store } from './store.js';
 import type { StewardEscalationService } from './steward-escalation.js';
-import type { StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
+import type { ApprovalHead, StewardDispatchService, StewardOwnerStep, StewardTaskRecord } from './steward-dispatch.js';
 import type { StewardReviewFinding, StewardSupervisionGrant, StewardSupervisionService } from './steward-supervision.js';
 import type { ThreadManager } from './threads.js';
 
@@ -283,6 +283,11 @@ export type StewardInlineCard = Partial<ReturnType<typeof gateReason>> & (
       id: string;
       kind: 'plan_approval';
       planId: string;
+      /** Explicitly requested index entry; actions require the current complete plan. */
+      detailsDeferred?: string;
+      detailVersion?: string;
+      taskCount?: number;
+      detailScope?: { goalId?: string | null; parentThreadId?: string | null };
       title: string;
       ownerSteps: StewardOwnerStep[];
       tasks: Array<{
@@ -528,7 +533,44 @@ export interface StewardInboxDeps {
   coreUrl?: URL | null;
 }
 
+type ApprovalCard = Extract<StewardInlineCard, { kind: 'plan_approval' }>;
+
+function approvalVersion(tasks: ApprovalHead[]): string {
+  return tasks.map(task => `${task.id}:${task.updatedAt}`).join(',');
+}
+
+function planCard(planId: string, tasks: ApprovalHead[], details: StewardTaskRecord[],
+  scope?: { goalId?: string | null; parentThreadId?: string | null }): ApprovalCard {
+  const steps = [...new Set(tasks.map((t) => t.ownerStep).filter((s): s is StewardOwnerStep => s !== null))];
+  return {
+    id: `plan:${planId}`,
+    kind: 'plan_approval',
+    planId,
+    title: tasks.length === 1 ? tasks[0]!.title : `${tasks[0]!.title} 等 ${tasks.length} 项任务`,
+    ownerSteps: steps,
+    ...gateReason(steps.length ? `owner_step_${steps[0]}` : 'plan_confirmation'),
+    tasks: details.map((t) => ({
+      taskId: t.id,
+      title: t.title,
+      objective: t.objective,
+      doneWhen: t.doneWhen,
+      cwd: t.sourceCwd,
+      agent: t.agent,
+      model: t.model,
+      permissionMode: t.permissionMode,
+      readonly: t.readonly,
+      ownerStep: t.ownerStep,
+    })),
+    createdAt: tasks[0]!.createdAt,
+    ...(details.length ? {} : {
+      detailsDeferred: approvalVersion(tasks), taskCount: tasks.length,
+      ...(scope?.goalId || scope?.parentThreadId ? { detailScope: scope } : {}),
+    }),
+  };
+}
+
 export interface StewardSurfaceOptions {
+  planDetails?: 'summary';
   nowMs?: number;
   coreUrl?: URL | null;
   timeoutMs?: number;
@@ -1003,6 +1045,16 @@ export class StewardInboxService {
     }
   }
 
+  /** Recheck ownership when opening the selected card, including a legacy task without a plan ID. */
+  readApprovalPlan(id: string, scope: { goalId?: string | null; parentThreadId?: string | null } = {}): ApprovalCard {
+    const heads = this.deps.dispatch.approvalHeads(scope, id);
+    const details = this.deps.dispatch.approvalDetails(heads.map(head => head.id));
+    if (!heads.length || details.size !== heads.length) throw new HttpError(404, 'pending_plan_not_found');
+    const { goalId, parentThreadId } = this.deps.dispatch.resolveMainScope(scope);
+    return { ...planCard(id, heads, heads.map(head => details.get(head.id)!)), detailVersion: approvalVersion(heads),
+      ...(goalId || parentThreadId ? { detailScope: { goalId, parentThreadId } } : {}) };
+  }
+
   /**
    * Server-computed single-pane projection for StewardConversation:
    * separates true owner-actionable cards (`needsYou`, including fail-open Core TypedActions)
@@ -1049,9 +1101,8 @@ export class StewardInboxService {
         : coreResult.health;
     inlineCards.push(...coreCards);
 
-    const allTasks = scoped
-      ? this.deps.dispatch.listTasks({ goalId: scopedGoalId, parentThreadId: scopedParentThreadId, limit: 200 })
-      : this.deps.dispatch.listTasks({ limit: 200 });
+    const allTasks = this.deps.dispatch.recentProjectionTasks(scope);
+    const approvalHeads = this.deps.dispatch.approvalHeads(scope);
     const visibleThreads = this.deps.manager.listThreads({ archived: false });
     // Only the Goal overview includes sibling conversations. Resolve ownership before limiting rows.
     const { taskIds: scopedTaskIds, threadIds: scopedThreadIds } = scoped
@@ -1076,44 +1127,43 @@ export class StewardInboxService {
         listedTaskIds.add(linked.id);
       }
     }
-    const pendingPlans = new Map<string, StewardTaskRecord[]>();
+    const pendingPlans = new Map<string, ApprovalHead[]>();
+    const addPending = (task: ApprovalHead) => {
+      const key = task.planId ?? task.id;
+      const list = pendingPlans.get(key) ?? [];
+      list.push(task);
+      pendingPlans.set(key, list);
+    };
+    const details = opts.planDetails === 'summary'
+      ? new Map<string, StewardTaskRecord>()
+      : this.deps.dispatch.approvalDetails(approvalHeads.map(head => head.id));
     const taskByThread = new Map<string, StewardTaskRecord>();
     for (const task of allTasks) {
       if (task.threadId && !taskByThread.has(task.threadId)) {
         taskByThread.set(task.threadId, task);
       }
       if (task.status === 'awaiting_approval' && !task.supervisionFenced && task.promotedGoalId === null) {
-        const key = task.planId ?? task.id;
-        const list = pendingPlans.get(key) ?? [];
-        list.push(task);
-        pendingPlans.set(key, list);
+        // Linked continuations keep their existing recent-window semantics and full card.
+        approvalHeads.push(task);
+        details.set(task.id, task);
       }
     }
 
+    // Merge the two already ordered sources before grouping, including same-timestamp handoffs.
+    approvalHeads.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || (b.receiptOrder ?? 0) - (a.receiptOrder ?? 0));
+    for (const head of approvalHeads) addPending(head);
+
     // 1. Pending owner_step plans (red-line confirmation cards)
     for (const [planId, tasks] of pendingPlans) {
-      const steps = [...new Set(tasks.map((t) => t.ownerStep).filter((s): s is StewardOwnerStep => s !== null))];
-      inlineCards.push({
-        id: `plan:${planId}`,
-        kind: 'plan_approval',
-        planId,
-        title: tasks.length === 1 ? tasks[0]!.title : `${tasks[0]!.title} 等 ${tasks.length} 项任务`,
-        ownerSteps: steps,
-        ...gateReason(steps.length ? `owner_step_${steps[0]}` : 'plan_confirmation'),
-        tasks: tasks.map((t) => ({
-          taskId: t.id,
-          title: t.title,
-          objective: t.objective,
-          doneWhen: t.doneWhen,
-          cwd: t.sourceCwd,
-          agent: t.agent,
-          model: t.model,
-          permissionMode: t.permissionMode,
-          readonly: t.readonly,
-          ownerStep: t.ownerStep,
-        })),
-        createdAt: tasks[0]!.createdAt,
-      });
+      // A plan is the unit of owner consent; never render a partial task list.
+      const needsDetails = opts.planDetails !== 'summary' || tasks.some(task => details.has(task.id));
+      let rows = tasks.flatMap(task => details.get(task.id) ?? []);
+      if (needsDetails && rows.length !== tasks.length) {
+        const missing = this.deps.dispatch.approvalDetails(tasks.filter(t => !details.has(t.id)).map(t => t.id));
+        rows = tasks.flatMap(task => details.get(task.id) ?? missing.get(task.id) ?? []);
+        if (rows.length !== tasks.length) throw new HttpError(409, 'pending_plan_changed');
+      }
+      inlineCards.push(planCard(planId, tasks, rows, { goalId: scopedGoalId, parentThreadId: scopedParentThreadId }));
     }
 
     // 2. Live thread permission approvals across Workbench threads (scoped when goalId/parentThreadId is set).

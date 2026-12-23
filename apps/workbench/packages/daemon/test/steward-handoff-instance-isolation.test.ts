@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { AddressInfo } from 'node:net';
+import { createHttpServer } from '../src/http.js';
 import { test } from 'node:test';
 import { AttachmentStore } from '../src/attachments.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
@@ -17,6 +19,7 @@ import type {
 } from '../src/adapters/types.js';
 import { LocalSessions } from '../src/local-sessions.js';
 import { StewardLedgerService } from '../src/steward-ledger.js';
+import type { StewardReturnRoute } from '../src/steward-dispatch.js';
 import { Store } from '../src/store.js';
 import { ThreadManager } from '../src/threads.js';
 import { Workdirs } from '../src/workdirs.js';
@@ -1145,3 +1148,257 @@ test('a new continuation key cannot move a child between instances of the same G
     await h.close();
   }
 });
+
+function pendingPlan(h: Awaited<ReturnType<typeof createHandoffIsolationHarness>>, count = 1, returnRoute?: StewardReturnRoute) {
+  return h.ledger.dispatch.taskPlan({ requireApproval: true, returnRoute, tasks: Array.from({ length: count }, (_, i) => ({
+    title: `Review item ${i}`, objective: 'Check the draft', readonly: true, cwd: h.ws,
+  })) });
+}
+
+test('threadless approvals stay whole on the surface and ledger across the recent history boundary', async (t) => {
+  const h = await createHandoffIsolationHarness(); t.after(() => h.close());
+  const old = await pendingPlan(h, 2);
+  const ids = new Set(old.tasks.map(task => task.id));
+  const check = async () => {
+    const surface = await h.ledger.inbox.surface({ coreUrl: null });
+    const ledger = h.ledger.ledgerRead();
+    const cards = surface.inlineCards.filter(card => card.kind === 'plan_approval');
+    assert.equal(surface.counts.needsYou, 1);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0]!.planId, old.planId);
+    assert.deepEqual(cards[0]!.tasks.map(task => task.taskId), old.tasks.map(task => task.id).reverse());
+    assert.equal(ledger.counts.needs_user, 2);
+    assert.deepEqual(new Set(ledger.items.map(row => row.taskId)), ids);
+  };
+  await check();
+  for (let n = 0; n < 199; n += 8) {
+    const later = await pendingPlan(h, Math.min(8, 199 - n));
+    h.ledger.dispatch.rejectPlan(later.planId);
+  }
+  await check(); // Only one of the two siblings remains inside the history window.
+  h.ledger.dispatch.rejectPlan((await pendingPlan(h)).planId);
+  await check(); // Both are now outside; history remains limited, the plan does not.
+  assert.ok(h.ledger.dispatch.listTasks({ limit: 200 }).every(task => task.status === 'cancelled'));
+  const fresh = await pendingPlan(h);
+  const before = h.ledger.ledgerRead();
+  assert.equal((await h.ledger.inbox.surface({ coreUrl: null })).counts.needsYou, 2);
+  assert.equal(before.counts.needs_user, 3);
+  assert.equal(h.ledger.dispatch.rejectPlan(old.planId).cancelledCount, 2);
+  const after = h.ledger.ledgerRead();
+  assert.notEqual(after.revision, before.revision);
+  assert.equal(after.counts.needs_user, 1);
+  assert.equal(after.items[0]!.taskId, fresh.tasks[0]!.id);
+  assert.equal((await h.ledger.inbox.surface({ coreUrl: null })).counts.needsYou, 1);
+  assert.equal(h.workerAdapter.prompts.length, 0);
+});
+
+test('more than 200 live threadless approvals retain scope, counts and ledger pagination', async (t) => {
+  const h = await createHandoffIsolationHarness(); t.after(() => h.close());
+  const parent = await h.bindMainThread('goal-one', 'Main');
+  const sibling = await h.bindMainThread('goal-one', 'Sibling');
+  const route = { channel: 'main_conversation', goalId: 'goal-one', parentThreadId: parent.id };
+  // These legacy transitions must not regain an owner approval card when aging out.
+  const retired = await pendingPlan(h, 1, route);
+  h.loopx.bindings.set(parent.id, { ...h.loopx.binding(parent.id)!, goalInstanceId: 'current-instance' });
+  const fenced = await pendingPlan(h, 1, route), promoted = await pendingPlan(h, 1, route);
+  h.store.db.prepare('UPDATE steward_tasks SET supervision_fenced = 1 WHERE id = ?').run(fenced.tasks[0]!.id);
+  h.store.db.prepare('UPDATE steward_tasks SET promoted_goal_id = ? WHERE id = ?').run('promoted', promoted.tasks[0]!.id);
+  assert.equal(retired.tasks[0]!.threadId, null);
+  const other = await pendingPlan(h, 1, { goalId: 'goal-two' });
+  const siblingPlan = await pendingPlan(h, 1, { ...route, parentThreadId: sibling.id });
+  const owned = [];
+  for (let n = 0; n < 201; n++) owned.push(await pendingPlan(h, 1, route));
+  const expectPlans = async (query: typeof route | { goalId?: string }, planIds: string[]) => {
+    const surface = await h.ledger.inbox.surface({ ...query, coreUrl: null });
+    const actual = surface.inlineCards.filter(card => card.kind === 'plan_approval').map(card => card.planId);
+    assert.equal(surface.counts.needsYou, planIds.length);
+    assert.deepEqual(new Set(actual), new Set(planIds));
+  };
+  const ownIds = owned.map(p => p.planId);
+  await expectPlans(route, ownIds);
+  await expectPlans({ goalId: route.goalId }, [...ownIds, siblingPlan.planId]);
+  await expectPlans({}, [...ownIds, siblingPlan.planId, other.planId]);
+  const expectedTasks = [other, siblingPlan, ...owned].flatMap(p => p.tasks.map(task => task.id));
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page = h.ledger.ledgerRead({ cursor, limit: 100 });
+    assert.equal(page.counts.needs_user, expectedTasks.length);
+    seen.push(...page.items.flatMap(row => row.taskId ? [row.taskId] : []));
+    cursor = page.nextCursor;
+  } while (cursor);
+  assert.equal(seen.length, expectedTasks.length);
+  assert.deepEqual(new Set(seen), new Set(expectedTasks));
+});
+
+test('a retired threadless approval does not reappear in the recent window or in a Goal-only read', async (t) => {
+  const h = await createHandoffIsolationHarness(); t.after(() => h.close());
+  const parent = await h.bindMainThread('same');
+  const route = { channel: 'main_conversation', parentThreadId: parent.id, goalId: 'same' };
+  const old = await pendingPlan(h, 1, route);
+  h.loopx.bindings.set(parent.id, { ...h.loopx.binding(parent.id)!, goalInstanceId: 'replacement' });
+  const live = await pendingPlan(h, 1, route);
+  const linked = await pendingPlan(h, 1, route);
+  const child = await h.manager.createThread({ agent: 'codex', cwd: h.ws, title: 'Existing continuation' });
+  h.store.db.prepare('UPDATE steward_tasks SET thread_id = ? WHERE id = ?').run(child.id, linked.tasks[0]!.id);
+  h.store.db.prepare('UPDATE steward_tasks SET created_at = ?').run('2026-01-01T00:00:00.000Z');
+  for (const scope of [{}, { goalId: 'same' }, route]) {
+    const surface = await h.ledger.inbox.surface({ ...scope, coreUrl: null });
+    assert.deepEqual(surface.inlineCards.filter(c => c.kind === 'plan_approval').map(c => c.planId), [linked.planId, live.planId]);
+  }
+  const ledger = h.ledger.ledgerRead();
+  assert.equal(ledger.counts.needs_user, 1);
+  assert.ok(!ledger.items.some(item => item.taskId === old.tasks[0]!.id));
+});
+
+test('plan index and paged ledger decode details only for the selected plan or ledger page', async (t) => {
+  const h = await createHandoffIsolationHarness(); t.after(() => h.close());
+  const one = await pendingPlan(h, 2);
+  for (let i = 0; i < 26; i++) await pendingPlan(h, 8);
+  const marker = JSON.stringify(['evidence reserved for the requested page']);
+  h.store.db.prepare('UPDATE steward_tasks SET done_when_json = ?').run(marker);
+  let decoded = 0;
+  const parse = JSON.parse;
+  t.mock.method(JSON, 'parse', (text: string, reviver?: Parameters<typeof JSON.parse>[1]) => {
+    if (text === marker) decoded++;
+    return parse(text, reviver);
+  });
+  const summary = await h.ledger.inbox.surface({ coreUrl: null, planDetails: 'summary' });
+  assert.equal(summary.counts.needsYou, 27);
+  assert.ok(summary.inlineCards.every(c => c.kind === 'plan_approval' && c.detailsDeferred && c.tasks.length === 0));
+  assert.equal(decoded, 0);
+  const first = h.ledger.ledgerRead({ limit: 1 });
+  assert.equal(first.counts.needs_user, 210);
+  assert.equal(first.items[0]!.task!.doneWhen[0], 'evidence reserved for the requested page');
+  assert.equal(decoded, 1);
+  const second = h.ledger.ledgerRead({ limit: 1, cursor: first.nextCursor });
+  assert.equal(second.cacheHit, true);
+  assert.notEqual(second.items[0]!.id, first.items[0]!.id);
+  assert.equal(decoded, 2);
+  assert.throws(() => h.ledger.inbox.readApprovalPlan(one.tasks[0]!.id), /not_found/, 'a sibling ID is not a whole plan');
+  const card = h.ledger.inbox.readApprovalPlan(one.planId);
+  assert.deepEqual(card.tasks.map(task => task.taskId), one.tasks.map(task => task.id).reverse());
+  assert.equal(decoded, 4);
+  const realDetails = h.ledger.dispatch.approvalDetails.bind(h.ledger.dispatch);
+  const interrupted = t.mock.method(h.ledger.dispatch, 'approvalDetails', (ids: string[]) => {
+    const rows = realDetails(ids); rows.delete(one.tasks[0]!.id); return rows;
+  });
+  assert.throws(() => h.ledger.inbox.readApprovalPlan(one.planId), /not_found/);
+  await assert.rejects(h.ledger.inbox.surface({ coreUrl: null }), /pending_plan_changed/);
+  interrupted.mock.restore();
+  h.ledger.dispatch.rejectPlan(one.planId);
+  assert.throws(() => h.ledger.inbox.readApprovalPlan(one.planId), /not_found/);
+  assert.equal((await h.ledger.inbox.surface({ coreUrl: null, planDetails: 'summary' })).counts.needsYou, 26);
+});
+
+for (const mode of ['direct', 'approved-plan', 'approved-member'] as const) {
+  test(`HTTP approval views omit an admitting ${mode} plan without hiding other or later undecided work`, async (t) => {
+    const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
+    t.after(() => h.close());
+    const parent = await h.bindMainThread('current'), other = await h.bindMainThread('current');
+    const route = { channel: 'main_conversation', goalId: 'current', parentThreadId: parent.id };
+    const control = await pendingPlan(h, 1, route);
+    const own = (path: string) => path + (path.includes('?') ? '&' : '?') + new URLSearchParams({ goalId: route.goalId, parentThreadId: parent.id });
+    const token = 'synthetic-http-owner';
+    const server = createHttpServer({ manager: h.manager, stewardLedger: h.ledger, token, version: 'fixture' });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const get = async (path: string) => {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/steward/${path}`,
+        { headers: { Authorization: 'Bearer ' + token } });
+      return { status: res.status, body: await res.json() };
+    };
+    const tasks = [1, 2].map(i => ({ title: 'Admitting ' + i, objective: 'Review draft', cwd: h.ws, readonly: true }));
+    const gated = mode === 'direct' ? null : await h.ledger.dispatch.taskPlan({ tasks, returnRoute: route, requireApproval: true });
+    if (gated) assert.equal((await get('ledger')).body.counts.needs_user, 3); // Warm the pre-admission snapshot.
+    const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    const create = h.manager.createThread.bind(h.manager);
+    t.mock.method(h.manager, 'createThread', async (...args: Parameters<typeof create>) => {
+      entered.resolve(); await release.promise; return create(...args);
+    });
+    const launch = gated ? h.ledger.dispatch.approvePlan(mode === 'approved-member' ? gated.tasks[0]!.id : gated.planId)
+      : h.ledger.dispatch.taskPlan({ tasks, returnRoute: route });
+    try {
+      await entered.promise;
+      const receiving = h.ledger.dispatch.listTasks({ status: 'awaiting_approval' }).find(task => task.title === tasks[0]!.title)!;
+      const id = receiving.planId!;
+      assert.notEqual(id, control.planId);
+      const check = async () => {
+        for (const path of ['surface', own('surface?planDetails=summary')]) {
+          const { status, body } = await get(path);
+          assert.equal(status, 200); assert.equal(body.counts.needsYou, 1);
+          assert.deepEqual(body.inlineCards.map((c: {planId: string}) => c.planId), [control.planId]);
+        }
+        assert.equal((await get('ledger')).body.counts.needs_user, 1);
+        assert.equal((await get(own('plans/'+id))).status, 404);
+        const card = await get(own('plans/'+control.planId));
+        assert.equal(card.status, 200); assert.equal(card.body.tasks[0].taskId, control.tasks[0]!.id);
+        const wrong = await get('plans/'+control.planId+'?parentThreadId='+other.id);
+        assert.equal(wrong.status, 404);
+      };
+      await check();
+      for (let n = 0; n < 201; n += 8) h.ledger.dispatch.rejectPlan((await pendingPlan(h, Math.min(8,201-n), route)).planId);
+      await check();
+      release.resolve(); await launch;
+      const after = await get(own('plans/'+id));
+      if (mode === 'approved-member') {
+        assert.equal(after.status, 200); assert.deepEqual(after.body.tasks.map((r: {taskId: string}) => r.taskId), [gated!.tasks[1]!.id]);
+        assert.equal((await get('ledger')).body.counts.needs_user, 2);
+      } else assert.equal(after.status, 404);
+    } finally { release.resolve(); await launch; }
+  });
+}
+
+for (const mode of ['direct', 'approved-plan', 'approved-member'] as const) {
+  test(`aborted ${mode} admission settles only authorized, unattempted members`, async (t) => {
+    const h = await createHandoffIsolationHarness({ supervisionEnabled: false });
+    t.after(() => h.close());
+    const parent = await h.bindMainThread('current');
+    const route = { channel: 'main_conversation', goalId: 'current', parentThreadId: parent.id };
+    const tasks = [1, 2, 3].map(i => ({ title: 'Aborted ' + i, objective: 'Review local draft', readonly: true, cwd: h.ws, clientRequestId: 'batch-task-' + i }));
+    const control = await pendingPlan(h, 1, route);
+    const gated = mode === 'direct' ? null : await h.ledger.dispatch.taskPlan({ tasks, requireApproval: true, returnRoute: route });
+    const server = createHttpServer({ manager: h.manager, stewardLedger: h.ledger, token: 'fixture', version: 'fixture' });
+    await new Promise<void>(ok => server.listen(0, '127.0.0.1', ok));
+    t.after(() => new Promise<void>(ok => server.close(() => ok())));
+    const read = async (path: string, body?: unknown) => {
+      const res = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/api/steward/${path}`, {
+        method: body === undefined ? 'GET' : 'POST', headers: { Authorization: 'Bearer fixture', 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      });
+      return { status: res.status, body: await res.json() };
+    };
+    assert.equal((await read('ledger')).body.counts.needs_user, gated ? 4 : 1);
+    const prep = t.mock.method(h.manager, 'createThread', async () => { throw new Error('synthetic preparation failed'); });
+    const res = gated ? await read('plans/' + (mode === 'approved-member' ? gated.tasks[0]!.id : gated.planId) + '/approve', {})
+      : await read('tasks/plan', { tasks, returnRoute: route, requireApproval: false });
+    assert.equal(res.status, 503); assert.equal(prep.mock.callCount(), 1);
+    const first = h.ledger.dispatch.listTasks().find(t => t.title === tasks[0]!.title)!;
+    const rows = h.ledger.dispatch.listTasks({ planId: first.planId! }).sort((a,b) => a.title.localeCompare(b.title));
+    assert.equal(rows[0]!.status, 'failed'); assert.match(rows[0]!.errorMessage!, /synthetic preparation failed/);
+    const remaining = mode === 'approved-member' ? 2 : 0;
+    for (const later of rows.slice(1)) {
+      assert.equal(later.status, remaining ? 'awaiting_approval' : 'cancelled');
+      assert.equal(later.startedAt, null); assert.equal(later.threadId, null); assert.equal(later.lastTurnId, null);
+      if (remaining) assert.ok(later.clientRequestId); else {
+        assert.ok(later.settledAt); assert.equal(later.clientRequestId ?? null, null);
+        assert.ok(later.errorMessage?.includes(first.id)); assert.match(later.errorMessage!, /synthetic preparation failed/);
+      }
+    }
+    assert.equal(h.ledger.dispatch.isPlanStopLossTripped(first.planId!, 2), false);
+    const check = async () => {
+      const { body } = await read('surface?planDetails=summary&parentThreadId=' + parent.id);
+      assert.equal(body.counts.needsYou, remaining ? 2 : 1);
+      assert.equal((await read('ledger')).body.counts.needs_user, 1 + remaining);
+      const details = await read('plans/' + first.planId + '?parentThreadId=' + parent.id);
+      assert.equal(details.status, remaining ? 200 : 404);
+      if (remaining) assert.deepEqual(new Set(details.body.tasks.map((x: {taskId: string}) => x.taskId)), new Set(rows.slice(1).map(x => x.id)));
+      const summary = body.inlineCards.find((c: {planId: string}) => c.planId === control.planId);
+      const live = await read('plans/' + control.planId + '?parentThreadId=' + parent.id);
+      assert.equal(live.status, 200); assert.equal(live.body.detailVersion, summary.detailsDeferred);
+      assert.deepEqual(live.body.detailScope, summary.detailScope); assert.equal(live.body.tasks.length, summary.taskCount);
+    };
+    await check();
+    for (let n=0; n<208; n+=8) h.ledger.dispatch.rejectPlan((await pendingPlan(h, 8, route)).planId);
+    await check(); assert.equal(prep.mock.callCount(), 1);
+  });
+}
