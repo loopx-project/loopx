@@ -1156,12 +1156,12 @@ def _journal_observation(
                 selected={k: selected[k] for k in ("todo_id", "claimed_by", "task_class", "next_due_at", "status")},
             )
         if review:
-            from ...control_plane.quota.live_decision_turn_reads import pending_delegation_revision
+            from ...control_plane.quota.live_decision_turn_reads import review_delegations
             from ...control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
 
             obligation, packet = admitted_replan_obligation_and_packet(plan)
             facts.update(
-                pending_delegation=pending_delegation_revision(plan["work_contract"], actor["agent_id"]),
+                pending_delegation=review_delegations(plan["work_contract"], actor["agent_id"]),
                 automatic=turn.get("_automatic_continuation"), route=plan["route"],
                 source=turn["loopx_request"].get("host"),
                 recovery=proof["recovery_decision"], settlement_matches=journal.get("settlement_result") is not None,

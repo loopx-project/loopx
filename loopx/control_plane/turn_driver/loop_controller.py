@@ -411,11 +411,11 @@ def scheduled_turn_followups(
     """Submit adjacent receipt facts once per current Quota snapshot, preserving order."""
     if not executions:
         return []
-    from ..quota.live_decision_turn_reads import pending_delegation_revision
+    from ..quota.live_decision_turn_reads import review_delegations
 
     result = _controller_result(
         "scheduled_followup", decision=decision, obligation=obligation, wait_count=wait_count,
-        pending_delegation=pending_delegation_revision(decision, actor.get("agent_id", "")) if obligation else None,
+        pending_delegation=review_delegations(decision, actor.get("agent_id", "")) if obligation else None,
         actor={key: actor.get(key) for key in ("goal_id", "agent_id")},
         checks=[check.facts() for check in executions],
     )
