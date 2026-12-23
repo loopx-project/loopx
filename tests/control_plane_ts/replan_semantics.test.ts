@@ -837,6 +837,14 @@ test("a scoped ACK gives an unbound vision with as-needed or omitted policy a bo
   const gap = {kind: "vision_acceptance_gap", source: "latest_agent_vision",
     agent_id: "agent-a", generated_at: at};
   const deadline = "2026-08-13T02:00:00.000001Z";
+  for (const advancement_policy of [undefined, "as_needed", "repeat_until_closed"]) {
+    const peer = {...gap, agent_id: "agent-b", advancement_policy};
+    for (const acceptance_gaps of [[peer], [gap, peer]]) {
+      assert.equal(projectReplanSemantics({...request, acceptance_gaps}).acknowledged, false);
+    }
+    assert.equal(projectReplanSemantics({...request, acceptance_gaps: [{...gap, advancement_policy,
+      generated_at: "2026-08-13T01:00:00.000002Z"}]}).acknowledged, false);
+  }
   for (const acceptanceGap of [gap, {...gap, advancement_policy: null}, {...gap, advancement_policy: "as_needed"}]) {
     const scoped = {...request, acceptance_gaps: [acceptanceGap]};
     assert.deepEqual(projectReplanSemantics({...scoped, unbound_vision_observed_at: "2026-08-13T02:00:00Z"}), {

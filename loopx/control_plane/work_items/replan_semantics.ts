@@ -750,6 +750,11 @@ function writebackProjection(required: SemanticOutcome[], externalReview: boolea
     required.includes("new_runnable_successor") ? {rule: AUTONOMOUS_VISION_CHANGE_RULE} : {}};
 }
 
+/** A named Vision belongs to one lane even when Todo lineage or timestamps coincide. */
+export function visionGapMatchesAgent(gap: JsonObject, agent: unknown): boolean {
+  return gap.agent_id == null || (typeof gap.agent_id === "string" && !!gap.agent_id.trim() && gap.agent_id === agent);
+}
+
 function isProseOnlyAsNeededVisionGap(gap: JsonObject): boolean {
   if (gap.kind !== "vision_acceptance_gap") return false;
   if (gap.advancement_policy !== "as_needed") return false;
@@ -796,6 +801,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
   const formalObligation = typeof delta.obligation_id === "string" && /^replan-[a-f0-9]{16}$/.test(delta.obligation_id);
   const acceptanceGaps = request.acceptance_gaps.map(object);
   const gaps = acceptanceGaps.map(gap => {
+    if (gap.kind === "vision_acceptance_gap" && !visionGapMatchesAgent(gap, ack.agent_id)) return false;
     // The owning state removes these duties after objective adoption or a
     // successor Vision. The ACK closing a stage can have the very timestamp
     // that opens its successor duty.
@@ -857,6 +863,7 @@ function acknowledgeVisionEvidence(request: JsonObject): JsonObject {
         (gap.advancement_policy == null || gap.advancement_policy === "as_needed"))) {
     return result;
   }
+  // Scheduling a lane-specific recheck also requires exact identity on legacy rows.
   if (acceptanceGaps.some(gap => gap.kind === "vision_acceptance_gap" &&
       gap.source === "latest_agent_vision" && gap.agent_id !== ack.agent_id)) {
     return {...result, acknowledged: false};
