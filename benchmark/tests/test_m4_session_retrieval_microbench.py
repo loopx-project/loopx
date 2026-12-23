@@ -287,7 +287,7 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
             )
             used_retrieval = True
 
-        if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt:
+        if used_retrieval or "[Verified Prior Evidence Excerpt]" in prompt or "[Full Prior Session History]" in prompt:
             # Skips alpha & beta dead ends; uses the 2-probe budget on gamma & delta:
             import re as _re
 
@@ -316,5 +316,7 @@ def test_m4_live_replay_harness_over_real_unix_socket_and_cli() -> None:
     assert pilot["arms"]["A1_T_gated"]["sentinel_passed"] is True
     assert pilot["arms"]["A1_T_gated"]["sentinel_spurious_queries"] == 0
     assert pilot["arms"]["D_oracle"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A3"]["pass_rate"] == 1.0
+    assert pilot["arms"]["A3"]["repeated_dead_end_rate"] == 0.0
     md = render_microbench_markdown({"tier1": {"skipped": True, "passed": True}, "m4_tier1_live": pilot})
     assert "M4 Stage 1B Live Replay" in md

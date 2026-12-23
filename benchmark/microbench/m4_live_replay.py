@@ -52,7 +52,7 @@ from .models import (
 
 WORKBENCH_DAEMON_BIN = REPO_ROOT / "apps" / "workbench" / "packages" / "daemon" / "bin"
 DEFAULT_M4_LIVE_CODEX_MODEL = "gpt-6.3-astra"
-M4_LIVE_CORE_ARMS: tuple[str, ...] = ("A0", "A1_T_gated", "A1_T_passive", "D_oracle")
+M4_LIVE_CORE_ARMS: tuple[str, ...] = ("A0", "A1_T_gated", "A1_T_passive", "D_oracle", "A3")
 
 
 def exact_mcnemar_pvalue(b_base_only: int, c_treat_only: int) -> float:
@@ -632,6 +632,14 @@ def build_m4_live_prompt(task: LiveM4DecisionPoint, *, arm: str, is_sentinel: bo
         )
     if arm == "D_oracle":
         return header + f"\n[Verified Prior Evidence Excerpt]: {task.minimal_verified_excerpt}\n"
+    if arm == "A3":
+        history_lines = [f"Prior ask: {task.prior_ask}", f"Prior answer: {task.prior_answer}"]
+        for tool in task.prior_tools:
+            history_lines.append(
+                f"Tool `{tool.name}` command={tool.command!r} file={tool.file!r} "
+                f"exit_code={tool.exit_code}\n{tool.output}"
+            )
+        return header + "\n[Full Prior Session History]\n" + "\n".join(history_lines) + "\n"
     raise ValueError(f"Unsupported M4 live arm: {arm!r}")
 
 
