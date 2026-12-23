@@ -492,6 +492,7 @@ WORKSPACE_NATIVE_CHAT_MODULES = (
     "loopx.capabilities.native_chat.managed_goal_continuation",
     "loopx.capabilities.native_chat.managed_history",
     "loopx.capabilities.native_chat.managed_inbox_read",
+    "loopx.capabilities.native_chat.managed_material_review_recovery",
     "loopx.capabilities.native_chat.managed_progress",
     "loopx.capabilities.native_chat.managed_retry",
     "loopx.capabilities.native_chat.managed_route",
