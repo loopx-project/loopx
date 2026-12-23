@@ -3733,6 +3733,8 @@ export const zh = {
   'loopx.returns.references': (n: number) => `关联 ${n} 条证据`,
   'loopx.returns.limited': (n: number, total: number) => `显示最后 ${n} 条，共 ${total} 条`,
   'loopx.tasks.inspector.title': '任务详情',
+  'loopx.tasks.inspector.trail': '任务查看路径',
+  'loopx.tasks.inspector.returnTo': '返回',
   'loopx.tasks.inspector.close': '关闭',
   'loopx.tasks.inspector.domain': '领域',
   'loopx.tasks.inspector.completedAt': '完成时间',

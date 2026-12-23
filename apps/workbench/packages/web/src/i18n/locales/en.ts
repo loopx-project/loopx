@@ -3735,6 +3735,8 @@ export const en: Messages = {
   'loopx.returns.references': (n: number) => `${n} linked reference${n === 1 ? '' : 's'}`,
   'loopx.returns.limited': (n: number, total: number) => `Last ${n} of ${total} replies`,
   'loopx.tasks.inspector.title': 'Task details',
+  'loopx.tasks.inspector.trail': 'Task navigation history',
+  'loopx.tasks.inspector.returnTo': 'Back to',
   'loopx.tasks.inspector.close': 'Close',
   'loopx.tasks.inspector.domain': 'Domain',
   'loopx.tasks.inspector.completedAt': 'Completed',

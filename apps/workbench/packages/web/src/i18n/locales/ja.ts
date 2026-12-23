@@ -3731,6 +3731,8 @@ export const ja: Messages = {
   'loopx.returns.references': (n: number) => `関連する証拠 ${n} 件`,
   'loopx.returns.limited': (n: number, total: number) => `全 ${total} 件中、最後の ${n} 件`,
   'loopx.tasks.inspector.title': 'タスク詳細',
+  'loopx.tasks.inspector.trail': 'タスクの閲覧履歴',
+  'loopx.tasks.inspector.returnTo': '戻る',
   'loopx.tasks.inspector.close': '閉じる',
   'loopx.tasks.inspector.domain': '領域',
   'loopx.tasks.inspector.completedAt': '完了日時',
