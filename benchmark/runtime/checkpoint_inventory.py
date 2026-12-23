@@ -162,6 +162,7 @@ class CheckpointBundleRecord:
     readiness_status: str
     upgrade_actions: tuple[str, ...]
     error: str | None = None
+    score_polarity: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -174,6 +175,7 @@ class CheckpointBundleRecord:
             "stage": self.stage,
             "stage_bucket": self.stage_bucket,
             "score": self.score,
+            "score_polarity": self.score_polarity,
             "turn_id": self.turn_id,
             "seq": self.seq,
             "visible_history_sha256": self.visible_history_sha256,
@@ -319,19 +321,42 @@ def discover_checkpoint_bundles(
     return found
 
 
+def _as_optional_score_polarity(value: object) -> str | None:
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned in ("higher_is_better", "lower_is_better"):
+            return cleaned
+    return None
+
+
 def _extract_hardening_fields(
     verified: Mapping[str, Any],
-) -> tuple[str | None, str | None, float | None, bool, str | None, int, str | None]:
+) -> tuple[str | None, str | None, float | None, bool, str | None, int, str | None, str | None]:
     manifest = verified.get("manifest")
     point_metadata = manifest.get("point_metadata") if isinstance(manifest, Mapping) else None
     if not isinstance(point_metadata, Mapping):
         point_metadata = {}
+    native_session = point_metadata.get("native_session")
+    if not isinstance(native_session, Mapping):
+        native_session = {}
+    score_receipt = point_metadata.get("score_receipt")
+    if not isinstance(score_receipt, Mapping):
+        score_receipt = {}
+    paired_eligibility = verified.get("paired_eligibility")
+    if not isinstance(paired_eligibility, Mapping):
+        paired_eligibility = point_metadata.get("paired_eligibility")
+    if not isinstance(paired_eligibility, Mapping):
+        paired_eligibility = {}
 
     tool_schema_sha256 = _as_optional_hex64(
-        verified.get("tool_schema_sha256") or point_metadata.get("tool_schema_sha256")
+        verified.get("tool_schema_sha256")
+        or point_metadata.get("tool_schema_sha256")
+        or native_session.get("tool_schema_sha256")
     )
     frozen_judge_digest = _as_optional_hex64(
-        verified.get("frozen_judge_digest") or point_metadata.get("frozen_judge_digest")
+        verified.get("frozen_judge_digest")
+        or point_metadata.get("frozen_judge_digest")
+        or score_receipt.get("frozen_judge_digest")
     )
     active_compute_seconds = _as_optional_float(
         verified.get("active_compute_seconds")
@@ -342,13 +367,23 @@ def _extract_hardening_fields(
     raw_paired_eligible = verified.get("paired_eligible")
     if raw_paired_eligible is None:
         raw_paired_eligible = point_metadata.get("paired_eligible")
+    if raw_paired_eligible is None:
+        raw_paired_eligible = paired_eligibility.get("paired_eligible")
     paired_eligible = True if raw_paired_eligible is None else bool(raw_paired_eligible)
 
     paired_ineligible_reason = _as_optional_str(
-        verified.get("paired_ineligible_reason") or point_metadata.get("paired_ineligible_reason")
+        verified.get("paired_ineligible_reason")
+        or point_metadata.get("paired_ineligible_reason")
+        or paired_eligibility.get("paired_ineligible_reason")
     )
     if paired_ineligible_reason is not None and paired_eligible:
         paired_eligible = False
+
+    score_polarity = _as_optional_score_polarity(
+        verified.get("score_polarity")
+        or paired_eligibility.get("score_polarity")
+        or point_metadata.get("score_polarity")
+    )
 
     judge_count, judge_digest = _compute_external_judge_assets_digest(
         manifest if isinstance(manifest, Mapping) else None
@@ -361,6 +396,7 @@ def _extract_hardening_fields(
         paired_ineligible_reason,
         judge_count,
         judge_digest,
+        score_polarity,
     )
 
 
@@ -377,6 +413,8 @@ def audit_checkpoint_bundle(
     try:
         verified = verify_fn(resolved)
     except Exception as exc:  # noqa: BLE001
+        sanitized_error = sanitize_public_error(str(exc))
+        is_pending_turn = "pending benchmark turn" in sanitized_error.lower()
         return CheckpointBundleRecord(
             bundle_label=bundle_label,
             ok=False,
@@ -401,10 +439,15 @@ def audit_checkpoint_bundle(
             external_judge_assets_sha256=None,
             active_compute_seconds=None,
             paired_eligible=False,
-            paired_ineligible_reason="verification_failed",
+            paired_ineligible_reason=(
+                "pending_benchmark_turn" if is_pending_turn else "verification_failed"
+            ),
             readiness_status="verification_failed",
-            upgrade_actions=("repair_corrupted_bundle",),
-            error=sanitize_public_error(str(exc)),
+            upgrade_actions=(
+                ("recapture_at_settled_turn",) if is_pending_turn else ("repair_corrupted_bundle",)
+            ),
+            error=sanitized_error,
+            score_polarity=None,
         )
 
     integrity_verified = bool(verified.get("integrity_verified"))
@@ -432,6 +475,7 @@ def audit_checkpoint_bundle(
         paired_ineligible_reason,
         judge_asset_count,
         judge_assets_sha256,
+        score_polarity,
     ) = _extract_hardening_fields(verified)
 
     has_tool_schema = tool_schema_sha256 is not None
@@ -486,6 +530,7 @@ def audit_checkpoint_bundle(
         readiness_status=readiness_status,
         upgrade_actions=tuple(upgrade_actions),
         error=None,
+        score_polarity=score_polarity,
     )
 
 

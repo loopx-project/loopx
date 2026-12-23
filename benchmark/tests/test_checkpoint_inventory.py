@@ -491,3 +491,106 @@ def test_discovery_skips_joint_wrappers_and_deduplicates_stage_counts_by_sha256(
     assert report.unique_verified_checkpoint_count == 1
     assert report.duplicate_bundle_count == 1
     assert report.stage_counts == {"early": 0, "mid": 1, "deep": 0, "other": 0, "unknown": 0}
+
+
+def test_nested_bench_ckpt_v0_point_metadata_and_pending_turn_classification(tmp_path: Path) -> None:
+    """Verify compatibility with nested PR #12155 point_metadata and mid-turn capture failures."""
+    tool_sha = _sha256("nested-tool-schema")
+    judge_sha = _sha256("nested-frozen-judge")
+
+    hardened = tmp_path / "nested-hardened" / "bundle"
+    hardened.mkdir(parents=True)
+    hardened_rec = audit_checkpoint_bundle(
+        hardened,
+        root=tmp_path,
+        verify_fn=lambda _p: {
+            "ok": True,
+            "integrity_verified": True,
+            "entity_archive_verified": True,
+            "checkpoint_sha256": _sha256("nested-ckpt-hardened"),
+            "task_id": "vliw_kernel_optimization",
+            "stage": "deep_high_context",
+            "score": 1098.0,
+            "turn_id": "t54",
+            "seq": 54,
+            "visible_history_sha256": _sha256("nested-hist"),
+            "workspace_file_count": 12,
+            "settled_effect_ids": ["e1"],
+            "dead_end_fingerprints": [],
+            "manifest": {
+                "point_metadata": {
+                    "native_session": {"tool_schema_sha256": tool_sha},
+                    "score_receipt": {"frozen_judge_digest": judge_sha},
+                    "paired_eligibility": {
+                        "paired_eligible": True,
+                        "paired_ineligible_reason": None,
+                        "score_polarity": "lower_is_better",
+                        "max_possible_score": 500.0,
+                    },
+                    "active_compute_seconds": 28800.0,
+                },
+                "artifact_witness": {"external_state": []},
+            },
+        },
+    )
+    assert hardened_rec.readiness_status == "ready_for_abba"
+    assert hardened_rec.tool_schema_sha256 == tool_sha
+    assert hardened_rec.frozen_judge_digest == judge_sha
+    assert hardened_rec.paired_eligible is True
+    assert hardened_rec.score_polarity == "lower_is_better"
+    assert hardened_rec.upgrade_actions == ()
+    assert hardened_rec.to_dict()["score_polarity"] == "lower_is_better"
+
+    saturated = tmp_path / "nested-saturated" / "bundle"
+    saturated.mkdir(parents=True)
+    saturated_rec = audit_checkpoint_bundle(
+        saturated,
+        root=tmp_path,
+        verify_fn=lambda _p: {
+            "ok": True,
+            "integrity_verified": True,
+            "entity_archive_verified": True,
+            "checkpoint_sha256": _sha256("nested-ckpt-saturated"),
+            "task_id": "grid_turing_robot",
+            "stage": "mid_plateau",
+            "score": 2154.0,
+            "turn_id": "t20",
+            "seq": 20,
+            "visible_history_sha256": _sha256("nested-hist-sat"),
+            "workspace_file_count": 6,
+            "settled_effect_ids": [],
+            "dead_end_fingerprints": [],
+            "manifest": {
+                "point_metadata": {
+                    "native_session": {"tool_schema_sha256": tool_sha},
+                    "score_receipt": {"frozen_judge_digest": judge_sha},
+                    "paired_eligibility": {
+                        "paired_eligible": False,
+                        "paired_ineligible_reason": "score_already_saturated",
+                        "score_polarity": "higher_is_better",
+                        "max_possible_score": 2154.0,
+                    },
+                },
+                "artifact_witness": {"external_state": []},
+            },
+        },
+    )
+    assert saturated_rec.paired_eligible is False
+    assert saturated_rec.paired_ineligible_reason == "score_already_saturated"
+    assert saturated_rec.readiness_status == "ineligible_saturated"
+    assert saturated_rec.score_polarity == "higher_is_better"
+    assert saturated_rec.upgrade_actions == ("exclude_saturated_baseline",)
+
+    pending_turn = tmp_path / "pending-turn" / "bundle"
+    pending_turn.mkdir(parents=True)
+
+    def _raise_pending(_p: Path) -> dict[str, Any]:
+        raise ValueError("Checkpoint contains a pending benchmark turn")
+
+    pending_rec = audit_checkpoint_bundle(pending_turn, root=tmp_path, verify_fn=_raise_pending)
+    assert pending_rec.ok is False
+    assert pending_rec.readiness_status == "verification_failed"
+    assert pending_rec.paired_eligible is False
+    assert pending_rec.paired_ineligible_reason == "pending_benchmark_turn"
+    assert pending_rec.upgrade_actions == ("recapture_at_settled_turn",)
+    assert pending_rec.score_polarity is None
