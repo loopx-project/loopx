@@ -1,82 +1,114 @@
-"""Observable inputs to the next decision, independent of the agent's conclusion."""
+"""A periodic reviewer can see work that an identical next action would hide."""
 from __future__ import annotations
 
 import json
 
-import pytest
-
 from loopx.control_plane.work_items.progress_observation import build_replan_action_packet
 from loopx.control_plane.work_items.replan_context_codec import project_replan_context
 from test_replan_context_evidence import _settled_pair
-from test_replan_host_context_projection import AGENT_ID, GOAL_ID, _quota_payload
+from test_replan_host_context_projection import _quota_payload
 from test_replan_staged_read import _views
+from test_turn_journal_observed_capabilities import AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, TURN_KEY, _journal, _write_journal
 
 
-def comparison_review(notes, *, distractors=0, older=0):
+def _review(tmp_path, *, change=None, count=6):
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": GOAL_ID, "objective": "Keep edits in the right document."}]}))
     source = _quota_payload()
+    source.update(goal_id=GOAL_ID, agent_identity={"agent_id": AGENT_ID})
     obligation = source["autonomous_replan_obligation"]
     rows = []
-    for i, note in enumerate(notes):
-        work, _ = _settled_pair(goal_id=GOAL_ID, agent_id=AGENT_ID,
-            todo_id=f"item-{i % 2}", turn_instance_id=f"patch-{i}")
+    for i in range(count):
+        key = "sha256:" + f"{i:064x}"
+        turn = f"patch-{i}"
+        work, spend = _settled_pair(goal_id=GOAL_ID, agent_id=AGENT_ID, todo_id=TODO_ID, turn_instance_id=turn)
         work.pop("progress_observation")
-        work.pop("recommended_action")
-        work.update(generated_at=f"2026-08-18T01:00:0{i}Z", delivery_outcome="outcome_progress",
-                    health_check=note)
-        rows.append(work)
-    trigger = {"kind": "periodic_review_due", "agent_id": AGENT_ID,
-               "oldest_counted_generated_at": rows[0]["generated_at"],
-               "latest_generated_at": rows[-1]["generated_at"]}
-    obligation["triggers"] = [trigger]
-    rows.extend(dict(goal_id=GOAL_ID, agent_id=AGENT_ID, generated_at="2026-08-18T01:01:00Z",
-                     classification="quota_monitor_poll", health_check=f"poll-{i}") for i in range(distractors))
-    rows[:0] = [dict(goal_id=GOAL_ID, agent_id=AGENT_ID, generated_at="2026-08-17T01:01:00Z",
-                     classification="bounded_probe", health_check=f"earlier-{i}") for i in range(older)]
-    context = project_replan_context(goal_id=GOAL_ID, agent_id=AGENT_ID, obligation=obligation,
-                                     runs=rows, history_newest_first=False)
+        work.update(generated_at=f"2026-08-18T01:00:{i:02}Z", delivery_outcome="outcome_progress",
+                    health_check="Checks passed.", recommended_action="Wait for review.", turn_journal_key=key)
+        journal = json.loads(json.dumps(_journal()).replace(TURN_KEY, key).replace(TURN_ID, turn))
+        journal.update(receipt={"turn_key": key, "settlement_effect_id": work["settlement_identity"]["effect_id"]},
+                       task_validation={"status": "passed"}, host_result={
+                           "turn_key": key, "summary": f"Reviewed change {i}.", "delivery_outcome": "outcome_progress",
+                           "work_evidence": ["Checked open changes.", f"Added exception {i} for short edits."],
+                           "validation_evidence": [f"Replayed case {i}."],
+                       })
+        if change:
+            change(i, work, journal)
+        _write_journal(tmp_path, journal, digest=key[7:])
+        rows.extend([work, {**spend, "generated_at": work["generated_at"].replace("Z", ".500Z"), "recommended_action": work["recommended_action"]}])
+    index = tmp_path / "goals" / GOAL_ID / "runs/index.jsonl"
+    index.parent.mkdir()
+    index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    obligation["triggers"] = [{"kind": "periodic_review_due", "agent_id": AGENT_ID,
+        "oldest_counted_generated_at": rows[0]["generated_at"], "latest_generated_at": rows[-1]["generated_at"]}]
+    args = dict(goal_id=GOAL_ID, agent_id=AGENT_ID, runs=(), source_status={
+        "registry": str(registry), "runtime_root": str(tmp_path), "run_history": {"goals": []}})
+    context = project_replan_context(**args, obligation=obligation)
     obligation["replan_context"] = context
     source["replan_action_packet"] = build_replan_action_packet(obligation, goal_id=GOAL_ID, agent_id=AGENT_ID)
     source["replan_read_path"] = "/synthetic/decision.json"
     _, review, _ = _views(source)
-    return context, review, rows
+    return review, args
 
 
-@pytest.mark.parametrize("distractors", [0, 13])
-def test_staged_comparison_exposes_the_selected_work_only(distractors):
-    notes = ["Fixed the blank ticket after reopening.", "Fixed the stale attachment.", "Fixed the wrong queue."]
-    context, review, _ = comparison_review(notes, distractors=distractors)
+def test_middle_repairs_survive_duplicate_status_without_republishing_history(tmp_path):
+    review, args = _review(tmp_path)
     examples = review["work_comparison"]["examples"]
-    assert [item.get("summary") for item in examples] == notes[::-1]
-    assert all("summary" not in item for item in review["evidence"])
-    assert all("summary" not in item for item in context["work_comparison"]["examples"])
+    assert len(examples) == 6
+    assert all("agent_report" not in row for row in review["evidence"])
+    assert len({x["evidence_ref"] for x in examples}) == 6
+    for item, i in zip(examples, [5, 0, 4, 3, 2, 1], strict=True):
+        report = item["agent_report"]
+        assert report["work_evidence"][1] == f"Added exception {i} for short edits."
+        assert report["validation_evidence"] == [f"Replayed case {i}."]
+        read = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]
+        assert read["agent_report"] == {**report, "summary": f"Reviewed change {i}."}
+        assert "turn_journal_key" not in read and "_source_facts" not in read
+
+
+def test_bounds_keep_whole_items_and_the_exact_reader(tmp_path):
+    def change(i, work, journal):
+        journal["host_result"]["work_evidence"] = ["修" * 200, "复" * 200 + "未验收"]
+        journal["host_result"].pop("validation_evidence")
+    review, args = _review(tmp_path, change=change, count=25)
+    examples = review["work_comparison"]["examples"]
+    assert len(examples) == 6
+    assert examples[0]["agent_report"] == {"work_evidence": ["修" * 200], "work_evidence_omitted": 1}
+    full = project_replan_context(**args, evidence_ref=examples[0]["evidence_ref"])["evidence"]["agent_report"]
+    assert full["work_evidence"][1].endswith("未验收")
+    # An older sample must not displace a repair in the current six Turns.
+    assert project_replan_context(**args, evidence_ref=examples[1]["evidence_ref"])[
+        "evidence"]["agent_report"]["summary"] == "Reviewed change 19."
+    assert "validation_evidence" not in full
+
+
+def test_unavailable_and_mismatched_journals_cannot_lend_another_result(tmp_path):
+    def change(i, work, journal):
+        if i == 0:
+            work.pop("turn_journal_key")
+        elif i == 1:
+            work["turn_journal_key"] = "sha256:" + "0" * 64
+        elif i == 2:
+            journal["status"] = "in_progress"
+        elif i == 3:
+            journal["task_validation"]["status"] = "failed"
+        elif i == 4:
+            journal["receipt"]["settlement_effect_id"] = "wrong"
+        elif i == 5:
+            journal["host_result"]["work_evidence"] = [123]
+    review, args = _review(tmp_path, change=change)
+    examples = review["work_comparison"]["examples"]
+    assert len(examples) == 6
     for item in examples:
-        assert next(row["summary"] for row in context["evidence"]
-                    if row["evidence_ref"] == item["evidence_ref"]) == item["summary"]
+        assert set(item) == {"todo_id", "evidence_ref"}
+        assert "agent_report" not in project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]
 
 
-def test_long_or_escaped_summary_keeps_exact_reader_instead_of_a_misleading_prefix():
-    short = "修" * 170
-    context, review, rows = comparison_review(["\n".join(["x"] * 180), short, short + "未验收"])
-    examples = review["work_comparison"]["examples"]
-    assert [item.get("summary") for item in examples] == [None, short, None]
-    assert "{evidence_ref}" in review["evidence_read_action_template"]
-    assert [row["evidence_ref"] for row in examples] == [row["evidence_ref"] for row in context["evidence"]]
-    assert len(json.dumps(examples, ensure_ascii=False).encode()) < 1024
-    original = project_replan_context(goal_id=GOAL_ID, agent_id=AGENT_ID, runs=rows,
-                                      evidence_ref=examples[0]["evidence_ref"])
-    assert original["evidence"]["health_check"] == short + "未验收"
-
-
-def test_poll_pressure_cannot_promote_a_different_record_to_fill_the_comparison():
-    _, review, _ = comparison_review(["first", "second", "third"], distractors=30)
-    assert "work_comparison" not in review
-    assert "summary" not in review["evidence"][0]
-
-
-def test_more_history_does_not_expand_the_comparison_or_change_its_reader():
-    notes = ["Updated the default tray.", "Corrected the label.", "Released the print lock."]
-    _, small, _ = comparison_review(notes)
-    _, large, _ = comparison_review(notes, older=1000)
-    assert (small["evidence_count"], large["evidence_count"]) == (3, 1003)
-    assert large["work_comparison"] == small["work_comparison"]
-    assert large["evidence_read_action_template"] == small["evidence_read_action_template"]
+def test_recreated_goal_cannot_read_a_prior_lifetime_report(tmp_path):
+    review, args = _review(tmp_path)
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": GOAL_ID, "goal_instance_id": "ginst_" + "b" * 32}]}))
+    item = review["work_comparison"]["examples"][0]
+    assert "agent_report" in item
+    read = project_replan_context(**args, evidence_ref=item["evidence_ref"])
+    assert "agent_report" not in read["evidence"]

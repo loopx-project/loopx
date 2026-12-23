@@ -650,7 +650,9 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         if not kwargs["governance_work"]:
             completed += 1
             progress = json.loads(kwargs["response"]["message"])
-            progress["next_action"] = f"Check readiness sample {completed} against the original source."
+            progress["next_action"] = "Wait for the same review."
+            progress["work_evidence"] = [f"Fixed sample {completed} in the source reader."]
+            progress["validation_evidence"] = [f"Replayed variant {completed}."]
             if not legacy and completed == eighth:
                 progress["delivery_outcome"] = "primary_goal_outcome"
             progress.update(vision_unchanged_reason="", agent_vision_json=json.dumps({
@@ -671,8 +673,8 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         assert window.get("single_todo_id") == task and window["run_count"] == 6, window
         review = context["review"]
         examples = review["work_comparison"]["examples"]
-        assert [item["todo_id"] for item in examples] == [task, task]
-        assert len({item["evidence_ref"] for item in examples}) == 2
+        assert [item["todo_id"] for item in examples] == [task] * 6
+        assert len({item["evidence_ref"] for item in examples}) == 6
         assert "{evidence_ref}" in review["evidence_read_action_template"]
         replans.append(review)
         reply = _decision(context)
@@ -794,9 +796,13 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     assert prior_plans[0]["vision_patch"]["acceptance_summary"] == "Validate readiness group 1."
     assert len(replans) == 1 and any(t.get("run_count") == 6 for t in replans[0]["triggers"])
     # Check the delivered input outside the host so failures cannot turn into host refusals.
-    latest, earlier = replans[0]["work_comparison"]["examples"]
-    assert "Check readiness sample 6 against the original source." in latest["summary"]
-    assert "Check readiness sample 1 against the original source." in earlier["summary"]
+    latest, earlier, *middle = replans[0]["work_comparison"]["examples"]
+    assert {x["agent_report"]["work_evidence"][0] for x in middle} == {
+        f"Fixed sample {n} in the source reader." for n in range(2, 6)
+    }
+    assert latest["agent_report"] == {"work_evidence": ["Fixed sample 6 in the source reader."],
+                                      "validation_evidence": ["Replayed variant 6."]}
+    assert earlier["agent_report"]["work_evidence"] == ["Fixed sample 1 in the source reader."]
     assert preview()["effective_action"] == "normal_run"
     assert step("validated_progress")["client_turn_id"] == f"{original}.progress.6"
     if interrupt == "portfolio":
@@ -845,7 +851,7 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     step("replan_required")
     assert len(replans) == 2 and completed == 12
     newest = replans[1]["work_comparison"]["examples"][0]
-    assert "Check readiness sample 12 against the original source." in newest["summary"]
+    assert newest["agent_report"]["work_evidence"] == ["Fixed sample 12 in the source reader."]
     assert step("validated_progress")["client_turn_id"] == f"{original}.progress.12"
 
     # Only the chat copy is missing. Keep the execution journal and later

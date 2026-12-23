@@ -38,7 +38,7 @@ def _blocked_review_ack_rows(
 # Inputs to replan_evidence_rows only. Never retain whole runs or other lanes.
 _REPLAN_RUN_FIELDS = (
     *_BLOCKED_REVIEW_ACK_FIELDS, "progress_observation", "classification", "delivery_outcome",
-    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path",
+    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path", "turn_journal_key",
 )
 
 
@@ -210,6 +210,8 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
 
                 if ordered_history:
                     source["history_position"] = history_position
+                if "turn_journal_key" in run:
+                    source["turn_journal_key"] = run["turn_journal_key"]
                 source["json_path"] = run.get("json_path")
                 source["goal_ref"] = run.get("goal_ref")
                 source["agent_vision"] = run.get("agent_vision")
@@ -244,7 +246,8 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
     return rows
 
 
-def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptance: Mapping[str, Any] | None) -> dict[str, Any]:
+def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptance: Mapping[str, Any] | None,
+                       *, scope_only: bool = False) -> dict[str, Any]:
     """Read existing Goal sources; source precedence belongs to TypeScript."""
     def goal_text(value: Any) -> str | None:
         if value is not None and not isinstance(value, str):
@@ -261,6 +264,8 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
         if goal:
             if goal.get("goal_instance_id"):
                 facts["goal_ref"] = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
+            if scope_only:
+                return facts
             facts["registry_objective"] = goal_text(goal.get("objective"))
             path = goal_state_path(goal)
             if path:
@@ -371,7 +376,7 @@ def project_replan_context(
                 include_decisions=bool(agent_id),
                 history_newest_first=history_newest_first),
             **({"settlement_runtime_root": str(Path(str(source_status["runtime_root"])).resolve())}
-               if evidence_ref is None and source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
+               if source_status and source_status.get("runtime_root") and source_status.get("registry") else {}),
             # Canonical caller-owned facts only (retaining `done` anchors for
             # in-process TS backlog hygiene triage). TypeScript joins the
             # declared work with the accepted decision and causally later
@@ -385,7 +390,8 @@ def project_replan_context(
             **({"explore_context": explore_context} if explore_context is not None else {}),
             "evidence_ref": evidence_ref,
             "read_prefix": shlex.join(prefix),
-            "goal_facts": goal_context_facts(source_status, goal_id, goal_acceptance_contract) if evidence_ref is None else {},
+            "goal_facts": goal_context_facts(source_status, goal_id, goal_acceptance_contract,
+                                            scope_only=evidence_ref is not None),
             "from_full_index": bool(source_status and source_status.get("registry") and source_status.get("runtime_root")),
         }, method="work_item.replan_context"))
     except EffectRuntimeRejected as exc:
