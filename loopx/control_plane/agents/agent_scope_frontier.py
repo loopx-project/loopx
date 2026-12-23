@@ -231,6 +231,27 @@ def _agent_scope_route_continuation_replan_candidates(
     )
 
 
+def _guard_provider_revision(guard: Mapping[str, Any]) -> str:
+    direct = guard.get("provider_revision")
+    if isinstance(direct, str) and direct.strip():
+        return direct.strip()
+    frontier = guard.get("agent_scope_frontier")
+    if isinstance(frontier, Mapping):
+        frontier_rev = frontier.get("provider_revision")
+        if isinstance(frontier_rev, str) and frontier_rev.strip():
+            return frontier_rev.strip()
+    interaction = guard.get("interaction_contract")
+    agent_channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    work_context = agent_channel.get("work_context") if isinstance(agent_channel, Mapping) else None
+    user_todos = work_context.get("user_todos") if isinstance(work_context, Mapping) else None
+    authority_read = user_todos.get("authority_read") if isinstance(user_todos, Mapping) else None
+    if isinstance(authority_read, Mapping):
+        rev = authority_read.get("provider_revision")
+        if isinstance(rev, str) and rev.strip():
+            return rev.strip()
+    return ""
+
+
 def ready_deferred_successor_reopen_candidate(
     guard: Mapping[str, Any], *, agent_id: str | None
 ) -> dict[str, str] | None:
@@ -260,6 +281,9 @@ def ready_deferred_successor_reopen_candidate(
     resume_when = str(condition.get("resume_when") or selected.get("resume_when") or "").strip()
     if not resume_when:
         return None
+    expected_provider_revision = _guard_provider_revision(guard)
+    if not expected_provider_revision:
+        return None
     frontier = guard.get("agent_scope_frontier")
     if isinstance(frontier, Mapping):
         deferred_candidates = frontier.get("deferred_resume_candidates")
@@ -276,4 +300,9 @@ def ready_deferred_successor_reopen_candidate(
     )
     condition_kind = str(condition.get("kind") or "resume_condition").strip() or "resume_condition"
     reason = f"resume_condition_satisfied:{receipt_key}" if receipt_key else f"resume_condition_satisfied:{condition_kind}"
-    return {"todo_id": todo_id, "resume_when": resume_when, "reason": reason}
+    return {
+        "todo_id": todo_id,
+        "resume_when": resume_when,
+        "reason": reason,
+        "expected_provider_revision": expected_provider_revision,
+    }

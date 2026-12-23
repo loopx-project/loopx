@@ -33,7 +33,12 @@ from .managed_retry import (
     needs_settlement_journal, steered_wait, task_stop_observation, _owned_execution,
 )
 from .startup_timing import slow_startup
-from .steward_commands import native_agent_todos, native_command, native_goal_source
+from .steward_commands import (
+    NativeStewardCommandError,
+    native_agent_todos,
+    native_command,
+    native_goal_source,
+)
 from .steward_monitor_turns import (
     ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS, ADVANCEMENT_QUOTA_RETRY_PREFIX,
     FOLLOWUP_TARGET_PREFIX,
@@ -478,7 +483,7 @@ def _reopen_ready_deferred_successor(
     actor: dict[str, Any],
     guard: Mapping[str, Any],
     drift_facts: Mapping[str, Any],
-) -> bool:
+) -> str:
     candidate = ready_deferred_successor_reopen_candidate(guard, agent_id=actor["agent_id"])
     if candidate is None:
         record_check(
@@ -488,7 +493,7 @@ def _reopen_ready_deferred_successor(
             action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
             **drift_facts,
         )
-        return False
+        return "blocked"
     try:
         reopened = native_command(
             service.controller,
@@ -500,8 +505,15 @@ def _reopen_ready_deferred_successor(
                 "--status", "open",
                 "--clear-resume-when",
                 "--reason", candidate["reason"],
+                "--update-expected-provider-revision", candidate["expected_provider_revision"],
             ],
         )
+    except NativeStewardCommandError as exc:
+        payload = exc.payload if isinstance(exc.payload, Mapping) else {}
+        code = str(payload.get("code") or payload.get("error_code") or "").strip()
+        if code in {"provider_revision_mismatch", "authority_source_changed"}:
+            return "stale"
+        reopened = None
     except (OSError, ValueError, RuntimeError):
         reopened = None
     if not isinstance(reopened, Mapping) or reopened.get("ok") is not True:
@@ -512,8 +524,8 @@ def _reopen_ready_deferred_successor(
             action=AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value,
             **drift_facts,
         )
-        return False
-    return True
+        return "blocked"
+    return "reopened"
 
 
 @slow_startup("replan_history")
@@ -1011,7 +1023,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
     drift_facts = _inbox_binding_drift_facts(guard)
     operation: str | None = None
     if action == AgentScopeFrontierAction.SUCCESSOR_REPLAN_REQUIRED.value:
-        if not _reopen_ready_deferred_successor(service, actor, guard, drift_facts):
+        if _reopen_ready_deferred_successor(service, actor, guard, drift_facts) == "blocked":
             return None
         previous_actor = actor
         actor, guard = check_continuation(service, actor, effective_reply_routes, session=session_row)

@@ -1931,7 +1931,12 @@ def test_resolve_validated_progress_continuation_resumes_retained_todo_after_set
     )
 
 
-def _ready_deferred_successor_guard(*, agent_id: str = "employee", todo_id: str = "todo_sched_001") -> dict:
+def _ready_deferred_successor_guard(
+    *,
+    agent_id: str = "employee",
+    todo_id: str = "todo_sched_001",
+    provider_revision: str | None = "sqlite:fixture:7",
+) -> dict:
     selected = {
         "todo_id": todo_id,
         "priority": "P0",
@@ -1951,7 +1956,7 @@ def _ready_deferred_successor_guard(*, agent_id: str = "employee", todo_id: str 
             },
         },
     }
-    return {
+    guard: dict[str, object] = {
         "should_run": True,
         "effective_action": "successor_replan_required",
         "selected_todo": selected,
@@ -1961,6 +1966,19 @@ def _ready_deferred_successor_guard(*, agent_id: str = "employee", todo_id: str 
             "deferred_resume_candidates": [selected],
         },
     }
+    if provider_revision is not None:
+        guard["interaction_contract"] = {
+            "agent_channel": {
+                "work_context": {
+                    "user_todos": {
+                        "authority_read": {
+                            "provider_revision": provider_revision,
+                        },
+                    },
+                },
+            },
+        }
+    return guard
 
 
 def test_ready_deferred_successor_reopen_candidate_contract():
@@ -1971,7 +1989,12 @@ def test_ready_deferred_successor_reopen_candidate_contract():
         "todo_id": "todo_sched_001",
         "resume_when": "resume_at:2026-01-01T01:30:00Z",
         "reason": "resume_condition_satisfied:resume_at_abc123",
+        "expected_provider_revision": "sqlite:fixture:7",
     }
+    # Missing canonical provider_revision fails closed so reopen can never bypass atomic CAS.
+    assert ready_deferred_successor_reopen_candidate(
+        _ready_deferred_successor_guard(provider_revision=None), agent_id="employee"
+    ) is None
     # Peer-owned deferred Todo must never be reopened by another agent.
     assert ready_deferred_successor_reopen_candidate(guard, agent_id="peer") is None
     # Unsatisfied resume_condition fails closed.
@@ -2084,6 +2107,7 @@ def test_advance_idle_session_reopens_ready_deferred_successor_and_submits_norma
         "--status", "open",
         "--clear-resume-when",
         "--reason", "resume_condition_satisfied:resume_at_abc123",
+        "--update-expected-provider-revision", "sqlite:fixture:7",
     ]]
     assert service.submit.call_count == 1
     assert service.submit.call_args.kwargs["todo_id"] == "todo_sched_001"
@@ -2132,3 +2156,53 @@ def test_advance_idle_session_deferred_successor_reopen_fails_closed(monkeypatch
     assert status["action"] == "successor_replan_required"
     update_calls = [argv for argv in calls if argv[:2] == ["todo", "update"]]
     assert len(update_calls) == (0 if failure_mode == "cycle_only" else 1)
+
+
+def test_advance_idle_session_rechecks_after_stale_deferred_reopen_revision_mismatch(monkeypatch):
+    from loopx.capabilities.native_chat.steward_commands import NativeStewardCommandError
+
+    calls: list[list[str]] = []
+    guards = iter([
+        _ready_deferred_successor_guard(provider_revision="sqlite:fixture:7"),
+        {
+            "should_run": False,
+            "effective_action": "terminal_no_followup",
+            "selected_todo": None,
+            "automation_cadence_readback": {"eligibility": {"eligible_now": True}},
+        },
+    ])
+
+    def fake_native(_controller, argv, **_kwargs):
+        calls.append(list(argv))
+        if argv[:2] == ["quota", "should-run"]:
+            return next(guards)
+        if argv[:2] == ["todo", "update"]:
+            raise NativeStewardCommandError({
+                "ok": False,
+                "code": "provider_revision_mismatch",
+                "error": "Current revision changed",
+            })
+        raise AssertionError(f"unexpected native_command: {argv}")
+
+    monkeypatch.setattr(continuation, "native_command", fake_native)
+    monkeypatch.setattr(continuation, "_submit_idle_replan", lambda *_a, **_kw: None)
+    service = Mock()
+    service.controller.registry_path = None
+    service.controller._managed_continuation_checks = {}
+    service.store.load_session.return_value = {"continue_goal": True, "continuation_reply_route": None}
+    actor = {
+        "schema_version": "loopx_managed_session_actor_v0",
+        "goal_id": "example",
+        "agent_id": "employee",
+        "session_id": "sess_stale_cas",
+    }
+
+    assert continuation.advance_idle_session(service, actor) is None
+    service.submit.assert_not_called()
+    status = continuation.continuation_status(service.controller, {"session_id": "sess_stale_cas"})
+    assert status["state"] == "waiting"
+    assert [argv[:2] for argv in calls] == [
+        ["quota", "should-run"],
+        ["todo", "update"],
+        ["quota", "should-run"],
+    ]
