@@ -30,6 +30,7 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
   const [basis, setBasis] = useState<TodoDetail | null>(null);
   const [text, setText] = useState('');
   const [priority, setPriority] = useState('');
+  const hasPriorityPrefix = text !== editableTaskText(text);
   const [plan, setPlan] = useState<TodoActionProposal | null>(null);
   const [busy, setBusy] = useState(true);
   const [writing, setWriting] = useState(false);
@@ -85,6 +86,7 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
   useEffect(() => { alive.current = true; void reload(); return () => { alive.current = false; }; }, []);
   const act = async () => {
     if (!current() || held.current || needsRead || !basis) return;
+    if (!plan && hasPriorityPrefix) { field.current?.focus(); return; }
     held.current = true; setBusy(true); setError('');
     focusStep.current = !plan && document.hasFocus() ? { source: document.activeElement, target: 'confirm' } : null;
     try {
@@ -121,7 +123,8 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
     {error && <p role="alert">{error}</p>}
     {saved ? <p role="status">{t('loopx.tasks.edit.saved')}</p> : <>
       <fieldset disabled={busy || !!plan || needsRead}>
-        <label className="dialog-field"><span>{t('loopx.tasks.edit.text')}</span><textarea aria-label={t('loopx.tasks.edit.text')} ref={field} rows={6} value={text} onChange={e => setText(e.target.value)} /></label>
+        <label className="dialog-field"><span>{t('loopx.tasks.edit.text')}</span><textarea aria-label={t('loopx.tasks.edit.text')} aria-invalid={hasPriorityPrefix || undefined} aria-describedby={hasPriorityPrefix ? 'task-edit-priority-hint' : undefined} ref={field} rows={6} value={text} onChange={e => setText(e.target.value)} /></label>
+        {hasPriorityPrefix && <p id="task-edit-priority-hint" role="alert">{t('loopx.tasks.edit.priorityPrefix')}</p>}
         <div role="radiogroup" aria-label={t('loopx.tasks.create.priorityLabel')} className="goal-task-edit-priorities">
           {priorities.map(value => <label key={value}><input type="radio" name="task-edit-priority" value={value} checked={priority === value} onChange={() => setPriority(value)} />{value || t('loopx.tasks.create.priorityNone')}</label>)}
         </div>
@@ -133,7 +136,7 @@ function TaskEditor({ token, goalId, detail, agentId, hostId, scope, onChanged, 
     <div className="dialog-actions">
       <button className="ghost" disabled={writing} onClick={onClose}>{t(saved ? 'common.close' : 'common.cancel')}</button>
       {!saved && (needsRead ? <button disabled={busy} onClick={() => void reload()}>{t('loopx.tasks.edit.read')}</button>
-        : <button className="primary" disabled={busy || !basis || !text.trim() || !!unchanged} onClick={() => void act()}>{t(plan ? 'loopx.tasks.edit.confirm' : 'loopx.tasks.edit.preview')}</button>)}
+        : <button className="primary" disabled={busy || !basis || !text.trim() || !!unchanged || (!plan && hasPriorityPrefix)} onClick={() => void act()}>{t(plan ? 'loopx.tasks.edit.confirm' : 'loopx.tasks.edit.preview')}</button>)}
     </div>
   </DialogSurface>;
 }

@@ -3591,6 +3591,7 @@ export const ja: Messages = {
   'loopx.tasks.blocksCount': (n: number) => `後続 ${n}`,
   'loopx.tasks.edit.open': 'タスクを編集',
   'loopx.tasks.edit.text': 'タスクの説明',
+  'loopx.tasks.edit.priorityPrefix': '説明の先頭にある [P0]–[P4] を削除し、下の優先度を選んでから変更をプレビューしてください。',
   'loopx.tasks.edit.confirmHint': '説明と優先度の変更を確認します。タスクの識別、状態、依存関係、担当は維持されます。',
   'loopx.tasks.edit.continue': '編集を続ける',
   'loopx.tasks.edit.reload': '編集する前にタスクを再取得してください。保存は自動再試行されません。',

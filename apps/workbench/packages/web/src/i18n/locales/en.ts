@@ -3595,6 +3595,7 @@ export const en: Messages = {
   'loopx.tasks.blocksCount': (n: number) => `Unblocks ${n}`,
   'loopx.tasks.edit.open': 'Edit task',
   'loopx.tasks.edit.text': 'Task description',
+  'loopx.tasks.edit.priorityPrefix': 'Remove the leading [P0]–[P4] marker from the description and use the priority options below before previewing changes.',
   'loopx.tasks.edit.confirmHint': 'Confirm description and priority changes; preserve task identity, status, dependencies and ownership.',
   'loopx.tasks.edit.continue': 'Continue editing',
   'loopx.tasks.edit.reload': 'Read the current task again before editing. Saving will not retry automatically.',

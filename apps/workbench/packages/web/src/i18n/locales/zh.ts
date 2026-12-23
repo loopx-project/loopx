@@ -3593,6 +3593,7 @@ export const zh = {
   'loopx.tasks.blocksCount': (n: number) => `解锁 ${n}`,
   'loopx.tasks.edit.open': '编辑任务',
   'loopx.tasks.edit.text': '任务描述',
+  'loopx.tasks.edit.priorityPrefix': '请移除描述开头的 [P0]–[P4] 标记，并使用下方的优先级选项，再预览修改。',
   'loopx.tasks.edit.confirmHint': '确认修改描述和优先级；保留任务身份、状态、依赖和归属。',
   'loopx.tasks.edit.continue': '继续编辑',
   'loopx.tasks.edit.reload': '请重新读取当前任务后再编辑；不会自动重试保存。',
