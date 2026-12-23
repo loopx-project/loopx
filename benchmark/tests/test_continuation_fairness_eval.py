@@ -13,6 +13,7 @@ from benchmark.runtime.continuation_fairness_eval import (
     compute_jain_fairness_index,
     evaluate_paired_continuation_fairness,
     render_continuation_fairness_markdown,
+    summarize_arm,
 )
 from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
 
@@ -338,3 +339,109 @@ def test_cli_json_markdown_and_fail_on_regression_exit_code(tmp_path: Path) -> N
     assert reg_proc.returncode == 2
     assert "premature_closeout_regressed" in reg_proc.stdout
     assert str(tmp_path) not in reg_proc.stdout
+
+
+def test_partial_arm_and_3d_effort_overhead_fail_closed() -> None:
+    # 1. Partial arm coverage (1 of 2 cases measured <5%) must stay None (never True).
+    c1 = CaseTrajectoryRecord.from_mapping(
+        {
+            "case_id": "vliw_1",
+            "arm_id": "treat",
+            "model_id": "gpt-pro",
+            "budget_tier": "8h_active",
+            "total_turns": 10,
+            "acceptance_met": True,
+            "first_acceptance_turn": 8,
+            "closed_proactively": True,
+            "closeout_turn": 8,
+            "effort": {
+                "active_compute_ms": 41_803_867,
+                "excluded_non_active_ms": 66_876_285,
+                "control_plane_wall_overhead_ratio": 0.000321,
+                "control_plane_context_overhead_ratio": 0.000441,
+                "control_plane_tool_overhead_ratio": 0.001211,
+            },
+        }
+    )
+    c2_unmeasured = CaseTrajectoryRecord.from_mapping(
+        {
+            "case_id": "grid_1",
+            "arm_id": "treat",
+            "model_id": "gpt-pro",
+            "budget_tier": "8h_active",
+            "total_turns": 10,
+            "acceptance_met": True,
+            "first_acceptance_turn": 9,
+            "closed_proactively": True,
+            "closeout_turn": 9,
+            "active_compute_ms": 16_389_511,
+            "excluded_non_active_ms": 411_190,
+        }
+    )
+    partial_summary = summarize_arm([c1, c2_unmeasured])
+    assert partial_summary.max_control_plane_overhead_ratio == pytest.approx(0.001211)
+    assert partial_summary.control_plane_overhead_under_5pct is None
+
+    # 2. Complete 3D effort <5% certifies True.
+    full_3d_summary = summarize_arm([c1])
+    assert full_3d_summary.control_plane_overhead_under_5pct is True
+
+    # 3. Partial 3D effort (<5% on 2 dims, 1 dim missing) must stay None.
+    c_partial_3d = CaseTrajectoryRecord.from_mapping(
+        {
+            "case_id": "partial_3d",
+            "arm_id": "treat",
+            "model_id": "gpt-pro",
+            "budget_tier": "8h_active",
+            "total_turns": 5,
+            "acceptance_met": True,
+            "first_acceptance_turn": 4,
+            "closed_proactively": True,
+            "closeout_turn": 4,
+            "effort": {
+                "active_compute_ms": 10_000,
+                "control_plane_wall_overhead_ratio": 0.01,
+                "control_plane_tool_overhead_ratio": 0.02,
+            },
+        }
+    )
+    assert summarize_arm([c_partial_3d]).control_plane_overhead_under_5pct is None
+
+    # 4. Partial 3D effort with a >=5% context violation (real Grid 7.67%) must fail closed as False
+    #    and trigger control_plane_overhead_exceeded_5pct regression flag.
+    c_base = CaseTrajectoryRecord.from_mapping(
+        {
+            "case_id": "grid_1",
+            "arm_id": "base",
+            "model_id": "gpt-pro",
+            "budget_tier": "8h_active",
+            "total_turns": 10,
+            "acceptance_met": True,
+            "first_acceptance_turn": 9,
+            "closed_proactively": False,
+            "closeout_turn": None,
+            "active_compute_ms": 16_389_511,
+            "control_plane_overhead_ratio": 0.01,
+        }
+    )
+    c_grid_over = CaseTrajectoryRecord.from_mapping(
+        {
+            "case_id": "grid_1",
+            "arm_id": "treat",
+            "model_id": "gpt-pro",
+            "budget_tier": "8h_active",
+            "total_turns": 10,
+            "acceptance_met": True,
+            "first_acceptance_turn": 9,
+            "closed_proactively": True,
+            "closeout_turn": 9,
+            "effort": {
+                "active_compute_ms": 16_389_511,
+                "excluded_non_active_ms": 411_190,
+                "control_plane_context_overhead_ratio": 0.076662,
+            },
+        }
+    )
+    rep = evaluate_paired_continuation_fairness([c_base], [c_grid_over])
+    assert rep.treatment.control_plane_overhead_under_5pct is False
+    assert "control_plane_overhead_exceeded_5pct" in rep.regression_flags

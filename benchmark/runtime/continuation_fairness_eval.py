@@ -97,6 +97,9 @@ class CaseTrajectoryRecord:
     agent_turn_counts: dict[str, int]
     priority_inversion_count: int = 0
     control_plane_overhead_ratio: float | None = None
+    control_plane_wall_overhead_ratio: float | None = None
+    control_plane_context_overhead_ratio: float | None = None
+    control_plane_tool_overhead_ratio: float | None = None
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.case_id, "case_id")
@@ -116,6 +119,18 @@ class CaseTrajectoryRecord:
         _optional_non_neg_finite_float(
             self.control_plane_overhead_ratio,
             "control_plane_overhead_ratio",
+        )
+        _optional_non_neg_finite_float(
+            self.control_plane_wall_overhead_ratio,
+            "control_plane_wall_overhead_ratio",
+        )
+        _optional_non_neg_finite_float(
+            self.control_plane_context_overhead_ratio,
+            "control_plane_context_overhead_ratio",
+        )
+        _optional_non_neg_finite_float(
+            self.control_plane_tool_overhead_ratio,
+            "control_plane_tool_overhead_ratio",
         )
 
         if self.acceptance_met:
@@ -178,6 +193,34 @@ class CaseTrajectoryRecord:
         assert self.closeout_turn is not None and self.first_acceptance_turn is not None
         return self.closeout_turn - self.first_acceptance_turn
 
+    @property
+    def measured_control_plane_overhead_ratios(self) -> tuple[float, ...]:
+        return tuple(
+            val
+            for val in (
+                self.control_plane_overhead_ratio,
+                self.control_plane_wall_overhead_ratio,
+                self.control_plane_context_overhead_ratio,
+                self.control_plane_tool_overhead_ratio,
+            )
+            if val is not None
+        )
+
+    @property
+    def max_control_plane_overhead_ratio(self) -> float | None:
+        ratios = self.measured_control_plane_overhead_ratios
+        return max(ratios) if ratios else None
+
+    @property
+    def has_complete_control_plane_overhead(self) -> bool:
+        if self.control_plane_overhead_ratio is not None:
+            return True
+        return (
+            self.control_plane_wall_overhead_ratio is not None
+            and self.control_plane_context_overhead_ratio is not None
+            and self.control_plane_tool_overhead_ratio is not None
+        )
+
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any], *, default_arm_id: str | None = None) -> CaseTrajectoryRecord:
         if not isinstance(raw, Mapping):
@@ -190,6 +233,16 @@ class CaseTrajectoryRecord:
             agent_turn_counts = {str(k): v for k, v in raw_agents.items()}
         else:
             raise ValueError("agent_turn_counts must be a mapping or null")
+        raw_effort = raw.get("effort")
+        effort_map: Mapping[str, Any] = raw_effort if isinstance(raw_effort, Mapping) else {}
+
+        def _pick(key: str, default: Any = None) -> Any:
+            if key in raw and raw.get(key) is not None:
+                return raw.get(key)
+            if key in effort_map and effort_map.get(key) is not None:
+                return effort_map.get(key)
+            return default
+
         return cls(
             case_id=_require_non_empty_str(raw.get("case_id"), "case_id"),
             arm_id=_require_non_empty_str(raw_arm, "arm_id"),
@@ -208,9 +261,9 @@ class CaseTrajectoryRecord:
                 if raw.get("closeout_turn") is None
                 else _require_pos_int(raw.get("closeout_turn"), "closeout_turn")
             ),
-            active_compute_ms=_require_non_neg_int(raw.get("active_compute_ms"), "active_compute_ms"),
+            active_compute_ms=_require_non_neg_int(_pick("active_compute_ms"), "active_compute_ms"),
             excluded_non_active_ms=_require_non_neg_int(
-                raw.get("excluded_non_active_ms", 0),
+                _pick("excluded_non_active_ms", 0),
                 "excluded_non_active_ms",
             ),
             wasted_active_ms_after_acceptance=_require_non_neg_int(
@@ -223,8 +276,20 @@ class CaseTrajectoryRecord:
                 "priority_inversion_count",
             ),
             control_plane_overhead_ratio=_optional_non_neg_finite_float(
-                raw.get("control_plane_overhead_ratio"),
+                _pick("control_plane_overhead_ratio"),
                 "control_plane_overhead_ratio",
+            ),
+            control_plane_wall_overhead_ratio=_optional_non_neg_finite_float(
+                _pick("control_plane_wall_overhead_ratio"),
+                "control_plane_wall_overhead_ratio",
+            ),
+            control_plane_context_overhead_ratio=_optional_non_neg_finite_float(
+                _pick("control_plane_context_overhead_ratio"),
+                "control_plane_context_overhead_ratio",
+            ),
+            control_plane_tool_overhead_ratio=_optional_non_neg_finite_float(
+                _pick("control_plane_tool_overhead_ratio"),
+                "control_plane_tool_overhead_ratio",
             ),
         )
 
@@ -449,14 +514,18 @@ def summarize_arm(records: Sequence[CaseTrajectoryRecord]) -> ArmFairnessSummary
     total_inversions = sum(rec.priority_inversion_count for rec in records)
 
     overheads = [
-        rec.control_plane_overhead_ratio
+        rec.max_control_plane_overhead_ratio
         for rec in records
-        if rec.control_plane_overhead_ratio is not None
+        if rec.max_control_plane_overhead_ratio is not None
     ]
     max_overhead = max(overheads) if overheads else None
-    overhead_ok = (
-        None if max_overhead is None else (max_overhead < CONTROL_PLANE_OVERHEAD_MAX_RATIO)
-    )
+    all_cases_complete = all(rec.has_complete_control_plane_overhead for rec in records)
+    if max_overhead is not None and max_overhead >= CONTROL_PLANE_OVERHEAD_MAX_RATIO:
+        overhead_ok: bool | None = False
+    elif max_overhead is not None and all_cases_complete:
+        overhead_ok = True
+    else:
+        overhead_ok = None
 
     return ArmFairnessSummary(
         arm_id=arm_id,
