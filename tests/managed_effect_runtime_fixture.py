@@ -1,12 +1,23 @@
 """Retire runtimes in a finished test's disposable namespace, via their owner."""
 from __future__ import annotations
 
+from contextlib import suppress
 import os
 from pathlib import Path
 import tempfile
 from uuid import uuid4
 
 from loopx.control_plane import effect_runtime
+
+
+def inherit_implicit_tokenizer_cache(temporary: Path) -> None:
+    """Call before changing the temp root of a fresh worker or module."""
+    if "TIKTOKEN_CACHE_DIR" not in os.environ and "DATA_GYM_CACHE_DIR" not in os.environ:
+        # Preserve tiktoken's implicit, best-effort cache writes across temp roots.
+        caller_cache = Path(tempfile.gettempdir()) / "data-gym-cache"
+        with suppress(OSError):
+            if caller_cache.is_dir():
+                (temporary / caller_cache.name).symlink_to(caller_cache, target_is_directory=True)
 
 
 def capture_disposable_effect_runtimes(root: Path) -> list[tuple[Path, str]]:
