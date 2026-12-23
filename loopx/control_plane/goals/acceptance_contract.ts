@@ -446,9 +446,11 @@ export function readGoalAcceptanceAuthority(head: JsonObject, goalId: string): G
 }
 
 export function readGoalAcceptance(head: JsonObject, goalId: string): AcceptanceState | null {
-  const authority = readGoalAcceptanceAuthority(head, goalId);
-  if (authority.kind === "legacy") return authority.state;
-  return authority.owner_matches ? authority.state : null;
+  return ownedAcceptanceState(readGoalAcceptanceAuthority(head, goalId));
+}
+
+function ownedAcceptanceState(authority: GoalAcceptanceAuthority): AcceptanceState | null {
+  return authority.kind === "legacy" || authority.owner_matches ? authority.state : null;
 }
 
 export function bindGoalAcceptanceStateOwner(
@@ -562,13 +564,12 @@ export class GoalAcceptanceRead {
     return state && criteria.length ? structuredClone({revision: state.revision, digest: state.digest, criteria}) : null;
   }
 
-  private checks(): JsonObject {
+  private checks(): JsonObject & {tasks?: AcceptanceTask[]} {
     const authority = this.readAuthority();
     const exactProjection = authority.kind === "exact"
       ? {lifecycle_state: authority.lifecycle.state, goal_ref: authority.lifecycle.goal_ref}
       : {};
-    const state = authority.kind === "legacy" ? authority.state
-      : authority.owner_matches ? authority.state : null;
+    const state = ownedAcceptanceState(authority);
     if (!state || authority.kind === "exact" && authority.lifecycle.state !== "active") {
       return {...exactProjection};
     }
@@ -600,6 +601,27 @@ export class GoalAcceptanceRead {
         contract_digest: receipt.contract_digest, todo_id: receipt.todo_id, results: receipt.results} : null};
   }
 
+  /** Checkpoint recovery needs the original owner document and only current,
+   * bound failures. Leave selection of the admitted work to the checkpoint. */
+  checkpointFacts(): JsonObject {
+    const authority = this.readAuthority();
+    const state = ownedAcceptanceState(authority);
+    const receipt = state?.verification;
+    const acceptance = {revision: state?.revision ?? null, contract_digest: state?.digest ?? null,
+      contract: state?.document ?? null};
+    if (!receipt?.results.some(result => !result.passed)) return {acceptance};
+    const checks = this.checks();
+    if (checks.status !== "failed" || !checks.tasks) return {acceptance};
+    const failed = new Set(receipt.results.filter(result => !result.passed).map(result => result.criterion_id));
+    const failures = checks.tasks.flatMap(task => {
+      if (!task.applicable || task.state !== "ready" ||
+          (receipt.todo_id !== null && receipt.todo_id !== task.todo_id)) return [];
+      const ids = task.criterion_ids.filter(id => failed.has(id));
+      return ids.length ? [{todo_id: task.todo_id, criterion_ids: ids}] : [];
+    });
+    return {acceptance, failed_checks: failures};
+  }
+
   contract(registeredAgents?: unknown): JsonObject {
     const checks = structuredClone(this.checks());
     const outcomes = projectGoalOutcomes(this.head, this.goalId, checks, registeredAgents);
@@ -615,8 +637,7 @@ export class GoalAcceptanceRead {
 
   workGuards(todoIds: readonly string[]): Record<string, JsonObject> {
     const authority = this.readAuthority();
-    const state = authority.kind === "legacy" ? authority.state
-      : authority.owner_matches ? authority.state : null;
+    const state = ownedAcceptanceState(authority);
     if (!state) return {};
     this.validateTodoReadModel();
     const todos = this.read.todoIndex.todos, bindings = this.bindingIndex(state);

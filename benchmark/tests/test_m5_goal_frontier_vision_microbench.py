@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -57,3 +58,53 @@ def test_real_recovery_reduces_peak_and_cumulative_replay() -> None:
     assert row["head"]["efficiency"]["replay_input_tokens"] == sum(samples)
     assert row["comparison"]["deltas"]["peak_context_tokens"] < 0
     assert row["comparison"]["deltas"]["replay_input_tokens"] < 0
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_same_evidence_reuse_costs_less_than_reauthoring(
+    tmp_path: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch, provider: str,
+) -> None:
+    """Compare complete replies only after both arms preserve the same outcome."""
+    from tests.control_plane import test_checkpoint_read_context as checkpoint
+    from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
+
+    monkeypatch.setattr(checkpoint, "_run_cli", checkpoint._run_cli_in_process)
+    packet = checkpoint._export_vision(tmp_path)
+    author = ("--agent-vision-json", str(packet))
+
+    def recover(root: Path, *, reuse: bool) -> list[dict]:
+        root.mkdir()
+        project, runtime, registry, binding, delivery, original = checkpoint._missing(
+            root, provider=provider, vision=packet)
+
+        def cli(*args: str) -> dict:
+            code, result = checkpoint._run_cli_in_process(registry, runtime, *args, cwd=project)
+            assert code == 0, result
+            return result
+
+        read = cli("checkpoint-context", *binding)
+        prior = read["basis"]["agent_vision"]
+        assert prior["path_delta"]["evidence_refs"] == ["requirement:export"]
+        update = ("--vision-unchanged-reason", "The evidence still supports the scoped export.") if reuse else author
+        result = cli(*delivery, "--checkpoint-read-context", read["read_context_id"], *update)
+        saved = result["vision_checkpoint"]
+        assert saved["satisfied"] and not saved.get("acceptance_gaps")
+        assert result["settlement_identity"] == original["settlement_identity"]
+        assert checkpoint._spend_run_count(runtime) == 0
+        if reuse:
+            assert saved["decision"] == "unchanged_with_reason" and result.get("agent_vision") is None
+            assert saved["continuity_basis"]["vision_generated_at"] == prior["generated_at"]
+        else:
+            assert saved["decision"] == "patched"
+            for field in ("path_delta", "vision_patch"):
+                assert result["agent_vision"][field] == prior[field]
+        return [read, result]
+
+    with managed_module_sqlite_runtime(tmp_path_factory, prefix="vision-replay-"):
+        rewritten = recover(tmp_path / "a", reuse=False)
+        reused = recover(tmp_path / "b", reuse=True)
+    # Count outside the isolated provider temp directory so both use the host tokenizer cache.
+    rewrite = metrics.EfficiencyMetrics(**metrics.replay_context(rewritten))
+    reuse = metrics.EfficiencyMetrics(**metrics.replay_context(reused))
+    assert 0 < reuse.peak_context_tokens < rewrite.peak_context_tokens
+    assert 0 < reuse.replay_input_tokens < rewrite.replay_input_tokens
