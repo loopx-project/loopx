@@ -782,6 +782,7 @@ class ChatSessionLifecycleMixin:
                     permission_mode="unrestricted_explicit",
                 )
             return ClaudeCodeAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 claude_bin=self.claude_bin, work_dir=work_dir, resume_thread_id=resume_thread_id, tool_scope="read_only",
                 context_summary=f"{goal_id}: {objective}".strip() if goal_id is not None else objective.strip(),
                 model=agent_config.get("model") if agent_config else None)
