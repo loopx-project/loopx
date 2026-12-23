@@ -374,3 +374,60 @@ def test_reopen_append_preserves_jsonl_boundary_when_trailing_newline_missing(
     with pytest.raises(ValueError, match="Corrupt ledger JSONL"):
         ActiveClockLedger.open(trunc_path)
     assert trunc_path.read_bytes() == corrupt_bytes
+
+
+def test_crash_after_first_slice_fsync_preserves_unsplit_retry_failure(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 1. Partial crash after persisting & fsyncing slice 0 of a turn with unsplit retries
+    # MUST NOT report active_budget_met=True / exit 0 when reopened.
+    crash_path = tmp_path / "crash_prefix.jsonl"
+    ledger = ActiveClockLedger.open(crash_path)
+    ledger.append_interval("active_compute", 0.0, 28_790.0)
+
+    orig_persist = ledger._persist_record
+    persisted_in_turn = 0
+
+    def _persist_then_crash(record: object) -> None:
+        nonlocal persisted_in_turn
+        orig_persist(record)  # type: ignore[arg-type]
+        persisted_in_turn += 1
+        if persisted_in_turn == 1:
+            raise RuntimeError("simulated_crash_after_first_slice_fsync")
+
+    monkeypatch.setattr(ledger, "_persist_record", _persist_then_crash)
+    with pytest.raises(RuntimeError, match="simulated_crash_after_first_slice_fsync"):
+        ledger.record_turn_with_retry_slices(
+            28_790.0,
+            28_820.0,
+            retry_windows=[(28_800.0, 28_805.0)],
+            reported_retry_count=2,
+        )
+
+    rc = main(["summarize", "--ledger", str(crash_path), "--min-active-seconds", "28800"])
+    assert rc == 2
+    crash_summary = json.loads(capsys.readouterr().out)
+    assert crash_summary["active_compute_seconds"] == pytest.approx(28_800.0)
+    assert crash_summary["unsplit_retry_count"] == 1
+    assert crash_summary["retry_splitting_verified"] is False
+    assert crash_summary["active_budget_met"] is False
+
+    # 2. Full turn persistence without crash MUST record unsplit_retry_count once (no double count).
+    full_path = tmp_path / "full_turn.jsonl"
+    full_ledger = ActiveClockLedger.open(full_path)
+    full_ledger.append_interval("active_compute", 0.0, 28_790.0)
+    created = full_ledger.record_turn_with_retry_slices(
+        28_790.0,
+        28_820.0,
+        retry_windows=[(28_800.0, 28_805.0)],
+        reported_retry_count=2,
+    )
+    assert len(created) == 3
+    assert [r.unsplit_retry_count for r in created] == [1, 0, 0]
+    rc_full = main(["summarize", "--ledger", str(full_path), "--min-active-seconds", "28800"])
+    assert rc_full == 2
+    full_summary = json.loads(capsys.readouterr().out)
+    assert full_summary["unsplit_retry_count"] == 1
+    assert full_summary["retry_splitting_verified"] is False
+    assert full_summary["active_budget_met"] is False
+

@@ -463,7 +463,10 @@ class ActiveClockLedger:
         base_detail = _validate_public_safe_detail(detail)
         created: list[IntervalRecord] = []
         for idx, (kind, s_start, s_end) in enumerate(slices):
-            slice_unsplit = unsplit if idx == len(slices) - 1 else 0
+            # Record known unsplit retries on the first persisted slice (and 0 on
+            # subsequent slices of the same turn) so any crash-truncated prefix
+            # that adds active time still preserves the unsplit-retry failure.
+            slice_unsplit = unsplit if idx == 0 else 0
             created.append(
                 self.append_interval(
                     kind,
