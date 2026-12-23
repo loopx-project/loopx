@@ -6,9 +6,10 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import venv
 
 import pytest
+
+from tests.browser_backend_fixture import browser_environment as environment, create_bare_python
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,24 +28,7 @@ process.exit(result.status ?? 1);
 
 @pytest.fixture
 def bare_python(tmp_path: Path) -> Path:
-    target = tmp_path / "python environment"
-    venv.EnvBuilder(with_pip=False).create(target)
-    python = target / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    probe = subprocess.run(
-        [str(python), "-I", "-c", "import importlib.util; assert importlib.util.find_spec('loopx') is None"],
-        check=True, capture_output=True, text=True,
-    )
-    assert probe.stdout == ""
-    return python
-
-
-def environment(python: Path, tmp_path: Path, *, installed: bool = False) -> dict[str, str]:
-    env = dict(os.environ)
-    for key in ("PYTHONPATH", "PYTHONHOME", "LOOPX_TEST_PYTHON", "LOOPX_PYTHON_BIN", "LOOPX_PYTHON", "VIRTUAL_ENV"):
-        env.pop(key, None)
-    env["LOOPX_PYTHON_BIN" if installed else "LOOPX_TEST_PYTHON"] = str(python)
-    env.update(TMPDIR=str(tmp_path), TEMP=str(tmp_path), TMP=str(tmp_path))
-    return env
+    return create_bare_python(tmp_path)
 
 
 def launch(code: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:

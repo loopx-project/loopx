@@ -1120,6 +1120,7 @@ function AgentConversations({
         <StewardWorkSteps
           key={liveTurn.turnId}
           live
+          compactLive
           turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
           startedAt={liveTurn.startedAt}
           statusSteps={liveTurn.steps}
