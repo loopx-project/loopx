@@ -322,3 +322,44 @@ def test_usage_summary_keeps_ambiguous_and_adjacent_spends_charged() -> None:
     )["spent_slots"] == 2
     assert adjacent["totals"]["quota_spend_slots_24h"] == 2
     assert adjacent["goals"][0]["quota_spend_slots_24h"] == 2
+
+
+def test_nonexact_void_keeps_two_spends_that_share_one_stored_timestamp(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    _write_spend(runtime_root, STORED_AT, name="first")
+    _write_spend(runtime_root, STORED_AT, name="second")
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=UTC_Z,
+        before=_decision(4),
+    )
+    assert preview["ok"] is False
+    assert "exact stored generated_at" in str(preview["reason"])
+
+    now = datetime(2026, 8, 31, 2, 0, tzinfo=timezone.utc)
+    runs = [
+        _quota_run(GOAL_ID, STORED_AT, "quota_slot_spent"),
+        _quota_run(GOAL_ID, STORED_AT, "quota_slot_spent"),
+        _quota_run(
+            GOAL_ID,
+            "2026-08-31T09:05:00+08:00",
+            "quota_slot_voided",
+            voided_run_generated_at=UTC_Z,
+        ),
+    ]
+    goal = {"id": GOAL_ID, "quota": {"compute": 1.0, "window_hours": 24, "slot_minutes": 1}}
+    summary = build_usage_summary(
+        {"runs": runs},
+        parse_timestamp=parse_timestamp,
+        now=now,
+    )
+
+    assert goal_quota_with_spend_ledger(goal, runs[:2], now=now)["spent_slots"] == 4
+    assert goal_quota_with_spend_ledger(goal, runs, now=now)["spent_slots"] == 4
+    assert summary["totals"]["quota_spend_slots_24h"] == 4
+    assert summary["totals"]["quota_spend_slots_7d"] == 4
+    assert summary["goals"][0]["quota_spend_slots_24h"] == 4
+    assert summary["goals"][0]["quota_spend_slots_7d"] == 4
