@@ -770,6 +770,7 @@ class ChatSessionLifecycleMixin:
                 from .oar_chat_adapter import OarChatAdapter
 
                 return OarChatAdapter.start(
+                    idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                     runtime_id="claude",
                     display_name="Claude Code",
                     work_dir=work_dir,
@@ -798,7 +799,7 @@ class ChatSessionLifecycleMixin:
                 objective=self._session_objective(
                     goal_id=goal_id, objective=objective, project_coordination=project_coordination and not execution_mode),
                 work_dir=work_dir, provider=str(profile["provider"]), model=model, reasoning_effort=reasoning_effort,
-                timeout_sec=self.hard_timeout_sec if self.hard_timeout_sec is not None else 900.0,
+                timeout_sec=self.hard_timeout_sec, idle_timeout_sec=self.idle_timeout_sec,
                 # The adapter replays visible history when opening a fresh native session.
                 history=list(history or []), credential=_runtime.operator_credential_pair(self))
         if agent_id in {"anthropic-api", "openai-api"}:
@@ -853,6 +854,7 @@ class ChatSessionLifecycleMixin:
                     **oar_config,
                 }
             return OarChatAdapter.start(
+                idle_timeout_sec=self.idle_timeout_sec, hard_timeout_sec=self.hard_timeout_sec,
                 runtime_id=oar_spec["runtime_id"],
                 display_name=oar_spec["display_name"],
                 work_dir=work_dir,

@@ -213,6 +213,8 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     assert not resumed
     sid = session["session_id"]
     original_thread = session["upstream_thread_id"]
+    assert runtime.adapters[sid].idle_timeout_sec is runtime.adapters[sid].hard_timeout_sec is None
+    runtime.idle_timeout_sec, runtime.hard_timeout_sec = 17.0, 31.0
     history = store.messages(sid)
     runtime.adapters.pop(sid).close_session()
 
@@ -246,6 +248,7 @@ def test_managed_oar_requires_the_selected_model_and_effort_on_open_and_restore(
     observed = dict(selection)
     for mismatch in mismatches:
         current = restore()
+        assert (current.idle_timeout_sec, current.hard_timeout_sec) == (17.0, 31.0)
         assert restore() is current
         key, = client.live_sessions
         client.selections[key].update(mismatch)
