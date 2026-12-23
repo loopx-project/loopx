@@ -1113,6 +1113,74 @@ def test_managed_spend_preserves_refusals_on_fresh_admission(steward, tmp_path, 
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_spend_recovers_stale_canonical_source_preview_without_rerunning_work(
+    steward, tmp_path, monkeypatch, provider,
+):
+    from loopx.cli_commands import turn_run_once
+    from loopx.capabilities.native_chat.managed_goal_continuation import advancement_turn_id
+    from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+    service, sid, actor, tid, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=False)
+    store, runtime, *_ = steward
+    _, root = commands.native_goal_source(runtime, actor["goal_id"])
+    index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
+    real_spend = turn_run_once.spend_quota_slot
+    attempts: list[str] = []
+
+    def stale_preview_then_succeed(*args, **kwargs):
+        effect_ref = kwargs.get("effect_ref")
+        identity = SettlementIdentity(
+            goal_id=kwargs["goal_id"],
+            agent_id=kwargs["agent_id"],
+            todo_id=kwargs.get("todo_id"),
+            turn_instance_id=kwargs["turn_instance_id"],
+            replan_obligation_id=kwargs.get("replan_obligation_id"),
+        )
+        attempts.append(str(effect_ref))
+        if len(attempts) <= 2:
+            return {
+                "ok": False,
+                "appended": False,
+                "mode": "spend-slot",
+                "dry_run": False,
+                "error_code": StaleCanonicalQuotaSourceError.code,
+                "reason": "The canonical source changed during the spend preview.",
+                "effect_ref": effect_ref,
+                "settlement_identity": identity.as_dict(),
+            }
+        return real_spend(*args, **kwargs)
+
+    monkeypatch.setattr(turn_run_once, "spend_quota_slot", stale_preview_then_succeed)
+    owner_row = next(row for row in commands.native_agent_todos(runtime, actor) if row["todo_id"] == tid)
+    accepted, created = service.submit(
+        sid, agent_id=actor["agent_id"], operation_id=advancement_turn_id(owner_row), todo_id=tid, _automatic=True,
+    )
+    assert created
+    turn = runtime.wait_for_turn(session_id=sid, turn_id=accepted["turn_id"], timeout_sec=45)
+    result = turn["response"]["native_loopx"]
+    req = turn["loopx_request"]
+    ref = result["receipt"]["settlement_effect_id"] + "#quota_spend"
+    assert result["result_kind"] == "quota_spend_failed" and result["quota_slot_spend_count"] == 0
+    assert result.get("error_code") == StaleCanonicalQuotaSourceError.code
+    assert len(attempts) == 2 and not progress.recovered_progress(store, turn)
+
+    saved = capture.read_bytes()
+    facts = progress._settlement_facts(service, turn, result, root)
+    assert facts["pending_spend"] and service.admit(req, progress_settlement=facts)["retry_spend"]
+    assert progress.settle_idle_progress(service, req["actor"])
+    assert not progress.settle_idle_progress(service, req["actor"])
+
+    recovered = progress.recovered_progress(store, turn)
+    assert recovered and recovered["receipt"]["settlement_effect_id"] + "#quota_spend" == ref
+    assert len(attempts) == 3
+    assert capture.read_bytes() == saved
+    path = progress.turn_journal_path(root, goal_id=actor["goal_id"], turn_key=result["resume_turn_key"])
+    assert progress.load_turn_journal(path)["host_attempt_count"] == 1
+    rows = [json.loads(line) for line in index.read_text().splitlines()]
+    assert sum(row.get("effect_ref") == ref for row in rows) == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_automatic_wake_keeps_attempt_until_prior_execution_lease_ends(steward, tmp_path, monkeypatch, provider):
     from loopx.capabilities.native_chat import managed_goal_continuation as continuation
     from test_native_steward_private import finish
