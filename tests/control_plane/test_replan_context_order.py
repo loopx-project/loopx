@@ -603,3 +603,59 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo(extra):
     assert not result["accepted"]
     assert result["reason_code"] == "stride_review_basis_mismatch"
     assert "bound Todo" in result["reason"]
+
+
+def test_periodic_review_ignores_retired_history_before_ranking_and_replay(tmp_path):
+    from loopx.control_plane.work_items.replan_context_codec import replay_stride_review_evidence
+
+    goal, agent = "evidence-goal", "agent-a"
+    current = {"goal_id": goal, "goal_instance_id": "ginst_" + "a" * 32}
+    retired = {**current, "goal_instance_id": "ginst_" + "b" * 32}
+    registry = tmp_path / "registry.json"
+    registry.write_text(json.dumps({"goals": [{"id": goal, "repo": str(tmp_path),
+                                               "goal_instance_id": current["goal_instance_id"]}]}))
+    index = tmp_path / "goals" / goal / "runs/index.jsonl"
+    index.parent.mkdir(parents=True)
+    _, decision, work = _rows()
+    decision["agent_vision"]["todo_delta"] = ["retain:todo-a"]
+    active = [dict(row, goal_ref=current) for row in (decision, work)]
+    obligation = {"obligation_id": "replan-4444444444444444", "agent_id": agent,
+                  "triggers": [{"kind": "periodic_review_due", "agent_id": agent}]}
+
+    def project(rows):
+        index.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return project_replan_context(goal_id=goal, agent_id=agent, runs=(), obligation=obligation,
+            source_status={"registry": str(registry), "runtime_root": str(tmp_path), "run_history": {"runs": []}})
+
+    clean = project(active)
+    ref = _assert_followthrough(clean)["observations"][0]["evidence_ref"]
+    # Newer records from another lifetime reuse the exact Goal, Agent and Todo names.
+    flood = [{**work, "goal_ref": retired, "generated_at": f"2026-08-19T02:00:{i:02}Z",
+              "progress_observation": {**work["progress_observation"], "surface_id": f"retired-{i}"}}
+             for i in range(32)]
+    note = {"goal_id": goal, "agent_id": agent, "generated_at": "2026-08-19T04:00:00Z",
+            "health_check": "A different recovery path was needed.", "goal_ref": current}
+    changed = project([*active, note])
+    assert changed["context_id"] != clean["context_id"]
+    note_ref, = {row["evidence_ref"] for row in changed["evidence"]} - {row["evidence_ref"] for row in clean["evidence"]}
+    history = [*active, *flood, {**note, "goal_ref": retired}]
+    before = project(history)
+    assert before == clean
+    assert ref in {row["evidence_ref"] for row in before["evidence"]}
+    replay = replay_stride_review_evidence(context=before, review={"evidence_refs": [ref, note_ref]},
+        runs=reversed(history))
+    accepted, unavailable = replay["citations"]
+    assert accepted["linked_todo_ids"] == ["todo-a"] and accepted["subsequent"]
+    assert not unavailable["available"]
+    original = index.read_bytes()
+    for citation, expected in [(ref, 0), (note_ref, 1)]:
+        cli = subprocess.run([sys.executable, "-m", "loopx.entrypoint", "--format", "json",
+            "--registry", str(registry), "--runtime-root", str(tmp_path), "history",
+            "--goal-id", goal, "--agent-id", agent, "--evidence-ref", citation],
+            text=True, capture_output=True, timeout=60)
+        assert cli.returncode == expected, cli.stdout + cli.stderr
+        if expected:
+            assert "unavailable" in json.loads(cli.stdout)["error"] and note["health_check"] not in cli.stdout
+        else:
+            assert json.loads(cli.stdout)["evidence"]["evidence_ref"] == ref
+    assert index.read_bytes() == original

@@ -726,8 +726,11 @@ test("another lane or retired Goal instance never supplies current decision evid
   const oldRef = {goal_id: "goal-a", goal_instance_id: "instance-old"};
   const currentRef = {...oldRef, goal_instance_id: "instance-current"};
   const old = {...valid, _source_facts: {...valid._source_facts, goal_ref: oldRef}};
-  assert.equal(projectReplanContext({...strideRequest, goal_facts: {goal_ref: currentRef}, rows: [old]})
-    .decision_followthrough, undefined);
+  const exact = {...strideRequest, goal_facts: {goal_ref: currentRef}};
+  const empty = projectReplanContext({...exact, rows: []});
+  for (const foreign of [old, other, valid]) {
+    assert.deepEqual(projectReplanContext({...exact, rows: [foreign]}), empty);
+  }
   const current = {...valid, _source_facts: {...valid._source_facts, goal_ref: currentRef}};
   assert.deepEqual(((projectReplanContext({...strideRequest, goal_facts: {goal_ref: currentRef}, rows: [current]})
     .decision_followthrough as JsonObject).previous_decision as JsonObject).goal_ref, currentRef);
