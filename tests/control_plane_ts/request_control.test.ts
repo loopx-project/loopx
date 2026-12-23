@@ -168,7 +168,7 @@ test("only a current adopted amendment can suggest a missing task link", () => {
   assert.equal(hint({linked_todos: [{todo_id: "todo_other"}]}), message);
   assert.equal(amendmentWorkLinkGuidance({...f.entry(), request_control: {}}, supplied, advice()), undefined);
   for (const change of [{kind: "settled"}, {recorded_decision: null}, {recorded_decision: "reject"},
-    {evidence_unavailable: true}, {peer_input_unavailable: true},
+    {evidence_unavailable: true}, {input_statuses: ["changed"]},
     {linked_todos: [{todo_id: terminal.todo_id, status: "open"}]},
     {linked_todos: [{todo_id: "todo_other", handoff_confirmed: true}]},
     {linked_todos: Array.from({length: 16}, (_, i) => ({todo_id: "todo_other" + i}))}]) {
