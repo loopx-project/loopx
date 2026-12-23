@@ -143,6 +143,12 @@ matching Todo settlement identity and report `outcome_progress` or
 `primary_goal_outcome`. A typed observation must be `advanced`. This checks
 attribution only. Adding a descriptive plan entry leaves the binding intact.
 Other requirements for a full review still apply.
+When `decision_followthrough` contains an attributable subsequent record for the
+bound Todo, `previous_review` must cite its canonical `evidence_ref` and classify
+at least one of `adoption`, `information_gain`, or `goal_gain` from that evidence.
+Keeping all three values `unknown` is reserved for the honest no-history case;
+a citation alone does not turn an all-unknown review into an evaluation. If a
+record belongs to another Todo, omit it and reassess the bound Todo instead.
 If progress is uncertain, choose `true` and reassess
 without having to switch tasks.
 
@@ -172,6 +178,11 @@ cannot establish the benefit of the other branch.
 `evidence_ref`。记录须匹配任务结算身份，结果为 `outcome_progress` 或
 `primary_goal_outcome`，如有类型化观察则须为 `advanced`。此检查只确认归属。
 附加计划说明不改变原任务绑定，仍须遵守其他完整复盘要求。
+若 `decision_followthrough` 已有该绑定任务的可归属后续记录，
+`previous_review` 必须引用其规范 `evidence_ref`，并基于该证据至少判断
+`adoption`、`information_gain`、`goal_gain` 其中一项。三项全为 `unknown`
+只适用于确实没有后续记录的诚实未知；仅有引用不能把全 unknown 变成复盘。
+如果记录属于另一个 Todo，应忽略它并重新检查绑定任务。
 进展存疑时选 `true` 复盘，仍可保留原任务。写回时当前执行者仍须能执行所保留的绑定任务，
 其他可执行任务不能替代它。
 其他触发条件的门禁保持不变。验证工作后只结算一次，中断时恢复原效果。

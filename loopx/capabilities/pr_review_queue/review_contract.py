@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
-import os
-from pathlib import Path
 from typing import Any
 
 from .review_body import (
@@ -22,80 +20,17 @@ from .repository_profile import (
     area_classification,
     is_behavior_bearing_areas,
 )
+from .private_verify_tree import (
+    PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA as PRIVATE_VERIFY_TREE_EXECUTION_SCHEMA,
+    PRIVATE_VERIFY_TREE_MOUNT_SCHEMA as PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
+    PRIVATE_VERIFY_TREES_MOUNT_ENV as PRIVATE_VERIFY_TREES_MOUNT_ENV,
+    private_verify_tree_applicability,
+    resolve_private_verify_tree_mount,
+)
 from .visual_assessment import VISUAL_ASSESSMENT
 
 # Increment when review requirements change without changing the packet shape.
 REVIEW_POLICY_REVISION = 28
-
-PRIVATE_VERIFY_TREES_MOUNT_ENV = "LOOPX_PRIVATE_VERIFY_TREES_DIR"
-PRIVATE_VERIFY_TREE_MOUNT_SCHEMA = "private_verify_tree_mount_v0"
-
-
-def resolve_private_verify_tree_mount(
-    *,
-    mount_dir: str | Path | None = None,
-    goal: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """Resolve optional private VerifyTree pack mount without leaking local paths."""
-    raw_dir: object = mount_dir
-    if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
-        raw_dir = os.environ.get(PRIVATE_VERIFY_TREES_MOUNT_ENV)
-    if (raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip())) and isinstance(goal, Mapping):
-        metadata = goal.get("metadata")
-        if isinstance(metadata, Mapping):
-            raw_dir = metadata.get("private_verify_trees_dir")
-        if raw_dir is None or (isinstance(raw_dir, str) and not raw_dir.strip()):
-            raw_dir = goal.get("private_verify_trees_dir")
-    text = str(raw_dir).strip() if isinstance(raw_dir, (str, Path)) else ""
-    if not text:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "skipped_unmounted_public_contributor",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    try:
-        root = Path(text).expanduser()
-        if not root.is_dir():
-            return {
-                "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-                "status": "unavailable_unmounted",
-                "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-                "public_redaction_required": True,
-            }
-        packs_dir = root / "packs"
-        if packs_dir.is_dir():
-            pack_entries = [
-                entry for entry in packs_dir.iterdir()
-                if not entry.name.startswith(".") and (entry.is_dir() or entry.suffix in {".json", ".py"})
-            ]
-            has_content = bool(pack_entries)
-            pack_count = len(pack_entries)
-        else:
-            root_entries = [entry for entry in root.iterdir() if not entry.name.startswith(".")]
-            has_content = bool(root_entries)
-            pack_count = 0
-    except OSError:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "unavailable_unmounted",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    if not has_content:
-        return {
-            "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-            "status": "unavailable_empty_mount",
-            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-            "public_redaction_required": True,
-        }
-    return {
-        "schema_version": PRIVATE_VERIFY_TREE_MOUNT_SCHEMA,
-        "status": "mounted_available",
-        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
-        "pack_count": pack_count,
-        "public_redaction_required": True,
-    }
 
 # Agent-consumed prose is observable behavior even when JSON shape is stable.
 # Reuse the existing semantic verdicts; this is evidence within the same review.
@@ -1669,6 +1604,7 @@ def build_review_plan(
     )
     plan: dict[str, Any] = {
         "schema_version": "pull_request_review_plan_v1",
+        "suggested_reasoning_effort": _as_mapping(item.get("main_regression_analysis")).get("suggested_reasoning_effort"),
         "contract_ref": "agent_response_contract.review_execution_contract",
         "target": {
             **({"repository": item_repository} if item_repository else {}),
@@ -1678,6 +1614,11 @@ def build_review_plan(
             "exact_head_key": target_key,
         },
         "private_verify_tree_mount": mount_status,
+        "private_verify_tree_applicability": private_verify_tree_applicability(
+            areas=areas,
+            area_classes=area_classes,
+            mount_status=mount_status,
+        ),
         "applicability": {
             "areas": sorted(areas),
             "code_change": code_change,
@@ -1786,6 +1727,7 @@ def build_agent_response_contract(*, wait_for_ci: bool = True) -> dict[str, Any]
             "Receive incoming review requests through decision_procedure.establish_goal before selecting the capability-ranked actionable review_sequence; request-scoped exact-head selection may override ordering only, while Todo or monitor prose must not replace the stable policy.",
             "Before evidence commands, obey pull_requests[].review_action_kind. A null action stays in pull_requests inventory but is excluded from review_sequence, carries no execution artifacts, and remains readback-only; generic re-review wording selects the PR but does not force duplicate evidence for an already concluded or merged no-action row.",
             "Execute each non-null pull_requests[].review_plan against the shared review_execution_contract before drafting prose.",
+            "Use suggested_reasoning_effort only as starting guidance. Inspect the exact diff for behavioral or policy changes. A reviewer may use medium effort for a verified type-only cleanup or forwarding shim after checking its callers and compatibility. Preserve required evidence, independent review, and the actual runtime-reported effort.",
             "Do not infer verified evidence from title, labels, changed-file counts, metadata_risk_hint, or green CI alone.",
             ("Observe available CI alongside repository-native validation. APPROVE does not require every CI job to finish or succeed when independent current evidence covers the changed invariants; pending CI is a separate merge-readiness hold. Keep missing decisive coverage and material current failures blocking, and apply validation_matrix's evidence_scope to history." if wait_for_ci else "Do not fetch, poll, or wait for CI for review or merge readiness. repository_required_checks means repository-native local validation; attribute base-equivalent failures and keep missing affected-invariant evidence blocking."),
             "Recheck the exact remote head before verdict and publication.",

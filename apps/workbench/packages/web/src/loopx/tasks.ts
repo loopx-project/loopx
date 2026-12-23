@@ -820,6 +820,20 @@ export async function fetchGoalTodoDetail(
   return parseGoalTodoDetail(raw, options.role ?? 'agent');
 }
 
+// Only display a complete observation from the selected reply. Missing is normal
+// on older replies. Malformed evidence must not erase an independent disposition.
+function returnCheck(input: unknown) {
+  if (input === undefined) return undefined;
+  const { state, ref, sha256, criterion_id, checked_at } = rec(input);
+  if ((state !== 'current' && state !== 'stale' && state !== 'unavailable')
+    || typeof ref !== 'string' || ref.length > 512 || ref !== ref.trim() || /[\\:\x00-\x1f]/.test(ref)
+    || ref.split('/').some(part => !part || part === '.' || part === '..')
+    || typeof criterion_id !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_.:@-]{0,127}$/.test(criterion_id)
+    || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)
+    || typeof checked_at !== 'string' || checked_at.length > 32 || !Number.isFinite(Date.parse(checked_at))) return null;
+  return { state, ref, sha256, criterion: criterion_id, checkedAt: checked_at };
+}
+
 function returnRequest(input: unknown) {
   const row = rec(input);
   const id = str(row.request_id);
@@ -838,6 +852,7 @@ function returnRequest(input: unknown) {
     seen.add(key);
     return {
       key, decision: phase === 'decision', revision: positiveCount(reply.request_revision),
+      check: phase === 'conclusion' ? returnCheck(reply.checked_output) : undefined,
       created: str(reply.created_at), status: str(reply.status), disposition: str(reply.requester_disposition),
     };
   });

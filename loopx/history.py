@@ -52,12 +52,16 @@ from .control_plane.runtime.run_index_duplicates import (
     duplicate_repair_decision,
     index_identity,
 )
-from .control_plane.runtime.run_index_source import RunIndexObserver, RunIndexSnapshot, read_run_index_snapshot
+from .control_plane.runtime.json_clone import clone_json_value
+from .control_plane.runtime.run_index_source import (
+    RunIndexObserver, RunIndexSnapshot, TurnHistorySource, read_run_index_snapshot,
+)
 from .control_plane.runtime.run_index_rebuild import (
     apply_reviewed_collision_rebuild,
     build_collision_rebuild_plan,
     collision_review_groups,
-    split_index_lines,
+    iter_physical_index_lines_with_offsets,
+    stream_duplicate_index_groups,
     validate_reviewed_collision_plan,
 )
 from .control_plane.runtime.time import chronology_key, now_local_iso, parse_timestamp
@@ -621,6 +625,7 @@ def collect_history(
     registry: Mapping[str, object] | None = None,
     tolerate_undecodable: bool = False,
     index_observer: RunIndexObserver | None = None,
+    _turn_source: TurnHistorySource | None = None,
 ) -> dict[str, object]:
     from .capabilities.machine_configuration.builtins import (
         read_builtin_goal_machine_configuration,
@@ -668,16 +673,26 @@ def collect_history(
         if activation_filter is not None and activation_state is not activation_filter:
             return
         index_path = runtime_root / "goals" / current_goal_id / "runs" / "index.jsonl"
-        index_snapshot = load_index_snapshot(
-            index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
-            observe_source_revision=index_observer is not None,
-        )
+        source = _turn_source if not tolerate_undecodable and normalized_goal_id == current_goal_id else None
+        index_snapshot = source.verified(index_path) if source else None
+        if index_snapshot is None:
+            if source:
+                source.entry = None
+            index_snapshot = load_index_snapshot(
+                index_path, include_artifact_status=False, tolerate_undecodable=tolerate_undecodable,
+                observe_source_revision=index_observer is not None,
+            )
+            if source and index_snapshot.source_revision is not None:
+                source.entry = index_path, index_snapshot
         if index_observer is not None and index_snapshot.source_revision is not None:
             index_observer(current_goal_id, index_path, index_snapshot.source_revision, index_snapshot)
         raw_count = index_snapshot.raw_count
         # Reverse a stable sort so ties prefer later source positions.
         # Keep the observer's snapshot in its original overlay order.
-        runs = sorted(index_snapshot.records, key=lambda run: _chronology_key(run.get("generated_at")))
+        # Status observes raw source rows before normalization. Only the top
+        # level changes here. Detach nested values in the reduced result below.
+        records = [row.copy() for row in index_snapshot.records] if source else index_snapshot.records
+        runs = sorted(records, key=lambda run: _chronology_key(run.get("generated_at")))
         runs.reverse()
         for run in runs:
             run["goal_id"] = str(run.get("goal_id") or current_goal_id)
@@ -793,6 +808,8 @@ def collect_history(
             for field in REGISTRY_STATUS_FIELDS:
                 if meta.get(field):
                     goal_record[field] = meta.get(field)
+        if source:
+            goal_record, recent_runs = clone_json_value((goal_record, recent_runs), memo={})
         goals.append(goal_record)
 
     for current_goal_id in discover_goal_ids(
@@ -866,11 +883,13 @@ def collect_status_history(
     activation_state_filter: GoalActivationState | str | None = None,
     agent_lane_id: str | None = None, registry: Mapping[str, object] | None = None,
     index_observer: RunIndexObserver | None = None,
+    _turn_source: TurnHistorySource | None = None,
 ) -> StatusHistoryCollection:
     history = collect_history(
         registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, limit=limit,
         include_runtime_goals=True, activation_state_filter=activation_state_filter,
         agent_lane_id=agent_lane_id, registry=registry, index_observer=index_observer,
+        _turn_source=_turn_source,
     )
     audit = build_run_history_audit(
         history, registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
@@ -902,8 +921,7 @@ def inspect_index_duplicates(
     for current_goal_id, index_path in goal_indexes:
         if not index_path.exists():
             continue
-        with index_path.open(encoding="utf-8") as f:
-            file_raw_count, grouped = _group_index_lines(f)
+        file_raw_count, grouped = stream_duplicate_index_groups(index_path)
         raw_index_records += file_raw_count
 
         for key, records in grouped.items():
@@ -988,8 +1006,7 @@ def repair_index_duplicates(
             if execute else nullcontext()
         )
         with lock:
-            raw_lines = split_index_lines(index_path.read_text(encoding="utf-8"))
-            file_raw_count, grouped = _group_index_lines(raw_lines)
+            file_raw_count, grouped = stream_duplicate_index_groups(index_path)
             raw_index_records += file_raw_count
 
             remove_lines: set[int] = set()
@@ -1022,9 +1039,14 @@ def repair_index_duplicates(
                 })
 
             if execute and remove_lines:
-                rewritten = [line for ln, line in enumerate(raw_lines, start=1) if ln not in remove_lines]
                 tmp_path = index_path.with_suffix(index_path.suffix + ".tmp")
-                tmp_path.write_text("".join(line + "\n" for line in rewritten), encoding="utf-8")
+                with tmp_path.open("wb") as out_stream:
+                    for line_number, _, _, line_bytes in iter_physical_index_lines_with_offsets(
+                        index_path
+                    ):
+                        if line_number not in remove_lines:
+                            out_stream.write(line_bytes)
+                            out_stream.write(b"\n")
                 tmp_path.replace(index_path)
 
     limited_groups = groups[: max(0, limit)]

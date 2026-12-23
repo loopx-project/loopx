@@ -165,6 +165,32 @@ def _transferred_reader(steward, tmp_path, monkeypatch, provider):
     return store, runtime, sid, client, post, proof
 
 
+@pytest.mark.parametrize("native", ["other-thread", None])
+def test_resumed_reader_checks_the_native_thread_before_dispatch(steward, tmp_path, monkeypatch, native):
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, "sqlite")
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Read the new revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": native})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    thread = moved["upstream_thread_id"]
+    assert client.opens[-1]["resume"] == thread
+    assert not client.prompts and not client.live_sessions and sid not in runtime.adapters
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+    # The guarded launch cannot bypass a queued input. Explicit session
+    # recovery must retry that same accepted Turn on a confirmed connection.
+    queued = store.turn_for_client(sid, "read-again")
+    assert queued["status"] == "queued"
+    runtime.resume_session(session_id=sid, work_dir=request["work_dir"], objective=request["objective"])
+    assert finish(runtime, queued)["status"] == "completed"
+    assert client.opens[-1]["resume"] == thread and len(client.prompts) == 1
+    assert store.load_session(sid)["upstream_thread_id"] == thread
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_reconnect_only_the_unchanged_handoff_without_replaying_work(steward, tmp_path, monkeypatch, provider):
     store, runtime, sid, client, post, proof = _transferred_reader(steward, tmp_path, monkeypatch, provider)
@@ -715,14 +741,19 @@ def test_oar_resume_cwd_thread_rotation_and_cross_executor_precommit_retry_unloc
     assert prev_turn["turn_id"] == t1["turn_id"]
 
 
-def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch):
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, tmp_path, monkeypatch, provider):
     """After handoff, a retry of a selection must honor the same reset as the first attempt."""
+    from dataclasses import replace
     from datetime import datetime, timezone
 
     from loopx.capabilities.native_chat import managed_retry as retry
+    from loopx.capabilities.turn_start import attach_turn_start_effects
+    from loopx.control_plane.capability_hooks import dispatch_turn_start_hooks
+    from tests.control_plane.test_turn_start_capability_hooks import _hook, _result
 
     store, runtime, *_ = steward
-    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, "sqlite")
+    sid, client, post, service, todo = _source(steward, tmp_path, monkeypatch, provider)
     assert post()[0] == 200
     agent = store.load_session(sid)["managed_agent_id"]
     store.update_session(sid, continue_goal=True)
@@ -764,6 +795,23 @@ def test_receiver_quota_retry_honors_legacy_reset_at_managed_admission(steward, 
     for change in ({"replayed": True}, {"effects": {**native["effects"], "state_written": True}}):
         assert probe(slot, op, {**prior, "response": {"native_loopx": {**native, **change}}}) is None
     assert probe(slot + ".progress.2", op, prior) is None
+
+    # A provider reaction does not set the local write flag. Keep the real
+    # dispatch attached to the same stored failure across repeated probes.
+    for wrote in (False, True):
+        registration = _hook(lambda: _result(external_writes_performed=wrote, local_private_state_mutated=False))
+        dispatch = dispatch_turn_start_hooks([replace(
+            registration, requested_write_scope=(*registration.requested_write_scope, "provider_message_reaction"),
+        )])
+        assert dispatch["failures"] == [] and dispatch["results"][0]["external_writes_performed"] is wrote
+        failed = {**native, "effects": dict(native["effects"])}
+        attach_turn_start_effects(failed, dispatch)
+        assert failed["effects"]["state_written"] is False
+        store.update_turn(sid, turn["turn_id"], response={"native_loopx": failed})
+        for _ in range(2):
+            recorded = store.turn_for_client(sid, "managed." + op)
+            assert probe(slot, op, recorded) == (None if wrote else slot + ".quota-retry.1")
+    assert store.turn_for_client(sid, "managed." + slot + ".quota-retry.1") is None
     assert not client.prompts
 
 
@@ -891,3 +939,227 @@ def test_handoff_resume_replaces_only_the_unprompted_current_thread(
         assert "PRIOR_GENERATION_MARKER_DO_NOT_REPLAY" not in json.dumps(prompt)
         assert "Runtime response." not in json.dumps(prompt)
     assert store.load_session(sid)["upstream_context_history"] == history
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_only_an_unchanged_failed_read_can_reconnect_without_an_answer(steward, tmp_path, monkeypatch, provider):
+    store, runtime, *_ = steward
+    sid, client, post, _, _ = _source(steward, tmp_path, monkeypatch, provider)
+    key = "read-attempt"
+    turn = store.accept_managed_turn(sid, client_turn_id=key, message="Read the original.").turn["turn_id"]
+    store.update_turn(sid, turn, status="failed", error_code="usage_limit_exceeded",
+                      completed_at="2026-01-02T00:00:00Z", delta_count=0)
+    store.update_session(sid, status="ready", active_turn_id=None)
+    store.append_message(sid, role="error", text="No response.", turn_id=turn)
+    assert post()[0] == 200
+    runtime.adapters.pop(sid).close_session()
+    moved, transcript = store.load_session(sid), store.messages(sid)
+    standard = dict(from_executor="agy-cli", reconnect_after_turn_id=turn)
+    retry = dict(**standard, failed_read_client_turn_id=key)
+    assert post(**standard)[0] == 409
+    assert post(**retry, reconnect_evidence={"status": "failed"})[0] == 400
+    assert post(failed_read_client_turn_id=key)[0] == 400
+    for change in [{"failed_read_client_turn_id": "other"}, {"failed_read_client_turn_id": None},
+                   {"reconnect_after_turn_id": "0" * 32}, {"if_session_updated_at": "old"}]:
+        assert post(**{**retry, **change})[0] in (400, 409)
+    for change in [{"error_code": "other"}, {"delta_count": 1}, {"status": "running"}, {"response": "partial"},
+                   {"completed_at": None}]:
+        original = store.load_turn(sid, turn)
+        store.update_turn(sid, turn, **change)
+        assert post(**retry)[0] in (400, 409)
+        store.update_turn(sid, turn, **{field: original.get(field) for field in change})
+    for change in [{"message": "Different request."}, {"origin": "loopx"}]:
+        with monkeypatch.context() as local:
+            load_turn = store.load_turn
+            local.setattr(store, "load_turn", lambda *args: {**load_turn(*args), **change})
+            assert post(**retry)[0] == 409
+    assert len(client.opens) == 1 and sid not in runtime.adapters
+    assert post(**retry)[0] == 200
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"]
+    assert not client.prompts and store.load_session(sid) == moved and store.messages(sid) == transcript
+    assert post(**retry)[0] == 409
+    runtime.adapters.pop(sid).close_session()
+    opening = client.open_session
+
+    def during_open(params):
+        reply = opening(params)
+        store.append_message(sid, role="user", text="Later request.", turn_id="9" * 32)
+        return reply
+
+    monkeypatch.setattr(client, "open_session", during_open)
+    assert post(**retry)[0] == 409
+    assert sid not in runtime.adapters and not client.live_sessions and not client.prompts
+    assert len(client.opens) == 3 and store.load_session(sid) == moved
+
+
+@pytest.mark.parametrize("provider,change", [
+    ("file", None), ("sqlite", None), ("sqlite", "pause"), ("sqlite", "output"), ("sqlite", "competing"),
+])
+def test_only_the_reviewed_queued_member_input_can_reconnect(steward, tmp_path, monkeypatch, provider, change):
+    from loopx.chat.ingress_common import ChatTurnPreconditionFailed, local_turn_input
+
+    store, runtime, sid, client, _, _ = _transferred_reader(steward, tmp_path, monkeypatch, provider)
+    moved = store.load_session(sid)
+    request = dict(session_id=sid, client_turn_id="read-again", message="Check the revision.",
+                   work_dir=Path(moved["managed_workspace_path"]), objective="Inspect readiness",
+                   if_session_updated_at=moved["updated_at"])
+    original = client.open_session
+    with monkeypatch.context() as local:
+        local.setattr(client, "open_session", lambda params: {**original(params), "native_session_id": "other"})
+        with pytest.raises(CodexChatAgentError):
+            runtime.submit_turn(**request)
+    failed = store.load_session(sid)
+    queued = store.turn_for_client(sid, request["client_turn_id"])
+    assert queued["status"] == "queued" and failed["last_error_code"] == "resume_failed"
+    transcript = store.messages(sid)
+    retry = dict(request, if_session_updated_at=failed["updated_at"])
+    recover = dict(retry, resume_queued_turn_id=queued["turn_id"])
+    body = {k: recover[k] for k in ("message", "client_turn_id", "resume_queued_turn_id", "if_session_updated_at")}
+    assert local_turn_input(failed, body, local_controller=None) == (request["message"], failed["updated_at"], [])
+    for invalid in ({"resume_queued_turn_id": None}, {"resume_queued_turn_id": "bad"}, {"delivery": "queue"},
+                   {"attachments": []}, {"uploads": []}, {"client_turn_id": ""}, {"if_session_updated_at": None}):
+        with pytest.raises(ValueError):
+            local_turn_input(failed, {**body, **invalid}, local_controller=None)
+    for refused in (retry, dict(recover, client_turn_id="other"), dict(recover, message="Other"),
+                    dict(recover, resume_queued_turn_id="a" * 32), dict(recover, if_session_updated_at="old")):
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**refused)
+    assert not client.prompts and sid not in runtime.adapters
+    assert store.load_session(sid) == failed and store.messages(sid) == transcript
+    if change:
+        if change == "pause":
+            def pause_during_open(params):
+                store.update_session(sid, continue_goal=False)
+                return original(params)
+
+            monkeypatch.setattr(client, "open_session", pause_during_open)
+        elif change == "output":
+            store.append_message(sid, role="agent", text="Partial answer", turn_id=queued["turn_id"])
+        else:
+            store.create_queued_turn(sid, client_turn_id="another", message="Another question")
+        with pytest.raises(ChatTurnPreconditionFailed):
+            runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+        assert not client.prompts and store.load_turn(sid, queued["turn_id"])["status"] == "queued"
+        if change == "pause":
+            assert store.load_session(sid)["continue_goal"] is False
+        return
+    accepted, created = runtime.submit_turn(**recover)
+    assert not created and accepted["turn_id"] == queued["turn_id"]
+    assert finish(runtime, accepted)["status"] == "completed"
+    with pytest.raises(ChatTurnPreconditionFailed):
+        runtime.submit_turn(**dict(recover, if_session_updated_at=store.load_session(sid)["updated_at"]))
+    replay, created = runtime.submit_turn(**request)
+    assert not created and replay["turn_id"] == queued["turn_id"] and replay["status"] == "completed"
+    assert client.opens[-1]["resume"] == moved["upstream_thread_id"] and len(client.prompts) == 1
+    assert [m for m in store.messages(sid) if m["role"] == "user"] == [m for m in transcript if m["role"] == "user"]
+
+
+def test_unlisted_handoff_after_unstarted_review(steward, tmp_path, monkeypatch):
+    """A local completion echo is not an upstream answer. Verify the whole generation twice."""
+    from loopx.chat.session_open import _can_recover_empty_oar_resume
+    from loopx.chat.store import utc_now
+    from loopx.control_plane.turn_driver.journal_store import turn_journal_path
+    from loopx.hosts.oar_client import OarHostError
+
+    store, runtime, *_ = steward
+    sid, client, post, service, _ = _source(steward, tmp_path, monkeypatch, "sqlite")
+    assert post()[0] == 200
+    moved = store.load_session(sid)
+    operation = "replan." + "1" * 40
+    request = service._request(sid, moved["managed_agent_id"], operation)
+    turn = store.accept_managed_turn(
+        sid, client_turn_id="managed." + operation, message="Review", origin="native_loopx",
+        loopx_execution=True, loopx_request=request, automatic_continuation=True,
+    ).turn
+    tid = turn["turn_id"]
+    key = "sha256:" + "2" * 64
+    native = {
+        "ok": False, "schema_version": "loopx_turn_execution_v0", "mode": "run_once",
+        "error_code": "lock_acquire_timeout", "effects_scope": "current_invocation", "resume_turn_key": key,
+        "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
+                    "scheduler_acknowledged": False},
+        "turn_start_capability_hook_dispatch": {
+            "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+            "failures": [], "registered_count": 0, "invoked_count": 0, "results": [],
+        },
+    }
+    store.update_turn(sid, tid, status="running", started_at=utc_now(), first_event_at=utc_now())
+    for kind, payload in [("agent.phase", {"phase": "manager_context"}), ("manager.context", {}),
+                          ("native_loopx.result", native)]:
+        store.append_event(sid, tid, kind=kind, payload=payload)
+    store.update_turn(sid, tid, status="completing", completed_at=utc_now(),
+                      response={"message": "Local refusal", "native_loopx": native})
+    store.finalize_managed_turn_completion(sid, tid)
+    session = store.load_session(sid)
+
+    def recover():
+        return _can_recover_empty_oar_resume(runtime, session, selected_agent=session["agent_id"],
+            native_resume=session["upstream_thread_id"], accepted_turn_id=None, reason="not_listed")
+
+    assert recover()
+    base = store._session_dir(sid)
+    messages = base / "messages.jsonl"
+    events = base / "turns" / f"{tid}.events.jsonl"
+    row = base / "turns" / f"{tid}.json"
+    original = {file: file.read_bytes() for file in (messages, events, row)}
+    *prefix, echo = original[messages].splitlines(keepends=True)
+
+    def altered(**fields):
+        return json.dumps({**json.loads(echo), **fields}).encode() + b"\n"
+
+    for replacement in ([], [echo, echo], [echo, altered(message_id="extra")],
+                        [altered(origin="attached_host")], [altered(created_at="2000-01-01T00:00:00Z")]):
+        messages.write_bytes(b"".join(prefix + replacement))
+        assert not recover()
+    messages.write_bytes(original[messages])
+    trace = original[events].splitlines(keepends=True)
+    for changed in (trace[1:], [*trace[:2], b'{"kind":"turn.started"}\n', *trace[2:]]):
+        events.write_bytes(b"".join(changed))
+        assert not recover()
+    # Keep both event payloads consistent with the final response.
+    for change in [{"effects": {**native["effects"], key: True}} for key in native["effects"]] + [
+        {"turn_start_capability_hook_dispatch": None}, {"resume_turn_key": None},
+        {"error_code": "quota_canonical_source_changed"}, {"effects_scope": "original_turn"},
+    ]:
+        turn_row = json.loads(original[row])
+        result = turn_row["response"]["native_loopx"]
+        result.update(change)
+        rows = [json.loads(line) for line in trace]
+        rows[-2]["payload"] = result
+        rows[-1]["payload"]["response"] = turn_row["response"]
+        row.write_text(json.dumps(turn_row))
+        events.write_text("".join(json.dumps(item) + "\n" for item in rows))
+        assert not recover()
+    events.write_bytes(original[events])
+    for change in ({"_automatic_continuation": False}, {"delta_count": 1}, {"upstream_turn_id": "started"},
+                   {"loopx_request": {**request, "actor": {**request["actor"], "agent_id": "other"}}}):
+        row.write_text(json.dumps({**json.loads(original[row]), **change}))
+        assert not recover()
+    for file, content in original.items():
+        file.write_bytes(content)
+    journal = turn_journal_path(runtime.coordination_runtime_root, goal_id=session["goal_id"], turn_key=key)
+    journal.parent.mkdir(parents=True, exist_ok=True)
+    journal.write_text("{}")
+    assert not recover()
+    journal.unlink()
+    assert recover()
+    runtime.adapters.pop(sid).close_session()
+    original_open = client.open_session
+
+    def unlisted(params, **kwargs):
+        if params.get("resume"):
+            assert params["resume"] == session["upstream_thread_id"]
+            raise OarHostError(code="oar_resume_cwd_unlisted", message="unlisted", failure_kind="session_missing")
+        return original_open(params, **kwargs)
+
+    monkeypatch.setattr(client, "open_session", unlisted)
+    restored = runtime._ensure_adapter(session, work_dir=observed_worktree(store, session), objective="Review")
+    saved = store.load_session(sid)
+    assert saved["upstream_thread_id"] == restored.upstream_thread_id != session["upstream_thread_id"]
+    assert not client.prompts and all(file.read_bytes() == content for file, content in original.items())
+    assert store.archive_session_history(sid, retain_messages=0, retain_turns=1)["archived"]
+    messages.write_bytes(echo)
+    assert not _can_recover_empty_oar_resume(
+        runtime, saved, selected_agent=saved["agent_id"], native_resume=saved["upstream_thread_id"],
+        accepted_turn_id=None, reason="not_listed",
+    )

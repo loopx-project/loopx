@@ -1348,6 +1348,12 @@ button.goal-task-session { padding-inline: 7px; }
 .task-request + .task-request { border-top: 1px solid var(--border); padding-top: 12px; }
 .task-request header, .task-return { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; justify-content: space-between; }
 .task-return { padding-block: 4px; }
+.task-return-check { flex: 1 0 100%; min-width: 0; contain: inline-size; }
+.task-return-check .goal-discuss { margin-inline-start: -8px; white-space: normal; text-align: start; }
+.task-return-check button bdi { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--text); }
+.task-return-check dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 4px 12px; margin: 4px 0; }
+.task-return-check dt { color: var(--muted); }
+.task-return-check dd { margin: 0; overflow-wrap: anywhere; }
 .task-returns .goal-failure { color: var(--danger); }
 
 /* Minimal grayscale + single accent DeliveryWorkMap. */
@@ -1722,134 +1728,93 @@ button.goal-task-session { padding-inline: 7px; }
   .original-composer-pill textarea.original-composer-input { font-size: 16px; }
 }
 
-/* Calli green-gauge inline model/executor dial for the Managed Loop composer. */
+/* Chat-aligned model/effort selector for Managed Loop: desktop monochrome pill,
+   mobile 32×32 circular dial. Repeat .model-control-trigger.dial-only (0,4,0)
+   so 32px always beats the 40px generic rule in styles.css regardless of order. */
 .original-composer-actions .managed-model-dial {
   display: inline-flex;
   align-items: center;
-  justify-content: center;
+  gap: 6px;
   flex: none;
-  width: 36px;
-  height: 36px;
-  min-width: 36px;
-  min-height: 36px;
-  padding: 0;
-  border: 1px solid color-mix(in srgb, var(--positive) 26%, transparent);
+  box-sizing: border-box;
+  height: 32px;
+  min-height: 32px;
+  max-width: 210px;
+  padding: 0 10px 0 12px;
+  border: 0;
   border-radius: 999px;
-  background: var(--positive-bg);
-  color: var(--positive);
-  transition: transform .16s cubic-bezier(.22,1.12,.36,1), background .14s ease;
+  background: var(--hover);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
 }
-.original-composer-actions .managed-model-dial > svg { display: block; flex: none; }
-.original-composer-actions .managed-model-dial:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--positive) 20%, var(--surface));
-  transform: scale(1.05);
+.original-composer-actions .managed-model-dial .model-trigger-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
-.original-composer-actions .managed-model-dial:active:not(:disabled) { transform: scale(.96); }
+.original-composer-actions .managed-model-dial.model-control-trigger.dial-only {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--text);
+  box-sizing: border-box;
+}
+.original-composer-actions .managed-model-dial .model-trigger-gauge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 0;
+  flex-shrink: 0;
+  color: var(--text);
+}
+.original-composer-actions .managed-model-dial svg {
+  display: block;
+  flex-shrink: 0;
+}
+.original-composer-actions .managed-model-dial:hover:not(:disabled),
+.original-composer-actions .managed-model-dial[aria-expanded='true'] {
+  background: var(--active);
+  color: var(--text);
+}
+.original-composer-actions .managed-model-dial[aria-busy='true'] { cursor: progress; opacity: 0.68; }
 .original-composer-actions .managed-model-dial:focus-visible {
   outline: 2px solid var(--positive);
   outline-offset: 2px;
 }
 .original-composer-pill.collapsed .original-composer-actions > .pop:has(> .managed-model-dial) { order: 1; }
-
 .pop-panel.anchored-pop.managed-model-panel {
-  width: min(332px, calc(100vw - 24px));
-  padding: 12px;
+  width: min(310px, calc(100vw - 24px));
+  max-height: min(72vh, 420px);
+  display: flex;
+  flex-direction: column;
+  padding: 8px;
 }
-.managed-dial { display: grid; gap: 10px; min-width: 0; }
-.managed-dial-status { display: grid; gap: 2px; min-width: 0; padding: 1px 2px 0; }
-.managed-dial-status-label {
-  font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
-  text-transform: uppercase; color: var(--faint);
+.managed-model-view { display: flex; flex-direction: column; min-width: 0; min-height: 0; flex: 1 1 auto; }
+.managed-model-list { display: flex; flex-direction: column; gap: 2px; flex: 1 1 auto; min-height: 0; max-height: 224px; overflow-y: auto; }
+.managed-model-executor-badge {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--hover);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
 }
-.managed-dial-status strong {
-  min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-  color: var(--text); font-size: 13px; font-weight: 600;
-}
-.managed-dial-group { display: grid; gap: 6px; min-width: 0; }
-.managed-dial-group-label {
-  font-size: 11px; font-weight: 650; color: var(--muted);
-}
-.managed-dial-permission {
-  display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px;
-  min-width: 0; padding: 7px 10px;
-  border: 1px solid var(--border); border-radius: 12px;
-  background: var(--surface-2, var(--hover));
-}
-.managed-dial-permission-label {
-  font-size: 10.5px; font-weight: 700; letter-spacing: .06em;
-  text-transform: uppercase; color: var(--faint);
-}
-.managed-dial-permission strong { min-width: 0; font-size: 12.5px; font-weight: 650; color: var(--text); }
-.managed-dial-permission.is-full {
-  border-color: color-mix(in srgb, var(--warn) 40%, var(--border));
-  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
-}
-.managed-dial-permission.is-full strong { color: var(--warn); }
-.managed-dial-permission-escalation {
-  margin-left: auto; padding: 2px 8px; border-radius: 999px;
-  font-size: 10.5px; font-weight: 700;
-  color: var(--warn); background: color-mix(in srgb, var(--warn) 14%, transparent);
-}
-.managed-dial-permission-note {
-  display: flex; align-items: flex-start; gap: 7px;
-  margin: -2px 2px 0; color: var(--text); font-size: 12px; line-height: 1.5;
-}
-.managed-dial-permission-note svg { flex: none; margin-top: 2px; color: var(--warn); }
-.managed-dial-pills { display: flex; flex-wrap: wrap; gap: 6px; }
-.managed-dial-pill {
-  display: inline-flex; align-items: center; gap: 4px;
-  min-height: 30px; padding: 4px 11px;
-  border: 1px solid var(--border); border-radius: 999px;
-  background: var(--surface-2, var(--hover)); color: var(--text);
-  font: inherit; font-size: 12.5px; font-weight: 550; cursor: pointer;
-  transition: background .14s ease, border-color .14s ease, color .14s ease;
-}
-.managed-dial-pill:hover:not(:disabled) { background: var(--hover); }
-.managed-dial-pill.selected {
-  border-color: color-mix(in srgb, var(--positive) 48%, var(--border));
-  background: var(--positive-bg); color: var(--positive);
-}
-.managed-dial-pill:disabled { opacity: .5; cursor: default; }
-.managed-dial-pill svg { flex: none; }
-.managed-dial-models {
-  display: grid; gap: 1px; min-width: 0;
-  max-height: 168px; overflow-y: auto; overscroll-behavior: contain;
-  padding: 2px; margin: -2px;
-}
-.managed-dial-model {
-  display: flex; align-items: center; gap: 8px; width: 100%; min-height: 34px;
-  padding: 6px 10px; border: 0; border-radius: 12px;
-  background: transparent; color: var(--text);
-  font: inherit; font-size: 13px; text-align: start; cursor: pointer;
-}
-.managed-dial-model:hover:not(:disabled) { background: var(--hover); }
-.managed-dial-model.selected { background: var(--positive-bg); color: var(--positive); font-weight: 600; }
-.managed-dial-model:disabled { opacity: .6; cursor: default; }
-.managed-dial-model-name { flex: 1 1 auto; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.managed-dial-model svg { flex: none; }
-.managed-dial .effort-slider { margin: 2px 2px 0; }
-.managed-dial-apply {
-  width: 100%; min-height: 38px; padding: 0 14px;
-  border: 0; border-radius: 999px;
-  background: var(--positive); color: var(--on-color, #fff);
-  font: inherit; font-size: 13.5px; font-weight: 650; cursor: pointer;
-  transition: opacity .14s ease, transform .16s cubic-bezier(.22,1.12,.36,1);
-}
-.managed-dial-apply:hover:not(:disabled) { opacity: .9; }
-.managed-dial-apply:active:not(:disabled) { transform: scale(.98); }
-.managed-dial-apply:disabled { opacity: .45; cursor: default; }
-.managed-dial-hint { margin: 0; font-size: 12px; line-height: 1.55; color: var(--muted); }
-.managed-dial-error { margin: 0; font-size: 12px; line-height: 1.5; color: var(--danger); }
-.managed-dial-note { margin: 0; font-size: 12px; color: var(--muted); }
-.managed-dial-failed, .managed-dial-catalog-error {
-  display: flex; align-items: center; gap: 8px;
-  font-size: 12px; color: var(--muted);
-}
-.managed-dial-catalog-error .text-btn { margin-left: auto; }
+.managed-dial-hint { margin: 0 4px 8px; font-size: 12px; line-height: 1.5; color: var(--muted); text-align: center; }
+.managed-dial-catalog-error { display: flex; align-items: center; gap: 8px; padding: 4px 6px; font-size: 12px; color: var(--muted); }
+.managed-dial-catalog-error .icon-btn { margin-left: auto; }
 @media (max-width: 640px) {
-  .pop-panel.anchored-pop.managed-model-panel { width: calc(100vw - 24px); }
-  .managed-dial-models { max-height: 150px; }
-  .managed-dial-apply { min-height: 42px; }
+  .pop-panel.anchored-pop.managed-model-panel { width: min(330px, calc(100vw - 24px)); }
 }
 
 /* Managed LoopX turn control bar, route tags, launcher, and live SSE turn surface */
@@ -4921,6 +4886,20 @@ button.goal-distance-chip:hover {
 }
 
 .goal-cadence button[aria-disabled='true'] { opacity: .55; cursor: default; }
+.goal-cadence > summary {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  list-style: none; font-weight: 550;
+}
+.goal-cadence > summary::-webkit-details-marker { display: none; }
+.goal-cadence > summary > svg { color: var(--muted); transition: transform 160ms ease; }
+.goal-cadence[open] > summary > svg { transform: rotate(180deg); }
+.goal-cadence-presets { display: flex; flex-wrap: wrap; gap: 6px; }
+.goal-cadence-preset { border-radius: 999px; padding: 4px 11px; }
+.goal-cadence-preset.is-active { border-color: var(--text); font-weight: 600; }
+.goal-cadence-about { padding-top: 2px; }
+.goal-cadence-about > summary { width: fit-content; min-height: 30px; color: var(--muted); font-size: 12px; cursor: pointer; }
+.goal-cadence-about > p { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.goal-cadence-about[open] > p + p { margin-top: 6px; }
 .report-schedule { margin: 12px 0; }
 .report-schedule summary { cursor: pointer; padding: 8px 0; }
 .goal-report-schedule-body { display: grid; gap: 10px; overflow-wrap: anywhere; }

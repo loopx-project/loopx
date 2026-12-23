@@ -32,6 +32,7 @@ import {
   type AcceptanceTreeReadAttempt,
   type AcceptanceTreeView,
 } from '../loopx/acceptance';
+import { GoalEvidenceCard } from './GoalEvidenceCard';
 import { GoalResearch } from './GoalResearch';
 import { GoalReports } from './GoalReports';
 import { GoalGovernance } from './GoalGovernance';
@@ -604,10 +605,15 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
     onOpenExternalRuns: hasRegisteredExternalThreads(goal?.registeredAgents, goal?.hostTurns)
       ? () => openFromHome('conversations') : undefined,
   };
+  const evidenceNode = token && machineAvailable && !readOnlySession
+    ? <GoalEvidenceCard key={JSON.stringify([hostId, goalId])} token={token} goalId={goalId} refreshKey={refreshKey + localRefresh + probeRefresh} />
+    : null;
   const localOwnerAuthenticated = Boolean(token) && machineAvailable;
   const showControllerProfile = Boolean(bound?.loopx && (bound.agent === 'codex' || bound.loopx.goalAgentId === 'codex'));
   const sections: { id: GoalDetailTabId; label: string; open: boolean; body: ReactNode }[] = [
     { id: 'overview', label: t(surfaceApi && directReader ? 'loopx.goalsPage.openDetail' : 'loopx.tabOverview'), open: section === 'overview', body: (
+      <>
+      {!directReader && evidenceNode}
       <GoalOverviewRead
         dispatch={dispatch}
         key={JSON.stringify([hostId, goalId])}
@@ -632,6 +638,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
       >
         <GoalConversationsList goalId={goalId} goalTitle={goal?.title} {...chats} />
       </GoalOverviewRead>
+      </>
     ) },
     ...(showControllerProfile && bound?.loopx ? [{
       id: 'controller-profile' as const,
@@ -736,7 +743,9 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
         onRenameGoal={rename}
         onNewConversation={onNewConversation}
         reader={(directReader || compactOverview) && goal?.goalId === goalId
-          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl, onOpen: openFromHome } : undefined}
+          ? { ...chats, ...dispatch, goal, tree, workspace: bound?.loopx?.workspace ?? bound?.cwd, turns: turnControl,
+            cadence: { api: surfaceApi, threadId: cadenceThreadId, threads, onOpenThread: onOpenCadenceThread, machineAvailable },
+            onOpen: openFromHome } : undefined}
         tools={<>{surfaceSwitch}{permission}</>}
         feedback={feedback}
         onClassic={() => switchSurface(false)}
@@ -814,6 +823,7 @@ export function GoalDetails({ original, delegations, threadEvents, hostSubagents
           </Popover>
         )}
       </nav>}
+      {(showSurface || (!conversationsActive && activePanel?.id === 'overview')) && evidenceNode}
       {surfacePanel}
       {(conversationsMounted || conversationsActive) && (
         <div hidden={!conversationsActive}>

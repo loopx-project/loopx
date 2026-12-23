@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
+import { taskCheckedOutputs } from "../../loopx/control_plane/collaboration/checked_output.ts";
 import type { JsonObject } from "../../loopx/control_plane/effect_program.ts";
 import { planReceiverActions, planCollaborationResult, collaborationResultDeliveryReady, collaborationResultText, resultAttachmentRefs, returnMessageId } from "../../loopx/control_plane/collaboration/result_publication.ts";
 
@@ -281,6 +282,22 @@ test("a checked output belongs to one adopted peer conclusion and the named comp
   const args = {request: peer, phase: "conclusion", text: "Review it", decision: "adopt", results: [],
     checked_output, output_basis};
   const saved = planCollaborationResult(args).value as JsonObject;
+  const citation = saved.checked_output as JsonObject;
+  const basis = {todo_id: todo.todo_id, citations: [{producer: "worker", citation}], basis: output_basis};
+  const summary = {state: "current", checked_at: evidence.checked_at, ref: "final.txt", sha256: "a".repeat(64), criterion_id: "order"};
+  assert.deepEqual(taskCheckedOutputs(basis), {items: [summary]});
+  assert.throws(() => taskCheckedOutputs({...basis, todo_id: "todo_other"}));
+  for (const state of ["stale", "unavailable", "recorded"]) {
+    const observed = {...contract, criteria: [{id: "order", oracle: {state}}]};
+    assert.deepEqual(taskCheckedOutputs({...basis, basis: {...output_basis, goal_acceptance_contract: observed}}),
+      {items: [{...summary, state: state === "stale" ? "stale" : "unavailable"}]});
+  }
+  for (const patch of [{basis: null}, {citations: [{producer: "other", citation}]},
+    {basis: {...output_basis, criterion_ids: []}},
+    {citations: [{producer: "worker", citation: {...citation, source_digest: "f".repeat(64)}}]},
+    {basis: {...output_basis, goal_acceptance_contract: {...contract, verification: {...verification, operation_id: "new"}}}}]) {
+    assert.deepEqual(taskCheckedOutputs({...basis, ...patch}), {items: [{...summary, state: "unavailable"}]});
+  }
   const replay = {...args, results: [observation("conclusion", saved)], output_basis: undefined};
   assert.deepEqual(planCollaborationResult(replay).value, saved);
   for (const patch of [{operation_id: "complete-2"}, {todo_id: "todo_other"}, {ref: "other.txt"},

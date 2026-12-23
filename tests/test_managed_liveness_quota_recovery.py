@@ -17,22 +17,39 @@ from loopx.control_plane.turn_driver.executor import _run_host_runner
 from loopx.hosts.errors import CodexChatAgentError
 
 
-def test_executor_preserves_host_failure_kind_for_codex_chat_agent_error() -> None:
-    def _raise_quota(_request: Any) -> dict[str, Any]:
-        raise CodexChatAgentError("Individual quota reached.", gate=None, error_code="quota_exhausted")
+@pytest.mark.parametrize(("seconds", "delay"), [(120, 600), (7200, 7200), (99999, 18000)])
+@pytest.mark.parametrize("code", ["quota_exhausted", "usage_limit_exceeded"])
+def test_selector_and_worker_share_the_hint_and_typed_cooldown(code: str, seconds: int, delay: int) -> None:
+    error = CodexChatAgentError("Limit reached", gate=None, error_code=code)
+    error.__cause__ = RuntimeError(f"private details. Retry after {seconds}s")
 
-    result = _run_host_runner({"prompt": "hi"}, runner=_raise_quota)
-    assert result["ok"] is False
-    assert result["error_code"] == "quota_exhausted"
-    assert result["reason"] == "CodexChatAgentError:quota_exhausted"
-    assert result["failure_kind"] == "quota_exhausted"
+    def fail(_request: Any) -> dict[str, Any]:
+        raise error
+
+    worker = _run_host_runner({}, runner=fail)
+    assert worker["failure_kind"] == "quota_exhausted"
+    assert worker["reason"] == "CodexChatAgentError:quota_exhausted"
+    completed = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    for result in (worker, build_turn_error_payload({}, error, turn_command="run-once")):
+        assert result["ok"] is False and result["error_code"] == "quota_exhausted"
+        assert result["quota_reset_seconds"] == seconds
+        assert "private details" not in str(result)
+        turn = {"status": "completed", "completed_at": completed.isoformat(), "response": {"native_loopx": result}}
+        assert mr.quota_cooldown_due_ms(turn) == int((completed.timestamp() + delay) * 1000)
+    assert error.error_code == code  # Chat keeps its original transport identity.
 
 
-def test_build_turn_error_payload_preserves_codex_chat_agent_error_code() -> None:
-    exc = CodexChatAgentError("Individual quota reached. Resets in 2h32m21s.", gate=None, error_code="quota_exhausted")
-    payload = build_turn_error_payload({}, exc, turn_command="run-once")
-    assert payload["ok"] is False
-    assert payload["error_code"] == "quota_exhausted"
+@pytest.mark.parametrize("code", ["rate_limit_exceeded", "host_gate", "unknown"])
+def test_non_quota_errors_cannot_trigger_quota_recovery(code: str) -> None:
+    error = CodexChatAgentError("usage_limit_exceeded. Retry after 10m", gate=None, error_code=code)
+
+    def fail(_request: Any) -> dict[str, Any]:
+        raise error
+
+    for result in (_run_host_runner({}, runner=fail), build_turn_error_payload({}, error, turn_command="run-once")):
+        assert result.get("error_code") != "quota_exhausted"
+        assert result.get("failure_kind") != "quota_exhausted"
+        assert "quota_reset_seconds" not in result
 
 
 def test_quota_cooldown_respects_reset_window_and_blocks_early_precommit_retry() -> None:
@@ -220,7 +237,9 @@ def test_unbound_selection_before_dispatch_rechecks_original_offer(tmp_path, mon
     for obj, changed in (
         (native, {"error_code": "unknown"}), (native["effects"], {"host_invoked": True}),
         (native["effects"], {"quota_spent": True}), (native["agent_selection"], {"todo_id": "todo_one"}),
-        (row, {"external_writes_performed": True}), (row["readback"], {"todo_write_performed": True}),
+        (native["turn_start_capability_hook_dispatch"], {"uncertain_local_effects": True}),
+        (row, {"error_code": "unavailable"}), (row, {"external_writes_performed": True}),
+        (row["readback"], {"todo_write_performed": True}),
         (row, {"readback": {}}), (prior, {"delta_count": 1}), (prior, {"upstream_turn_id": "started"}),
     ):
         with patch.dict(obj, changed):
@@ -594,6 +613,15 @@ def test_ts_admits_multi_wave_bound_quota_recovery_and_fails_closed_on_non_quota
 
     admit = "collaboration.session.managed_turn.admit"
     assert effect_runtime_result(admit, received()) == ready
+    for change in ({"uncertain_local_effects": True}, {"failures": [{}]}, {"invoked_count": 0},
+                   {"results": [{"external_writes_performed": True, "local_private_state_mutated": False}]}):
+        invalid = received()
+        invalid["continuation_retry"]["prior"]["response"]["native_loopx"]["turn_start_capability_hook_dispatch"] = {
+            "schema_version": "loopx_turn_start_capability_hook_dispatch_v1", "phase": "turn_start",
+            "invoked_count": 1, "registered_count": 1, "failures": [],
+            "results": [{"external_writes_performed": False, "local_private_state_mutated": False}], **change,
+        }
+        assert effect_runtime_result(admit, invalid) == {"retry_allowed": False}
     assert effect_runtime_result(admit, received(failure_kind="unknown")) == ready
     delayed = received(quota_reset_seconds=7200)
     assert effect_runtime_result(admit, delayed) == {
@@ -829,6 +857,62 @@ def test_ts_recovers_zero_effect_pre_dispatch_resume_failed_on_quota_retry_slot(
     assert ready["retry_allowed"] is True
 
     assert ready["retry_operation"] == "advancement." + "c" * 40 + ".quota-retry.2"
+
+    # An automatic review has no task. Its live obligation owns the entire retry series.
+    method = "collaboration.session.managed_turn.admit"
+    for review in ("", ".review.2"):
+        slot = mr.replan_operation("current") + review
+        for index in (0, 1, 7):
+            op = slot + (f".quota-retry.{index}" if index else "")
+            due = completed_ms + min(3600, 60 * 2**index) * 1000
+            case = make_params(now_ms=due, op=op)
+            case["request"]["todo_id"] = None
+            proof = case["continuation_retry"]
+            proof.pop("quota_attempt")
+            proof["obligation"] = "current"
+            assert effect_runtime_result(method, case)["retry_operation"] == f"{slot}.quota-retry.{index + 1}"
+            early = {**proof, "now_ms": due - 1}
+            assert effect_runtime_result(method, {**case, "continuation_retry": early})["next_eligible_at_ms"] == due
+            for change in ({"obligation": "stale"}, {"obligation": None}, {"journal": "unknown"},
+                           {"pre_dispatch_recovery": False},
+                           *({"prior": {**proof["prior"], **delta}} for delta in (
+                               {"automatic_advancement": False}, {"started_at": completed_at},
+                               {"upstream_turn_id": "started"}, {"error_code": "server_restarted"},
+                           ))):
+                assert not effect_runtime_result(method, {**case, "continuation_retry": {**proof, **change}})["retry_allowed"]
+            case["request"]["todo_id"] = todo_id
+            assert not effect_runtime_result(method, case)["retry_allowed"]
+
+    for suffix in (".review.0", ".review.01", ".quota-retry.0", ".precommit-retry.quota-retry.1"):
+        case = make_params(now_ms=completed_ms + 3600_000, op=mr.replan_operation("current") + suffix)
+        case["request"]["todo_id"] = None
+        case["continuation_retry"].pop("quota_attempt")
+        case["continuation_retry"]["obligation"] = "current"
+        assert not effect_runtime_result(method, case)["retry_allowed"]
+
+    # Enter the same sequence from a verified pair, never from a suffix alone.
+    slot = quota_op.removesuffix(".quota-retry.1")
+    pair = make_params(now_ms=completed_ms + 120_000, op=slot + ".precommit-retry")
+    basis = pair["continuation_retry"]
+    basis.pop("quota_attempt")
+    basis["prior"]["created_at"] = "2026-01-15T09:59:45Z"
+    source = basis["preparation_source"] = {
+        **basis["prior"], "client_turn_id": "managed." + slot,
+        "loopx_request": {**req, "turn_instance_id": "managed-session." + slot},
+        "created_at": "2026-01-15T09:58:00Z", "completed_at": "2026-01-15T09:58:15Z",
+    }
+    method = "collaboration.session.managed_turn.admit"
+    assert effect_runtime_result(method, pair)["retry_operation"] == quota_op
+    for field in ("prior", "preparation_source"):
+        for delta in (
+            {"started_at": completed_at}, {"automatic_advancement": False}, {"delta_count": 1},
+            {"error_code": "runtime_unavailable"}, {"upstream_turn_id": "started"},
+            {"first_event_at": completed_at}, {"response": {}}, {"loopx_request": req},
+        ):
+            changed = {**basis, field: {**basis[field], **delta}}
+            assert effect_runtime_result(method, {**pair, "continuation_retry": changed}) == {"retry_allowed": False}
+    for delta in ({"journal": "unknown"}, {"preparation_source": {**source, "completed_at": completed_at}}):
+        assert effect_runtime_result(method, {**pair, "continuation_retry": {**basis, **delta}}) == {"retry_allowed": False}
 
     # Non-quota-retry slot, non-absent journal, upstream started, or protocol_error MUST fail closed.
     for bad in [

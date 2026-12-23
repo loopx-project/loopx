@@ -25,6 +25,7 @@ from .capabilities.pr_review_queue import (
 )
 from .capabilities.pr_review_queue.github_source import (
     PR_LIST_FIELDS,
+    compare_rebased_review,
     attach_pr_review_details as _attach_pr_review_details,
 )
 from .capabilities.pr_review_queue.github_source import run_gh_json as _run_gh_json
@@ -464,6 +465,8 @@ def _files(
 ) -> list[dict[str, Any]]:
     files: list[dict[str, Any]] = []
     for item in _as_list(pr.get("files")):
+        change_type = ""
+        previous_path = ""
         if isinstance(item, str):
             path = item
             additions = None
@@ -472,18 +475,33 @@ def _files(
             path = str(item.get("path") or item.get("filename") or "")
             additions = item.get("additions")
             deletions = item.get("deletions")
+            raw_change = item.get("changeType") or item.get("change_type") or item.get("status")
+            if isinstance(raw_change, str):
+                change_type = raw_change.strip().upper()
+            raw_previous = (
+                item.get("previousPath")
+                or item.get("previous_path")
+                or item.get("previous_filename")
+                or item.get("old_path")
+            )
+            if isinstance(raw_previous, str):
+                previous_path = raw_previous.strip()
         else:
             continue
         if not path:
             continue
-        files.append(
-            {
-                "path": _redact_text(path, limit=180),
-                "area": _file_area(path, repository_profile=repository_profile),
-                "additions": additions,
-                "deletions": deletions,
-            }
-        )
+        entry: dict[str, object] = {
+            "path": _redact_text(path, limit=180),
+            "area": _file_area(path, repository_profile=repository_profile),
+            "additions": additions,
+            "deletions": deletions,
+        }
+        if change_type:
+            entry["change_type"] = change_type
+        if previous_path:
+            entry["previous_path"] = _redact_text(previous_path, limit=180)
+            entry["previous_area"] = _file_area(previous_path, repository_profile=repository_profile)
+        files.append(entry)
     return files
 
 
@@ -591,6 +609,9 @@ def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *
     deletions = int(pr.get("deletions") or 0)
     churn = additions + deletions
     area_names = {str(item.get("area") or "other") for item in files}
+    for item in files:
+        if prev_area := item.get("previous_area"):
+            area_names.add(str(prev_area))
 
     potential_regressions: list[str] = []
     bug_risks: list[str] = []
@@ -671,8 +692,37 @@ def _main_regression_analysis(pr: dict[str, Any], files: list[dict[str, Any]], *
     else:
         level = "low"
 
+    # A docs directory may contain executable code, and a rename out of code
+    # (or a rename whose source path is unknown) is not a prose-only edit.
+    # A partial inventory or missing diff totals also retain the host default.
+    def _is_docs_prose_path(path: object) -> bool:
+        return isinstance(path, str) and path.startswith("docs/") and path.endswith((".md", ".rst"))
+
+    paths = {row["path"] for row in files}
+    has_unknown_rename_source = any(
+        row.get("change_type") == "RENAMED" and not row.get("previous_path")
+        for row in files
+    )
+    previous_paths = [row["previous_path"] for row in files if row.get("previous_path")]
+    small_prose_change = (
+        level == "low"
+        and area_names == {"public_docs"}
+        and len(paths) == len(files) == pr.get("changedFiles")
+        and not has_unknown_rename_source
+        and all(_is_docs_prose_path(path) for path in paths)
+        and all(_is_docs_prose_path(path) for path in previous_paths)
+        and all(type(pr.get(field)) is int and pr[field] >= 0 for field in ("additions", "deletions"))
+        and churn > 0
+    )
+    effort = None
+    if small_prose_change:
+        effort = "medium"
+    elif level == "high":
+        effort = "xhigh"
+
     return {
         "schema_version": "main_regression_analysis_v0",
+        "suggested_reasoning_effort": effort,
         "risk_level": level,
         "risk_summary": (
             f"{RISK_LEVEL_LABELS.get(level, level)} main regression risk across {_area_phrase(areas)}; "
@@ -777,6 +827,30 @@ def _risk_notes(pr: dict[str, Any], files: list[dict[str, Any]], *, wait_for_ci:
     checks = _checks(pr)
     if wait_for_ci and checks.get("failures"):
         notes.append("Failing status checks block a clean merge decision.")
+    return notes
+
+
+def _slow_lane_anti_entropy_notes(risk_lane_info: Mapping[str, object]) -> list[str]:
+    if risk_lane_info.get("risk_lane") != "slow_lane":
+        return []
+    checklist = risk_lane_info.get("anti_entropy_review_checklist")
+    if not isinstance(checklist, list):
+        return []
+    notes = [
+        "[Slow-Lane Anti-Entropy Review] Complete all four advisory checks against the diff and "
+        "existing repository owners outside the diff. Include an Anti-Entropy Verification section "
+        "listing each checklist id as PASS (with concrete path evidence) or FINDING (with file:line); "
+        "do not skip an item or mark PASS without searching existing owners."
+    ]
+    for raw in checklist:
+        if not isinstance(raw, Mapping):
+            continue
+        item_id = str(raw.get("id") or "").strip()
+        label = str(raw.get("label") or "").strip()
+        instruction = str(raw.get("instruction") or "").strip()
+        if not (item_id and label and instruction):
+            continue
+        notes.append(f"[Slow-Lane Anti-Entropy:{item_id}] {label}: {instruction}")
     return notes
 
 
@@ -959,6 +1033,8 @@ def _review_conclusion(
         )
     if include_selected_review_body:
         conclusion["selected_review_body"] = str(reviews[index].get("body") or "")
+    if prior := selection.get("prior_approval_for_comparison"):
+        conclusion["prior_approval_for_comparison"] = prior
     return conclusion | ({"independent_review": independent} if independent else {})
 
 
@@ -1055,6 +1131,7 @@ def _normalize_pr(
     review_priority: PullRequestReviewPriority = DEFAULT_REVIEW_PRIORITY,
     generated_at: datetime,
     fresh_audit_exact_heads: set[str],
+    compare_local_rebase: bool = False,
     wait_for_ci: bool = True,
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     repository: str | None = None,
@@ -1063,6 +1140,7 @@ def _normalize_pr(
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
     in_flight_overlaps: Sequence[Mapping[str, object]] = (),
+    anti_entropy_review: bool = False,
 ) -> dict[str, Any]:
     repository_profile = resolve_pr_base_review_profile(
         pr,
@@ -1096,17 +1174,21 @@ def _normalize_pr(
         else 0.0
     )
     active_model_family = reviewer_model_family if raw_state == "OPEN" and not pr.get("isDraft") else None
+    file_areas = {item["area"] for item in files} | {
+        str(item["previous_area"]) for item in files if item.get("previous_area")
+    }
     conclusion = _review_conclusion(
         pr,
         reviewer_login=reviewer_login,
         behavior_bearing=is_behavior_bearing_areas(
-            {item["area"] for item in files},
+            file_areas,
             repository_profile,
         ),
         reviewer_model_family=active_model_family,
         include_selected_review_body=repository_profile is not None,
     )
     independent = conclusion.pop("independent_review", None)
+    prior_approval = conclusion.pop("prior_approval_for_comparison", None)
     cross_model_review_needed = conclusion.pop("cross_model_review_needed", False)
     author_approved_families = conclusion.pop("author_exact_head_approved_families", None)
     selected_review_body = conclusion.pop("selected_review_body", None)
@@ -1127,6 +1209,7 @@ def _normalize_pr(
         "paths": [str(entry.get("path") or "") for entry in files],
         "in_flight_overlaps": overlap_rows,
         "escalation_texts": escalation_texts,
+        "anti_entropy_review": anti_entropy_review,
     })
     if overlap_rows:
         peer_nums = ", ".join(f"#{row.get('number')}" for row in overlap_rows[:5])
@@ -1139,6 +1222,7 @@ def _normalize_pr(
             "[P1 Architecture Bloat] Exceeds +1,500 additions with del/add < 0.15; "
             "escalate to redline slow lane and veto parallel controllers or avoidable additive bloat."
         )
+    risk_notes.extend(_slow_lane_anti_entropy_notes(risk_lane_info))
     if governance_profile_change:
         risk_notes.append(
             f"Governance contract change: modifies {REPOSITORY_REVIEW_PROFILE_PATH}; "
@@ -1212,12 +1296,22 @@ def _normalize_pr(
             item["risk_notes"].append(
                 "Scope signals suggest checking whether the full diff is proportionate to the goal."
             )
-    comparison = normalize_merge_comparison(pr.get("merge_comparison"), head_oid=item["head_oid"])
-    if comparison is not None:
-        item["merge_comparison"] = comparison
+    merge_comparison = normalize_merge_comparison(pr.get("merge_comparison"), head_oid=item["head_oid"])
+    if merge_comparison is not None:
+        item["merge_comparison"] = merge_comparison
+    rebase_comparison = None
+    if (prior_approval and compare_local_rebase and effective_repository and raw_state == "OPEN"
+            and not item["is_draft"]
+            and item["main_regression_analysis"]["risk_level"] != "high"
+            and not cross_model_review_needed and exact_head_key(item) not in fresh_audit_exact_heads):
+        rebase_comparison = compare_rebased_review(
+            repository=effective_repository, head=item["head_oid"],
+            base=item["base_oid"], approval=prior_approval,
+        )
     item.update(
         materialize_review_execution(
             item,
+            rebase_comparison=rebase_comparison,
             fresh_audit_exact_heads=fresh_audit_exact_heads,
             readiness_observations=readiness_observations or {},
             repository=effective_repository,
@@ -1261,6 +1355,7 @@ def build_pr_review_packet(
     readiness_observations: Mapping[str, Mapping[str, object]] | None = None,
     reviewer_model_family: str | None = None,
     risk_lane_filter: str | None = None,
+    anti_entropy_review: bool = False,
     repositories: Sequence[str] = (),
     private_verify_tree_mount: Mapping[str, object] | None = None,
     repository_profiles: Mapping[tuple[str | None, str], Mapping[str, object] | None] | None = None,
@@ -1281,6 +1376,7 @@ def build_pr_review_packet(
     normalized_all = [
         _normalize_pr(
             item,
+            compare_local_rebase=source in {"github_cli", "github_cli_exact_targets"},
             reviewer_login=reviewer_login,
             review_priority=normalized_priority,
             generated_at=generated_at,
@@ -1292,6 +1388,7 @@ def build_pr_review_packet(
             reviewer_model_family=reviewer_model_family,
             private_verify_tree_mount=private_verify_tree_mount,
             repository_profiles=repository_profiles,
+            anti_entropy_review=anti_entropy_review,
             in_flight_overlaps=overlaps_by_pr.get(
                 (
                     str(item.get("repository") or repository or "").strip().casefold(),
@@ -1500,6 +1597,7 @@ def build_pr_review_packet(
             "source": source,
             "reviewer_login": reviewer_login,
             "review_priority": normalized_priority.value,
+            **({"anti_entropy_review": True} if anti_entropy_review else {}),
             "fresh_audit_exact_heads": sorted(requested_fresh_audits),
             "target_exact_heads": sorted(requested_targets),
             "include": [
@@ -1572,7 +1670,7 @@ def build_pr_review_packet(
 
 def _review_why_now(item: dict[str, Any]) -> str:
     if item.get("fresh_audit_requested") is True:
-        return "A caller explicitly requested a fresh audit of this unchanged exact head."
+        return "A caller explicitly requested evidence for this exact head."
     if item.get("independent_review") and not item.get("review_action_kind"):
         return "The current exact head has a submitted independent review; skip duplicate full review."
     state = str(item.get("state") or "").upper()
@@ -1724,6 +1822,12 @@ def render_pr_review_markdown(payload: dict[str, Any]) -> str:
                 f"symbol_map_required=`{applicability.get('symbol_map_required')}`; "
                 f"negative_walkthrough_required=`{applicability.get('negative_walkthrough_required')}`"
             )
+        if rebase_check := _as_dict(review_plan.get("rebase_boundary_check")):
+            lines.append(f"- rebase boundary check: prior approval {rebase_check['prior_review_url']} "
+                         f"on `{rebase_check['prior_head_oid']}`; verified base and head tree equality")
+        effort = review_plan.get("suggested_reasoning_effort")
+        if effort:
+            lines.append(f"- suggested starting reasoning effort: `{effort}` (verify against the diff)")
         risk_hint = _as_dict(pr.get("metadata_risk_hint"))
         if risk_hint:
             lines.append(

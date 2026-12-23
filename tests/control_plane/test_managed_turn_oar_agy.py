@@ -522,8 +522,8 @@ def test_agy_cli_stays_fail_closed_for_ordinary_chat_but_allows_explicit_managed
     assert adapter.permission_mode == "unrestricted_explicit"
     assert fake_client.opens[1]["permissionMode"] == "unrestricted_explicit"
     assert fake_client.opens[1]["resume"] == session["upstream_thread_id"]
-    # A provider default used as a resume hint must not become a user pin.
-    assert fake_client.opens[1]["model"] == session["agent_model_id"]
+    # An observed default is not a user selection to reapply on resume.
+    assert session["agent_model_id"] and "model" not in fake_client.opens[1]
     key, = fake_client.live_sessions
     with monkeypatch.context() as patch:
         patch.setitem(fake_client.selections[key], "model", "new-provider-default")

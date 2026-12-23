@@ -26,9 +26,10 @@ export function canonicalTodoCollection(head: JsonObject, goalId: string, includ
   const read = new CoordinationProjectionRead(head, goalId);
   const acceptanceRead = new GoalAcceptanceRead(head, goalId, read);
   const acceptance = acceptanceRead.contract();
+  const todoReadModel = acceptanceRead.validateTodoReadModel();
   return {
     projection: read.todoIndex,
-    todoReadModel: acceptanceRead.validateTodoReadModel(),
+    todoReadModel,
     leaseIndex: includeLeases ? read.coordinationIndex : null,
     acceptance,
     oracleObservationBasis: acceptance.outcome_requirements
