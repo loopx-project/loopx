@@ -72,6 +72,17 @@ uv run --extra test python -m benchmark.microbench.run \
   --format markdown
 ```
 
+## Comparing saved runs
+
+Use suite JSON from the [context replay producer](https://github.com/loopx-project/loopx/pull/12118) with `context_protocol=microbench_context_behavior_v1`. Older receipts lack verified replay coverage. Regenerate them on the matching producer revision. Save one report per revision with the same workload and configuration. Compare two or more ordered observations, optionally appending `--stage C=...` and `--stage D=...`.
+
+```bash
+uv run --extra test python -m benchmark.microbench.staged_comparison --tier 0 \
+  --stage A=.local/a.json --stage B=.local/b.json
+```
+
+Use `--format markdown` for the table. Tier-0 compares candidate peak and cumulative replay input per scenario. M4 remains a required retrieval guard when selected. Tier-1 compares each provider, model and arm separately. Check adjacent and first-to-last deltas. Missing required measurements, failed behavior or mismatched workloads return `incomparable` and exit 2. Optional `--fail-on-regression` also exits 2 on any measured increase, including mixed changes. This strict check has no noise allowance. Repeat matched runs to assess variance from generated paths, IDs and model responses. Stage names identify observations only. They cannot prove mechanism adoption or long-horizon benefit.
+
 ## Public-Safety & Measurement Rules
 
 - All fixtures live inside disposable temporary directories created per run.
