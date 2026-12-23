@@ -470,13 +470,18 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
     expected_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
     obligation_op = "replan." + hashlib.sha256(b"ob_1").hexdigest()[:40]
 
+    boundary = {"capabilities": {"lark_event_inbox": {"enabled": True}}}
+    checks = []
+
     def fake_guard(
         _controller, *, goal_id, agent_id, allowed_reply_routes,
         defer_material_review_preemption=True, workspace=None, turn_host=None,
     ):
         assert turn_host == "codex-app-server"
+        checks.append(defer_material_review_preemption)
         if defer_material_review_preemption:
             return {
+                "goal_boundary": boundary,
                 "should_run": True,
                 "effective_action": "autonomous_replan_required",
                 "replan_action_packet": {"obligation_id": "ob_1"},
@@ -509,6 +514,15 @@ def test_idle_material_review_runs_when_replan_retained_and_skips_when_ineligibl
 
     actor = {"goal_id": "g1", "agent_id": "worker", "session_id": "s1"}
     assert continuation.advance_idle_session(_Service(), actor) == {"turn_id": "t_mat"}
+    assert submitted == [expected_op]
+    assert checks == [True, False]
+
+    # With the same retained obligation, a Goal without an inbox has
+    # no material page to admit. Keep the retry observation intact.
+    checks.clear()
+    boundary.clear()
+    assert continuation.advance_idle_session(_Service(), actor) is None
+    assert checks == [True]
     assert submitted == [expected_op]
 
     # Quota-stopped actions (e.g. quota_exhausted) must not fall back to material review.
