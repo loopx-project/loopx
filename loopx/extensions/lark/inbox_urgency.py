@@ -46,7 +46,7 @@ def event_drain_urgency(event: Mapping[str, Any]) -> int:
         return 0
     if event.get("addressed_to_bot") is True:
         source = str(event.get("addressing_source") or "")
-        return 2 if source in {"provider_mention", "bot_mention", "text_mention"} else 1
+        return 2 if source in {"provider_mention", "legacy_text", "bot_mention", "text_mention"} else 1
     if event.get("reply_context_verified") is True and event.get("reply_to_bot") is True:
         return 1
     return 0
