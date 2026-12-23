@@ -26,6 +26,16 @@ export function isSupportedOarNodeVersion(version: string): boolean {
   return isSupportedNodeVersion(version);
 }
 
+export function unsupportedNodeVersionMessage(
+  subject: string,
+  version: string = process.versions.node,
+  execPath: string = process.execPath,
+): string {
+  const minimum = MINIMUM_NODE_VERSION.join(".");
+  const pathSuffix = execPath ? ` at ${execPath}` : "";
+  return `${subject} requires Node.js ${minimum} or newer (found ${version}${pathSuffix}).`;
+}
+
 export function nodeTypescriptFlags(
   platform: string = process.platform,
   arch: string = process.arch,
