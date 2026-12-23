@@ -1104,24 +1104,26 @@ def resolve_metric_direction(
     manifest = checkpoint_info.get("manifest") if isinstance(checkpoint_info.get("manifest"), dict) else {}
     point_meta = manifest.get("point_metadata") if isinstance(manifest.get("point_metadata"), dict) else {}
     score_receipt = point_meta.get("score_receipt") if isinstance(point_meta.get("score_receipt"), dict) else {}
+    paired_elig = point_meta.get("paired_eligibility") if isinstance(point_meta.get("paired_eligibility"), dict) else {}
 
     declared: set[bool] = set()
-    for container in (checkpoint_info, score_receipt, point_meta):
+    for container in (checkpoint_info, paired_elig, score_receipt, point_meta):
         if "higher_is_better" in container and container["higher_is_better"] is not None:
             raw_hib = container["higher_is_better"]
             if type(raw_hib) is not bool:
                 raise ValueError("checkpoint higher_is_better must be a boolean")
             declared.add(raw_hib)
-        if "metric_direction" in container and container["metric_direction"] is not None:
-            raw_dir = container["metric_direction"]
-            if raw_dir == "higher_is_better":
-                declared.add(True)
-            elif raw_dir == "lower_is_better":
-                declared.add(False)
-            else:
-                raise ValueError(
-                    f"metric_direction must be 'higher_is_better' or 'lower_is_better'; got {raw_dir!r}"
-                )
+        for dir_key in ("metric_direction", "score_polarity"):
+            if dir_key in container and container[dir_key] is not None:
+                raw_dir = container[dir_key]
+                if raw_dir == "higher_is_better":
+                    declared.add(True)
+                elif raw_dir == "lower_is_better":
+                    declared.add(False)
+                else:
+                    raise ValueError(
+                        f"{dir_key} must be 'higher_is_better' or 'lower_is_better'; got {raw_dir!r}"
+                    )
         raw_unit = container.get("metric_unit")
         if isinstance(raw_unit, str):
             unit_lower = raw_unit.strip().lower()
@@ -1578,6 +1580,22 @@ def run_ckpt_ablation(
     )
     verified = verify_bench_ckpt(checkpoint_root, expected_sha256=expected_sha256)
     resolve_metric_direction(verified, higher_is_better=higher_is_better)
+    if evidence_tier == "long_horizon_real_subscription":
+        pm_elig = (
+            (verified.get("manifest") or {}).get("point_metadata", {}).get("paired_eligibility")
+            if isinstance(verified.get("manifest"), dict)
+            else None
+        )
+        paired_eligible = verified.get("paired_eligible")
+        if paired_eligible is None and isinstance(pm_elig, dict):
+            paired_eligible = pm_elig.get("paired_eligible")
+        if paired_eligible is False:
+            reason = verified.get("paired_ineligible_reason") or (
+                pm_elig.get("paired_ineligible_reason") if isinstance(pm_elig, dict) else None
+            ) or "paired_ineligible"
+            raise ValueError(
+                f"checkpoint_paired_ineligible: cannot launch formal long_horizon_real_subscription ABBA ({reason})"
+            )
     plan = build_abba_schedule(
         checkpoint_sha256=expected_sha256,
         arm_ids=arm_ids,

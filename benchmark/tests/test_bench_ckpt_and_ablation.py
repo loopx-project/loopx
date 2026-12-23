@@ -1367,3 +1367,68 @@ def test_run_ckpt_ablation_blocks_unwired_arms_before_restore_and_passes_worker_
         "high_watermark_ratio": 0.75,
         "mode": "high_watermark",
     }
+
+
+def test_score_polarity_and_paired_ineligible_cross_contract_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from benchmark.runtime import ckpt_ablation
+
+    # 1. score_polarity inside manifest.point_metadata.paired_eligibility (PR #12155 contract)
+    #    must be honored by resolve_metric_direction and conflict-checked against explicit args.
+    ckpt_with_polarity = {
+        "task_id": "grid_turing_robot",
+        "stage": "mid_plateau",
+        "score": 2189.0,
+        "manifest": {
+            "point_metadata": {
+                "paired_eligibility": {
+                    "paired_eligible": True,
+                    "paired_ineligible_reason": None,
+                    "score_polarity": "lower_is_better",
+                }
+            }
+        },
+    }
+    assert resolve_metric_direction(ckpt_with_polarity) == (False, "lower_is_better")
+    with pytest.raises(ValueError, match="metric_direction_conflict"):
+        resolve_metric_direction(ckpt_with_polarity, higher_is_better=True)
+    with pytest.raises(ValueError, match="score_polarity must be"):
+        resolve_metric_direction({"task_id": "grid_turing_robot", "score_polarity": "bogus"})
+
+    # 2. Saturated / paired_eligible=False checkpoint must fail closed before mkdir/restore
+    #    when launching a formal long_horizon_real_subscription ABBA run.
+    fx = _build_fixture_run(tmp_path / "src")
+    ckpt_dir = tmp_path / "ckpt"
+    sealed = pack_bench_ckpt(
+        destination=ckpt_dir,
+        task_id="grid_turing_robot",
+        stage="mid_plateau",
+        workspace=fx["workspace"],
+        external_state=fx["external_state"],
+        rollout_path=fx["rollout"],
+        turn_id="turn-003",
+        seq=3,
+        loopx_state=fx["loopx_state"],
+        scorer_argv=fx["scorer_argv"],
+        dead_end_fingerprints=fx["dead_ends"],
+    )
+    orig_verify = ckpt_ablation.verify_bench_ckpt
+
+    def _saturated_verify(root: Path, *, expected_sha256: str | None = None) -> dict:
+        info = orig_verify(root, expected_sha256=expected_sha256)
+        info["paired_eligible"] = False
+        info["paired_ineligible_reason"] = "score_already_saturated"
+        return info
+
+    monkeypatch.setattr(ckpt_ablation, "verify_bench_ckpt", _saturated_verify)
+    blocked_out = tmp_path / "blocked-saturated"
+    with pytest.raises(ValueError, match="checkpoint_paired_ineligible.*score_already_saturated"):
+        run_ckpt_ablation(
+            checkpoint_root=ckpt_dir,
+            expected_sha256=sealed["checkpoint_sha256"],
+            output_dir=blocked_out,
+            arm_ids=["arm0_baseline", "arm1_auto_fold"],
+            env={"PATH": "/usr/bin:/bin"},
+            arm_driver=lambda slot, clone_info, verified: {},
+            evidence_tier="long_horizon_real_subscription",
+        )
+    assert not blocked_out.exists()
