@@ -190,6 +190,12 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     queueText: () => textOf(ui.root.findByProps({ 'data-original-queue': 'true' })),
     historyText: () => textOf(ui.root.findByType('ol')),
     queueRows: () => ui.root.findAll(node => Boolean(node.props?.['data-queue-item'])),
+    expandQueue: async () => {
+      const summaries = ui.root.findAllByProps({ 'data-queue-summary': 'true' });
+      if (summaries.length && summaries[0]!.props['aria-expanded'] === false) {
+        await act(async () => { summaries[0]!.props.onClick(); });
+      }
+    },
   };
 }
 
@@ -477,6 +483,7 @@ test('active false→true toggle during an in-flight queue mutation unlocks the 
   await renderWithActive(false);
   await renderWithActive(true);
   await act(async () => { await flush(); await flush(); });
+  await env.expandQueue();
 
   assert.ok(cancelButtons().length === 2, 'both queued rows still render after the toggle');
   assert.ok(cancelButtons().every(button => button.props.disabled === false),
@@ -572,6 +579,7 @@ test('cancelled input reads cannot reopen an editor or write', async ctx => {
   let release!: (response: Response) => void;
   const gate = new Promise<Response>(resolve => { release = resolve; });
   const env = await mountConversation(ctx, { readInputGate: gate });
+  await env.expandQueue();
   await env.act(async () => { env.ui.root.findAllByProps({ 'data-queue-edit': 'true' })[0]!.props.onClick(); });
   assert.equal(env.ui.root.findByProps({ 'data-queue-save': 'true' }).props.disabled, true);
   await env.act(async () => { env.ui.root.findByProps({ 'data-queue-edit-cancel': 'true' }).props.onClick(); });
