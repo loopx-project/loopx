@@ -64,7 +64,11 @@ function formatMeasurementValue(value: number | null, unit: string): string {
 function formatDeltaValue(delta: number | null, unit: string): string {
   if (delta === null || !Number.isFinite(delta)) return '—';
   const normalized = Object.is(delta, -0) || delta === 0 ? 0 : delta;
-  const formatted = formatNumeric(normalized);
+  const rounded = formatNumeric(normalized);
+  // Preserve direction below the ordinary display precision without floating-point noise.
+  const formatted = normalized !== 0 && Number(rounded) === 0
+    ? Number(normalized.toPrecision(3)).toExponential()
+    : rounded;
   const signed = normalized > 0 ? `+${formatted}` : formatted;
   return unit ? `${signed} ${unit}` : signed;
 }

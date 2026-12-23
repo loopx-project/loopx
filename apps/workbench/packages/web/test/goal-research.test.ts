@@ -1624,7 +1624,7 @@ for (const higher of [true, false]) test(`recorded comparison reference preserve
   const saved = globalThis.fetch;
   let renderer: ReactTestRenderer | undefined;
   const calls: string[] = [];
-  const records = [5, 9, 0, null, 3].map((value, index) => makeFinding({
+  const records = [5, 9, 0, null, 3, 0.500049, 0.500051, 1e-12, 2e-12, 1.2345e-8].map((value, index) => makeFinding({
     event_id: `record-${index}`, result_id: `finding-${index}`, title: `Measurement-${index}`,
     measurements: [{ metric: 'quality', value, unit: 'points', higher_is_better: higher,
       comparison_scope: 'fixed', input_revision: 'input', evaluation_ref: 'method',
@@ -1666,6 +1666,17 @@ for (const higher of [true, false]) test(`recorded comparison reference preserve
     await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
     const unknown = group().find(n => n.type === 'button' && n.props.className === 'pop-item' && text(n).includes('Measurement-3'));
     assert.equal(unknown.props.disabled, true);
+    await act(async () => group().find(n => n.type === 'button' && n.props['aria-haspopup'] === 'menu').props.onClick());
+    await choose('Measurement-5');
+    assert.equal(delta('Measurement-6'), `${higher ? '+' : '-'}2e-6 points`);
+    assert.equal(delta('Measurement-5'), '0 points');
+    assert.equal(delta('Measurement-3'), '—');
+    await choose('Measurement-6');
+    assert.equal(delta('Measurement-5'), `${higher ? '-' : '+'}2e-6 points`);
+    await choose('Measurement-7');
+    assert.equal(delta('Measurement-8'), `${higher ? '+' : '-'}1e-12 points`);
+    await choose('Measurement-2');
+    assert.equal(delta('Measurement-9'), `${higher ? '+' : '-'}1.23e-8 points`);
     assert.equal(calls.length, 1, 'reference and filters never fetch or write');
   } finally { await act(async () => renderer?.unmount()); globalThis.fetch = saved; }
 });

@@ -34,7 +34,7 @@ goal, file = sys.argv[1:]
 events = [build_explore_node_event(goal_id=goal, node_id='question', title='Compare recorded experiments', status='blocked', blocked_reason='Awaiting follow-up', recorded_at='2026-12-01T00:00:00Z')]
 for index, (candidate, quality, latency) in enumerate([('control', 5, 12), ('best-quality', 9, 10), ('best-latency', 7, 8), ('zero', 0, 0), ('unknown', None, None), ('control', 3, 14)]):
     evidence = f'result:synthetic-{index}'
-    events.append(build_explore_finding_event(goal_id=goal, node_id='question', finding_id=f'recorded-{index}', title=f'Measurement-{index}', status='confirmed', summary='Synthetic recorded measurements', evidence_refs=[evidence], recorded_at=f'2026-12-{index+1:02}T01:00:00Z', measurements=[dict(metric=m, unit=u, higher_is_better=d, value=v, comparison_scope='fixed-sample', input_revision='input:fixed', evaluation_ref='method:fixed', candidate_ref=candidate, evidence_ref=evidence) for m,u,d,v in [('Quality','points',True,quality),('Latency','seconds',False,latency)]]))
+    events.append(build_explore_finding_event(goal_id=goal, node_id='question', finding_id=f'recorded-{index}', title=f'Measurement-{index}', status='confirmed', summary='Synthetic recorded measurements', evidence_refs=[evidence], recorded_at=f'2026-12-{index+1:02}T01:00:00Z', measurements=[dict(metric=m, unit=u, higher_is_better=d, value=v, comparison_scope='fixed-sample', input_revision='input:fixed', evaluation_ref='method:fixed', candidate_ref=candidate, evidence_ref=evidence) for m,u,d,v in [('Quality','points',True,quality),('Latency','seconds',False,latency),('Fine higher','points',True,[0.500049,0.500051,0.500047,0,None,0.500049][index]),('Fine lower','points',False,[0.500049,0.500051,0.500047,0,None,0.500049][index])]]))
 with open(file, 'w') as out: json.dump(dict(goal_id=goal, display_name='Synthetic experiment comparison', events=events), out)
 `, goal, file], { cwd: root, env: { ...process.env, PYTHONPATH: root } });
   }
@@ -110,6 +110,19 @@ with open(file, 'w') as out: json.dump(dict(goal_id=goal, display_name='Syntheti
       await choose(latency, 'Measurement-0');
       assert.equal(await delta(latency, 'Measurement-2'), '+4 seconds');
       assert.equal(await delta(latency, 'Measurement-5'), '-2 seconds');
+      for (const [metric, higher] of [['Fine higher', true], ['Fine lower', false]]) {
+        const fine = group(metric);
+        await choose(fine, 'Measurement-0');
+        assert.equal(await delta(fine, 'Measurement-1'), `${higher ? '+' : '-'}2e-6 points`);
+        assert.equal(await delta(fine, 'Measurement-2'), `${higher ? '-' : '+'}2e-6 points`);
+        assert.equal(await delta(fine, 'Measurement-0'), '0 points');
+        assert.equal(await delta(fine, 'Measurement-5'), '0 points', 'equal independent records are truly zero');
+        assert.equal(await delta(fine, 'Measurement-4'), '—');
+        if (shots && higher) {
+          await fine.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: resolve(shots, `fine-${width}-${theme}.png`) });
+        }
+      }
       await choose(quality, 'Measurement-0');
       assert.equal(reads.length, readCount, 'reference choice uses only retained measurements');
       const search = page.locator('.goal-research').getByRole('searchbox');
