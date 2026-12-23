@@ -26,6 +26,11 @@ from .m4_session_retrieval import (
     normalize_m4_scenario_id,
     run_m4_tier0_gate,
 )
+from .m5_goal_frontier_vision import (
+    M5_SCENARIO_IDS,
+    normalize_m5_scenario_id,
+    run_m5_tier0_gate,
+)
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     BehaviorConstraintResult,
@@ -48,7 +53,7 @@ from .scenarios import (
     run_m3_deterministic_arm,
 )
 
-ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS)
+ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS, *M5_SCENARIO_IDS)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIFFERENTIAL_SMOKE_PATH = (
     REPO_ROOT / "examples" / "control_plane" / "cli-output-base-head-differential-smoke.py"
@@ -167,7 +172,7 @@ def run_tier0_differential(
         raise ValueError(f"unsupported context_delivery: {context_delivery!r}")
     started = time.monotonic()
     selected = (
-        tuple(normalize_m4_scenario_id(s) for s in scenarios)
+        tuple(normalize_m5_scenario_id(normalize_m4_scenario_id(s)) for s in scenarios)
         if scenarios
         else MICROBENCH_SCENARIO_IDS
     )
@@ -177,6 +182,7 @@ def run_tier0_differential(
 
     head_sha = _head_commit()
     m4_selected = tuple(s for s in selected if s in M4_SCENARIO_IDS)
+    m5_selected = tuple(s for s in selected if s in M5_SCENARIO_IDS)
     m1_m3_selected = tuple(s for s in selected if s in MICROBENCH_SCENARIO_IDS)
     resolved_base_sha: str | None = None
     use_external_base = False
@@ -357,12 +363,23 @@ def run_tier0_differential(
                 if m4_selected
                 else None
             )
+            f_m5 = (
+                pool.submit(
+                    run_m5_tier0_gate,
+                    scenarios=m5_selected,
+                )
+                if m5_selected
+                else None
+            )
             m1_base = f_m1_base.result() if f_m1_base is not None else None
             m1_head = f_m1_head.result() if f_m1_head is not None else None
             m2_res = f_m2.result() if f_m2 is not None else None
             m3_res = f_m3.result() if f_m3 is not None else None
             m4_gate_report: dict[str, Any] | None = (
                 f_m4.result() if f_m4 is not None else None
+            )
+            m5_gate_report: dict[str, Any] | None = (
+                f_m5.result() if f_m5 is not None else None
             )
 
         if m1_base is not None and m1_head is not None:
@@ -444,6 +461,10 @@ def run_tier0_differential(
             m4_rows = m4_gate_report.get("scenarios")
             if isinstance(m4_rows, list):
                 results.extend(m4_rows)
+        if m5_gate_report is not None:
+            m5_rows = m5_gate_report.get("scenarios")
+            if isinstance(m5_rows, list):
+                results.extend(m5_rows)
 
     cli_diff_summary: dict[str, Any] | None = None
     if probe_base_rows and probe_head_rows:
@@ -499,6 +520,7 @@ def run_tier0_differential(
     overall_passed = (
         all(row["passed"] for row in results)
         and (bool(m4_gate_report["passed"]) if m4_gate_report is not None else True)
+        and (bool(m5_gate_report["passed"]) if m5_gate_report is not None else True)
         and (cli_diff_summary["ok"] if cli_diff_summary is not None else True)
         and (full_smoke_result["ok"] if full_smoke_result is not None else True)
     )
@@ -516,6 +538,7 @@ def run_tier0_differential(
         "scenarios": results,
         "cli_output_differential": cli_diff_summary,
         **({"m4_tier0_gate": m4_gate_report} if m4_gate_report is not None else {}),
+        **({"m5_tier0_gate": m5_gate_report} if m5_gate_report is not None else {}),
         **(
             {"full_cli_output_differential_smoke": full_smoke_result}
             if full_smoke_result is not None

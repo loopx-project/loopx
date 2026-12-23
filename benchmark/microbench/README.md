@@ -15,6 +15,8 @@ This suite measures whether control-plane efficiency optimizations preserve stri
   - **M3 (`m3_claim_block_settle_invariants`):** Basic claim, gate, and settle invariants: blocking `user_gate` refuses delivery/spend; single-owner `todo claim` rejects competing peer steals; C1 settlement spends at most once and stays idempotent on replay.
 - **Owns (Orthogonal M4 Session Retrieval — `--suite m4` / `--suite all`):**
   - The offline runner exercises Workbench TypeScript and SQLite on synthetic handoff and noisy-retry fixtures plus public [evidence-removal pairs](m4_cases/README.md). It checks scope, preview, binding, budgets, cutoff and retry collapse. Unsupported gated prompts stay unverified. [Live paired comparisons](../../docs/architecture/rfcs/session-retrieval-benchmark-study-v0.md) require separate experiments.
+- **Owns (Orthogonal M5 Goal/Frontier/Vision P0 Baseline — `--suite m5` / `--suite all`):**
+  - Strictly disjoint from M4 Session Retrieval IDs (`M4a`/`M4b`). Exercises real LoopX Goal acceptance, AcceptanceTree gate readback, Frontier `should-run` (including no-change idle-wait control and 1-agent vs 4-agent scaling), settlement replay idempotency, and cross-Goal denial boundaries on isolated SQLite + File fixtures, reporting cold vs warm median/P95 latency, wire bytes, verifiable `o200k_base` prompt tokens, cross-language bridge calls, and explicit unavailable PostgreSQL status.
 - **Excludes (Long-Horizon Container Benchmarks):** Multi-hour FrontierCS-2 BLC (5h), multi-wake SForge FFmpeg trials, H1C / H2 cliff-guard evaluations, and online judge containers in [`../edgebench/README.md`](../edgebench/README.md).
 
 ## Running Locally
@@ -24,6 +26,7 @@ This suite measures whether control-plane efficiency optimizations preserve stri
 ```bash
 uv run --extra test python -m benchmark.microbench.run --tier 0 --format markdown
 uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m4 --format markdown
+uv run --extra test python -m benchmark.microbench.run --tier 0 --suite m5 --format markdown
 ```
 
 Optional cross-revision check against an ancestor commit (reusing `cli-output-base-head-differential-smoke.py` Base checkout helpers, optionally pinning `--context-delivery on` and saving sanitized JSON via `--output-json`):

@@ -15,6 +15,10 @@ from .m4_session_retrieval import (
     M4_SCENARIO_IDS,
     normalize_m4_scenario_id,
 )
+from .m5_goal_frontier_vision import (
+    M5_SCENARIO_IDS,
+    normalize_m5_scenario_id,
+)
 from .metrics import assert_public_safe_payload
 from .models import (
     DEFAULT_ARK_FLASH_MODEL,
@@ -29,11 +33,15 @@ from .tier0 import ALL_MICROBENCH_SCENARIO_IDS, run_tier0_differential
 from .tier1 import run_tier1_dual_model_suite
 
 
+def _normalize_scenario_arg(raw: str) -> str:
+    return normalize_m5_scenario_id(normalize_m4_scenario_id(raw))
+
+
 def render_microbench_markdown(payload: dict[str, Any]) -> str:
     """Render concise Behavior Constraint x Efficiency table without leaking private details."""
     tier0 = payload.get("tier0")
-    has_m4 = isinstance(tier0, dict) and "m4_tier0_gate" in tier0
-    lines = ["## LoopX Microbenchmark" if has_m4 else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
+    has_ext = isinstance(tier0, dict) and ("m4_tier0_gate" in tier0 or "m5_tier0_gate" in tier0)
+    lines = ["## LoopX Microbenchmark" if has_ext else "## Dual-Model Microbenchmark (M1/M2/M3)", ""]
     if isinstance(tier0, dict):
         raw_base = str(tier0["base_ref"])
         short_base = raw_base[:12] if len(raw_base) == 40 else raw_base
@@ -81,10 +89,25 @@ def render_microbench_markdown(payload: dict[str, Any]) -> str:
                 if scenario["violations"]:
                     lines.append(f"- `{scenario['scenario_id']}` failed {', '.join(scenario['violations'])}")
             lines.append("")
+        m5_gate = tier0.get("m5_tier0_gate")
+        if isinstance(m5_gate, dict):
+            backends = m5_gate.get("backends", {})
+            lines.append(
+                f"- **M5 Goal/Frontier/Vision P0 Baseline:** `passed={m5_gate['passed']}` "
+                f"(`wall={m5_gate.get('wall_seconds')}s`, "
+                f"`sqlite={backends.get('sqlite')}`, `file={backends.get('file_state')}`, "
+                f"`postgresql={backends.get('postgresql')}`)"
+            )
+            for scenario in m5_gate.get("scenarios", []):
+                status_tag = "PASS" if scenario.get("passed") else f"FAIL ({', '.join(scenario.get('violations') or [])})"
+                lines.append(f"- `{scenario['scenario_id']}` · `{status_tag}`")
+            lines.append("")
 
     tier1 = payload.get("tier1")
     if "m4_live_replay" in payload:
         lines.append("- M4 live replay is unavailable. Run `--tier 0 --suite m4` for provider checks.")
+    if "m5_live_replay" in payload:
+        lines.append("- M5 live replay is unavailable. Run `--tier 0 --suite m5` for deterministic P0 baseline checks.")
     if isinstance(tier1, dict) and tier1.get("passed") is not None:
         lines.append(
             f"- **Tier-1 Dual-Model Suite:** `passed={tier1['passed']}` "
@@ -141,14 +164,14 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suite",
-        choices=("m1_m3", "m4", "all"),
+        choices=("m1_m3", "m4", "m5", "all"),
         default="m1_m3",
-        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), or all.",
+        help="Scenario suite: m1_m3 (default core invariants), m4 (Workbench session retrieval), m5 (Goal/Frontier/Vision P0 baseline), or all.",
     )
     parser.add_argument(
         "--scenario",
         action="append",
-        type=normalize_m4_scenario_id,
+        type=_normalize_scenario_arg,
         choices=ALL_MICROBENCH_SCENARIO_IDS,
         default=None,
         help="Filter specific scenario(s). Overrides --suite when provided.",
@@ -202,6 +225,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         selected_scenarios: tuple[str, ...] = tuple(args.scenario)
     elif args.suite == "m4":
         selected_scenarios = M4_SCENARIO_IDS
+    elif args.suite == "m5":
+        selected_scenarios = M5_SCENARIO_IDS
     elif args.suite == "all":
         selected_scenarios = ALL_MICROBENCH_SCENARIO_IDS
     else:
@@ -227,13 +252,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if any(s in M4_SCENARIO_IDS for s in selected_scenarios):
             report["m4_live_replay"] = "unimplemented"
             report["passed"] = False
+        if any(s in M5_SCENARIO_IDS for s in selected_scenarios):
+            report["m5_live_replay"] = "unimplemented"
+            report["passed"] = False
         tier1_scenarios = tuple(s for s in selected_scenarios if s in MICROBENCH_SCENARIO_IDS)
         if not tier1_scenarios:
             report["tier1"] = {
                 "schema_version": "loopx_microbench_receipt_v0",
                 "tier": "tier1_dual_model",
                 "skipped": True,
-                "reason": "m4_live_replay_unimplemented",
+                "reason": "tier0_only_suite_selected",
                 "passed": None,
             }
         elif not args.live:
