@@ -4184,6 +4184,7 @@ export const ja: Messages = {
   'loopx.original.queueStrictFifo': 'この実行器は厳密な FIFO 順で待機し、現在のターンを中断しません。',
   'loopx.original.queueSteerUnavailable': '現在のターンへのライブ挿入は利用できません。',
   'loopx.original.queueSteerImagesBlocked': '待機中の画像を現在のターンに挿入できない実行器です。次のターンをお待ちください。',
+  'loopx.original.queueInputUnavailable': '待機中の指示を全文取得できませんでした。編集をキャンセルして開き直してください。変更は保存されていません。',
   'loopx.original.queueActionFailed': '待機メッセージを更新できませんでした。更新して状態を確認してください。',
   'loopx.original.queueShortcutHint': (primary: boolean) => primary ? '次のターンに待機追加 (Enter)' : '次のターンに待機追加 (⌘↩ / Ctrl+Enter)',
   'loopx.original.steerShortcutHint': (primary: boolean) => primary ? '実行中のターンに指示 (Enter)' : '実行中のターンに指示 (⌘↩ / Ctrl+Enter)',
