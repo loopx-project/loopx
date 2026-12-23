@@ -143,7 +143,7 @@ def list_goal_todos(
     result = project_todo_read(params)
     if "payload" not in result:
         raise_todo_read_unavailable(result["canonical"], goal_id=goal_id)
-    payload = result["payload"]
+    payload: dict[str, Any] = result["payload"]
     if full_text and payload.get("full_text") is not True:
         raise ValueError("Complete Todo body delivery is unsupported by this runtime")
     if include_acceptance and "canonical_acceptance" in result:
