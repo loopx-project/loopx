@@ -3,7 +3,7 @@ import test from "node:test";
 import {createHash} from "node:crypto";
 import {projectReplanContext, validateReplanContext} from "../../loopx/control_plane/work_items/replan_context.ts";
 import {settlementIdentityPayload, type JsonObject} from "../../loopx/control_plane/effect_program.ts";
-import {strideReviewMismatch} from "../../loopx/control_plane/work_items/stride_policy.ts";
+import {normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "../../loopx/control_plane/work_items/stride_policy.ts";
 
 const progress = {schema_version: "typed_progress_observation_v0", result_class: "unchanged",
   surface_id: "surface-a", work_item_id: "todo-a", fingerprint: "same-work"};
@@ -226,7 +226,7 @@ test("citation replay requires the settlement of the Todo actually attributed", 
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [ref]});
     assert.deepEqual(replay.citations, [{evidence_ref: ref, available: true,
-      subsequent: work_item_id === "replan-other", declared_work: false}]);
+      subsequent: work_item_id === "replan-other", declared_work: false, linked_todo_ids: []}]);
     assert.equal(follow.recorded_progress_count, Number(work_item_id === "replan-other"));
   }
 });
@@ -271,7 +271,7 @@ test("unconsumed result survives later reviews and citations alone; recorded wor
     assert.equal(follow.ordinary_work, undefined);
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: follow.previous_decision.evidence_ref, evidence_refs: [legacyRef]});
-    assert.deepEqual(replay.citations, [{evidence_ref: legacyRef, available: true, subsequent: false, declared_work: false}]);
+    assert.deepEqual(replay.citations, [{evidence_ref: legacyRef, available: true, subsequent: false, declared_work: false, linked_todo_ids: []}]);
   }
   const adopted = readUse([first, result, next, actual]);
   assert.equal(adopted.unresolved_count, 1, "the next result remains available for the next decision");
@@ -424,7 +424,8 @@ test("cited outcome evidence replays full history beyond display caps and option
       information_gain: "new_evidence", goal_gain: "regressed", evidence_refs: [reference], lesson: "Retain the negative outcome."}};
     const replay = projectReplanContext({...strideRequest, operation: "review_evidence", rows,
       previous_decision_ref: previous, evidence_refs: [reference]});
-    assert.deepEqual(replay.citations, [{evidence_ref: reference, available: true, subsequent: true, declared_work: true}]);
+    assert.deepEqual(replay.citations, [{evidence_ref: reference, available: true, subsequent: true,
+      declared_work: true, linked_todo_ids: ["todo-a"]}]);
     assert.equal(strideReviewMismatch(review, context, replay), null);
     assert.equal(resolvedEvidence(projectReplanContext({...request, operation: "resolve", rows, evidence_ref: reference})).health_check,
       actual.health_check);
@@ -479,7 +480,10 @@ test("busy planned work cannot crowd another declared experiment out of review",
     const review = {previous_review: {reference_decision_ref: previous, adoption: "executed",
       information_gain: "new_evidence", goal_gain: "unknown", evidence_refs: [ref], lesson: "Retain the negative comparison."}};
     const replay = projectReplanContext({...input, operation: "review_evidence", previous_decision_ref: previous, evidence_refs: [ref]});
+    assert.equal(strideReviewMismatch(review, context), null);
     assert.equal(strideReviewMismatch(review, context, replay), null);
+    const unscoped = {evidence_ref: ref, available: true, subsequent: true, declared_work: true};
+    assert.match(String(strideReviewMismatch(review, context, {...replay, citations: [unscoped]})), /inconsistent/);
     assert.deepEqual(projectReplanContext({...input, stride_strategy: "off"}).decision_followthrough, follow);
     assert.deepEqual(projectReplanContext({...input, rows: [...rows].reverse()}).decision_followthrough, follow);
     assert.equal(follow.execution_and_goal_gain, "unknown");
@@ -722,8 +726,11 @@ test("another lane or retired Goal instance never supplies current decision evid
   const oldRef = {goal_id: "goal-a", goal_instance_id: "instance-old"};
   const currentRef = {...oldRef, goal_instance_id: "instance-current"};
   const old = {...valid, _source_facts: {...valid._source_facts, goal_ref: oldRef}};
-  assert.equal(projectReplanContext({...strideRequest, goal_facts: {goal_ref: currentRef}, rows: [old]})
-    .decision_followthrough, undefined);
+  const exact = {...strideRequest, goal_facts: {goal_ref: currentRef}};
+  const empty = projectReplanContext({...exact, rows: []});
+  for (const foreign of [old, other, valid]) {
+    assert.deepEqual(projectReplanContext({...exact, rows: [foreign]}), empty);
+  }
   const current = {...valid, _source_facts: {...valid._source_facts, goal_ref: currentRef}};
   assert.deepEqual(((projectReplanContext({...strideRequest, goal_facts: {goal_ref: currentRef}, rows: [current]})
     .decision_followthrough as JsonObject).previous_decision as JsonObject).goal_ref, currentRef);
@@ -989,4 +996,100 @@ test("a larger scan with the same findings preserves review identity, including 
   assert.ok(hidden);
   const changed = project(todos.map(row => row === hidden ? {...row, resume_when: "todo_done:todo_other_missing"} : row));
   assert.notEqual(initial.context_id, changed.context_id);
+});
+
+test("cadence continuation requires attributable subsequent delivery beyond the display window", () => {
+  const decision = reviewed(1);
+  const previous = followthrough(projectReplanContext({...strideRequest, rows: [decision]})).previous_decision;
+  const ref = (row: JsonObject) => evidenceRows(projectReplanContext({...strideRequest, rows: [row]}))[0].evidence_ref;
+  const replay = (row: JsonObject, citation = ref(row)) => projectReplanContext({...strideRequest,
+    operation: "review_evidence", continuation_todo_id: "todo-a", previous_decision_ref: previous.evidence_ref,
+    evidence_refs: ["artifact:inputs", citation], rows: [decision, row, ...Array.from({length: 30}, (_, i) => subsequent(i + 3))]});
+  const outcome = {delivery_outcome: "outcome_progress"};
+  const work = {...subsequent(2), ...outcome};
+  const ordinary = {...work, progress_observation: null, delivery_outcome: "primary_goal_outcome"};
+  for (const item of [work, ordinary]) {
+    assert.deepEqual(replay(item), {previous_decision_ref: previous.evidence_ref, continuation_todo_id: "todo-a",
+      evidence_ref: ref(item)});
+  }
+  for (const item of [
+    {...work, delivery_outcome: "outcome_gap"}, {...work, delivery_outcome: "surface_only"},
+    {...work, progress_observation: progress}, {...work, progress_observation: {...progress, result_class: "blocked"}},
+    {...subsequent(0), ...outcome}, {...subsequent(2, "todo-b"), ...outcome},
+    {...ordinary, classification: "quota_slot_spent"},
+    {...ordinary, _source_facts: {...work._source_facts, settlement_identity: null}},
+  ]) assert.equal(replay(item).evidence_ref, null);
+  const conflict = {...work, _source_facts: {...work._source_facts, turn_instance_id: "other"}};
+  assert.equal(replay(conflict, ref(work)).evidence_ref, null);
+  const alias = String(ref(ordinary));
+  assert.equal(replay({...work, progress_observation: {...progress, result_class: "advanced", evidence_ids: [alias]}},
+    alias).evidence_ref, null);
+});
+
+test("periodic review can compare successful work before a metric or a repair fails", () => {
+  const work = (time: number, todo: string): SourcedRow => ({...pair(time, todo)[0], delivery_outcome: "outcome_progress",
+    progress_observation: null, health_check: "Imported sample " + time});
+  const first = work(1, "todo_alpha"), second = work(2, "todo_beta"), third = work(3, "todo_beta");
+  const trigger = {kind: "periodic_review_due", agent_id: request.agent_id,
+    oldest_counted_generated_at: second.generated_at, latest_generated_at: third.generated_at};
+  const review = (rows: JsonObject[], triggers: JsonObject[] = [trigger]) =>
+    projectReplanContext({...request, rows, obligation: {...request.obligation, triggers}});
+  const sample = (context: JsonObject) => ((context.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  const input = [first, second, third, pair(3, "todo_beta")[1], third];
+  const result = review(input);
+  const examples = sample(result);
+  assert.deepEqual(examples.map(item => item.todo_id), ["todo_beta", "todo_alpha", "todo_beta"]);
+  assert.deepEqual(examples.map(item => evidenceRows(result).find(entry => entry.evidence_ref === item.evidence_ref)?.generated_at), [third.generated_at, first.generated_at, second.generated_at]);
+  assert.deepEqual(evidenceRows(result).map(item => item.evidence_ref),
+    evidenceRows(review(input, [])).map(item => item.evidence_ref));
+  for (const item of examples) {
+    const original = resolvedEvidence(projectReplanContext({...request, operation: "resolve", rows: input,
+      evidence_ref: item.evidence_ref}));
+    assert.equal(original.todo_id, item.todo_id);
+    assert.equal(original._source_facts, undefined);
+  }
+  assert.deepEqual(sample(review([second, third])).map(item => item.todo_id), ["todo_beta", "todo_beta"]);
+  assert.deepEqual(sample(review([first, third])).map(item => item.todo_id), ["todo_beta", "todo_alpha"]);
+  assert.deepEqual(sample(review(input, [])), []);
+  assert.deepEqual(sample(review(input, [{...trigger, agent_id: "peer"}])), []);
+  assert.deepEqual(sample(review([third, {...second, health_check: third.health_check}])), []);
+  assert.deepEqual(sample(review([third, {...second, progress_observation: {...progress,
+    work_item_id: "todo_beta", result_class: "advanced"}}])).length, 2);
+  const question = String((result.work_comparison as JsonObject).question);
+  assert.match(question, /unseen variant and a negative control/);
+  assert.match(question, /only the fact that should change/);
+  assert.match(question, /shared decision and supporting reports/);
+  assert.match(question, /wrong fix.*pass/);
+  assert.match(question, /retain.*executable/i);
+  assert.match(question, /Unrelated work needs no joint action/);
+  assert.doesNotMatch(question, /next_probe/); // Authoring belongs to writeback.
+  const obligation = "replan-" + "a".repeat(16);
+  const plain = strideControlContract(review(input, []), obligation);
+  const control = strideControlContract(result, obligation);
+  const compact = control.compact_authoring as JsonObject;
+  assert.deepEqual(compact.required_probe_fields, ["scope", "minimum_evidence"]);
+  assert.deepEqual(control.required_fields, plain.required_fields);
+  for (const form of [control, compact]) {
+    const example = form.minimal_example as JsonObject;
+    const probe = example.next_probe as JsonObject;
+    assert.match(String(probe.scope), /same pair/);
+    assert.match(String(probe.minimum_evidence), /path reached.*both outcomes/i);
+    assert.deepEqual(normalizeStrideDecision(example)[0]!.next_probe, probe);
+  }
+  // The hint neither changes the ordinary example nor requires a joint experiment.
+  const ordinary = plain.minimal_example as JsonObject;
+  assert.notDeepEqual(ordinary.next_probe, (control.minimal_example as JsonObject).next_probe);
+  assert.deepEqual(normalizeStrideDecision({...control.minimal_example as JsonObject,
+    next_probe: ordinary.next_probe})[0]!.next_probe, ordinary.next_probe);
+  assert.deepEqual(sample(review(input, [{...trigger, oldest_counted_generated_at: row(5).generated_at,
+    latest_generated_at: row(6).generated_at}])), []);
+  for (const other of [third, {...third, generated_at: second.generated_at, observed_at: 2, health_check: "Retry"},
+    pair(2, "todo_beta")[1], {...second, classification: "quota_monitor_poll"},
+    {...second, delivery_outcome: "outcome_gap"}, {...second, agent_id: "peer"},
+    {...second, goal_id: "elsewhere"}, {...second, _source_facts: null},
+    {...second, _source_facts: {...second._source_facts, goal_ref: {goal_id: "goal-a", goal_instance_id: "retired"}}},
+    {...second, progress_observation: {...progress, work_item_id: "todo_beta", result_class: "blocked"}},
+    {...second, progress_observation: {...progress, work_item_id: "todo_alpha", result_class: "advanced"}}]) {
+    assert.deepEqual(sample(review([third, other])), []);
+  }
 });

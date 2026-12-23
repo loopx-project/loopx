@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from canonical_authority_fixture import (
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
 from test_quota_settlement_cli import (
     AGENT_ID,
@@ -25,6 +25,12 @@ from test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "turn-replan-writeback-runtime"):
+        yield
+
+
 def _todo(registry, runtime):
     rc, payload = _run_cli(registry, runtime, "todo", "list", "--goal-id", GOAL_ID,
                            "--todo-id", SELECTED_REPLAN_TODO_ID)
@@ -33,7 +39,6 @@ def _todo(registry, runtime):
 
 
 def _fixture(tmp_path, monkeypatch, provider):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _configure_selected_todo_replan_fixture(project, registry)
     _initialize_git_checkout(project)
@@ -52,7 +57,7 @@ def _fixture(tmp_path, monkeypatch, provider):
     return project, runtime, registry, state, turn
 
 
-def _runner(root, candidate, *, follow=False, with_stride_decision=False, continue_work=False):
+def _runner(root, candidate, *, follow=False, with_stride_decision=False, continue_work=False, cite_work=False):
     # Exercise semantic writeback after the existing execution-profile evidence
     # gate; the independent command below checks these actual Host artifacts.
     candidate = {**candidate, "work_evidence": ["artifact:answer.txt" if follow else "artifact:plan.json"],
@@ -69,10 +74,16 @@ def _runner(root, candidate, *, follow=False, with_stride_decision=False, contin
             # Consume the structured authority actually delivered to this Host,
             # including a required captured read; do not manufacture its refs.
             "    request, _ = json.JSONDecoder().raw_decode(prompt.split('Turn request:\\n', 1)[1])\n"
+            f"    if {cite_work!r}:\n"
+            "        read = request['detail_ref']['replan_action_packet']['review']\n"
+            "        follow = json.loads(subprocess.check_output(shlex.split(read), text=True))['decision_followthrough']\n"
             "    route = request['detail_ref']['replan_action_packet']['writeback']\n"
             "    packet = json.loads(subprocess.check_output(shlex.split(route), text=True))\n"
             "    control = packet['stride_control']\n"
             "    vision = json.loads(candidate['agent_vision_json'])\n"
+            f"    if {cite_work!r}:\n"
+            "        work, = follow['ordinary_work']['evidence']\n"
+            "        vision['path_delta']['evidence_refs'] = [work['evidence_ref']]\n"
             "    decision = {**control['minimal_example'], 'basis': 'uncertain_evidence', 'action': 'verify',\n"
             "        'axes': {\n"
             "            'work_slice': {'plan': 'Validate the complete plan.', 'reason': 'The plan is new evidence.'},\n"
@@ -196,7 +207,6 @@ def test_replan_retains_context_and_requires_shared_authoring(tmp_path, monkeypa
 
 
 def _periodic_replan_fixture(tmp_path, monkeypatch, provider, *, hard=False):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_git_checkout(project)
     data = json.loads(registry.read_text())
@@ -372,6 +382,63 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_review_of_same_todo_cannot_borrow_sibling_delivery(tmp_path, monkeypatch, provider):
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
+
+    def cli(*args):
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    rc, added = cli("todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--claimed-by", AGENT_ID,
+        "--text", "Check the separate product", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "product")
+    assert rc == 0, added
+    sibling = added["todo_id"]
+    path = tmp_path / "review.json"
+    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+        "vision_patch": {"acceptance_summary": "Check the sum and product."},
+        "todo_delta": ["retain:" + TODO_ID, "retain:" + sibling],
+        "path_delta": {"outcome": "continue", "prior_assumption": "Check both operations.",
+            "observed_reality": "The sum still needs verification.", "retained": ["Check the sum."],
+            "evidence_refs": ["artifact:inputs"]}}
+
+    for i, todo in enumerate((TODO_ID, TODO_ID, sibling, TODO_ID)):
+        binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", todo,
+                   "--turn-instance-id", f"operation-{i}")
+        rc, selected = cli("quota", "should-run", "--codex-app", *binding)
+        assert rc == 0 and selected["normal_delivery_allowed"], selected
+        settle = ("refresh-state", *binding, "--classification", "fixture_operation",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--no-global-sync", "--suppress-external-sinks", "--settle-turn", "--settlement-receipt")
+        if i in (1, 2):
+            assert not selected.get("replan_action_packet")
+            rc, result = cli(*settle, "--delivery-boundary", "in_flight_continuation")
+        else:
+            packet = selected["replan_action_packet"]
+            vision["stride_decision"] = stride = packet["stride_control"]["minimal_example"]
+            commit = (*settle, "--delivery-boundary", "semantic_closeout", "--agent-vision-json", str(path))
+            if i == 3:
+                follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
+                refs = {row["todo_id"]: row["evidence_ref"] for row in follow["ordinary_work"]["evidence"]}
+                assert set(refs) == {TODO_ID, sibling}
+                review = stride["previous_review"]
+                review["evidence_refs"] = [refs[sibling]]
+                path.write_text(json.dumps(vision))
+                rc, refused = cli(*commit)
+                assert rc == 1 and "retaining" in str(refused), refused
+                assert _classification_count(runtime, "quota_slot_spent") == 4
+                assert _classification_count(runtime, "fixture_operation") == 3
+                review["evidence_refs"] = [refs[TODO_ID]]
+            path.write_text(json.dumps(vision))
+            rc, result = cli(*commit)
+        assert rc == 0, result
+        assert _classification_count(runtime, "quota_slot_spent") == i + 2
+        if i == 0:
+            rc, configured = cli("configure-goal", "--goal-id", GOAL_ID,
+                "--execution-replan-after-turns", "2", "--execute")
+            assert rc == 0, configured
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider):
     project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider, hard=True)
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
@@ -396,3 +463,81 @@ def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, 
     assert rc == 1 and lost["decision"] == "skip" and not lost.get("normal_delivery_allowed"), lost
     assert lost["error_code"] == "heartbeat_receipt_identity_conflict"
     assert _classification_count(runtime, "quota_slot_spent") == 1
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_repeated_periodic_continuation_needs_subsequent_work(tmp_path, monkeypatch, provider):
+    """Alternate periodic and ordinary delivery. Renaming an artifact must not buy another skip."""
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
+    scope = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)
+    path = tmp_path / "vision.json"
+    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+        "vision_patch": {"acceptance_summary": "Check the sum."}, "todo_delta": ["retain:" + TODO_ID],
+        "path_delta": {"outcome": "continue", "prior_assumption": "Both inputs are available.",
+            "observed_reality": "Read both inputs.", "retained": ["Check the sum."],
+            "evidence_refs": ["artifact:inputs"]}}
+    (project / "plan.json").write_text(json.dumps({"inputs": [17, 25]}))
+    # Each native guard owns its own settlement. Let the managed runner bind the last Turn.
+    for i in range(5):
+        turn = f"cadence-{i}"
+        if i == 4:
+            runner = _runner(tmp_path, {"result_kind": "validated_progress", "classification": "fixture_repeat",
+                "summary": "Sum checked.", "next_action": "Check remaining inputs.", "path_delta_mode": "unchanged",
+                "agent_vision_json": json.dumps(vision)}, follow=True, with_stride_decision=True, continue_work=True,
+                cite_work=True)
+            rc, result = _run_turn(project, runtime, registry, runner, turn=turn, follow_todo_id=TODO_ID)
+            assert rc == 0 and result["status"] == "committed", result
+            rc, replay = _run_turn(project, runtime, registry, runner, resume=result["resume_turn_key"])
+            assert rc == 0 and not any(replay["effects"].values()), replay
+            assert (project / "host-count.txt").read_text() == "1"
+            assert _classification_count(runtime, "quota_slot_spent") == i + 2
+            continue
+        binding = (*scope, "--turn-instance-id", turn)
+        guard = ("quota", "should-run", "--codex-app", *binding)
+        rc, selected = _run_cli(registry, runtime, *guard, cwd=project)
+        assert rc == 0 and selected["normal_delivery_allowed"], selected
+        refresh = ("refresh-state", *binding, "--delivery-batch-scale", "implementation",
+            "--delivery-outcome", "outcome_progress", "--no-global-sync", "--suppress-external-sinks",
+            "--settle-turn", "--settlement-receipt")
+        if i % 2:
+            assert not selected.get("replan_action_packet")
+            inputs = json.loads((project / "plan.json").read_text())["inputs"]
+            assert sum(inputs) == 42
+            progress = ("--progress-result-class", "advanced", "--progress-work-item-id", TODO_ID,
+                        "--progress-surface-id", "sum", "--progress-evidence-id", "artifact:inputs") if i == 1 else ()
+            rc, result = _run_cli(registry, runtime, *refresh, *progress, "--classification", "validated_progress",
+                "--delivery-boundary", "in_flight_continuation", cwd=project)
+            assert rc == 0, result
+            continue
+
+        offer = selected["replan_action_packet"]["writeback_contract"]["periodic_review"]
+        vision["periodic_review"] = {**{k: v for k, v in offer.items() if k != "options"}, "review": False}
+        commit = (*refresh, "--classification", "fixture_repeat", "--delivery-boundary", "semantic_closeout",
+                  "--agent-vision-json", str(path))
+        if i == 2:
+            # Descriptive plan entries may coexist with a retained binding.
+            # They cannot turn the same task into new work.
+            vision["todo_delta"].append("Check subsequent inputs.")
+            follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
+            work, = follow["observations"]
+            for ref in (f"artifact:renamed-{i}", *follow["previous_decision"]["path_delta"]["evidence_refs"]):
+                vision["path_delta"]["evidence_refs"] = [ref]
+                path.write_text(json.dumps(vision))
+                rc, refused = _run_cli(registry, runtime, *commit, cwd=project)
+                assert rc == 1 and "periodic_review" in str(refused), refused
+                assert _classification_count(runtime, "quota_slot_spent") == i + 1
+            vision["path_delta"]["evidence_refs"] = [work["evidence_ref"]]
+            # A prior artifact label reused in the observation is not its canonical work receipt.
+            stride = selected["replan_action_packet"]["stride_control"]["minimal_example"]
+            review = stride["previous_review"]
+            assert review["evidence_refs"] == [work["evidence_ref"]]
+            review["evidence_refs"] = ["artifact:inputs"]
+            path.write_text(json.dumps({**vision, "stride_decision": stride,
+                "periodic_review": {**vision["periodic_review"], "review": True}}))
+            rc, refused = _run_cli(registry, runtime, *commit, cwd=project)
+            assert rc == 1 and "bound Todo" in str(refused), refused
+            assert _classification_count(runtime, "quota_slot_spent") == i + 1
+        path.write_text(json.dumps(vision))
+        rc, result = _run_cli(registry, runtime, *commit, cwd=project)
+        assert rc == 0, result
+        assert _classification_count(runtime, "quota_slot_spent") == i + 2

@@ -58,6 +58,10 @@ The existing `todo.context.page` owns standalone summary/planning source
 selection, display normalization and handoff composition. Quota planning
 composes display in process; Python retains JSON/Python-value compatibility,
 bounded transport, mutable-row attachment and the text-revision codec.
+Notification freshness uses that same bounded batch for expected/current Todo
+pairs: the continuation display portion takes one request per byte-bounded batch
+instead of two per related Todo. Canonical reads, audience checks and stale-fact
+rejection remain; this does not qualify model execution or whole-notice latency.
 Completion and display share the registered scoped-decision receipt version;
 no persisted format or authority boundary changes. Both planning decisions
 remain. The [original source checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.md)
@@ -266,6 +270,21 @@ remain. This implements one R3/T1–T2 return transaction cutover, not Inbox acc
 source-grant migration, installed adoption or live-provider qualification.
 
 ### Todo read transaction source checkpoint
+
+Todo mutation preparation now reuses the existing
+`coordination.local_authority.todo_read` owner for completion/supersession preflight,
+validation-revision CAS inputs, create-replay declaration recovery, update publication
+recovery and external-wait diagnostics.
+Python receives the full selected record instead of all Todo records; TS still
+loads and validates the complete provider snapshot. The adapter checks the source,
+target and revision envelope, distinguishes a missing target from unavailable
+authority, and uses the existing private snapshot transport for large records.
+No RPC, business-rule owner or write transaction is added. Revision receipts,
+expected digests, lease admission and replay semantics remain with their existing
+owners. Complete Markdown delivery and archive revision reads still use full
+snapshots. File/SQLite source checks cover selected-record transport and records above
+the ordinary 8 MiB response limit; this is a transport reduction, not indexed
+provider access, installed qualification or an end-to-end latency claim.
 
 `todo.read` now composes canonical provider reads, full-source resume and
 succession evidence, standing decisions, both role summaries, selection and the

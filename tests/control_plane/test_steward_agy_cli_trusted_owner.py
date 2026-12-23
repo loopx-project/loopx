@@ -85,7 +85,11 @@ def test_trusted_owner_capabilities_model_catalog_and_complete_steward_turn(
     assert manager_executor_allocation(
         runtime, "agy-cli", endpoint_capabilities=runtime.capabilities(),
     )["available"] is True
-    assert row["trusted_owner_steward_supported"] is True
+    support = {item["agent_id"]: item["trusted_owner_steward_supported"] for item in payload["adapters"]}
+    assert {agent for agent, supported in support.items() if supported is True} == {
+        "codex", "antigravity", "agy-cli",
+    }
+    assert support["claude-code"] is False
 
     client = _FakeOarClient(responses=["Steward answer complete."])
     client.probe_runtime = lambda runtime_id, **_: {

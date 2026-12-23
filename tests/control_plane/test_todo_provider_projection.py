@@ -311,6 +311,9 @@ def test_canonical_todo_multi_rpc_wrappers_share_effect_runtime_request_scope_an
                 read_payload["todos"] = []
             if "snapshot" in method:
                 return single_snapshot_page(read_payload, goal_id="goal-a")
+            if method == "coordination.local_authority.todo_read":
+                return {**read_payload, "schema_version": "loopx_local_coordination_todo_read_result_v0",
+                        "status": "found", "todo_id": "todo_active", "todo": sample_todos[0]}
             return read_payload
         if method in {
             "coordination.local_authority.todo_terminal",

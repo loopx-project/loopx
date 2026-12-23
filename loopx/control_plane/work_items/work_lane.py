@@ -76,6 +76,7 @@ WORK_LANE_TODO_ITEM_FIELDS = (
     "claimed_by",
     "target_key",
     "next_due_at",
+    "cadence",
     "expires_at",
     "watch_only",
     "resume_when",
@@ -108,13 +109,11 @@ def due_monitor_can_preempt_advancement(item: dict[str, Any]) -> bool:
 def due_monitor_preempts_advancement(
     due_monitor: dict[str, Any] | None,
     *,
-    first_advancement: dict[str, Any] | None,
+    first_advancement: dict[str, Any] | None, catch_up: bool = False,
 ) -> bool:
-    if not due_monitor:
+    if not due_monitor or not due_monitor_can_preempt_advancement(due_monitor):
         return False
-    if not due_monitor_can_preempt_advancement(due_monitor):
-        return False
-    return first_advancement is None or (
+    return catch_up or first_advancement is None or (
         todo_priority_rank(due_monitor) < todo_priority_rank(first_advancement)
     )
 
@@ -553,6 +552,40 @@ def _compact_work_lane_todo_items(
     ]
 
 
+def _auxiliary_monitor_poll(
+    ranked: dict[str, Any] | None,
+    ordinary: dict[str, Any] | None,
+    watches: list[dict[str, Any]],
+    *,
+    ordinary_suppressed: bool,
+    limit: int,
+) -> dict[str, Any] | None:
+    """Offer the qualified quota head, falling back to the watch-only route."""
+    items = watches
+    if (
+        not ordinary_suppressed
+        and ranked
+        and ordinary
+        and ranked.get("todo_id")
+        and ranked["todo_id"] == ordinary.get("todo_id")
+        and due_monitor_can_preempt_advancement(ranked)
+    ):
+        items = [ranked]
+    if not items:
+        return None
+    return {
+        "schema_version": "auxiliary_monitor_poll_v0",
+        "required": False,
+        "preempts_advancement": False,
+        "spend_policy": "no_spend",
+        "continuation": "advancement_remains_primary",
+        "monitor_due_count": len(items),
+        "monitor_due_items": _compact_work_lane_todo_items(items, limit=limit),
+        "selected_todo_id": items[0].get("todo_id"),
+        "selected_next_due_at": items[0].get("next_due_at"),
+    }
+
+
 def build_work_lane_contract(
     *,
     progress_scope: str,
@@ -573,6 +606,7 @@ def build_work_lane_contract(
     resume_blocked_by_monitor_items: list[dict[str, Any]] | None = None,
     monitor_attempt_already_recorded: bool = False,
     monitor_debt_backoff_active: bool = False,
+    overdue_monitor_turn: bool = False,
 ) -> dict[str, Any] | None:
     """Return the work-lane execution contract from precomputed quota facts.
 
@@ -611,6 +645,7 @@ def build_work_lane_contract(
         and todo_priority_rank(first_advancement)
         <= todo_priority_rank(first_preemptive_due_monitor)
     )
+    preemption_reason = "overdue_monitor_turn" if overdue_monitor_turn else "due_monitor_priority_preempts_advancement"
     effective_due_monitor_preemption = due_monitor_preempts_advancement and not (
         has_advancement_todos
         and (monitor_attempt_already_recorded or monitor_debt_backoff_applies)
@@ -654,7 +689,7 @@ def build_work_lane_contract(
     if progress_scope != "dependency_observation":
         if has_advancement_todos and effective_due_monitor_preemption:
             return due_monitor_contract(
-                reason_codes=["monitor_due", "due_monitor_priority_preempts_advancement"],
+                reason_codes=["monitor_due", preemption_reason],
                 selected_monitor=first_preemptive_due_monitor,
             )
         if has_advancement_todos and first_advancement is not None:
@@ -694,24 +729,13 @@ def build_work_lane_contract(
                 "monitor_policy": "material_transition_only",
                 "action": action,
             }
-            if watch_only_due_items:
-                selected_watch_only_monitor = watch_only_due_items[0]
-                contract["auxiliary_monitor_poll"] = {
-                    "schema_version": "auxiliary_monitor_poll_v0",
-                    "required": False,
-                    "preempts_advancement": False,
-                    "spend_policy": "no_spend",
-                    "continuation": "advancement_remains_primary",
-                    "monitor_due_count": len(watch_only_due_items),
-                    "monitor_due_items": _compact_work_lane_todo_items(
-                        watch_only_due_items,
-                        limit=monitor_due_item_limit,
-                    ),
-                    "selected_todo_id": selected_watch_only_monitor.get("todo_id"),
-                    "selected_next_due_at": selected_watch_only_monitor.get(
-                        "next_due_at"
-                    ),
-                }
+            auxiliary = _auxiliary_monitor_poll(
+                first_due_monitor, first_preemptive_due_monitor, watch_only_due_items,
+                ordinary_suppressed=monitor_attempt_already_recorded or monitor_debt_backoff_applies,
+                limit=monitor_due_item_limit,
+            )
+            if auxiliary:
+                contract["auxiliary_monitor_poll"] = auxiliary
             if outcome_followthrough:
                 contract["outcome_followthrough"] = outcome_followthrough
             return contract
@@ -849,7 +873,7 @@ def build_work_lane_contract(
     if has_advancement_todos:
         reason_codes.append("open_agent_todo")
         if effective_due_monitor_preemption:
-            reason_codes.append("due_monitor_priority_preempts_advancement")
+            reason_codes.append(preemption_reason)
     elif monitor_only_schedule:
         reason_codes.append("monitor_todo_only")
         if first_due_monitor:
@@ -857,7 +881,7 @@ def build_work_lane_contract(
     else:
         reason_codes.append("no_open_agent_todo")
     if effective_due_monitor_preemption:
-        return due_monitor_contract(reason_codes=reason_codes)
+        return due_monitor_contract(reason_codes=reason_codes, selected_monitor=first_preemptive_due_monitor)
     return {
         "schema_version": WORK_LANE_CONTRACT_SCHEMA_VERSION,
         "lane": "continuous_monitor",

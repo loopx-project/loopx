@@ -178,6 +178,17 @@ def _is_synthetic_contract_item(item: Mapping[str, object] | None) -> bool:
     return _expect_bool(resp, "synthetic", "is_synthetic_contract_item")
 
 
+def _synthetic_contract_mask(items: Sequence[Mapping[str, object]]) -> list[bool]:
+    """Classify a page in order without transmitting the embedded Quota or Todo data."""
+    if not items:
+        return []
+    identities = [{"goal_id": item.get("goal_id"), "source": item.get("source")} for item in items]
+    mask = _invoke_policy("synthetic_contract_mask", {"items": _wire_json(identities)}).get("synthetic")
+    if not isinstance(mask, list) or len(mask) != len(items) or not all(isinstance(flag, bool) for flag in mask):
+        raise RuntimeError("Invalid TypeScript synthetic_contract_mask response")
+    return mask
+
+
 def _attention_packet_key(item: Mapping[str, object] | None) -> tuple[bool, str] | None:
     key = _invoke_policy(
         "attention_packet_key",

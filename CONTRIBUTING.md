@@ -160,8 +160,11 @@ uv run --extra test loopx canary premerge --from-git-diff             # selects 
 Before pushing, run the full local equivalent of CI:
 
 ```bash
-uv run --extra test python -m ruff check tests loopx/canary loopx/control_plane loopx/domain_packs loopx/presentation
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-request-lint.toml loopx packages scripts apps
+uv run --extra test python -m ruff check --ignore-noqa --config scripts/ci/external-transport-lint.toml loopx packages/*/src
+uv run --extra test python -m ruff check tests loopx scripts packages
 uv run --extra test python -m mypy
+uv run --extra test python -m mypy --no-incremental --follow-imports=silent loopx/cli_commands/todo_event.py loopx/control_plane/todos/markdown.py
 uv run --extra test python examples/control_plane/cli-output-budget-regression-smoke.py
 uv run --extra test python -m pytest -q
 uv run --extra test loopx canary premerge --from-git-diff
@@ -200,7 +203,7 @@ fixing it there.
 | --- | --- | --- | --- |
 | `python-tests.yml` | every PR (tiered: lightweight PR vs full nightly/`main`/`merge_group`/`ci:full`) | yes (`merge-gate`) | fast lint, mypy, kernel contracts, TypeScript core/coverage on PRs; browser lanes on UI changes; full 6-shard pytest, minimum Node.js, Windows PowerShell, Stage 2C on full runs |
 | `dco.yml` | every PR | yes (`Sign-off`) | `Signed-off-by` on contribution commits; verified GitHub-generated two-parent merges are exempt |
-| `ci-maintenance.yml` | opened, reopened, edited, updated or closed PR (`pull_request_target`, trusted base code only) | no | inspects potential stale PR comparisons without mutating the head or target; cancels obsolete Python qualification runs after rechecking the PR and source branch |
+| `ci-maintenance.yml` | opened, reopened, edited, updated or closed PR (`pull_request`, no code checkout) | no | inspects potential stale PR comparisons on same-repository and fork PRs without mutating the head or target; cancels obsolete same-repository Python qualification runs after rechecking the PR and source branch (fork PR lanes retire via `Python Tests` concurrency and read-only PR freshness checks) |
 | `dependency-review.yml` | every PR | no | dependency changes introduced by the PR |
 | `package-smoke.yml` | `packages/**`, distribution tests, extension entrypoints, and `pyproject.toml` (plus `main` push and nightly schedule) | no | `loopx-core` and extension packages install, entrypoints, and example schemas |
 | `release-artifacts.yml` | release, installer, packaging metadata, and browser recovery paths (plus `release` and read-only nightly schedule) | no | release identity and a release build from this source |

@@ -71,6 +71,7 @@ OAR_MANAGED_UNRESTRICTED_RUNTIME_IDS: frozenset[str] = frozenset(
 # unrestricted CLI only when its effective manager profile is trusted_owner.
 # This does not admit ordinary Goal/project Chat or other OAR runtimes.
 OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS: frozenset[str] = frozenset({"agy-cli"})
+TRUSTED_OWNER_STEWARD_AGENT_IDS = frozenset({"codex", "antigravity"}) | OAR_TRUSTED_OWNER_STEWARD_AGENT_IDS
 
 
 def trusted_owner_oar(agent_id: str, runtime: Mapping[str, Any] | None) -> bool:
@@ -91,8 +92,12 @@ def project_steward_endpoint_capabilities(
 ) -> list[dict[str, Any]]:
     runtime = {"runtime_profile": runtime_profile}
     return [
-        {**row, "steward_available": steward_oar_available(row, runtime)}
-        if row.get("source") == "builtin_oar" else row
+        {
+            **row,
+            "trusted_owner_steward_supported": row.get("agent_id") in TRUSTED_OWNER_STEWARD_AGENT_IDS,
+            **({"steward_available": steward_oar_available(row, runtime)}
+               if row.get("source") == "builtin_oar" else {}),
+        }
         for row in rows
     ]
 

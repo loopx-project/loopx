@@ -933,6 +933,49 @@ resumed the same nonempty Session ID and recalled a random marker omitted from
 the second request. This covers host restart between completed Turns. Mid-turn
 native interruption, end-to-end managed Todo settlement and full R1 remain open.
 
+The Split Release Candidate workflow installs a clean `loopx-core` environment
+from the verified wheelhouse and runs the existing installed first-checked-task
+and process-loss recovery tests with a synthetic generic-cli host and independent
+validator. The first task checks Todo readback, one host invocation and one
+settlement, original-Turn replay without repeated effects, and refusal of an
+unrelated continuation. The same step also runs the independent-checks and
+replay-once journey, including checkpoint vision outcomes and journal
+inspection, plus the installed Core context continuity suite: composed
+settlement through the Core entrypoint, late dependent successor recovery,
+operation-inbox reads and partial delivery revision compaction. The recovery
+cases kill the owning CLI after a confirmed
+host result is durable and during validation; a resume without a validator
+refuses before writes and preserves the journal, an original-Turn resume with
+the validator settles once without another host invocation and replays without
+repeated effects, and lease changes refuse settlement.
+
+The same clean Core environment verifies the minimal-kernel off-state
+boundaries: without Node or a running Effect runtime, help and empty status
+succeed, `connect` reports `node_unavailable` before writing a registry, and
+`capability list` reports absent capability packages as unavailable while Core
+commands remain available. Deep Doctor also verifies Core distribution
+ownership and rejects a copied executable or a missing runtime file.
+
+The same step runs the installed Standard distribution tests against that
+wheelhouse. They verify that `loopx-core[standard]` adds only the three matching
+capability wheels, preserves a pending task across companion removal and replay,
+distinguishes Doctor fingerprints and commands, and rejects tampered files or
+invalid companion metadata.
+
+The workflow also runs the installed Workspace distribution suite: Doctor and
+bundle ownership, peer context, the attached-session broker, and the File and
+SQLite readback/replay journey where a Core task is accepted, `loopx-workspace`
+reads the original task, and removing Workspace preserves Core replay without
+repeated effects.
+
+The metapackage installation step verifies the compatibility CLI: `loopx canary
+release-qualification` is present and refuses an unreadable manifest without
+invoking release mutation, and the installed `loopx` entrypoint serves `--help`
+and `--version`. These qualify deterministic Core first-task/recovery, minimal
+off-state, Standard and Workspace installation journeys on a split candidate;
+mid-turn native interruption, real-model Sessions, full R1, full R2 and public
+release remain open.
+
 ## 10. Operational contract
 
 - `loopx doctor` reports the installed distribution set and versions and flags
@@ -1001,6 +1044,7 @@ optional. Add providers, fields or frameworks only for real callers and report
 the applied or deferred adjacent refactor in each PR.
 
 - Checkpoint moved to the execution ledger: [Core discovery checkpoint (2026-11-19)](ledger/monorepo-distribution-split-v0/2026-11-19-core-discovery-checkpoint.md).
+- [Core Goal-source installation checkpoint (2026-12-20)](ledger/monorepo-distribution-split-v0/2026-12-20-core-goal-source-pages.md).
 
 <a id="subtraction-gate"></a>
 
@@ -1121,12 +1165,48 @@ diaries in this RFC.
    universal and bundled Core wheels at the same version, uv selected the
    bundled wheel even for bare Core on macOS.
 
-   **Release gap.** With local fixture wheels and sdists, pinning a helper
+   **Historical release gap.** With local fixture wheels and sdists, pinning a helper
    only under the Core `runtime` extra let the split checksum check pass
    without the helper. The offline extra install then failed. Adding the
    helper artifacts to that directory failed the unexpected-file check.
    A conditional Meta pin was rejected. An unconditional pin passed but
    installed the helper with every Meta install.
+
+   The artifact verifier also compares requested extras and marker text for
+   same-release pins between each wheel and its static sdist. Optional-to-default,
+   platform-condition and requested-extra drift fail before checksum or archive
+   writes. Package/extra names and pin spelling are normalized; marker text is
+   compared conservatively, without evaluating it on the build host or proving
+   semantic equivalence. Each Meta and companion wheel must also retain its
+   sdist's static `Requires-Python` declaration. Omitting or changing that
+   declaration, duplicate headers, or a dynamic source declaration fail before
+   writes. Ranges are compared as text, not by compatibility with the verifier's
+   interpreter or semantic equivalence.
+
+   The verifier now follows static exact same-release pins transitively,
+   including extras and platform markers, without evaluating them on the build
+   host or changing Meta's mandatory dependencies. Each referenced companion
+   needs a source distribution and at least one wheel; every wheel retains
+   identity, Python support and dependency-selection checks. Cycles are visited
+   once, and conflicting versions are rejected against the complete inventory
+   independent of traversal order. Missing artifacts fail before normalization
+   or checksum writes. Unreferenced artifacts remain rejected.
+   Local synthetic wheels pass the real offline installer: bare Core and Meta
+   omit the helper; the explicit Core extra installs it and its transitive data;
+   removal preserves Core and a pre-existing command. This qualifies artifact
+   inventory and selection, not an actual Node package, platform execution,
+   optional-artifact production in the candidate workflow or public resolution.
+   The candidate workflow now uses the same release verifier for its pip report.
+   Mandatory installs come from the verified Meta wheel, not every wheel in the
+   artifact manifest or untrusted dependency fields in the report. Each installed
+   LoopX distribution must match a verified wheel hash and release version;
+   missing required packages, duplicates, unknown LoopX packages and extra
+   requested roots fail. Unselected optional artifacts may remain absent. The
+   workflow retains `pip check` for dependency resolution; the verifier does not
+   implement an independent marker resolver. A real offline pip report over
+   synthetic packages reproduces the old optional-absence refusal and passes the
+   shared verifier under Python 3.11 without site packages. This does not qualify
+   public packages or produce a future runtime companion.
 
    For option (c), consider a same-release platform companion with a private
    executable selected explicitly through `LOOPX_NODE_BIN`. Keep the Node
@@ -1137,12 +1217,28 @@ diaries in this RFC.
    existing commands. Check the running executable after a switch, since
    probing a new binary does not restart an existing service. D1 stays open.
 
+   Doctor now retains the existing validated runtime's Node/SQLite identity
+   when the caller's next-launch Node probe fails. `ready=false`, the original
+   diagnostic and an unexecuted semantic probe remain explicit; identity is
+   observation, not launch readiness. TCP guidance repairs the selected Node
+   before the existing explicit restart; stdio guidance uses the next invocation.
+   No automatic switch, new service identity or runtime companion is introduced.
+   Real TCP/stdio tests cover missing/unsupported launchers and a valid
+   replacement probe: in both cases the serving identity and PID remain
+   unchanged until explicit stop/restart, with absent-owner readback and
+   recovery. This closes a D1 diagnosis gap without deciding runtime packaging
+   or qualifying more platforms.
+
 2. **D2 — Which capabilities remain in core.** Owner: kernel + capability
    maintainers. Refresh the Section 2 import inventory on the target revision. Recommendation: keep
    only capabilities that the Turn driver, quota or heartbeat prompt require at
    runtime; everything else is a package. Resolve accidental eager imports
    through the registry rather than treating their existence as proof of core
    need. Record exact install/load/activation closures for minimal and standard.
+   Default-off context strategy resolves the same configuration without loading
+   session handoff and settlement execution. Selecting `auto` or requesting a
+   public execution export loads the existing owner. This reduces Core's Python
+   loading closure; it does not retire Python orchestration or qualify full D2.
    Deadline: selected composition before R1/M3; full inventory before M4.
 3. **D3 — Shim lifetime.** Owner: release owner. Options: one minor release
    (recommended) or two. Deadline: M1.
@@ -1172,6 +1268,8 @@ Approval needs a reviewed decision, not implementation progress or silence.
 ---
 
 ## Appendix A: Execution ledger (non-normative)
+
+- [Installed Core interrupted checkpoint validation](ledger/monorepo-distribution-split-v0/2026-12-20-core-checkpoint-parser.md).
 
 ### 2026-09-26 — RFC opened
 

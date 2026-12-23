@@ -912,6 +912,13 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
         == ".loopx/config/lark/requirements-beta.json"
     )
 
+    # A duplicate in the second route must not leave the first route partially acknowledged.
+    with pytest.raises(ValueError, match="valid Lark message ids"):
+        acknowledge_routed_lark_event_inbox(
+            project=project, config_path=collector,
+            message_ids=["om_public_alpha", "om_public_beta", "om_public_beta"], execute=True,
+        )
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
     acknowledged = acknowledge_routed_lark_event_inbox(
         project=project,
         config_path=collector,
@@ -935,6 +942,105 @@ def test_runtime_collector_captures_without_provider_acknowledgement(
         )["pending_count"]
         == 1
     )
+
+
+@pytest.mark.parametrize("damage", ["ledger", "duplicate", "missing", "malformed"])
+def test_batch_ack_validates_every_route_before_writing(tmp_path: Path, damage: str, monkeypatch) -> None:
+    from loopx.extensions.lark import routed_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_first", "om_second"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta], ids, strict=True)
+    ], execute=True)
+    root = project / ".loopx/inbox"
+    first = root / "requirements-alpha/processed.json"
+    second = root / "requirements-beta/processed.json"
+    invalid = list(ids)
+    if damage == "ledger":
+        second.write_text('{"schema_version":"lark_event_inbox_processed_v0","message_ids":null}')
+    elif damage == "malformed":
+        second.write_text("{")
+    elif damage == "duplicate":
+        invalid.append(ids[1])
+    else:
+        invalid.append("om_unknown")
+
+    with pytest.raises(ValueError):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=invalid, execute=True)
+    assert not first.exists()
+    if damage == "ledger":
+        assert json.loads(second.read_text())["message_ids"] is None
+        second.unlink()
+    if damage == "malformed":
+        assert second.read_text() == "{"
+        second.unlink()
+    assert not second.exists()
+
+    reads = []
+    load = routed_inbox.load_lark_event_collector_config
+
+    def observe(**kwargs):
+        reads.append(kwargs["config_path"])
+        return load(**kwargs)
+
+    monkeypatch.setattr(routed_inbox, "load_lark_event_collector_config", observe)
+    preview = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids)
+    assert len(reads) == 1
+    assert preview["new_count"] == 2 and not preview["write_performed"]
+    assert not first.exists() and not second.exists()
+    done = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids[::-1], execute=True)
+    assert done["new_count"] == 2 and done["write_performed"]
+    assert done["message_ids"] == ids[::-1] and done["route_count"] == 2
+    replay = acknowledge_routed_lark_event_inbox(**scope, message_ids=ids, execute=True)
+    assert replay["already_acknowledged_count"] == 2 and not replay["write_performed"]
+    assert len(reads) == 3  # Fresh for each operation, shared only within one batch.
+
+
+def test_batch_ack_retries_interrupted_writes_in_reverse_order(tmp_path: Path, monkeypatch) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import partial
+
+    from loopx.extensions.lark import event_inbox
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    ids = ["om_one", "om_two", "om_three", "om_four"]
+    ingest_routed_lark_event_inbox(**scope, events=[
+        {"schema_version": "lark_event_inbox_event_v0", "chat_id": chat, "message_id": mid, "content": "test"}
+        for chat, mid in zip([alpha, beta, beta, alpha], ids, strict=True)
+    ], execute=True)
+    write = event_inbox.write_private_json_atomic
+
+    def interrupt(path, payload):
+        if path.parent.name == "requirements-beta":
+            raise OSError("interrupted replacement")
+        write(path, payload)
+
+    def ack(batch):
+        return acknowledge_routed_lark_event_inbox(**scope, message_ids=batch, execute=True)
+
+    # A busy second route must not leave the first one acknowledged.
+    root = project / ".loopx/inbox"
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "exclusive_file_lock", partial(exclusive_file_lock, timeout_seconds=0))
+        with exclusive_file_lock(root / "requirements-beta/.state/settlement"), pytest.raises(LockAcquireTimeoutError):
+            ack(ids[:2])
+    assert not list(root.rglob("processed.json"))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(event_inbox, "write_private_json_atomic", interrupt)
+        with pytest.raises(OSError, match="interrupted replacement"):
+            ack(ids[:2])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        retry = pool.submit(ack, ids[:2])
+        other = pool.submit(ack, ids[2:])
+        assert retry.result(timeout=10)["new_count"] == 1
+        assert other.result(timeout=10)["new_count"] == 2
+    assert ack(ids)["already_acknowledged_count"] == 4
 
 
 def test_runtime_excludes_only_verified_profile_self_messages(tmp_path: Path) -> None:
@@ -1091,6 +1197,86 @@ def test_disabled_route_inbox_message_resolution_fails_closed(
             config_path=collector,
             message_id="om_public_fixture_disabled",
         )
+
+
+@pytest.mark.parametrize("limit", [1, 2])
+def test_material_recovery_requires_an_unambiguous_ack_even_outside_page(tmp_path, monkeypatch, limit):
+    from types import SimpleNamespace
+
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.extensions.lark import routed_inbox
+    from loopx.extensions.lark.event_inbox import load_lark_event_inbox_config
+    from loopx.extensions.lark.inbox_reply import record_verified_reply_receipt
+
+    project, collector, alpha, beta = _two_route_config(tmp_path)
+    scope = {"project": project, "config_path": collector}
+    for name in ("alpha", "beta"):
+        path = collector.parent / f"requirements-{name}.json"
+        config = json.loads(path.read_text())
+        config["material_review"] = {"enabled": True, "drain_limit": 10}
+        path.write_text(json.dumps(config))
+    event = {"schema_version": "lark_event_inbox_event_v0", "message_id": "om_shared",
+             "content": "fixture", "create_time": "1796000000000"}
+    ingest_routed_lark_event_inbox(**scope, events=[
+        dict(event, chat_id=alpha, event_id="evt_alpha"),
+        dict(event, chat_id=beta, event_id="evt_beta", create_time="1796000000001"),
+    ], execute=True)
+    source = load_lark_event_inbox_config(project=project, config_path=collector.parent / "requirements-alpha.json")
+    assert record_verified_reply_receipt(
+        source, "om_shared", event_id="evt_alpha", provider_receipt="sha256:" + "a" * 64,
+        reply_message_id="om_sent",
+    )
+    monkeypatch.setattr(lark_inbox, "resolve_goal_lark_inbox_scope", lambda **_: (project, collector))
+    monkeypatch.setattr(continuation, "native_goal_source", lambda *_: (project / "registry.json", project))
+    page = routed_inbox.material_review_page(**scope, limit=limit)
+    assert len(page["items"]) == limit and page["items"][0]["event_id"] == "evt_alpha"
+    ref = page["material_review_page_ref"]
+    args = dict(registry_path=project / "registry.json", goal_id="demo", agent_id="agent", page_ref=ref, limit=limit)
+    with pytest.raises(ValueError, match="exactly one"):
+        acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)
+    blocked = lark_inbox.capture_material_review_work_lane(**args)
+    assert "error" in blocked and "recovery_note" not in blocked and "unacked" not in blocked
+    assert "om_shared" not in blocked["error"] and "requirements-" not in blocked["error"]
+    messages = []
+    service = SimpleNamespace(
+        store=SimpleNamespace(append_message=lambda _, **kw: messages.append(kw["text"])),
+        controller=SimpleNamespace(registry_path=args["registry_path"]),
+    )
+    continuation._record_material_review_recovery_exhausted_notice(
+        service, {"goal_id": "demo", "agent_id": "agent"}, session="demo", page_ref=ref, drain_limit=limit,
+    )
+    assert "--expect-material-page" in messages[0] and "lark-inbox ack" not in messages[0]
+    assert "om_shared" not in messages[0]
+    assert not list((project / ".loopx/inbox").rglob("processed.json"))
+
+    # A malformed off-page capture is not proof the conflict is gone.
+    shadow = project / ".loopx/inbox/requirements-beta/om_shared.json"
+    other = shadow.read_bytes()
+    shadow.write_text("{")
+    single = routed_inbox.material_review_page(**scope, limit=1)
+    with pytest.raises(ValueError, match="receipt"):
+        routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    invoke = routed_inbox.invoke_ts_module_export
+
+    def concurrent_capture(*args):
+        proof = invoke(*args)
+        shadow.write_bytes(other)
+        return proof
+
+    with monkeypatch.context() as patch:
+        patch.setattr(routed_inbox, "invoke_ts_module_export", concurrent_capture)
+        with pytest.raises(ValueError, match="state changed"):
+            routed_inbox.material_review_page_existing_receipts(**scope, page=single)
+    shadow.unlink()
+    recovered = lark_inbox.capture_material_review_work_lane(
+        **dict(args, limit=1, page_ref=single["material_review_page_ref"]),
+    )
+    assert recovered["unacked"] == [{"message_id": "om_shared", "receipt_kind": "reply", "acknowledged": False}]
+    assert "without re-sending" in recovered["recovery_note"]
+    for expected in (1, 0):
+        assert acknowledge_routed_lark_event_inbox(**scope, message_ids=["om_shared"], execute=True)["new_count"] == expected
+    assert not (shadow.parent / "processed.json").exists()
 
 
 def test_read_material_disposition_obeys_explicit_source_and_ambiguous_identity(tmp_path: Path) -> None:
@@ -2280,8 +2466,10 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         assert set(payload) == {"rows", "limit"}
         assert all(
             type(rank) is int and (route is None or type(route) is int) and type(allowed) is bool
-            for rank, route, allowed in payload["rows"]
+            and (facts is None or (len(facts) == 3 and all(type(flag) is bool for flag in facts)))
+            for rank, route, allowed, facts in payload["rows"]
         )
+        assert len(json.dumps(payload).encode()) < 1_000_000
         sizes.append(len(payload["rows"]))
         return invoke(module, export, payload)
 
@@ -2295,6 +2483,13 @@ def test_routed_selection_batches_complete_routes_without_disclosing_messages(mo
         for i in range(201) for j in range(100)
     ]
     observed[-1]["outbound_reply_allowed"] = True
-    selected = select(primary, observed, limit=4)
+    for item in observed:
+        item["joined_chat_speak_policy"] = "observe_only"
+    selected = select(primary, [
+        (item, None if item.get("outbound_reply_allowed") else (False, False, False))
+        for item in observed
+    ], limit=4)
+    assert selected[0]["reply_guidance"]["speak_request_allowed"] is False
+    assert "reply_guidance" not in observed[1]
     assert selected == [observed[0], observed[100], observed[-1], primary[0]]
     assert len(sizes) == 2

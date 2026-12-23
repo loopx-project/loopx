@@ -32,6 +32,7 @@ async function boxWithNoteAndPicture(question) {
   }
   const page = await (await browser.newContext({ viewport: { width: 1400, height: 900 } })).newPage();
   await openUi(page, daemon);
+  await page.getByTestId('sidebar-seg-chat').click();
   await page.locator('.thread-item', { hasText: question }).click();
   await page.locator('.main .thread .row.assistant .markdown').waitFor();
 

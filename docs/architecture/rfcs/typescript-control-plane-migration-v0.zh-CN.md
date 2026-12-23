@@ -49,7 +49,10 @@ merge_gate_passed: `true`、manual_holds: `0`，失败数为 0；八条 benchmar
 
 既有 `todo.context.page` 统一负责独立摘要／规划来源选择、展示规范化及 handoff
 组合。Quota planning 在进程内组合展示；Python 保留 JSON／Python 值兼容、
-有界传输、可变行 attachment 及文本 revision codec。Completion 和展示共享已注册的
+有界传输、可变行 attachment 及文本 revision codec。通知 freshness 复用同一有界批量接口，
+投影预期／当前 Todo 对：continuation 展示部分从每条关联 Todo 两次请求，降为每个字节
+有界批次一次。保留 canonical 读取、受众校验和过期事实拒绝；这不代表已验证真实模型
+执行或整条通知的延迟。Completion 和展示共享已注册的
 scoped-decision 回执版本，不改变持久化格式或 authority 边界，两次规划决策保留。
 [原始源码 checkpoint](ledger/typescript-control-plane-migration-v0/2026-10-26-todo-summary-display-projection.zh-CN.md)
 保留当时的计数与未验证边界；[后续资格记录](ledger/typescript-control-plane-migration-v0/2026-10-27-todo-summary-qualification.zh-CN.md)
@@ -218,6 +221,17 @@ Host fence 和真实 provider IO。有界扫描只提供读取提示，写入锁
 资格已完成。
 
 ### Todo 读取事务源码检查点
+
+Todo 修改准备现复用既有 `coordination.local_authority.todo_read` owner，
+用于 completion／supersession 预检、validation revision 的 CAS 输入、创建重放时的声明恢复、
+更新发布恢复及 external-wait 诊断。
+Python 接收完整目标记录，不再接收全部 Todo 记录；TS 仍加载并校验完整 provider 快照。
+适配层检查来源、目标与 revision 信封，区分目标不存在和 authority 不可用，
+并为大记录沿用既有私有快照传输。不增加 RPC、业务规则 owner 或写事务。
+revision 回执、expected digest、租约准入及 replay 语义继续归既有 owner。
+完整 Markdown 交付和归档 revision 读取仍使用全量快照。
+File／SQLite 源码检查覆盖目标记录传输及超过普通 8 MiB 响应上限的记录；
+这只证明传输缩减，不代表 provider 索引读取、安装版资格或端到端延迟改善。
 
 `todo.read` 现由 `todos/read_projection.ts` 与 `todos/read_transaction.ts`
 组合 canonical provider 读取、完整源上的恢复与后继证据、standing decisions、

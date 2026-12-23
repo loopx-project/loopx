@@ -1,5 +1,6 @@
+import { localCore } from './proxy.js';
 import { HttpError } from '../../errors.js';
-import { knownPermission, permissionRequest, permissions, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
+import { knownPermission, permissionRequest, permissions, preparedContinuationState, supportsTurnPrecondition, type PermissionMode } from './handoff-destination.js';
 import { CoreError, coreJson } from './core.js';
 
 export type ManagedAddress = { goalId: string; agentId: string; goalInstanceId: string | null };
@@ -41,6 +42,7 @@ export interface ManagedSession {
   subscription_slot?: string;
   status: string;
   active_turn_id: string | null;
+  last_error_code?: string | null;
   continue_goal?: boolean;
   last_activity_at?: string;
   updated_at?: string;
@@ -56,10 +58,6 @@ interface ChatView {
 function codexPermission(session: ManagedSession) {
   // Earlier Core releases had a fixed workspace permission and no projection.
   return session.managed_permission === undefined ? 'workspace_write' : session.managed_permission?.required_mode;
-}
-
-export function localCore(core: URL) {
-  return core.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(core.hostname);
 }
 
 /** Core owns the receiver, admission and wake for both new Goals and transfers. */
@@ -210,7 +208,7 @@ export class ManagedSessions {
       const result = await this.request<{ session_id: string; managed_agent_id: string; continuation?: { state?: string }; can_guard_launch?: boolean }>(
         `/api/chat/sessions/${sessionId}/native-turn`, { agent_id: source.agentId, prepare_continuation: true }, 120_000);
       this.require(result.session_id === sessionId && result.managed_agent_id === source.agentId
-        && ['eligible', 'waiting', 'scheduled'].includes(result.continuation?.state ?? ''), 'prepare');
+        && preparedContinuationState(result.continuation?.state), 'prepare');
       this.require(result.can_guard_launch === undefined || result.can_guard_launch === true, 'prepare');
       return result.can_guard_launch;
     } catch {

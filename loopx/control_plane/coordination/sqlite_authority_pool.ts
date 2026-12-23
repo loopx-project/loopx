@@ -1,6 +1,7 @@
 import { statSync } from "node:fs";
 import { resolve, sep } from "node:path";
 import type { DatabaseSync } from "node:sqlite";
+import { evictVerifiedSqliteHead } from "./sqlite_authority_head_cache.ts";
 
 export type SqliteAuthorityHandleMode = "ro" | "rw";
 
@@ -91,6 +92,16 @@ function ensureExitHook(): void {
 
 const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
+// Only long-lived Effect runtimes opt in. One-shot store callers stay unpooled.
+export function configureRuntimeSqliteAuthorityPool(idleMs = DEFAULT_CONFIG.idleTtlMs): void {
+  const override = process.env.LOOPX_SQLITE_POOL;
+  configureSqliteAuthorityPool({
+    ...DEFAULT_CONFIG,
+    enabled: override === "1" || (override !== "0" && process.platform !== "win32"),
+    idleTtlMs: Math.min(DEFAULT_CONFIG.idleTtlMs, idleMs),
+  });
+}
+
 export function configureSqliteAuthorityPool(
   update: Partial<SqliteAuthorityPoolConfig>,
 ): SqliteAuthorityPoolConfig {
@@ -142,6 +153,7 @@ export function sqliteAuthorityPoolStats(): SqliteAuthorityPoolStats {
  */
 export function closeSqliteAuthorityHandles(pathOrPrefix?: string): number {
   if (pathOrPrefix === undefined) return closeAllSqliteAuthorityHandles();
+  evictVerifiedSqliteHead(pathOrPrefix);
   const target = resolve(pathOrPrefix);
   const prefix = target.endsWith(sep) ? target : `${target}${sep}`;
   let closed = 0;
@@ -155,6 +167,7 @@ export function closeSqliteAuthorityHandles(pathOrPrefix?: string): number {
 }
 
 export function closeAllSqliteAuthorityHandles(): number {
+  evictVerifiedSqliteHead();
   const count = idleEntries.size;
   for (const key of [...idleEntries.keys()]) {
     removeIdleEntry(key, false);

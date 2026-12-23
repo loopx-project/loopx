@@ -82,6 +82,8 @@ from .host_candidate import (
     _assemble_loopx_turn_host_request,
     _complete_loopx_turn_host_request,
     build_loopx_turn_host_request as build_loopx_turn_host_request,
+    spend_launch_bound_result_fields,
+    spend_launch_bound_readback_errors,
     validate_turn_preview_request,
 )
 from .host_binding import (
@@ -316,6 +318,7 @@ def validate_loopx_turn_host_result(
             "type": "string", "maxLength": HOST_REWARD_MEMORY_REFLECTION_JSON_MAX_CHARS,
         }
     allowed_fields = HOST_RESULT_FIELDS | subagent.subagent_host_result_fields(plan) | set(optional_fields)
+    allowed_fields = allowed_fields | spend_launch_bound_result_fields(plan)
     if from_journal:
         allowed_fields = allowed_fields | {"agent_vision", "progress_observation", "replan_successor"}
     unknown = sorted(set(result) - allowed_fields)
@@ -323,6 +326,7 @@ def validate_loopx_turn_host_result(
         errors.append("unsupported host result fields: " + ", ".join(unknown))
     if result.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION:
         errors.append("unsupported host result schema_version")
+    errors.extend(spend_launch_bound_readback_errors(plan, result))
 
     transaction = (
         plan.get("transaction") if isinstance(plan.get("transaction"), dict) else {}
@@ -1035,6 +1039,14 @@ def _host_result_stage(
             validation_plan, request, result, validation, host_runner,
             completion_lifecycle_configured=completion_lifecycle_configured,
         )
+    # Keep the bound readback as its own typed fact: the caller that settles
+    # the hold needs to know whether this launch proved it applied the bound,
+    # separately from whether the Host started and what usage it reported.
+    if isinstance(validation_plan.get("spend_launch_bound"), Mapping):
+        journal["spend_launch_bound_readback"] = (
+            "rejected" if spend_launch_bound_readback_errors(validation_plan, result or {})
+            else "accepted"
+        )
     if not validation.get("ok"):
         failure = _host_failure(
             plan,
@@ -1285,10 +1297,17 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
+    spend_conflict = False
+
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
+        nonlocal spend_conflict
         try:
             return invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
+            # Preserve only a typed conflict bound to this invocation. The
+            # generic failure reason must never authorize a later retry.
+            identity = exc.settlement_identity
+            spend_conflict = identity is not None and effect_ref == identity.effect_id + "#quota_spend"
             # A failed run-index precondition proves this spend did not commit.
             # Project it as a settlement rejection; ambiguous provider errors
             # must remain prepared for readback and recovery.
@@ -1379,13 +1398,10 @@ def _typed_settlement_stage(
             receipt=failure["receipt"],
         )
         persist_journal(journal)
-        return execution_payload(
-            plan,
-            journal,
-            execute=True,
-            replayed=False,
-            effects=effects,
-        )
+        execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
+        if spend_conflict and result_kind == LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            execution["error_code"] = QuotaRunIndexConflict.reason_code
+        return execution
 
     settlement_state = settlement_result.value
     if settlement_state is None:

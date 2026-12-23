@@ -1,5 +1,5 @@
 import {parseWireExactGoalRef, readGoalAcceptanceLifecycle, sameExactGoalRef} from "../goals/acceptance_lifecycle.ts";
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceBasis} from "../goals/acceptance_contract.ts";
 /** Byte-bounded canonical reads. Continuations are positions in one immutable
  * provider revision, never permission to combine independently current heads. */
 import type {JsonObject} from "../effect_program.ts";
@@ -153,7 +153,7 @@ export async function readCanonicalSnapshotFromStore(value: unknown, store: Auth
     "canonical_snapshot_changed", "store incarnation changed while loading the snapshot");
   const todoStart = after?.todo_offset ?? 0, leaseStart = after?.lease_offset ?? 0;
   const metadata = {todo_read_model: readModel,
-    ...(!metadataOnly && (hasChecks || acceptance.outcome_requirements || acceptance.goal_objective) ? {goal_acceptance_contract: acceptance} : {}),
+    ...(!metadataOnly && hasGoalAcceptanceBasis(acceptance) ? {goal_acceptance_contract: acceptance} : {}),
     ...(metadataOnly || oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
     handoff_mode: head.head.handoff_mode ?? "legacy",
     ...(confirmation === null ? {} : {projection_readback: confirmation})};

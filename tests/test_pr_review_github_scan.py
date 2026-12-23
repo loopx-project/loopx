@@ -2668,3 +2668,164 @@ def test_conflicting_mergeability_rejects_a_clean_status() -> None:
     )
     assert result["ready"] is False
     assert "merge_state_requires_update" in result["blocking_reasons"]
+
+
+@pytest.mark.parametrize("wait_for_ci", [False, True])
+def test_live_queue_bounded_confirmation_and_transient_unknown_deferral(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, wait_for_ci: bool,
+) -> None:
+    pr_approved = _merge_ready_pr()
+    pr_approved.update(baseRefOid="c" * 40, mergeable="MERGEABLE", changedFiles=1)
+    pr_unreviewed = {
+        **pr_approved,
+        "number": 4111,
+        "title": "Unreviewed PR waiting behind approved PR",
+        "url": "https://github.com/owner/repo/pull/4111",
+        "headRefOid": "2" * 40,
+        "reviewDecision": "REVIEW_REQUIRED",
+        "reviews": [],
+        "createdAt": "2026-12-20T00:05:00Z",
+        "updatedAt": "2026-12-20T00:05:00Z",
+    }
+    mode = {"step": "stable", "view_calls": 0}
+
+    def github(args: list[str], *, cwd: Path | None = None):
+        del cwd
+        if args[:1] == ["api"] and len(args) > 1 and "contents/.loopx/pr-review-profile.json" in args[1]:
+            raise RuntimeError("HTTP 404: Not Found")
+        fields = args[args.index("--json") + 1].split(",")
+        if args[:2] == ["pr", "list"]:
+            rows = [pr_approved] if mode["step"] in {"stable", "confirm_recovers", "real_conflict"} else [pr_approved, pr_unreviewed]
+            return [{key: r.get(key) for key in fields} for r in rows]
+        target_num = int(args[2])
+        source_pr = pr_approved if target_num == 4110 else pr_unreviewed
+        result = {key: source_pr.get(key) for key in fields}
+        if target_num == 4110:
+            mode["view_calls"] += 1
+            if mode["step"] == "confirm_recovers" and mode["view_calls"] == 1:
+                result.update(mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
+            elif mode["step"] == "persistent_unknown":
+                result.update(mergeStateStatus="UNKNOWN", mergeable="UNKNOWN")
+            elif mode["step"] == "real_conflict":
+                result.update(mergeStateStatus="DIRTY", mergeable="CONFLICTING")
+        return result
+
+    monkeypatch.setattr(pr_review_module, "_run_gh_json", github)
+    monkeypatch.setattr(merge_readiness_module, "_run_gh_json", github)
+    monkeypatch.setattr(pr_review_cli_module, "resolve_current_github_login", lambda: "maintainer")
+    monkeypatch.setattr(
+        pr_review_cli_module,
+        "fetch_github_review_thread_summary",
+        lambda **kwargs: _complete_review_threads(),
+    )
+    registry = _goal_registry(tmp_path)
+    goal = json.loads(registry.read_text())
+    goal["goals"][0]["control_plane"] = {
+        "pull_request_review": {
+            "schema_version": "pull_request_review_goal_configuration_v0",
+            "wait_for_ci": wait_for_ci,
+        }
+    }
+    registry.write_text(json.dumps(goal))
+
+    def run(args: SimpleNamespace, *, expect_exit: int = 0) -> dict[str, object]:
+        out: list[dict[str, object]] = []
+        assert pr_review_cli_module.handle_pr_review_command(
+            args,
+            runtime_root=tmp_path,
+            registry_path=registry,
+            output_format=lambda _: "json",
+            print_payload=_capture_payload(out),
+        ) == expect_exit
+        return out[0]
+
+    # Step 1: Qualify PR #4110 and persist readiness observation.
+    readiness = run(_merge_readiness_args())
+    assert readiness["ready"] is True
+
+    # Step 2: Bounded 1-shot confirmation re-read recovers CLEAN/MERGEABLE after initial UNKNOWN.
+    mode.update(step="confirm_recovers", view_calls=0)
+    recovered_queue = run(_merge_readiness_args(check_merge_readiness=None))
+    assert mode["view_calls"] == 2
+    row = recovered_queue["pull_requests"][0]
+    assert row["merge_state"] == "CLEAN"
+    assert row["mergeability"] == "MERGEABLE"
+    assert row["review_action_kind"] is None
+    assert row["merge_readiness_observation"]["observation_state"] == "observed_unchanged"
+    assert recovered_queue["review_sequence"] == []
+
+    # Step 3: Persistent UNKNOWN defers PR #4110 without stealing the forward slot from PR #4111.
+    mode.update(step="persistent_unknown", view_calls=0)
+    deferred_queue = run(_merge_readiness_args(check_merge_readiness=None))
+    assert mode["view_calls"] == 2
+    rows_by_num = {item["number"]: item for item in deferred_queue["pull_requests"]}
+    row_4110 = rows_by_num[4110]
+    assert row_4110["merge_state"] == "UNKNOWN"
+    assert row_4110["mergeability"] == "UNKNOWN"
+    assert row_4110["review_action_kind"] is None
+    assert row_4110["merge_readiness_observation"]["observation_state"] == "transient_unknown_deferred"
+    assert row_4110["merge_readiness_observation"]["merge_readiness_confirmed"] is False
+    assert [entry["number"] for entry in deferred_queue["review_sequence"]] == [4111]
+
+    # Step 4: Explicit merge gate MUST still fail closed on UNKNOWN even with prior ready observation.
+    explicit_gate = run(_merge_readiness_args(), expect_exit=1)
+    assert explicit_gate["ready"] is False
+    assert "merge_state_unverified" in explicit_gate["blocking_reasons"]
+
+    # Step 5: Real conflict immediately re-queues PR #4110.
+    mode.update(step="real_conflict", view_calls=0)
+    conflict_queue = run(_merge_readiness_args(check_merge_readiness=None))
+    assert mode["view_calls"] == 1
+    conflict_row = conflict_queue["pull_requests"][0]
+    assert conflict_row["review_action_kind"] == "qualify_pull_request_merge_readiness"
+    assert conflict_row["merge_readiness_observation"]["observation_state"] == "material_transition"
+
+
+@pytest.mark.parametrize("drift_field", ["headRefOid", "baseRefOid"])
+def test_unknown_confirmation_reread_rejects_version_drift(drift_field: str) -> None:
+    row = _rows()[0] | {"baseRefOid": "c" * 40, "changedFiles": 1}
+    calls = {"n": 0}
+
+    def github(args: list[str], *, cwd: Path | None = None):
+        del cwd
+        calls["n"] += 1
+        base = _fake_run_gh_json(args) | {
+            "headRefOid": HEAD_1,
+            "baseRefOid": "c" * 40,
+            "mergeStateStatus": "UNKNOWN",
+            "mergeable": "UNKNOWN",
+        }
+        if calls["n"] == 2:
+            base[drift_field] = "d" * 40
+            base["mergeStateStatus"] = "CLEAN"
+            base["mergeable"] = "MERGEABLE"
+        return base
+
+    assert github_source_module.attach_pr_review_details(
+        row, repository="owner/repo", run_gh_json=github,
+    ) is False
+    assert calls["n"] == 2
+
+
+def test_unknown_confirmation_reread_timeout_preserves_initial_unknown_snapshot() -> None:
+    row = _rows()[0] | {"baseRefOid": "c" * 40, "changedFiles": 1}
+    calls = {"n": 0}
+
+    def github(args: list[str], *, cwd: Path | None = None):
+        del cwd
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise TimeoutError("confirmation reread timed out")
+        return _fake_run_gh_json(args) | {
+            "headRefOid": HEAD_1,
+            "baseRefOid": "c" * 40,
+            "mergeStateStatus": "UNKNOWN",
+            "mergeable": "UNKNOWN",
+        }
+
+    assert github_source_module.attach_pr_review_details(
+        row, repository="owner/repo", run_gh_json=github,
+    ) is True
+    assert calls["n"] == 2
+    assert row["mergeStateStatus"] == "UNKNOWN"
+    assert row["mergeable"] == "UNKNOWN"
