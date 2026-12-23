@@ -1038,7 +1038,7 @@ export class LoopXContinuationDriver {
     const ownerStop = Boolean(retainedState(agent, agent.session).goalBarPaused)
       || state.pauseAfterTurnError
     if (outcome !== 'settled') {
-      const settled = this.waitRegistry.settleJob(jobId, outcome)
+      const settled = this.waitRegistry.settleJob(jobId, outcome, sessionId)
       const decision = this.waitRegistry.evaluateContinuationAdmission({
         sessionId,
         selectedTodoId: context.selectedTodoId ?? settled?.todoId ?? null,

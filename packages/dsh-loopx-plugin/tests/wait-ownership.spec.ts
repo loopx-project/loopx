@@ -199,12 +199,39 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
     registry.register({ sessionId: 's1', todoId: 't2', jobId: 'j2' })
     registry.register({ sessionId: 's2', todoId: 't3', jobId: 'j3' })
 
-    expect(registry.settleJob('j1', 'cancelled')?.status).toBe('cancelled')
+    expect(registry.settleJob('j1', 'cancelled', 's1')?.status).toBe('cancelled')
     expect(registry.liveBlockingJobs('s1', 't1')).toEqual([])
     expect(registry.replaceSession('s1')).toBe(1)
     expect(registry.liveBlockingJobs('s1', 't2')).toEqual([])
     expect(registry.teardown('s2')).toBe(1)
     expect(registry.liveBlockingJobs('s2', 't3')).toEqual([])
+  })
+
+  it('refuses cross-session cancellation or failure from releasing the owning session wait', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    registry.register({ sessionId: 'session-a', todoId: 'todo-1', receiptId: 'r1', jobId: 'job-shared' })
+
+    // Session B reports cancelled or failed for session A's jobId -> A's binding must stay live.
+    expect(registry.settleJob('job-shared', 'cancelled', 'session-b')).toBeNull()
+    expect(registry.settleJob('job-shared', 'failed', 'session-b')).toBeNull()
+    expect(registry.liveBlockingJobs('session-a', 'todo-1', 'r1')).toEqual(['job-shared'])
+
+    const stillBlocked = registry.evaluateContinuationAdmission({
+      sessionId: 'session-a',
+      selectedTodoId: 'todo-1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'driver',
+    })
+    expect(stillBlocked.action).toBe('wait_for_owned_job')
+    expect(stillBlocked.shouldRun).toBe(false)
+    expect(stillBlocked.blockingJobIds).toEqual(['job-shared'])
+
+    // Session A settling its own job releases the wait cleanly.
+    expect(registry.settleJob('job-shared', 'failed', 'session-a')?.status).toBe('failed')
+    expect(registry.liveBlockingJobs('session-a', 'todo-1', 'r1')).toEqual([])
   })
 
   it('keeps owner Stop authoritative over waits and owed recovery', () => {

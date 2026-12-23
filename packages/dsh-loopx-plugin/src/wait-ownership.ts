@@ -96,10 +96,21 @@ export class BackgroundJobWaitRegistry {
     return binding
   }
 
-  /** Transition a live job to a terminal state and remove it from active blocking. */
-  settleJob(jobId: string, outcome: Exclude<WaitBindingStatus, 'running'> = 'settled'): BackgroundJobWaitBinding | null {
+  /**
+   * Transition a live job to a terminal state and remove it from active blocking.
+   * When ``expectedSessionId`` is provided, a cross-session notification leaves
+   * the original session's binding untouched and returns null.
+   */
+  settleJob(
+    jobId: string,
+    outcome: Exclude<WaitBindingStatus, 'running'> = 'settled',
+    expectedSessionId?: string,
+  ): BackgroundJobWaitBinding | null {
     const binding = this.bindingsByJob.get(jobId)
     if (!binding) return null
+    if (expectedSessionId !== undefined && binding.sessionId !== expectedSessionId) {
+      return null
+    }
     binding.status = outcome
     this.removeWorkIndex(binding)
     this.bindingsByJob.delete(jobId)
