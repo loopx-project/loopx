@@ -358,3 +358,37 @@ def test_nested_bench_ckpt_metadata_pending_turn_and_unwired_runtime_binding_fai
     sr_rec = evaluate_abba_preflight(sr_req)
     assert sr_rec["preflight_passed"] is False
     assert "factor_runtime_unwired:not_wired_on_turn_cli_path" in sr_rec["blockers"]
+
+
+def test_stride_preflight_checks_arm_config_consistency_and_cap() -> None:
+    # 1. Both arm config and factor_params agree on stride=4 (<=16) -> PASS.
+    ok_req = _base_request(factor_name="stride")
+    ok_rec = evaluate_abba_preflight(ok_req)
+    assert ok_rec["preflight_passed"] is True
+    assert ok_rec["launch_recommended"] is True
+
+    # 2. Both arm config and factor_params set to 32 (>16) -> FAIL with stride_exceeds_max_cap:16.
+    both_over = _base_request(factor_name="stride")
+    both_over["treatment_arm"]["factor_config"]["stride"] = 32
+    both_over["factor_params"]["treatment_stride_turns"] = 32
+    over_rec = evaluate_abba_preflight(both_over)
+    assert over_rec["preflight_passed"] is False
+    assert "stride_exceeds_max_cap:16" in over_rec["blockers"]
+
+    # 3. Arm config stride=32 while factor_params=4 -> MUST FAIL (both mismatch & cap exceeded).
+    mismatch_over = _base_request(factor_name="stride")
+    mismatch_over["treatment_arm"]["factor_config"]["stride"] = 32
+    mismatch_over["factor_params"]["treatment_stride_turns"] = 4
+    m_over_rec = evaluate_abba_preflight(mismatch_over)
+    assert m_over_rec["preflight_passed"] is False
+    assert m_over_rec["launch_recommended"] is False
+    assert "stride_config_param_mismatch:treatment:32!=4" in m_over_rec["blockers"]
+    assert "stride_exceeds_max_cap:16" in m_over_rec["blockers"]
+
+    # 4. Arm config stride=8 while factor_params=4 (both under cap, but conflicting) -> MUST FAIL.
+    mismatch_under = _base_request(factor_name="stride")
+    mismatch_under["treatment_arm"]["factor_config"]["stride"] = 8
+    mismatch_under["factor_params"]["treatment_stride_turns"] = 4
+    m_under_rec = evaluate_abba_preflight(mismatch_under)
+    assert m_under_rec["preflight_passed"] is False
+    assert "stride_config_param_mismatch:treatment:8!=4" in m_under_rec["blockers"]

@@ -318,6 +318,8 @@ def _check_factor_specific_readiness(
     factor_name: str,
     checkpoint: Mapping[str, Any],
     factor_params: Mapping[str, Any],
+    baseline_arm: Mapping[str, Any] = {},
+    treatment_arm: Mapping[str, Any] = {},
 ) -> dict[str, Any]:
     blockers: list[str] = []
     details: dict[str, Any] = {}
@@ -373,16 +375,36 @@ def _check_factor_specific_readiness(
         base_stride = _positive_int(factor_params.get("base_stride_turns"))
         treat_stride = _positive_int(factor_params.get("treatment_stride_turns"))
         max_stride = _positive_int(factor_params.get("max_stride_turns")) or DEFAULT_MAX_STRIDE_TURNS
+        a_cfg = _as_mapping(baseline_arm.get("factor_config"))
+        b_cfg = _as_mapping(treatment_arm.get("factor_config"))
+        arm_base_stride = _positive_int(a_cfg.get("stride"))
+        arm_treat_stride = _positive_int(b_cfg.get("stride"))
+
         if base_stride is None or treat_stride is None:
             blockers.append("invalid_stride_turns")
         else:
             if base_stride == treat_stride:
                 blockers.append("stride_treatment_identical_to_baseline")
-            if base_stride > max_stride or treat_stride > max_stride:
-                blockers.append(f"stride_exceeds_max_cap:{max_stride}")
+        if arm_base_stride is None or arm_treat_stride is None:
+            blockers.append("invalid_arm_stride_config")
+        else:
+            if arm_base_stride == arm_treat_stride:
+                if "stride_treatment_identical_to_baseline" not in blockers:
+                    blockers.append("stride_treatment_identical_to_baseline")
+            if base_stride is not None and arm_base_stride != base_stride:
+                blockers.append(f"stride_config_param_mismatch:baseline:{arm_base_stride}!={base_stride}")
+            if treat_stride is not None and arm_treat_stride != treat_stride:
+                blockers.append(f"stride_config_param_mismatch:treatment:{arm_treat_stride}!={treat_stride}")
+
+        observed_strides = [v for v in (base_stride, treat_stride, arm_base_stride, arm_treat_stride) if v is not None]
+        if any(v > max_stride for v in observed_strides):
+            blockers.append(f"stride_exceeds_max_cap:{max_stride}")
+
         details = {
             "base_stride_turns": base_stride,
             "treatment_stride_turns": treat_stride,
+            "arm_base_stride": arm_base_stride,
+            "arm_treatment_stride": arm_treat_stride,
             "max_stride_turns": max_stride,
         }
 
@@ -480,6 +502,8 @@ def evaluate_abba_preflight(
         factor_name=factor_name,
         checkpoint=checkpoint,
         factor_params=factor_params,
+        baseline_arm=baseline_arm,
+        treatment_arm=treatment_arm,
     )
 
     # Gate 4: Pure active compute budget floor.
