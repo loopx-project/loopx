@@ -1,84 +1,16 @@
 from __future__ import annotations
 
-from typing import Any, Callable, Optional
+from collections.abc import Mapping
+from enum import Enum
+from pathlib import Path
+from typing import Any, Callable, Optional, cast
 
+from ..effect_runtime import effect_runtime_result
 
-HUMAN_REWARD_COMPACT_FIELDS = (
-    "recorded_at",
-    "actor_kind",
-    "decision",
-    "reward",
-    "reason_summary",
-    "follow_up",
-    "lesson",
-)
-OPERATOR_GATE_COMPACT_FIELDS = (
-    "recorded_at",
-    "gate",
-    "decision",
-    "operator_question",
-    "reason_summary",
-    "follow_up",
-    "agent_command",
-)
-OPERATOR_GATE_RESUME_CONTRACT_COMPACT_FIELDS = (
-    "version",
-    "goal_id",
-    "run_id",
-    "gate_id",
-    "created_state_ref",
-    "created_policy_version",
-    "allowed_decisions",
-    "operator_decision",
-    "latest_state_ref",
-    "freshness_check",
-    "precondition_check",
-    "migration_or_rebase_result",
-    "resulting_action",
-    "validation_after_resume",
-)
-CONTROLLER_READINESS_COMPACT_FIELDS = (
-    "classification",
-    "read_only_observer_ready",
-    "decision_advisor_ready",
-    "write_controller_ready",
-    "missing_gates",
-    "review_judgment",
-    "next_handoff_condition",
-)
-CONTROLLER_READINESS_GATE_FIELDS = (
-    "id",
-    "ok",
-    "review",
-)
-VISION_CHECKPOINT_COMPACT_FIELDS = (
-    "schema_version",
-    "agent_id",
-    "required",
-    "satisfied",
-    "decision",
-    "delivery_boundary",
-    "agent_vision_state",
-    "unchanged_reason",
-    "missing_baseline",
-)
-VISION_CHECKPOINT_TRIGGER_FIELDS = (
-    "kind",
-    "delivery_outcome",
-    "todo_id",
-)
-VISION_CHECKPOINT_CONTINUITY_BASIS_FIELDS = (
-    "kind",
-    "vision_generated_at",
-)
-QUOTA_MONITOR_TARGET_COMPACT_FIELDS = (
-    "schema_version",
-    "target_id",
-    "monitor_mode",
-    "effective_action",
-    "agent_id",
-    "frontier_identity",
-)
+RUNTIME_RUN_COMPACTION_METHOD = "runtime.run_compaction.project"
+RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA = "runtime_run_compaction_request_v0"
+RUNTIME_RUN_COMPACTION_RESULT_SCHEMA = "runtime_run_compaction_result_v0"
+
 RUN_BASE_COMPACT_FIELDS = (
     "generated_at",
     "run_id",
@@ -141,193 +73,84 @@ HUMAN_REWARD_LESSON_STRUCTURED_SCOPE_FIELDS = (
 )
 HUMAN_REWARD_LESSON_SCOPE_FIELDS = (*HUMAN_REWARD_LESSON_STRUCTURED_SCOPE_FIELDS, "target", "scope")
 
-_HUMAN_REWARD_LESSON_FIELDS = (
-    "schema_version",
-    "kind",
-    "summary",
-    "avoid",
-    "prefer",
-    *HUMAN_REWARD_LESSON_SCOPE_FIELDS,
-)
+
+def _wire_value(value: Any) -> Any:
+    if isinstance(value, Enum):
+        return _wire_value(value.value)
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, Mapping):
+        return {str(key): _wire_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [_wire_value(item) for item in value]
+    return value
+
+
+def _call_policy(operation: str, payload: dict[str, Any]) -> dict[str, Any] | None:
+    response = effect_runtime_result(
+        RUNTIME_RUN_COMPACTION_METHOD,
+        {
+            "schema_version": RUNTIME_RUN_COMPACTION_REQUEST_SCHEMA,
+            "operation": operation,
+            **payload,
+        },
+    )
+    if (
+        not isinstance(response, Mapping)
+        or response.get("schema_version") != RUNTIME_RUN_COMPACTION_RESULT_SCHEMA
+    ):
+        raise RuntimeError("TypeScript runtime.run_compaction.project returned an invalid response")
+    result = response.get("result")
+    return cast(dict[str, Any], result) if isinstance(result, dict) else None
 
 
 def compact_human_reward(reward: Any) -> dict[str, Any] | None:
     if not isinstance(reward, dict):
         return None
-    compact = {field: reward[field] for field in HUMAN_REWARD_COMPACT_FIELDS if field in reward}
-    lesson = compact.get("lesson")
-    if isinstance(lesson, dict):
-        compact["lesson"] = {
-            field: lesson[field]
-            for field in _HUMAN_REWARD_LESSON_FIELDS
-            if field in lesson
-        }
-    return compact or None
+    return _call_policy("compact_human_reward", {"value": _wire_value(reward)})
 
 
 def compact_operator_gate(operator_gate: Any) -> dict[str, Any] | None:
     if not isinstance(operator_gate, dict):
         return None
-    compact = {field: operator_gate[field] for field in OPERATOR_GATE_COMPACT_FIELDS if field in operator_gate}
-    return compact or None
+    return _call_policy("compact_operator_gate", {"value": _wire_value(operator_gate)})
 
 
 def compact_operator_gate_resume_contract(contract: Any) -> dict[str, Any] | None:
     if not isinstance(contract, dict):
         return None
-    compact = {
-        field: contract[field]
-        for field in OPERATOR_GATE_RESUME_CONTRACT_COMPACT_FIELDS
-        if field in contract
-    }
-    interrupt = contract.get("interrupt_payload") if isinstance(contract.get("interrupt_payload"), dict) else {}
-    if interrupt:
-        compact["interrupt_payload"] = {
-            field: interrupt[field]
-            for field in ("question", "choices")
-            if field in interrupt
-        }
-    return compact or None
+    return _call_policy("compact_operator_gate_resume_contract", {"value": _wire_value(contract)})
 
 
 def compact_controller_readiness(readiness: Any) -> dict[str, Any] | None:
     if not isinstance(readiness, dict):
         return None
-    compact = {
-        field: readiness[field]
-        for field in CONTROLLER_READINESS_COMPACT_FIELDS
-        if field in readiness
-    }
-    gates = []
-    for gate in readiness.get("gates") or []:
-        if not isinstance(gate, dict):
-            continue
-        gates.append({field: gate[field] for field in CONTROLLER_READINESS_GATE_FIELDS if field in gate})
-    if gates:
-        compact["gates"] = gates
-    return compact or None
+    return _call_policy("compact_controller_readiness", {"value": _wire_value(readiness)})
 
 
 def compact_vision_checkpoint(checkpoint: Any) -> dict[str, Any] | None:
     if not isinstance(checkpoint, dict):
         return None
-    compact = {
-        field: checkpoint[field]
-        for field in VISION_CHECKPOINT_COMPACT_FIELDS
-        if field in checkpoint
-    }
-    # semantic_closeout is the long-standing default. Preserve the explicit
-    # field only for the non-default in-flight boundary that callers must carry
-    # across heartbeat settlements.
-    if compact.get("delivery_boundary") == "semantic_closeout":
-        compact.pop("delivery_boundary")
-    triggers: list[dict[str, Any]] = []
-    raw_triggers = checkpoint.get("triggers")
-    if isinstance(raw_triggers, list):
-        for trigger in raw_triggers[:5]:
-            if not isinstance(trigger, dict):
-                continue
-            compact_trigger = {
-                field: trigger[field]
-                for field in VISION_CHECKPOINT_TRIGGER_FIELDS
-                if field in trigger
-            }
-            if compact_trigger:
-                triggers.append(compact_trigger)
-    if triggers:
-        compact["triggers"] = triggers
-    continuity_basis = checkpoint.get("continuity_basis")
-    if isinstance(continuity_basis, dict):
-        compact_basis = {
-            field: continuity_basis[field]
-            for field in VISION_CHECKPOINT_CONTINUITY_BASIS_FIELDS
-            if field in continuity_basis
-        }
-        if compact_basis:
-            compact["continuity_basis"] = compact_basis
-    required_resolution = checkpoint.get("required_resolution")
-    if isinstance(required_resolution, list):
-        compact["required_resolution"] = [
-            str(item)
-            for item in required_resolution[:5]
-            if str(item or "").strip()
-        ]
-    repair_delta_kinds = checkpoint.get("repair_delta_kinds")
-    if isinstance(repair_delta_kinds, list):
-        compact["repair_delta_kinds"] = [
-            str(item)
-            for item in repair_delta_kinds[:5]
-            if str(item or "").strip()
-        ]
-    return compact or None
+    return _call_policy("compact_vision_checkpoint", {"value": _wire_value(checkpoint)})
 
 
 def compact_quota_monitor_event(run: dict[str, Any]) -> dict[str, Any] | None:
     """Project both indexRecordFor's flat poll and the full event, never its payload."""
-    if run.get("classification") != "quota_monitor_poll":
+    if not isinstance(run, dict) or run.get("classification") != "quota_monitor_poll":
         return None
-    raw = run.get("monitor_event")
-    event = raw if isinstance(raw, dict) else {}
-    target = run.get("monitor_target")
-    mode = target.get("monitor_mode") if isinstance(target, dict) else None
-    compact: dict[str, Any] = {}
-    for field, value in (
-        ("todo_id", run.get("todo_id") or event.get("todo_id")),
-        ("monitor_mode", mode or event.get("monitor_mode")),
-    ):
-        if isinstance(value, str) and 0 < len(value.strip()) <= 128:
-            compact[field] = value.strip()
-    flags = (run.get("material_change"), event.get("material_change"))
-    if any(isinstance(flag, bool) for flag in flags):
-        compact["material_change"] = any(flag is True for flag in flags)
-    return compact or None
+    return _call_policy("compact_quota_monitor_event", {"run": _wire_value(run)})
 
 
 def compact_quota_monitor_target(run: dict[str, Any]) -> dict[str, Any] | None:
-    if str(run.get("classification") or "") != "quota_monitor_poll":
+    if not isinstance(run, dict) or str(run.get("classification") or "") != "quota_monitor_poll":
         return None
-    target = run.get("monitor_target")
-    if not isinstance(target, dict):
-        event = run.get("monitor_event")
-        target = event.get("monitor_target") if isinstance(event, dict) else None
-    if not isinstance(target, dict):
-        return None
-    if not str(target.get("target_id") or "").strip():
-        return None
-    compact = {
-        field: target[field]
-        for field in QUOTA_MONITOR_TARGET_COMPACT_FIELDS
-        if field in target
-    }
-    return compact or None
+    return _call_policy("compact_quota_monitor_target", {"run": _wire_value(run)})
 
 
 def compact_replan_ack_feedback(run: dict[str, Any]) -> dict[str, Any] | None:
-    noop = run.get("autonomous_replan_noop")
-    ack = run.get("autonomous_replan_ack")
-    delta = ack.get("delta_contract") if isinstance(ack, dict) else None
-    rejected = delta.get("rejected_claims") if isinstance(delta, dict) else None
-    if not isinstance(noop, dict) or not isinstance(rejected, list) or not rejected:
+    if not isinstance(run, dict) or not isinstance(run.get("autonomous_replan_noop"), dict):
         return None
-    claims = [
-        {
-            "kind": str(item.get("kind") or "").strip(),
-            "reason": str(item.get("reason") or "").strip(),
-        }
-        for item in rejected[:5]
-        if isinstance(item, dict)
-        and str(item.get("kind") or "").strip()
-        and str(item.get("reason") or "").strip()
-    ]
-    if not claims:
-        return None
-    return {
-        "schema_version": "replan_ack_feedback_v0",
-        "generated_at": run.get("generated_at"),
-        "agent_id": run.get("agent_id"),
-        "classification": noop.get("classification"),
-        "rejected_claims": claims,
-    }
+    return _call_policy("compact_replan_ack_feedback", {"run": _wire_value(run)})
 
 
 def compact_run_base(
@@ -355,23 +178,51 @@ def compact_run_base(
     if agent_vision:
         compact["agent_vision"] = agent_vision
 
-    vision_checkpoint = compact_vision_checkpoint(run.get("vision_checkpoint"))
-    if vision_checkpoint:
-        compact["vision_checkpoint"] = vision_checkpoint
+    use_default_reward = compact_human_reward is globals()["compact_human_reward"]
+    use_default_gate = compact_operator_gate is globals()["compact_operator_gate"]
+    use_default_resume = (
+        compact_operator_gate_resume_contract is globals()["compact_operator_gate_resume_contract"]
+    )
+    use_default_readiness = compact_controller_readiness is globals()["compact_controller_readiness"]
 
-    monitor_target = compact_quota_monitor_target(run)
-    if monitor_target:
-        compact["monitor_target"] = monitor_target
+    batch_fields: list[str] = []
+    if isinstance(run.get("vision_checkpoint"), dict):
+        batch_fields.append("vision_checkpoint")
+    if str(run.get("classification") or "") == "quota_monitor_poll":
+        batch_fields.append("monitor_target")
+    if run.get("classification") == "quota_monitor_poll":
+        batch_fields.append("monitor_event")
+    if isinstance(run.get("autonomous_replan_noop"), dict):
+        batch_fields.append("replan_ack_feedback")
+    if use_default_reward and isinstance(run.get("human_reward"), dict):
+        batch_fields.append("human_reward")
+    if use_default_gate and isinstance(run.get("operator_gate"), dict):
+        batch_fields.append("operator_gate")
+    if use_default_resume and isinstance(run.get("operator_gate_resume_contract"), dict):
+        batch_fields.append("operator_gate_resume_contract")
+    if use_default_readiness and isinstance(run.get("controller_readiness"), dict):
+        batch_fields.append("controller_readiness")
 
-    monitor_event = compact_quota_monitor_event(run)
-    if monitor_event:
-        compact["monitor_event"] = monitor_event
+    batched: dict[str, Any] = (
+        _call_policy(
+            "compact_run_fields",
+            {"run": _wire_value(run), "include_fields": batch_fields},
+        )
+        or {}
+        if batch_fields
+        else {}
+    )
+    for field_name in ("vision_checkpoint", "monitor_target", "monitor_event"):
+        if field_name in batched:
+            compact[field_name] = batched[field_name]
 
-    reward = compact_human_reward(run.get("human_reward"))
+    reward = batched.get("human_reward") if use_default_reward else compact_human_reward(run.get("human_reward"))
     if reward:
         compact["human_reward"] = reward
 
-    operator_gate = compact_operator_gate(run.get("operator_gate"))
+    operator_gate = (
+        batched.get("operator_gate") if use_default_gate else compact_operator_gate(run.get("operator_gate"))
+    )
     if operator_gate:
         compact["operator_gate"] = operator_gate
 
@@ -379,15 +230,23 @@ def compact_run_base(
     if replan_ack:
         compact["autonomous_replan_ack"] = replan_ack
 
-    replan_feedback = compact_replan_ack_feedback(run)
+    replan_feedback = batched.get("replan_ack_feedback")
     if replan_feedback:
         compact["replan_ack_feedback"] = replan_feedback
 
-    resume_contract = compact_operator_gate_resume_contract(run.get("operator_gate_resume_contract"))
+    resume_contract = (
+        batched.get("operator_gate_resume_contract")
+        if use_default_resume
+        else compact_operator_gate_resume_contract(run.get("operator_gate_resume_contract"))
+    )
     if resume_contract:
         compact["operator_gate_resume_contract"] = resume_contract
 
-    readiness = compact_controller_readiness(run.get("controller_readiness"))
+    readiness = (
+        batched.get("controller_readiness")
+        if use_default_readiness
+        else compact_controller_readiness(run.get("controller_readiness"))
+    )
     if readiness:
         compact["controller_readiness"] = readiness
 
