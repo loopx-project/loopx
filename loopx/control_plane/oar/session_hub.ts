@@ -1257,6 +1257,17 @@ export class OarSessionHub {
         const resume = resumeReadbackOptions(runtime.id, options, error);
         openSignal.throwIfAborted();
         openedSession = await runtime.session(effectiveInstallation, resume);
+        // A transient configuration fetch failure can leave an otherwise
+        // restored ACP session entirely blank. Reconnect once before any
+        // prompt or archive claim. Partial or conflicting values are final.
+        openSignal.throwIfAborted();
+        if (openedSession.id === resume.resume && openedSession.model().value === null
+            && openedSession.effort().value === null) {
+          await openedSession.dispose();
+          openedSession = null;
+          openSignal.throwIfAborted();
+          openedSession = await runtime.session(effectiveInstallation, resume);
+        }
         readbackOnly = true;
       }
       const session = openedSession;

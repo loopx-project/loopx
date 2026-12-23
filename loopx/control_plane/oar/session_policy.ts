@@ -26,7 +26,7 @@ import { isStrippedOarSecretKey } from "./runtime_loader.ts";
 
 // OAR rejects a model setter when ACP returns no selectors, even if the
 // original thread can report its current settings. Only this pre-prompt
-// failure permits one observation without setters on the same thread.
+// failure permits readback without setters on the same thread.
 export function resumeReadbackOptions(runtimeId: string, options: SessionOptions, error: unknown): SessionOptions {
   if (runtimeId !== "antigravity" || !options.resume || options.fork || !options.model ||
       !(error instanceof ModelConfirmationError) || error.requested !== options.model ||
