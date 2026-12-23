@@ -544,6 +544,7 @@ def _handle_turn_command_scoped(
                 )
 
             from .turn_action_selection import resolve_fresh_turn
+            from .turn_decision import resolve_turn_read
             from ..control_plane.runtime.run_index_source import turn_history_scope
 
             with turn_history_scope():
@@ -584,10 +585,10 @@ def _handle_turn_command_scoped(
                     if prepared_todo is not None:
                         # Host preparation changes canonical lease state. Plan and
                         # settle against a fresh read of the same Turn and Todo.
-                        decision_owner = read_decision_owner()
+                        decision_owner, fresh = resolve_turn_read(read_decision_owner)
                         operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
                         scheduler_context = decision_owner.scheduler_execution_context
-                        decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
+                        decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
                         preparation = decision.get("execution_preparation") or {}
                         if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
                                 or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo

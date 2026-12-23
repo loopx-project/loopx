@@ -1804,7 +1804,9 @@ def test_turn_cli_projects_explicit_fresh_iteration_context(
     }
 
 
-@pytest.mark.parametrize("case", ["direct", "prior_quota", "stale", "invalid", "ambiguous", "cadence", "claim", "read-only", "danger-full-access"])
+@pytest.mark.parametrize("case", [
+    "direct", "prior_quota", "refresh", "stale", "invalid", "ambiguous", "cadence", "claim", "read-only", "danger-full-access",
+])
 def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_session(tmp_path, monkeypatch, case):
     import shlex
 
@@ -1853,6 +1855,20 @@ def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_sess
         code, setup = invoke(["automation-cadence", *lineage, "--min-interval-minutes", "1440",
                               "--expected-revision", "0", "--owner-reference", "fixture-owner", "--execute"])
         assert code == 0, setup
+    if case == "refresh":
+        from loopx.cli_commands import turn_decision
+        from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
+
+        decide = turn_decision.build_live_quota_should_run_decision
+        rejected = []
+
+        def race_after_choice(status, **kwargs):
+            if kwargs.get("requested_action_todo_id") == chosen and not rejected:
+                rejected.append(status)
+                raise StaleCanonicalQuotaSourceError("Concurrent edit after the choice")
+            return decide(status, **kwargs)
+
+        monkeypatch.setattr(turn_decision, "build_live_quota_should_run_decision", race_after_choice)
     if case == "stale":
         choose = codex_cli.choose_codex_cli_todo
 
@@ -1867,6 +1883,8 @@ def test_unattended_turn_rechecks_agent_choice_before_executing_in_the_same_sess
         monkeypatch.setattr(codex_cli, "choose_codex_cli_todo", finish_elsewhere)
 
     code, result = invoke()
+    if case == "refresh":
+        assert len(rejected) == 1
     assert choice_log.is_file(), result
     observation = json.loads(choice_log.read_text())
     scope = observation["scope"]
