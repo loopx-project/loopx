@@ -27,6 +27,7 @@ import {
   CoreActionProposalCard,
   EscalationApprovalCard,
   EscalationReceiptBar,
+  useStewardPlanDetails,
   formatEscalationPermissionMode,
   type EscalationApprovalCardData,
   type EscalationResolvedReceipt,
@@ -266,6 +267,11 @@ export function MainConversationDock({
     () => (rawSelectedCardId ? approvalCards.find((c) => c.id === rawSelectedCardId) ?? null : null),
     [rawSelectedCardId, approvalCards],
   );
+
+  const selectedPlan = activeSupPanel === 'approvals' && activeDecisionCard?.kind === 'plan_approval'
+    ? activeDecisionCard : null;
+  const { ready: planDetail, error: planReadError, retry: retryPlan } =
+    useStewardPlanDetails(api, selectedPlan, !!selectedPlan, { goalId, parentThreadId: thread.id });
 
   const closeSupPanel = useCallback(() => {
     setDismissedIdsByScope((prev) => ({
@@ -554,29 +560,30 @@ export function MainConversationDock({
       };
     }
     if (card.kind === 'plan_approval') {
+      const display = planDetail ?? card;
       const busyKey = `plan:${card.planId}`;
       const busy = approvalBusySet.has(busyKey);
       return {
-        title: cleanCardDisplayText(card.title) || t('mainConv.decision.proceedTitle'),
-        sourceLabel: card.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
+        title: cleanCardDisplayText(display.title) || t('mainConv.decision.proceedTitle'),
+        sourceLabel: display.ownerSteps.join(' · ') || t('mainConv.dock.status.waiting'),
         sourceThreadId: null as string | null,
-        preview: card.tasks.map(planTaskSummary).join('\n\n'),
-        options: [
+        preview: planDetail?.tasks.map(planTaskSummary).join('\n\n') ?? null,
+        options: planDetail ? [
           {
             keyNum: 1,
             label: t('mainConv.dock.approve'),
             primary: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(card.planId)),
+            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardApprovePlan(planDetail.planId)),
           },
           {
             keyNum: 2,
             label: t('mainConv.decision.rejectEsc', t('common.cancel')),
             isEsc: true,
             disabled: busy,
-            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardRejectPlan(card.planId)),
+            onSelect: () => void runDetailApprovalAction(busyKey, () => api.stewardRejectPlan(planDetail.planId)),
           },
-        ],
+        ] : [],
         coreProposal: null,
         escalationCard: null,
       };
@@ -682,7 +689,7 @@ export function MainConversationDock({
       };
     }
     return null;
-  }, [activeDecisionCard, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction]);
+  }, [activeDecisionCard, planDetail, approvalBusySet, api, thread.id, handleOpenCardThread, runDetailApprovalAction]);
 
   const showDetailCard = Boolean(activeSupPanel === 'approvals' && inlineDecisionMeta);
   const decisionOptsRef = useRef<InlineDecisionOption[]>([]);
@@ -879,6 +886,10 @@ export function MainConversationDock({
               ) : (
                 <div className="wb-sup-detail-body">
                   <div className="wb-decision-title">{inlineDecisionMeta.title}</div>
+                  {selectedPlan && !planDetail && (planReadError ? <>
+                    <p role="alert">{planReadError}</p>
+                    <button type="button" className="wb-sup-pill-btn" onClick={retryPlan}>{t('common.retry')}</button>
+                  </> : <span role="status">{t('common.loading')}</span>)}
                   {inlineDecisionMeta.preview && (
                     <div className="wb-decision-preview">{inlineDecisionMeta.preview}</div>
                   )}

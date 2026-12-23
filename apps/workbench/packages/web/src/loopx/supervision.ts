@@ -477,7 +477,7 @@ export function useLoopMatterState(params: {
     const ctrl = new AbortController();
     const scope = { goalId, parentThreadId: thread.id };
     Promise.all([
-      api.stewardSurface({ ...scope, signal: ctrl.signal }).catch(() => null),
+      api.stewardSurface({ ...scope, planDetails: 'summary', signal: ctrl.signal }).catch(() => null),
       api.stewardTasks({ ...scope, limit: 50 }, ctrl.signal).catch(() => null),
     ]).then(([nextSurface, nextTasks]) => {
       if (ctrl.signal.aborted || scopeRef.current !== scopeKey) return;

@@ -1024,6 +1024,95 @@ export function EscalationApprovalCard({
   );
 }
 
+type PlanCard = Extract<StewardInlineCard, { kind: 'plan_approval' }>;
+// Both the personal board and the Goal dock decide only from the selected full plan.
+export function useStewardPlanDetails(api: Api, card: PlanCard | null, active: boolean,
+  owner?: { goalId: string; parentThreadId: string }) {
+  const [attempt, setAttempt] = useState(0);
+  const [response, setResponse] = useState<{ key: string; api: Api; card?: PlanCard; error?: string }>();
+  const { goalId, parentThreadId } = card?.detailScope ?? {};
+  const id = card?.id, planId = card?.planId, version = card?.detailsDeferred, expectedCount = card?.taskCount;
+  const wrongScope = !!(version && owner && (owner.goalId !== goalId || owner.parentThreadId !== parentThreadId));
+  // Keying the value (not only aborting the request) prevents reusing a detail for a
+  // different selection, version or owner in the render before effect cleanup runs.
+  const key = JSON.stringify([id, planId, version, expectedCount, goalId, parentThreadId, attempt]);
+  useEffect(() => {
+    if (!active || !version || !planId || wrongScope) return;
+    const ctrl = new AbortController();
+    setResponse(undefined);
+    api.stewardApprovalPlan(planId, { goalId, parentThreadId }, ctrl.signal).then(
+      result => {
+        if (ctrl.signal.aborted) return;
+        if (result.kind !== 'plan_approval' || result.id !== id || result.planId !== planId ||
+            result.detailsDeferred || !result.tasks?.length || result.detailVersion !== version ||
+            (result.detailScope?.goalId ?? null) !== (goalId ?? null) || (result.detailScope?.parentThreadId ?? null) !== (parentThreadId ?? null) ||
+            (expectedCount !== undefined && result.tasks.length !== expectedCount)) {
+          setResponse({ key, api, error: t('loopx.returns.stale') }); return;
+        }
+        setResponse({ key, api, card: result });
+      },
+      e => { if (!ctrl.signal.aborted) setResponse({ key, api, error:
+        e instanceof ApiError && e.status === 404 && e.message === 'pending_plan_not_found'
+          ? t('loopx.returns.stale') : e instanceof Error ? e.message : String(e) }); },
+    );
+    return () => ctrl.abort();
+  }, [active, api, id, planId, version, expectedCount, goalId, parentThreadId, wrongScope, key]);
+  const current = active && !wrongScope && response?.key === key && response.api === api ? response : null;
+  return { ready: !version ? card : current?.card,
+    error: wrongScope ? t('loopx.returns.stale') : current?.error, retry: () => setAttempt(n => n + 1) };
+}
+
+function PlanApproval({ card, api, paged, disabled, err, runAction }: {
+  card: PlanCard; api: Api; paged: boolean; disabled: boolean; err?: string;
+  runAction: (id: string, fn: () => Promise<unknown>) => Promise<void>;
+}) {
+  const [open, setOpen] = useState(false);
+  const active = Boolean(card.detailsDeferred && (paged || open));
+  const { ready, error: readError, retry } = useStewardPlanDetails(api, card, active);
+  const display = ready ?? card;
+  return (
+    <section className="steward-card is-plan" data-card-kind="plan_approval">
+      <div className="steward-card-head">
+        <span className="steward-card-badge is-warn">{t('loopx.stewardCard.planGate')}</span>
+        {display.ownerSteps.map((s) => (
+          <span key={s} className="steward-card-chip">{ownerStepLabel(s)}</span>
+        ))}
+      </div>
+      <div className="steward-card-title">{display.title}</div>
+      {ready ? <ul className="steward-card-list">
+        {ready.tasks.map((task) => (
+          <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
+        ))}
+      </ul> : <div className="steward-card-actions">
+        {readError ? <p className="steward-card-err" role="alert">{readError}</p> : null}
+        {active && !readError ? <span role="status">{t('common.loading')}</span> :
+          <button type="button" className="steward-card-btn" onClick={() => { setOpen(true); retry(); }}>
+            {t(readError ? 'common.retry' : 'loopx.goalsPage.openDetail')}
+          </button>}
+      </div>}
+      {err && <p className="steward-card-err" role="alert">{err}</p>}
+      {ready && <div className="steward-card-actions">
+        <button
+          type="button"
+          className="steward-card-btn is-primary"
+          disabled={disabled}
+          onClick={() => void runAction(card.id, () => api.stewardApprovePlan(ready.planId))}
+        >
+          {t('loopx.stewardCard.approve')}
+        </button>
+        <button
+          type="button"
+          className="steward-card-btn"
+          disabled={disabled}
+          onClick={() => void runAction(card.id, () => api.stewardRejectPlan(ready.planId))}
+        >
+          {t('loopx.stewardCard.reject')}
+        </button>
+      </div>}
+    </section>
+  );
+}
+
 export function StewardInlineCards({
   cards,
   api,
@@ -1159,41 +1248,8 @@ export function StewardInlineCards({
         const disabled = busyId === card.id;
         const err = cardError[card.id];
         if (card.kind === 'plan_approval') {
-          return (
-            <section key={card.id} className="steward-card is-plan" data-card-kind="plan_approval">
-              <div className="steward-card-head">
-                <span className="steward-card-badge is-warn">{t('loopx.stewardCard.planGate')}</span>
-                {card.ownerSteps.map((s) => (
-                  <span key={s} className="steward-card-chip">{ownerStepLabel(s)}</span>
-                ))}
-              </div>
-              <div className="steward-card-title">{card.title}</div>
-              <ul className="steward-card-list">
-                {card.tasks.map((task) => (
-                  <li key={task.taskId} style={{ whiteSpace: 'pre-wrap' }}>{planTaskSummary(task)}</li>
-                ))}
-              </ul>
-              {err && <p className="steward-card-err" role="alert">{err}</p>}
-              <div className="steward-card-actions">
-                <button
-                  type="button"
-                  className="steward-card-btn is-primary"
-                  disabled={disabled}
-                  onClick={() => void runAction(card.id, () => api.stewardApprovePlan(card.planId))}
-                >
-                  {t('loopx.stewardCard.approve')}
-                </button>
-                <button
-                  type="button"
-                  className="steward-card-btn"
-                  disabled={disabled}
-                  onClick={() => void runAction(card.id, () => api.stewardRejectPlan(card.planId))}
-                >
-                  {t('loopx.stewardCard.reject')}
-                </button>
-              </div>
-            </section>
-          );
+          return <PlanApproval key={JSON.stringify([card.id, card.detailsDeferred, card.detailScope?.goalId, card.detailScope?.parentThreadId])} card={card} api={api} paged={paged}
+            disabled={disabled} err={err} runAction={runAction} />;
         }
 
         if (card.kind === 'thread_approval') {

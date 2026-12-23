@@ -1586,3 +1586,118 @@ test('StewardInlineCards passes expectedAlertId on Stop/Dismiss and reloads with
     await act(async () => renderer?.unmount());
   }
 });
+
+test('paged approval loads only the visible plan; a failed read cannot approve a summary', async () => {
+  const cards = ['p1', 'p2'].map(id => ({
+    kind: 'plan_approval' as const, id: 'plan:' + id, planId: id, title: id, ownerSteps: [],
+    tasks: [], createdAt: '2026-01-01', detailsDeferred: id, taskCount: 1, detailScope: { goalId: 'g', parentThreadId: 'parent' },
+  }));
+  const reads: string[] = [], decisions: string[] = [];
+  let fail = true;
+  const api = {
+    stewardApprovalPlan: async (id: string, scope: unknown) => {
+      reads.push(id); assert.deepEqual(scope, { goalId: 'g', parentThreadId: 'parent' });
+      if (id === 'p2' && fail) throw new Error('temporarily unavailable');
+      return { ...cards.find(c => c.planId === id), detailsDeferred: undefined, detailVersion: id,
+        tasks: [{ taskId: id, title: id, objective: 'detail-' + id, doneWhen: ['verified'], agent: 'codex', cwd: '', ownerStep: null }] };
+    },
+    stewardRejectPlan: async (id: string) => { decisions.push(id); },
+  } as unknown as Api;
+  let view: ReactTestRenderer;
+  const element = (paged: boolean) => createElement(StewardInlineCards, { api, cards, paged, onChanged: () => {} });
+  try {
+    await act(async () => { view = create(element(false)); await tick(); });
+    assert.deepEqual(reads, [], 'a list of collapsed plans must not fan out');
+    await act(async () => { view!.update(element(true)); await tick(); });
+    assert.deepEqual(reads, ['p1']);
+    assert.match(textOf(view!.toJSON()), /detail-p1/);
+    await act(async () => { view!.root.findByProps({ 'data-pager-action': 'next' }).props.onClick(); await tick(); });
+    assert.deepEqual(reads, ['p1', 'p2']);
+    assert.match(textOf(view!.toJSON()), /temporarily unavailable/);
+    assert.ok(!view!.root.findAllByType('button').some(b => textOf(b) === t('loopx.stewardCard.reject')));
+    fail = false;
+    await act(async () => { view!.root.findAllByType('button').find(b => textOf(b) === t('common.retry'))!.props.onClick(); await tick(); });
+    assert.match(textOf(view!.toJSON()), /detail-p2/);
+    await act(async () => { view!.root.findAllByType('button').find(b => textOf(b) === t('loopx.stewardCard.reject'))!.props.onClick(); await tick(); });
+    assert.deepEqual(decisions, ['p2']);
+  } finally { await act(async () => view?.unmount()); }
+});
+
+test('approval detail from an earlier scope or wrong plan cannot replace the selected decision', async () => {
+  const mk = (parentThreadId: string) => ({
+    kind: 'plan_approval' as const, id: 'plan:p', planId: 'p', title: 'index title', ownerSteps: [],
+    tasks: [], createdAt: '2026-01-01', detailsDeferred: 'same-version', detailScope: { parentThreadId },
+  });
+  let old!: (c: unknown) => void;
+  let current!: (c: unknown) => void;
+  const api = { stewardApprovalPlan: (_id: string, { parentThreadId }: { parentThreadId: string }) =>
+    new Promise(resolve => { if (parentThreadId === 'before') old = resolve; else current = resolve; }) } as unknown as Api;
+  let view: ReactTestRenderer;
+  const render = (parent: string) => createElement(StewardInlineCards, { api, cards: [mk(parent)], paged: true, onChanged: () => {} });
+  const decision = () => view!.root.findAllByType('button').some(b => textOf(b) === t('loopx.stewardCard.approve'));
+  const full = { ...mk('before'), title: 'old detail', detailsDeferred: undefined,
+    tasks: [{ taskId: 's', title: 's', objective: 'old evidence', doneWhen: [], cwd: '', agent: 'codex', ownerStep: null }] };
+  try {
+    await act(async () => { view = create(render('before')); });
+    await act(async () => { view!.update(render('after')); });
+    await act(async () => { old(full); await tick(); });
+    assert.equal(decision(), false);
+    assert.doesNotMatch(textOf(view!.toJSON()), /old evidence/);
+    await act(async () => { current({ ...full, planId: 'different' }); await tick(); });
+    assert.equal(decision(), false);
+    assert.equal(view!.root.findAllByProps({ role: 'alert' }).length, 1);
+  } finally { await act(async () => view?.unmount()); }
+});
+
+test('Goal dock requests scoped summaries and loads only its selected, current approval before enabling decisions', async () => {
+  const { useLoopMatterState } = await import('../src/loopx/supervision.js');
+  const mk = (id: string, parentThreadId: string) => ({ kind: 'plan_approval' as const, id: 'plan:' + id,
+    planId: id, title: 'summary ' + id, ownerSteps: [], tasks: [], createdAt: '2026-01-01',
+    detailsDeferred: 'v1', taskCount: 1, detailScope: { goalId: 'g', parentThreadId } });
+  const full = (id: string, parent: string) => ({ ...mk(id, parent), title: 'loaded ' + parent, detailVersion: 'v1',
+    detailsDeferred: undefined, tasks: [{ taskId: id, title: id, objective: 'evidence ' + parent, doneWhen: [], cwd: '', agent: 'codex', ownerStep: null }] });
+  const surfaces: Array<{ parentThreadId: string; planDetails?: string }> = [], historyLimits: number[] = [], decisions: string[] = [];
+  const reads: Array<{ id: string; parent: string; signal: AbortSignal; finish: (x: unknown) => void; fail: () => void }> = [];
+  const api = { stewardSurface: async (s: { parentThreadId: string; planDetails?: string }) => {
+    surfaces.push(s); return { inlineCards: [mk('p', s.parentThreadId), mk('q', s.parentThreadId), mk('wrong', 'unrelated')] };
+  }, stewardTasks: async (s: { limit: number }) => { historyLimits.push(s.limit); return { tasks: [] }; },
+    stewardApprovalPlan: (id: string, scope: { goalId: string; parentThreadId: string }, signal: AbortSignal) => new Promise((finish, reject) => {
+      assert.equal(scope.goalId, 'g'); reads.push({ id, parent: scope.parentThreadId, signal, finish, fail: () => reject(new ApiError('pending_plan_not_found', {}, 404)) }); }),
+    stewardRejectPlan: async (id: string) => { decisions.push(id); },
+  } as unknown as Api;
+  function Goal({ parent }: { parent: string }) {
+    const thread = { id: parent, title: 'Main', agent: 'codex', cwd: '', status: 'idle', queued: [] } as unknown as import('../src/api').Thread;
+    const state = useLoopMatterState({ api, thread, goalId: 'g', threads: [thread], refreshTick: 0, onChanged: () => {} });
+    return createElement(MainConversationDock, { api, goalId: 'g', thread, token: undefined, agents: [], sharedState: state, onChanged: () => {}, onOpenThread: () => {} });
+  }
+  let view!: ReactTestRenderer;
+  const select = (id: string) => act(async () => { view.root.findByProps({ 'data-card-id': 'plan:' + id }).props.onClick(); });
+  const back = () => act(async () => { view.root.findByProps({ 'data-testid': 'wb-sup-back' }).props.onClick(); });
+  const actions = () => view.root.findAll(node => /^wb-decision-opt-/.test(node.props['data-testid'] ?? ''));
+  try {
+    await act(async () => { view = create(createElement(Goal, { parent: 'a' })); await tick(); });
+    assert.equal(surfaces[0]!.planDetails, 'summary'); assert.deepEqual(historyLimits, [50]); assert.equal(reads.length, 0);
+    await select('p'); assert.equal(actions().length, 0); await back(); await select('q');
+    assert.ok(reads[0]!.signal.aborted); assert.deepEqual(reads.map(r => [r.id, r.parent]), [['p','a'],['q','a']]);
+    await act(async () => { reads[0]!.finish(full('p', 'stale-a')); await tick(); }); assert.equal(actions().length, 0);
+    await act(async () => { view.update(createElement(Goal, { parent: 'b' })); await tick(); });
+    assert.ok(reads[1]!.signal.aborted); await select('q');
+    await act(async () => { reads[1]!.finish(full('q', 'stale-b')); reads[2]!.fail(); await tick(); });
+    assert.equal(actions().length, 0); assert.ok(textOf(view.toJSON()).includes(t('loopx.returns.stale'))); assert.doesNotMatch(textOf(view.toJSON()), /stale-[ab]/);
+    await act(async () => { view.root.findAllByType('button').find(b => textOf(b) === t('common.retry'))!.props.onClick(); });
+    assert.deepEqual(reads.slice(2).map(r => [r.id, r.parent]), [['q','b'],['q','b']]);
+    // A 200 for the right plan ID still needs the current owner, version, and complete member count.
+    const retry = () => act(async () => { view.root.findAllByType('button').find(b => textOf(b) === t('common.retry'))!.props.onClick(); });
+    await act(async () => { reads[3]!.finish(full('q', 'other-owner')); await tick(); }); assert.equal(actions().length, 0);
+    await retry(); await act(async () => { reads[4]!.finish({ ...full('q', 'b'), detailVersion: 'different' }); await tick(); });
+    assert.equal(actions().length, 0); await retry();
+    const wrongMembers = full('q', 'b'); wrongMembers.tasks.push({ ...wrongMembers.tasks[0]!, taskId: 'extra' });
+    await act(async () => { reads[5]!.finish(wrongMembers); await tick(); }); assert.equal(actions().length, 0);
+    await retry(); await act(async () => { reads[6]!.finish(full('q', 'b')); await tick(); });
+    assert.equal(actions().length, 2); assert.match(textOf(view.toJSON()), /evidence b/);
+    await act(async () => { actions()[1]!.props.onClick(); await tick(); }); assert.deepEqual(decisions, ['q']);
+    // A compact row for a different owner must not produce either a fetch or controls.
+    if (view.root.findAllByProps({ 'data-testid': 'wb-sup-back' }).length) await back();
+    await select('wrong'); assert.equal(actions().length, 0); assert.equal(reads.length, 7);
+  } finally { await act(async () => view?.unmount()); }
+});
