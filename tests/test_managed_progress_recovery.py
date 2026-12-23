@@ -189,6 +189,8 @@ def test_expired_validated_writeback_resumes_once_in_original_turn(steward, tmp_
     assert result["resume_turn_key"] == failure["resume_turn_key"]
     replay = provider == "sqlite"
     assert result.get("replayed", False) is replay
+    # Republishing an already paid result must not cause an early admission check.
+    assert (f"session.{sid}" in runtime._steward_monitor_next_check) is replay
     assert result["effects"]["host_invoked"] is False
     assert result["effects"]["state_written"] is not replay
     assert result["effects"]["quota_spent"] is not replay
@@ -866,7 +868,10 @@ def test_stale_writeback_resumes_only_the_original(steward, tmp_path, monkeypatc
             assert not service.admit(req, progress_settlement=changed)["resume_progress"], (field, key)
         for change in ({"pending_writeback": False}, {"writeback_attempt": {}}, {"later": []}):
             assert not service.admit(req, progress_settlement={**facts, **change})["resume_progress"]
-        assert progress.settle_idle_progress(service, req["actor"])
+        # Recovery consumes this check. A fresh settlement should let the next
+        # idle tick recheck admission without waiting out the polling interval.
+        assert not pump_managed_session_monitors(runtime)
+        assert f"session.{sid}" not in runtime._steward_monitor_next_check
     else:
         # Another receiver can finish the same journal before the monitor sees it.
         host = StewardTurnHost(service.controller)
