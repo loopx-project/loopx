@@ -218,3 +218,78 @@ def test_void_fails_closed_when_historical_spends_share_generated_at(
         if line.strip()
     ]
     assert classifications == ["quota_slot_spent", "quota_slot_spent"]
+
+
+def _inline_spend_row(agent_id: str, slots: int, stamp: str) -> dict[str, Any]:
+    return {
+        "generated_at": stamp,
+        "goal_id": GOAL_ID,
+        "classification": "quota_slot_spent",
+        "agent_id": agent_id,
+        "quota_event": {
+            "event_type": "quota_slot_spent",
+            "source": "heartbeat",
+            "slots": slots,
+            "agent_id": agent_id,
+        },
+    }
+
+
+def test_void_fails_closed_for_pathless_inline_spends_sharing_generated_at(
+    tmp_path: Path,
+) -> None:
+    runtime_root = tmp_path / "runtime"
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    runs_dir.mkdir(parents=True)
+    stamp = "2026-08-31T09:00:00+00:00"
+    index_path = runs_dir / "index.jsonl"
+    index_path.write_text(
+        json.dumps(_inline_spend_row(AGENT_A, 2, stamp))
+        + "\n"
+        + json.dumps(_inline_spend_row(AGENT_B, 1, stamp))
+        + "\n",
+        encoding="utf-8",
+    )
+    before = index_path.read_bytes()
+
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=stamp,
+        before=_decision(AGENT_A, 3),
+    )
+    executed = commit_quota_slot_void(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=stamp,
+        before=_decision(AGENT_A, 3),
+        execute=True,
+        source="heartbeat",
+        reason_summary="void pathless inline spends",
+    )
+
+    assert preview["ok"] is False, preview
+    assert executed["ok"] is False, executed
+    assert preview.get("appended") is False
+    assert executed.get("appended") is False
+    assert index_path.read_bytes() == before
+
+
+def test_void_still_accepts_one_pathless_inline_spend(tmp_path: Path) -> None:
+    runtime_root = tmp_path / "runtime"
+    runs_dir = runtime_root / "goals" / GOAL_ID / "runs"
+    runs_dir.mkdir(parents=True)
+    stamp = "2026-08-31T09:00:00+00:00"
+    (runs_dir / "index.jsonl").write_text(
+        json.dumps(_inline_spend_row(AGENT_A, 2, stamp)) + "\n",
+        encoding="utf-8",
+    )
+
+    preview = build_quota_slot_void_preview_for_decision(
+        {"runtime_root": str(runtime_root)},
+        goal_id=GOAL_ID,
+        voided_run_generated_at=stamp,
+        before=_decision(AGENT_A, 2),
+    )
+    assert preview["ok"] is True, preview
+    assert preview["slots"] == 2

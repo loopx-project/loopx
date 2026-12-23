@@ -387,17 +387,26 @@ async function findTargetSpend(
     );
     matches.push({ run, event });
   }
-  const identities = new Set(
-    matches.map(({ run }) =>
-      String(
-        run.json_path ||
-          jsonObject(run.quota_spend_commit)?.effect_id ||
-          "",
-      )
-    ),
-  );
-  if (identities.size > 1) return "ambiguous";
+  if (matches.length > 1) {
+    const identities = matches.map(({ run }) => spendTargetIdentity(run));
+    // Duplicate index rows are the same debit only when every match carries a
+    // reliable identity and those identities agree. Pathless inline events
+    // cannot prove they are one spend, so a shared timestamp stays ambiguous.
+    if (identities.some((identity) => identity === null)) return "ambiguous";
+    if (new Set(identities).size !== 1) return "ambiguous";
+  }
   return matches[0] ?? null;
+}
+
+function spendTargetIdentity(run: JsonObject): string | null {
+  if (typeof run.json_path === "string" && run.json_path.trim()) {
+    return `path:${run.json_path.trim()}`;
+  }
+  const effectId = jsonObject(run.quota_spend_commit)?.effect_id;
+  if (typeof effectId === "string" && effectId.trim()) {
+    return `effect:${effectId.trim()}`;
+  }
+  return null;
 }
 
 function missingTargetPayload(
