@@ -598,13 +598,18 @@ def _next_advancement(
             deadline = None
             if wake_decision and not choices and proof and candidate_operation and max_turns is None:
                 decision = wake_decision
-                if receipt is None and (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
-                    # A portfolio's default suggestion may name a sibling. Check
-                    # this candidate separately before offering it to selection.
-                    candidate = recheck(final_todo)
-                    if not candidate:
-                        return
-                    decision = candidate
+                if (decision.get("selected_todo") or {}).get("todo_id") != final_todo:
+                    from .managed_route import reviewed_after_wait
+
+                    # A settled review can nominate retained work again. It
+                    # never replaces the bound Quota check or the stop proof.
+                    if receipt is None or (receipt.result_kind == "wait" and reviewed_after_wait(
+                        store, controller, actor, index, final_turn, final_todo,
+                    )):
+                        candidate = recheck(final_todo)
+                        if not candidate:
+                            return
+                        decision = candidate
                 followup = scheduled_turn_followups(
                     continuation_decision(decision), [ScheduledTurnCheck(last, stop_observation=proof)], actor=actor,
                 )
