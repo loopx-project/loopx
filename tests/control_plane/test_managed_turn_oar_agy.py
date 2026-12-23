@@ -1621,6 +1621,10 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
     assert first_result["effects"]["state_written"] is False
     assert first_result["effects"]["quota_spent"] is False
 
+    # A local launch ID exists even when the runtime refused the input.
+    assert first_done["upstream_turn_id"]
+    runtime.store.compact_completed_events(older_than_hours=0)
+
     # Cooldown still applies before the bounded pre-commit retry.
     assert continuation.advance_idle_session(service, managed_actor) is None
     monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
@@ -1658,7 +1662,9 @@ def test_managed_oar_agy_recovers_once_from_prestart_input_too_large(
     assert second_pending["loopx_request"]["todo_id"] == todo_2
     second_done = finish(runtime, second_pending)
     assert second_done["response"]["native_loopx"]["error_code"] == "input_too_large"
+    runtime.store.compact_completed_events(older_than_hours=0)
     assert continuation.advance_idle_session(service, managed_actor) is None
+    assert len(fake_client.prompts) == 3
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
