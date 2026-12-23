@@ -890,9 +890,8 @@ function projectTodoMetaGoals(
 /** Reserve one source-ordered observation per displayed planned Todo before
  * filling the remaining slots. Repetition on one work item must not hide all
  * followthrough on another; the cap is presentation, never evidence eligibility. */
-function boundedWorkEvidence(rows: JsonObject[], todoIds: string[]): JsonObject[] {
+function boundedWorkEvidence(rows: JsonObject[], displayed: ReadonlySet<string>): JsonObject[] {
   const first = new Set<JsonObject>();
-  const displayed = new Set(todoIds.slice(0, 6));
   for (const id of displayed) {
     const row = rows.find(row => observationTodo(row) === id);
     if (row) first.add(row);
@@ -1126,11 +1125,21 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
   // The complete denominator is retained even when the review details are capped.
   const observations = [...subsequent.values()];
   const ordinaryEvidence = [...ordinary.values()];
-  const visibleOrdinary = boundedWorkEvidence(ordinaryEvidence, todoIds);
-  const visible = boundedWorkEvidence(observations, todoIds);
+  const retention = periodicRetention(source);
+  const observed = retention ? new Set([...observations, ...ordinaryEvidence].map(observationTodo)) : null;
+  // A retained plan may exceed the preview. Reserve a slot for the binding
+  // whose followthrough the next review needs, without changing history order.
+  const preview = todoIds.slice(0, 6);
+  const bound = decision.todo_id;
+  if (typeof bound === "string" && observed?.has(bound) && targets.has(bound) && !preview.includes(bound)) {
+    preview[preview.length - 1] = bound;
+  }
+  const displayed = new Set(preview);
+  const visibleOrdinary = boundedWorkEvidence(ordinaryEvidence, displayed);
+  const visible = boundedWorkEvidence(observations, displayed);
   const resultUse = workResultUse(scoped);
   const todos = todoItems == null ? [] : objects(todoItems, "Todo source");
-  const plannedWork = todoIds.slice(0, 6).map(todoId => {
+  const plannedWork = preview.map(todoId => {
     const matched = todos.filter(todo => todo.todo_id === todoId && todo.role === "agent"
       && (todo.goal_id == null || todo.goal_id === previous.goal_id));
     if (matched.length > 1) throw new EffectRuntimeRequestError("planned Todo source identity is ambiguous");
@@ -1143,8 +1152,6 @@ function decisionFollowthrough(rows: JsonObject[], goalFacts: unknown, fromFullI
       ...(ordinaryEvidence.length ? {ordinary_evidence_refs: visibleOrdinary
         .filter(row => row.todo_id === todoId).map(row => row.evidence_ref)} : {})};
   });
-  const retention = periodicRetention(source);
-  const observed = retention ? new Set([...observations, ...ordinaryEvidence].map(observationTodo)) : null;
   return {
     previous_decision: decision,
     ...(retention && observed ? {periodic_retention: {...retention,

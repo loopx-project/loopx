@@ -947,7 +947,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const prior = object(follow.periodic_retention);
   const priorIds = triggerKinds(obligation).includes("periodic_review_due") ? strings(prior.todo_ids) : [];
   const retentionRule = "Before retaining the same work again, compare closeout, a bounded next step and other runnable work. " +
-    "Use stride_decision.previous_review to cite subsequent work on the retained Todo when available. " +
+    "In stride_decision.previous_review cite subsequent work on the same bound Todo when available. Sibling evidence alone is insufficient. " +
     "Keep missing results unknown. Continuing with evidence is allowed.";
   if (request.operation === "requirements") {
     const strideControl = strideControlContract(object(obligation.replan_context), obligation.obligation_id);
@@ -1039,7 +1039,7 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     throw new EffectRuntimeRequestError("periodic_review=false requires evidenced continuation of the retained runnable Todo without a stride_decision");
   }
   // Missing provenance is a recoverable review decision, not malformed input.
-  const previous = object(object(context.decision_followthrough).previous_decision);
+  const previous = object(follow.previous_decision);
   const replay = object(request.stride_review_evidence);
   const unsupportedRepeat = continueWork && previous.todo_id === retained &&
     ["continue", "no_change"].includes(String(object(previous.path_delta).outcome)) &&
@@ -1053,13 +1053,19 @@ export function projectReplanSemantics(value: unknown): JsonObject {
     strideDecision.reference_obligation_id !== obligation.obligation_id;
   const reviewContextChanged = !!strideDecision
     && (requiredStrideReview || selectedComparison || hasMetaGoal) && strideDecision.reference_context_id !== context.context_id;
-  const observed = strings(prior.observed_todo_ids).filter(id => repeatedIds.includes(id));
+  // A review of the same binding must account for its own followthrough.
+  // Adding plan entries cannot transfer that duty to another retained Todo.
+  // Explicit route changes and reviews without a work binding keep plan scope.
+  const continuingTodo = !continueWork && typeof retained === "string" && retained === previous.todo_id &&
+    ["continue", "no_change"].includes(pathOutcome) && priorIds.includes(retained) ? retained : null;
+  const observed = strings(prior.observed_todo_ids)
+    .filter(id => continuingTodo ? id === continuingTodo : repeatedIds.includes(id));
   const repeatWithoutReview = (continueWork && repeatedIds.length > 0) ||
     (observed.length > 0 && !citesRetainedWork(observed, follow, strideDecision, request.stride_review_evidence));
   const reviewMismatch = strideDecision
     ? reviewContextChanged
       ? "Stride decision references a different review context. Read the returned context_recovery before retrying the original writeback."
-      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta)
+      : strideReviewMismatch(strideDecision, context, request.stride_review_evidence, vision.todo_delta, continuingTodo)
     : null;
   let outcomes = strings(observation.delta_kinds);
   if (outcomes.some(value => (CAPABILITY_OUTCOMES as readonly string[]).includes(value))) {

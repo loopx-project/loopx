@@ -382,6 +382,63 @@ def test_periodic_replan_and_selected_work_share_one_effect(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_periodic_review_of_same_todo_cannot_borrow_sibling_delivery(tmp_path, monkeypatch, provider):
+    project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider)
+
+    def cli(*args):
+        return _run_cli(registry, runtime, *args, cwd=project)
+
+    rc, added = cli("todo", "add", "--goal-id", GOAL_ID, "--role", "agent", "--claimed-by", AGENT_ID,
+        "--text", "Check the separate product", "--task-class", "advancement_task",
+        "--action-kind", "validate", "--target-key", "product")
+    assert rc == 0, added
+    sibling = added["todo_id"]
+    path = tmp_path / "review.json"
+    vision = {"schema_version": "goal_vision_replan_contract_v0", "state": "active",
+        "vision_patch": {"acceptance_summary": "Check the sum and product."},
+        "todo_delta": ["retain:" + TODO_ID, "retain:" + sibling],
+        "path_delta": {"outcome": "continue", "prior_assumption": "Check both operations.",
+            "observed_reality": "The sum still needs verification.", "retained": ["Check the sum."],
+            "evidence_refs": ["artifact:inputs"]}}
+
+    for i, todo in enumerate((TODO_ID, TODO_ID, sibling, TODO_ID)):
+        binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", todo,
+                   "--turn-instance-id", f"operation-{i}")
+        rc, selected = cli("quota", "should-run", "--codex-app", *binding)
+        assert rc == 0 and selected["normal_delivery_allowed"], selected
+        settle = ("refresh-state", *binding, "--classification", "fixture_operation",
+            "--delivery-batch-scale", "implementation", "--delivery-outcome", "outcome_progress",
+            "--no-global-sync", "--suppress-external-sinks", "--settle-turn", "--settlement-receipt")
+        if i in (1, 2):
+            assert not selected.get("replan_action_packet")
+            rc, result = cli(*settle, "--delivery-boundary", "in_flight_continuation")
+        else:
+            packet = selected["replan_action_packet"]
+            vision["stride_decision"] = stride = packet["stride_control"]["minimal_example"]
+            commit = (*settle, "--delivery-boundary", "semantic_closeout", "--agent-vision-json", str(path))
+            if i == 3:
+                follow = selected["autonomous_replan_obligation"]["replan_context"]["decision_followthrough"]
+                refs = {row["todo_id"]: row["evidence_ref"] for row in follow["ordinary_work"]["evidence"]}
+                assert set(refs) == {TODO_ID, sibling}
+                review = stride["previous_review"]
+                review["evidence_refs"] = [refs[sibling]]
+                path.write_text(json.dumps(vision))
+                rc, refused = cli(*commit)
+                assert rc == 1 and "retaining" in str(refused), refused
+                assert _classification_count(runtime, "quota_slot_spent") == 4
+                assert _classification_count(runtime, "fixture_operation") == 3
+                review["evidence_refs"] = [refs[TODO_ID]]
+            path.write_text(json.dumps(vision))
+            rc, result = cli(*commit)
+        assert rc == 0, result
+        assert _classification_count(runtime, "quota_slot_spent") == i + 2
+        if i == 0:
+            rc, configured = cli("configure-goal", "--goal-id", GOAL_ID,
+                "--execution-replan-after-turns", "2", "--execute")
+            assert rc == 0, configured
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_periodic_replan_work_requires_live_claim_on_original_binding(tmp_path, monkeypatch, provider):
     project, runtime, registry = _periodic_replan_fixture(tmp_path, monkeypatch, provider, hard=True)
     binding = ("--goal-id", GOAL_ID, "--agent-id", AGENT_ID, "--todo-id", TODO_ID)

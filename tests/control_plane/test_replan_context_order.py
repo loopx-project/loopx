@@ -467,7 +467,57 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     assert qualify()["accepted"]
 
 
-def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough():
+@pytest.mark.parametrize("typed", [False, True])
+def test_bound_review_survives_plan_and_citation_limits(typed):
+    from loopx.control_plane.work_items.progress_observation import (
+        build_replan_action_packet, semantic_delta_from_writeback,
+    )
+
+    _, prior, work = _rows()
+    prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
+    vision = prior["agent_vision"]
+    vision["path_delta"]["outcome"] = "no_change"
+    vision["vision_patch"] = {"acceptance_summary": "Check the remaining inputs."}
+    siblings = [f"todo-b{i}" for i in range(7)]
+    vision["todo_delta"] = [f"retain:{todo}" for todo in [*siblings, "todo-a"]]
+    history = [_settled_pair(todo_id=todo, turn_instance_id=f"probe-{todo}")[0] for todo in siblings]
+    history.extend([work, prior])
+    if not typed:
+        for row in history[:-1]:
+            row.pop("progress_observation")
+    obligation = {"obligation_id": "replan-4444444444444444", "agent_id": "agent-a",
+                  "triggers": [{"kind": "periodic_review_due"}]}
+    obligation["replan_context"] = context = build_replan_context(
+        obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
+    )
+    packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+    follow = context["decision_followthrough"]
+    evidence = follow["observations"] if typed else follow["ordinary_work"]["evidence"]
+    refs = {row["todo_id"]: row["evidence_ref"] for row in evidence}
+    assert len(refs) == 6 and follow["omitted_planned_work_count"] == 2
+    assert "todo-a" in refs and any(row["todo_id"] == "todo-a" for row in follow["planned_work"])
+    stride = packet["stride_control"]["minimal_example"]
+    review = stride["previous_review"]
+    assert len(review["evidence_refs"]) == 3 and refs["todo-a"] in review["evidence_refs"]
+    proposal = {**vision, "state": "active", "stride_decision": stride,
+                "todo_delta": ["retain:todo-a", "retain:todo-b0", "Inspect another input."]}
+
+    def qualify(todo):
+        return semantic_delta_from_writeback(
+            obligation=obligation, history_runs=history, agent_vision=proposal,
+            progress_observation=None, bound_work_todo_id=todo, runnable_bound_todo_id=todo,
+            open_runnable_advancement_count=8,
+        )
+
+    review["evidence_refs"] = [refs["todo-b0"]]
+    assert qualify("todo-a")["reason_code"] == "periodic_retention_requires_review"
+    assert qualify("todo-b0")["accepted"]
+    review["evidence_refs"].append(refs["todo-a"])
+    assert qualify("todo-a")["accepted"]
+
+
+@pytest.mark.parametrize("sibling_only", [False, True])
+def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough(sibling_only):
     from loopx.control_plane.work_items.progress_observation import (
         build_replan_action_packet, semantic_delta_from_writeback,
     )
@@ -481,24 +531,34 @@ def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough():
     obligation = {"obligation_id": "replan-2222222222222222", "agent_id": "agent-a",
                   "triggers": [{"kind": "periodic_review_due"}]}
     history = [prior]
+    if sibling_only:
+        prior_vision["todo_delta"].append("retain:todo-b")
+        history.insert(0, _settled_pair(todo_id="todo-b", turn_instance_id="probe-b")[0])
     obligation["replan_context"] = build_replan_context(
         obligation, goal_id="evidence-goal", agent_id="agent-a", newest_first_runs=history,
     )
     packet = build_replan_action_packet(obligation, normal_delivery_allowed=True)
+    review = packet["stride_control"]["minimal_example"]["previous_review"]
+    assert review["evidence_refs"] == []
     proposal = {**prior_vision, "state": "active",
         "vision_patch": {**prior_vision["vision_patch"], "last_patch_summary": "No work followed."},
         "path_delta": {**prior_vision["path_delta"], "evidence_refs": ["evidence:route-basis"]},
         "periodic_review": {**{k: v for k, v in packet["writeback_contract"]["periodic_review"].items()
                                if k != "options"}, "review": True},
         "stride_decision": packet["stride_control"]["minimal_example"]}
-    result = semantic_delta_from_writeback(
+    args = dict(
         obligation=obligation, history_runs=history, agent_vision=proposal,
         bound_work_todo_id="todo-a", runnable_bound_todo_id="todo-a", open_runnable_advancement_count=1,
         progress_observation={"schema_version": "typed_progress_observation_v0", "work_item_id": "todo-a",
             "surface_id": "surface-without-followthrough", "result_class": "advanced",
             "evidence_ids": ["evidence:route-basis"]},
     )
-    assert result["accepted"]
+    assert semantic_delta_from_writeback(**args)["accepted"]
+    if sibling_only:
+        follow = obligation["replan_context"]["decision_followthrough"]
+        review.update(information_gain="new_evidence", evidence_refs=[follow["observations"][0]["evidence_ref"]])
+        refused = semantic_delta_from_writeback(**args)
+        assert not refused["accepted"] and refused["reason_code"] == "stride_review_basis_mismatch"
 
 
 @pytest.mark.parametrize("extra", [[], ["Check the remaining inputs."]])

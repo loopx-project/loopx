@@ -382,7 +382,7 @@ type ReviewFollowthrough = {
   todoIdsByRef: Map<string, Set<string>>;
 };
 
-function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
+function reviewFollowthrough(context: JsonObject, continuingTodo?: unknown): ReviewFollowthrough {
   const follow = jsonObject(context.decision_followthrough);
   const previous = jsonObject(follow?.previous_decision);
   const ordinary = jsonObject(follow?.ordinary_work);
@@ -406,6 +406,14 @@ function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
   }
   const observedTodoIds = new Set<string>(Array.isArray(retention?.observed_todo_ids)
     ? retention.observed_todo_ids.filter((todo): todo is string => typeof todo === "string" && todo.trim().length > 0) : []);
+  // A retained binding without observations may report unknown. A sibling's
+  // work must neither force a claim nor serve as its only support.
+  if (typeof continuingTodo === "string" && continuingTodo === previous?.todo_id &&
+      Array.isArray(retention?.todo_ids) && retention.todo_ids.includes(continuingTodo) &&
+      !observedTodoIds.has(continuingTodo)) {
+    retainedTodoIds.clear();
+    retainedTodoIds.add(continuingTodo);
+  }
   const todoIdsByRef = new Map<string, Set<string>>();
   for (const row of rows) {
     if (typeof row.evidence_ref !== "string" || typeof row.todo_id !== "string") continue;
@@ -417,7 +425,8 @@ function reviewFollowthrough(context: JsonObject): ReviewFollowthrough {
 }
 
 /** Context binding checks shape and declared provenance, never truth of Agent claims. */
-export function strideReviewMismatch(decision: JsonObject, context: JsonObject, sourceReview?: unknown, todoDelta?: unknown): string | null {
+export function strideReviewMismatch(decision: JsonObject, context: JsonObject, sourceReview?: unknown, todoDelta?: unknown,
+  continuingTodo?: unknown): string | null {
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = follow?.previous_decision as JsonObject | undefined;
   const review = decision.previous_review as JsonObject | undefined;
@@ -425,7 +434,7 @@ export function strideReviewMismatch(decision: JsonObject, context: JsonObject, 
   if (!previous && review) return "A previous decision review cannot claim an undelivered decision.";
   if (previous && review) {
     const rows = (value: unknown): JsonObject[] => Array.isArray(value) ? value as JsonObject[] : [];
-    const followthrough = reviewFollowthrough(context);
+    const followthrough = reviewFollowthrough(context, continuingTodo);
     const {retainedTodoIds, observedTodoIds, todoIdsByRef: followthroughTodoIds} = followthrough;
     const relevantFollowthrough = (row: JsonObject): boolean => retainedTodoIds.size === 0 ||
       typeof row.todo_id === "string" && retainedTodoIds.has(row.todo_id);
@@ -541,9 +550,13 @@ export function strideControlContract(context: JsonObject, obligationId: unknown
   if (context.stride_strategy !== undefined) normalizeStrideStrategy(context.stride_strategy);
   const follow = context.decision_followthrough as JsonObject | undefined;
   const previous = (follow?.previous_decision as JsonObject | undefined)?.evidence_ref ?? null;
-  const followthrough = reviewFollowthrough(context);
+  const boundTodo = jsonObject(follow?.previous_decision)?.todo_id;
+  const followthrough = reviewFollowthrough(context, boundTodo);
+  const prioritizeBound = typeof boundTodo === "string" && followthrough.observedTodoIds.has(boundTodo);
   const reviewEvidenceRefs = followthrough.rows
     .filter(row => followthrough.retainedTodoIds.size === 0 || followthrough.retainedTodoIds.has(String(row.todo_id)))
+    // Put the original binding ahead of sibling results before applying the citation cap.
+    .sort((a, b) => prioritizeBound ? Number(b.todo_id === boundTodo) - Number(a.todo_id === boundTodo) : 0)
     .map(row => typeof row.evidence_ref === "string" ? row.evidence_ref : null)
     .filter((ref): ref is string => ref !== null)
     .slice(0, STRIDE_REVIEW_REFERENCE_LIMIT);
