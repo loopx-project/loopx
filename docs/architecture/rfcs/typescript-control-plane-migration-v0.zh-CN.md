@@ -4,7 +4,7 @@
 - 替代 / 关闭：无
 - Proposed by：LoopX maintainers
 - Date：2026-08-15
-- Last revised：2026-12-19
+- Last revised：2026-12-20
 - Scope：LoopX 控制面核心从 Python 到 TypeScript 的增量、replacement-first
   迁移；不长期维护两份语义实现
 - Tracking issue：[#3225](https://github.com/loopx-project/loopx/issues/3225)
@@ -13,6 +13,19 @@
   两者不一致视为缺陷。
 
 ---
+
+### Todo Markdown 确认省略重复记录（2026-12-20）
+
+Markdown 完成持久化回读后，既有 canonical snapshot 请求显式启用
+`omit_confirmed_todos`。TypeScript 快照 owner 仍校验完整 provider 来源，复用
+`confirmProjectionReadback`；仅版本匹配的 `delivered`／`current` 结果省略传输的
+Todo 行。来源身份、revision、cursor 和完整 read-model 数量保留。所有 `pending`
+结果仍携带完整重试来源，包括固定版本和达到重试上限的结束结果。Python 只验证
+显式证明，不增加确认策略。普通读取、Markdown 内容、事务归属和重试上限不变；
+不增加 RPC、缓存、依赖或持久化格式。内部请求扩展要求 Python／TS 版本匹配，
+旧 owner 拒绝时不会回退。真实 File／SQLite RPC、CLI 重放、并发版本推进和损坏
+来源用例覆盖该切片。provider 读取和完整来源校验仍执行两次；传输减少不能证明
+完整任务成本、延迟、安装平台或真实模型验收已经达标。
 
 
 ### Primary-action 指令选择收敛至 TypeScript（2026-10-27）

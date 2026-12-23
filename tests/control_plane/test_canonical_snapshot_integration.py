@@ -320,3 +320,62 @@ next_projection:h.head,events:[],receipts:[]});if(r.status!=='applied')throw new
     fresh = native_read(runtime)
     assert len(fresh["todos"]) == 160
     assert fresh["provider_revision"] != calls[0]["snapshot"]["provider_revision"]
+
+
+def test_projection_confirmation_omits_only_durably_confirmed_rows(wide_goal, monkeypatch):
+    runtime, state, registry, projection = wide_goal
+    original = local_authority.effect_runtime_result
+    observed = []
+    advance_on_confirmation = False
+
+    def measure(method, params, **kwargs):
+        nonlocal advance_on_confirmation
+        if advance_on_confirmation and params.get("projection_readback"):
+            advance_on_confirmation = False
+            advance_canonical_fixture_authority(
+                runtime, "goal-a", projection, operation_id="concurrent-confirmation")
+        result = original(method, params, **kwargs)
+        if method == "coordination.local_authority.todo_snapshot":
+            observed.append((params, result))
+        return result
+
+    monkeypatch.setattr(local_authority, "effect_runtime_result", measure)
+    delivered = provider_projection.project_current_canonical_todos(
+        registry_path=registry, runtime_root=runtime, goal_id="goal-a")
+    assert delivered["status"] in {"delivered", "current"}
+    confirmations = [(p, r) for p, r in observed if p.get("projection_readback")]
+    assert len(confirmations) == 1
+    request, confirmation = confirmations[0]
+    assert request.get("omit_confirmed_todos") is True
+    assert confirmation["todos"] == []
+    assert confirmation["metadata"]["todo_read_model"]["todo_count"] == len(projection["todos"])
+    assert confirmation["snapshot"]["todo_count"] == 0
+    assert len(json.dumps(confirmation).encode()) < 32 * 1024
+    rendered = state.read_text()
+    for record in projection["todos"]:
+        assert f"todo_id={record['todo_id']} " in rendered
+    replay = cli(registry, "todo", "project-markdown", "--goal-id", "goal-a",
+                 "--provider-revision", request["projection_readback"]["provider_revision"], "--execute")
+    assert replay["status"] == "current"
+    assert state.read_text() == rendered
+    # A writer wins after Markdown readback. Reuse its full pending snapshot
+    # for retry, then confirm without another full-source transport.
+    observed.clear()
+    advance_on_confirmation = True
+    recovered = provider_projection.project_current_canonical_todos(
+        registry_path=registry, runtime_root=runtime, goal_id="goal-a")
+    assert recovered["status"] == "delivered"
+    assert len(observed) == 3
+    pending = observed[1][1]
+    assert pending["metadata"]["projection_readback"]["status"] == "pending"
+    assert pending["todos"] == projection["todos"]
+    assert observed[2][1]["todos"] == []
+    assert state.read_text() == rendered.replace(
+        request["projection_readback"]["provider_revision"], recovered["provider_revision"])
+    # Even a matching witness cannot mask a malformed complete provider source.
+    projection["todo_read_model"]["contract_fields"].append("future_field")
+    advance_canonical_fixture_authority(runtime, "goal-a", projection, operation_id="invalid-confirmation-source")
+    with pytest.raises(LocalCoordinationAuthorityUnavailable) as failure:
+        local_authority.read_canonical_todos_if_promoted(runtime_root=runtime, goal_id="goal-a",
+            projection_readback=request["projection_readback"], omit_confirmed_todos=True)
+    assert failure.value.code == "canonical_snapshot_projection_invalid"
