@@ -1,4 +1,4 @@
-"""Read existing pre-migration segment identities. Never issue a new segment."""
+"""Verify reviewed work against settled replans without issuing new segment identities."""
 from __future__ import annotations
 
 import hashlib
@@ -158,6 +158,37 @@ def _reviewed_work(
     )
 
 
+def _reviewed_targets(store: Any, controller: Any, actor: dict[str, Any],
+                      review: Mapping[str, Any], todo: str) -> tuple[set[str], datetime] | None:
+    # The discovery index only locates the original review.
+    row = store.load_turn(actor["session_id"], review["id"])
+    parse = _resolve("parse_timestamp")
+    completed = parse(row["completed_at"])
+    if (not completed or completed < review["start"] or parse(row["created_at"]) != review["start"]
+            or row["turn_id"] != review["id"]):
+        return None
+    targets = _reviewed_work(controller, actor, row, target=todo)
+    return (targets, completed) if targets else None
+
+
+def reviewed_after_wait(
+    store: Any, controller: Any, actor: dict[str, Any], index: ManagedHistory | None,
+    turn: Mapping[str, Any], todo: str,
+) -> bool:
+    """Only consult the latest review. Never scan past a superseding plan."""
+    if not index or not index.replans:
+        return False
+    review = index.replans[-1]
+    try:
+        ended = _resolve("parse_timestamp")(turn.get("completed_at"))
+        if not ended or review["start"] <= ended:
+            return False
+        plan = _reviewed_targets(store, controller, actor, review, todo)
+        return plan is not None and todo in plan[0]
+    except (KeyError, OSError, RuntimeError, ValueError, TypeError):
+        return False
+
+
 def _verified_legacy_end(store: Any, controller: Any, actor: dict[str, Any], turn: dict[str, Any],
                todo: str, revision: str, index: ManagedHistory) -> bool:
     """Require the existing controller's entire history, including any recovered final receipt."""
@@ -227,14 +258,10 @@ def persisted_revisions(
             if replan["start"] >= started:
                 continue
             if key not in plans:
-                row = store.load_turn(sid, key)
-                completed = parse_ts(row["completed_at"])
-                if not completed or completed < replan["start"]:
+                plan = _reviewed_targets(store, controller, actor, replan, todo)
+                if not plan:
                     continue
-                linked = _reviewed_work(controller, actor, row, target=todo)
-                if not linked:
-                    continue
-                plans[key] = linked, completed
+                plans[key] = plan
             targets, completed = plans[key]
             if todo in targets and completed < started:
                 return _verified_legacy_end(store, controller, actor, limit, todo, revision, index)

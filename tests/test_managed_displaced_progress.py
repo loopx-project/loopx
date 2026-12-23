@@ -809,3 +809,61 @@ def test_bound_same_path_replan(steward, tmp_path, monkeypatch, provider):
     assert fresh and fresh["loopx_request"]["todo_id"] == task
     assert fresh["client_turn_id"] == first["client_turn_id"] + ".progress.1"
     assert finish(runtime, fresh)["response"]["native_loopx"]["status"] == "committed"
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("checkpoint", [False, True])
+def test_retained_wait_competes_after_an_intake_replan(steward, tmp_path, monkeypatch, provider, checkpoint):
+    import time
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_retry, steward_turn_execution
+    from tests.capabilities.test_managed_turn_operator_inbox import _deliver
+    from test_managed_progress_recovery import _managed_progress
+    from test_managed_replan_refresh import _decision, _read_only_review_prompt
+    from test_native_steward_private import finish
+
+    service, sid, owner, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=checkpoint)
+    store, runtime, *_ = steward
+    actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    finalize = steward_turn_execution._finalize_candidate_and_build_result
+
+    def step():
+        candidate = continuation.advance_idle_session(service, actor)
+        if incoming:
+            assert candidate["loopx_request"]["idle_delegation"]["frontier_revision"] == incoming["request_id"] + ":1"
+        done = finish(runtime, candidate)
+        assert done["status"] == "completed", done.get("error")
+        return done["response"]["native_loopx"]
+
+    def answer(host, **kwargs):
+        if not incoming:
+            reply = {"result_kind": "wait", "classification": "observation",
+                     "summary": "Awaiting a receipt.", "next_action": "Check the new receipt."}
+        else:
+            prompt = _read_only_review_prompt(capture)
+            context, _ = json.JSONDecoder().raw_decode(prompt.split("Steward governance replan context (data):\n", 1)[1])
+            reply = _decision(context)
+            vision = json.loads(reply["agent_vision_json"])
+            vision["todo_delta"] = [f"retain:{task}"]
+            reply["agent_vision_json"] = json.dumps(vision)
+        return finalize(host, **{**kwargs, "response": {"message": json.dumps(reply)}})
+
+    incoming = None
+    assert step()["result_kind"] == "validated_progress"
+    with monkeypatch.context() as patch:
+        patch.setattr(steward_turn_execution, "_finalize_candidate_and_build_result", answer)
+        assert step()["result_kind"] == "wait"
+        incoming = _deliver(runtime, actor)
+        review = step()
+    assert review["result_kind"] == "replan_required" and review["quota_slot_spend_count"] == 1
+    sibling = _add_sibling(runtime, actor, priority="P0")
+    guard = continuation.check_continuation(service, actor, (), session=store.load_session(sid))[1]
+    assert guard["selected_todo"]["todo_id"] == sibling
+    monkeypatch.setattr(managed_retry, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_600_000_000_000))
+    calls = _select_task(monkeypatch, task)
+    offered = continuation.advance_idle_session(service, actor)
+    assert set(offered["loopx_request"].get("advancement_choices", {})) == {task, sibling}
+    resumed = finish(runtime, offered)["response"]["native_loopx"]
+    assert calls == ["readOnly", "workspaceWrite"]
+    assert resumed["receipt"]["lineage"]["todo_id"] == task
+    assert resumed["quota_slot_spend_count"] == 1
