@@ -174,17 +174,22 @@ def _submit_progress(service, runtime, sid, actor, task):
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("conflicts", [1, 2])
-@pytest.mark.parametrize("target", ["index", "registry"])
+@pytest.mark.parametrize("target", ["index", "registry", "maintenance"])
 def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_path, monkeypatch, provider, conflicts, target):
     from loopx import file_lock
+    from loopx.control_plane.quota import execution_preparation
 
     service, sid, actor, task, capture = _managed_progress(steward, tmp_path, monkeypatch, provider, checkpoint=True)
     store, runtime, *_ = steward
     registry, root = commands.native_goal_source(runtime, actor["goal_id"])
     index = root / "goals" / actor["goal_id"] / "runs" / "index.jsonl"
     acquire = file_lock.exclusive_mutation_file_lock
-    contested_path = registry if target == "registry" else index
-    operation = "refresh-state-registry" if target == "registry" else "refresh-state"
+    contested_path, operation = {
+        "index": (index, "refresh-state"),
+        "registry": (registry, "refresh-state-registry"),
+        "maintenance": (execution_preparation.shadow_maintenance_lock_target(root, actor["goal_id"]),
+                        "refresh-state-execution"),
+    }[target]
     attempts = []
 
     @contextmanager
@@ -200,7 +205,8 @@ def test_contended_writeback_rechecks_only_the_original_delivery(steward, tmp_pa
             yield lock
 
     with monkeypatch.context() as patch:
-        patch.setattr(file_lock, "exclusive_mutation_file_lock", compete)
+        owner = execution_preparation if target == "maintenance" else file_lock
+        patch.setattr(owner, "exclusive_mutation_file_lock", compete)
         turn = _submit_progress(service, runtime, sid, actor, task)
     result = turn["response"]["native_loopx"]
     assert attempts == [capture.read_bytes()] * 2
