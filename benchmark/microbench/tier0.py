@@ -27,6 +27,7 @@ from .m4_session_retrieval import (
     run_m4_tier0_gate,
 )
 from .m5_goal_frontier_vision import M5_IDS, run_m5_case
+from .m6_discovery import M6_IDS, run_m6_case
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     BehaviorConstraintResult,
@@ -49,7 +50,7 @@ from .scenarios import (
     run_m3_deterministic_arm,
 )
 
-ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS, *M5_IDS)
+ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS, *M5_IDS, *M6_IDS)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIFFERENTIAL_SMOKE_PATH = (
     REPO_ROOT / "examples" / "control_plane" / "cli-output-base-head-differential-smoke.py"
@@ -419,6 +420,9 @@ def run_tier0_differential(
             if isinstance(m4_rows, list):
                 results.extend(m4_rows)
 
+        for sid in M6_IDS:
+            if sid in selected:
+                results.append(run_m6_case(temp_root / sid, sid))
         for sid in M5_IDS:
             if sid in selected:
                 results.append(run_m5_case(temp_root / sid, sid))
