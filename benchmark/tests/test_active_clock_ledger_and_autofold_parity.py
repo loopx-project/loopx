@@ -288,3 +288,45 @@ def test_cli_summarize_and_preflight_subcommands(tmp_path: Path, capsys: pytest.
     fold_fail = json.loads(capsys.readouterr().out)
     assert fold_fail["ts_fallback_reason"] == "context_below_high_watermark"
     assert fold_fail["ready_for_auto_fold_ablation"] is False
+
+
+def test_overhead_strict_5pct_boundary_and_partial_3d_fail_closed(tmp_path: Path) -> None:
+    ledger = ActiveClockLedger.open(tmp_path / "strict_overhead.jsonl")
+    ledger.append_interval("active_compute", 0.0, 950.0)
+    ledger.append_interval("control_plane", 950.0, 1000.0)  # exact 50 / 1000 = 0.05 (5.00%)
+
+    # 1. Exact 5.00% boundary MUST fail strict <5% gate on all dimensions.
+    exact_boundary = ledger.summarize(
+        control_plane_tool_calls=5,
+        total_tool_calls=100,
+        control_plane_context_tokens=500,
+        total_context_tokens=10000,
+    )["control_plane_overhead"]
+    assert exact_boundary["wall_seconds"]["ratio"] == 0.05
+    assert exact_boundary["wall_seconds"]["within_limit"] is False
+    assert exact_boundary["tool_calls"]["within_limit"] is False
+    assert exact_boundary["context_tokens"]["within_limit"] is False
+    assert exact_boundary["all_dimensions_measured"] is True
+    assert exact_boundary["all_dimensions_within_limit"] is False
+
+    # 2. Partial 3D coverage with a definite >=5% context violation MUST fail closed (False, never None).
+    ledger_partial = ActiveClockLedger.open(tmp_path / "partial_overhead.jsonl")
+    ledger_partial.append_interval("active_compute", 0.0, 1000.0)
+    ledger_partial.append_interval("control_plane", 1000.0, 1001.0)  # wall ~0.1% (<5%)
+    partial_violation = ledger_partial.summarize(
+        control_plane_context_tokens=767,
+        total_context_tokens=10000,  # 7.67% >= 5% (tool omitted -> None)
+    )["control_plane_overhead"]
+    assert partial_violation["wall_seconds"]["within_limit"] is True
+    assert partial_violation["tool_calls"]["within_limit"] is None
+    assert partial_violation["context_tokens"]["within_limit"] is False
+    assert partial_violation["all_dimensions_measured"] is False
+    assert partial_violation["all_dimensions_within_limit"] is False
+
+    # 3. Partial 3D coverage with only <5% measured dims MUST stay None (never True).
+    partial_under = ledger_partial.summarize()["control_plane_overhead"]
+    assert partial_under["wall_seconds"]["within_limit"] is True
+    assert partial_under["tool_calls"]["within_limit"] is None
+    assert partial_under["context_tokens"]["within_limit"] is None
+    assert partial_under["all_dimensions_measured"] is False
+    assert partial_under["all_dimensions_within_limit"] is None

@@ -514,10 +514,10 @@ class ActiveClockLedger:
         active_compute_verified = (not open_span_active) and retry_splitting_verified and len(self._records) > 0
         active_budget_met = active_compute_verified and active_s >= float(min_active)
 
-        # 3-dimensional control-plane overhead (<5% ceiling). Never fabricate 0 on missing/zero denominators.
+        # 3-dimensional control-plane overhead (<5% strict ceiling). Never fabricate 0 on missing/zero denominators.
         wall_denom = active_s + ctrl_s
         wall_ratio: float | None = round(ctrl_s / wall_denom, 6) if active_s > 0.0 and wall_denom > 0.0 else None
-        wall_within: bool | None = (wall_ratio <= max_ratio) if wall_ratio is not None else None
+        wall_within: bool | None = (wall_ratio < max_ratio) if wall_ratio is not None else None
 
         tool_ratio: float | None = None
         tool_within: bool | None = None
@@ -532,7 +532,7 @@ class ActiveClockLedger:
                 tot_tools = None
             if cp_tools is not None and tot_tools is not None and tot_tools > 0:
                 tool_ratio = round(cp_tools / float(tot_tools), 6)
-                tool_within = tool_ratio <= max_ratio
+                tool_within = tool_ratio < max_ratio
 
         ctx_ratio: float | None = None
         ctx_within: bool | None = None
@@ -547,11 +547,16 @@ class ActiveClockLedger:
                 tot_ctx = None
             if cp_ctx is not None and tot_ctx is not None and tot_ctx > 0:
                 ctx_ratio = round(cp_ctx / float(tot_ctx), 6)
-                ctx_within = ctx_ratio <= max_ratio
+                ctx_within = ctx_ratio < max_ratio
 
         dim_results = (wall_within, tool_within, ctx_within)
         all_dims_known = all(flag is not None for flag in dim_results)
-        all_dims_within = all(flag is True for flag in dim_results) if all_dims_known else None
+        if any(flag is False for flag in dim_results):
+            all_dims_within: bool | None = False
+        elif all_dims_known:
+            all_dims_within = True
+        else:
+            all_dims_within = None
 
         return {
             "schema_version": SUMMARY_SCHEMA_VERSION,
