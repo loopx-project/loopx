@@ -12,22 +12,13 @@ from collections.abc import Callable, Iterator, Mapping
 from enum import Enum
 from typing import Any, cast
 
-from ..effect_runtime import effect_runtime_projection_result
-from ..work_items.autonomous_replan_ack import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_projection_result
+from ..work_items.autonomous_replan_ack import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, compact_autonomous_replan_ack
 from ..work_items.replan_history_codec import REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
+from .run_compaction import RUN_BASE_COMPACT_FIELDS, attach_run_recommendation, compact_replan_ack_feedback
 from .time import now_utc_iso
 
 GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION = "goal_semantic_history_v0"
-SEMANTIC_CONTEXT_RUN_FIELDS = (
-    "latest_lane_step_run",
-    "latest_agent_vision_run",
-    "latest_vision_checkpoint_run",
-    "latest_outcome_vision_checkpoint_run",
-    "latest_autonomous_replan_ack_run",
-    "latest_replan_ack_feedback_run",
-    "latest_material_milestone_run",
-    "latest_evidence_delivery_run",
-)
 SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS = {
     "latest_lane_step_run": ("generated_at", "json_path", "goal_id", "agent_id", "recommended_action_resolution"),
     "latest_agent_vision_run": (
@@ -72,6 +63,7 @@ SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS = {
         "progress_observation",
     ),
 }
+_VISION_FIELDS = ("agent_vision", "vision_checkpoint")
 OWNER_CORRECTION_RUN_PAYLOAD_FIELDS = (
     "generated_at",
     "agent_id",
@@ -209,7 +201,7 @@ def goal_semantic_history_from_runs(
                 context["vision_retired_at"] = runs[retired_idx].get("generated_at")
             slot_indexes = entry.get("slot_indexes")
             if isinstance(slot_indexes, dict):
-                for field in SEMANTIC_CONTEXT_RUN_FIELDS:
+                for field in SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS:
                     idx = slot_indexes.get(field)
                     if isinstance(idx, int) and 0 <= idx < len(runs):
                         context[field] = runs[idx]
@@ -240,7 +232,7 @@ def iter_goal_semantic_history_runs(value: dict[str, Any]) -> Iterator[dict[str,
     after semantic reduction, including evidence outside the recent-run window.
     """
     for context in value.get("agents", []):
-        for field in SEMANTIC_CONTEXT_RUN_FIELDS:
+        for field in SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS:
             run = context.get(field)
             if isinstance(run, dict):
                 yield run
@@ -250,15 +242,35 @@ def iter_goal_semantic_history_runs(value: dict[str, Any]) -> Iterator[dict[str,
         yield correction
 
 
+def _project_visions(packets: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    try:
+        projections = _evaluate("compact_semantic_visions", {"runs": packets}).get("runs")
+    except EffectRuntimeRejected as error:
+        # Individually valid packets can jointly exceed the snapshot transport.
+        if error.diagnostic_code != "request_too_large" or len(packets) < 2:
+            raise
+        mid = len(packets) // 2
+        return _project_visions(packets[:mid]) + _project_visions(packets[mid:])
+    if not isinstance(projections, list) or len(projections) != len(packets):
+        raise ValueError("Invalid retained vision batch length")
+    for packet, result in zip(packets, projections, strict=True):
+        if (not isinstance(result, dict) or not result.keys() <= packet.keys()
+                or not all(isinstance(item, dict) for item in result.values())):
+            raise ValueError("Invalid retained vision projection")
+    return projections
+
+
 def compact_goal_semantic_history(
     value: Any,
     *,
     compact_run: RunCompactor,
 ) -> dict[str, Any] | None:
-    """Compact selected semantic runs through the canonical run compactor."""
+    """Project retained fields with their own codecs. Retries retain full run context."""
 
     if not isinstance(value, dict):
         return None
+    packets: list[dict[str, Any]] = []
+    targets: list[dict[str, Any]] = []
     agents: list[dict[str, Any]] = []
     for raw_context in value.get("agents") or []:
         if not isinstance(raw_context, dict):
@@ -270,17 +282,29 @@ def compact_goal_semantic_history(
         retired_at = str(raw_context.get("vision_retired_at") or "").strip()
         if retired_at:
             context["vision_retired_at"] = retired_at
-        for field in SEMANTIC_CONTEXT_RUN_FIELDS:
+        for field, fields in SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS.items():
             run = raw_context.get(field)
-            if isinstance(run, dict):
-                compacted_run = compact_run(run)
-                context[field] = {
-                    key: compacted_run[key]
-                    for key in SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS[field]
-                    if key in compacted_run
-                }
+            if not isinstance(run, dict):
+                continue
+            slot = {key: run[key] for key in fields if key in run and key in RUN_BASE_COMPACT_FIELDS}
+            context[field] = slot
+            if "recommended_action_resolution" in fields:
+                attach_run_recommendation(slot, run)
+                context[field] = {key: slot[key] for key in fields if key in slot}
+            if "autonomous_replan_ack" in fields and (ack := compact_autonomous_replan_ack(run)):
+                slot["autonomous_replan_ack"] = ack
+            if "replan_ack_feedback" in fields and (feedback := compact_replan_ack_feedback(run)):
+                slot["replan_ack_feedback"] = feedback
+            packet = {key: run[key] for key in _VISION_FIELDS if key in fields and isinstance(run.get(key), dict)}
+            if packet:
+                packets.append(_wire_value(packet))
+                targets.append(slot)
         if len(context) > 1:
             agents.append(context)
+
+    if packets:
+        for target, result in zip(targets, _project_visions(packets), strict=True):
+            target.update(result)
 
     compact: dict[str, Any] = {
         "schema_version": GOAL_SEMANTIC_HISTORY_SCHEMA_VERSION,

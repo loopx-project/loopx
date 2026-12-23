@@ -551,3 +551,73 @@ def test_selectors_leave_nested_material_on_original_rows(monkeypatch) -> None:
     assert context["latest_agent_vision_run"] is old
     assert latest_runs_with_agent_context([latest, old], limit=1, agent_lane_id=AGENT_ID)[1] is old
     assert calls == ["select_semantic_history", "select_latest_runs_window"]
+
+
+def test_semantic_slots_share_one_vision_projection_without_full_run_fanout(monkeypatch) -> None:
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    calls = []
+    real = retention.effect_runtime_projection_result
+
+    def observe(method, params, **kwargs):
+        calls.append(params["operation"])
+        assert "private-unrelated-field" not in str(params)
+        return real(method, params, **kwargs)
+
+    agents = []
+    expected = []
+    for i in range(20):
+        agent = f"worker-{i}"
+        run = _run(
+            "2026-08-09T00:10:00Z", agent_id=agent,
+            agent_vision={"agent_id": agent, "vision_patch": {"acceptance_summary": str(i)}, "extra": "unused"},
+            vision_checkpoint={"agent_id": agent, "satisfied": False, "delivery_boundary": "semantic_closeout"},
+            note="private-unrelated-field", run_id=str(i), todo_id="current",
+            recommended_action_resolution={"step_revision": "rev"} if i else {},
+            json_path="runs/step.json",
+            autonomous_replan_ack={"recorded": True, "semantic_delta": {"accepted": bool(i)}},
+            delivery_outcome="outcome_progress", progress_observation={"evidence_ids": [str(i)]},
+        )
+        slots = ("latest_lane_step_run", "latest_autonomous_replan_ack_run",
+                 "latest_agent_vision_run", "latest_outcome_vision_checkpoint_run",
+                 "latest_vision_checkpoint_run", "latest_material_milestone_run", "latest_evidence_delivery_run")
+        agents.append({"agent_id": agent, **dict.fromkeys(slots, run)})
+        full = compact_run(run)
+        expected.append({"agent_id": agent, **{
+            slot: {key: full[key] for key in retention.SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS[slot] if key in full}
+            for slot in slots
+        }})
+
+    def unexpected(run):
+        raise AssertionError("A retained slot should not project an entire run")
+
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe)
+    result = compact_goal_semantic_history({"agents": agents}, compact_run=unexpected)
+    assert result and result["agents"] == expected
+    assert calls == ["compact_semantic_visions"]
+    assert "json_path" not in result["agents"][0]["latest_lane_step_run"]
+    assert "autonomous_replan_ack" not in result["agents"][0]["latest_autonomous_replan_ack_run"]
+    assert result["agents"][1]["latest_lane_step_run"]["json_path"] == "runs/step.json"
+    first = result["agents"][0]
+    first["latest_agent_vision_run"]["agent_vision"].clear()
+    assert first["latest_outcome_vision_checkpoint_run"]["agent_vision"]["agent_id"] == "worker-0"
+
+
+def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_results(monkeypatch):
+    import pytest
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    original = retention._evaluate
+    packets = [{"agent_vision": {"agent_id": agent}} for agent in (AGENT_ID, OTHER_AGENT_ID)]
+
+    def limited(operation, payload):
+        if len(payload["runs"]) > 1:
+            raise retention.EffectRuntimeRejected("size", diagnostic_code="request_too_large")
+        return original(operation, payload)
+
+    monkeypatch.setattr(retention, "_evaluate", limited)
+    assert retention._project_visions(packets) == packets
+    for bad in ([], [None, {}], [{"vision_checkpoint": {}}, {}], [{"agent_vision": False}, {}]):
+        monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
+        with pytest.raises(ValueError, match="Invalid retained vision"):
+            retention._project_visions(packets)

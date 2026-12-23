@@ -271,6 +271,12 @@ def compact_run_base(
         compact["subagents"] = subagents[:max_subagent_activity_items]
         compact["subagent_count"] = len(subagents)
 
+    attach_run_recommendation(compact, run)
+    return compact
+
+
+def attach_run_recommendation(compact: dict[str, Any], run: dict[str, Any]) -> None:
+    """Keep a journal path only with its qualified recommendation."""
     if isinstance(run.get("recommended_action_resolution"), dict):
         from ..work_items.recommendation_source_io import recommendation_run_decision
 
@@ -278,7 +284,6 @@ def compact_run_base(
             compact["recommended_action_resolution"] = dict(run["recommended_action_resolution"])
             if "json_path" in run:
                 compact["json_path"] = run["json_path"]
-    return compact
 
 
 def attach_run_summary_projections(

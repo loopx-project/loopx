@@ -9,6 +9,8 @@
 import { stripPythonWhitespace } from "../coordination/python_whitespace.ts";
 import type { JsonObject, JsonValue } from "../effect_program.ts";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
+import { compactGoalVisionPacket } from "../goals/goal_vision_packet_policy.ts";
+import { compactVisionCheckpoint } from "./run_compaction_policy.ts";
 import { qualifySettlementHistory } from "../quota/settlement_phase.ts";
 import {
   jsonObject,
@@ -559,6 +561,17 @@ export function evaluateRunContextRetentionPolicy(
   const operation = requireNonEmptyString(params.operation, "operation");
 
   switch (operation) {
+    case "compact_semantic_visions": {
+      const runs = requireRunsArray(params.runs).map(run => {
+        const vision = compactGoalVisionPacket(run.agent_vision);
+        const checkpoint = compactVisionCheckpoint(run.vision_checkpoint);
+        return {
+          ...(vision && {agent_vision: vision}),
+          ...(checkpoint && {vision_checkpoint: checkpoint}),
+        };
+      });
+      return {schema_version: RUN_CONTEXT_RETENTION_RESULT_SCHEMA, operation, runs};
+    }
     case "select_semantic_history": {
       const runs = requireRunsArray(params.runs);
       const observedAt = requireNonEmptyString(params.observed_at, "observed_at");
