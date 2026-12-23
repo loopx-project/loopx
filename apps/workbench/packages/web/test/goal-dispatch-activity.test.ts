@@ -241,6 +241,8 @@ test('deduplicate only represented work, keeping the native call distinct and us
   }
   const plain = derive(params);
   assert.equal(filterDockDispatchedEntries(plain, [{ ...task, threadId: 'other' }]).activeCount, 2);
+  assert.ok(filterSidebarDispatchedEntries(plain, [{ ...local, id: 'other' }]).some(row => row.source === 'core_turn'),
+    'a same-agent thread cannot stand in for the targeted thread');
   const filtered = filterDockDispatchedEntries(plain, [task]);
   assert.deepEqual(filtered.entries.map(e => e.source), ['host_subagent']);
   assert.equal(filtered.liveCount, 1);
@@ -252,12 +254,167 @@ test('the same agent on distinct Core hosts is never collapsed onto one local ta
   const result = derive({ goalId, localThreads: [local], workbenchTasks: [task],
     goal: goal(turn('turn_open'), { ...turn('turn_open'), host: 'desktop', lastEventAt: '2026-06-01T00:00:00Z' }) });
   assert.deepEqual(filterDockDispatchedEntries(result, [task]).entries.map(row => row.hostSurface), ['desktop', 'acp']);
+  for (const thread of [local, { ...local, status: 'idle' as const, waiting: true }]) {
+    assert.deepEqual(filterSidebarDispatchedEntries(result, [thread]).map(row => [row.hostSurface, row.target.kind]),
+      [['desktop', 'overview'], ['acp', 'overview']]);
+  }
   const collision = { ...local, agentSessionId: 'session-1', loopxInfo: { goalId: 'elsewhere' } } as Thread;
   const end = ev(2, 'tool.end', { id: 'worker', status: 'completed', output: { conversationId: 'session-1' } });
   assert.deepEqual(extract([start, end], goalId, [collision])[0].target,
     { kind: 'host_subagent', threadId: 'parent', conversationId: 'session-1' },
     'sibling Goal thread is never linked as a local thread target; stays scoped to parent host_subagent');
   assert.equal(extract([start, { ...end, threadId: 'other' }], goalId)[0].state, 'running');
+});
+
+test('finishing one host Turn never retargets its still-open sibling to that local conversation', () => {
+  const local = { id: 'local-cli', agent: 'codex', agentSessionId: 'cli-session', status: 'running',
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: 'codex', basis: 'core', source: 'codex-cli-tui' } } as Thread;
+  const app = { ...turn('turn_open', 'codex'), host: 'codex-app' };
+  const cli = { ...app, host: 'codex-cli-tui' };
+  const task = { status: 'running', agent: 'codex', threadId: local.id } as StewardTaskRecord;
+  const scanned = { ...local, loopx: undefined, loopxInfo: { goalId, goalTitle: 'Goal', basis: 'core' as const, source: cli.host } };
+  for (const thread of [local, scanned, { ...local, status: 'idle' as const, waiting: true }, { ...local, status: 'idle' as const }]) {
+    for (const cliState of ['turn_open', 'idle', 'archived'] as const) {
+      for (const workbenchTasks of [[], [task]]) {
+        const summary = derive({ goalId, goal: goal(app, { ...cli, state: cliState }), localThreads: [thread], workbenchTasks });
+        const row = summary.entries.find(e => e.hostSurface === app.host)!;
+        assert.deepEqual(row.target, { kind: 'overview', goalId }, `CLI ${cliState} cannot own the App observation`);
+        assert.ok(filterSidebarDispatchedEntries(summary, [thread]).includes(row));
+        assert.ok(filterDockDispatchedEntries(summary, workbenchTasks).entries.includes(row));
+      }
+    }
+  }
+  const joined = { ...local, loopx: { ...local.loopx!, basis: 'workbench' as const, source: 'join' } };
+  const plain = derive({ goalId, goal: goal(app), localThreads: [joined] });
+  assert.deepEqual(plain.entries[0]!.target, { kind: 'thread', threadId: local.id }, 'join is not a contradictory host source');
+  assert.deepEqual(derive({ goalId, goal: goal(app), workbenchTasks: [task] }).entries[0]!.target,
+    { kind: 'thread', threadId: local.id }, 'a unique task without contradictory local identity remains a fallback');
+});
+
+test('a running local conversation represents its matched Goal member, not the executor name', () => {
+  const local = { id: 'local-cli', agent: 'codex', agentSessionId: 'cli-session', status: 'running',
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: 'pi', basis: 'core', source: 'codex-cli-tui' } } as Thread;
+  const other = { ...local, id: 'other', agent: 'pi', loopx: { ...local.loopx!, managedAgentId: 'independent' } };
+  const live = { ...turn('turn_open', 'pi'), host: 'codex-cli-tui' };
+  for (const matched of [local, { ...local, status: 'idle' as const, waiting: true }]) {
+    for (const threads of [[matched], [matched, other]]) {
+      const summary = derive({ goalId, goal: goal(live), localThreads: threads });
+      assert.deepEqual(summary.entries.map(row => row.target), [{ kind: 'thread', threadId: local.id }]);
+      assert.deepEqual(filterSidebarDispatchedEntries(summary, threads), [], 'no duplicate link back to the represented thread');
+      assert.equal(filterSidebarDispatchedEntries(summary, [other]).length, 1, 'a namesake executor alone cannot represent the member');
+    }
+  }
+});
+
+test('a host/member observation with a second same-host session never claims the open Turn', () => {
+  const app = { ...turn('turn_open', 'reviewer'), host: 'codex-app' };
+  const cli = { ...app, host: 'codex-cli-tui', state: 'idle' as const };
+  const local = { id: 'local-app-b', agent: 'codex', agentSessionId: 'session-b', status: 'idle',
+    loopx: { goalId, nativeHistory: true, attachedAgentId: 'reviewer', basis: 'core', source: app.host } } as Thread;
+  const other = { ...local, id: 'local-cli-c', agentSessionId: 'session-c',
+    loopx: { ...local.loopx!, nativeHistory: false, managedAgentId: 'reviewer', source: cli.host } };
+  const task = { status: 'running', agent: 'reviewer', threadId: local.id } as StewardTaskRecord;
+  for (const otherState of ['idle', 'unknown', 'archived', 'turn_open'] as const) {
+    const peers = [app, { ...app, state: otherState }, cli];
+    for (const observed of [peers, [...peers].reverse()]) {
+      for (const localThreads of [[local, other], []]) {
+        const summary = derive({ goalId, goal: goal(...observed), localThreads, workbenchTasks: [task] });
+        assert.ok(summary.entries.every(row => row.target.kind === 'overview'), `${otherState} is a distinct session`);
+        assert.deepEqual(filterSidebarDispatchedEntries(summary, localThreads), summary.activeEntries);
+        assert.deepEqual(filterDockDispatchedEntries(summary, [task]).entries, summary.entries);
+      }
+    }
+  }
+  const exact = derive({ goalId, goal: goal(app, cli), localThreads: [local, other], workbenchTasks: [task] });
+  assert.deepEqual(exact.entries[0]!.target, { kind: 'thread', threadId: local.id });
+  assert.deepEqual(filterSidebarDispatchedEntries(exact, [local, other]), []);
+});
+
+test('truncated host observations cannot identify the local session, even with a running task', () => {
+  const visible = { ...turn('turn_open', 'reviewer'), host: 'codex-app' };
+  const capped = goal(visible, ...Array.from({ length: 31 }, () => turn('idle', 'other-member')));
+  capped.hostTurns.complete = false;
+  const local = { id: 'omitted-session', agent: 'codex', status: 'running',
+    loopx: { goalId, nativeHistory: true, attachedAgentId: 'reviewer', source: visible.host } } as Thread;
+  const task = { status: 'running', agent: 'reviewer', threadId: local.id } as StewardTaskRecord;
+  for (const localThreads of [[local], []]) {
+    const summary = derive({ goalId, goal: capped, localThreads, workbenchTasks: [task] });
+    assert.equal(summary.corePartial, true);
+    assert.deepEqual(summary.activeEntries.map(row => row.target), [{ kind: 'overview', goalId }]);
+    assert.deepEqual(filterSidebarDispatchedEntries(summary, localThreads), summary.activeEntries);
+    assert.deepEqual(filterDockDispatchedEntries(summary, [task]).entries, summary.entries);
+  }
+});
+
+test('a blank Workbench join and a namesake left after a conflicting binding are not host receivers', () => {
+  const app = { ...turn('turn_open', 'reviewer'), host: 'codex-app' };
+  const local = { id: 'new-join', agent: 'codex', status: 'running', agentSessionId: null,
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: 'reviewer', basis: 'workbench', source: 'join' } } as Thread;
+  const cli = { ...local, id: 'local-cli-c', agentSessionId: 'session-c',
+    loopx: { ...local.loopx!, basis: 'core' as const, source: 'codex-cli-tui' } };
+  const weak = { ...local, id: 'weak', agentSessionId: 'workbench-local' };
+  const observed = [app, { ...app, host: cli.loopx.source, state: 'idle' as const },
+    { ...app, host: 'workbench', state: 'unknown' as const }];
+  const task = { status: 'running', agent: 'reviewer', threadId: local.id } as StewardTaskRecord;
+  for (const [locals, views] of [
+    [[local], [app]], [[local, cli], observed], [[weak, cli], [app]], [[weak], observed], [[], observed],
+  ] as [Thread[], HostTurnThread[]][]) {
+    const summary = derive({ goalId, goal: goal(...views), localThreads: locals, workbenchTasks: [task] });
+    assert.deepEqual(summary.entries[0]!.target, { kind: 'overview', goalId });
+    assert.equal(filterSidebarDispatchedEntries(summary, locals).length, 1);
+    assert.equal(filterDockDispatchedEntries(summary, [task]).entries.length, 1);
+  }
+  // Compatibility is still possible without a conflicting origin or observation.
+  const single = derive({ goalId, goal: goal(app), localThreads: [weak] });
+  assert.deepEqual(single.entries[0]!.target, { kind: 'thread', threadId: weak.id });
+});
+
+test('use the scanned Core member, not its executor, when selecting a host receiver', () => {
+  const app = { ...turn('turn_open', 'codex'), host: 'codex-app' };
+  const elsewhere = { ...app, host: 'codex-cli-tui', state: 'idle' as const };
+  const critic = { ...app, agent: 'critic', state: 'idle' as const };
+  const scanned = { id: 'local-critic', agent: 'codex', agentSessionId: 'b', status: 'running',
+    loopxInfo: { goalId, goalTitle: 'Goal', basis: 'core', source: app.host, agentId: 'critic' } } as Thread;
+  const cli = { ...scanned, id: 'local-cli', loopxInfo: undefined,
+    loopx: { goalId, goalAgentId: 'codex', managedAgentId: 'codex', basis: 'core', source: elsewhere.host } } as Thread;
+  const project = (candidate: Thread) => derive({ goalId, goal: goal(app, critic, elsewhere), localThreads: [candidate, cli] });
+  const wrong = project(scanned);
+  assert.deepEqual(wrong.entries[0]!.target, { kind: 'overview', goalId });
+  assert.deepEqual(filterSidebarDispatchedEntries(wrong, [scanned, cli]), wrong.activeEntries);
+  const exact = { ...scanned, id: 'local-app', agent: 'adapter',
+    loopxInfo: { ...scanned.loopxInfo!, agentId: 'codex' } };
+  const persistent = { ...scanned, id: 'registered', loopx: { ...cli.loopx!, source: app.host } };
+  for (const known of [exact, persistent]) {
+    const hit = project(known);
+    assert.deepEqual(hit.entries[0]!.target, { kind: 'thread', threadId: known.id });
+    assert.deepEqual(filterSidebarDispatchedEntries(hit, [known]), []);
+  }
+});
+
+test('a normalized legacy Workbench join without a receiver is not a host session', () => {
+  const local = { id: 'empty', agent: 'reviewer', agentSessionId: null, status: 'idle',
+    loopx: { goalId, managedAgentId: 'reviewer' },
+    loopxInfo: { goalId, goalTitle: 'Goal', basis: 'workbench', source: 'join' } } as Thread;
+  const current = derive({ goalId, goal: goal(turn('turn_open', 'reviewer')), localThreads: [local] });
+  assert.deepEqual(current.entries[0]!.target, { kind: 'overview', goalId });
+});
+
+test('partial state knowledge does not hide an independently identified session in a complete inventory', () => {
+  const local = { id: 'local-app-a', agent: 'adapter', agentSessionId: 'a', status: 'running',
+    loopx: { goalId, nativeHistory: true, attachedAgentId: 'reviewer', source: 'codex-app' } } as Thread;
+  const rows = [{ agent_id: 'reviewer', host_surface: 'codex-app', state: 'turn_open' },
+    { agent_id: 'other', host_surface: 'workbench', state: 'unknown', reason: 'unsupported_host' }];
+  const project = (threads: unknown[], completeness = 'complete') => derive({ goalId, localThreads: [local],
+    goal: parseLoopxStatus({ run_history: { goals: [{ id: goalId, host_thread_activity: {
+      schema_version: 'loopx_host_thread_activity_v0', observed_at: at, completeness, threads,
+    } }] } }).goals[0] });
+  const current = project(rows);
+  assert.equal(current.corePartial, true, 'unknown state still marks activity as partial');
+  assert.deepEqual(current.entries[0]!.target, { kind: 'thread', threadId: local.id });
+  assert.deepEqual(filterSidebarDispatchedEntries(current, [local]), []);
+  for (const incomplete of [project(rows, 'incomplete'), project([...rows, { state: 'idle' }])]) {
+    assert.deepEqual(incomplete.entries[0]!.target, { kind: 'overview', goalId });
+  }
 });
 
 test('one attached native role can be live while its local shell is idle; preserve distinct hosts and handoffs', () => {
@@ -269,6 +426,10 @@ test('one attached native role can be live while its local shell is idle; preser
     return filterSidebarDispatchedEntries(summary, threads);
   };
   assert.deepEqual(project([source], live), []);
+  const running = { ...source, status: 'running' as const, agent: 'reviewer' };
+  assert.deepEqual(project([running], live), []);
+  assert.deepEqual(project([running], { ...live, host: 'other' }).map(row => [row.hostSurface, row.target.kind]),
+    [['other', 'overview']], 'a running namesake on another host is not a match');
   assert.equal(project([source], { ...live, host: 'other' }).length, 1);
   assert.equal(project([source], live, { ...live, host: 'other' }).length, 2);
   assert.equal(project([source, { ...source, id: 'other' }], live).length, 1);

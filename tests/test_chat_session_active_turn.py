@@ -1008,27 +1008,16 @@ def test_enqueue_wakes_worker_after_empty_queue_observation(
     runtime.adapters[session_id] = adapter  # type: ignore[assignment]
     empty_queue_observed = threading.Event()
     release_empty_observation = threading.Event()
-    original_claim = store.claim_next_queued_turn
-    claim_count = 0
+    queued_turns = store.queued_turns
 
-    def pause_after_first_empty_claim(
-        requested_session_id: str,
-        *,
-        host_claim_id: str | None = None,
-    ) -> dict[str, object] | None:
-        nonlocal claim_count
-        turn = original_claim(
-            requested_session_id,
-            host_claim_id=host_claim_id,
-        )
-        claim_count += 1
-        if claim_count == 1:
-            assert turn is None
+    def observe(requested_session_id: str, **kwargs):
+        rows = queued_turns(requested_session_id, **kwargs)
+        if not rows and not empty_queue_observed.is_set():
             empty_queue_observed.set()
             assert release_empty_observation.wait(timeout=2)
-        return turn
+        return rows
 
-    monkeypatch.setattr(store, "claim_next_queued_turn", pause_after_first_empty_claim)
+    monkeypatch.setattr(store, "queued_turns", observe)
     runtime.resume_session_queue(
         session_id=session_id,
         work_dir=tmp_path,
@@ -1037,22 +1026,28 @@ def test_enqueue_wakes_worker_after_empty_queue_observation(
     worker = runtime.session_queue_threads[session_id]
     assert empty_queue_observed.wait(timeout=2)
 
-    queued, created = runtime.enqueue_turn(
-        session_id=session_id,
-        client_turn_id="enqueue-during-worker-retirement",
-        message="process after the empty observation",
-        work_dir=tmp_path,
-        objective="keep queued work moving",
-    )
-    assert created is True
-    release_empty_observation.set()
+    try:
+        # Opening the original steward checks this same nonblocking fence.
+        # An idle reader must not make that authorized Session unavailable.
+        with store.read_session_fenced(session_id) as session:
+            assert session and session["session_id"] == session_id
+        queued, created = runtime.enqueue_turn(
+            session_id=session_id,
+            client_turn_id="enqueue-during-worker-retirement",
+            message="process after the empty observation",
+            work_dir=tmp_path,
+            objective="keep queued work moving",
+        )
+        assert created is True
+    finally:
+        release_empty_observation.set()
     worker.join(timeout=2)
 
     assert not worker.is_alive()
     completed = store.load_turn(session_id, str(queued["turn_id"]))
     assert completed is not None
     assert completed["status"] == "completed"
-    assert claim_count >= 2
+    assert store.queued_turns(session_id) == []
     assert session_id not in runtime.session_queue_workers
     assert session_id not in runtime.session_queue_threads
     assert session_id not in runtime.session_queue_wakeups

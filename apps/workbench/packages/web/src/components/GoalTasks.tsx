@@ -948,7 +948,8 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     : undefined;
   const [expanded, setExpanded] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-  const [inspected, setInspected] = useState<{ todoId: string; role?: TaskRole } | null>(null);
+  const [inspectionPath, setInspectionPath] = useState<{ todoId: string; role?: TaskRole }[]>([]);
+  const inspected = inspectionPath.at(-1);
   const section = useRef<HTMLElement>(null);
   const [cardMutation, setCardMutation] = useState<CardMutationState | null>(null);
   const [inFlightByCard, setInFlightByCard] = useState<Record<string, InFlightCardMutation>>({});
@@ -976,7 +977,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     setBrowse(b => ({ ...b, query: '', filter: 'all', owner: 'all' }));
     setExpanded(null);
     setCreateOpen(false);
-    setInspected(null);
+    setInspectionPath([]);
     setCardMutation(null);
     setRunReceipts({});
     setRunFailures({});
@@ -984,7 +985,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
   }, [goalId]);
 
   useEffect(() => {
-    if (focusTask) setInspected(focusTask);
+    if (focusTask) setInspectionPath([focusTask]);
   }, [focusTask]);
   const focusReady = Boolean(data && inspected);
   useEffect(() => {
@@ -1290,9 +1291,14 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
     ...who.ids.map(id => ({ id, label: id })),
   ];
 
-  const openInspectorById = (todoId: string, preferredRole?: TaskRole) => {
+  const openInspectorById = (todoId: string, preferredRole?: TaskRole, followLink = false) => {
     const matched = allTasks.find(item => item.id === todoId);
-    setInspected({ todoId, role: preferredRole ?? matched?.role });
+    const target = { todoId, role: preferredRole ?? matched?.role };
+    setInspectionPath(path => {
+      if (!followLink) return [target];
+      const index = path.findIndex(item => item.todoId === todoId);
+      return index < 0 ? [...path, target] : path.slice(0, index + 1);
+    });
   };
 
   return <section ref={section} className={`goal-tasks is-${mode}`} aria-label={t('loopx.tasks.title')}>
@@ -1509,9 +1515,28 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
             source: 'inspector',
           }),
         }}
-        onClose={() => setInspected(null)}
+        onClose={() => setInspectionPath([])}
         onMutated={triggerReload}
-        onSelectTodo={(nextId, nextRole) => openInspectorById(nextId, nextRole)}
+        onSelectTodo={(nextId, nextRole) => openInspectorById(nextId, nextRole, true)}
+        navigation={inspectionPath.length > 1 && (
+          <nav className="goal-task-trail" aria-label={t('loopx.tasks.inspector.trail')}>
+            <span>{t('loopx.tasks.inspector.returnTo')}</span>
+            {inspectionPath.slice(0, -1).map(({ todoId, role }, index) => {
+              const task = allTasks.find(item => item.id === todoId && (!role || item.role === role));
+              const label = task ? goalDisplayTitle(task.title) : todoId;
+              return (
+                <button
+                  type="button"
+                  key={todoId}
+                  title={task ? `${label} (${todoId})` : todoId}
+                  onClick={() => setInspectionPath(path => path.slice(0, index + 1))}
+                >
+                  {label}
+                </button>
+              );
+            })}
+          </nav>
+        )}
       />
     ) : null}
   </section>;

@@ -10,11 +10,14 @@
   "collaboration.inbox.read",
   "collaboration.delegation.inventory_page",
   "benchmark.trajectory.codex-usage",
+  "runtime.trajectory_hygiene.project",
   "coordination.local_authority.todo_source",
   "coordination.local_authority.todo_snapshot",
+  "coordination.local_authority.todo_read",
   "todo.context.page",
   "work_item.context.project",
   "work_item.yardstick.presentation",
+  "work_item.lifecycle.evaluate",
   "capability_hook.turn_context.project",
   "work_item.interaction_reads.project",
   "scheduler.hint.project",
@@ -34,6 +37,7 @@
   "progress_review.context.qualify",
   "state.recovery.archive.verify",
   "state.recovery.manifest.verify",
+  "runtime.run_compaction.project",
   "runtime.checkpoint_artifacts",
   "runtime.reward_rendering.project",
   "explore.yardstick_fidelity.evaluate",
@@ -48,5 +52,6 @@
   "handoff.fragments.evaluate",
   "heartbeat.task_body.evaluate",
   "agents.scope.evaluate",
-  "status.diagnose_projection.project"
+  "status.diagnose_projection.project",
+  "quota.blocked_transition_notice.evaluate"
 ]

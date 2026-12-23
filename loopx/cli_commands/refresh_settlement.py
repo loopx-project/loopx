@@ -20,7 +20,7 @@ from ..control_plane.effect_program import (
 )
 from ..control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..control_plane.quota.error_codes import QuotaRunIndexConflict
-from ..control_plane.quota.execution_preparation import WritebackRegistryBusy
+from ..control_plane.quota.execution_preparation import WritebackLockBusy
 from ..control_plane.quota.settlement import (
     SettlementIdentity, attach_settlement_progress, read_heartbeat_settlement, render_owed_host_command,
     settlement_result_payload,
@@ -37,12 +37,12 @@ def refresh_from_current_source(
     try:
         return refresh(**request)
     except (StaleCanonicalQuotaSourceError, LockAcquireTimeoutError) as error:
-        if isinstance(error, WritebackRegistryBusy):
+        if isinstance(error, WritebackLockBusy):
             if original is not None and original != error.identity:
                 raise
             original = error.identity
         elif isinstance(error, LockAcquireTimeoutError) and not error.waited_for("refresh-state"):
-            # Maintenance and unrelated timeouts still yield to their owners.
+            # Unrelated lock timeouts still yield to their owners.
             raise
         if isinstance(error, LockAcquireTimeoutError) and (
             original is None or not original.todo_id or request.get("dry_run")
@@ -57,8 +57,8 @@ def refresh_from_current_source(
             registry = request["registry_path"]
             if root is None:
                 root = effective_runtime_root(registry, request["runtime_root_override"])
-            if isinstance(error, WritebackRegistryBusy):
-                # The failed attempt has released index and maintenance. Wait
+            if isinstance(error, WritebackLockBusy):
+                # The failed attempt has released all accounting locks. Wait
                 # once, then check the receipt and re-enter full lease admission.
                 error.wait_for_release()
             prior = read_heartbeat_settlement(
