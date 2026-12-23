@@ -611,7 +611,7 @@ def reverify_with_frozen_judge(
 
     all_passes_ok = len(pass_results) == repeats and all(p["ok"] for p in pass_results)
     score_spread: float | None = (
-        round(max(scores) - min(scores), 9) if len(scores) >= 1 else None
+        (max(scores) - min(scores)) if len(scores) >= 1 else None
     )
     score_parity_ok: bool | None
     if not judge_digest_ok:

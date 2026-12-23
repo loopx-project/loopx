@@ -647,3 +647,93 @@ def test_stdout_json_explicit_null_score_does_not_fallback_to_other_numeric_key(
     )
     assert single_num_report["passed"] is True
     assert single_num_report["reverification"]["scores"] == [1098.0, 1098.0]
+
+
+def test_sub_nanoscale_score_drift_fails_strict_zero_delta_without_rounding(
+    tmp_path: Path,
+) -> None:
+    cand_dir = tmp_path / "cand"
+    judge_dir = tmp_path / "judge"
+    cand_dir.mkdir()
+    judge_dir.mkdir()
+    (cand_dir / "solution.py").write_text("x = 1\n", encoding="utf-8")
+
+    # Pass 1 returns 1.0, Pass 2 returns 1.0000000001 (spread ~ 1e-10 > 0.0).
+    # Track pass count via an external state file outside the ephemeral sandbox.
+    counter_file = tmp_path / "pass_counter.txt"
+    (judge_dir / "judge.py").write_text(
+        "import json, pathlib\n"
+        f"p = pathlib.Path({str(counter_file)!r})\n"
+        "n = int(p.read_text()) if p.exists() else 0\n"
+        "p.write_text(str(n + 1))\n"
+        "score = 1.0 if n == 0 else 1.0000000001\n"
+        "print(json.dumps({'score': score, 'passed': True}))\n",
+        encoding="utf-8",
+    )
+
+    # 1. Strict max_score_delta=0.0 MUST fail closed and preserve exact unrounded spread in JSON.
+    strict_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=[sys.executable, "judge.py"],
+        judge_relpaths=["judge.py"],
+        score_mode="stdout_json",
+        repeats=2,
+        max_score_delta=0.0,
+    )
+    assert strict_report["passed"] is False
+    assert strict_report["reverification"]["scores"] == [1.0, 1.0000000001]
+    assert strict_report["reverification"]["score_spread"] == pytest.approx(1.0000000001 - 1.0)
+    assert strict_report["reverification"]["score_spread"] > 0.0
+    assert strict_report["reverification"]["score_parity_ok"] is False
+    assert "score_parity_failed" in strict_report["failure_reasons"]
+
+    # CLI must also exit 2 on this sub-1e-9 drift when max_score_delta=0.
+    counter_file.unlink()
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    cli_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.frozen_judge_reverify",
+            "--candidate-workspace",
+            str(cand_dir),
+            "--judge-root",
+            str(judge_dir),
+            "--judge-relpath",
+            "judge.py",
+            "--repeats",
+            "2",
+            "--max-score-delta",
+            "0",
+            "--",
+            sys.executable,
+            "judge.py",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert cli_proc.returncode == 2
+    cli_report = json.loads(cli_proc.stdout)
+    assert cli_report["passed"] is False
+    assert cli_report["reverification"]["score_spread"] > 0.0
+
+    # 2. When caller explicitly allows max_score_delta=1e-9, the 1e-10 spread passes.
+    counter_file.unlink()
+    tolerant_report = reverify_with_frozen_judge(
+        candidate_workspace=cand_dir,
+        judge_root=judge_dir,
+        judge_command=[sys.executable, "judge.py"],
+        judge_relpaths=["judge.py"],
+        score_mode="stdout_json",
+        repeats=2,
+        max_score_delta=1e-9,
+    )
+    assert tolerant_report["passed"] is True
+    assert tolerant_report["reverification"]["score_parity_ok"] is True
+    assert tolerant_report["reverification"]["score_spread"] > 0.0
+
