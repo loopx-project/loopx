@@ -16,6 +16,7 @@
   "todo.context.page",
   "work_item.context.project",
   "work_item.yardstick.presentation",
+  "work_item.lifecycle.evaluate",
   "capability_hook.turn_context.project",
   "work_item.interaction_reads.project",
   "scheduler.hint.project",

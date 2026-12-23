@@ -934,6 +934,7 @@ export function createEffectRuntimeHandlers(
     ["work_item.yardstick.presentation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickPresentations}) => projectWorkYardstickPresentations)],
     ["work_item.yardstick.sources", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({projectWorkYardstickSourceRequests}) => projectWorkYardstickSourceRequests)],
     ["work_item.yardstick.continuation", lazyHandler(() => import("./work_items/yardstick_source.ts"), ({validateWorkYardstickContinuation}) => validateWorkYardstickContinuation)],
+    ["work_item.lifecycle.evaluate", lazyHandler(() => import("./work_items/lifecycle_policy.ts"), ({evaluateWorkItemLifecyclePolicy}) => evaluateWorkItemLifecyclePolicy)],
     ["explore.finding.admit", lazyHandler(() => import("./capabilities/explore_work_finding.ts"), ({admitExploreWorkFinding}) => admitExploreWorkFinding)],
     ["explore.finding.receipt", lazyHandler(() => import("./work_items/yardstick_decision.ts"), ({projectExploreFindingReceipt}) => projectExploreFindingReceipt)],
     ["explore.configuration.resolve", lazyHandler(() => import("./capabilities/explore_configuration.ts"), ({resolveExploreConfiguration}) => resolveExploreConfiguration)],
