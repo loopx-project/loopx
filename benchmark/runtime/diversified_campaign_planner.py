@@ -169,7 +169,12 @@ def plan_diversified_campaign(
             f"(pass formal_abba=False / --diagnostic for a non-formal diagnostic plan)"
         )
 
-    effective_formal_abba = bool(formal_abba and budget_tier != "smoke" and diversity_gate_passed)
+    effective_formal_abba = bool(
+        formal_abba
+        and budget_tier == "long_horizon"
+        and diversity_gate_passed
+        and min_active >= FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS
+    )
 
     regression_sentinel_included = bool(
         (selection.get("coverage_summary") or {}).get("regression_sentinel_included", False)
@@ -220,7 +225,7 @@ def plan_diversified_campaign(
                         "control_plane_overhead_ceiling": CONTROL_PLANE_OVERHEAD_CEILING,
                         "formal_eligible_policy": (
                             "formal_8h_pure_active_per_slot"
-                            if effective_formal_abba and budget_tier == "long_horizon"
+                            if effective_formal_abba
                             else "diagnostic_only"
                         ),
                     }

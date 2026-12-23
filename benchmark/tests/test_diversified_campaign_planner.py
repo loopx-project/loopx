@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import subprocess
+import sys
 import pytest
 
 from benchmark.runtime.diversified_campaign_planner import (
@@ -287,3 +289,38 @@ def test_monotony_concentration_gate_rejects_formal_plan_and_clears_diagnostic_f
         b["formal_eligible_policy"] == "formal_8h_pure_active_per_slot"
         for b in balanced["abba_schedule"]
     )
+
+
+def test_short_and_medium_tiers_align_top_level_formal_abba_with_diagnostic_blocks() -> None:
+    for tier in ("short", "medium"):
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "benchmark.runtime.diversified_campaign_planner",
+                "--budget-tier",
+                tier,
+                "--min-active-seconds",
+                "0",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        parsed = json.loads(proc.stdout)
+        assert parsed["budget_tier"] == tier
+        assert parsed["formal_abba"] is False
+        assert parsed["capacity_summary"]["total_min_active_compute_seconds"] == 0
+        assert len(parsed["abba_schedule"]) == 16
+        assert all(
+            block["formal_eligible_policy"] == "diagnostic_only"
+            for block in parsed["abba_schedule"]
+        )
+
+    # Even with >=28800s min active seconds, non-long_horizon tiers stay diagnostic_only & formal_abba=False.
+    catalog = load_golden_cases_catalog()
+    med_8h = plan_diversified_campaign(catalog, budget_tier="medium", formal_abba=True)
+    assert med_8h["formal_abba"] is False
+    assert all(b["formal_eligible_policy"] == "diagnostic_only" for b in med_8h["abba_schedule"])
+
