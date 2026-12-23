@@ -692,7 +692,7 @@ def refresh_state_run(
         )
         # The journal owns the validated Host reply. Store only its locator on
         # the original work record, never on the spend or as a mutation input.
-        if isinstance(turn_journal_key, str) and todo_id:
+        if isinstance(turn_journal_key, str) and (todo_id or bool(record.get("work_lane_obligation_id"))):
             from .control_plane.turn_driver.journal_store import TURN_KEY_RE
 
             if TURN_KEY_RE.fullmatch(turn_journal_key):
