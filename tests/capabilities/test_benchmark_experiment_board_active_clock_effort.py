@@ -100,9 +100,10 @@ def test_experiment_board_accepts_active_clock_and_3d_overhead_and_aggregates_cl
     assert sel["excluded_non_active_ms"]["denominator"] == 2
     assert sel["control_plane_wall_overhead_ratio"]["under_5pct"] is True
     assert sel["control_plane_context_overhead_ratio"]["max"] == pytest.approx(0.024)
-    # Tool overhead reported only on 1 row -> denominator stays 1 (missing is never coerced to 0).
+    # Tool overhead reported only on 1 of 2 rows -> denominator stays 1 and under_5pct stays None (fail-closed).
     assert sel["control_plane_tool_overhead_ratio"]["denominator"] == 1
     assert sel["control_plane_tool_overhead_ratio"]["mean"] == pytest.approx(0.008)
+    assert sel["control_plane_tool_overhead_ratio"]["under_5pct"] is None
 
     term = aggregate_terminal_effort(loaded)
     assert term["active_compute_ms"] == {
@@ -139,6 +140,11 @@ def test_overhead_ge_5pct_sets_under_5pct_false_and_omitted_rows_stay_backward_c
     assert sel_over["control_plane_context_overhead_ratio"]["under_5pct"] is False
     assert sel_over["control_plane_context_overhead_ratio"]["max"] == pytest.approx(0.051)
     assert "control_plane_tool_overhead_ratio" not in sel_over
+
+    # Partial coverage with a >=5% violation must still fail closed (under_5pct is False).
+    sel_partial_over: Any = aggregate_selected_effort([legacy_row, over_row])
+    assert sel_partial_over["control_plane_context_overhead_ratio"]["denominator"] == 1
+    assert sel_partial_over["control_plane_context_overhead_ratio"]["under_5pct"] is False
 
 
 def test_fail_closed_when_active_or_sum_exceeds_wall_or_overhead_invalid() -> None:

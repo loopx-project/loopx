@@ -70,16 +70,23 @@ def aggregate_selected_effort(rows: Sequence[PayloadView]) -> Payload:
                 "mean": statistics.fmean(values),
                 "median": statistics.median(values),
             }
+    total_rows = len(rows)
     for field in CONTROL_PLANE_OVERHEAD_EFFORT_FLOAT_FIELDS:
         values = [float(value) for value in _reported_effort_values(rows, field)]
         if values:
             max_val = max(values)
+            if max_val >= CONTROL_PLANE_OVERHEAD_MAX_RATIO:
+                under_5pct: bool | None = False
+            elif len(values) < total_rows:
+                under_5pct = None
+            else:
+                under_5pct = True
             output[field] = {
                 "denominator": len(values),
                 "mean": statistics.fmean(values),
                 "median": statistics.median(values),
                 "max": max_val,
-                "under_5pct": max_val < CONTROL_PLANE_OVERHEAD_MAX_RATIO,
+                "under_5pct": under_5pct,
             }
     return output
 
