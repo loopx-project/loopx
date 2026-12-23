@@ -237,6 +237,11 @@
     "loopx/worker_bridge.py": {
       "any_count": 15,
       "dict_any_count": 14
+    },
+    "loopx/control_plane/turn_driver/executor.py": {
+      "any_count": 300,
+      "dict_any_count": 300,
+      "lines": 2007
     }
   },
   "schema_version": "control_plane_module_metric_baseline_v0"
