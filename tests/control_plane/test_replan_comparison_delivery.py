@@ -83,3 +83,34 @@ def test_review_keeps_all_work_but_defers_extra_validation_to_exact_read(tmp_pat
     assert report["validation_evidence_omitted"] == 1
     full = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]["agent_report"]
     assert full["validation_evidence"] == ["One observation.", "Additional detail."]
+
+
+def test_historical_surface_diversity_does_not_starve_recent_journaled_work_reports(tmp_path):
+    def change(i, work, journal):
+        if i < 28:
+            work.pop("turn_journal_key", None)
+            work["todo_id"] = f"todo_hist_{i:02d}"
+            work["settlement_identity"]["todo_id"] = work["todo_id"]
+            work["settlement_identity"]["effect_id"] = (
+                f"{GOAL_ID}:{work['agent_id']}:{work['todo_id']}:patch-{i}"
+            )
+            work["health_check"] = f"Historical surface check {i}."
+            work["progress_observation"] = {
+                "schema_version": "typed_progress_observation_v0",
+                "result_class": "advanced",
+                "surface_id": f"surface_{i:02d}",
+                "work_item_id": work["todo_id"],
+                "fingerprint": f"{i:016x}",
+            }
+
+    review, args = _review(tmp_path, change=change, count=30)
+    examples = review["work_comparison"]["examples"]
+    assert len(review["evidence"]) == 24
+    recent_items = [item for item in examples if "agent_report" in item]
+    assert [item["agent_report"]["work_evidence"][1] for item in recent_items] == [
+        "Added exception 29 for short edits.",
+        "Added exception 28 for short edits.",
+    ]
+    for item in recent_items:
+        read = project_replan_context(**args, evidence_ref=item["evidence_ref"])["evidence"]
+        assert read["agent_report"]["work_evidence"] == item["agent_report"]["work_evidence"]

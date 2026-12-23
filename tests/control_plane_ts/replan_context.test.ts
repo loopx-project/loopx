@@ -1093,3 +1093,52 @@ test("periodic review can compare successful work before a metric or a repair fa
     assert.deepEqual(sample(review([third, other])), []);
   }
 });
+
+test("historical surface diversity cannot starve recent periodic-review leads out of shown or work_comparison", () => {
+  const historical = Array.from({length: 30}, (_, idx) => {
+    const base = pair(idx + 1, `todo_hist_${idx}`)[0];
+    return {
+      ...base,
+      delivery_outcome: "outcome_progress",
+      health_check: `Historical check ${idx}`,
+      progress_observation: {
+        ...progress,
+        work_item_id: `todo_hist_${idx}`,
+        surface_id: `surface_${idx}`,
+        fingerprint: `fp_${String(idx).padStart(4, "0")}`,
+        result_class: "advanced",
+      },
+    };
+  });
+  const makeJournaledWork = (minute: number, todo: string, keyHex: string): SourcedRow => {
+    const base = pair(minute, todo)[0];
+    return {
+      ...base,
+      delivery_outcome: "outcome_progress",
+      progress_observation: null,
+      health_check: `Recent repair ${minute}`,
+      _source_facts: {...base._source_facts, turn_journal_key: "sha256:" + keyHex.repeat(64)},
+    };
+  };
+  const repairA = makeJournaledWork(40, "todo_repair_a", "a");
+  const unrelated = makeJournaledWork(45, "todo_unrelated", "b");
+  const repairB = makeJournaledWork(50, "todo_repair_b", "c");
+  const sparseTrigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: repairB.generated_at,
+    latest_generated_at: repairB.generated_at,
+  };
+  const result = projectReplanContext({
+    ...request,
+    rows: [...historical, repairA, unrelated, repairB],
+    obligation: {...request.obligation, triggers: [sparseTrigger]},
+  });
+  const shown = evidenceRows(result);
+  assert.equal(shown.length, 24);
+  const examples = ((result.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.deepEqual(examples.map(item => item.todo_id), ["todo_repair_b", "todo_unrelated", "todo_repair_a"]);
+  for (const item of examples) {
+    assert.ok(shown.some(entry => entry.evidence_ref === item.evidence_ref), "every work_comparison example must appear in shown");
+  }
+});
