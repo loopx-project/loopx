@@ -1339,7 +1339,10 @@ function addTurnSummaries(items: Item[], finished: Map<string, string | undefine
 
   for (const it of items) {
     // A fork's mark stands between turns: after everything of the turn before it, summaries included.
-    if (it.kind === 'user' || it.kind === 'fork') flush();
+    // Steered guidance belongs to the active turn and must not split its final summary in two.
+    const sameTurnSteer = it.kind === 'user' && it.steered && turnItems.length > 0
+      && (turnItems[0] as { turnId?: string }).turnId === it.turnId;
+    if ((it.kind === 'user' && !sameTurnSteer) || it.kind === 'fork') flush();
     if (it.kind === 'fork') out.push(it);
     else turnItems.push(it);
   }

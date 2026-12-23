@@ -1284,3 +1284,32 @@ test('single channels are one quiet line, and a batch that cannot say what it ho
   assert.equal(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }] }), null);
   assert.deepEqual(turnChannel({ kind: 'mixed', count: 2, parts: [{ kind: 'nonsense' }, { kind: 'person', text: '话' }] })!.parts, [{ kind: 'person', text: '话' }]);
 });
+
+test('turn.steered keeps pre-steer work above, post-steer work below, updates pre-steer tool in place, and emits one summary at turn end', () => {
+  const replay = buildTimeline([
+    ev('turn.started', { text: 'start' }),
+    ev('tool.start', { id: 's1', kind: 'execute', status: 'in_progress', title: 'first cmd' }),
+    ev('message.delta', { text: 'A' }),
+    ev('turn.steered', { text: 'also B' }),
+    ev('tool.start', { id: 's2', kind: 'execute', status: 'in_progress', title: 'second cmd' }),
+    ev('tool.end', { id: 's1', status: 'completed', output: 'ok' }),
+    ev('message.delta', { text: 'B' }),
+    ev('turn.done'),
+  ]);
+  const summary = replay.items.map(item => {
+    if (item.kind === 'user') return `${item.steered ? 'steer' : 'user'}:${item.text}`;
+    if (item.kind === 'assistant') return `assistant:${item.text}`;
+    if (item.kind === 'work') return `work:${item.steps.map(s => `${s.id}=${s.status}`).join(',')}`;
+    if (item.kind === 'actions') return `actions:${item.turnId}`;
+    return item.kind;
+  });
+  assert.deepEqual(summary, [
+    'user:start',
+    'work:s1=completed',
+    'assistant:A',
+    'steer:also B',
+    'work:s2=interrupted',
+    'assistant:B',
+    'actions:t1',
+  ]);
+});

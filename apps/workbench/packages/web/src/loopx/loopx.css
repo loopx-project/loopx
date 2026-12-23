@@ -2083,6 +2083,8 @@ button.goal-task-session { padding-inline: 7px; }
 .original-queue-tray .original-queue-error { margin: 2px 4px 0; }
 
 /* Steered input is its own right-aligned user turn, never nested in thinking steps. */
+.original-live-turn-segments { display: flex; flex-direction: column; }
+.original-live-segment { margin: 8px 0 6px; }
 .original-steered-list { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 14px; }
 .original-steered-badge {
   align-self: flex-end; margin: 0 2px 3px 0; color: var(--muted);
@@ -2090,6 +2092,13 @@ button.goal-task-session { padding-inline: 7px; }
 }
 .original-steered-message .bubble { max-width: min(85%, 600px); }
 .original-steered-live { margin-top: 4px; }
+.steward-work-steer-divider {
+  display: flex; align-items: baseline; gap: 6px; margin: 6px 0; padding: 4px 8px;
+  border-left: 2px solid var(--border-strong); color: var(--muted); font-size: 12px; line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.steward-work-steer-badge { flex: 0 0 auto; font-size: 10.5px; font-weight: 600; color: var(--muted); }
+.steward-work-steer-text { min-width: 0; color: var(--text); }
 @media (max-width: 640px) {
   .original-queue-tray { padding-inline: 0; }
   .original-queue-tray .queue-item { gap: 4px; padding-left: 7px; }

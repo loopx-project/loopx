@@ -3356,3 +3356,28 @@ test('explicit executor override (user_explicit with configured_endpoint null) s
   assert.deepEqual(opens, [{ context_kind: 'manager' }]);
   assert.equal(ui.root.findByProps({ 'data-testid': 'steward-model-trigger' }).props.title, 'codex · gpt-5.4 · high');
 });
+
+test('StewardConversation splits live SSE turn.steered segments in chronological order and hides duplicate persisted steers', async ctx => {
+  const h = await runningSteward(ctx, false, true);
+  const stream = h.streams.get('t1')!;
+  const push = (id: string, kind: string, payload: Record<string, unknown>) =>
+    stream.enqueue(new TextEncoder().encode(`id: ${id}\nevent: ${kind}\ndata: ${JSON.stringify({ kind, payload })}\n\n`));
+  await act(async () => {
+    push('1', 'agent.phase', { label: 'Pre', step: { id: 'sp-1', kind: 'command', state: 'completed', title: 'STEWARD_PRE_STEP' } });
+    push('2', 'answer.delta', { text: 'STEWARD_PRE_NOTE' });
+    push('3', 'turn.steered', { client_ingress_id: 'ing-s1', message_id: 'steer-s1', message: 'Check mobile spacing' });
+    push('4', 'agent.phase', { label: 'Post', step: { id: 'sp-2', kind: 'command', state: 'running', title: 'STEWARD_POST_STEP' } });
+    push('5', 'answer.delta', { text: 'STEWARD_POST_ANSWER' });
+    await tick(); await tick();
+  });
+  const html = h.view();
+  const order = [
+    html.indexOf('STEWARD_PRE_NOTE'),
+    html.indexOf('Check mobile spacing'),
+    html.indexOf('STEWARD_POST_ANSWER'),
+  ];
+  assert.ok(order.every(index => index >= 0), `expected markers in steward view: ${JSON.stringify(order)}`);
+  assert.ok(order[0]! < order[1]! && order[1]! < order[2]!, `steward steer out of order: ${JSON.stringify(order)}`);
+  assert.equal(h.ui.root.findAllByProps({ 'data-original-steered': 'true' }).length, 1);
+  assert.doesNotMatch(html, /已送达当前回合/);
+});

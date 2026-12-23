@@ -3,7 +3,7 @@ import { test, type TestContext } from 'node:test';
 import * as React from 'react';
 import { act, create, type ReactTestInstance, type ReactTestRenderer } from 'react-test-renderer';
 import { setLocale } from '../src/i18n/index.js';
-import { applyManagerEvent, parseSseFrame, readManagerWork, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
+import { applyManagerEvent, isSteeredManagerMessage, parseSseFrame, readManagerWork, resolveSteeredDisplay, streamManagerEvents, type ManagerEvent, type ManagerTurn } from '../src/loopx/manager.js';
 import { resolveTurnTimeBounds, StoredTurnWork, storedTurnWork } from '../src/components/StoredTurnWork.js';
 import { setLoopxHostId } from '../src/loopx/host-url.js';
 import { FileLinkJump } from '../src/components/EntityMarkdown.js';
@@ -624,4 +624,105 @@ test('StoredTurnWork inside FileLinkJump shortens paths via roots while passing 
   assert.equal(targetBtn.children.join(''), 'apps/workbench/packages/web/src/App.tsx');
   await press(targetBtn);
   assert.deepEqual(opened, [fullPath]);
+});
+
+test('multi-steer live SSE splits segments cleanly, dedupes repeats, keeps pre-steer step updates in place, and bounds total work', () => {
+  const steer = (id: string, ingress: string, messageId?: string, extra: Record<string, unknown> = {}): ManagerEvent => ({
+    id,
+    kind: 'turn.steered',
+    payload: { client_ingress_id: ingress, ...(messageId ? { message_id: messageId } : {}), ...extra },
+  });
+  const events: ManagerEvent[] = [
+    delta('Pre note'),
+    work('pre-1', 'running'),
+    delta('Waiting note'),
+    steer('e1', 'ing-1', 'steer-1', { message: 'First steer' }),
+    steer('e1-dup', 'ing-1', 'steer-1', { message: 'First steer' }),
+    delta('Mid note'),
+    work('mid-1', 'completed'),
+    delta('Mid trailing'),
+    // Late completion of a pre-steer running command must update segment 0 in place
+    // without cutting the mid-steer answer or duplicating into segment 1.
+    work('pre-1', 'completed'),
+    steer('e2', 'ing-2', undefined, { queued_turn_id: 'q-9' }),
+    work('post-1', 'completed'),
+    delta('Final answer'),
+  ];
+  const folded = events.reduce(applyManagerEvent, idle);
+  assert.equal(folded.segments?.length, 2);
+  assert.deepEqual(folded.segments?.[0]?.workSteps.map(s => [s.id, s.note, s.state]), [
+    ['pre-1', 'Pre note', 'completed'],
+  ]);
+  assert.equal(folded.segments?.[0]?.answer, 'Waiting note');
+  assert.equal(folded.segments?.[0]?.steered.clientIngressId, 'ing-1');
+  assert.deepEqual(folded.segments?.[1]?.workSteps.map(s => [s.id, s.note, s.state]), [
+    ['mid-1', 'Mid note', 'completed'],
+  ]);
+  assert.equal(folded.segments?.[1]?.answer, 'Mid trailing');
+  assert.equal(folded.segments?.[1]?.steered.queuedTurnId, 'q-9');
+  assert.deepEqual(folded.workSteps?.map(s => [s.id, s.note, s.state]), [
+    ['post-1', undefined, 'completed'],
+  ]);
+  assert.equal(folded.answer, 'Final answer');
+
+  for (const kind of ['turn.completed', 'turn.failed', 'turn.interrupted']) {
+    const ended = applyManagerEvent(folded, { id: 'end', kind, payload: {} });
+    assert.deepEqual(ended.segments, []);
+    assert.deepEqual(ended.workSteps, []);
+  }
+
+  // Overflow past LIVE_WORK_LIMIT (80) across segments still keeps total steps bounded at 80.
+  let overflow = idle;
+  for (let i = 0; i < 50; i++) overflow = applyManagerEvent(overflow, work(`a-${i}`));
+  overflow = applyManagerEvent(overflow, steer('s1', 'ing-overflow', 'steer-ov'));
+  for (let i = 0; i < 40; i++) overflow = applyManagerEvent(overflow, work(`b-${i}`));
+  const total = (overflow.segments?.reduce((sum, seg) => sum + seg.workSteps.length, 0) ?? 0) + (overflow.workSteps?.length ?? 0);
+  assert.equal(total, 80);
+  assert.equal(overflow.earlierSteps, true);
+  assert.equal(overflow.segments?.[0]?.workSteps.length, 40);
+  assert.equal(overflow.segments?.[0]?.workSteps[0]?.id, 'a-10');
+  assert.equal(overflow.workSteps?.length, 40);
+});
+
+test('readManagerWork and StoredTurnWork split pre/post steps around turn.steered without note bleed', async t => {
+  localSession(t);
+  const events: ManagerEvent[] = [
+    { id: '1', kind: 'turn.started', payload: {} },
+    delta('Pre progress'),
+    work('pre-1', 'running'),
+    delta('Unattached pre-steer prose'),
+    { id: '2', kind: 'turn.steered', payload: { client_ingress_id: 'ing-1', message_id: 'steer-1' } },
+    work('post-1', 'completed'),
+    work('pre-1', 'completed'),
+    delta('Final answer'),
+  ];
+  t.mock.method(globalThis, 'fetch', async () => new Response(events.map(e => frame(e)).join('') + terminal()));
+  const replay = await readManagerWork(undefined, 'sess', 't-steer', new AbortController().signal);
+  assert.equal(replay.segments?.length, 2);
+  assert.deepEqual(replay.segments?.[0]?.steps.map(s => [s.id, s.note, s.state]), [
+    ['pre-1', 'Pre progress', 'completed'],
+  ]);
+  assert.deepEqual(replay.segments?.[1]?.steps.map(s => [s.id, s.note, s.state]), [
+    ['post-1', undefined, 'completed'],
+  ]);
+  assert.equal(replay.count, 2);
+
+  const history = [
+    { id: 'u1', role: 'user' as const, turnId: 't-steer', createdAt: null, text: 'Initial task' },
+    { id: 'steer-1', role: 'user' as const, turnId: 't-steer', createdAt: null, text: 'Also check mobile' },
+    { id: 'a1', role: 'agent' as const, turnId: 't-steer', createdAt: null, text: 'Final answer' },
+  ];
+  assert.equal(isSteeredManagerMessage(history[1]!), true);
+  assert.equal(isSteeredManagerMessage(history[0]!), false);
+  assert.equal(resolveSteeredDisplay({ clientIngressId: 'ing-1', messageId: 'steer-1' }, history, [], 'fallback').text, 'Also check mobile');
+
+  let ui!: ReactTestRenderer;
+  await act(async () => {
+    ui = create(storedTurnWork(history, 'tok', 'sess')(history[2]!)!);
+  });
+  t.after(() => act(async () => ui.unmount()));
+  await press(ui.root.findByProps({ 'data-stored-turn-work': 't-steer' }));
+  const serialized = JSON.stringify(ui.toJSON());
+  assert.match(serialized, /Pre progress.*已插入本轮.*Also check mobile.*已运行 1 条命令/);
+  assert.doesNotMatch(serialized, /Unattached pre-steer prose/);
 });

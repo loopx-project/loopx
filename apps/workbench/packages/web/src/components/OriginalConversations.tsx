@@ -2,7 +2,7 @@ import { randomUuid } from '../random-id';
 import { ConversationSkeleton } from './ConversationSkeleton';
 import { ObserveManagedActivity } from '../loopx/use-managed-sidebar';
 import { originalLocation, VisibleOriginal } from '../update-conversation';
-import { useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -36,7 +36,11 @@ import {
 import {
   applyManagerEvent,
   applyOlderManagerHistoryPage,
+  isSteeredManagerMessage,
+  matchesSteeredMessage,
+  matchesSteeredUpdate,
   reconcileManagerSnapshot,
+  resolveSteeredDisplay,
   type ManagerHistoryReconcileResult,
   parseManagerActiveTurn,
   interruptManagerTurn,
@@ -122,7 +126,7 @@ type View =
   | { kind: 'list'; rows: OriginalConversation[]; instance: string | null }
   | ({ kind: 'history'; imagesEnabled: boolean; steering?: { images: boolean } } & ManagerHistoryReconcileResult);
 
-type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
+type LiveTurnView = Pick<ManagerTurn, 'turnId' | 'startedAt' | 'segments' | 'answer' | 'steps' | 'workSteps' | 'earlierSteps' | 'error'>;
 
 export function ContinuationSwitch({ checked, disabled, onChange, launching, handoff, compact, menu = false, hint }: {
   checked: boolean; disabled: boolean; onChange: () => void; launching?: boolean; handoff?: boolean;
@@ -842,10 +846,10 @@ function AgentConversations({
             if (streamController.signal.aborted) return;
             if (event.kind === 'turn.steered') queue.observeSteer(activeTurn.turnId, event.payload);
             fold = applyManagerEvent(fold, event);
-            const { answer, steps, workSteps, earlierSteps, startedAt, error } = fold;
+            const { answer, segments, steps, workSteps, earlierSteps, startedAt, error } = fold;
             setLiveTurn(prev => {
               if (prev?.turnId !== activeTurn.turnId) return prev;
-              return { ...prev, answer, steps, workSteps, earlierSteps, startedAt, error };
+              return { ...prev, answer, segments, steps, workSteps, earlierSteps, startedAt, error };
             });
           },
         });
@@ -1099,8 +1103,18 @@ function AgentConversations({
   }
 
   const { visibleMessages, liveSteered } = queue;
-  const steeredBubbles = liveSteered.length ? <div className="original-steered-list" data-steered-list="true">
-    {liveSteered.map((item, index) => <div
+  const history = view.kind === 'history' ? view.messages : [];
+  const activeLiveTurn = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? liveTurn : null;
+  const liveSegments = activeLiveTurn?.segments ?? [];
+  const liveSteers = liveSegments.map(segment => segment.steered);
+  const renderedMessages = liveSteers.length
+    ? visibleMessages.filter(message => !liveSteers.some(steer => matchesSteeredMessage(message, steer)))
+    : visibleMessages;
+  const unplacedSteered = liveSteers.length
+    ? liveSteered.filter(update => !liveSteers.some(steer => matchesSteeredUpdate(update, steer)))
+    : liveSteered;
+  const steeredBubbles = unplacedSteered.length ? <div className="original-steered-list" data-steered-list="true">
+    {unplacedSteered.map((item, index) => <div
       key={item.messageId || item.clientIngressId || item.id || index}
       className="row user original-steered-message original-steered-live"
       data-original-steered="true" data-steer-id={item.clientIngressId || item.id || undefined}>
@@ -1114,30 +1128,98 @@ function AgentConversations({
     </div>)}
   </div> : null;
 
-  const liveBubble = view.kind === 'history' && liveTurn && !preparationIds.has(liveTurn.turnId) ? (
-    <div className="row assistant streaming original-live-turn" data-live-turn={liveTurn.turnId}>
-      <div className="original-live-surface">
-        <StewardWorkSteps
-          key={liveTurn.turnId}
-          live
-          turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
-          startedAt={liveTurn.startedAt}
-          statusSteps={liveTurn.steps}
-          steps={liveTurn.workSteps ?? []}
-          earlierSteps={liveTurn.earlierSteps}
-          roots={effectiveRoots}
-          onOpenFile={onOpenFile}
-        />
-        {liveTurn.answer && <div className="original-live-answer">
-          <TurnResultMessage text={liveTurn.answer}><EntityMarkdown className="markdown original-answer" text={liveTurn.answer} done={false} /></TurnResultMessage>
-        </div>}
-        {liveTurn.error && <p role="alert" className="goal-failure">{liveTurn.error}</p>}
+  const liveBubble = activeLiveTurn ? (
+    liveSegments.length > 0 ? (
+      <div className="original-live-turn-segments" data-live-turn={activeLiveTurn.turnId}>
+        {liveSegments.map((segment, index) => {
+          const steered = resolveSteeredDisplay(segment.steered, history, liveSteered, t('loopx.original.steerSent'));
+          const segmentLive = segment.workSteps.some(step => step.state === 'running');
+          const hasAssistant = segment.workSteps.length > 0 || Boolean(segment.answer);
+          return <Fragment key={`${activeLiveTurn.turnId}:seg:${index}`}>
+            {hasAssistant && (
+              <div className="row assistant original-live-turn original-live-segment">
+                <div className="original-live-surface">
+                  {segment.workSteps.length > 0 && (
+                    <StewardWorkSteps
+                      key={`${activeLiveTurn.turnId}:steps:${index}`}
+                      live={segmentLive}
+                      startedAt={index === 0 ? activeLiveTurn.startedAt : undefined}
+                      statusSteps={segmentLive ? segment.steps : []}
+                      steps={segment.workSteps}
+                      earlierSteps={segment.earlierSteps}
+                      roots={effectiveRoots}
+                      onOpenFile={onOpenFile}
+                    />
+                  )}
+                  {segment.answer && (
+                    <div className="original-live-answer">
+                      <TurnResultMessage text={segment.answer}>
+                        <EntityMarkdown className="markdown original-answer" text={segment.answer} done />
+                      </TurnResultMessage>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+            <div
+              className="row user original-steered-message original-steered-live"
+              data-original-steered="true"
+              data-steer-id={steered.steerId}
+            >
+              <span className="original-steered-badge" data-original-steered-badge="true">
+                {t('loopx.original.steeredBadge')}
+              </span>
+              <div className="bubble">
+                <ConversationImages images={steered.images} />
+                <ChatMessagePreview text={steered.text}>{steered.text}</ChatMessagePreview>
+              </div>
+            </div>
+          </Fragment>;
+        })}
+        <div className="row assistant streaming original-live-turn">
+          <div className="original-live-surface">
+            <StewardWorkSteps
+              key={`${activeLiveTurn.turnId}:steps:${liveSegments.length}`}
+              live
+              turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+              startedAt={activeLiveTurn.startedAt}
+              statusSteps={activeLiveTurn.steps}
+              steps={activeLiveTurn.workSteps ?? []}
+              earlierSteps={activeLiveTurn.earlierSteps}
+              roots={effectiveRoots}
+              onOpenFile={onOpenFile}
+            />
+            {activeLiveTurn.answer && <div className="original-live-answer">
+              <TurnResultMessage text={activeLiveTurn.answer}><EntityMarkdown className="markdown original-answer" text={activeLiveTurn.answer} done={false} /></TurnResultMessage>
+            </div>}
+            {activeLiveTurn.error && <p role="alert" className="goal-failure">{activeLiveTurn.error}</p>}
+          </div>
+        </div>
       </div>
-    </div>
+    ) : (
+      <div className="row assistant streaming original-live-turn" data-live-turn={activeLiveTurn.turnId}>
+        <div className="original-live-surface">
+          <StewardWorkSteps
+            key={`${activeLiveTurn.turnId}:steps:0`}
+            live
+            turnState={activeTurn?.status === 'interrupting' ? 'stopping' : 'streaming'}
+            startedAt={activeLiveTurn.startedAt}
+            statusSteps={activeLiveTurn.steps}
+            steps={activeLiveTurn.workSteps ?? []}
+            earlierSteps={activeLiveTurn.earlierSteps}
+            roots={effectiveRoots}
+            onOpenFile={onOpenFile}
+          />
+          {activeLiveTurn.answer && <div className="original-live-answer">
+            <TurnResultMessage text={activeLiveTurn.answer}><EntityMarkdown className="markdown original-answer" text={activeLiveTurn.answer} done={false} /></TurnResultMessage>
+          </div>}
+          {activeLiveTurn.error && <p role="alert" className="goal-failure">{activeLiveTurn.error}</p>}
+        </div>
+      </div>
+    )
   ) : null;
 
   const earlier = initial && view.kind === 'history' ? view.historyPage?.prevCursor : null;
-  const history = view.kind === 'history' ? view.messages : [];
   const processFor = storedTurnWork(history, token, selected?.sessionId, activeTurn?.turnId, undefined, {
     roots: effectiveRoots,
     onOpenFile,
@@ -1518,9 +1600,8 @@ function AgentConversations({
       {earlierError && <p className="steward-history-more-error" role="alert">{t('loopx.stewardHistory.loadEarlierFailed')}</p>}
     </div>}
     {directReader && !initial && <>{liveBubble}{steeredBubbles}</>}
-    {view.kind === 'history' && (visibleMessages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(visibleMessages) : visibleMessages).map(message => {
-      const steered = message.role === 'user' && message.origin !== 'native_loopx'
-        && Boolean(message.clientIngressId || message.id.startsWith('steer-') || (message.turnId && queue.promoted.has(message.turnId)));
+    {view.kind === 'history' && (renderedMessages.length ? <ol className="original-messages">{(directReader && !initial ? newestTurnsFirst(renderedMessages) : renderedMessages).map(message => {
+      const steered = isSteeredManagerMessage(message, queue.promoted);
       return <li key={message.id} data-message-key={message.id}
         data-original-system-turn={message.role === 'user' && message.origin === 'native_loopx' ? 'native_loopx' : undefined}
         data-original-steered-message={steered ? 'true' : undefined}
