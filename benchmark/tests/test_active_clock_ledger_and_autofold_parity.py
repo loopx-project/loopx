@@ -330,3 +330,47 @@ def test_overhead_strict_5pct_boundary_and_partial_3d_fail_closed(tmp_path: Path
     assert partial_under["context_tokens"]["within_limit"] is None
     assert partial_under["all_dimensions_measured"] is False
     assert partial_under["all_dimensions_within_limit"] is None
+
+
+def test_reopen_append_preserves_jsonl_boundary_when_trailing_newline_missing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Normal newline control
+    normal_path = tmp_path / "normal.jsonl"
+    first_normal = ActiveClockLedger.open(normal_path)
+    first_normal.append_interval("active_compute", 0.0, 1.0)
+    reopened_normal = ActiveClockLedger.open(normal_path)
+    reopened_normal.append_interval("active_compute", 1.0, 2.0)
+    assert main(["summarize", "--ledger", str(normal_path), "--min-active-seconds", "2"]) == 0
+    normal_summary = json.loads(capsys.readouterr().out)
+    assert normal_summary["record_count"] == 2
+    assert normal_summary["active_compute_seconds"] == pytest.approx(2.0)
+
+    # 2. Valid final JSON object with missing trailing newline -> reopen + append MUST restore newline boundary
+    no_nl_path = tmp_path / "missing_newline.jsonl"
+    first = ActiveClockLedger.open(no_nl_path)
+    first.append_interval("active_compute", 0.0, 1.0)
+    raw = no_nl_path.read_bytes()
+    assert raw.endswith(b"\n")
+    no_nl_path.write_bytes(raw[:-1])
+
+    reopened = ActiveClockLedger.open(no_nl_path)
+    assert len(reopened.records) == 1
+    reopened.append_interval("active_compute", 1.0, 2.0)
+    assert len(no_nl_path.read_text(encoding="utf-8").splitlines()) == 2
+    assert main(["summarize", "--ledger", str(no_nl_path), "--min-active-seconds", "2"]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["record_count"] == 2
+    assert summary["active_compute_seconds"] == pytest.approx(2.0)
+    assert summary["active_budget_met"] is True
+    assert len(ActiveClockLedger.open(no_nl_path).records) == 2
+
+    # 3. Truncated / corrupt final JSON object MUST still fail closed on open without modifying the file
+    trunc_path = tmp_path / "truncated.jsonl"
+    trunc_ledger = ActiveClockLedger.open(trunc_path)
+    trunc_ledger.append_interval("active_compute", 0.0, 1.0)
+    corrupt_bytes = trunc_path.read_bytes()[:-5]
+    trunc_path.write_bytes(corrupt_bytes)
+    with pytest.raises(ValueError, match="Corrupt ledger JSONL"):
+        ActiveClockLedger.open(trunc_path)
+    assert trunc_path.read_bytes() == corrupt_bytes

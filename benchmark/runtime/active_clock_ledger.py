@@ -319,7 +319,13 @@ class ActiveClockLedger:
 
     def _persist_record(self, record: IntervalRecord) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        encoded = json.dumps(record.to_json_record(), sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
+        prefix = ""
+        if self.path.exists() and self.path.stat().st_size > 0:
+            with self.path.open("rb") as probe:
+                probe.seek(-1, os.SEEK_END)
+                if probe.read(1) != b"\n":
+                    prefix = "\n"
+        encoded = prefix + json.dumps(record.to_json_record(), sort_keys=True, ensure_ascii=True, allow_nan=False) + "\n"
         with self.path.open("a", encoding="utf-8") as stream:
             stream.write(encoded)
             stream.flush()
