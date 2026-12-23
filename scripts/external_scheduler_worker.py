@@ -484,6 +484,67 @@ def _qualified_retryable_turn_host_failure(raw_failure: Any) -> dict[str, Any] |
     }
 
 
+def _turn_work_host_failure_backoff(result: CappedProcessResult) -> int | None:
+    """Reuse TS host_failure and quota.cooldown backoff for uncommitted mode=turn work failures."""
+    if result.failure_kind is not None or result.returncode != 1:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except (UnicodeError, ValueError):
+        return None
+    if (not isinstance(payload, dict)
+            or payload.get("mode") != "turn"
+            or payload.get("timed_out") is not False
+            or payload.get("budget_exhausted") is True
+            or payload.get("pending_turn_retired_reason")
+            or payload.get("frozen_postcondition_paused")
+            or payload.get("frozen_predispatch_paused")
+            or not isinstance(payload.get("turn_execution"), dict)):
+        return None
+    turn_exec = payload["turn_execution"]
+    effects = _mapping(turn_exec.get("effects"))
+    spend_count = turn_exec.get("quota_slot_spend_count")
+    if (turn_exec.get("schema_version") != "loopx_turn_execution_v0"
+            or turn_exec.get("ok") is not False
+            or turn_exec.get("status") != "failed"
+            or turn_exec.get("result_kind") != "host_failure"
+            or turn_exec.get("reason") == "codex_cli_stop_unconfirmed"
+            or type(spend_count) is not int or spend_count != 0
+            or effects.get("state_written") is not False
+            or effects.get("quota_spent") is not False
+            or effects.get("scheduler_acknowledged") is not False):
+        return None
+    raw_failure = turn_exec.get("host_failure")
+    qualified_host = _qualified_retryable_turn_host_failure(raw_failure)
+    if qualified_host is not None:
+        return int(qualified_host["backoff_seconds"])
+    from loopx.control_plane.effect_runtime import effect_runtime_result
+    from loopx.control_plane.turn_driver.host_failure import normalize_host_failure_record
+
+    normalized: dict[str, Any] | None = None
+    if isinstance(raw_failure, dict):
+        try:
+            normalized = normalize_host_failure_record(raw_failure)
+        except (RuntimeError, TypeError, ValueError):
+            normalized = None
+    is_quota = (
+        (normalized is not None and normalized.get("kind") == "quota_exhausted")
+        or (turn_exec.get("error_code") == "quota_exhausted" and normalized is None)
+    )
+    if not is_quota:
+        return None
+    attempt_num = int(normalized["attempt"]) if normalized is not None else 1
+    params: dict[str, Any] = {"quota_attempt": max(1, attempt_num)}
+    reset_seconds = turn_exec.get("quota_reset_seconds")
+    if isinstance(reset_seconds, int) and not isinstance(reset_seconds, bool) and reset_seconds > 0:
+        params["quota_reset_seconds"] = reset_seconds
+    try:
+        cooldown = effect_runtime_result("quota.cooldown", params)
+    except RuntimeError:
+        return None
+    return int(cooldown) if isinstance(cooldown, int) and not isinstance(cooldown, bool) and cooldown > 0 else None
+
+
 def _uncommitted_replan_resumable_turn(
     result: CappedProcessResult, attempt: dict[str, Any],
 ) -> tuple[str, int | None] | None:
@@ -1323,6 +1384,8 @@ def _run_worker_locked(
                             _save_state(state_path, state)
                             if attempt["status"] == "unknown":
                                 _observe_worker_replan(payload, args, attempt, "replan_outcome_unknown")
+                    elif not host_guard and not expected_stop and wake_failed:
+                        turn_host_retry_backoff = _turn_work_host_failure_backoff(wake_result)
                     if observation_unavailable:
                         # Keep the original started Host and its pending witness for reconciliation.
                         _log("status=host_failure_hold kind=unknown reason=host_observation_unavailable "

@@ -82,6 +82,7 @@ from .host_failure import (
     HOST_FAILURE_KINDS,
     BuiltInHostError,
     bind_recovery_native_session,
+    failure_quota_reset_seconds,
 )
 from .host_process_transport import HostRequestFinalizer
 from .session_recovery import HostResultWithStoredSession
@@ -1004,6 +1005,9 @@ def _run_codex_via_oar(
             f"codex_cli_{failure_kind}",
             failure_kind=failure_kind,
             native_session_id=stored_id if recovery == "resume_session" else None,
+            quota_reset_seconds=failure_quota_reset_seconds(
+                loopx_failure, reason=outcome.get("reason"), failure_kind=failure_kind,
+            ),
         )
     stored_id = store_session(native_id)
     if on_usage_observed is not None:

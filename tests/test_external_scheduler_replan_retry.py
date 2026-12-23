@@ -776,3 +776,77 @@ def test_turn_replan_non_retryable_or_unconfirmed_host_failure_fails_closed(
     assert worker.run_worker(args, sleep=lambda _s: None) == 2
     assert len(calls) == 1
     assert observed_statuses == ["replan_outcome_unknown", "replan_outcome_unknown"]
+
+
+def test_builtin_host_error_transports_quota_reset_seconds_through_executor() -> None:
+    from loopx.control_plane.turn_driver.executor import _run_host_runner
+    from loopx.control_plane.turn_driver.host_failure import BuiltInHostError, failure_quota_reset_seconds
+
+    hint = failure_quota_reset_seconds(
+        {"failure_kind": "quota_exhausted"},
+        reason="Usage limit exceeded; resets in 20m",
+        failure_kind="quota_exhausted",
+    )
+    assert hint == 1200
+
+    def failing_runner(_req):
+        raise BuiltInHostError(
+            "codex_cli_quota_exhausted",
+            failure_kind="quota_exhausted",
+            quota_reset_seconds=hint,
+        )
+
+    obs = _run_host_runner({}, runner=failing_runner)
+    assert obs["ok"] is False
+    assert obs["failure_kind"] == "quota_exhausted"
+    assert obs["quota_reset_seconds"] == 1200
+
+
+@pytest.mark.parametrize(
+    ("failure_kind", "attempt", "quota_reset_seconds", "quota_spent", "expected_backoff"),
+    [
+        ("quota_exhausted", 1, 1200, False, 1200),
+        ("quota_exhausted", 1, 5, False, 600),
+        ("quota_exhausted", 2, None, False, 1200),
+        ("rate_limited", 1, None, False, 60),
+        ("unknown", 1, None, False, None),
+        ("quota_exhausted", 1, 1200, True, None),
+    ],
+)
+def test_turn_work_host_failure_backoff_reuses_ts_quota_cooldown_and_guards(
+    failure_kind: str,
+    attempt: int,
+    quota_reset_seconds: int | None,
+    quota_spent: bool,
+    expected_backoff: int | None,
+) -> None:
+    from loopx.control_plane.turn_driver.host_failure import build_host_failure_record
+    from loopx.extensions.process_runtime import CappedProcessResult
+
+    turn_exec: dict[str, object] = {
+        "ok": False,
+        "schema_version": "loopx_turn_execution_v0",
+        "status": "failed",
+        "result_kind": "host_failure",
+        "reason": f"codex_cli_{failure_kind}",
+        "quota_slot_spend_count": 1 if quota_spent else 0,
+        "host_failure": build_host_failure_record(failure_kind, attempt=attempt),
+        "effects": {
+            "host_invoked": True,
+            "state_written": False,
+            "quota_spent": quota_spent,
+            "scheduler_acknowledged": False,
+        },
+    }
+    if quota_reset_seconds is not None:
+        turn_exec["quota_reset_seconds"] = quota_reset_seconds
+    stdout = json.dumps(
+        {
+            "mode": "turn",
+            "ok": False,
+            "timed_out": False,
+            "turn_execution": turn_exec,
+        }
+    ).encode("utf-8")
+    result = CappedProcessResult(returncode=1, stdout=stdout, failure_kind=None)
+    assert worker._turn_work_host_failure_backoff(result) == expected_backoff
