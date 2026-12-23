@@ -3,7 +3,7 @@ import test from "node:test";
 import {createHash} from "node:crypto";
 import {projectReplanContext, validateReplanContext} from "../../loopx/control_plane/work_items/replan_context.ts";
 import {settlementIdentityPayload, type JsonObject} from "../../loopx/control_plane/effect_program.ts";
-import {strideReviewMismatch} from "../../loopx/control_plane/work_items/stride_policy.ts";
+import {normalizeStrideDecision, strideControlContract, strideReviewMismatch} from "../../loopx/control_plane/work_items/stride_policy.ts";
 
 const progress = {schema_version: "typed_progress_observation_v0", result_class: "unchanged",
   surface_id: "surface-a", work_item_id: "todo-a", fingerprint: "same-work"};
@@ -1055,7 +1055,29 @@ test("periodic review can compare successful work before a metric or a repair fa
   assert.deepEqual(sample(review([third, {...second, health_check: third.health_check}])), []);
   assert.deepEqual(sample(review([third, {...second, progress_observation: {...progress,
     work_item_id: "todo_beta", result_class: "advanced"}}])).length, 2);
-  assert.match(String((result.work_comparison as JsonObject).question), /unseen variant and a negative control/);
+  const question = String((result.work_comparison as JsonObject).question);
+  assert.match(question, /unseen variant and a negative control/);
+  assert.match(question, /only the fact that should change/);
+  assert.match(question, /Unrelated work needs no joint action/);
+  assert.doesNotMatch(question, /next_probe/); // Authoring belongs to writeback.
+  const obligation = "replan-" + "a".repeat(16);
+  const plain = strideControlContract(review(input, []), obligation);
+  const control = strideControlContract(result, obligation);
+  const compact = control.compact_authoring as JsonObject;
+  assert.deepEqual(compact.required_probe_fields, ["scope", "minimum_evidence"]);
+  assert.deepEqual(control.required_fields, plain.required_fields);
+  for (const form of [control, compact]) {
+    const example = form.minimal_example as JsonObject;
+    const probe = example.next_probe as JsonObject;
+    assert.match(String(probe.scope), /same pair/);
+    assert.match(String(probe.minimum_evidence), /path reached.*both outcomes/i);
+    assert.deepEqual(normalizeStrideDecision(example)[0]!.next_probe, probe);
+  }
+  // The hint neither changes the ordinary example nor requires a joint experiment.
+  const ordinary = plain.minimal_example as JsonObject;
+  assert.notDeepEqual(ordinary.next_probe, (control.minimal_example as JsonObject).next_probe);
+  assert.deepEqual(normalizeStrideDecision({...control.minimal_example as JsonObject,
+    next_probe: ordinary.next_probe})[0]!.next_probe, ordinary.next_probe);
   assert.deepEqual(sample(review(input, [{...trigger, oldest_counted_generated_at: row(5).generated_at,
     latest_generated_at: row(6).generated_at}])), []);
   for (const other of [third, {...third, generated_at: second.generated_at, observed_at: 2, health_check: "Retry"},
