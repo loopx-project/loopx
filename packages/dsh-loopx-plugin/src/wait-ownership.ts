@@ -175,55 +175,64 @@ export class BackgroundJobWaitRegistry {
    * must stop for owner Pause/Stop, or must drop a duplicate completion wakeup.
    */
   evaluateContinuationAdmission(req: ContinuationAdmissionRequest): ContinuationAdmissionDecision {
-    // Criterion 5: Owner Stop stays authoritative even when prior work is unsettled.
+    // Record terminal state for an owned wakeup job BEFORE enforcing ownerStop so a
+    // completion arriving while paused never leaves a stale live wait after resume.
+    // Unregistered or cross-session wakeupJobId values are ignored here.
+    let ownedSettledBinding: BackgroundJobWaitBinding | null = null
+    let duplicateWakeup = false
+    let remainingAfterWakeup: string[] = []
+    if (req.wakeupJobId) {
+      const bound = this.bindingsByJob.get(req.wakeupJobId)
+      if (bound && bound.sessionId === req.sessionId) {
+        if (this.admittedWakeups.has(req.wakeupJobId)) {
+          duplicateWakeup = true
+          remainingAfterWakeup = this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId)
+        } else {
+          this.admittedWakeups.add(req.wakeupJobId)
+          ownedSettledBinding = this.settleJob(req.wakeupJobId, 'settled', req.sessionId)
+          remainingAfterWakeup = this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId)
+        }
+      } else if (this.admittedWakeups.has(req.wakeupJobId)) {
+        duplicateWakeup = true
+        remainingAfterWakeup = this.liveBlockingJobs(req.sessionId, req.selectedTodoId, req.receiptId ?? null)
+      }
+    }
+
+    // Criterion 5: Owner Stop stays authoritative — never schedule while paused,
+    // even when a completion notification just settled an owned job above.
     if (req.ownerStop) {
       return {
         action: 'stop_owner_pause',
         shouldRun: false,
         reason: 'owner stop remains authoritative over active waits and unsettled turns',
-        blockingJobIds: [],
+        blockingJobIds: remainingAfterWakeup,
       }
     }
 
-    // Criterion 2: Validate wakeupJobId ownership and deduplicate completion wakeups.
-    if (req.wakeupJobId) {
-      const bound = this.bindingsByJob.get(req.wakeupJobId)
-      if (bound && bound.sessionId === req.sessionId) {
-        if (this.admittedWakeups.has(req.wakeupJobId)) {
-          return {
-            action: 'skip_duplicate_wakeup',
-            shouldRun: false,
-            reason: `wakeup for job ${req.wakeupJobId} was already admitted`,
-            blockingJobIds: this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId),
-          }
-        }
-        this.admittedWakeups.add(req.wakeupJobId)
-        this.settleJob(req.wakeupJobId, 'settled')
-        const remainingBlocking = this.liveBlockingJobs(bound.sessionId, bound.todoId, bound.receiptId)
-        if (remainingBlocking.length > 0 && !req.hasIndependentExecutableTodo && !req.hasOwedSettlementOrReplan) {
-          return {
-            action: 'wait_for_owned_job',
-            shouldRun: false,
-            reason: `job ${req.wakeupJobId} completed, but owned sibling job(s) remain live for the same work`,
-            blockingJobIds: remainingBlocking,
-          }
-        }
-        return {
-          action: 'run_now',
-          shouldRun: true,
-          reason: `job ${req.wakeupJobId} completed; admit single continuation wakeup`,
-          blockingJobIds: remainingBlocking,
-        }
+    // Criterion 2: Deduplicate completion wakeups and respect live sibling waits.
+    if (duplicateWakeup) {
+      return {
+        action: 'skip_duplicate_wakeup',
+        shouldRun: false,
+        reason: `wakeup for job ${req.wakeupJobId} was already admitted`,
+        blockingJobIds: remainingAfterWakeup,
       }
-      if (this.admittedWakeups.has(req.wakeupJobId)) {
+    }
+    if (ownedSettledBinding) {
+      if (remainingAfterWakeup.length > 0 && !req.hasIndependentExecutableTodo && !req.hasOwedSettlementOrReplan) {
         return {
-          action: 'skip_duplicate_wakeup',
+          action: 'wait_for_owned_job',
           shouldRun: false,
-          reason: `wakeup for job ${req.wakeupJobId} was already admitted`,
-          blockingJobIds: this.liveBlockingJobs(req.sessionId, req.selectedTodoId, req.receiptId ?? null),
+          reason: `job ${req.wakeupJobId} completed, but owned sibling job(s) remain live for the same work`,
+          blockingJobIds: remainingAfterWakeup,
         }
       }
-      // Unregistered or cross-session wakeupJobId must never bypass live owned waits in req.sessionId.
+      return {
+        action: 'run_now',
+        shouldRun: true,
+        reason: `job ${req.wakeupJobId} completed; admit single continuation wakeup`,
+        blockingJobIds: remainingAfterWakeup,
+      }
     }
 
     // Criterion 3: Independent executable work and owed settlement/replan never starve.

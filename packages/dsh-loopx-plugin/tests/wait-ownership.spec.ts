@@ -249,5 +249,88 @@ describe('BackgroundJobWaitRegistry (Issue #8532)', () => {
     })
     expect(stopped.action).toBe('stop_owner_pause')
     expect(stopped.shouldRun).toBe(false)
+    // Completion during pause is recorded so resume does not leave a stale live wait.
+    expect(registry.liveBlockingJobs('s1', 't1')).toEqual([])
+  })
+
+  it('settles owned completion during pause without scheduling while keeping sibling and cross-session guards', () => {
+    const registry = new BackgroundJobWaitRegistry()
+    registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j-done' })
+    registry.register({ sessionId: 's1', todoId: 't1', receiptId: 'r1', jobId: 'j-sibling' })
+    registry.register({ sessionId: 's2', todoId: 't2', receiptId: 'r2', jobId: 'j-other' })
+
+    // Cross-session completion arriving while s1 is paused must NOT settle s2's job.
+    const crossPaused = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: true,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-other',
+    })
+    expect(crossPaused.action).toBe('stop_owner_pause')
+    expect(crossPaused.shouldRun).toBe(false)
+    expect(registry.liveBlockingJobs('s2', 't2', 'r2')).toEqual(['j-other'])
+
+    // Owned j-done completes during pause -> does not wake while paused, removes j-done, keeps j-sibling live.
+    const pausedDone = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: true,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-done',
+    })
+    expect(pausedDone.action).toBe('stop_owner_pause')
+    expect(pausedDone.shouldRun).toBe(false)
+    expect(pausedDone.blockingJobIds).toEqual(['j-sibling'])
+    expect(registry.liveBlockingJobs('s1', 't1', 'r1')).toEqual(['j-sibling'])
+
+    // Duplicate notification for j-done after resume is suppressed.
+    const dupAfterResume = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-done',
+    })
+    expect(dupAfterResume.action).toBe('skip_duplicate_wakeup')
+    expect(dupAfterResume.shouldRun).toBe(false)
+    expect(dupAfterResume.blockingJobIds).toEqual(['j-sibling'])
+
+    // After resume, j-sibling still blocks until it settles.
+    const stillWaiting = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'driver',
+    })
+    expect(stillWaiting.action).toBe('wait_for_owned_job')
+    expect(stillWaiting.blockingJobIds).toEqual(['j-sibling'])
+
+    // Settling j-sibling unblocks t1/r1 cleanly.
+    const siblingDone = registry.evaluateContinuationAdmission({
+      sessionId: 's1',
+      selectedTodoId: 't1',
+      receiptId: 'r1',
+      ownerStop: false,
+      hasIndependentExecutableTodo: false,
+      hasOwedSettlementOrReplan: false,
+      source: 'native_completion',
+      wakeupJobId: 'j-sibling',
+    })
+    expect(siblingDone.action).toBe('run_now')
+    expect(siblingDone.shouldRun).toBe(true)
+    expect(siblingDone.blockingJobIds).toEqual([])
   })
 })
