@@ -402,7 +402,7 @@ function scheduledFollowup(params: JsonObject): JsonObject {
   // to prove its own selection or its position in the same replan obligation.
   if (!Array.isArray(params.checks)) return {};
   return {followups: params.checks.map((candidate, index) =>
-    scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation,
+    scheduledReceipt(object(candidate), decision, fresh, actor, params.obligation, params.pending_delegation,
       typeof params.wait_count === "number" ? params.wait_count + index : null))};
 }
 
@@ -952,7 +952,7 @@ function isSelectedRepair(result: JsonObject): boolean {
 }
 
 function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonObject, actor: JsonObject,
-  requestedObligation: unknown, waitCount: number | null): JsonObject {
+  requestedObligation: unknown, pendingDelegation: unknown, waitCount: number | null): JsonObject {
   const result = object(params.execution), receipt = object(result.receipt), origin = object(receipt.lineage);
   if (has(params, "watch_observation")) {
     return requestedObligation == null && fresh.route !== "replan_required"
@@ -1023,6 +1023,7 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
     return replanFollowup(decision, waitCount, {
       obligation: observed.obligation, deliveredObligation: observed.delivered_obligation,
       context: observed.context, deliveredContext: observed.delivered,
+      priorDelegation: observed.pending_delegation, pendingDelegation,
     });
   }
   if (decision.effective_action !== EffectiveAction.NORMAL_RUN || requestedObligation != null) return {};
