@@ -1058,6 +1058,7 @@ test("periodic review can compare successful work before a metric or a repair fa
   const question = String((result.work_comparison as JsonObject).question);
   assert.match(question, /unseen variant and a negative control/);
   assert.match(question, /only the fact that should change/);
+  assert.match(question, /shared decision and supporting reports/);
   assert.match(question, /wrong fix.*pass/);
   assert.match(question, /retain.*executable/i);
   assert.match(question, /Unrelated work needs no joint action/);
