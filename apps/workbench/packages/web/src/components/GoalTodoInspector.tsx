@@ -1,6 +1,6 @@
-import { TodoResumeCondition } from './TodoResumeCondition';
 import { findMessageRefs, splitAtRefs } from '../path-refs';
 import { DiscussItem, GoalArtifact, GoalItemActions } from './GoalItemActions';
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { IconChevron } from './icons';
 import { useContext, useEffect, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';

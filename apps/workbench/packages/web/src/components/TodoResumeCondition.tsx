@@ -20,6 +20,10 @@ export function localResumeTime(date: string, time: string): string | null {
   return /^\d{4}-/.test(iso) ? `resume_at:${iso.replace('.000Z', 'Z')}` : null;
 }
 
+function localZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone;
+}
+
 function initialTime(value: string) {
   if (!/^resume_at:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
   const date = new Date(value.slice('resume_at:'.length));
@@ -41,8 +45,10 @@ export function TodoResumeCondition({ value, onChange, taskIds, disabled = false
   const [raw, setRaw] = useState(value);
   const [timedValue, setTimedValue] = useState(initial ? value : '');
   const [edited, setEdited] = useState(false);
-  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  // A redraw can happen in another time zone without a new wall-time edit.
+  const [draftZone, setDraftZone] = useState(localZone);
   const changeTime = (nextDate: string, nextTime: string) => {
+    setDraftZone(localZone());
     setDate(nextDate); setTime(nextTime); setEdited(true);
     const encoded = localResumeTime(nextDate, nextTime) ?? '';
     setTimedValue(encoded); onChange(encoded);
@@ -62,7 +68,7 @@ export function TodoResumeCondition({ value, onChange, taskIds, disabled = false
         <label className="goal-task-field"><span>{t('loopx.tasks.defer.date')}</span><input type="date" value={date} disabled={disabled} onChange={e => changeTime(e.target.value, time)} /></label>
         <label className="goal-task-field"><span>{t('loopx.tasks.defer.time')}</span><input type="time" step="1" value={time} disabled={disabled} onChange={e => changeTime(date, e.target.value)} /></label>
       </div>
-      <p>{t('loopx.tasks.defer.zone', zone)}</p>
+      <p>{t('loopx.tasks.defer.zone', timedValue ? draftZone : localZone())}</p>
       {edited && !localResumeTime(date, time) && <p role="alert" className="goal-failure">{t('loopx.tasks.defer.invalid')}</p>}
     </> : <label className="goal-task-field">
       <span>{t('loopx.tasks.field.resumeWhen')}</span>
