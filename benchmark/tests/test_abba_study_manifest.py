@@ -13,7 +13,9 @@ from benchmark.runtime.abba_study_manifest import (
     AbbaStudyManifest,
     CheckpointPin,
     audit_abba_study_manifest,
+    checkpoint_pins_from_inventory,
     compose_abba_study_manifest,
+    export_abba_statistics_blocks,
     render_abba_study_audit_markdown,
 )
 from loopx.public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text
@@ -304,3 +306,119 @@ def test_cli_compose_and_audit_with_fail_on_violations(tmp_path: Path) -> None:
     )
     assert fail_proc.returncode == 2
     assert "under_active_hour_floor" in fail_proc.stdout
+
+
+def test_inventory_bridge_preserves_lower_is_better_polarity_and_exports_stats_blocks(
+    tmp_path: Path,
+) -> None:
+    """Verify PR #12168 inventory -> PR #12180 manifest -> PR #12148 statistics polarity parity."""
+    vliw_sha = _h("ckpt-vliw-1098")
+    inventory_payload = {
+        "schema_version": "benchmark_checkpoint_inventory_v0",
+        "bundles": [
+            {
+                "bundle_label": "real-vliw-ckpts-20261218/ckpt-vliw_deep_1098",
+                "ok": True,
+                "paired_eligible": True,
+                "readiness_status": "ready_for_abba",
+                "task_id": "vliw_kernel_optimization",
+                "stage": "deep_high_context",
+                "checkpoint_sha256": vliw_sha,
+                "tool_schema_sha256": _h("tool-vliw"),
+                "frozen_judge_digest": _h("judge-vliw"),
+                "score_polarity": "lower_is_better",
+            },
+            # Duplicate digest copy must be deduplicated; pending/saturated bundles excluded.
+            {
+                "bundle_label": "restored-copy/ckpt-vliw_deep_1098",
+                "ok": True,
+                "paired_eligible": True,
+                "readiness_status": "ready_for_abba",
+                "task_id": "vliw_kernel_optimization",
+                "stage": "deep_high_context",
+                "checkpoint_sha256": vliw_sha,
+                "tool_schema_sha256": _h("tool-vliw"),
+                "frozen_judge_digest": _h("judge-vliw"),
+                "score_polarity": "lower_is_better",
+            },
+            {
+                "bundle_label": "real-grid-ckpts-20261218/ckpt-grid_mid_44e4",
+                "ok": False,
+                "paired_eligible": False,
+                "readiness_status": "verification_failed",
+                "task_id": "grid_turing_robot",
+                "stage": "mid_plateau",
+                "checkpoint_sha256": None,
+                "tool_schema_sha256": None,
+                "frozen_judge_digest": None,
+                "score_polarity": None,
+            },
+        ],
+    }
+
+    pins = checkpoint_pins_from_inventory(inventory_payload)
+    assert len(pins) == 1
+    assert pins[0].checkpoint_label == "real-vliw-ckpts-20261218-ckpt-vliw_deep_1098"
+    assert pins[0].score_polarity == "lower_is_better"
+
+    inv_path = tmp_path / "inventory.json"
+    inv_path.write_text(json.dumps(inventory_payload), encoding="utf-8")
+    compose_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "compose",
+            "--study-id",
+            "vliw_from_inventory",
+            "--checkpoints-json",
+            str(inv_path),
+            "--model-id",
+            "gpt-5.4",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert compose_proc.returncode == 0, compose_proc.stderr
+    raw = json.loads(compose_proc.stdout)
+    assert all(g["score_polarity"] == "lower_is_better" for g in raw["groups"])
+
+    # Complete group 0 validly and verify statistics-block export preserves lower_is_better.
+    g0 = raw["groups"][0]
+    epoch = 1_800_000_000.0
+    for slot in g0["slots"]:
+        slot["status"] = "completed"
+        slot["active_compute_seconds"] = 29_000.0
+        slot["excluded_non_active_seconds"] = 1_200.0
+        slot["score"] = 1090.0 if slot["arm"] == "treatment" else 1098.0
+        slot["observed_tool_schema_sha256"] = g0["tool_schema_sha256"]
+        slot["observed_frozen_judge_digest"] = g0["frozen_judge_digest"]
+        slot["control_plane_wall_overhead_ratio"] = 0.01
+        slot["control_plane_context_overhead_ratio"] = 0.015
+        slot["control_plane_tool_overhead_ratio"] = 0.012
+        slot["completed_at_epoch"] = epoch
+        epoch += 36_000.0
+
+    blocks = export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(raw))
+    assert len(blocks) == 1
+    assert blocks[0]["score_polarity"] == "lower_is_better"
+    assert blocks[0]["case_id"] == "vliw_kernel_optimization"
+    assert [s["abba_position"] for s in blocks[0]["slots"]] == ["A1", "B1", "B2", "A2"]
+    assert all(s["billing_usd"] == "unknown" for s in blocks[0]["slots"])
+    assert all(
+        s["wall_overhead_ratio"] == 0.01
+        and s["context_overhead_ratio"] == 0.015
+        and s["tool_overhead_ratio"] == 0.012
+        for s in blocks[0]["slots"]
+    )
+
+    # Partial-timestamp ABBA ordering inversion (only 2 of 4 slots stamped) must still fail closed.
+    g0["slots"][0]["completed_at_epoch"] = 500.0
+    g0["slots"][1]["completed_at_epoch"] = 100.0
+    g0["slots"][2]["completed_at_epoch"] = None
+    g0["slots"][3]["completed_at_epoch"] = None
+    partial_audit = audit_abba_study_manifest(AbbaStudyManifest.from_mapping(raw))
+    assert f"{g0['group_id']}:abba_order_violation" in set(partial_audit.violations)
+    with pytest.raises(ValueError, match="integrity violations"):
+        export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(raw))

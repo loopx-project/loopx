@@ -87,6 +87,21 @@ def _optional_finite(value: object, field_name: str) -> float | None:
     return parsed
 
 
+def _require_score_polarity(value: object) -> str:
+    if value is None:
+        return "higher_is_better"
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if cleaned in ("higher_is_better", "lower_is_better"):
+            return cleaned
+    raise ValueError("score_polarity must be 'higher_is_better' or 'lower_is_better'")
+
+
+def _sanitize_pin_label(raw: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._:-]+", "-", raw.strip().replace("/", "-")).strip("-._:")
+    return _require_safe_id(cleaned[:128], "checkpoint_label")
+
+
 @dataclass(frozen=True)
 class CheckpointPin:
     checkpoint_label: str
@@ -96,6 +111,7 @@ class CheckpointPin:
     tool_schema_sha256: str
     frozen_judge_digest: str
     paired_eligible: bool = True
+    score_polarity: str = "higher_is_better"
 
     def __post_init__(self) -> None:
         _require_safe_id(self.checkpoint_label, "checkpoint_label")
@@ -106,20 +122,55 @@ class CheckpointPin:
         _require_hex64(self.frozen_judge_digest, "frozen_judge_digest")
         if not isinstance(self.paired_eligible, bool):
             raise ValueError("paired_eligible must be a boolean")
+        _require_score_polarity(self.score_polarity)
 
     @classmethod
     def from_mapping(cls, raw: Mapping[str, Any]) -> CheckpointPin:
         if not isinstance(raw, Mapping):
             raise ValueError("Checkpoint pin must be an object")
+        raw_label = raw.get("checkpoint_label")
+        if raw_label is None and isinstance(raw.get("bundle_label"), str):
+            label = _sanitize_pin_label(raw["bundle_label"])
+        else:
+            label = _require_safe_id(raw_label, "checkpoint_label")
         return cls(
-            checkpoint_label=_require_safe_id(raw.get("checkpoint_label"), "checkpoint_label"),
+            checkpoint_label=label,
             task_id=_require_safe_id(raw.get("task_id"), "task_id"),
             stage=_require_safe_id(raw.get("stage"), "stage"),
             checkpoint_sha256=_require_hex64(raw.get("checkpoint_sha256"), "checkpoint_sha256"),
             tool_schema_sha256=_require_hex64(raw.get("tool_schema_sha256"), "tool_schema_sha256"),
             frozen_judge_digest=_require_hex64(raw.get("frozen_judge_digest"), "frozen_judge_digest"),
             paired_eligible=bool(raw.get("paired_eligible", True)),
+            score_polarity=_require_score_polarity(raw.get("score_polarity")),
         )
+
+
+def checkpoint_pins_from_inventory(inventory: Mapping[str, Any]) -> list[CheckpointPin]:
+    """Extract deduplicated ready_for_abba CheckpointPins from a benchmark_checkpoint_inventory_v0 report."""
+    if not isinstance(inventory, Mapping) or inventory.get("schema_version") != "benchmark_checkpoint_inventory_v0":
+        raise ValueError("inventory must be a benchmark_checkpoint_inventory_v0 object")
+    raw_bundles = inventory.get("bundles")
+    if not isinstance(raw_bundles, list):
+        raise ValueError("inventory 'bundles' must be a list")
+    pins: list[CheckpointPin] = []
+    seen_digests: set[str] = set()
+    for item in raw_bundles:
+        if not isinstance(item, Mapping):
+            continue
+        if (
+            item.get("ok") is not True
+            or item.get("paired_eligible") is not True
+            or item.get("readiness_status") != "ready_for_abba"
+        ):
+            continue
+        pin = CheckpointPin.from_mapping(item)
+        if pin.checkpoint_sha256 in seen_digests:
+            continue
+        seen_digests.add(pin.checkpoint_sha256)
+        pins.append(pin)
+    if not pins:
+        raise ValueError("inventory contains zero ready_for_abba paired-eligible checkpoints")
+    return pins
 
 
 @dataclass(frozen=True)
@@ -276,6 +327,7 @@ class AbbaGroupManifest:
     baseline_value: str
     treatment_value: str
     slots: tuple[AbbaSlotRecord, ...]
+    score_polarity: str = "higher_is_better"
 
     def __post_init__(self) -> None:
         _require_safe_id(self.group_id, "group_id")
@@ -289,6 +341,7 @@ class AbbaGroupManifest:
         _require_hex64(self.frozen_judge_digest, "frozen_judge_digest")
         _require_safe_id(self.model_id, "model_id")
         _require_safe_id(self.reasoning_effort, "reasoning_effort")
+        _require_score_polarity(self.score_polarity)
         if (
             isinstance(self.min_active_compute_seconds, bool)
             or not math.isfinite(self.min_active_compute_seconds)
@@ -335,6 +388,7 @@ class AbbaGroupManifest:
             "min_active_compute_seconds": self.min_active_compute_seconds,
             "baseline_value": self.baseline_value,
             "treatment_value": self.treatment_value,
+            "score_polarity": self.score_polarity,
             "slots": [slot.to_dict() for slot in self.slots],
         }
 
@@ -362,6 +416,7 @@ class AbbaGroupManifest:
             baseline_value=str(raw.get("baseline_value", "")),
             treatment_value=str(raw.get("treatment_value", "")),
             slots=tuple(AbbaSlotRecord.from_mapping(item) for item in raw_slots),
+            score_polarity=_require_score_polarity(raw.get("score_polarity")),
         )
 
 
@@ -513,6 +568,7 @@ def compose_abba_study_manifest(
                     baseline_value=spec.baseline_value,
                     treatment_value=spec.treatment_value,
                     slots=tuple(slots),
+                    score_polarity=ckpt.score_polarity,
                 )
             )
     return AbbaStudyManifest(
@@ -621,8 +677,9 @@ def audit_abba_study_manifest(manifest: AbbaStudyManifest) -> AbbaStudyAuditRepo
                 group_valid_completed += 1
 
         order_ok = True
-        if len(completion_epochs) == 4 and any(
-            completion_epochs[i] > completion_epochs[i + 1] for i in range(3)
+        if len(completion_epochs) >= 2 and any(
+            completion_epochs[i] > completion_epochs[i + 1]
+            for i in range(len(completion_epochs) - 1)
         ):
             order_ok = False
             violations.append(f"{group.group_id}:abba_order_violation")
@@ -653,6 +710,59 @@ def audit_abba_study_manifest(manifest: AbbaStudyManifest) -> AbbaStudyAuditRepo
         violations=tuple(violations),
         ready_for_causal_report=ready_for_causal,
     )
+
+
+def export_abba_statistics_blocks(
+    manifest: AbbaStudyManifest,
+    *,
+    benchmark_family: str = "checkpoint_abba",
+    desktop_unchanged: bool = True,
+) -> list[dict[str, Any]]:
+    """Export valid completed ABBA groups as blocks compatible with abba_statistics.evaluate_abba_block."""
+    audit = audit_abba_study_manifest(manifest)
+    if audit.violations:
+        raise ValueError(
+            f"Cannot export statistics blocks while manifest has integrity violations: {list(audit.violations)}"
+        )
+    blocks: list[dict[str, Any]] = []
+    for group in manifest.groups:
+        if any(slot.status != "completed" for slot in group.slots):
+            continue
+        budget_policy = f"pure_active_ge_{int(round(group.min_active_compute_seconds))}s"
+        blocks.append(
+            {
+                "block_id": group.group_id,
+                "factor_name": group.factor,
+                "benchmark_family": benchmark_family,
+                "case_id": group.task_id,
+                "signal_axis": group.stage,
+                "score_polarity": group.score_polarity,
+                "slots": [
+                    {
+                        "abba_position": slot.position,
+                        "arm_id": f"{group.factor}:{group.baseline_value if slot.arm == 'baseline' else group.treatment_value}",
+                        "factor_config": dict(sorted(slot.factor_settings.items())),
+                        "checkpoint_sha256": group.checkpoint_sha256,
+                        "model": group.model_id,
+                        "reasoning_effort": group.reasoning_effort,
+                        "budget_policy": budget_policy,
+                        "frozen_judge_digest": slot.observed_frozen_judge_digest,
+                        "tool_schema_sha256": slot.observed_tool_schema_sha256,
+                        "compute_origin": "local_fixed_subscription",
+                        "desktop_unchanged": bool(desktop_unchanged),
+                        "active_compute_seconds": slot.active_compute_seconds,
+                        "excluded_non_active_seconds": slot.excluded_non_active_seconds,
+                        "score": slot.score,
+                        "wall_overhead_ratio": slot.control_plane_wall_overhead_ratio,
+                        "context_overhead_ratio": slot.control_plane_context_overhead_ratio,
+                        "tool_overhead_ratio": slot.control_plane_tool_overhead_ratio,
+                        "billing_usd": slot.billing_usd,
+                    }
+                    for slot in group.slots
+                ],
+            }
+        )
+    return blocks
 
 
 def render_abba_study_audit_markdown(report: AbbaStudyAuditReport) -> str:
@@ -711,9 +821,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.command == "compose":
         raw = json.loads(args.checkpoints_json.read_text(encoding="utf-8"))
-        if not isinstance(raw, list):
-            raise ValueError("checkpoints JSON must be a list of checkpoint pins")
-        pins = [CheckpointPin.from_mapping(item) for item in raw]
+        if isinstance(raw, Mapping) and raw.get("schema_version") == "benchmark_checkpoint_inventory_v0":
+            pins = checkpoint_pins_from_inventory(raw)
+        elif isinstance(raw, list):
+            pins = [CheckpointPin.from_mapping(item) for item in raw]
+        else:
+            raise ValueError(
+                "checkpoints JSON must be a list of checkpoint pins or a benchmark_checkpoint_inventory_v0 object"
+            )
         manifest = compose_abba_study_manifest(
             study_id=args.study_id,
             checkpoints=pins,
@@ -749,8 +864,10 @@ __all__ = [
     "CheckpointPin",
     "FactorTreatmentSpec",
     "audit_abba_study_manifest",
+    "checkpoint_pins_from_inventory",
     "compose_abba_study_manifest",
     "default_four_factor_specs",
+    "export_abba_statistics_blocks",
     "main",
     "render_abba_study_audit_markdown",
 ]
