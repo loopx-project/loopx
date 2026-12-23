@@ -950,7 +950,7 @@ def execute_turn_run_once(
             ),
             host_input_renderer=resolve_host_input_renderer(args.host, options=vars(args)),
         )
-        finalized = finalize_turn_run_once_result(
+        return finalize_turn_run_once_result(
             result,
             args=args,
             payload=payload,
@@ -963,28 +963,9 @@ def execute_turn_run_once(
             goal_ref=goal_ref,
             wiring=wiring,
             writeback_abort_metadata=writeback_abort_metadata,
+            resolved_exec_config=resolved_exec_config,
             run_once_module=_sys.modules[__name__],
         )
-        if resolved_exec_config.get("active") is True and isinstance(finalized, dict):
-            finalized["turn_execution_config"] = dict(resolved_exec_config["projection"])
-        if args.execute and args.agent_id and isinstance(finalized, Mapping) and not finalized.get("replayed"):
-            from ..control_plane.turn_driver.replan_successor import admitted_replan_obligation_and_packet
-            from ..control_plane.turn_driver.session_recovery import observe_turn_executor_activity
-
-            effects = finalized.get("effects")
-            committed = finalized.get("status") == "committed"
-            obligation, _ = admitted_replan_obligation_and_packet(payload)
-            observe_turn_executor_activity(
-                runtime_root, goal_id=args.goal_id, agent_id=args.agent_id, host=args.host,
-                runtime_id=getattr(args, "oar_runtime", None),
-                work_attempted=bool(isinstance(effects, Mapping) and effects.get("host_invoked") is True and selected_todo.get("todo_id")),
-                turn_committed=committed,
-                committed_replan=obligation if (
-                    committed and settlement_identity.replan_obligation_id
-                    and obligation.get("obligation_id") == settlement_identity.replan_obligation_id
-                ) else None,
-            )
-        return finalized
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
         return build_turn_run_once_exception_payload(
             exc,
