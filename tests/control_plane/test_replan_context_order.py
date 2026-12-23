@@ -382,7 +382,9 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     )
 
     _, prior, work = _rows()
-    if not typed:
+    if typed:
+        work["progress_observation"]["evidence_ids"] = ["artifact:inputs"]
+    else:
         work.pop("progress_observation")
     prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
     prior_vision = prior["agent_vision"]
@@ -430,6 +432,9 @@ def test_repeat_retention_needs_review_of_subsequent_work(typed):
     assert not qualify()["accepted"]
     stride["previous_review"]["information_gain"] = "new_evidence"
     assert qualify()["accepted"]
+    if typed:
+        stride["previous_review"]["evidence_refs"].append("artifact:inputs")
+        assert qualify()["accepted"]
     # Replay the first post-decision result even after newer work pushes it off the display.
     first_ref = evidence[0]["evidence_ref"]
     for index in range(8):
@@ -496,7 +501,8 @@ def test_all_unknown_review_is_allowed_when_bound_todo_has_no_followthrough():
     assert result["accepted"]
 
 
-def test_previous_review_rejects_a_canonical_ref_from_another_todo():
+@pytest.mark.parametrize("extra", [[], ["Check the remaining inputs."]])
+def test_previous_review_rejects_a_canonical_ref_from_another_todo(extra):
     from loopx.control_plane.work_items.progress_observation import (
         build_replan_action_packet, semantic_delta_from_writeback,
     )
@@ -509,7 +515,7 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo():
     prior["autonomous_replan_ack"]["semantic_delta"]["trigger_kinds"] = ["periodic_review_due"]
     prior_vision = prior["agent_vision"]
     prior_vision["path_delta"]["outcome"] = "continue"
-    prior_vision["todo_delta"] = ["retain:todo-a"]
+    prior_vision["todo_delta"] = ["retain:todo-a", *extra]
     prior_vision["vision_patch"] = {"acceptance_summary": "Verify the remaining inputs."}
     obligation = {"obligation_id": "replan-3333333333333333", "agent_id": "agent-a",
                   "triggers": [{"kind": "periodic_review_due"}]}
@@ -527,7 +533,7 @@ def test_previous_review_rejects_a_canonical_ref_from_another_todo():
                                if k != "options"}, "review": True},
         "stride_decision": {**packet["stride_control"]["minimal_example"],
             "previous_review": {**packet["stride_control"]["minimal_example"]["previous_review"],
-                "evidence_refs": [wrong_ref]}}}
+                "information_gain": "new_evidence", "evidence_refs": [wrong_ref]}}}
     result = semantic_delta_from_writeback(
         obligation=obligation, history_runs=history, agent_vision=proposal,
         bound_work_todo_id="todo-a", runnable_bound_todo_id="todo-a", open_runnable_advancement_count=1,
