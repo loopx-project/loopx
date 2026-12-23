@@ -539,6 +539,9 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
         saved = load_turn_journal(turn_journal_path(root, goal_id=actor["goal_id"], turn_key=key))
         if not saved or saved.get("status") != "committed":
             raise ValueError("the original progress journal is not committed")
+        # Chat may need a replay of the full journal. The wake policy needs
+        # the actual outcome of this invocation, including its replay flag.
+        published = result
         if saved["result_kind"] != "validated_progress":
             from ...cli_commands.turn_settlement_probes import read_original_settlement
 
@@ -555,13 +558,13 @@ def _settle(service: Any, actor: dict[str, Any], previous: dict[str, Any], later
             # committed journal so consumers see the complete receipt chain.
             from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
             from ...control_plane.turn_driver.loop_controller import ValidatedTurnReceipt
-            result = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
-            ValidatedTurnReceipt.from_execution(result, original_task=_original_task(turn, failure))
+            published = execution_payload(saved["plan"], saved, execute=True, replayed=True, effects=empty_turn_effects())
+            ValidatedTurnReceipt.from_execution(published, original_task=_original_task(turn, failure))
         # An old reply at the tail would mask every newer request in the Chat index.
         if not later:
             store.append_message(sid, role="agent", origin="native_loopx", turn_id=tid,
                                  message_id="settled." + tid, text=saved["host_result"]["summary"])
-        store.append_event(sid, tid, kind="native_loopx.result", payload=result)
+        store.append_event(sid, tid, kind="native_loopx.result", payload=published)
         if not later:
             # The original Chat reply still records the failure. Signal only
             # after publishing the verified result for the latest turn.
