@@ -21,6 +21,7 @@ from ...control_plane.turn_driver.loop_controller import (
     resolve_validated_progress_continuation_step,
 )
 from ...control_plane.work_items.action_selection_contract import action_portfolio_requires_explicit_selection
+from ...control_plane.work_items.work_lane import operator_inbox_capability
 from .codex_context import cold_writer_busy
 from .managed_material_review_recovery import (
     MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE,
@@ -840,6 +841,15 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
         if settle_idle_progress(service, actor):
             record_check(service.controller, session, "checking")
             return None
+
+    def material_review(decision: Mapping[str, Any]) -> dict[str, Any] | None:
+        # Only a configured inbox can supply a deferred material page.
+        # A missing boundary is inconclusive. Never infer eligibility here.
+        boundary = decision.get("goal_boundary")
+        if isinstance(boundary, dict) and operator_inbox_capability(boundary) is None:
+            return None
+        return _submit_idle_replan(service, actor)
+
     enrolled = authorized_continuation_reply_routes(session_row if isinstance(session_row, dict) else None)
     for effective_reply_routes in (enrolled, ()):
         previous_actor = actor
@@ -863,7 +873,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         if guard.get("should_run") is not True:
             if action in _IDLE_MATERIAL_REVIEW_ACTIONS:
-                return _submit_idle_replan(service, actor)
+                return material_review(guard)
             return None
         if action != "lark_inbox_reply_due" or not effective_reply_routes:
             break
@@ -905,7 +915,7 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         operation = _pending_replan(service, actor, guard, obligation)
         if not operation:
-            return _submit_idle_replan(service, actor)
+            return material_review(guard)
         return _submit_replan(service, actor, operation, session_row.get("last_activity_at"))
     if action not in ("normal_run", "monitor_due"):
         return None
@@ -1040,6 +1050,8 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         digest = advancement_snapshot_digest(all_todos, agent) if revision else None
         evidence = {"frontier_revision": revision, "held_advancement_digest": digest} if revision and digest else None
+        if not evidence:
+            return material_review(guard)
         return _submit_idle_replan(service, actor, observed=observed, evidence=evidence)
 
     # Resolve each slot once. A narrower choice reuses these exact offers.
