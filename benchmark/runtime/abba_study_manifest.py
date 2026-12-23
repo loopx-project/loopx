@@ -667,7 +667,9 @@ def audit_abba_study_manifest(manifest: AbbaStudyManifest) -> AbbaStudyAuditRepo
             elif any(r is not None and r >= CONTROL_PLANE_OVERHEAD_MAX_RATIO for r in ratios):
                 slot_violations.append(f"{slot.slot_id}:control_plane_overhead_exceeded_5pct")
 
-            if slot.completed_at_epoch is not None:
+            if slot.completed_at_epoch is None:
+                slot_violations.append(f"{slot.slot_id}:missing_completed_at_epoch")
+            else:
                 completion_epochs.append(slot.completed_at_epoch)
 
             if slot_violations:

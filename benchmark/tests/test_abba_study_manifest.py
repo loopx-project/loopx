@@ -422,3 +422,76 @@ def test_inventory_bridge_preserves_lower_is_better_polarity_and_exports_stats_b
     assert f"{g0['group_id']}:abba_order_violation" in set(partial_audit.violations)
     with pytest.raises(ValueError, match="integrity violations"):
         export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(raw))
+
+
+def test_completed_slot_missing_timestamp_fails_audit_and_blocks_statistics_export(
+    tmp_path: Path,
+) -> None:
+    manifest = compose_abba_study_manifest(
+        study_id="ts_order_guard",
+        checkpoints=_three_diversified_pins(),
+        model_id="gpt-5.4",
+    )
+    raw = manifest.to_dict()
+    epoch = 1_800_000_000.0
+    for grp in raw["groups"]:
+        for slot in grp["slots"]:
+            slot["status"] = "completed"
+            slot["active_compute_seconds"] = 29_000.0
+            slot["excluded_non_active_seconds"] = 600.0
+            slot["score"] = 100.0 if slot["arm"] == "treatment" else 95.0
+            slot["observed_tool_schema_sha256"] = grp["tool_schema_sha256"]
+            slot["observed_frozen_judge_digest"] = grp["frozen_judge_digest"]
+            slot["control_plane_wall_overhead_ratio"] = 0.01
+            slot["control_plane_context_overhead_ratio"] = 0.01
+            slot["control_plane_tool_overhead_ratio"] = 0.01
+            slot["completed_at_epoch"] = epoch
+            epoch += 36_000.0
+
+    # 1. All 48 completed slots stamped in order -> PASS (exit 0), 12 groups exported.
+    valid_path = tmp_path / "valid_48.json"
+    valid_path.write_text(json.dumps(raw), encoding="utf-8")
+    ok_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(valid_path),
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert json.loads(ok_proc.stdout)["ready_for_causal_report"] is True
+    assert len(export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(raw))) == 12
+
+    # 2. Removing only group 0's B1 timestamp MUST fail audit (exit 2) and block export.
+    missing_ts_raw = json.loads(json.dumps(raw))
+    b1_slot = missing_ts_raw["groups"][0]["slots"][1]
+    b1_slot["completed_at_epoch"] = None
+    missing_path = tmp_path / "missing_b1_ts.json"
+    missing_path.write_text(json.dumps(missing_ts_raw), encoding="utf-8")
+    fail_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.abba_study_manifest",
+            "audit",
+            "--manifest-json",
+            str(missing_path),
+            "--fail-on-violations",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert fail_proc.returncode == 2
+    fail_audit = json.loads(fail_proc.stdout)
+    assert fail_audit["ready_for_causal_report"] is False
+    assert f"{b1_slot['slot_id']}:missing_completed_at_epoch" in fail_audit["violations"]
+    with pytest.raises(ValueError, match="missing_completed_at_epoch"):
+        export_abba_statistics_blocks(AbbaStudyManifest.from_mapping(missing_ts_raw))
