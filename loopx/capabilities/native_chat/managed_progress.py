@@ -110,7 +110,7 @@ def _original_summary(journal: Mapping[str, object], key: str) -> str | None:
 
 
 def _matching_journal(
-    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any],
+    controller: ChatRuntimeController, turn: Mapping[str, Any], failure: Mapping[str, Any], *, kind: str = "validated_progress",
 ) -> tuple[Path, Path, SettlementIdentity, Mapping[str, Any]] | None:
     """Match one original task, Turn, host and Goal lifetime before reading its answer."""
     request = turn["loopx_request"]
@@ -121,7 +121,7 @@ def _matching_journal(
     goal, agent, key = actor["goal_id"], actor["agent_id"], failure["resume_turn_key"]
     registry, root = native_goal_source(controller, goal)
     journal = load_turn_journal(turn_journal_path(root, goal_id=goal, turn_key=key))
-    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != "validated_progress":
+    if not journal or journal.get("status") != "committed" or journal.get("result_kind") != kind:
         return None
     plan = journal["plan"]
     if not isinstance(plan, Mapping) or not isinstance(journal.get("host"), Mapping):
@@ -142,6 +142,23 @@ def _matching_journal(
             or not isinstance(decision, Mapping) or decision.get("action") != "return_existing"):
         return None
     return registry, root, identity, journal
+
+
+def recovered_bound_repair(controller: ChatRuntimeController, turn: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    """Supply a journal candidate only to the bound window check. Never publish it as progress."""
+    from ...control_plane.turn_driver.execution_readback import empty_turn_effects, execution_payload
+
+    failure = _failure(turn, read_committed=True)
+    if not failure or not turn["loopx_request"].get("todo_id"):
+        return None
+    try:
+        matched = _matching_journal(controller, turn, failure, kind="repair_required")
+        if matched:
+            journal = matched[3]
+            return execution_payload(journal["plan"], journal, execute=True, replayed=True, effects=empty_turn_effects())
+    except (KeyError, OSError, TypeError, ValueError, RuntimeError):
+        return None
+    return None
 
 
 def _committed_progress(

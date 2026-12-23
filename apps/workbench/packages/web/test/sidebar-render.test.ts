@@ -1174,7 +1174,25 @@ test('Sidebar migrates legacy kindFilter=all, consumes draftNav once, searches a
     assert.equal(failedGroup.findAllByProps({ className: 'loop-goal-reason' }).length, 0);
     assert.equal(renderer.root.findByProps(add), waiting);
     assert.equal(waiting.props['aria-disabled'], undefined);
+    // Stopped Goals fold quietly below active Goals by default, without repeating inline inactive banners.
+    const stoppedToggle = renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' });
+    assert.equal(stoppedToggle.props['aria-expanded'], false);
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 0,
+      'unselected stopped Goal stays folded out of the first screen');
+    await act(async () => stoppedToggle.props.onClick());
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' }).props['aria-expanded'], true);
+    const expandedStopped = renderer.root.findByProps({ 'data-loop-goal': 'g-paused' });
+    assert.equal(expandedStopped.findAllByProps({ className: 'loop-goal-reason' }).length, 0,
+      'stopped Goal keeps its accessible disabled action without adding a noisy inline reason row');
     assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-disabled'], true);
+    assert.equal(renderer.root.findByProps({ 'data-testid': 'loop-goal-new-chat-g-paused' }).props['aria-description'], t('sidebar.goalInactive'));
+    // Collapsing again hides the stopped Goal unless a thread inside it is selected.
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'sidebar-stopped-goals-toggle' }).props.onClick());
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 0);
+    await act(async () => renderer.update(createElement(Sidebar, { ...groups, selectedId: stopped.id })));
+    assert.equal(renderer.root.findAllByProps({ 'data-loop-goal': 'g-paused' }).length, 1,
+      'selecting a thread inside a stopped Goal reveals it even while the stopped fold is closed');
+    await act(async () => renderer.update(createElement(Sidebar, groups)));
     const button = renderer.root.findByProps(add);
     assert.equal(button.props['aria-label'], t('sidebar.newInGoal', 'Release checks'));
     let prevented = false;

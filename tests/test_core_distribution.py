@@ -542,12 +542,19 @@ print(json.dumps({entry.name: entry.value for entry in distribution("loopx-core"
 
     for command in published:
         launcher = Path(core_python).with_name(f"{command}.exe" if os.name == "nt" else command)
-        arguments = ["--doctor"] if command == "loopx-lark-provider" else ["--help"]
-        result = subprocess.run([launcher, *arguments], cwd=tmp_path, env=environment,
+        result = subprocess.run([launcher, "--help"], cwd=tmp_path, env=environment,
                                 capture_output=True, text=True, timeout=30)
         assert result.returncode == 0, (command, result.stdout, result.stderr)
-        if arguments == ["--help"]:
-            assert "usage:" in result.stdout.lower(), (command, result.stdout)
+        assert "usage:" in result.stdout.lower(), (command, result.stdout)
+        if command == "loopx-lark-provider":
+            # @loopx/lark provider doctor verifies the TypeScript runtime and fails closed without Node.
+            no_node = subprocess.run([launcher, "--doctor"], cwd=tmp_path, env=environment,
+                                     capture_output=True, text=True, timeout=30)
+            assert no_node.returncode == 2, (no_node.stdout, no_node.stderr)
+            assert "TsExtensionRuntimeUnavailableError" in no_node.stderr, no_node.stderr
+            with_node = subprocess.run([launcher, "--doctor"], cwd=tmp_path, env=_environment(core_python),
+                                       capture_output=True, text=True, timeout=30)
+            assert with_node.returncode == 0, (with_node.stdout, with_node.stderr)
 
 
 def test_installed_core_leased_delegation_launcher_uses_packaged_cli(core_python, tmp_path, without_node):
@@ -1385,22 +1392,18 @@ def test_installed_core_prepares_generic_cli_first_turn(core_python, tmp_path, m
     workspace, runtime, registry, arguments = _prepare_task(
         tmp_path, monkeypatch, core_python, provider=provider, claim=False,
     )
-    configure_cadence = '''import sys
-from loopx.control_plane.effect_runtime import effect_runtime_result
-
-runtime, goal, agent = sys.argv[1:]
-result = effect_runtime_result("quota.automation_cadence.manage", {
-    "runtime_root": runtime, "goal_id": goal, "agent_id": agent,
-    "operation": "configure", "min_interval_minutes": 1440,
-    "expected_revision": 0, "owner_reference": "fixture-owner", "execute": True,
-})
-assert result["ok"] and result["min_interval_minutes"] == 1440
-'''
-    configured = subprocess.run([core_python, "-I", "-c", configure_cadence, str(runtime), GOAL, AGENT],
-        cwd=workspace, env=_environment(core_python), capture_output=True, text=True, timeout=30)
-    assert configured.returncode == 0, configured.stderr
-
     prefix = ["--registry", str(registry), "--runtime-root", str(runtime), "--format", "json"]
+    cadence = [*prefix, "automation-cadence", "--goal-id", GOAL, "--agent-id", AGENT]
+    configure = [*cadence, "--min-interval-minutes", "1440", "--expected-revision", "0",
+                 "--owner-reference", "fixture-owner", "--execute"]
+    configured = json.loads(_run(core_python, configure, workspace).stdout)
+    assert configured["ok"] and configured["written"] and configured["min_interval_minutes"] == 1440
+    stale = json.loads(_run(core_python, configure, workspace, expected=1).stdout)
+    assert not stale["ok"]
+    reread = json.loads(_run(core_python, cadence, workspace).stdout)
+    assert reread["configuration_revision"] == configured["configuration_revision"]
+    assert reread["min_interval_minutes"] == 1440
+
     before = json.loads(_run(core_python, [*prefix, "quota", "should-run", "--goal-id", GOAL,
         "--agent-id", AGENT, "--context-delivery", "off"], workspace).stdout)
     preparation = before["execution_preparation"]
@@ -1638,11 +1641,14 @@ def test_installed_core_recovers_confirmed_result_after_process_loss(
     journal_path = runtime / "goals" / GOAL / "turns" / f"{journal['turn_key'].removeprefix('sha256:')}.json"
     before = journal_path.read_bytes()
     replay = _resume_without_adapter(arguments, journal["turn_key"], needs_validator=False)
-    missing_validator = json.loads(_run(core_python, replay, workspace, expected=1).stdout)
-    assert missing_validator["status"] == "unavailable"
-    assert "--validation-command-json" in missing_validator["reason"]
-    assert all(value is False for value in missing_validator["effects"].values())
-    assert journal_path.read_bytes() == before
+    # Supplying the original adapter cannot stand in for the missing validator.
+    adapter_arg = arguments[arguments.index("--host-adapter-command-json") + 1]
+    for command in (replay, [*replay, "--host-adapter-command-json", adapter_arg]):
+        missing_validator = json.loads(_run(core_python, command, workspace, expected=1).stdout)
+        assert missing_validator["status"] == "unavailable"
+        assert "--validation-command-json" in missing_validator["reason"]
+        assert all(value is False for value in missing_validator["effects"].values())
+        assert journal_path.read_bytes() == before
     result = json.loads(_run(core_python, resume, workspace).stdout)
     _assert_committed(core_python, workspace, runtime, result)
     assert result["effects"]["host_invoked"] is False

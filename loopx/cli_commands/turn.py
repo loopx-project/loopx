@@ -540,55 +540,59 @@ def _handle_turn_command_scoped(
                     goal_ref=goal_ref,
                     request_subject=delegated_context.get("request_subject") if delegated_context else None,
                     operator_inbox_urgency_projector=native_operator_inbox_urgency_projector,
+                    automatic_todo_ids=native_task_selector.automatic_ids if native_task_selector else (),
                 )
 
             from .turn_action_selection import resolve_fresh_turn
-            decision_owner, fresh = resolve_fresh_turn(
-                args, read_owner=read_decision_owner, registry_path=registry_path,
-                runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
-            )
-            if (args.turn_command == "run-once" and args.execute
-                    and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
-                # A fresh repair is an instruction to the controller. No
-                # transaction exists yet, so never advertise a journal replay.
-                from .turn_decision import TurnQuotaDecisionError
+            from ..control_plane.runtime.run_index_source import turn_history_scope
 
-                raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
-                    "reason": "Select a matching independent workspace and recheck admission before execution."})
-            operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-            scheduler_context = decision_owner.scheduler_execution_context
-            decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
-            resume_requested, session_binding = resolve_turn_resume_session_binding(args)
-            if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
-                prepared_todo = execution_preparer(decision)
-                if preparation_admission is not None and preparation_admission.get("admitted") is not True:
-                    from ..control_plane.turn_driver.execution_readback import execution_payload
-                    waiting_plan = build_loopx_turn_plan(
-                        decision, host=args.host, execution_mode=args.execution_mode,
-                        scheduler_owner=args.scheduler_owner, session_binding=session_binding,
-                        turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
-                        session_scope=args.session_scope, goal_ref=goal_ref,
-                    )
-                    waiting = execution_payload(
-                        waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
-                            "completed_phases": [], "reason": preparation_admission.get("reason"),
-                            "admission": preparation_admission},
-                        execute=True, replayed=False, effects=waiting_plan["effects"],
-                    )
-                    print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
-                    return 1
-                if prepared_todo is not None:
-                    # Host preparation changes canonical lease state. Plan and
-                    # settle against a fresh read of the same Turn and Todo.
-                    decision_owner = read_decision_owner()
-                    operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
-                    scheduler_context = decision_owner.scheduler_execution_context
-                    decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
-                    preparation = decision.get("execution_preparation") or {}
-                    if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
-                            or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
-                            or decision.get("normal_delivery_allowed") is not True):
-                        raise ValueError(preparation_error)
+            with turn_history_scope():
+                decision_owner, fresh = resolve_fresh_turn(
+                    args, read_owner=read_decision_owner, registry_path=registry_path,
+                    runtime_root=runtime_root, goal_ref=goal_ref, native_selector=native_task_selector,
+                )
+                if (args.turn_command == "run-once" and args.execute
+                        and fresh.get("effective_action") == EffectiveAction.AGENT_WORKSPACE_REPAIR.value):
+                    # A fresh repair is an instruction to the controller. No
+                    # transaction exists yet, so never advertise a journal replay.
+                    from .turn_decision import TurnQuotaDecisionError
+
+                    raise TurnQuotaDecisionError({"error_code": fresh["effective_action"],
+                        "reason": "Select a matching independent workspace and recheck admission before execution."})
+                operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                scheduler_context = decision_owner.scheduler_execution_context
+                decision = compose_turn_decision(fresh, scheduler_execution_context=scheduler_context)
+                resume_requested, session_binding = resolve_turn_resume_session_binding(args)
+                if execution_preparer is not None and args.turn_command == "run-once" and args.execute:
+                    prepared_todo = execution_preparer(decision)
+                    if preparation_admission is not None and preparation_admission.get("admitted") is not True:
+                        from ..control_plane.turn_driver.execution_readback import execution_payload
+                        waiting_plan = build_loopx_turn_plan(
+                            decision, host=args.host, execution_mode=args.execution_mode,
+                            scheduler_owner=args.scheduler_owner, session_binding=session_binding,
+                            turn_instance_id=args.turn_instance_id, iteration_context_policy=args.iteration_context,
+                            session_scope=args.session_scope, goal_ref=goal_ref,
+                        )
+                        waiting = execution_payload(
+                            waiting_plan, {"status": "interval_wait", "host": waiting_plan["host"],
+                                "completed_phases": [], "reason": preparation_admission.get("reason"),
+                                "admission": preparation_admission},
+                            execute=True, replayed=False, effects=waiting_plan["effects"],
+                        )
+                        print_payload(waiting, output_format(args), _render_loopx_turn_execution_markdown)
+                        return 1
+                    if prepared_todo is not None:
+                        # Host preparation changes canonical lease state. Plan and
+                        # settle against a fresh read of the same Turn and Todo.
+                        decision_owner = read_decision_owner()
+                        operator_inbox_urgency_projector = decision_owner.operator_inbox_urgency_projector
+                        scheduler_context = decision_owner.scheduler_execution_context
+                        decision = compose_turn_decision(decision_owner.resolve(), scheduler_execution_context=scheduler_context)
+                        preparation = decision.get("execution_preparation") or {}
+                        if (preparation.get("state") != "ready" or preparation.get("todo_id") != prepared_todo
+                                or (decision.get("selected_todo") or {}).get("todo_id") != prepared_todo
+                                or decision.get("normal_delivery_allowed") is not True):
+                            raise ValueError(preparation_error)
             if (
                 args.turn_command == "run-once"
                 and args.execute
@@ -875,6 +879,181 @@ def _handle_turn_command_scoped(
                 print_payload(payload, output_format(args), _render_loopx_turn_plan_markdown)
                 return 0
 
+            if (
+                getattr(args, "host_hard_token_budget", None) is not None
+                and not getattr(args, "spend_ceiling_guard", False)
+            ):
+                # A per-Turn token budget is only executable through the managed
+                # spend-ceiling gate: without the gate nothing would carry the
+                # bound to the Host, so the request would launch unbounded while
+                # the command line promised a cap. Refuse before any launch.
+                payload.update(
+                    mode="run_once", status="spend_ceiling_unavailable",
+                    execute=bool(args.execute), executed=False,
+                    spend_ceiling={
+                        "error": (
+                            "--host-hard-token-budget requires --spend-ceiling-guard"
+                        ),
+                        "reason_code": "spend_ceiling_guard_required",
+                    },
+                )
+                from ..capabilities.turn_start import attach_turn_start_effects
+
+                attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                project_preparation_effects(payload)
+                print_payload(
+                    payload, output_format(args),
+                    _render_loopx_turn_execution_markdown,
+                )
+                return 1
+
+            spend_admission: dict[str, Any] | None = None
+            spend_turn_instance_id = ""
+            if (
+                getattr(args, "spend_ceiling_guard", False)
+                and args.execute
+                and (payload.get("route") or {}).get("would_invoke_host") is True
+            ):
+                transaction = payload.get("transaction")
+                transaction = transaction if isinstance(transaction, Mapping) else {}
+                spend_turn_instance_id = str(
+                    transaction.get("turn_instance_id")
+                    or transaction.get("turn_key")
+                    or ""
+                )
+                from .spend_ceiling_turn import (
+                    admit_turn_spend,
+                    estimate_from_args,
+                    host_launch_bound_from_args,
+                )
+
+                try:
+                    # The bound must be carried by the exact command this
+                    # Turn launches, so take the same normalized argv the
+                    # execution path will use before any admission write.
+                    spend_host_argv: list[str] | None = None
+                    spend_project = Path(args.project).expanduser().resolve()
+                    if args.host == "generic-cli":
+                        from .turn_host_request import prepare_turn_host_arguments
+                        from ..control_plane.turn_driver.command_validation import (
+                            build_loopx_turn_command_validator,
+                            normalize_host_argv,
+                        )
+
+                        _, spend_raw_argv, _ = prepare_turn_host_arguments(
+                            args,
+                            native_host_runner=None,
+                            native_session_binding_resolver=None,
+                            native_task_validator=None,
+                            validator_builder=build_loopx_turn_command_validator,
+                        )
+                        spend_host_argv = (
+                            normalize_host_argv(spend_raw_argv)
+                            if spend_raw_argv is not None else None
+                        )
+                    launch_bound = host_launch_bound_from_args(
+                        args,
+                        spend_turn_instance_id,
+                        host_argv=spend_host_argv,
+                        project_root=spend_project,
+                    )
+                    spend_admission = admit_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        launch_bound=launch_bound,
+                        advisory_estimate=estimate_from_args(args),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    from .host_bound_capability import (
+                        HostBoundCapabilityUnavailable,
+                    )
+
+                    spend_error: dict[str, Any] = {"error": str(exc)}
+                    if isinstance(exc, HostBoundCapabilityUnavailable):
+                        # The typed reason the quota owner uses for a hard
+                        # rule without a proof the selected Host can apply it.
+                        spend_error["reason_code"] = "spend_launch_bound_unavailable"
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_unavailable",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling=spend_error,
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+                if spend_admission.get("admitted") is not True:
+                    payload.update(
+                        mode="run_once", status="spend_ceiling_denied",
+                        execute=bool(args.execute), executed=False,
+                        spend_ceiling=spend_admission.get("decision") or {},
+                    )
+                    from ..capabilities.turn_start import attach_turn_start_effects
+
+                    attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                    project_preparation_effects(payload)
+                    print_payload(
+                        payload, output_format(args),
+                        _render_loopx_turn_execution_markdown,
+                    )
+                    return 1
+                if launch_bound is not None:
+                    # The Host launcher reads this exact bound back from the
+                    # request it sends; admission holds against the same one.
+                    # A denied or unavailable admission sends nothing, so the
+                    # payload only carries a bound the Host will actually get.
+                    payload["spend_launch_bound"] = dict(launch_bound)
+                if spend_admission.get("reservation") is not None:
+                    # A hold covers exactly one potentially chargeable launch.
+                    # The quota owner hands out that permit atomically, so a
+                    # retry after a lost Host readback reuses the history but
+                    # cannot start a second process against the same hold.
+                    from .spend_ceiling_turn import begin_turn_spend_launch
+
+                    try:
+                        launch_permit = begin_turn_spend_launch(
+                            runtime_root=runtime_root,
+                            goal_id=args.goal_id,
+                            agent_id=args.agent_id,
+                            turn_instance_id=spend_turn_instance_id,
+                        )
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        launch_permit = {
+                            "allowed": False,
+                            "reason_code": "spend_launch_already_issued",
+                            "error": str(exc),
+                        }
+                    if launch_permit.get("allowed") is not True:
+                        spend_error = {
+                            "decision": "deny",
+                            "reason_code": launch_permit.get("reason_code")
+                            or "spend_launch_already_issued",
+                            "reservation": launch_permit.get("reservation"),
+                        }
+                        if launch_permit.get("error"):
+                            spend_error["error"] = launch_permit["error"]
+                        payload.update(
+                            mode="run_once", status="spend_ceiling_denied",
+                            execute=bool(args.execute), executed=False,
+                            spend_ceiling=spend_error,
+                        )
+                        from ..capabilities.turn_start import attach_turn_start_effects
+
+                        attach_turn_start_effects(payload, turn_start_hook_dispatch)
+                        project_preparation_effects(payload)
+                        print_payload(
+                            payload, output_format(args),
+                            _render_loopx_turn_execution_markdown,
+                        )
+                        return 1
+
             from .turn_run_once import execute_turn_run_once
 
             payload = execute_turn_run_once(
@@ -903,6 +1082,36 @@ def _handle_turn_command_scoped(
             )
             if payload.get("status") == "preview" and role_launch_fingerprint is not None:
                 payload["role_launch_fingerprint"] = role_launch_fingerprint
+            if spend_admission is not None and spend_admission.get("admitted") is True:
+                from .spend_ceiling_turn import (
+                    host_started_from_payload,
+                    settle_or_release_turn_spend,
+                )
+
+                try:
+                    settlement = settle_or_release_turn_spend(
+                        runtime_root=runtime_root,
+                        goal_id=args.goal_id,
+                        agent_id=args.agent_id,
+                        turn_instance_id=spend_turn_instance_id,
+                        host_started=host_started_from_payload(payload),
+                        # The Host result can fail validation for other
+                        # reasons, so the executor publishes the bound
+                        # readback outcome as its own typed fact. Only an
+                        # explicit ``accepted`` settles a bounded launch here:
+                        # a rejected echo, a missing field (a crashed or
+                        # truncated Host result) and an ambiguous attempt all
+                        # leave the hold in place instead of freeing headroom
+                        # the launch never proved bounded.
+                        bound_readback_confirmed=(
+                            launch_bound is None
+                            or payload.get("spend_launch_bound_readback") == "accepted"
+                        ),
+                    )
+                except (OSError, ValueError, RuntimeError) as exc:
+                    settlement = {"settled": False, "error": str(exc)}
+                if settlement is not None:
+                    payload["spend_ceiling_settlement"] = settlement
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure

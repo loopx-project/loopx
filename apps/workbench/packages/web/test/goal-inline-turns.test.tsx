@@ -112,6 +112,15 @@ function conversation(parentThreadId?: string | null) {
   };
 }
 
+test('repair and replan decisions interrupt verified batches', () => withConversation(async c => {
+  c.data.turns = Array.from({ length: 8 }, (_, i) => turn(i + 1));
+  c.data.turns[3] = turn(4, { status: 'repair_required' });
+  c.data.turns[4] = turn(5, { status: 'replan_required' });
+  await c.refresh();
+  assert.doesNotMatch(c.text, /展开更早/);
+  assert.match(c.text, /Review 4需修复.*Review 5需重新规划/);
+}));
+
 test('only contiguous verified batches fold; cards expand evidence, safe artifacts and child links in place', () => withConversation(async c => {
   c.data.turns = [...Array.from({ length: 6 }, (_, i) => turn(i + 1)),
     turn(7, { source: 'co_create', threadId: 'child', evidenceSummary: 'Build passed', rationale: 'Priority',

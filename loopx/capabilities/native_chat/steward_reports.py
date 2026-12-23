@@ -1171,6 +1171,9 @@ class ManagedSessionReports(_StewardReportsBase):
                             agent_id=str(actor["agent_id"]), session_id=session_id,
                             session_store=cast("ChatSessionStore", self.controller.store), execute=True,
                             bundle=json.loads((folder / "generation-bundle.json").read_text(encoding="utf-8")),
+                            # A recurring Session report reuses its editorial title; the
+                            # local window deadline keeps each review Todo distinct.
+                            cadence_window=dict(typed_window),
                         )
                     message_id = "managed." + turn_id + ".completed"
                     existing = next((row for row in store.messages(session_id) if row.get("message_id") == message_id), None)

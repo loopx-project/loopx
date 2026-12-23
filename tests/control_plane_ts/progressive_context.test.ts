@@ -912,9 +912,12 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
           reason: "Adopt goal objective. " + FULL_OUTCOME_READ_GUIDANCE,
           content: {
             status: "loaded", ok: true, read_complete: true,
-            outcome_context: {coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
+            provider_revision: "current", decision_read_from_provider: true, legacy_fallback_used: false,
+            outcome_context: {schema_version: "outcome_context_navigation_v1", goal_id: "goal-unscoped",
+              agent_id: "a1", todo_id: "todo-cur", outcome_revision: 1, provider_revision: "current",
+              coverage_complete: true, suggested_outcome_ids: ["o-sug"]},
             goal_acceptance_contract: {outcome_requirements: {
-              schema_version: "loopx_goal_outcomes_v0", outcomes: structuredClone(outcomes),
+              schema_version: "loopx_goal_outcomes_v0", current_lifetime: true, revision: 1, outcomes: structuredClone(outcomes),
             }},
           },
         }]},
@@ -941,6 +944,11 @@ test("progressiveContextPlan defers large unscoped historical requirements and d
   assert.ok(!wcDeferredPaths.includes("2/requirements"), "suggested outcome keeps requirements inline");
   assert.ok(!wcDeferredPaths.includes("8/requirements"), "unlinked work can still carry current constraints");
   assert.ok(wcDeferredPaths.includes("8/sources"), "unlinked evidence remains selectable");
+  const stale = structuredClone(payload);
+  stale.interaction_contract.agent_channel.work_context.sources[0].content.provider_revision = "newer";
+  const stalePlan = progressiveContextPlan({payload: stale, surface: "quota_packet"}) as typeof plan;
+  assert.ok(!stalePlan.deferred.some(item => item.path[0] === "interaction_contract" && item.path.at(-1) === "requirements"),
+    "a stale relationship cannot hide required criteria in the captured source");
   const phDeferredPaths = plan.deferred
     .filter(item => item.path[0] === "planning_horizon")
     .map(item => item.path.slice(-2).join("/"));

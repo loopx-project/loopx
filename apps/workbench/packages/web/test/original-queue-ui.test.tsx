@@ -179,12 +179,39 @@ async function mountConversation(ctx: import('node:test').TestContext, options: 
     queueText: () => textOf(ui.root.findByProps({ 'data-original-queue': 'true' })),
     historyText: () => textOf(ui.root.findByType('ol')),
     queueRows: () => ui.root.findAll(node => Boolean(node.props?.['data-queue-item'])),
+    expandQueue: async () => {
+      const summaries = ui.root.findAllByProps({ 'data-queue-summary': 'true' });
+      if (summaries.length && summaries[0]!.props['aria-expanded'] === false) {
+        await act(async () => { summaries[0]!.props.onClick(); });
+      }
+    },
   };
 }
+
+test('OriginalQueueTray collapses by default on desktop when turns.length > 1, shows next preview, and toggles cleanly', async ctx => {
+  const env = await mountConversation(ctx);
+  const { ui, act } = env;
+  const summary = ui.root.findByProps({ 'data-queue-summary': 'true' });
+  assert.equal(summary.props['aria-expanded'], false);
+  assert.equal(env.queueRows().length, 0);
+  assert.match(textOf(summary), /Full first queued text from history/);
+  assert.doesNotMatch(env.queueText(), /Second queued text/);
+  assert.doesNotMatch(ui.root.findByProps({ 'data-original-queue': 'true' }).props.className, /queue-expanded/);
+
+  await act(async () => { summary.props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-queue-summary': 'true' }).props['aria-expanded'], true);
+  assert.equal(env.queueRows().length, 2);
+  assert.match(ui.root.findByProps({ 'data-original-queue': 'true' }).props.className, /queue-expanded/);
+
+  await act(async () => { ui.root.findByProps({ 'data-queue-summary': 'true' }).props.onClick(); });
+  assert.equal(ui.root.findByProps({ 'data-queue-summary': 'true' }).props['aria-expanded'], false);
+  assert.equal(env.queueRows().length, 0);
+});
 
 test('reloaded managed queue hides queued rows from transcript; edit/cancel use exact revisions and steer creates an outside user bubble', async ctx => {
   const env = await mountConversation(ctx);
   const { ui, act, flush } = env;
+  await env.expandQueue();
   assert.match(env.queueText(), /Full first queued text from history/);
   assert.match(env.queueText(), /Second queued text/);
   assert.doesNotMatch(env.historyText(), /Full first queued text from history/);
@@ -244,6 +271,7 @@ test('reloaded managed queue hides queued rows from transcript; edit/cancel use 
 
 test('agy-cli enables live insertion and the split steer menu instead of strict FIFO', async ctx => {
   const env = await mountConversation(ctx, { executor: 'agy-cli' });
+  await env.expandQueue();
   // The session advertises steering:true, so every queued row gets
   // its live "insert now" action and the strict-FIFO note is absent.
   assert.equal(env.ui.root.findAllByProps({ 'data-queue-now': 'true' }).length, 2);
@@ -392,6 +420,7 @@ test('header Stop mid queue-mutation never aborts the queue lane or deadlocks tr
   const editGate = new Promise<Response>(resolve => { resolveEdit = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: editGate });
   const { ui, act, flush } = env;
+  await env.expandQueue();
 
   // Wait for the composer stop slot (running turn).
   let stopButton: ReturnType<typeof ui.root.findAll> | undefined;
@@ -439,6 +468,7 @@ test('active false→true toggle during an in-flight queue mutation unlocks the 
   const mutationGate = new Promise<Response>(resolve => { resolveMutation = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: mutationGate });
   const { ui, act, flush, posts } = env;
+  await env.expandQueue();
   const React = await import('react');
   const { OriginalConversations } = await import('../src/components/OriginalConversations');
 
@@ -499,6 +529,7 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
   const mutationGate = new Promise<Response>(resolve => { resolveMutation = resolve; });
   const env = await mountConversation(ctx, { queueInputGate: mutationGate });
   const { ui, act, flush } = env;
+  await env.expandQueue();
 
   // Start a gated cancel on q-1 and confirm the tray is locked.
   await act(async () => {
@@ -525,6 +556,7 @@ test('choose() through back-to-list and reselect clears a stale queue busy id fo
     await act(async () => { await flush(); });
     if (ui.root.findAllByProps({ 'data-original-queue': 'true' }).length) break;
   }
+  await env.expandQueue();
   const cancels = ui.root.findAllByProps({ 'data-queue-cancel': 'true' });
   assert.ok(cancels.length >= 2, 'the queue tray is back for the reselected session');
   assert.ok(cancels.every(button => button.props.disabled === false),

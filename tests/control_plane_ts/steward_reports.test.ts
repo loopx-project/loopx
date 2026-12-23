@@ -132,6 +132,7 @@ test("a managed work identity is registration-bound and never chosen from the ex
     turn: {session_id: session.session_id, turn_id: "original", status: "running", origin: "native_loopx",
       loopx_execution: true, loopx_request: page, _automatic_continuation: true}};
   assert.deepEqual(admitManagedSessionTurn(active).actor, request.actor);
+  assert.equal(admitManagedSessionTurn(active).defer_manager_status, true);
   assert.throws(() => admitManagedSessionTurn({...active, turn: {...active.turn, _automatic_continuation: false}}));
   assert.throws(() => admitManagedSessionTurn({...active, request: {...page, material_review_page_ref: "sha256:" + "e".repeat(64)}}));
   for (const change of [{todo_id: "todo_a"}, {advancement_choices: revisions}, {idle_delegation: {}},
@@ -162,6 +163,7 @@ test("a managed work identity is registration-bound and never chosen from the ex
   const watched = {...params, request: {...request, work_kind: "monitor", todo_id: watch.todo_id,
     monitor_deadline: watch.next_due_at, monitor_lease_version: 0}, monitor_todo: watch};
   assert.equal(admitManagedSessionTurn(watched).observation_only, true);
+  assert.equal(admitManagedSessionTurn(watched).defer_manager_status, false);
   for (const changed of [{target_key: "steward-portfolio-watch"}, {claimed_by: "reviewer"},
     {target_key: "managed-session-watch.other-session"}, {watch_only: false}, {status: "blocked"},
     {action_kind: "business_work"}, {next_due_at: "2030-01-02T00:00:00Z"}]) {
@@ -276,6 +278,7 @@ test("a local calendar report retains its exact original Session, subscription, 
   const input = {session, goal, request, goal_active: true, queued_turn_count: 0,
     report_window: window, report_subscription: subscription, report_todo: todo};
   assert.equal(admitManagedSessionTurn(input).observation_only, false);
+  assert.equal(admitManagedSessionTurn(input).defer_manager_status, false);
   for (const changed of [
     {...input, goal_active: false}, {...input, queued_turn_count: 1},
     {...input, session: {...session, managed_agent_id: "peer"}},

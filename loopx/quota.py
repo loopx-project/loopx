@@ -820,6 +820,7 @@ def build_quota_should_run(
     available_capabilities: object = None,
     include_scheduler_detail: bool = False,
     include_agent_todo_detail: bool = False,
+    automatic_todo_ids: tuple[str, ...] = (),
     codex_app_current_rrule: object = None,
     codex_app_automation_id: object = None,
     scheduler_execution_context: Mapping[str, object] | SchedulerExecutionContextResolution | None = None,
@@ -852,23 +853,21 @@ def build_quota_should_run(
 ) -> dict[str, object]:
     from .control_plane.quota.should_run import build_quota_should_run as _build_quota_should_run
 
-    # Inline reentry can retain an explicit choice before creating a receipt.
-    # This only orders the agent's eligible cards within the existing read cap.
-    preferred_yardstick_todo_id = (
-        receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
-    )
-
     def read_explore_context(read_goal_id: str, read_agent_id: str | None) -> dict[str, object] | None:
         from .capabilities.explore.turn_context import read_replan_explore_context
 
         return read_replan_explore_context(
             source_status=status_payload, goal_id=read_goal_id, agent_id=read_agent_id,
-            preferred_yardstick_todo_id=preferred_yardstick_todo_id,
+            # A retained choice can order Explore cards before receipt creation.
+            preferred_yardstick_todo_id=(
+                receipt_bound_todo_id or requested_action_todo_id or retained_action_selection_todo_id
+            ),
         )
 
     return _build_quota_should_run(
         status_payload, goal_id=goal_id, agent_id=agent_id,
         available_capabilities=available_capabilities, include_scheduler_detail=include_scheduler_detail,
+        automatic_todo_ids=automatic_todo_ids,
         include_agent_todo_detail=include_agent_todo_detail, codex_app_current_rrule=codex_app_current_rrule,
         codex_app_automation_id=codex_app_automation_id, scheduler_execution_context=scheduler_execution_context,
         operator_inbox_urgency_projector=operator_inbox_urgency_projector,

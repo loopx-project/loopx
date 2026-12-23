@@ -88,8 +88,13 @@ assess an undecided request, review accepted linked work, return an answer, or
 recover unavailable evidence. This is advisory context, not scheduler admission
 or a second task lifecycle. `links.py` adapts existing receipts and Core reads;
 `inbox_receipts.ts` owns the shared rule. One page reads each linked Goal once.
-The sender's inspection uses that same link reader. Missing work, changed
-ownership and damaged links remain unknown; they never become inferred progress.
+The sender's inspection uses that same link reader. Missing work and damaged
+links remain unknown. When a linked peer task changes hands, the original
+receiver still owes the reply. Report the confirmed handoff on that request.
+If other work remains, include `remaining_work` and continue it. A child
+request returns only to its immediate requester. To receive a checked output
+from the new producer, use a request addressed to that producer. The original
+receiver can summarize verified work without claiming the producer's check.
 
 A committed Goal amendment records the task it created. The request becomes
 searchable by task through a separate work link. For an adopted request,

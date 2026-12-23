@@ -648,6 +648,44 @@ export function validateTurnStartHookInvocation(input: {
   return { ...result };
 }
 
+/** A missing legacy dispatch has no reported mutation. A damaged one is unknown. */
+export function turnStartHookMutation(result: JsonObject, localOnly = false): boolean | null {
+  if (!Object.hasOwn(result, "turn_start_capability_hook_dispatch")) return false;
+  const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
+  if (dispatch?.schema_version !== "loopx_turn_start_capability_hook_dispatch_v1"
+      || dispatch.phase !== "turn_start" || !Array.isArray(dispatch.results)
+      || (dispatch.uncertain_local_effects !== undefined && dispatch.uncertain_local_effects !== false)) return null;
+  let mutated = false;
+  for (const raw of dispatch.results) {
+    const row = jsonObject(raw);
+    if (typeof row?.local_private_state_mutated !== "boolean"
+        || (localOnly && row.external_writes_performed !== false)) return null;
+    mutated ||= row.local_private_state_mutated;
+  }
+  return mutated;
+}
+
+/** Retrying also needs a complete dispatch. Only a confirmed local observation
+ * before selection may have written anything. */
+export function repeatableTurnStart(result: JsonObject, beforeSelection = false): boolean {
+  const mutation = turnStartHookMutation(result, true);
+  if (mutation === null) return false;
+  const dispatch = jsonObject(result.turn_start_capability_hook_dispatch);
+  if (!dispatch) return true;
+  if (!Array.isArray(dispatch.failures) || dispatch.failures.length || !Array.isArray(dispatch.results)
+      || dispatch.invoked_count !== dispatch.results.length || dispatch.registered_count !== dispatch.results.length)
+    return false;
+  if (!mutation) return true;
+  return beforeSelection && dispatch.results.every(raw => {
+    const row = jsonObject(raw);
+    if (row?.local_private_state_mutated === false) return true;
+    const readback = jsonObject(row?.readback);
+    return row?.schema_version === TURN_START_HOOK_RESULT_SCHEMA_VERSION && row.phase === "turn_start"
+      && row.status === "observed" && row.error_code == null && row.has_error !== true
+      && readback?.ok === true && readback.state_written === true && readback.todo_write_performed === false;
+  });
+}
+
 /** Transport failed context observations to the executor, not only diagnostics.
  * Missing context never means empty context or a grant to use a stale cache.
  */

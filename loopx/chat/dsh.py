@@ -108,12 +108,13 @@ class DshChatAdapter:
     reasoning_effort: str
     session_id: str = field(default_factory=lambda: "dsh-chat-" + uuid.uuid4().hex)
     history: list[dict[str, Any]] = field(default_factory=list)
-    timeout_sec: float = 600.0
+    timeout_sec: float | None = None
     max_tokens: int | None = None
     cordis: Path | None = None
     runtime_bin: str | None = None
     credential: Mapping[str, str] | None = None
     oar_client: OarSessionClient | None = None
+    idle_timeout_sec: float | None = None
     _oar_session_key: str | None = field(default=None, init=False, repr=False)
     _oar_unhealthy: bool = field(default=False, init=False, repr=False)
     _slot: _SegmentSlot | None = field(default=None, init=False, repr=False)
@@ -247,7 +248,10 @@ class DshChatAdapter:
 
         try:
             assert slot.oar_turn is not None
-            res = slot.oar_turn.prompt(client, session_key, prepare_prompt, on_event=on_stream_event, timeout=deadline.remaining())
+            res = slot.oar_turn.prompt(
+                client, session_key, prepare_prompt, on_event=on_stream_event,
+                timeout=deadline.remaining(), idle_timeout=self.idle_timeout_sec,
+            )
             deadline.remaining()
         except OarHostError as exc:
             if exc.failure_kind == "executor_timeout" or exc.code == "oar_prompt_timeout":

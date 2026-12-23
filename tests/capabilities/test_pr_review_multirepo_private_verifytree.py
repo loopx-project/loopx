@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import runpy
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -842,6 +843,772 @@ def test_private_verify_tree_mount_unmounted_and_synthetic_mounted(
     assert plan_mounted["private_verify_tree_mount"] == mounted
     assert str(tmp_path) not in json.dumps(plan_mounted)
     assert "synthetic_pack" not in json.dumps(plan_mounted)
+
+
+def test_private_verify_tree_mount_honors_machine_configuration_without_leaking_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx.capabilities.machine_configuration.builtins import (
+        build_builtin_machine_configuration_registry,
+    )
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.capabilities.machine_configuration.verify_tree_config import (
+        VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+        VERIFY_TREE_PACKS_NAMESPACE,
+    )
+
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+
+    # Without machine configuration, stays skipped_unmounted_public_contributor.
+    assert resolve_private_verify_tree_mount(runtime_root=runtime_root) == {
+        "schema_version": "private_verify_tree_mount_v0",
+        "status": "skipped_unmounted_public_contributor",
+        "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+        "public_redaction_required": True,
+    }
+
+    # Configure two synthetic packs in machine configuration (one repo checkout with packs/<id>).
+    checkout = tmp_path / "private_vt_checkout"
+    (checkout / "packs" / "alpha-pack" / "suites").mkdir(parents=True)
+    (checkout / "packs" / "alpha-pack" / "manifest.json").write_text("{}", encoding="utf-8")
+    (checkout / "packs" / "beta-pack" / "suites").mkdir(parents=True)
+    (checkout / "packs" / "beta-pack" / "manifest.json").write_text("{}", encoding="utf-8")
+
+    mc_registry = build_builtin_machine_configuration_registry()
+
+    def _apply_packs(packs: list[dict[str, object]]) -> None:
+        config = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                VERIFY_TREE_PACKS_NAMESPACE: {
+                    "schema_version": VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+                    "packs": packs,
+                }
+            },
+        }
+        preview = configure_machine_configuration(
+            runtime_root=runtime_root,
+            registry=mc_registry,
+            configuration=config,
+            execute=False,
+        )
+        applied = configure_machine_configuration(
+            runtime_root=runtime_root,
+            registry=mc_registry,
+            configuration=config,
+            execute=True,
+            expected_plan_revision=preview["plan_revision"],
+        )
+        assert applied["ok"] is True
+
+    _apply_packs(
+        [
+            {
+                "pack_id": "alpha-pack",
+                "repository": "example-org/private-vt",
+                "local_path": str(checkout),
+                "access_mode": "read_write_pr",
+                "tiers": ["L2_private_deep"],
+            },
+            {
+                "pack_id": "beta-pack",
+                "repository": "example-org/private-vt",
+                "local_path": str(checkout),
+                "access_mode": "read_only",
+                "tiers": ["L3_held_out"],
+            },
+        ]
+    )
+
+    mounted = resolve_private_verify_tree_mount(runtime_root=runtime_root)
+    assert mounted["schema_version"] == "private_verify_tree_mount_v0"
+    assert mounted["status"] == "mounted_available"
+    assert mounted["mount_source"] == "machine_configuration"
+    assert mounted["pack_count"] == 2
+    assert mounted["verified_pack_count"] == 0
+    assert mounted["public_redaction_required"] is True
+    assert {p["pack_id"] for p in mounted["packs"]} == {"alpha-pack", "beta-pack"}
+    assert all(p["repository"] == "example-org/private-vt" for p in mounted["packs"])
+    assert any(p["opaque_receipt_only"] is True for p in mounted["packs"])
+    mounted_json = json.dumps(mounted)
+    assert str(tmp_path) not in mounted_json
+    assert "local_path" not in mounted_json
+
+    # Real CLI `loopx pr-review --fixture` reads runtime_root machine configuration end-to-end.
+    fixture_path = tmp_path / "pr_fixture.json"
+    fixture_path.write_text(
+        json.dumps(
+            {
+                "repository": "loopx-project/loopx",
+                "reviewer_login": "reviewer-a",
+                "pull_requests": [
+                    {
+                        "number": 42,
+                        "title": "Fix runtime path",
+                        "url": "https://github.com/loopx-project/loopx/pull/42",
+                        "state": "OPEN",
+                        "isDraft": False,
+                        "baseRefName": "main",
+                        "headRefName": "codex/fix-runtime",
+                        "headRefOid": "b" * 40,
+                        "mergeable": "MERGEABLE",
+                        "mergeStateStatus": "CLEAN",
+                        "author": {"login": "contributor-1"},
+                        "createdAt": "2026-12-22T01:00:00Z",
+                        "updatedAt": "2026-12-22T02:00:00Z",
+                        "files": [{"path": "loopx/pr_review.py", "additions": 4, "deletions": 1}],
+                        "reviews": [],
+                        "comments": [],
+                        "statusCheckRollup": [],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "pr-review",
+            "--fixture",
+            str(fixture_path),
+            "--limit",
+            "1",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_payload = json.loads(proc.stdout)
+    assert cli_payload["pull_requests"][0]["review_plan"]["private_verify_tree_mount"] == mounted
+    assert (
+        cli_payload["pull_requests"][0]["review_plan"]["private_verify_tree_applicability"][
+            "execution_disposition"
+        ]
+        == "run_applicable_packs"
+    )
+    assert str(tmp_path) not in proc.stdout
+    assert "local_path" not in proc.stdout
+
+    # Missing configured checkout fails closed as unavailable_unmounted without leaking paths.
+    missing_checkout = tmp_path / "missing_vt_checkout"
+    _apply_packs(
+        [
+            {
+                "pack_id": "missing-pack",
+                "repository": "example-org/private-vt",
+                "local_path": str(missing_checkout),
+                "access_mode": "read_only",
+                "tiers": ["L2_private_deep"],
+            }
+        ]
+    )
+    unavailable = resolve_private_verify_tree_mount(runtime_root=runtime_root)
+    assert unavailable["status"] == "unavailable_unmounted"
+    assert str(tmp_path) not in json.dumps(unavailable)
+
+    # Empty packs list preserves ordinary public contributor skip status.
+    _apply_packs([])
+    assert resolve_private_verify_tree_mount(runtime_root=runtime_root)["status"] == (
+        "skipped_unmounted_public_contributor"
+    )
+
+
+def test_private_verify_tree_mount_bindings_mismatch_unauthorized_and_applicability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from loopx.capabilities.machine_configuration.builtins import (
+        build_builtin_machine_configuration_registry,
+    )
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.capabilities.machine_configuration.verify_tree_config import (
+        VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+        VERIFY_TREE_PACKS_NAMESPACE,
+    )
+    from loopx.capabilities.machine_configuration.verify_tree_packs import (
+        _resolve_manifest_sha256,
+    )
+
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    mc_registry = build_builtin_machine_configuration_registry()
+
+    def _apply(packs: list[dict[str, object]]) -> None:
+        config = {
+            "schema_version": "loopx_machine_configuration_v0",
+            "namespaces": {
+                VERIFY_TREE_PACKS_NAMESPACE: {
+                    "schema_version": VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+                    "packs": packs,
+                }
+            },
+        }
+        preview = configure_machine_configuration(
+            runtime_root=runtime_root, registry=mc_registry, configuration=config, execute=False,
+        )
+        applied = configure_machine_configuration(
+            runtime_root=runtime_root,
+            registry=mc_registry,
+            configuration=config,
+            execute=True,
+            expected_plan_revision=preview["plan_revision"],
+        )
+        assert applied["ok"] is True
+
+    # Build a real git checkout for the private VerifyTree pack with a v2 manifest.
+    vt_repo = tmp_path / "vt_repo"
+    suite_dir = vt_repo / "packs" / "core-deep" / "suites"
+    suite_dir.mkdir(parents=True)
+    (suite_dir / "test_contract.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+    (vt_repo / "packs" / "core-deep" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "domain_verify_tree_pack_manifest_v2",
+                "pack_id": "core-deep",
+                "tier": "L2_private_deep",
+                "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "."],
+        ["commit", "-m", "init"],
+    ):
+        subprocess.run(["git", "-C", str(vt_repo), *git_args], check=True, capture_output=True)
+    vt_head = subprocess.check_output(
+        ["git", "-C", str(vt_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    manifest_sha = _resolve_manifest_sha256(vt_repo, "core-deep")
+    assert manifest_sha is not None
+
+    _apply(
+        [
+            {
+                "pack_id": "core-deep",
+                "repository": "example-org/private-vt",
+                "local_path": str(vt_repo),
+                "access_mode": "read_only",
+                "tiers": ["L2_private_deep"],
+            }
+        ]
+    )
+
+    core_repo = tmp_path / "core_repo"
+    bindings_file = core_repo / "tests" / "verify_tree" / "external_pack_bindings.json"
+    bindings_file.parent.mkdir(parents=True)
+
+    # Matching repository, pinned_revision, and manifest_sha256 -> mounted_verified.
+    bindings_file.write_text(
+        json.dumps(
+            {
+                "schema_version": "external_verify_tree_pack_bindings_v0",
+                "packs": [
+                    {
+                        "pack_id": "core-deep",
+                        "repository": "example-org/private-vt",
+                        "pinned_revision": vt_head,
+                        "manifest_sha256": manifest_sha,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    verified = resolve_private_verify_tree_mount(runtime_root=runtime_root, repo_root=core_repo)
+    assert verified["status"] == "mounted_available"
+    assert verified["verified_pack_count"] == 1
+    assert verified["packs"][0]["status"] == "mounted_verified"
+    assert verified["packs"][0]["pinned_revision"] == vt_head
+    assert verified["packs"][0]["manifest_sha256"] == manifest_sha
+    assert str(tmp_path) not in json.dumps(verified)
+
+    # Docs-only PR skips private VerifyTree; runtime PR requests applicable execution.
+    docs_plan = build_review_plan(
+        {
+            "number": 11,
+            "head_oid": "c" * 40,
+            "areas": {"public_docs": 2},
+            "review_action_kind": "review_pull_request_exact_head",
+        },
+        private_verify_tree_mount=verified,
+    )
+    assert docs_plan["private_verify_tree_applicability"]["applicable"] is False
+    assert docs_plan["private_verify_tree_applicability"]["execution_disposition"] == "skipped_not_applicable"
+
+    runtime_plan = build_review_plan(
+        {
+            "number": 12,
+            "head_oid": "d" * 40,
+            "areas": {"product_runtime": 1},
+            "review_action_kind": "review_pull_request_exact_head",
+        },
+        private_verify_tree_mount=verified,
+    )
+    assert runtime_plan["private_verify_tree_applicability"]["applicable"] is True
+    assert runtime_plan["private_verify_tree_applicability"]["execution_disposition"] == "run_applicable_packs"
+
+    # Pinned revision mismatch fails closed as unavailable_version_mismatch.
+    bindings_file.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "core-deep",
+                        "repository": "example-org/private-vt",
+                        "pinned_revision": "0" * 40,
+                        "manifest_sha256": manifest_sha,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    rev_mismatch = resolve_private_verify_tree_mount(runtime_root=runtime_root, repo_root=core_repo)
+    assert rev_mismatch["status"] == "unavailable_version_mismatch"
+    assert "pinned_revision_mismatch" in rev_mismatch["mismatch_reasons"]
+
+    # Manifest sha256 mismatch and repository mismatch both fail closed.
+    bindings_file.write_text(
+        json.dumps(
+            {
+                "packs": [
+                    {
+                        "pack_id": "core-deep",
+                        "repository": "other-org/other-vt",
+                        "pinned_revision": vt_head,
+                        "manifest_sha256": "sha256:" + ("f" * 64),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    both_mismatch = resolve_private_verify_tree_mount(runtime_root=runtime_root, repo_root=core_repo)
+    assert both_mismatch["status"] == "unavailable_version_mismatch"
+    assert {"repository_mismatch", "manifest_sha256_mismatch"} <= set(both_mismatch["mismatch_reasons"])
+
+    # Empty mounted pack dir fails closed as unavailable_empty_mount.
+    empty_vt = tmp_path / "empty_vt"
+    (empty_vt / "packs" / "core-deep").mkdir(parents=True)
+    _apply(
+        [
+            {
+                "pack_id": "core-deep",
+                "repository": "example-org/private-vt",
+                "local_path": str(empty_vt),
+                "access_mode": "read_only",
+                "tiers": ["L2_private_deep"],
+            }
+        ]
+    )
+    empty_status = resolve_private_verify_tree_mount(runtime_root=runtime_root)
+    assert empty_status["status"] == "unavailable_empty_mount"
+
+    # Permission error reading machine config fails closed as unavailable_unauthorized.
+    monkeypatch.setattr(
+        "loopx.capabilities.pr_review_queue.private_verify_tree.read_configured_verify_tree_packs",
+        lambda _root: (_ for _ in ()).throw(PermissionError("denied")),
+    )
+    unauth = resolve_private_verify_tree_mount(runtime_root=runtime_root)
+    assert unauth["status"] == "unavailable_unauthorized"
+
+
+def test_private_verify_tree_isolated_execution_and_receipt_validation_matrix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import hashlib
+
+    from loopx.capabilities.machine_configuration.builtins import (
+        build_builtin_machine_configuration_registry,
+    )
+    from loopx.capabilities.machine_configuration.store import configure_machine_configuration
+    from loopx.capabilities.machine_configuration.verify_tree_config import (
+        VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+        VERIFY_TREE_PACKS_NAMESPACE,
+    )
+    from loopx.capabilities.machine_configuration.verify_tree_packs import (
+        _resolve_manifest_sha256,
+    )
+
+    monkeypatch.delenv(PRIVATE_VERIFY_TREES_MOUNT_ENV, raising=False)
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    mc_registry = build_builtin_machine_configuration_registry()
+
+    # Build a synthetic git core repo so --run-private-verify-tree checks exact HEAD.
+    core_repo = tmp_path / "core_repo"
+    core_repo.mkdir()
+    (core_repo / "README.md").write_text("# core\n", encoding="utf-8")
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "."],
+        ["commit", "-m", "core init"],
+    ):
+        subprocess.run(["git", "-C", str(core_repo), *git_args], check=True, capture_output=True)
+    core_head = subprocess.check_output(
+        ["git", "-C", str(core_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+
+    # Build a synthetic mounted VerifyTree checkout with an isolated runner script.
+    vt_repo = tmp_path / "vt_repo"
+    suite_dir = vt_repo / "packs" / "core-deep" / "suites"
+    suite_dir.mkdir(parents=True)
+    (suite_dir / "test_smoke.py").write_text("def test_pass():\n    assert True\n", encoding="utf-8")
+    (vt_repo / "packs" / "core-deep" / "manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "domain_verify_tree_pack_manifest_v2",
+                "pack_id": "core-deep",
+                "tier": "L2_private_deep",
+                "suite_discovery": {"dir": "suites", "pattern": "test_*.py"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    for git_args in (
+        ["init", "-b", "main"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
+        ["add", "."],
+        ["commit", "-m", "vt init"],
+    ):
+        subprocess.run(["git", "-C", str(vt_repo), *git_args], check=True, capture_output=True)
+    vt_head = subprocess.check_output(
+        ["git", "-C", str(vt_repo), "rev-parse", "HEAD"], text=True
+    ).strip()
+    manifest_sha = _resolve_manifest_sha256(vt_repo, "core-deep")
+    assert manifest_sha is not None
+    bare_manifest_sha = manifest_sha.split(":", 1)[1]
+
+    scripts_dir = vt_repo / "scripts"
+    scripts_dir.mkdir()
+    (scripts_dir / "run_verify_tree_pack.py").write_text(
+        "\n".join(
+            [
+                "import argparse, hashlib, json, subprocess",
+                "from pathlib import Path",
+                "p = argparse.ArgumentParser()",
+                "p.add_argument('--core-repo', required=True)",
+                "p.add_argument('--pack', required=True)",
+                "p.add_argument('--attestation-out', required=True)",
+                "p.add_argument('--suite')",
+                "a = p.parse_args()",
+                "head = subprocess.check_output(['git', '-C', a.core_repo, 'rev-parse', 'HEAD'], text=True).strip()",
+                "payload = {",
+                "  'schema_version': 'held_out_verify_tree_attestation_v0',",
+                "  'pack_id': a.pack,",
+                "  'tier': 'L2_private_deep',",
+                "  'candidate_core_sha': head,",
+                f"  'pinned_tree_sha': {vt_head!r},",
+                f"  'manifest_sha256': {bare_manifest_sha!r},",
+                "  'passed_count': 4,",
+                "  'failed_count': 0,",
+                "  'skipped_count': 0,",
+                "  'exit_code': 0,",
+                "  'generated_at': '2026-12-22T12:00:00+00:00',",
+                "}",
+                "canon = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode('utf-8')",
+                "payload['attestation_sha256'] = hashlib.sha256(canon).hexdigest()",
+                "Path(a.attestation_out).write_text(json.dumps(payload), encoding='utf-8')",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    config = {
+        "schema_version": "loopx_machine_configuration_v0",
+        "namespaces": {
+            VERIFY_TREE_PACKS_NAMESPACE: {
+                "schema_version": VERIFY_TREE_PACKS_MACHINE_SCHEMA,
+                "packs": [
+                    {
+                        "pack_id": "core-deep",
+                        "repository": "example-org/private-vt",
+                        "local_path": str(vt_repo),
+                        "access_mode": "read_only",
+                        "tiers": ["L2_private_deep"],
+                    }
+                ],
+            }
+        },
+    }
+    preview = configure_machine_configuration(
+        runtime_root=runtime_root, registry=mc_registry, configuration=config, execute=False,
+    )
+    applied = configure_machine_configuration(
+        runtime_root=runtime_root,
+        registry=mc_registry,
+        configuration=config,
+        execute=True,
+        expected_plan_revision=preview["plan_revision"],
+    )
+    assert applied["ok"] is True
+
+    # 1. Real isolated execution via CLI succeeds and emits a verified public-safe receipt.
+    run_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "pr-review",
+            "--repo",
+            "loopx-project/loopx",
+            "--core-repo",
+            str(core_repo),
+            "--run-private-verify-tree",
+            f"77@{core_head}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert run_proc.returncode == 0, run_proc.stderr
+    receipt = json.loads(run_proc.stdout)
+    assert receipt["ok"] is True
+    assert receipt["status"] == "passed"
+    assert receipt["execution_mode"] == "isolated_execution"
+    assert receipt["attestation"]["candidate_core_sha"] == core_head
+    assert receipt["attestation"]["pinned_tree_sha"] == vt_head
+    assert receipt["attestation"]["manifest_sha256"] == bare_manifest_sha
+    assert str(tmp_path) not in run_proc.stdout
+
+    # 2. Wrong head fails closed before executing suites.
+    wrong_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "pr-review",
+            "--repo",
+            "loopx-project/loopx",
+            "--core-repo",
+            str(core_repo),
+            "--run-private-verify-tree",
+            f"77@{'0' * 40}",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert wrong_proc.returncode == 1
+    assert json.loads(wrong_proc.stdout)["status"] == "wrong_head"
+
+    # 3. Preflight-only explicitly reports non-passing preflight_only status.
+    pre_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "loopx.entrypoint",
+            "--runtime-root",
+            str(runtime_root),
+            "--format",
+            "json",
+            "pr-review",
+            "--repo",
+            "loopx-project/loopx",
+            "--core-repo",
+            str(core_repo),
+            "--run-private-verify-tree",
+            f"77@{core_head}",
+            "--verify-tree-preflight-only",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert pre_proc.returncode == 1
+    pre_payload = json.loads(pre_proc.stdout)
+    assert pre_payload["status"] == "preflight_only"
+    assert pre_payload["execution_mode"] == "preflight_only"
+
+    # 4. check_review_result receipt matrix: positive, preflight, wrong_head, stale,
+    #    repo/version/manifest/digest mismatch, L3 opaque boundary, failure attribution, skipped.
+    fixtures = runpy.run_path(
+        str(Path(__file__).parent / "test_pr_review_result_check.py")
+    )
+
+    def _signed(base: dict[str, object]) -> dict[str, object]:
+        signed = dict(base)
+        canon = json.dumps(signed, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        signed["attestation_sha256"] = hashlib.sha256(canon).hexdigest()
+        return signed
+
+    def _packet_and_result(receipts: list[dict[str, object]]) -> dict[str, object]:
+        packet, result = fixtures["_review"]()
+        pr_item = packet["pull_requests"][0]
+        pr_item["repository"] = "loopx-project/loopx"
+        pr_item.setdefault("review_plan", {})["private_verify_tree_mount"] = {
+            "schema_version": "private_verify_tree_mount_v0",
+            "status": "mounted_available",
+            "mount_source": "machine_configuration",
+            "mount_env_var": PRIVATE_VERIFY_TREES_MOUNT_ENV,
+            "pack_count": 1,
+            "verified_pack_count": 1,
+            "packs": [
+                {
+                    "pack_id": "core-deep",
+                    "repository": "example-org/private-vt",
+                    "tiers": ["L2_private_deep"],
+                    "access_mode": "read_only",
+                    "status": "mounted_verified",
+                    "pinned_revision": vt_head,
+                    "manifest_sha256": manifest_sha,
+                    "opaque_receipt_only": False,
+                }
+            ],
+            "public_redaction_required": True,
+        }
+        result["evidence"]["validation_matrix"]["private_verify_tree_receipts"] = receipts
+        return check_review_result(packet, result)
+
+    base_packet, _ = fixtures["_review"]()
+    pr_head = base_packet["pull_requests"][0]["head_oid"]
+    pr_exact = f"{base_packet['pull_requests'][0]['number']}@{pr_head}"
+
+    good_att = _signed(
+        {
+            "schema_version": "held_out_verify_tree_attestation_v0",
+            "pack_id": "core-deep",
+            "tier": "L2_private_deep",
+            "candidate_core_sha": pr_head,
+            "pinned_tree_sha": vt_head,
+            "manifest_sha256": bare_manifest_sha,
+            "passed_count": 4,
+            "failed_count": 0,
+            "skipped_count": 0,
+            "exit_code": 0,
+            "generated_at": "2026-12-22T12:00:00+00:00",
+        }
+    )
+    good_receipt = {
+        "schema_version": "private_verify_tree_execution_v0",
+        "target_repository": "loopx-project/loopx",
+        "target_exact_head": pr_exact,
+        "pack_id": "core-deep",
+        "tier": "L2_private_deep",
+        "status": "passed",
+        "execution_mode": "isolated_execution",
+        "required": True,
+        "receipt_freshness": "current",
+        "attestation": good_att,
+    }
+    assert _packet_and_result([good_receipt])["ok"] is True
+
+    # Preflight-only cannot claim passed.
+    preflight_bad = dict(good_receipt, execution_mode="preflight_only")
+    res = _packet_and_result([preflight_bad])
+    assert res["ok"] is False
+    assert "private_verify_tree[0]:preflight_only_cannot_claim_passed" in res["approval_blockers"]
+
+    # Wrong head, stale receipt, wrong repo, version mismatch, manifest mismatch, tampered digest.
+    wrong_head_rec = dict(good_receipt, target_exact_head=f"1@{'e' * 40}")
+    assert "private_verify_tree[0]:wrong_head" in _packet_and_result([wrong_head_rec])["approval_blockers"]
+
+    stale_rec = dict(good_receipt, receipt_freshness="stale")
+    assert "private_verify_tree[0]:stale_receipt" in _packet_and_result([stale_rec])["approval_blockers"]
+
+    wrong_repo_rec = dict(good_receipt, target_repository="other-org/other-repo")
+    assert "private_verify_tree[0]:repository_mismatch" in _packet_and_result([wrong_repo_rec])["approval_blockers"]
+
+    wrong_ver_att = _signed({**{k: v for k, v in good_att.items() if k != "attestation_sha256"}, "pinned_tree_sha": "1" * 40})
+    assert "private_verify_tree[0]:version_mismatch" in _packet_and_result([dict(good_receipt, attestation=wrong_ver_att)])["approval_blockers"]
+
+    wrong_sha_att = _signed({**{k: v for k, v in good_att.items() if k != "attestation_sha256"}, "manifest_sha256": "2" * 64})
+    assert "private_verify_tree[0]:manifest_mismatch" in _packet_and_result([dict(good_receipt, attestation=wrong_sha_att)])["approval_blockers"]
+
+    tampered_att = dict(good_att, attestation_sha256="3" * 64)
+    assert "private_verify_tree[0]:attestation_sha256_mismatch" in _packet_and_result([dict(good_receipt, attestation=tampered_att)])["approval_blockers"]
+
+    # L3 held-out must stay opaque (extra test-name field fails closed).
+    l3_bad = dict(good_receipt, tier="L3_held_out", suite_names=["secret_case"])
+    assert "private_verify_tree[0]:l3_opaque_receipt_violation" in _packet_and_result([l3_bad])["approval_blockers"]
+
+    # Failing attestation: regression blocks, pre-existing baseline failure with matching signature passes.
+    fail_att = _signed(
+        {
+            **{k: v for k, v in good_att.items() if k != "attestation_sha256"},
+            "passed_count": 3,
+            "failed_count": 1,
+            "exit_code": 1,
+        }
+    )
+    fail_regression = dict(
+        good_receipt,
+        status="failed",
+        attestation=fail_att,
+        failure_attribution={"disposition": "pr_regression", "reason": "introduced regression", "evidence_ref": "run-1"},
+    )
+    assert "private_verify_tree[0]:pr_regression_failure" in _packet_and_result([fail_regression])["approval_blockers"]
+
+    fail_preexisting = dict(
+        good_receipt,
+        status="failed",
+        attestation=fail_att,
+        failure_attribution={
+            "disposition": "pre_existing_unrelated",
+            "reason": "identical failure reproduced on base main",
+            "evidence_ref": "base-vs-head-run",
+            "base_revision": "9" * 40,
+            "head_revision": pr_head,
+            "baseline_failure_signature": "AssertionError: known-preexisting-case",
+            "head_failure_signature": "AssertionError: known-preexisting-case",
+        },
+    )
+    assert _packet_and_result([fail_preexisting])["ok"] is True
+
+    fail_sig_changed = dict(
+        fail_preexisting,
+        failure_attribution={
+            **fail_preexisting["failure_attribution"],
+            "head_failure_signature": "AssertionError: brand-new-failure",
+        },
+    )
+    assert "private_verify_tree[0]:failure_signature_changed" in _packet_and_result([fail_sig_changed])["approval_blockers"]
+
+    # Honest skipped receipt (non-applicable or unmounted) passes cleanly.
+    skipped_rec = {
+        "schema_version": "private_verify_tree_execution_v0",
+        "target_repository": "loopx-project/loopx",
+        "target_exact_head": pr_exact,
+        "status": "skipped",
+        "execution_mode": "not_executed",
+        "required": False,
+        "skip_reason": "skipped_not_applicable",
+    }
+    assert _packet_and_result([skipped_rec])["ok"] is True
+
+    # Receipt carrying a local path fails closed on public redaction.
+    leak_rec = dict(skipped_rec, skip_reason="skipped_not_applicable", note="/Users/alice/private/vt")
+    assert "private_verify_tree[0]:private_content_leak" in _packet_and_result([leak_rec])["approval_blockers"]
 
 
 def test_public_redaction_guard_rejects_leaks_fail_closed() -> None:
