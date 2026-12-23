@@ -380,13 +380,16 @@ export function ThreadView({ onOpenFinds, observeOlder = true, beforeItems, olde
         case 'voice-recap': return <VoiceRecap key={item.key} item={item} render={renderItems} />;
         case 'handover-summary': return <HandoverSummary key={item.key} item={item} />;
         case 'notice': {
-          // A Goal permission refusal names what was blocked and points at the permission selector,
-          // so a settled turn never reads as a stuck chat.
+          // A Goal permission refusal names what was blocked and states the permission in force,
+          // so a settled turn never reads as a stuck chat. Only a level that can still be raised
+          // points at the permission selector: at full access the selector has nothing higher,
+          // and when the level is unknown the line says the fact and stops there.
           if (item.readonlyRefusal) {
             const level = item.permission === 'read_only' || item.permission === 'workspace_auto' || item.permission === 'full_access'
               ? t(`loopx.goal.perm.${item.permission}`) : '';
+            const raisable = !!level && item.permission !== 'full_access';
             return <div key={item.key} className="agent-notice" data-readonly-refusal="true"><IconShield size={14} />
-              <span>{t('turns.readonlyRefused', item.text, level)} · {t('turns.readonlyRefused.hint')}</span></div>;
+              <span>{t('turns.readonlyRefused', item.text, level)}{raisable && <> · {t('turns.readonlyRefused.hint')}</>}</span></div>;
           }
           const title = item.confirmation ? item.text.replace(new RegExp(`^${PERSONAL_CONFIRMATION_TEXT}[：:]?`), '') : item.text;
           // In her own conversation a matter to confirm is looked at on the desk, among the new finds.

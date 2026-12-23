@@ -156,3 +156,47 @@ test('over ACP the refused permission settles the turn and reaches the agent as 
   assert.deepEqual(answers[0].result.outcome, { outcome: 'selected', optionId: 'reject' },
     'the wire answer is a selected rejection, not a silent cancel');
 });
+
+test('over ACP a full_access Goal in plan mode still receives one selected rejection and the notice states the level', { timeout: 20000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'loochat-readonly-refusal-acp-'));
+  const rpcLog = join(dir, 'agy-rpc.jsonl');
+  // Plan mode forwards the permission request even at full access (agy wrapApproval only
+  // auto-allows outside plan), so the bound Goal refuses exactly as at lower levels.
+  const adapters = new Map([['agy', new AgyAdapter([process.execPath, fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url))],
+    { LOOPX_WORKBENCH_AGY_HOME: dir, FAKE_AGY_RPC_LOG: rpcLog })]]);
+  const store = new Store(dir);
+  const manager = new ThreadManager(store, adapters, [dir], new AttachmentStore(dir));
+  const loopx = new LoopxService({ dataDir: dir, adapters, dirs: manager.dirs });
+  loopx.attach(manager);
+  manager.loopx = loopx;
+  const thread = await manager.createThread({ agent: 'agy', cwd: dir, permissionMode: 'full_access', workMode: 'plan' });
+  loopx.bindings.set(thread.id, {
+    goalId: 'goal-acp-full', goalAgentId: 'agy', managedAgentId: null, goalInstanceId: null,
+    workspace: dir, permission: 'full_access', basis: 'workbench', source: 'join',
+  });
+  t.after(async () => {
+    await manager.shutdown();
+    store.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await manager.startTurn(thread.id, { text: 'please run a command' });
+  const deadline = Date.now() + 15000;
+  while (!store.listEvents(thread.id).some(e => e.type === 'turn.done')) {
+    if (Date.now() > deadline) throw new Error('the refused turn never settled');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
+  const notices = store.listEventsOfType(thread.id, 'agent.notice');
+  assert.equal(notices.length, 1, 'the refusal is still visible at the highest level');
+  assert.equal(notices[0].data.text, 'Run command');
+  assert.equal(notices[0].data.readonlyRefusal, true);
+  assert.equal(notices[0].data.permission, 'full_access');
+  assert.equal(store.listEventsOfType(thread.id, 'approval.request').length, 0);
+  const done = store.listEvents(thread.id).find(e => e.type === 'turn.done');
+  assert.ok(done, 'the turn settles instead of hanging');
+  assert.equal(done?.data.stopReason, 'cancelled', 'the agent ends the refused turn; the notice carries the explanation');
+  const answers = readFileSync(rpcLog, 'utf8').trim().split('\n').map(line => JSON.parse(line))
+    .filter(record => !record.method && record.id >= 1000 && record.result?.outcome);
+  assert.equal(answers.length, 1, 'the permission request is answered exactly once');
+  assert.deepEqual(answers[0].result.outcome, { outcome: 'selected', optionId: 'reject' },
+    'plan mode does not turn the highest level into an auto-allow');
+});

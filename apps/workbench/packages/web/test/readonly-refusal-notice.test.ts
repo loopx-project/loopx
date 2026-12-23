@@ -69,3 +69,37 @@ test('an ordinary notice keeps its bell row and is not marked as a permission re
   assert.match(textOf(rows[0]), /通知你/);
   assert.doesNotMatch(textOf(rows[0]), /权限/);
 });
+
+test('at full access the refusal names the level but never suggests raising it', async () => {
+  const timeline = buildTimeline([
+    ev('turn.started', { text: 'Draft the plan' }),
+    ev('agent.notice', { text: 'Run command', readonlyRefusal: true, permission: 'full_access', proactive: true }),
+    ev('turn.done', { stopReason: 'cancelled' }),
+  ]);
+  setLocale('en');
+  const en = await renderThread(timeline.items);
+  const enLine = en.root.findByProps({ 'data-readonly-refusal': 'true' });
+  const enText = textOf(enLine);
+  assert.match(enText, /Refused by the Goal permission \(“Full access \(no sandbox\)”\): Run command/);
+  assert.doesNotMatch(enText, /permission selector|raise/i);
+
+  setLocale('zh');
+  const zh = await renderThread(timeline.items);
+  const zhLine = zh.root.findByProps({ 'data-readonly-refusal': 'true' });
+  const zhText = textOf(zhLine);
+  assert.match(zhText, /已按 Goal 权限「完全访问（无沙箱）」自动拒绝：Run command/);
+  assert.doesNotMatch(zhText, /权限选择器|提升权限/);
+});
+
+test('without a known permission the refusal states the block alone and points nowhere', async () => {
+  const timeline = buildTimeline([
+    ev('agent.notice', { text: 'Run command', readonlyRefusal: true, proactive: true }),
+    ev('turn.done', { stopReason: 'cancelled' }),
+  ]);
+  setLocale('en');
+  const renderer = await renderThread(timeline.items);
+  const line = renderer.root.findByProps({ 'data-readonly-refusal': 'true' });
+  const text = textOf(line);
+  assert.match(text, /Refused by the Goal permission: Run command/);
+  assert.doesNotMatch(text, /permission selector|raise/i);
+});
