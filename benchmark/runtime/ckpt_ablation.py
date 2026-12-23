@@ -27,6 +27,7 @@ from benchmark.runtime.bench_ckpt import (
 from benchmark.runtime.bench_ckpt_configs import (
     DEFAULT_FAULT_ONLY_STOP_POLICY,
     FORMAL_ABBA_SLOT_MIN_ACTIVE_SECONDS,
+    TARGET_BENCHMARK_PROFILES,
 )
 from benchmark.runtime.codex import CONTEXT_STRATEGY_MODES
 
@@ -758,6 +759,7 @@ def deterministic_smoke_arm_driver(
     control_plane_context_tokens = 0
     triggered_count = 0
 
+    resolved_higher, _ = resolve_metric_direction(checkpoint_info)
     for turn_idx in range(1, turns + 1):
         t0 = time.monotonic()
         ctrl_t0 = time.monotonic()
@@ -836,13 +838,17 @@ def deterministic_smoke_arm_driver(
         trajectory.append({
             "turn": turn_idx,
             "score": scored["score"],
-            "score_delta_from_ckpt": round(scored["score"] - base_score, 6),
+            "score_delta_from_ckpt": round(
+                _score_improvement_delta(float(scored["score"]), base_score, higher_is_better=resolved_higher),
+                6,
+            ),
             "candidate_fingerprint": fp,
             "repeated_historical_dead_end": fp in dead_ends,
             "context_tokens": ctx,
         })
 
     is_baseline = slot.get("attribution_kind") == "baseline"
+    best_fn = max if resolved_higher else min
     return {
         "status": "completed",
         "stop_reason": "completed_budget",
@@ -850,7 +856,7 @@ def deterministic_smoke_arm_driver(
         "trajectory": trajectory,
         "attempted_fingerprints": attempted_fingerprints,
         "final_score": trajectory[-1]["score"] if trajectory else base_score,
-        "peak_score": max((t["score"] for t in trajectory), default=base_score),
+        "peak_score": best_fn((t["score"] for t in trajectory), default=base_score),
         "control_plane_seconds": round(control_seconds, 6),
         "active_compute_seconds": round(active_seconds, 6),
         "excluded_judge_seconds": round(judge_seconds, 6),
@@ -1014,6 +1020,75 @@ def _normalize_mechanism_activation(slot_result: dict[str, Any]) -> dict[str, An
     return result
 
 
+def resolve_metric_direction(
+    checkpoint_info: dict[str, Any],
+    *,
+    higher_is_better: bool | None = None,
+) -> tuple[bool, str]:
+    """Resolve score improvement direction without inverting lower-is-better tasks.
+
+    Precedence: explicit ``higher_is_better`` arg (must agree with any declared
+    checkpoint metadata), checkpoint/manifest metadata (``higher_is_better``,
+    ``metric_direction``, or ``metric_unit`` suffix), ``TARGET_BENCHMARK_PROFILES``,
+    then backward-compatible default ``higher_is_better=True``.
+    """
+    if higher_is_better is not None and type(higher_is_better) is not bool:
+        raise ValueError("higher_is_better must be a boolean or None")
+
+    manifest = checkpoint_info.get("manifest") if isinstance(checkpoint_info.get("manifest"), dict) else {}
+    point_meta = manifest.get("point_metadata") if isinstance(manifest.get("point_metadata"), dict) else {}
+    score_receipt = point_meta.get("score_receipt") if isinstance(point_meta.get("score_receipt"), dict) else {}
+
+    declared: set[bool] = set()
+    for container in (checkpoint_info, score_receipt, point_meta):
+        if "higher_is_better" in container and container["higher_is_better"] is not None:
+            raw_hib = container["higher_is_better"]
+            if type(raw_hib) is not bool:
+                raise ValueError("checkpoint higher_is_better must be a boolean")
+            declared.add(raw_hib)
+        if "metric_direction" in container and container["metric_direction"] is not None:
+            raw_dir = container["metric_direction"]
+            if raw_dir == "higher_is_better":
+                declared.add(True)
+            elif raw_dir == "lower_is_better":
+                declared.add(False)
+            else:
+                raise ValueError(
+                    f"metric_direction must be 'higher_is_better' or 'lower_is_better'; got {raw_dir!r}"
+                )
+        raw_unit = container.get("metric_unit")
+        if isinstance(raw_unit, str):
+            unit_lower = raw_unit.strip().lower()
+            if unit_lower.endswith("lower_is_better"):
+                declared.add(False)
+            elif unit_lower.endswith("higher_is_better"):
+                declared.add(True)
+
+    if len(declared) > 1:
+        raise ValueError("metric_direction_conflict: checkpoint metadata declares conflicting score directions")
+
+    metadata_dir = next(iter(declared)) if declared else None
+    if higher_is_better is not None:
+        if metadata_dir is not None and metadata_dir is not higher_is_better:
+            raise ValueError(
+                "metric_direction_conflict: explicit higher_is_better disagrees with checkpoint metadata"
+            )
+        resolved = higher_is_better
+    elif metadata_dir is not None:
+        resolved = metadata_dir
+    else:
+        task_id = checkpoint_info.get("task_id")
+        profile = TARGET_BENCHMARK_PROFILES.get(str(task_id)) if isinstance(task_id, str) else None
+        profile_hib = profile.get("higher_is_better") if isinstance(profile, dict) else None
+        resolved = profile_hib if type(profile_hib) is bool else True
+
+    return resolved, ("higher_is_better" if resolved else "lower_is_better")
+
+
+def _score_improvement_delta(score: float, base_score: float, *, higher_is_better: bool) -> float:
+    return (score - base_score) if higher_is_better else (base_score - score)
+
+
 def summarize_ablation_results(
     *,
     plan: dict[str, Any],
@@ -1024,6 +1099,7 @@ def summarize_ablation_results(
     driver_name: str | None = None,
     cache_read_discount: float = 0.1,
     min_active_compute_seconds: int | None = None,
+    higher_is_better: bool | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-arm and ABBA-paired post-checkpoint metrics and overhead checks."""
     if evidence_tier not in EVIDENCE_TIERS:
@@ -1068,6 +1144,9 @@ def summarize_ablation_results(
             driver_name=effective_driver_name,
         )
     base_score = float(checkpoint_info["score"])
+    resolved_higher, resolved_direction = resolve_metric_direction(
+        checkpoint_info, higher_is_better=higher_is_better
+    )
     dead_ends = set(checkpoint_info.get("dead_end_fingerprints", []))
 
     enriched_slots: list[dict[str, Any]] = []
@@ -1088,8 +1167,14 @@ def summarize_ablation_results(
     arm_summaries: dict[str, dict[str, Any]] = {}
     for arm_id, rows in sorted(by_arm.items()):
         contract = CANONICAL_ABLATION_ARMS[arm_id]
-        net_deltas = [float(r["peak_score"]) - base_score for r in rows]
-        final_deltas = [float(r["final_score"]) - base_score for r in rows]
+        net_deltas = [
+            _score_improvement_delta(float(r["peak_score"]), base_score, higher_is_better=resolved_higher)
+            for r in rows
+        ]
+        final_deltas = [
+            _score_improvement_delta(float(r["final_score"]), base_score, higher_is_better=resolved_higher)
+            for r in rows
+        ]
         total_attempts = sum(len(r.get("attempted_fingerprints", [])) for r in rows)
         repeated_attempts = sum(
             sum(1 for fp in r.get("attempted_fingerprints", []) if fp in dead_ends)
@@ -1242,8 +1327,14 @@ def summarize_ablation_results(
         if not a_rows or not b_rows:
             continue
         treatment_id = b_rows[0]["arm_id"]
-        a_delta = statistics.fmean(float(r["peak_score"]) - base_score for r in a_rows)
-        b_delta = statistics.fmean(float(r["peak_score"]) - base_score for r in b_rows)
+        a_delta = statistics.fmean(
+            _score_improvement_delta(float(r["peak_score"]), base_score, higher_is_better=resolved_higher)
+            for r in a_rows
+        )
+        b_delta = statistics.fmean(
+            _score_improvement_delta(float(r["peak_score"]), base_score, higher_is_better=resolved_higher)
+            for r in b_rows
+        )
         paired_gain = round(b_delta - a_delta, 6)
         a_repeat = statistics.fmean(
             (sum(1 for fp in r.get("attempted_fingerprints", []) if fp in dead_ends) / max(1, len(r.get("attempted_fingerprints", []))))
@@ -1329,6 +1420,8 @@ def summarize_ablation_results(
         "task_id": checkpoint_info["task_id"],
         "stage": checkpoint_info["stage"],
         "checkpoint_score": base_score,
+        "higher_is_better": resolved_higher,
+        "metric_direction": resolved_direction,
         "min_active_compute_seconds_required": effective_min_active,
         "all_arms_control_plane_under_5pct": all_under_5pct,
         "all_arms_control_plane_3d_verified_under_5pct": all_3d_verified,
@@ -1348,6 +1441,7 @@ def render_ablation_markdown(summary: dict[str, Any]) -> str:
         f"- **Driver**: `{summary.get('driver_name', 'unknown')}` (`{summary.get('driver_kind', 'unknown')}`)",
         f"- **Checkpoint SHA-256**: `{summary['checkpoint_sha256']}`",
         f"- **Checkpoint Score**: `{summary['checkpoint_score']}`",
+        f"- **Metric Direction**: `{summary.get('metric_direction', 'higher_is_better')}`",
         f"- **Min Active Compute / Slot**: `{summary.get('min_active_compute_seconds_required', 0)}s`",
         f"- **All Pairs Formal Eligible**: `{summary.get('all_pairs_formal_eligible', False)}`",
         f"- **All Arms Control-Plane < 5% (wall / 3D)**: `{summary['all_arms_control_plane_under_5pct']}` / `{summary.get('all_arms_control_plane_3d_verified_under_5pct', False)}`",
@@ -1398,6 +1492,7 @@ def run_ckpt_ablation(
     evidence_tier: str = "deterministic_smoke",
     min_active_compute_seconds: int | None = None,
     subscription_snapshot: dict[str, Any] | None = None,
+    higher_is_better: bool | None = None,
 ) -> dict[str, Any]:
     """Verify checkpoint, enforce compute boundary, derive ABBA clones, run, and summarize."""
     driver, driver_kind, driver_name = _resolve_arm_driver(arm_driver)
@@ -1463,6 +1558,7 @@ def run_ckpt_ablation(
         driver_kind=driver_kind,
         driver_name=driver_name,
         min_active_compute_seconds=min_active_compute_seconds,
+        higher_is_better=higher_is_better,
     )
     summary["compute_boundary_check"] = compute_check
     if subscription_selection is not None:

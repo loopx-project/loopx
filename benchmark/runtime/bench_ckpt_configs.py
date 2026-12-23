@@ -86,6 +86,7 @@ TARGET_BENCHMARK_PROFILES: dict[str, dict[str, Any]] = {
     "grid_turing_robot": {
         "task_id": "grid_turing_robot",
         "domain": "deterministic_algorithm_optimization",
+        "raw_metric_direction": "lower_is_better",
         "timeout_seconds": 43200,
         "max_window_seconds": 57600,
         "submission_cooldown_seconds": 3600,
@@ -99,6 +100,8 @@ TARGET_BENCHMARK_PROFILES: dict[str, dict[str, Any]] = {
     "vliw_kernel_optimization": {
         "task_id": "vliw_kernel_optimization",
         "domain": "deterministic_cycle_optimization",
+        "higher_is_better": False,
+        "metric_direction": "lower_is_better",
         "timeout_seconds": 43200,
         "max_window_seconds": 57600,
         "submission_cooldown_seconds": 3600,

@@ -37,6 +37,7 @@ from benchmark.runtime.ckpt_ablation import (
     deterministic_smoke_arm_driver,
     enforce_local_subscription_only,
     evaluate_auto_fold_high_watermark,
+    resolve_metric_direction,
     run_ckpt_ablation,
     select_highest_headroom_subscription,
     summarize_ablation_results,
@@ -984,6 +985,10 @@ def test_formal_8h_budget_mechanism_activation_and_3d_control_overhead() -> None
         evidence_tier="long_horizon_real_subscription",
     )
     assert formal_summary["all_pairs_formal_eligible"] is True
+    assert formal_summary["higher_is_better"] is False
+    assert formal_summary["metric_direction"] == "lower_is_better"
+    assert formal_summary["abba_pairs"][0]["abba_paired_net_gain"] == 8.0
+    assert formal_summary["counterexamples"] == []
     assert formal_summary["abba_pairs"][0]["formal_eligible"] is True
     assert formal_summary["abba_pairs"][0]["treatment_mechanism_activated"] is True
     assert formal_summary["all_arms_control_plane_3d_verified_under_5pct"] is True
@@ -1106,3 +1111,82 @@ def test_select_slot_cli_and_run_ckpt_ablation_subscription_wiring(tmp_path: Pat
     )
     assert summary["subscription_selection"]["slot"] == "c"
     assert summary["subscription_selection"]["desktop_unchanged"] is True
+
+
+def test_metric_direction_lower_is_better_and_conflict_guards() -> None:
+    ckpt_sha = "b" * 64
+    plan = build_abba_schedule(checkpoint_sha256=ckpt_sha, arm_ids=["arm0_baseline", "arm1_auto_fold"])
+
+    # 1. VLIW regression (1098 -> 1110 cycles) must be negative gain and recorded as counterexample.
+    vliw_ckpt = {"task_id": "vliw_kernel_optimization", "stage": "deep_high_context", "score": 1098.0}
+    assert resolve_metric_direction(vliw_ckpt) == (False, "lower_is_better")
+    reg_rows = [
+        {
+            "slot_index": s["slot_index"],
+            "pair_id": s["pair_id"],
+            "abba_position": s["abba_position"],
+            "arm_id": s["arm_id"],
+            "restore_mode": s["restore_mode"],
+            "driver_kind": "custom_external_driver",
+            "driver_name": "real_subscription_driver",
+            "effective_turns": 10,
+            "attempted_fingerprints": ["fp-reg"],
+            "peak_score": 1110.0 if s["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "final_score": 1110.0 if s["arm_id"] == "arm1_auto_fold" else 1098.0,
+            "active_compute_seconds": 28800.0,
+            "control_plane_seconds": 50.0,
+            "total_wall_seconds": 28900.0,
+            "mechanism_activation": {"activated": None if s["arm_id"] == "arm0_baseline" else True, "triggered_count": 1},
+            "billing_usd": "unknown",
+        }
+        for s in plan["slots"]
+    ]
+    reg_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=vliw_ckpt,
+        slot_results=reg_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert reg_summary["higher_is_better"] is False
+    assert reg_summary["metric_direction"] == "lower_is_better"
+    assert reg_summary["arms"]["arm1_auto_fold"]["mean_peak_post_ckpt_delta"] == -12.0
+    assert reg_summary["abba_pairs"][0]["abba_paired_net_gain"] == -12.0
+    assert any(c["note"] == "non_positive_post_ckpt_gain_retained" for c in reg_summary["counterexamples"])
+
+    # 2. Grid entity checkpoint declaring metric_unit='total_score_lower_is_better' scores reductions positively.
+    grid_ckpt = {
+        "task_id": "grid_turing_robot",
+        "stage": "mid_plateau",
+        "score": 2189.0,
+        "metric_unit": "total_score_lower_is_better",
+    }
+    assert resolve_metric_direction(grid_ckpt) == (False, "lower_is_better")
+    grid_rows = [
+        {
+            **row,
+            "peak_score": 2150.0 if row["arm_id"] == "arm1_auto_fold" else 2180.0,
+            "final_score": 2150.0 if row["arm_id"] == "arm1_auto_fold" else 2180.0,
+        }
+        for row in reg_rows
+    ]
+    grid_summary = summarize_ablation_results(
+        plan=plan,
+        checkpoint_info=grid_ckpt,
+        slot_results=grid_rows,
+        evidence_tier="long_horizon_real_subscription",
+    )
+    assert grid_summary["higher_is_better"] is False
+    assert grid_summary["abba_pairs"][0]["baseline_mean_delta"] == 9.0
+    assert grid_summary["abba_pairs"][0]["treatment_mean_delta"] == 39.0
+    assert grid_summary["abba_pairs"][0]["abba_paired_net_gain"] == 30.0
+    assert grid_summary["counterexamples"] == []
+
+    # 3. Conflicting explicit higher_is_better or invalid direction must fail closed.
+    with pytest.raises(ValueError, match="metric_direction_conflict"):
+        resolve_metric_direction(grid_ckpt, higher_is_better=True)
+    with pytest.raises(ValueError, match="metric_direction_conflict"):
+        resolve_metric_direction({"task_id": "grid_turing_robot", "higher_is_better": True, "metric_unit": "cycles_lower_is_better"})
+    with pytest.raises(ValueError, match="higher_is_better must be a boolean"):
+        resolve_metric_direction(vliw_ckpt, higher_is_better="false")  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="metric_direction must be"):
+        resolve_metric_direction({"task_id": "grid_turing_robot", "metric_direction": "sideways"})

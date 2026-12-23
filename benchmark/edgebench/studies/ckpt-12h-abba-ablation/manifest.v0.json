@@ -197,6 +197,7 @@
         "scorer_binary_or_script_sha256",
         "deterministic_double_restore_score_match"
       ],
+      "raw_metric_direction": "lower_is_better",
       "submission_cooldown_seconds": 3600,
       "target_mid_plateau_hint": "3rd valid feedback plateau (~50/100)",
       "task_id": "grid_turing_robot",
@@ -204,7 +205,9 @@
     },
     "vliw_kernel_optimization": {
       "domain": "deterministic_cycle_optimization",
+      "higher_is_better": false,
       "max_window_seconds": 57600,
+      "metric_direction": "lower_is_better",
       "parity_checks": [
         "initial_code_vs_anthropic_5452f74bd",
         "scorer_cycle_count_and_correctness_parity",
