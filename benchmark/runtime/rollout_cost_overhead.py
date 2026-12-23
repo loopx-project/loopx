@@ -310,6 +310,7 @@ def analyze_rollout_lines(
     saw_turn_lifecycle = False
     task_started_count = 0
     task_complete_count = 0
+    turn_aborted_count = 0
     turn_reported_duration_seconds = 0.0
     ttft_ms_values: list[int] = []
 
@@ -438,6 +439,10 @@ def analyze_rollout_lines(
                 ttft = _as_non_neg_int(payload.get("time_to_first_token_ms"))
                 if ttft is not None:
                     ttft_ms_values.append(ttft)
+            elif payload_type == "turn_aborted":
+                saw_turn_lifecycle = True
+                in_active_turn = False
+                turn_aborted_count += 1
             elif payload_type == "token_count":
                 info = _as_map(payload.get("info"))
                 ctx_win = _as_non_neg_int(info.get("model_context_window"))
@@ -667,6 +672,7 @@ def analyze_rollout_lines(
             "max_excluded_gap_seconds": round(max_excluded_gap_seconds, 3),
             "turn_started_count": task_started_count,
             "turn_complete_count": task_complete_count,
+            "turn_aborted_count": turn_aborted_count,
             "turn_reported_duration_seconds": round(turn_reported_duration_seconds, 3),
             "avg_time_to_first_token_ms": avg_ttft_ms,
             "meets_eight_hour_slot_floor": meets_eight_hour_slot_floor,

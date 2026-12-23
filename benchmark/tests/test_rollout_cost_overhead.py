@@ -496,3 +496,68 @@ def test_to_experiment_board_effort_preserves_invariants_and_omits_unknown_billi
     assert "control_plane_context_overhead_ratio" not in empty_effort
     assert "control_plane_tool_overhead_ratio" not in empty_effort
     assert "token_count" not in empty_effort
+
+
+def test_turn_aborted_stops_active_clock_across_inter_turn_wait() -> None:
+    from datetime import datetime, timedelta, timezone
+
+    base = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)
+
+    def _iso(sec: int) -> str:
+        return (base + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    def _build_timeline(*, first_turn_end_type: str, inter_turn_gap_s: int) -> list[dict[str, object]]:
+        recs: list[dict[str, object]] = [
+            {"type": "event_msg", "timestamp": _iso(0), "payload": {"type": "task_started", "turn_id": "t1"}},
+            {"type": "event_msg", "timestamp": _iso(10), "payload": {"type": first_turn_end_type, "turn_id": "t1"}},
+        ]
+        t2_start = 10 + inter_turn_gap_s
+        recs.append({"type": "event_msg", "timestamp": _iso(t2_start), "payload": {"type": "task_started", "turn_id": "t2"}})
+        # Emit intra-turn heartbeats every 240s (<300s idle threshold) across 28,700s of active compute.
+        offset = 240
+        while offset < 28700:
+            recs.append(
+                {
+                    "type": "response_item",
+                    "timestamp": _iso(t2_start + offset),
+                    "payload": {"type": "message", "text": "step"},
+                }
+            )
+            offset += 240
+        recs.append(
+            {
+                "type": "event_msg",
+                "timestamp": _iso(t2_start + 28700),
+                "payload": {"type": "task_complete", "turn_id": "t2"},
+            }
+        )
+        return recs
+
+    rep_complete = analyze_rollout_lines(
+        _jsonl(_build_timeline(first_turn_end_type="task_complete", inter_turn_gap_s=120)),
+        active_gap_threshold_seconds=300.0,
+    )
+    rep_aborted = analyze_rollout_lines(
+        _jsonl(_build_timeline(first_turn_end_type="turn_aborted", inter_turn_gap_s=120)),
+        active_gap_threshold_seconds=300.0,
+    )
+    rep_zero_gap = analyze_rollout_lines(
+        _jsonl(_build_timeline(first_turn_end_type="turn_aborted", inter_turn_gap_s=0)),
+        active_gap_threshold_seconds=300.0,
+    )
+
+    for rep in (rep_complete, rep_aborted, rep_zero_gap):
+        assert rep["active_clock"]["active_compute_seconds"] == 28710.0
+        assert rep["active_clock"]["meets_eight_hour_slot_floor"] is False
+
+    assert rep_complete["active_clock"]["excluded_inter_turn_gap_seconds"] == 120.0
+    assert rep_complete["active_clock"]["turn_complete_count"] == 2
+    assert rep_complete["active_clock"]["turn_aborted_count"] == 0
+
+    assert rep_aborted["active_clock"]["excluded_inter_turn_gap_seconds"] == 120.0
+    assert rep_aborted["active_clock"]["turn_complete_count"] == 1
+    assert rep_aborted["active_clock"]["turn_aborted_count"] == 1
+
+    assert rep_zero_gap["active_clock"]["excluded_inter_turn_gap_seconds"] == 0.0
+    assert rep_zero_gap["active_clock"]["turn_complete_count"] == 1
+    assert rep_zero_gap["active_clock"]["turn_aborted_count"] == 1
