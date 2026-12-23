@@ -142,6 +142,19 @@ test("Quota distinguishes new replan evidence from quiet waits and repeated reje
   for (const missing of [undefined, null, id + ":0", "unverified"]) {
     assert.deepEqual(replanFollowup(decision, 1, {...same, priorDelegation: null, pendingDelegation: missing}), {});
   }
+  const second = "b".repeat(64) + ":1";
+  const both = [pendingDelegation, second];
+  const compare = (prior: unknown, current: unknown) =>
+    replanFollowup(decision, 2, {...same, priorDelegation: prior, pendingDelegation: current});
+  assert.deepEqual(compare(pendingDelegation, both), {recheck_after_seconds: 120});
+  assert.deepEqual(compare([id + ":1", second], [second, pendingDelegation]), {recheck_after_seconds: 120});
+  assert.deepEqual(compare(both, [second, pendingDelegation]), {});
+  assert.deepEqual(compare(both, second), {});
+  assert.deepEqual(compare(both, [second, id + ":1"]), {});
+  for (const bad of [[], [second, "bad"], [second, second], [second, "b".repeat(64) + ":2"]]) {
+    assert.deepEqual(compare(bad, both), {});
+    assert.deepEqual(compare(pendingDelegation, bad), {});
+  }
   assert.deepEqual(replanFollowup(decision, 1, null, 600), {recheck_after_seconds: 600});
   assert.deepEqual(replanFollowup(decision, 4, null, 600), {recheck_after_seconds: 600});
   assert.deepEqual(replanFollowup(decision, 5, null, 600), {recheck_after_seconds: 960});
