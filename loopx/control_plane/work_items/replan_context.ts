@@ -1035,7 +1035,9 @@ function selectRecentWorkLeads(
   const seen = new Set<string>();
   const recent: JsonObject[] = [];
   const prior: JsonObject[] = [];
-  let latest: JsonObject | undefined, other: JsonObject | undefined, earlier: JsonObject | undefined;
+  let latest: JsonObject | undefined;
+  let inWindowOther: JsonObject | undefined, inWindowEarlier: JsonObject | undefined;
+  let priorOther: JsonObject | undefined, priorEarlier: JsonObject | undefined;
   for (const evidence_ref of refs) {
     const row = sources.get(String(evidence_ref))!;
     const source = objectOrNull(row._source_facts);
@@ -1046,25 +1048,39 @@ function selectRecentWorkLeads(
     if (time === null || time > end || typeof turn !== "string" || seen.has(turn)) continue;
     seen.add(turn);
     const item = {todo_id: row.todo_id, evidence_ref};
+    const inWindow = time >= start;
     if (source.turn_journal_key) {
-      if (time >= start) recent.push(item);
+      if (inWindow) recent.push(item);
       else if (prior.length < MAX_WORK_REPORTS) prior.push(item);
     }
     if (!latest) {
-      if (time < start) return [];
+      if (!inWindow) return [];
       latest = item;
     } else if (item.todo_id === latest.todo_id) {
       // A recent unrelated task should not hide a series of patches on one Todo.
-      earlier = item;
+      if (inWindow) inWindowEarlier = item;
+      else priorEarlier = item;
     } else {
-      other ??= item;
+      if (inWindow) inWindowOther ??= item;
+      else priorOther ??= item;
     }
-    if (recent.length === MAX_WORK_REPORTS || (prior.length >= MAX_WORK_REPORTS && (other || earlier))) break;
+    const hasPair = Boolean(inWindowOther || inWindowEarlier || priorOther || priorEarlier);
+    if (recent.length === MAX_WORK_REPORTS || (prior.length >= MAX_WORK_REPORTS && hasPair)) break;
   }
-  if (!latest || (!other && !earlier)) return [];
+  if (!latest || (!inWindowOther && !inWindowEarlier && !priorOther && !priorEarlier)) return [];
   // Fill a short window with cross-Todo and older leads. Endpoints alone can hide
-  // every substantive repair between two routine follow-ups.
-  return [...new Set([latest, other, earlier, ...recent, ...prior].filter((item): item is JsonObject => !!item))]
+  // every substantive repair between two routine follow-ups, while pre-window
+  // leads may only fill unused slots and never displace in-window repairs.
+  const windowLeads = [...new Set([latest, inWindowOther, inWindowEarlier, ...recent]
+    .filter((item): item is JsonObject => !!item))].slice(0, MAX_WORK_REPORTS);
+  const windowSet = new Set(windowLeads);
+  const preWindowLeads = [...new Set([priorOther, priorEarlier, ...prior]
+    .filter((item): item is JsonObject => !!item && !windowSet.has(item)))];
+  const backfill = preWindowLeads.slice(0, Math.max(0, MAX_WORK_REPORTS - windowLeads.length));
+  if (!inWindowOther && priorOther && backfill[0] === priorOther) {
+    return [latest, priorOther, ...windowLeads.slice(1), ...backfill.slice(1)].slice(0, MAX_WORK_REPORTS);
+  }
+  return [...windowLeads, ...backfill]
     .slice(0, MAX_WORK_REPORTS);
 }
 
