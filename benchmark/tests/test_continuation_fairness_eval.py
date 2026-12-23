@@ -500,3 +500,76 @@ def test_dropping_zero_turn_peer_cannot_claim_starvation_reduction() -> None:
         "jain_fairness_improved",
         "peer_starvation_reduced",
     }
+
+
+def test_omitted_treatment_wasted_active_ms_cannot_claim_savings(tmp_path: Path) -> None:
+    common = {
+        "case_id": "waste_case",
+        "model_id": "gpt-5.4",
+        "budget_tier": "8h_active",
+        "total_turns": 10,
+        "acceptance_met": True,
+        "first_acceptance_turn": 5,
+        "closed_proactively": False,
+        "closeout_turn": None,
+        "active_compute_ms": 1000,
+        "excluded_non_active_ms": 0,
+        "agent_turn_counts": {"a": 5, "b": 5},
+        "priority_inversion_count": 0,
+        "control_plane_overhead_ratio": 0.01,
+    }
+    base_path = tmp_path / "base.json"
+    same_path = tmp_path / "treat_400.json"
+    missing_path = tmp_path / "treat_missing.json"
+    zero_path = tmp_path / "treat_0.json"
+
+    base_path.write_text(
+        json.dumps({"arm_id": "baseline", "cases": [{**common, "wasted_active_ms_after_acceptance": 400}]}),
+        encoding="utf-8",
+    )
+    same_path.write_text(
+        json.dumps({"arm_id": "treatment", "cases": [{**common, "wasted_active_ms_after_acceptance": 400}]}),
+        encoding="utf-8",
+    )
+    missing_path.write_text(
+        json.dumps({"arm_id": "treatment", "cases": [dict(common)]}),
+        encoding="utf-8",
+    )
+    zero_path.write_text(
+        json.dumps({"arm_id": "treatment", "cases": [{**common, "wasted_active_ms_after_acceptance": 0}]}),
+        encoding="utf-8",
+    )
+
+    def _run(treat_p: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "benchmark.runtime.continuation_fairness_eval",
+                "--baseline",
+                str(base_path),
+                "--treatment",
+                str(treat_p),
+                "--fail-on-regression",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    # 1. 400 vs 400 -> neutral (exit 0).
+    p_same = _run(same_path)
+    assert p_same.returncode == 0, p_same.stderr
+    assert json.loads(p_same.stdout)["verdict"] == "neutral"
+
+    # 2. 400 vs omitted -> fail closed (non-zero exit, never credits wasted_active_compute_saved).
+    p_miss = _run(missing_path)
+    assert p_miss.returncode != 0
+    assert "wasted_active_ms_after_acceptance measurement mismatch" in p_miss.stderr
+
+    # 3. 400 vs explicit 0 -> improved with wasted_active_compute_saved (exit 0).
+    p_zero = _run(zero_path)
+    assert p_zero.returncode == 0, p_zero.stderr
+    parsed_zero = json.loads(p_zero.stdout)
+    assert parsed_zero["verdict"] == "improved"
+    assert "wasted_active_compute_saved" in parsed_zero["improvement_signals"]

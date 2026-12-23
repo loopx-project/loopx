@@ -100,6 +100,7 @@ class CaseTrajectoryRecord:
     control_plane_wall_overhead_ratio: float | None = None
     control_plane_context_overhead_ratio: float | None = None
     control_plane_tool_overhead_ratio: float | None = None
+    wasted_active_ms_measured: bool = True
 
     def __post_init__(self) -> None:
         _require_non_empty_str(self.case_id, "case_id")
@@ -243,6 +244,14 @@ class CaseTrajectoryRecord:
                 return effort_map.get(key)
             return default
 
+        raw_wasted = raw.get("wasted_active_ms_after_acceptance")
+        wasted_measured = raw_wasted is not None
+        wasted_val = (
+            0
+            if not wasted_measured
+            else _require_non_neg_int(raw_wasted, "wasted_active_ms_after_acceptance")
+        )
+
         return cls(
             case_id=_require_non_empty_str(raw.get("case_id"), "case_id"),
             arm_id=_require_non_empty_str(raw_arm, "arm_id"),
@@ -266,10 +275,7 @@ class CaseTrajectoryRecord:
                 _pick("excluded_non_active_ms", 0),
                 "excluded_non_active_ms",
             ),
-            wasted_active_ms_after_acceptance=_require_non_neg_int(
-                raw.get("wasted_active_ms_after_acceptance", 0),
-                "wasted_active_ms_after_acceptance",
-            ),
+            wasted_active_ms_after_acceptance=wasted_val,
             agent_turn_counts=agent_turn_counts,
             priority_inversion_count=_require_non_neg_int(
                 raw.get("priority_inversion_count", 0),
@@ -291,6 +297,7 @@ class CaseTrajectoryRecord:
                 _pick("control_plane_tool_overhead_ratio"),
                 "control_plane_tool_overhead_ratio",
             ),
+            wasted_active_ms_measured=wasted_measured,
         )
 
 
@@ -601,6 +608,11 @@ def evaluate_paired_continuation_fairness(
             raise ValueError(
                 f"Comparability violation on {case_id}: agent_turn_counts peer set mismatch "
                 f"(baseline={sorted(b_peers)} vs treatment={sorted(t_peers)})"
+            )
+        if b.wasted_active_ms_measured != t.wasted_active_ms_measured:
+            raise ValueError(
+                f"Comparability violation on {case_id}: wasted_active_ms_after_acceptance measurement mismatch "
+                f"(baseline_measured={b.wasted_active_ms_measured} vs treatment_measured={t.wasted_active_ms_measured})"
             )
 
         delta_unnecessary: int | None = None
