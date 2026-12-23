@@ -561,3 +561,47 @@ def test_turn_aborted_stops_active_clock_across_inter_turn_wait() -> None:
     assert rep_zero_gap["active_clock"]["excluded_inter_turn_gap_seconds"] == 0.0
     assert rep_zero_gap["active_clock"]["turn_complete_count"] == 1
     assert rep_zero_gap["active_clock"]["turn_aborted_count"] == 1
+
+
+def test_unmeasured_control_plane_tool_wall_keeps_wall_dimension_missing() -> None:
+    # 20 timed solver calls + 1 control-plane call whose output is missing (unmeasured wall time).
+    # Solver timings MUST NOT cause wall overhead to read 0.0 / under_limit=True.
+    records = _synthetic_rollout_records(heavy_control_plane=False)
+    without_cp_output = [
+        rec
+        for rec in records
+        if not (
+            rec.get("type") == "response_item"
+            and isinstance(rec.get("payload"), dict)
+            and rec["payload"].get("type") == "custom_tool_call_output"
+            and rec["payload"].get("call_id") == "cp_0"
+        )
+    ]
+    rep = analyze_rollout_lines(_jsonl(without_cp_output), active_gap_threshold_seconds=300.0)
+    ovh = rep["control_plane_overhead"]
+    assert ovh["total_tool_calls"] == 21
+    assert ovh["control_plane_tool_calls"] == 1
+    assert ovh["control_plane_wall_overhead_ratio"] is None
+    assert ovh["missing_dimensions"] == ["wall"]
+    assert ovh["exceeded_dimensions"] == []
+    assert ovh["under_limit"] is None
+
+    # When another measured dimension exceeds 5% (tool=2/22=9.09%), under_limit MUST still fail closed (False).
+    extra_cp = list(without_cp_output) + [
+        {
+            "type": "response_item",
+            "timestamp": "2026-12-22T00:20:25.000Z",
+            "payload": {
+                "type": "custom_tool_call",
+                "call_id": "call_cp_extra",
+                "name": "exec",
+                "input": "loopx status",
+            },
+        }
+    ]
+    rep_over = analyze_rollout_lines(_jsonl(extra_cp), active_gap_threshold_seconds=300.0)
+    ovh_over = rep_over["control_plane_overhead"]
+    assert ovh_over["control_plane_wall_overhead_ratio"] is None
+    assert ovh_over["missing_dimensions"] == ["wall"]
+    assert "tool" in ovh_over["exceeded_dimensions"]
+    assert ovh_over["under_limit"] is False

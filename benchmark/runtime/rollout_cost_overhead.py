@@ -334,6 +334,7 @@ def analyze_rollout_lines(
     total_tool_wall_seconds = 0.0
     control_plane_tool_wall_seconds = 0.0
     measured_tool_wall_count = 0
+    measured_control_plane_tool_wall_count = 0
 
     for raw_line in lines:
         if hasher is not None:
@@ -511,6 +512,7 @@ def analyze_rollout_lines(
                     measured_tool_wall_count += 1
                     total_tool_wall_seconds += wall_s
                     if matched is not None and matched.is_control_plane:
+                        measured_control_plane_tool_wall_count += 1
                         control_plane_tool_wall_seconds += wall_s
 
     # Reconcile token source (prefer token_usage_record; fall back to token_count).
@@ -584,9 +586,13 @@ def analyze_rollout_lines(
     cp_context_ratio = _safe_ratio(
         float(control_plane_tool_payload_chars), float(total_tool_payload_chars)
     )
+    all_cp_calls_timed = (
+        control_plane_tool_calls == 0
+        or measured_control_plane_tool_wall_count >= control_plane_tool_calls
+    )
     cp_wall_ratio = (
         _safe_ratio(control_plane_tool_wall_seconds, active_compute_seconds)
-        if measured_tool_wall_count > 0 and active_compute_seconds > 0
+        if measured_tool_wall_count > 0 and active_compute_seconds > 0 and all_cp_calls_timed
         else None
     )
 
