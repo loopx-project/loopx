@@ -738,7 +738,14 @@ Global pages without `todo_id` keep their existing contract. Task focus changes
 read relevance, never task admission or an enforced choice of experiment.
 
 The typed owner validates shape, references and declared provenance before the
-fresh Vision path exit. When an enabled Goal reaches a periodic review or an
+fresh Vision path exit. For `required_agent_vision_missing`, a fresh path
+establishes the first baseline. When the review has a context ID, the stride
+decision must match that context as well as the admitted obligation. On a
+mismatch, read `context_recovery`, reassess and retry the same Turn without a
+second admission or debit. Existing Vision gap reviews keep their original
+obligation binding across shared-pool changes.
+
+When an enabled Goal reaches a periodic review or an
 existing observed-stall review (`typed_progress_repeat`, `no_progress_streak`,
 `repeated_action_loop`, `external_progress_review_drift`), every
 accepted exit must also record a current `agent_vision.stride_decision`: a new

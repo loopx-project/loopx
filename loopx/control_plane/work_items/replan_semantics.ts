@@ -1058,8 +1058,12 @@ export function projectReplanSemantics(value: unknown): JsonObject {
   const missingStridePath = (requiredStrideReview && !evidenceLinkedPath) || (hasMetaGoal && !freshPath);
   const staleStride = !!strideDecision &&
     strideDecision.reference_obligation_id !== obligation.obligation_id;
-  const reviewContextChanged = !!strideDecision
-    && (requiredStrideReview || selectedComparison || hasMetaGoal) && strideDecision.reference_context_id !== context.context_id;
+  // Establish the first required baseline against the current evidence. Existing
+  // Vision reviews retain their admitted obligation across shared-pool changes.
+  const initialVision = freshPath && typeof context.context_id === "string" &&
+    triggerKinds(obligation).includes("required_agent_vision_missing");
+  const reviewContextChanged = !!strideDecision && (requiredStrideReview || selectedComparison || hasMetaGoal || initialVision)
+    && strideDecision.reference_context_id !== context.context_id;
   // A review of the same binding must account for its own followthrough.
   // Adding plan entries cannot transfer that duty to another retained Todo.
   // Explicit route changes and reviews without a work binding keep plan scope.
