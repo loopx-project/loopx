@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
 import { createHttpServer } from '../src/http.js';
-import { test } from 'node:test';
+import { after, before, test } from 'node:test';
 import { AttachmentStore } from '../src/attachments.js';
 import { LoopxService } from '../src/adapters/loopx/service.js';
 import type {
@@ -120,6 +122,22 @@ interface HarnessOptions {
   autoReviewOnIdle?: boolean;
 }
 
+// A file-owned, stateless Core fixture cannot inherit ambient proposals.
+// The after hook also closes it when a per-test harness fails during setup.
+const core = createServer((req, res) => {
+  if (req.method === 'GET' && req.url === '/api/actions') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ proposals: [] }));
+  } else {
+    res.writeHead(404).end();
+  }
+});
+before(async () => {
+  core.listen(0, '127.0.0.1');
+  await once(core, 'listening');
+});
+after(() => new Promise<void>(resolve => core.close(() => resolve())));
+
 async function createHandoffIsolationHarness(opts: HarnessOptions = {}) {
   const ownsDir = !opts.dir;
   const dir = opts.dir ?? mkdtempSync(join(tmpdir(), 'steward-handoff-isolation-'));
@@ -140,9 +158,9 @@ async function createHandoffIsolationHarness(opts: HarnessOptions = {}) {
   const attachments = new AttachmentStore(dataDir);
   const dirs = new Workdirs([ws]);
   const manager = new ThreadManager(store, adapters, dirs, attachments);
-  // The synthetic Goals belong to this fixture, never the developer's CLI or registry.
   const loopx = new LoopxService({
     dataDir, adapters, dirs,
+    core: new URL(`http://127.0.0.1:${(core.address() as AddressInfo).port}`),
     cli: { command: [process.execPath, join(import.meta.dirname, 'fixtures/fake-loopx.mjs')] },
   });
   loopx.attach(manager);
@@ -1327,6 +1345,7 @@ for (const mode of ['direct', 'approved-plan', 'approved-member'] as const) {
         for (const path of ['surface', own('surface?planDetails=summary')]) {
           const { status, body } = await get(path);
           assert.equal(status, 200); assert.equal(body.counts.needsYou, 1);
+          assert.deepEqual(body.sources.coreActions, { status: 'ok', itemCount: 0 });
           assert.deepEqual(body.inlineCards.map((c: {planId: string}) => c.planId), [control.planId]);
         }
         assert.equal((await get('ledger')).body.counts.needs_user, 1);
