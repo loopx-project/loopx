@@ -342,7 +342,7 @@ def wake_managed_continuation(controller: StewardControllerProtocol, session_id:
     """Let the next idle tick recheck admission once. Keep every failure deadline."""
     from .managed_goal_continuation import should_wake_managed_continuation
 
-    if should_wake_managed_continuation(turn):
+    if should_wake_managed_continuation(turn, store=controller.store):
         cache: dict[str, float] = _ensure_dict_cache(controller, "_steward_monitor_next_check")
         cache.pop("session." + session_id, None)
         cache.pop("stagger." + session_id, None)

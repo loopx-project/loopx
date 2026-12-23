@@ -52,6 +52,69 @@ _TEMP_RETENTION = pytest.StashKey[str]()
 _CLEANUP_FAILURES = pytest.StashKey[list[str]]()
 _TEMP_RETENTION_INI = "tmp_path_retention_policy"
 _MIB = 1024 * 1024
+# Effect runtime entrypoints are imported by name across lazily-loaded `loopx.*`
+# modules. When a test monkeypatches `effect_runtime.<name>` and triggers a first
+# lazy import of another module, that module binds the temporary stub in its own
+# globals and retains it after `monkeypatch.undo()` restores `effect_runtime`.
+_EFFECT_RUNTIME_REBOUND_EXPORTS = (
+    "effect_runtime_request",
+    "effect_runtime_result",
+    "effect_runtime_projection_result",
+)
+
+
+def _snapshot_effect_runtime_exports() -> dict[str, object]:
+    effect_runtime = sys.modules.get("loopx.control_plane.effect_runtime")
+    if effect_runtime is None:
+        return {}
+    return {
+        name: value
+        for name in _EFFECT_RUNTIME_REBOUND_EXPORTS
+        if (value := getattr(effect_runtime, name, None)) is not None
+    }
+
+
+def _restore_leaked_effect_runtime_bindings(before_teardown: dict[str, object]) -> None:
+    """Repair lazy `from ...effect_runtime import ...` globals bound to a test stub."""
+    effect_runtime = sys.modules.get("loopx.control_plane.effect_runtime")
+    if effect_runtime is None:
+        return
+    restored = _snapshot_effect_runtime_exports()
+    if not restored:
+        return
+    stale_by_id = {
+        id(before_teardown[name]): (before_teardown[name], restored[name])
+        for name in _EFFECT_RUNTIME_REBOUND_EXPORTS
+        if name in before_teardown
+        and name in restored
+        and before_teardown[name] is not restored[name]
+    }
+    canonical_exports = {
+        name: fn
+        for name, fn in restored.items()
+        if getattr(fn, "__module__", "") == "loopx.control_plane.effect_runtime"
+    }
+    for mod_name, module in list(sys.modules.items()):
+        if module is None or module is effect_runtime:
+            continue
+        if not (mod_name == "loopx" or mod_name.startswith("loopx.")):
+            continue
+        namespace = getattr(module, "__dict__", None)
+        if not isinstance(namespace, dict):
+            continue
+        if stale_by_id:
+            for attr, current in list(namespace.items()):
+                pair = stale_by_id.get(id(current))
+                if pair is not None and current is pair[0]:
+                    setattr(module, attr, pair[1])
+        for name, canonical_fn in canonical_exports.items():
+            current = namespace.get(name)
+            if (
+                current is not None
+                and current is not canonical_fn
+                and not str(getattr(current, "__module__", "") or "").startswith("loopx.")
+            ):
+                setattr(module, name, canonical_fn)
 
 
 def pytest_configure(config):
@@ -195,6 +258,7 @@ def pytest_runtest_setup(item):
 def pytest_runtest_teardown(item):
     temporary = item.funcargs.get("tmp_path")
     captured = capture_disposable_effect_runtimes(temporary) if isinstance(temporary, Path) else []
+    before_teardown = _snapshot_effect_runtime_exports()
     try:
         return (yield)
     finally:
@@ -203,6 +267,7 @@ def pytest_runtest_teardown(item):
         # processes alive for the runtime's normal five-minute reuse window.
         if isinstance(temporary, Path):
             stop_disposable_effect_runtimes(temporary, captured)
+        _restore_leaked_effect_runtime_bindings(before_teardown)
 
 
 @pytest.fixture(scope="session", autouse=True)

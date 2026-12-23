@@ -982,6 +982,19 @@ export function createHttpServer(deps: HttpDeps): Server {
         if (method === 'GET') return sendJson(res, 200, hosts.list());
         if (method === 'POST') return sendJson(res, 201, await hosts.add(await readJson(req)));
       }
+      // GET /api/hosts/ssh/aliases: explicit aliases from local ~/.ssh/config
+      if (path === '/api/hosts/ssh/aliases' && method === 'GET') {
+        return sendJson(res, 200, { aliases: hosts.sshAliases() });
+      }
+      // POST /api/hosts/ssh/probe { alias }: read-only remote prerequisite check
+      if (path === '/api/hosts/ssh/probe' && method === 'POST') {
+        const body = await readJson(req);
+        return sendJson(res, 200, await hosts.probeSsh(body?.alias));
+      }
+      // POST /api/hosts/ssh { alias, label? }: connect an SSH host via supervised reverse-tunnel relay
+      if (path === '/api/hosts/ssh' && method === 'POST') {
+        return sendJson(res, 201, await hosts.addSsh(await readJson(req)));
+      }
       // Operator-only execution for maintenance scripts; node tokens cannot access this route.
       if (method === 'POST' && parts[2] && parts[3] === 'exec' && !parts[4]) {
         const body = await readJson(req);

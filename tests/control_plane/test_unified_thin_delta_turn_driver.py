@@ -45,7 +45,8 @@ def _read_pinned_selection(command, selector, *, paginated=True):
     data = bytearray()
     pin = command[command.index("--capture-sha256") + 1]
     for i in range(10):
-        assert current[current.index("--select") + 1] == selector
+        selectors = [current[j + 1] for j, key in enumerate(current) if key == "--select"]
+        assert sorted(selectors) == (sorted(selector) if isinstance(selector, list) else [selector])
         assert current[current.index("--capture-sha256") + 1] == pin
         page = json.loads(subprocess.check_output(current, text=True))
         if i == 0:
@@ -61,9 +62,104 @@ def _read_pinned_selection(command, selector, *, paginated=True):
     assert (i > 0) == paginated
     assert page["eof"] and len(data) == page["total_bytes"]
     assert hashlib.sha256(data).hexdigest() == digest
+    if isinstance(selector, list):
+        return {row["pointer"]: row["value"] for row in json.loads(data)["selections"]}
     selected = json.loads(data)["selections"][0]
     assert selected["pointer"] == selector
     return selected["value"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")
+def test_oversized_replan_opening_offloads_sections_under_budget_with_lossless_pinned_recovery(tmp_path, monkeypatch):
+    from loopx.control_plane.turn_driver.session_context import managed_session_model_delivery
+
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY", raising=False)
+    replan_context = {
+        "schema_version": "replan_context_v0",
+        "obligation_id": "replan-cutover",
+        "evidence_count": 12,
+        "evidence": [{"id": "e1", "summary": "核" * 18000}],
+        "coverage_ledger": [{"id": "c1", "detail": "覆" * 5000}],
+        "decision_followthrough": {"detail": "跟" * 4000},
+    }
+    candidates = [
+        {"todo_id": "todo_first", "summary": "候" * 14000},
+        {"todo_id": "todo_second", "summary": "选" * 14000},
+    ]
+    blocked_items = [{"todo_id": "todo_gate", "reason": "门" * 6000}]
+    sources = [
+        {"source": "turn_start_capability_hook", "ordering": "before_work", "content": {"status": "ok", "payload": "钩" * 8000}},
+        {"source": "goal_state", "ordering": "before_work", "content": {"status": "loaded", "revision": 7, "text": "态" * 10000}},
+    ]
+    packet = {
+        "turn_key": "replan-example",
+        "detail_ref": {"context_read": "read original"},
+        "task_context": {
+            "autonomous_replan_obligation": {
+                "required": True,
+                "obligation_id": "replan-cutover",
+                "replan_context": replan_context,
+            },
+            "capability_gate": {
+                "schema_version": "capability_gate_v0",
+                "runnable_count": 2,
+                "runnable_candidates": candidates,
+            },
+            "blocked_priority_fallback": {
+                "schema_version": "blocked_fallback_v0",
+                "severity": "high",
+                "blocked_items": blocked_items,
+            },
+            "interaction_contract": {"agent_channel": {"work_context": {"sources": sources}}},
+        },
+    }
+    before = copy.deepcopy(packet)
+    instructions = "Complete post-handoff replan before work.\n"
+    full = instructions + "Turn request:\n" + json.dumps(packet, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    assert len(full.encode()) > 185000
+
+    render = managed_session_model_delivery(
+        root=tmp_path / "delivery",
+        host="oar",
+        native_session="agy-thread",
+        session_id="test-session",
+        identity={"goal_id": "g", "agent_id": "a"},
+        policy={"type": "readOnly"},
+        capture_id="replan-initial",
+        epoch="start",
+    )
+    monkeypatch.setenv("LOOPX_CONTEXT_DELIVERY", "off")
+    assert render(instructions, packet, full) == full
+    monkeypatch.delenv("LOOPX_CONTEXT_DELIVERY")
+    shown = render(instructions, packet, full)
+    assert len(shown.encode()) <= 110000
+    assert packet == before
+    assert "next_command" in shown and "before" in shown
+
+    wire = json.loads(shown.split("Turn request:\n", 1)[1])
+    task = wire["task_context"]
+    review = task["autonomous_replan_obligation"]["replan_context"]
+    assert review["obligation_id"] == "replan-cutover"
+    assert task["capability_gate"]["runnable_count"] == 2
+    assert task["blocked_priority_fallback"]["severity"] == "high"
+    assert "evidence" not in review and "runnable_candidates" not in task["capability_gate"]
+    args = shlex.split(task.pop("read_before_work_command"))
+    task.pop("read_instruction")
+    selectors = [args[j + 1] for j, key in enumerate(args) if key == "--select"]
+    recovered = _read_pinned_selection(args, selectors)
+    assert len(recovered) == len(selectors) >= 2
+    for pointer, value in recovered.items():
+        parent = wire
+        _, root, *path, field = pointer.split("/")
+        assert root == "request"
+        for key in path:
+            parent = parent[int(key)] if isinstance(parent, list) else parent[key]
+        parent["offloaded_fields"].remove(field)
+        if not parent["offloaded_fields"]:
+            del parent["offloaded_fields"]
+        assert field not in parent
+        parent[field] = value
+    assert wire == before
 
 
 @pytest.mark.skipif(os.name != "posix", reason="native file delivery requires private storage")

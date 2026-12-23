@@ -14,6 +14,7 @@ from .run_index_duplicates import index_identity
 
 
 RunIndexSourceRevision = tuple[int, int, int, int, int]
+_INDEX_BUFFER_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +55,7 @@ def read_run_index_snapshot(
 ) -> RunIndexSnapshot:
     """Read stable source facts and merge existing index overlays in source order."""
     try:
-        stream = path.open("rb")
+        stream = path.open("rb", buffering=_INDEX_BUFFER_BYTES)
     except FileNotFoundError:
         return RunIndexSnapshot(records=[], raw_count=0, digest=None)
 
@@ -64,12 +65,21 @@ def read_run_index_snapshot(
     invalid_count = 0
     undecodable_count = 0
     digest = hashlib.sha256()
+    pending = bytearray()
 
     with stream:
         revision = _run_index_revision(os.fstat(stream.fileno())) if observe_source_revision else None
         rows_preserved = revision is not None
         for encoded_line in stream:
-            digest.update(encoded_line)
+            # File reads and large digest updates release the GIL. Batch both
+            # so a busy worker need not reacquire it once per history row.
+            if len(pending) + len(encoded_line) > _INDEX_BUFFER_BYTES:
+                digest.update(pending)
+                pending.clear()
+            if len(encoded_line) > _INDEX_BUFFER_BYTES:
+                digest.update(encoded_line)
+            else:
+                pending.extend(encoded_line)
             try:
                 line = encoded_line.decode("utf-8")
             except UnicodeDecodeError:
@@ -108,6 +118,7 @@ def read_run_index_snapshot(
             else:
                 positions[key] = len(records)
                 records.append(item)
+        digest.update(pending)
         if revision is not None and revision != _run_index_revision(os.fstat(stream.fileno())):
             revision = None
     return RunIndexSnapshot(

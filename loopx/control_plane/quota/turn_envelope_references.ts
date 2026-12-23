@@ -1275,6 +1275,7 @@ function projectReplanView(
     ...(decisionValueReview ? {decision_value_review: decisionValueReview} : {}),
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
+    ...(context.work_comparison ? {work_comparison: context.work_comparison} : {}),
     ...(context.backlog_hygiene ? {backlog_hygiene: context.backlog_hygiene} : {}),
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),

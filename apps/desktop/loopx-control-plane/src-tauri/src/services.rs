@@ -42,6 +42,7 @@ pub(crate) fn activation_error_code(code: &str) -> Option<&'static str> {
         "service_runtime_alignment_failed" => Some("service_runtime_alignment_failed"),
         "service_runtime_route_unverified" => Some("service_runtime_route_unverified"),
         "service_runtime_rollback_failed" => Some("service_runtime_rollback_failed"),
+        "service_port_occupied" => Some("service_port_occupied"),
         "workbench_not_installed" => Some("workbench_not_installed"),
         "workbench_build_required" => Some("workbench_build_required"),
         _ => None,
@@ -64,6 +65,10 @@ pub(crate) fn runtime_alignment_error(code: &str) -> bool {
             | "service_runtime_alignment_failed"
             | "service_runtime_rollback_failed"
     )
+}
+
+pub(crate) fn retry_backoff_service_error(code: &str) -> bool {
+    runtime_alignment_error(code) || code == "service_port_occupied"
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -953,10 +958,12 @@ fn connect_service_on_port(
                 return Ok(());
             }
             Probe::Foreign => {
-                return Err(ServiceError(format!(
-                    "port {port} is occupied by a service that is not LoopX {}",
+                eprintln!(
+                    "LoopX {} port {port} is occupied by a service that is not LoopX {}",
+                    kind.label(),
                     kind.label()
-                )));
+                );
+                return Err(ServiceError("service_port_occupied".into()));
             }
             Probe::Stale => {
                 // Self-heal: the port is owned by a LoopX service from a
@@ -1011,10 +1018,11 @@ fn connect_service_on_port(
                     return Ok(());
                 }
                 Probe::Foreign => {
-                    return Err(ServiceError(format!(
+                    eprintln!(
                         "LoopX {} startup reached an unexpected service on port {port}",
                         kind.label()
-                    )));
+                    );
+                    return Err(ServiceError("service_port_occupied".into()));
                 }
                 Probe::Stale => {
                     terminate_verified_listener(kind, executable, port)?;
@@ -1082,10 +1090,11 @@ fn connect_service_on_port(
                 ));
             }
             Probe::Foreign => {
-                return Err(ServiceError(format!(
+                eprintln!(
                     "LoopX {} startup reached an unexpected service on port {port}",
                     kind.label()
-                )));
+                );
+                return Err(ServiceError("service_port_occupied".into()));
             }
             Probe::Stale => {
                 terminate_verified_listener(kind, executable, port)?;
