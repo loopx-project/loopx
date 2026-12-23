@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from loopx.control_plane.work_items.progress_observation import build_replan_action_packet
 from loopx.control_plane.work_items.replan_context_codec import project_replan_context
 from test_replan_context_evidence import _settled_pair
@@ -110,5 +112,5 @@ def test_recreated_goal_cannot_read_a_prior_lifetime_report(tmp_path):
     registry.write_text(json.dumps({"goals": [{"id": GOAL_ID, "goal_instance_id": "ginst_" + "b" * 32}]}))
     item = review["work_comparison"]["examples"][0]
     assert "agent_report" in item
-    read = project_replan_context(**args, evidence_ref=item["evidence_ref"])
-    assert "agent_report" not in read["evidence"]
+    with pytest.raises(ValueError, match="evidence reference is unavailable"):
+        project_replan_context(**args, evidence_ref=item["evidence_ref"])

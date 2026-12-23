@@ -14,7 +14,7 @@ from ..runtime.json_clone import clone_json_mapping, clone_json_value
 from ..runtime.time import now_utc_iso, parse_timestamp
 from ..runtime.agent_evidence_history import goal_history_runs
 from ...paths import validate_goal_id_path_segment
-from ..goals.acceptance_readback import configured_checks
+from ..goals.acceptance_readback import has_acceptance_readback
 
 if TYPE_CHECKING:
     from ..runtime.run_index_source import RunIndexSnapshot, RunIndexSourceRevision
@@ -213,7 +213,6 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
                 if "turn_journal_key" in run:
                     source["turn_journal_key"] = run["turn_journal_key"]
                 source["json_path"] = run.get("json_path")
-                source["goal_ref"] = run.get("goal_ref")
                 source["agent_vision"] = run.get("agent_vision")
                 vision = run.get("agent_vision")
                 source["planned_todo_ids"] = list(dict.fromkeys(
@@ -241,13 +240,29 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
             row["_source_facts"] = source
         elif ordered_history and progress is not None:
             # An older typed observation can still have a known index position.
-            row["_source_facts"] = {"history_position": history_position, "goal_ref": run.get("goal_ref")}
+            row["_source_facts"] = {"history_position": history_position}
+        # Unsettled notes also carry lifetime identity, never an inferred settlement or order.
+        if run.get("goal_ref") is not None:
+            row.setdefault("_source_facts", {})["goal_ref"] = run["goal_ref"]
         rows.append(row)
     return rows
 
 
-def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptance: Mapping[str, Any] | None,
-                       *, scope_only: bool = False) -> dict[str, Any]:
+def _registered_goal(status: Mapping[str, Any] | None, goal_id: str) -> dict[str, Any] | None:
+    if not status or not status.get("registry"):
+        return None
+    from ...agent_registry import load_goal_from_registry
+
+    return load_goal_from_registry(Path(str(status["registry"])), goal_id)
+
+
+def _identity_facts(goal: Mapping[str, Any] | None, goal_id: str) -> dict[str, Any]:
+    if goal and goal.get("goal_instance_id"):
+        return {"goal_ref": {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}}
+    return {}
+
+
+def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptance: Mapping[str, Any] | None) -> dict[str, Any]:
     """Read existing Goal sources; source precedence belongs to TypeScript."""
     def goal_text(value: Any) -> str | None:
         if value is not None and not isinstance(value, str):
@@ -256,16 +271,12 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
 
     facts: dict[str, Any] = {}
     if status and status.get("registry"):
-        from ...agent_registry import load_goal_from_registry
         from ...materials import goal_state_path
         from ..goals.active_state_metadata import active_state_section_text, split_state_frontmatter
 
-        goal = load_goal_from_registry(Path(str(status["registry"])), goal_id)
+        goal = _registered_goal(status, goal_id)
         if goal:
-            if goal.get("goal_instance_id"):
-                facts["goal_ref"] = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
-            if scope_only:
-                return facts
+            facts.update(_identity_facts(goal, goal_id))
             facts["registry_objective"] = goal_text(goal.get("objective"))
             path = goal_state_path(goal)
             if path:
@@ -275,7 +286,7 @@ def goal_context_facts(status: Mapping[str, Any] | None, goal_id: str, acceptanc
                 metadata, _ = split_state_frontmatter(state)
                 objective = active_state_section_text(state, "Objective") or metadata.get("objective")
                 facts["active_state_objective"] = goal_text(objective)
-    if acceptance and (configured_checks(acceptance) is not None or acceptance.get("outcome_requirements") or acceptance.get("goal_objective")):
+    if acceptance and has_acceptance_readback(acceptance):
         # This is the acceptance owner's public projection, including its scope.
         # It must never be mistaken for the whole Goal's original objective.
         # Default outcome review exists without executable checks. Carry its
@@ -310,12 +321,8 @@ def project_blocked_backlog_trigger(
     if observed_at is None or not isinstance(source_status.get("run_history"), Mapping):
         return None
     goal_ref = source_status.get("goal_ref")
-    if goal_ref is None and source_status.get("registry"):
-        from ...agent_registry import load_goal_from_registry
-
-        goal = load_goal_from_registry(Path(str(source_status["registry"])), goal_id)
-        if goal and goal.get("goal_instance_id"):
-            goal_ref = {"goal_id": goal_id, "goal_instance_id": goal["goal_instance_id"]}
+    if goal_ref is None:
+        goal_ref = _identity_facts(_registered_goal(source_status, goal_id), goal_id).get("goal_ref")
     snapshot = _current_index(source_status, goal_id, agent_id)
     runs = ((row for _, row in snapshot.entries) if snapshot is not None
             else replan_history_from_status(source_status, goal_id))
@@ -390,8 +397,8 @@ def project_replan_context(
             **({"explore_context": explore_context} if explore_context is not None else {}),
             "evidence_ref": evidence_ref,
             "read_prefix": shlex.join(prefix),
-            "goal_facts": goal_context_facts(source_status, goal_id, goal_acceptance_contract,
-                                            scope_only=evidence_ref is not None),
+            "goal_facts": (goal_context_facts(source_status, goal_id, goal_acceptance_contract) if evidence_ref is None
+                           else _identity_facts(_registered_goal(source_status, goal_id), goal_id)),
             "from_full_index": bool(source_status and source_status.get("registry") and source_status.get("runtime_root")),
         }, method="work_item.replan_context"))
     except EffectRuntimeRejected as exc:

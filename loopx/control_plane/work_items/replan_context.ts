@@ -1469,7 +1469,11 @@ export function projectReplanContext(
     identifier(row.goal_id, "evidence.goal_id");
     if (row.agent_id !== null) identifier(row.agent_id, "evidence.agent_id");
   }
-  const rows = input.filter(row => row.goal_id === goal && (agent === null || row.agent_id === agent));
+  // Scope before grouping, caps and reference lookup. A retired lifetime must
+  // neither displace current evidence nor change the revision used at writeback.
+  const current = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
+  const rows = input.filter(row => row.goal_id === goal && (agent === null || row.agent_id === agent) &&
+    (!current || inGoalScope(current, objectOrNull(row._source_facts)?.goal_ref)));
   for (const row of rows) {
     requireNonEmptyString(row.generated_at, "evidence.generated_at");
     if (typeof row.observed_at !== "number" || !Number.isFinite(row.observed_at)) {
