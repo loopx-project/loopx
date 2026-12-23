@@ -66,7 +66,7 @@ import { originalLocation, threadLocation, VisibleOriginal } from './update-conv
 import { isBounce, reloadForUpdate, useAppHistory, type UpdateLocation } from './appHistory';
 import { useAppearance, useInTitlebar, useIsCompact, useListSwipe, useMinWidth, useStoredFlag } from './hooks';
 import { useModelPreferences } from './model-preferences';
-import { useHosts } from './hosts';
+import { useHosts, useSshAliases } from './hosts';
 import type { PreparedImage } from './images';
 import { restoreVideos, type PreparedVideo } from './videos';
 import { attentionCount, pageTitle } from './notices';
@@ -87,7 +87,7 @@ import { pendingThreadReference, type ContextReference } from './context-referen
 import { CollaborationMenu } from './components/CollaborationMenu';
 import { DirectoryPicker } from './components/DirectoryPicker';
 import { Dialog } from './components/Dialog';
-import { HostDown, HostsPanel, MachinePicker } from './components/Hosts';
+import { HostDown, HostsPanel, MachinePicker, type SshJoinDiagnostic } from './components/Hosts';
 import { Menu } from './components/Menu';
 import { StatusPanel } from './components/StatusPanel';
 import { TerminalPanel } from './components/TerminalPanel';
@@ -395,6 +395,9 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
   const [connectAsk, setConnectAsk] = useState<{ reason?: string } | null>(connect ?? null);
   // Looking at another machine, every call is answered by its daemon, through the hub.
   const { hosts, loaded: hostsLoaded, reload: reloadHosts } = useHosts(token);
+  const { aliases: sshAliases } = useSshAliases(token);
+  const [connectingSshAlias, setConnectingSshAlias] = useState<string | null>(null);
+  const [pendingSshDiagnostic, setPendingSshDiagnostic] = useState<SshJoinDiagnostic | null>(null);
   const host = hostId ? hosts.find((h) => h.id === hostId) : undefined;
   // Until the hub has said how the machine is, it is taken to be up: asking it is how the page finds out.
   const hostUp = !hostId || !hostsLoaded || host?.status === 'online';
@@ -3887,7 +3890,32 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
       {onHost && <MachinePicker
         hosts={hosts}
         current={hostId}
+        sshAliases={demo ? [] : sshAliases}
+        connectingSshAlias={connectingSshAlias}
         onPick={(id) => { if (id !== hostId) onHost(id); }}
+        onConnectSsh={(alias) => {
+          if (connectingSshAlias) return;
+          setConnectingSshAlias(alias);
+          setPendingSshDiagnostic(null);
+          void api.addSshHost(alias)
+            .then(async (added) => {
+              await reloadHosts();
+              onHost(added.id);
+            })
+            .catch((err) => {
+              if (err instanceof AuthError) {
+                handleError(err);
+                return;
+              }
+              const remediation = err instanceof ApiError && typeof err.details?.remediationCommand === 'string'
+                ? err.details.remediationCommand
+                : undefined;
+              const message = err instanceof Error ? err.message : String(err);
+              setPendingSshDiagnostic({ alias, message, remediationCommand: remediation });
+              openSettings('machines');
+            })
+            .finally(() => setConnectingSshAlias(null));
+        }}
         onManage={() => openSettings('machines')}
       />}
       {offer && !draftScratch && !draftTeam && <WorkspacePicker branch={offer.branch} changes={offer.changes} worktree={draftWorktree} onChange={setDraftWorktree} />}
@@ -4389,7 +4417,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         { id: 'teams', label: t('teams.title'), icon: IconAgents, render: () => <TeamsPage api={api} agents={agents} onReload={reloadTeams} /> },
         { id: 'skills', label: t('composerMenu.skills'), icon: IconSparkle, render: () => <SkillsPage api={api} token={token} hostId={hostId} hosts={hosts} agents={agents} onError={handleError} /> },
         { id: 'mcp', label: 'MCP', icon: IconGlobe, render: () => <McpPage api={api} token={token} hostId={hostId} hosts={hosts} agents={agents} onError={handleError} /> },
-        { id: 'machines', label: t('hosts.machines'), icon: IconServer, render: () => <HostsPanel api={api} token={token} hosts={hosts} onOpenUsage={machine => openMachines(machine ?? 'local')} onChanged={reloadHosts} onClose={closeSettings} onError={handleError} /> },
+        { id: 'machines', label: t('hosts.machines'), icon: IconServer, render: () => <HostsPanel api={api} token={token} hosts={hosts} sshAliases={sshAliases} initialSshDiagnostic={pendingSshDiagnostic} onClearInitialSshDiagnostic={() => setPendingSshDiagnostic(null)} onOpenUsage={machine => openMachines(machine ?? 'local')} onChanged={reloadHosts} onClose={closeSettings} onError={handleError} /> },
       ] : []),
       { id: 'extensions', label: t('extensions.title'), icon: IconPuzzle, render: () => <ExtensionsPage api={api} demo={demo} extensions={extensions} threads={threads} onReload={() => void reloadExtensions()} onChange={changeExtension} onOpenView={openExtensionView} onError={handleError} /> },
     ] },

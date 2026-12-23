@@ -150,7 +150,7 @@ def test_current_source_replay_and_different_successor_do_not_certify_selected_w
     next_packet.update(stride_decision=next_decision, todo_delta=["retain:" + fixture.TODO_ID])
     before = index.read_bytes()
     refused = review(next_packet, next_turn, expected=1)
-    assert "declared work" in refused["error"] and not refused.get("appended"), refused
+    assert "bound Todo" in refused["error"] and not refused.get("appended"), refused
     assert index.read_bytes() == before
 
 

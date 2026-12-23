@@ -28,6 +28,7 @@ import {
   withQuotaAccountingOwner,
   type QuotaAccountingOwner,
 } from "./source_admission.ts";
+import { parseTodoTimestampMicros } from "../runtime_timestamp.ts";
 
 export const QUOTA_VOID_COMMIT_REQUEST_SCHEMA =
   "loopx_quota_void_commit_request_v0";
@@ -365,6 +366,29 @@ function compactDecision(value: unknown): JsonObject {
   };
 }
 
+function spendInstant(value: unknown): bigint | null {
+  // Match the ledger's microsecond precision even for adjacent spend events.
+  return typeof value === "string" ? parseTodoTimestampMicros(value.trim()) : null;
+}
+
+async function readSpendTarget(
+  runsDir: string,
+  run: JsonObject,
+  goalId: string,
+  owner: QuotaAccountingOwner,
+): Promise<TargetSpend | null> {
+  if (run.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION) return null;
+  const event = await readQuotaSpendEventFromRun(runsDir, run, goalId);
+  if (event?.event_type !== QUOTA_SLOT_SPENT_CLASSIFICATION) return null;
+  requireQuotaOwnerProjection(owner, run.goal_ref, "quota void target");
+  requireQuotaOwnerProjection(
+    owner,
+    event.goal_ref,
+    "quota void target event",
+  );
+  return { run, event };
+}
+
 async function findTargetSpend(
   runsDir: string,
   records: readonly JsonObject[],
@@ -372,35 +396,47 @@ async function findTargetSpend(
   generatedAt: string,
   owner: QuotaAccountingOwner,
 ): Promise<TargetSpend | "ambiguous" | null> {
-  const matches: TargetSpend[] = [];
-  for (const run of [...records].reverse()) {
+  const newestFirst = [...records].reverse();
+  const exactMatches: TargetSpend[] = [];
+  for (const run of newestFirst) {
     if (String(run.goal_id || goalId) !== goalId) continue;
     if (String(run.generated_at ?? "") !== generatedAt) continue;
-    if (run.classification !== QUOTA_SLOT_SPENT_CLASSIFICATION) continue;
-    const event = await readQuotaSpendEventFromRun(runsDir, run, goalId);
-    if (event?.event_type !== QUOTA_SLOT_SPENT_CLASSIFICATION) continue;
-    requireQuotaOwnerProjection(owner, run.goal_ref, "quota void target");
-    requireQuotaOwnerProjection(
-      owner,
-      event.goal_ref,
-      "quota void target event",
-    );
-    matches.push({ run, event });
+    const target = await readSpendTarget(runsDir, run, goalId, owner);
+    if (target) exactMatches.push(target);
   }
-  if (matches.length > 1) {
-    const identities = matches.map(({ run }) => spendTargetIdentity(run));
-    // Duplicate index rows are the same debit only when every match carries a
-    // reliable identity and those identities agree. Pathless inline events
-    // cannot prove they are one spend, so a shared timestamp stays ambiguous.
-    if (identities.some((identity) => identity === null)) return "ambiguous";
-    if (new Set(identities).size !== 1) return "ambiguous";
-    // A shared json_path is not enough: without commit metadata the reader
-    // returns each row's inline quota_event, so conflicting debits stay
-    // ambiguous even when the artifact path is identical.
-    const debitKeys = matches.map(({ event }) => spendDebitKey(event));
-    if (new Set(debitKeys).size !== 1) return "ambiguous";
+  if (exactMatches.length > 0) return resolveTargetSpendMatches(exactMatches);
+  // Spend writers persist local ISO offsets (`+00:00`), while other LoopX
+  // readbacks use `Z`. Voiding is an accounting identity for one spend
+  // instant, so an equivalent spelling must still resolve that stored run.
+  const requested = spendInstant(generatedAt);
+  if (requested === null) return null;
+  const matches: TargetSpend[] = [];
+  for (const run of newestFirst) {
+    if (String(run.goal_id || goalId) !== goalId) continue;
+    if (spendInstant(run.generated_at) !== requested) continue;
+    const target = await readSpendTarget(runsDir, run, goalId, owner);
+    if (target) matches.push(target);
   }
-  return matches[0] ?? null;
+  return resolveTargetSpendMatches(matches);
+}
+
+function resolveTargetSpendMatches(
+  matches: readonly TargetSpend[],
+): TargetSpend | "ambiguous" | null {
+  if (matches.length === 0) return null;
+  if (matches.length === 1) return matches[0]!;
+  const identities = matches.map(({ run }) => spendTargetIdentity(run));
+  // Duplicate index rows are the same debit only when every match carries a
+  // reliable identity and those identities agree. Pathless inline events
+  // cannot prove they are one spend, so a shared timestamp stays ambiguous.
+  if (identities.some((identity) => identity === null)) return "ambiguous";
+  if (new Set(identities).size !== 1) return "ambiguous";
+  // A shared json_path is not enough: without commit metadata the reader
+  // returns each row's inline quota_event, so conflicting debits stay
+  // ambiguous even when the artifact path is identical.
+  const debitKeys = matches.map(({ event }) => spendDebitKey(event));
+  if (new Set(debitKeys).size !== 1) return "ambiguous";
+  return matches[0]!;
 }
 
 function spendTargetIdentity(run: JsonObject): string | null {
@@ -463,8 +499,7 @@ function ambiguousTargetPayload(
     voided_run_generated_at: generatedAt,
     appended: false,
     registry_mutated: false,
-    reason:
-      "multiple quota_slot_spent runs share this generated_at; void requires a unique spend stamp",
+    reason: "multiple quota_slot_spent runs share this instant; pass the exact stored generated_at",
   };
 }
 
@@ -498,7 +533,7 @@ function previewFor(
     dry_run: true,
     goal_id: request.goal_id,
     slots,
-    voided_run_generated_at: request.voided_run_generated_at,
+    voided_run_generated_at: String(target.run.generated_at ?? request.voided_run_generated_at),
     voided_run_classification: target.run.classification,
     voided_run_json_path: target.run.json_path ?? null,
     appended: false,
@@ -508,7 +543,7 @@ function previewFor(
     would_throttle: false,
     reason:
       `dry-run preview: voiding ${slots} slot(s) from ${request.goal_id} ` +
-      `quota spend run ${request.voided_run_generated_at}`,
+      `quota spend run ${String(target.run.generated_at ?? request.voided_run_generated_at)}`,
     rolling_window_note: ROLLING_WINDOW_NOTE,
     classification: QUOTA_SLOT_VOIDED_CLASSIFICATION,
   };
@@ -663,7 +698,7 @@ async function prepareArtifacts(
     request.voided_run_generated_at,
     target,
   );
-  if (unresolved !== null || target === null || target === "ambiguous") {
+  if (unresolved || !target || target === "ambiguous") {
     const payload = unresolved ?? missingTargetPayload(
       request.goal_id,
       request.voided_run_generated_at,
@@ -729,7 +764,7 @@ async function previewCommit(
       request.voided_run_generated_at,
       target,
     );
-    if (unresolved !== null || target === null || target === "ambiguous") {
+    if (unresolved || !target || target === "ambiguous") {
       const payload = unresolved ?? missingTargetPayload(
         request.goal_id,
         request.voided_run_generated_at,

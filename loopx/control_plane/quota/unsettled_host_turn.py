@@ -28,6 +28,7 @@ from ..scheduler.arbitration import SchedulerArbitration
 from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..todos.todo_semantics import todo_item_task_class
+from ..work_items.action_selection_contract import action_portfolio_requires_explicit_selection
 from ..work_items.interaction_contract import (
     _build_interaction_contract_projection,
 )
@@ -185,6 +186,7 @@ def _prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     registry_path: Path | None = None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
+    progress_todo_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     """Ask the typed owner which prior Turn must still be closed out.
 
@@ -200,7 +202,7 @@ def _prior_closeout_preflight(
             runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
             current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
             owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
-            source_admission=source_admission,
+            source_admission=source_admission, progress_todo_id=progress_todo_id,
         )
 
 
@@ -235,7 +237,7 @@ def _read_prior_closeout_preflight(
     *, runtime_root: Path, goal_id: str, agent_id: str, current_turn_instance_id: str | None,
     goal_ref: Mapping[str, Any] | None, owner_action_id: str | None,
     source_admission: Mapping[str, Any] | None, borrow_source_admission: bool = False,
-    inspect_current_execution_loss: bool = False,
+    inspect_current_execution_loss: bool = False, progress_todo_id: str | None = None,
 ) -> _CloseoutPreflight | None:
     try:
         request_runtime_root = runtime_root.expanduser().resolve() if source_admission is not None else runtime_root.expanduser()
@@ -245,6 +247,7 @@ def _read_prior_closeout_preflight(
                 "schema_version": PRIOR_HOST_TURN_CLOSEOUT_PREFLIGHT_REQUEST_SCHEMA,
                 "runtime_root": str(request_runtime_root), "goal_id": goal_id, "agent_id": agent_id,
                 "exclude_turn_instance_id": current_turn_instance_id,
+                **({"progress_todo_id": progress_todo_id} if progress_todo_id else {}),
                 "observed_at": now_local_iso(timespec="microseconds"),
                 **({"inspect_current_execution_loss": True} if inspect_current_execution_loss else {}),
                 "owner_action_id": owner_action_id,
@@ -327,6 +330,7 @@ def recovery_admission_append_precondition(
                     goal_id=goal_id,
                     agent_id=agent_id,
                     current_turn_instance_id=turn_instance_id,
+                    progress_todo_id=recovery.get("binding_id") if recovery.get("binding_kind") == "todo" else None,
                     goal_ref=goal_ref,
                     owner_action_id=goal_owner_resume_id(goal),
                     source_admission=source_admission,
@@ -345,6 +349,7 @@ def _unsettled_host_turn_recovery(
     *, registry_path: Path, runtime_root: Path, goal_id: str, agent_id: str | None,
     current_turn_instance_id: str | None, goal_ref: Mapping[str, Any] | None = None,
     owner_action_id: str | None = None, inspect_current_execution_loss: bool = False,
+    progress_todo_id: str | None = None,
 ) -> dict[str, Any] | None:
     if not agent_id:
         return None
@@ -352,7 +357,7 @@ def _unsettled_host_turn_recovery(
         runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
         current_turn_instance_id=current_turn_instance_id, registry_path=registry_path,
         goal_ref=goal_ref, owner_action_id=owner_action_id,
-        inspect_current_execution_loss=inspect_current_execution_loss,
+        inspect_current_execution_loss=inspect_current_execution_loss, progress_todo_id=progress_todo_id,
     )
     if preflight is None:
         return None
@@ -397,12 +402,18 @@ def apply_unsettled_host_turn_recovery_if_required(
     from .execution_preparation import RefreshTaskLeaseUnavailable, commit_side_effect_free_turn_archival
 
     with effect_runtime_request_scope():
+        selected = payload.get("selected_todo")
+        progress_todo_id = (
+            selected.get("todo_id") if isinstance(selected, Mapping)
+            and not action_portfolio_requires_explicit_selection(payload) else None
+        )
         archived: list[dict[str, Any]] = []
         while True:
             verdict = _unsettled_host_turn_recovery(
                 registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id, agent_id=agent_id,
                 current_turn_instance_id=current_turn_instance_id, goal_ref=goal_ref,
                 owner_action_id=owner_action_id, inspect_current_execution_loss=inspect_current_execution_loss,
+                progress_todo_id=progress_todo_id,
             )
             # Bound writes, but always read the remaining debt after the last commit.
             if verdict is None or len(archived) >= 8:

@@ -234,6 +234,7 @@ for name in (
     "loopx.extensions.lark.reviewer_notification",
     "loopx.capabilities.issue_fix.pr_lifecycle",
     "loopx.capabilities.native_chat.github_pr_evidence",
+    "loopx.control_plane.status.goal_source",
 ):
     importlib.import_module(name)
 from loopx.cli_commands.update_artifact import standalone_source
@@ -244,6 +245,50 @@ assert "REPOSITORY_PATTERN = " in standalone_source()
         env=_environment(core_python), capture_output=True, text=True, timeout=45,
     )
     assert checked.returncode == 0, (checked.stdout, checked.stderr)
+
+
+def test_installed_core_reads_goal_source_without_workspace(core_python, tmp_path):
+    from tests.presentation.test_runtime_workspace import Source, get, serving
+
+    def read(server, operation, *arguments, expected=0):
+        result = subprocess.run(
+            [core_python, "-I", "-m", "loopx.control_plane.status.goal_source",
+             operation, "--endpoint", server.status_url, *arguments],
+            cwd=tmp_path, env=_environment(core_python),
+            capture_output=True, text=True, timeout=30,
+        )
+        assert result.returncode == expected, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    absent = subprocess.run(
+        [core_python, "-I", "-c", "import importlib.util;"
+         "assert importlib.util.find_spec('loopx.chat') is None"],
+        cwd=tmp_path, env=_environment(core_python),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert absent.returncode == 0, (absent.stdout, absent.stderr)
+    source = Source("original")
+    with serving(source, tmp_path) as server, serving(Source("other"), tmp_path) as other:
+        description = read(server, "describe")
+        assert description["read_only"] and not description["operations"]["analysis"]
+        goals = read(server, "goals")
+        assert goals["source"]["namespace"] == source.namespace
+        assert goals["items"][0]["id"] == "shared-goal"
+        assert read(server, "status")["status"]["run_history"] == get(server)[1]["run_history"]
+        page = read(server, "history", "--goal-id", "shared-goal")
+        assert page["total"] == 91 and page["next_cursor"]
+        cursor, rows = page["next_cursor"], page["items"]
+        while page["next_cursor"]:
+            page = read(server, "history", "--goal-id", "shared-goal", "--cursor", page["next_cursor"])
+            rows += page["items"]
+        assert len(rows) == len({row["event_id"] for row in rows}) == 91
+        assert all(row["title"] == "original" for row in rows)
+        for target, operation, arguments in (
+            (server, "status", ["--source-namespace", "0" * 64]),
+            (server, "history", ["--goal-id", "another"]),
+            (other, "history", ["--goal-id", "shared-goal", "--cursor", cursor]),
+        ):
+            assert read(target, operation, *arguments, expected=1)["ok"] is False
 
 
 def test_installed_core_meters_opt_in_folds_without_tiktoken(core_python, tmp_path):

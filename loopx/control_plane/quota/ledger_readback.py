@@ -17,9 +17,11 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable
+from datetime import datetime
 from pathlib import Path
 
 from ..runtime.json_clone import clone_json_value
+from ..runtime.time import parse_timestamp
 
 QUOTA_SLOT_SPENT_CLASSIFICATION = "quota_slot_spent"
 QUOTA_SLOT_VOIDED_CLASSIFICATION = "quota_slot_voided"
@@ -758,10 +760,55 @@ def net_quota_slot_spend(
 
     spent: dict[Any, int] = {}
     voided: dict[Any, int] = {}
+    spend_records: dict[Any, int] = {}
     for bucket, kind, slots in contributions:
-        target = spent if kind == "spent" else voided
-        target[bucket] = target.get(bucket, 0) + slots
+        if kind == "spent":
+            spent[bucket] = spent.get(bucket, 0) + slots
+            spend_records[bucket] = spend_records.get(bucket, 0) + 1
+        else:
+            voided[bucket] = voided.get(bucket, 0) + slots
+    resolved_voided = _voids_against_spend_instants(spent, voided, spend_records)
     return {
-        bucket: max(0, slots - voided.get(bucket, 0))
+        bucket: max(0, slots - resolved_voided.get(bucket, 0))
         for bucket, slots in spent.items()
     }
+
+
+def _spend_instant(value: Any) -> datetime | None:
+    return parse_timestamp(value) if isinstance(value, str) else None
+
+
+def _voids_against_spend_instants(
+    spent: dict[Any, int],
+    voided: dict[Any, int],
+    spend_records: dict[Any, int],
+) -> dict[Any, int]:
+    """Match a void to its spend even when the stored ISO spellings differ.
+
+    Exact keys still win. An unmatched void cancels a spend only when that
+    instant identifies one remaining spend record; two spends at the same
+    instant stay uncancelled rather than guessing, even when they share one
+    stored timestamp string.
+    """
+
+    resolved: dict[Any, int] = {}
+    spends_by_instant: dict[datetime, list[Any]] = {}
+    records_by_instant: dict[datetime, int] = {}
+    for bucket in spent:
+        instant = _spend_instant(bucket)
+        if instant is not None:
+            spends_by_instant.setdefault(instant, []).append(bucket)
+            records_by_instant[instant] = (
+                records_by_instant.get(instant, 0) + spend_records.get(bucket, 0)
+            )
+    for bucket, slots in voided.items():
+        key = bucket
+        if key not in spent:
+            instant = _spend_instant(bucket)
+            matches = spends_by_instant.get(instant, []) if instant is not None else []
+            records = records_by_instant.get(instant, 0) if instant is not None else 0
+            if len(matches) != 1 or records != 1:
+                continue
+            key = matches[0]
+        resolved[key] = resolved.get(key, 0) + slots
+    return resolved

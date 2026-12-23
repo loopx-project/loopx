@@ -8,36 +8,21 @@ from pathlib import Path
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 from typing import Any
 
-from ..capabilities.explore.composition_frontier import (
-    project_live_explore_composition_frontier as project_live_explore_composition_frontier,
-)
+from ..capabilities.explore.composition_frontier import project_live_explore_composition_frontier as project_live_explore_composition_frontier
 from ..capabilities.turn_context import configured_post_settlement
 from ..cli_rollout import append_cli_rollout_event
-from ..control_plane.goals.first_party_host_admission import (
-    FirstPartyHostGoalAdmission,
-)
+from ..control_plane.goals.first_party_host_admission import FirstPartyHostGoalAdmission
 from ..control_plane.quota.effective_action import EffectiveAction
 from ..control_plane.quota.execution_preparation import (
     active_task_lease_matches_prepared_receipt,
     prepared_lease_receipt_fields,
     read_active_task_lease_epoch,
 )
-from ..control_plane.quota.heartbeat_receipt import (
-    ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt,
-)
-from ..control_plane.quota.live_decision import (
-    build_live_quota_should_run_decision as build_live_quota_should_run_decision,
-)
-from ..control_plane.quota.settlement import (
-    SettlementStepKind,
-    read_heartbeat_settlement,
-)
-from ..control_plane.quota.spend_sources import (
-    quota_spend_source_for_execution_context as quota_spend_source_for_execution_context,
-)
-from ..control_plane.work_items.autonomous_replan_obligation import (
-    replan_obligation_id_from_packet,
-)
+from ..control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt as ensure_turn_heartbeat_settlement_receipt
+from ..control_plane.quota.live_decision import build_live_quota_should_run_decision as build_live_quota_should_run_decision
+from ..control_plane.quota.settlement import SettlementStepKind, read_heartbeat_settlement
+from ..control_plane.quota.spend_sources import quota_spend_source_for_execution_context as quota_spend_source_for_execution_context
+from ..control_plane.work_items.autonomous_replan_obligation import replan_obligation_id_from_packet
 from ..control_plane.todos.durable_completion import read_durable_completion_evidence
 from ..control_plane.turn_driver import (
     build_loopx_turn_command_validator,
@@ -470,6 +455,19 @@ def execute_turn_run_once(
             require_effect_ref(effect_ref, SettlementStepKind.DURABLE_WRITEBACK)
             if args.execute and completion_todo_id is None:
                 rebind_resumed_settlement_lease()
+                # A prepared lease alone cannot identify a recoverable result.
+                # Once progress is validated, give Quota the original journal
+                # before refresh can lose the lease or encounter a busy writer.
+                if (
+                    native_host_runner is not None and task_lease_proof
+                    and settlement_identity.todo_id and not replan_obligation_id
+                    and result.get("result_kind") in (
+                        LoopXTurnResultKind.VALIDATED_PROGRESS.value, LoopXTurnResultKind.REPAIR_REQUIRED.value,
+                    )
+                ):
+                    bind_heartbeat_settlement_receipt(
+                        host_dispatch_turn_key=transaction["turn_key"], progress_writeback_only=True,
+                    )
             staged_successor, materialization_failure = (
                 materialize_replan_successor_before_refresh(
                     payload,

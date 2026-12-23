@@ -8,8 +8,8 @@ import {FileAuthorityStore} from "../coordination/file_authority_store.ts";
 import {SqliteAuthorityStore} from "../coordination/sqlite_authority_store.ts";
 import {openRuntimeAuthorityStore, requireLocalAuthorityRuntimeRoot} from "../coordination/local_authority_provider.ts";
 import {loadLegacyCoordinationWriterFence} from "../coordination/legacy_writer_fence.ts";
-import {indexCoordinationProjectionTodos, validateCoordinationTodoReadModel} from "../coordination/coordination_projection.ts";
-import {readGoalAcceptance} from "./acceptance_contract.ts";
+import {CoordinationProjectionRead} from "../coordination/coordination_projection.ts";
+import {GoalAcceptanceRead} from "./acceptance_contract.ts";
 import {evaluateCheckpointReadContext} from "./checkpoint_read_context.ts";
 
 export async function withCheckpointAuthority(
@@ -26,13 +26,12 @@ export async function withCheckpointAuthority(
     throw new Error("checkpoint supplement requires a supported local provider fence");
   }
   return await store.withCheckpointHead((head, identity) => {
-    const projection = indexCoordinationProjectionTodos(head.head, goalId);
-    validateCoordinationTodoReadModel(head.head, goalId);
-    const acceptance = readGoalAcceptance(head.head, goalId);
-    return save({...facts,
+    const read = new CoordinationProjectionRead(head.head, goalId);
+    const acceptance = new GoalAcceptanceRead(head.head, goalId, read);
+    acceptance.validateTodoReadModel();
+    const projection = read.todoIndex;
+    return save({...facts, ...acceptance.checkpointFacts(),
       todos: projection.todo_ids.map(id => projection.todos.get(id)!),
-      acceptance: {revision: acceptance?.revision ?? null, contract_digest: acceptance?.digest ?? null,
-        contract: acceptance?.document ?? null},
       provider_revision: head.provider_revision,
       source: {...source, authority: authorityStoreSourceAuthority(store), store_identity: identity},
     });

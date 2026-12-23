@@ -132,6 +132,10 @@ def _ready_settlement_guard(tmp_path, monkeypatch, project, runtime, registry, p
 @pytest.mark.parametrize(
     ("provider", "case", "complete"),
     [
+        ("file", "maintenance_busy", False),
+        ("sqlite", "maintenance_busy", True),
+        ("file", "maintenance_stop", False),
+        ("sqlite", "maintenance_stop", False),
         ("file", "registry_busy", False),
         ("sqlite", "registry_busy", True),
         ("file", "registry_stop", False),
@@ -198,27 +202,36 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                        "<outcome>": "outcome_progress", "<file>": shlex.quote(str(vision))}.items():
         command = command.replace(key, value)
     command += " --no-global-sync --suppress-external-sinks"
-    if case in {"registry_busy", "registry_stop"}:
+    if case in {"registry_busy", "registry_stop", "maintenance_busy", "maintenance_stop"}:
         from contextlib import contextmanager
 
         from loopx.control_plane.quota import execution_preparation as preparation
         from loopx.file_lock import exclusive_mutation_file_lock, exclusive_run_index_lock
 
-        acquire = preparation.exclusive_cross_runtime_file_lock
+        maintenance = preparation.shadow_maintenance_lock_target(runtime, GOAL_ID)
+        if case.startswith("maintenance_"):
+            name, target = "exclusive_mutation_file_lock", maintenance
+        else:
+            name, target = "exclusive_cross_runtime_file_lock", registry.resolve()
+        acquire = getattr(preparation, name)
         attempts = []
 
         @contextmanager
         def compete(path, **kwargs):
+            if path != target:
+                with acquire(path, **kwargs) as lock:
+                    yield lock
+                return
             if kwargs.get("timeout_seconds") == 0:
                 attempts.append(path)
                 if len(attempts) == 1:
                     with acquire(path, operation="native_conversation_turn_launch"):
-                        if case == "registry_stop":
-                            data = json.loads(path.read_text())
+                        if case.endswith("_stop"):
+                            data = json.loads(registry.read_text())
                             data["goals"][0]["activation"] = {"state": "stopped"}
-                            path.write_text(json.dumps(data))
+                            registry.write_text(json.dumps(data))
                         with acquire(path, **kwargs):
-                            pytest.fail("writeback entered a busy registry")
+                            pytest.fail("writeback entered a busy lock")
             else:
                 # The outer wait must not block a peer that needs the index
                 # and maintenance in the opposite order.
@@ -231,14 +244,14 @@ def test_ready_native_guard_publishes_a_runnable_settlement_plan(tmp_path, monke
                 yield lock
 
         with monkeypatch.context() as patch:
-            patch.setattr(preparation, "exclusive_cross_runtime_file_lock", compete)
+            patch.setattr(preparation, name, compete)
             rc, result = _run_generated_cli(command, registry_path=registry, cwd=project)
-        if case == "registry_stop":
+        if case.endswith("_stop"):
             assert rc != 0 and result["appended"] is False and _spend_run_count(runtime) == 0
             assert "stopped" in result["error"].lower(), result
-            assert attempts[:2] == [registry.resolve(), "released"]
+            assert attempts[:2] == [target, "released"]
             return
-        assert attempts == [registry.resolve(), "released", registry.resolve()]
+        assert attempts == [target, "released", target]
     elif case == "interrupted":
         from contextlib import chdir, redirect_stdout
         from io import StringIO

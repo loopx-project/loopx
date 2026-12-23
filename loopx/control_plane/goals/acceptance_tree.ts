@@ -1876,6 +1876,41 @@ export interface GateEvaluationInput {
   readonly counterexample_ref?: string | null;
 }
 
+function gateResultPassed(gate: GateNode, passed: boolean, value: unknown): boolean {
+  if (gate.threshold === null || value == null) return passed;
+  treeRequire(typeof value === "number" && Number.isFinite(value),
+    "GateEvaluationInput observed_value must be finite");
+  return passed && evaluateGateThresholdValue(gate.threshold, value);
+}
+
+/** Suppress only redundant automatic diagnostics. A fresh gate failure is
+ * required even if the previous tree already recommended repair. Pack verdicts
+ * arrive after local execution and can supersede a local result. */
+export function repeatedBlockedMetrics(
+  tree: AcceptanceTreeState, candidate: string, results: readonly (GateEvaluationInput & {candidate_ref: string})[],
+): Set<string> {
+  const blocked = new Set<string>();
+  if (tree.milestone_status !== "blocked_m1_prerequisite") return blocked;
+  const basis = acceptanceBasisDigest(tree);
+  const repeated = new Set<string>();
+  for (const gate of tree.gates) {
+    if (gate.external_pack_id || gate.verdict !== "failed" || gate.observed_basis_digest !== basis) continue;
+    const result = results.find(row => row.gate_id === gate.id && row.candidate_ref === candidate);
+    if (result && !gateResultPassed(gate, result.passed, result.observed_value) &&
+        (result.counterexample_ref ?? `counterexample:${gate.id}`) === gate.counterexample_ref) {
+      repeated.add(gate.id);
+    }
+  }
+  for (const metric of tree.metrics) {
+    const last = metric.history.at(-1);
+    if (last?.status === "diagnostic_only" && last.candidate_ref === candidate && last.basis_digest === basis &&
+        last.failing_gate_ids.some(id => repeated.has(id) && metric.prerequisite_gate_ids.includes(id))) {
+      blocked.add(metric.id);
+    }
+  }
+  return blocked;
+}
+
 export interface MetricEvaluationInput {
   readonly metric_id: string;
   readonly value: number;
@@ -2238,15 +2273,7 @@ export function evaluateAcceptanceTree(
     treeRequire(gate !== undefined, "gate_results references an unknown GateNode id");
     treeRequire(typeof gr.passed === "boolean", "GateEvaluationInput passed must be boolean");
 
-    let thresholdPassed = true;
-    if (gate.threshold !== null && gr.observed_value !== undefined && gr.observed_value !== null) {
-      treeRequire(
-        typeof gr.observed_value === "number" && Number.isFinite(gr.observed_value),
-        "GateEvaluationInput observed_value must be finite",
-      );
-      thresholdPassed = evaluateGateThresholdValue(gate.threshold, gr.observed_value);
-    }
-    const effectivePassed = gr.passed && thresholdPassed;
+    const effectivePassed = gateResultPassed(gate, gr.passed, gr.observed_value);
     const priorSameBasisCounterexample =
       (gate.observed_basis_digest ?? gate.verified_basis_digest) === basisDigest
         ? gate.counterexample_ref

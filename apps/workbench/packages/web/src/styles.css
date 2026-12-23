@@ -9408,6 +9408,7 @@ div.file-card:hover { background: var(--surface); }
 .host-add-field {
   flex: 1;
   min-width: 0;
+  min-height: 40px;
   margin: 0;
 }
 
@@ -9431,6 +9432,181 @@ div.file-card:hover { background: var(--surface); }
 
 .host-add-name input {
   font-family: var(--font);
+}
+
+.host-add-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 4px;
+}
+
+.host-pop-ssh-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.host-discovered-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.host-discovered-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.host-discovered-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.host-discovered-filter {
+  width: 170px;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 12.5px;
+}
+
+.host-discovered-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.host-discovered-row .panel-row-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-family: var(--mono);
+  font-size: 13.5px;
+}
+
+.host-discovered-toggle {
+  align-self: flex-start;
+  margin-top: 2px;
+}
+
+.host-add-modes {
+  display: inline-flex;
+  align-self: flex-start;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--hover);
+}
+
+.host-mode-tab {
+  min-height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--radius) - 2px);
+  background: transparent;
+  color: var(--muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.host-mode-tab.active {
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+
+.host-add-ssh {
+  flex-wrap: wrap;
+}
+
+.host-ssh-select {
+  min-width: 170px;
+  max-width: 240px;
+  min-height: 40px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg);
+  color: var(--fg);
+  font-family: var(--mono);
+  font-size: 13px;
+}
+
+.host-ssh-remediate {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--hover);
+}
+
+.host-ssh-remediate-title {
+  margin: 0 0 4px;
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+.host-ssh-remediate-msg {
+  margin: 0 0 8px;
+  color: var(--fg);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.host-ssh-remediate-hint {
+  margin: 0 0 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.host-ssh-remediate-cmd {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.host-ssh-remediate-cmd .host-join-lines {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  background: var(--bg);
+  border: 1px solid var(--border);
+}
+
+.host-ssh-remediate-cmd .ghost {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  min-height: 36px;
+}
+
+@media (max-width: 640px) {
+  .host-add-ssh {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .host-ssh-select {
+    max-width: none;
+    width: 100%;
+  }
+
+  .host-ssh-remediate-cmd {
+    flex-direction: column;
+    align-items: stretch;
+  }
 }
 
 .host-join p {

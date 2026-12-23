@@ -12,7 +12,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable
 
-from ..runtime.node_probe import node_typescript_flags
+from loopx.control_plane.runtime.node_probe import node_typescript_flags
 
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -206,7 +206,7 @@ def read_run_index(runtime_root: Path, goal_id: str) -> list[dict[str, Any]]:
 
 @contextlib.contextmanager
 def _fixture_cli_request_scope() -> Iterator[None]:
-    from ..effect_runtime import effect_runtime_request_scope
+    from loopx.control_plane.effect_runtime import effect_runtime_request_scope
 
     with effect_runtime_request_scope():
         yield
@@ -226,7 +226,7 @@ def _run_json_cli_in_process(
             runtime_root=runtime_root,
             include_returncode=include_returncode,
         )
-    from ...entrypoint import main as entrypoint_main
+    from loopx.entrypoint import main as entrypoint_main
 
     argv = [
         "--registry",
@@ -285,7 +285,7 @@ def import_fixture_authority(registry_path: Path, goal_id: str, *, provider: str
     intact; normal writes afterwards use the selected canonical/soft-claim owner.
     Existing unpromoted/refusal fixtures opt in explicitly, never by default.
     """
-    from ...state_backup import build_state_backup_plan, execute_state_backup_plan
+    from loopx.state_backup import build_state_backup_plan, execute_state_backup_plan
 
     registry_path = registry_path.resolve()
     registry = json.loads(registry_path.read_text(encoding="utf-8"))

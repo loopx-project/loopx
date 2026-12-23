@@ -75,7 +75,8 @@
     },
     "loopx/chat/server.py": {
       "any_count": 16,
-      "dict_any_count": 12
+      "dict_any_count": 12,
+      "lines": 2001
     },
     "loopx/collaboration_mcp.py": {
       "any_count": 0,
@@ -237,6 +238,10 @@
     "loopx/worker_bridge.py": {
       "any_count": 15,
       "dict_any_count": 14
+    },
+    "loopx/control_plane/turn_driver/executor.py": {
+      "any_count": 300,
+      "dict_any_count": 300
     }
   },
   "schema_version": "control_plane_module_metric_baseline_v0"

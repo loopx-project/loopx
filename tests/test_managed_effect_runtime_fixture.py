@@ -242,10 +242,20 @@ def test_pytest_preserves_the_callers_tokenizer_cache(tmp_path, nested_pytest_en
         import tempfile
 
         from tiktoken import load
+        from tests.control_plane.canonical_authority_fixture import managed_module_sqlite_runtime
 
         def test_cache_and_runtime_roots(monkeypatch, tmp_path_factory):
             runtime_root = Path(tempfile.gettempdir())
             assert runtime_root.parent == tmp_path_factory.getbasetemp()
+            with monkeypatch.context() as scoped:
+                probe_vocabulary(scoped)
+            with managed_module_sqlite_runtime(tmp_path_factory, prefix="nested-") as nested:
+                assert Path(tempfile.gettempdir()) == nested != runtime_root
+                with monkeypatch.context() as scoped:
+                    probe_vocabulary(scoped)
+            assert Path(tempfile.gettempdir()) == runtime_root
+
+        def probe_vocabulary(monkeypatch):
             blob = {blob!r}
             vocabulary = {vocabulary!r}
 

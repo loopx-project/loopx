@@ -204,7 +204,7 @@ class OarChatAdapter:
     service_tier: str | None = None
     resumed: bool = False
     permission_mode: str = "read_only"
-    idle_timeout_sec: float | None = 600.0
+    idle_timeout_sec: float | None = None
     hard_timeout_sec: float | None = None
     oar_client: OarSessionClient | None = None
     oar_scripted_turns: list[dict[str, Any]] | None = None
@@ -248,7 +248,7 @@ class OarChatAdapter:
         model: str | None = None,
         reasoning_effort: str | None = None,
         permission_mode: str = "read_only",
-        idle_timeout_sec: float | None = 600.0,
+        idle_timeout_sec: float | None = None,
         hard_timeout_sec: float | None = None,
         oar_client: OarSessionClient | None = None,
         oar_scripted_turns: list[dict[str, Any]] | None = None,

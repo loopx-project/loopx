@@ -411,6 +411,7 @@ def test_status_ledger_uses_monitor_observation_facts(
 def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_path, monkeypatch):
     from copy import deepcopy
 
+    from loopx.control_plane.runtime.run_index_source import turn_history_scope
     from loopx.control_plane.work_items import replan_history_codec
     from loopx.control_plane.work_items.replan_context_codec import project_replan_context
 
@@ -436,6 +437,8 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
         return load(index, **kwargs)
 
     def observe(request, **kwargs):
+        if kwargs.get("method") != "work_item.replan_context":
+            return project(request, **kwargs)
         positions.append([row["_source_facts"]["history_position"] for row in request["rows"]
                           if "_source_facts" in row])
         return project(request, **kwargs)
@@ -467,9 +470,23 @@ def test_replan_reads_one_live_index_and_keeps_original_evidence_positions(tmp_p
     assert current == context(plain)
     assert context(status, "agent-b")["evidence_count"] == 2
     assert reads == [path] * 3
+    with turn_history_scope():
+        reads.clear()
+        selected = collect_status(
+            registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+            agent_lane_id="agent-a", include_presentation_projections=False,
+        )
+        assert current == context(deepcopy(selected))
+        assert positions[-1] == [3]
+        assert context(selected, "agent-b")["evidence_count"] == 2
+        assert reads == [path]
+        with path.open("a") as stream:
+            stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
+        assert context(selected)["evidence_count"] == 3
+        assert reads == [path] * 2
+    # Neither an expired Turn nor a detached status can mask a source change.
+    assert context(selected)["evidence_count"] == 3
     old_ref = current["evidence"][0]["evidence_ref"]
-    with path.open("a") as stream:
-        stream.write(json.dumps({**rows[0], "generated_at": "2026-09-17T00:01:00Z"}) + "\n")
     assert context(status)["evidence_count"] == 3
     assert reads == [path] * 4
     path.write_text("")
@@ -759,7 +776,10 @@ def test_scoped_readiness_rechecks_sources_after_global_gate(tmp_path, monkeypat
 
 
 def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
+    from copy import deepcopy
+
     from loopx.control_plane.runtime import run_index_source as source
+    from loopx.control_plane.work_items import replan_context_codec as codec
     from tests.control_plane.canonical_authority_fixture import initialize_canonical_source_fixture
 
     registry, root = _write_fixture(tmp_path)
@@ -783,7 +803,17 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
         reads.append(index)
         return load(index, **kwargs)
 
+    captures = []
+    project = codec.ScopedReplanIndex.from_index
+
+    def observe(*args, **kwargs):
+        captures.append(args[1])
+        return project(*args, **kwargs)
+
+    monkeypatch.setattr(codec.ScopedReplanIndex, "from_index", staticmethod(observe))
+
     def read():
+        captures.clear()
         status = collect_status(
             registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
             agent_lane_id="agent-a", include_presentation_projections=False,
@@ -793,7 +823,16 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
             assert not hasattr(history, "scoped_index")
             assert not history["goals"][0]["latest_runs"]
             return ()
-        return history.scoped_index.entries
+        if source.turn_history_source.get() is not None:
+            # Selecting work and copying a status must never build a lane archive.
+            assert type(deepcopy(history)) is dict
+            assert not captures
+            invalid = dict(status, run_history=dict(history, ok=False))
+            with pytest.raises(ValueError, match="history source failed"):
+                codec._current_index(invalid, goal, "agent-a")
+        view = codec._current_index(status, goal, "agent-a")
+        assert captures == ["agent-a"]
+        return view.entries
 
     monkeypatch.setattr(history_module, "load_index_snapshot", count_reads)
     monkeypatch.setattr(history_module, "collect_history", capture_history)
@@ -808,7 +847,14 @@ def test_turn_history_reuses_only_verified_source_bytes(tmp_path, monkeypatch):
         revision = source.run_index_source_revision(path)
         with monkeypatch.context() as same_stat:
             same_stat.setattr(source, "_run_index_revision", lambda _: revision)
+            # A change between selection and the deferred read must also
+            # invalidate the snapshot, even before another status collection.
+            selected = collect_status(
+                registry_path=registry, runtime_root_override=str(root), limit=1, goal_id=goal,
+                agent_lane_id="agent-a", include_presentation_projections=False,
+            )
             path.write_bytes(path.read_bytes().replace(b"first", b"other"))
+            assert codec._current_index(selected, goal, "agent-a") is None
             assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
         assert read()[0][1]["progress_observation"]["evidence_ids"] == ["other"]
         with path.open("ab") as stream:
