@@ -398,6 +398,12 @@ for reading, never proof of recurrence or substitutes for bound delivery
 evidence. A reviewer can decline, wait, retain or propose a different route.
 No change to review cadence, completion, evaluator authority or tree writes.
 
+In staged review, each comparison can carry its existing evidence summary
+if the whole JSON string fits in 512 UTF-8 bytes. Longer notes keep their
+exact reader. Treat notes as leads. If they only identify a change, inspect
+the authorized source before inferring what changed. A plausible link can
+justify a cheap test before there is evidence to justify a shared fix.
+
 **Review example.** After a decision to continue A, a repair on B may expose a
 shared blind spot in the test suite. Use it to propose a discriminating case.
 To claim progress on A, cite A's own subsequent work record. A reused artifact

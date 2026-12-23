@@ -1097,6 +1097,22 @@ function compactReviewGapHints(core: JsonObject, retain: ReturnType<typeof conte
   return retain({...core, outcome_requirements_index: reviewIndex}, core);
 }
 
+/** The staged evidence index drops prose and a host can show fewer rows.
+ * Keep whole, bounded leads with their chosen refs. Oversize notes use the
+ * existing reader rather than a prefix that could drop a qualification. */
+function stagedWorkComparison(context: JsonObject): unknown {
+  const comparison = jsonObject(context.work_comparison);
+  if (!Array.isArray(comparison?.examples) || !Array.isArray(context.evidence)) return context.work_comparison;
+  const evidence = context.evidence.map(jsonObject);
+  return {...comparison, examples: comparison.examples.map(value => {
+    const item = jsonObject(value);
+    if (typeof item?.evidence_ref !== "string") return value;
+    const summary = evidence.find(row => row?.evidence_ref === item.evidence_ref)?.summary;
+    return typeof summary === "string" && summary && Buffer.byteLength(JSON.stringify(summary)) <= 512
+      ? {...item, summary} : value;
+  })};
+}
+
 function projectReplanView(
   request: JsonObject, payload: JsonObject, sourceHash: string,
   resolveWriteback: WritebackResolver, precision?: ReplanReadPrecision,
@@ -1275,7 +1291,7 @@ function projectReplanView(
     ...(decisionValueReview ? {decision_value_review: decisionValueReview} : {}),
     ...(acceptanceIndex ? {acceptance_index: acceptanceIndex} : {}),
     triggers: obligation.triggers,
-    ...(context.work_comparison ? {work_comparison: context.work_comparison} : {}),
+    ...(context.work_comparison ? {work_comparison: stagedWorkComparison(context)} : {}),
     ...(context.backlog_hygiene ? {backlog_hygiene: context.backlog_hygiene} : {}),
     decision_followthrough: Object.keys(follow).length ? follow : null,
     ...(todoMetaGoals ? {todo_meta_goals: todoMetaGoals} : {}),

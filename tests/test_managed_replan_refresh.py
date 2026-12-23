@@ -793,6 +793,10 @@ def test_managed_progress_follows_only_quota_replan_cadence(
     assert managed_route._reviewed_work(runtime, actor, replanned) == {task}
     assert prior_plans[0]["vision_patch"]["acceptance_summary"] == "Validate readiness group 1."
     assert len(replans) == 1 and any(t.get("run_count") == 6 for t in replans[0]["triggers"])
+    # Check the delivered input outside the host so failures cannot turn into host refusals.
+    latest, earlier = replans[0]["work_comparison"]["examples"]
+    assert "Check readiness sample 6 against the original source." in latest["summary"]
+    assert "Check readiness sample 1 against the original source." in earlier["summary"]
     assert preview()["effective_action"] == "normal_run"
     assert step("validated_progress")["client_turn_id"] == f"{original}.progress.6"
     if interrupt == "portfolio":
@@ -840,6 +844,8 @@ def test_managed_progress_follows_only_quota_replan_cadence(
         assert step("validated_progress")["client_turn_id"] == f"{original}.progress.{ordinal}"
     step("replan_required")
     assert len(replans) == 2 and completed == 12
+    newest = replans[1]["work_comparison"]["examples"][0]
+    assert "Check readiness sample 12 against the original source." in newest["summary"]
     assert step("validated_progress")["client_turn_id"] == f"{original}.progress.12"
 
     # Only the chat copy is missing. Keep the execution journal and later
