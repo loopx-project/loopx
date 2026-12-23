@@ -193,9 +193,13 @@ class SupermemoryClient:
                 payload = json.loads(resp.read(131072).decode("utf-8"))
         except urllib.error.URLError as exc:
             raise RuntimeError("supermemory recall request failed") from exc
-        raw_results = payload.get("results") if isinstance(payload, dict) else None
+        if not isinstance(payload, dict):
+            raise ValueError("invalid_search_response: expected JSON object")
+        if payload.get("error"):
+            raise ValueError("invalid_search_response: backend returned application error")
+        raw_results = payload.get("results")
         if not isinstance(raw_results, list):
-            return []
+            raise ValueError("invalid_search_response: results must be a list")
         parsed: list[MemoryRecord] = []
         untagged_rows = 0
         for idx, row in enumerate(raw_results):
