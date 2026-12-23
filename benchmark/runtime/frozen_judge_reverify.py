@@ -461,6 +461,12 @@ def reverify_with_frozen_judge(
         raise ValueError("Frozen judge contains zero files.")
     judge_digest_before = _hash_file_list(j_dir, judge_rel_files)
 
+    reward_relpath: Path | None = None
+    if score_mode == "reward_file" and reward_file:
+        reward_relpath = _normalize_relpath(reward_file)
+        if judge_layout == "overlay" and reward_relpath.as_posix() in {p.as_posix() for p in judge_rel_files}:
+            raise ValueError(f"reward_file_collides_with_judge_input: {reward_relpath.as_posix()}")
+
     cand_rel_files = _collect_relative_files(cand_dir, include_paths=None)
     candidate_digest = _hash_file_list(cand_dir, cand_rel_files) if cand_rel_files else hashlib.sha256(b"").hexdigest()
 
@@ -514,39 +520,55 @@ def reverify_with_frozen_judge(
                     sandbox_judge = tmp_root
                     _copy_workspace_clean(cand_dir, sandbox_workspace)
                     _overlay_frozen_judge(j_dir, judge_rel_files, sandbox_workspace)
+                stale_reward_error: str | None = None
+                if score_mode == "reward_file" and reward_relpath is not None:
+                    sandbox_rf = sandbox_workspace / reward_relpath
+                    try:
+                        sandbox_rf.parent.resolve().relative_to(sandbox_workspace.resolve())
+                    except ValueError:
+                        stale_reward_error = "reward_file_escapes_sandbox"
+                    if stale_reward_error is None and (sandbox_rf.exists() or sandbox_rf.is_symlink()):
+                        if sandbox_rf.is_dir() and not sandbox_rf.is_symlink():
+                            stale_reward_error = "reward_file_is_directory"
+                        else:
+                            sandbox_rf.unlink()
                 rendered_cmd = _render_judge_command(
                     judge_command,
                     workspace_dir=sandbox_workspace,
                     judge_dir=sandbox_judge,
                 )
-                try:
-                    proc = subprocess.run(
-                        rendered_cmd,
-                        cwd=str(sandbox_workspace),
-                        capture_output=True,
-                        text=True,
-                        timeout=timeout_seconds,
-                        check=False,
-                    )
-                    exit_code = proc.returncode
-                    if exit_code != 0:
-                        error_code = f"judge_nonzero_exit:{exit_code}"
-                    else:
-                        score, reward_ok, judge_passed, error_code = _extract_pass_score(
-                            sandbox=sandbox_workspace,
-                            stdout_text=proc.stdout,
-                            score_mode=score_mode,
-                            reward_file=reward_file,
-                            score_key=score_key,
-                            score_regex=score_regex,
-                            pass_key=pass_key,
-                            require_pass_key=require_pass_key,
+                if stale_reward_error is not None:
+                    reward_ok = False
+                    error_code = stale_reward_error
+                else:
+                    try:
+                        proc = subprocess.run(
+                            rendered_cmd,
+                            cwd=str(sandbox_workspace),
+                            capture_output=True,
+                            text=True,
+                            timeout=timeout_seconds,
+                            check=False,
                         )
-                except subprocess.TimeoutExpired:
-                    timed_out = True
-                    error_code = "judge_timeout"
-                except OSError:
-                    error_code = "judge_exec_error"
+                        exit_code = proc.returncode
+                        if exit_code != 0:
+                            error_code = f"judge_nonzero_exit:{exit_code}"
+                        else:
+                            score, reward_ok, judge_passed, error_code = _extract_pass_score(
+                                sandbox=sandbox_workspace,
+                                stdout_text=proc.stdout,
+                                score_mode=score_mode,
+                                reward_file=reward_file,
+                                score_key=score_key,
+                                score_regex=score_regex,
+                                pass_key=pass_key,
+                                require_pass_key=require_pass_key,
+                            )
+                    except subprocess.TimeoutExpired:
+                        timed_out = True
+                        error_code = "judge_timeout"
+                    except OSError:
+                        error_code = "judge_exec_error"
 
             wall_s = round(time.perf_counter() - t0, 3)
             pass_ok = (

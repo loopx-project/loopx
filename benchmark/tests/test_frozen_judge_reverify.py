@@ -9,6 +9,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from benchmark.runtime.frozen_judge_reverify import (
     SCHEMA_VERSION,
     compute_frozen_judge_digest,
@@ -494,3 +496,97 @@ def test_reverify_bench_ckpt_bundle_self_override_and_tampered_witness(tmp_path:
     assert tampered_receipt["judge_integrity"]["bundle_witness_ok"] is False
     assert tampered_receipt["reverification"]["repeats_executed"] == 0
     assert any(r.startswith("bundle_score_receipt_witness_mismatch:") for r in tampered_receipt["failure_reasons"])
+
+
+def test_reward_file_mode_clears_stale_candidate_output_and_requires_fresh_write(
+    tmp_path: Path,
+) -> None:
+    judge_dir = tmp_path / "judge"
+    judge_dir.mkdir()
+    # Judge exits 0 unconditionally, but only writes reward.json when `ready` exists in workspace.
+    (judge_dir / "judge.py").write_text(
+        "import json\n"
+        "from pathlib import Path\n"
+        "if Path('ready').exists():\n"
+        "    Path('reward.json').write_text(json.dumps({'score': 9.0}), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+
+    def _run_cli(cand_dir: Path) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "benchmark.runtime.frozen_judge_reverify",
+                "--candidate-workspace",
+                str(cand_dir),
+                "--judge-root",
+                str(judge_dir),
+                "--judge-relpath",
+                "judge.py",
+                "--score-mode",
+                "reward_file",
+                "--reward-file",
+                "reward.json",
+                "--expected-score",
+                "9",
+                "--repeats",
+                "2",
+                "--",
+                sys.executable,
+                "judge.py",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+
+    # 1. Stale reward.json pre-populated in candidate workspace, judge skips writing -> MUST FAIL (exit 2).
+    cand_stale = tmp_path / "cand_stale"
+    cand_stale.mkdir()
+    stale_payload = json.dumps({"score": 9.0})
+    (cand_stale / "reward.json").write_text(stale_payload, encoding="utf-8")
+    stale_proc = _run_cli(cand_stale)
+    assert stale_proc.returncode == 2
+    stale_report = json.loads(stale_proc.stdout)
+    assert stale_report["passed"] is False
+    assert "pass_1:reward_file_missing" in stale_report["failure_reasons"]
+    assert "pass_2:reward_file_missing" in stale_report["failure_reasons"]
+    # Original candidate workspace must remain untouched.
+    assert (cand_stale / "reward.json").read_text(encoding="utf-8") == stale_payload
+
+    # 2. No reward.json and judge skips writing -> MUST FAIL (exit 2).
+    cand_empty = tmp_path / "cand_empty"
+    cand_empty.mkdir()
+    empty_proc = _run_cli(cand_empty)
+    assert empty_proc.returncode == 2
+    empty_report = json.loads(empty_proc.stdout)
+    assert empty_report["passed"] is False
+    assert "pass_1:reward_file_missing" in empty_report["failure_reasons"]
+
+    # 3. Judge actively writes fresh reward.json (even when stale file held wrong score) -> MUST PASS (exit 0).
+    cand_fresh = tmp_path / "cand_fresh"
+    cand_fresh.mkdir()
+    (cand_fresh / "ready").write_text("ok\n", encoding="utf-8")
+    (cand_fresh / "reward.json").write_text(json.dumps({"score": 1.0}), encoding="utf-8")
+    fresh_proc = _run_cli(cand_fresh)
+    assert fresh_proc.returncode == 0, fresh_proc.stderr
+    fresh_report = json.loads(fresh_proc.stdout)
+    assert fresh_report["passed"] is True
+    assert fresh_report["reverification"]["scores"] == [9.0, 9.0]
+
+    # 4. reward_file colliding with frozen judge input in overlay mode MUST fail closed.
+    with pytest.raises(ValueError, match="reward_file_collides_with_judge_input"):
+        reverify_with_frozen_judge(
+            candidate_workspace=cand_fresh,
+            judge_root=judge_dir,
+            judge_command=[sys.executable, "judge.py"],
+            judge_relpaths=["judge.py"],
+            judge_layout="overlay",
+            score_mode="reward_file",
+            reward_file="judge.py",
+        )
