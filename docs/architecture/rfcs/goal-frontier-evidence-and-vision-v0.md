@@ -8,7 +8,7 @@
 - **Last normative revision:** 2026-12-21
 - **Implementation baseline:** `4acb0d2ddbd94c3d5a29b0bd1fd2359347cb4bbd`
 - **Related contracts:** [Vision and replan](../../reference/protocols/goal-vision-replan-contract-v0.md), [Goal contract evolution](goal-contract-evolution-v0.md), [Verify Tree](verify-tree-v0.md), [measurement](long-horizon-harness-benchmark-research-program-v0.md)
-- **Language mirror:** [中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md)
+- **Language mirror:** [中文版](goal-frontier-evidence-and-vision-v0.zh-CN.md) (semantic mirror)
 
 ## Document map and maintenance contract
 
