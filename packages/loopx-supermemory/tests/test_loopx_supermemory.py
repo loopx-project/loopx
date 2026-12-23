@@ -133,6 +133,47 @@ def test_empty_single_six_and_oversized_first_item_projection(tmp_path: Path) ->
     assert _assert_turn_memory_recall_contract(over_res, "c" * 64) == "empty"
 
 
+def test_utf8_byte_upper_bound_rejects_multilingual_token_overflow(tmp_path: Path) -> None:
+    (tmp_path / "supermemory.json").write_text(
+        json.dumps({"schema_version": "loopx_supermemory_profile_v1", "max_items": 5, "max_tokens": 40}),
+        encoding="utf-8",
+    )
+    ns = derive_namespace("goal-ml", "inst-1", "agent-1")
+    profile = load_profile(tmp_path, "goal-ml", "agent-1", "inst-1")
+
+    # 112 Chinese chars (~336 UTF-8 bytes >> 40 budget, even though len/3 was only 38!) -> dropped
+    cjk_phrase = "请核对当前任务的提交、测试结果与剩余风险，确认后再继续。" * 4
+    cjk_first = run(
+        _req("recall", goal_id="goal-ml", agent_id="agent-1", query="请核对"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, [MemoryRecord("cjk-big", ns, cjk_phrase, revision=1)]),
+    )
+    assert _assert_turn_memory_recall_contract(cjk_first, "c" * 64) == "empty"
+
+    # Multi-item cumulative overflow: each item is 24 UTF-8 bytes, max_tokens=40 admits only the first
+    recs = [
+        MemoryRecord("ml-1", ns, "note " + "a" * 19, revision=2),
+        MemoryRecord("ml-2", ns, "note " + "b" * 19, revision=1),
+        MemoryRecord("ml-short", ns, "note ok", revision=0),
+    ]
+    cum = run(
+        _req("recall", goal_id="goal-ml", agent_id="agent-1", query="note"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, recs),
+    )
+    assert _assert_turn_memory_recall_contract(cum, "c" * 64) == "recalled"
+    assert [item["text"] for item in cum["items"]] == ["note " + "a" * 19, "note ok"]
+
+    # Short ASCII text recalls normally
+    short = run(
+        _req("recall", goal_id="goal-ml", agent_id="agent-1", query="hello"),
+        directory=tmp_path,
+        client_override=SyntheticSupermemoryClient(profile, [MemoryRecord("h1", ns, "hello", revision=1)]),
+    )
+    assert _assert_turn_memory_recall_contract(short, "c" * 64) == "recalled"
+    assert [item["text"] for item in short["items"]] == ["hello"]
+
+
 def test_retired_and_superseded_advice_suppressed_immediately(tmp_path: Path) -> None:
     ns = derive_namespace("goal-1", "inst-1", "agent-1")
     records = [

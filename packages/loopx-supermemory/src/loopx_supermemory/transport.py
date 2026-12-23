@@ -41,8 +41,9 @@ class RecallClient(Protocol):
 
 
 def _approx_tokens(text: str) -> int:
-    # Conservative token estimate suitable for budget capping without tokenizer deps.
-    return max(1, math.ceil(len(text) / 3))
+    # Conservative upper bound for byte-level BPE tokenizers (e.g. o200k_base/cl100k_base):
+    # each UTF-8 byte maps to at most one token, preventing CJK/multilingual undercounting.
+    return max(1, len(text.encode("utf-8")))
 
 
 def derive_source_ref(namespace: str, memory_id: str, revision: int, text: str) -> str:
