@@ -950,21 +950,23 @@ def execute_steward_turn(
             key = str(built["turn_key"])
             receiver.propose(str(response.get("message") or ""), key)
             receivers[key] = receiver
+            # Keep private decisions and read confirmations bound to the original reply.
+            may_correct = (may_correct and dispatch_governance and receiver.kind == "replan_required"
+                           and receiver.actions is None and not receiver.confirmed)
         if managed_turn or steward_advancement:
             managed_answer = str(built.get("summary") or "")
-        # An OAR transport cannot enforce this sandbox. Private Inbox decisions
-        # belong to the original reply and must not be reformatted.
+        # An OAR transport cannot enforce this sandbox.
         if (
             isinstance(adapter, CodexAppServerAdapter)
             and not adapter.uses_oar_backend
             and not report_work
             and not observation_only
-            and not (receiver is not None and receiver.has_offers)
             and may_correct
         ):
             last_run_remediation_state.update(
                 {
                     "remaining": MAX_HOST_RESULT_CORRECTIONS,
+                    "inbox_review": built["turn_key"] in receivers,
                     "turn_key": built["turn_key"],
                     "authority": authority,
                     "dispatch_governance": dispatch_governance,
@@ -1057,6 +1059,11 @@ def execute_steward_turn(
             expected_turn_key=str(native_request.get("turn_key") or ""),
             allow_completion=allow_completion,
         )
+        if last_run_remediation_state["inbox_review"]:
+            # No correction can acknowledge delivery or propose Inbox actions.
+            receivers.pop(str(native_request["turn_key"]), None)
+            if raw_kind != "replan_required":
+                return None
         if raw_kind is None:
             return None
         built, _ = _finalize_candidate_and_build_result(
