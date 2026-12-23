@@ -26,6 +26,7 @@ import argparse
 import hashlib
 import json
 import re
+import shlex
 import sys
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -169,13 +170,187 @@ def _extract_output_stats(output: object) -> tuple[int, float | None]:
     return 0, None
 
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*")
+_PYTHON_BIN_RE = re.compile(r"^python(?:3(?:\.[0-9]+)?)?$")
+_SHELL_BOUNDARY_TOKENS = frozenset({";", "&&", "||", "|", "&", "(", ")", "\n"})
+_UV_RUN_VALUE_FLAGS = frozenset(
+    {
+        "--extra",
+        "--with",
+        "--with-editable",
+        "--with-requirements",
+        "--directory",
+        "--project",
+        "--python",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--env-file",
+        "--package",
+        "--module",
+        "-p",
+        "-C",
+        "-m",
+    }
+)
+_PYTHON_VALUE_FLAGS = frozenset({"-W", "-X", "-Q"})
+
+
+def _split_shell_command_segments(command_text: str) -> list[list[str]] | None:
+    """Tokenize shell text with POSIX quoting while preserving command boundaries."""
+    lexer = shlex.shlex(command_text, posix=True, punctuation_chars=";&|()\n")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = "#"
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return None
+    segments: list[list[str]] = []
+    current: list[str] = []
+    for tok in tokens:
+        if tok in _SHELL_BOUNDARY_TOKENS or (
+            tok and all(ch in ";&|()\n" for ch in tok)
+        ):
+            if current:
+                segments.append(current)
+                current = []
+            continue
+        current.append(tok)
+    if current:
+        segments.append(current)
+    return segments
+
+
+def _basename_lower(token: str) -> str:
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+
+def _is_loopx_executable(token: str) -> bool:
+    return _basename_lower(token) in {"loopx", "loopx-context"}
+
+
+def _segment_invokes_control_plane(tokens: list[str]) -> bool:
+    """Return True if a single shell command segment invokes LoopX at command position."""
+    idx = 0
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        if _ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        exe = _basename_lower(tok)
+
+        # Unwrap supported command wrappers without treating ordinary arguments as commands.
+        if exe == "env":
+            idx += 1
+            while idx < n:
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in {"-u", "-C", "-S"}:
+                    idx += 2
+                    continue
+                if arg.startswith("-") or _ENV_ASSIGN_RE.match(arg):
+                    idx += 1
+                    continue
+                break
+            continue
+        if exe == "timeout":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg in {"-k", "-s", "--signal", "--kill-after"}:
+                    idx += 2
+                    continue
+                idx += 1
+            # Skip required duration positional argument.
+            if idx < n:
+                idx += 1
+            continue
+        if exe == "nice":
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if arg == "-n":
+                    idx += 2
+                    continue
+                idx += 1
+            continue
+        if exe in {"time", "nohup", "command", "exec"}:
+            idx += 1
+            while idx < n and tokens[idx].startswith("-"):
+                arg = tokens[idx]
+                if arg == "--":
+                    idx += 1
+                    break
+                if exe == "exec" and arg == "-a":
+                    idx += 2
+                    continue
+                idx += 1
+            continue
+
+        if _is_loopx_executable(tok):
+            return True
+
+        # Handle `uv run [flags...] loopx` or `uv run [flags...] python -m loopx`.
+        if exe == "uv" and idx + 1 < n and tokens[idx + 1] == "run":
+            j = idx + 2
+            while j < n:
+                arg = tokens[j]
+                if arg == "--":
+                    j += 1
+                    break
+                if arg in _UV_RUN_VALUE_FLAGS:
+                    j += 2
+                    continue
+                if arg.startswith("-"):
+                    j += 1
+                    continue
+                break
+            if j < n:
+                return _segment_invokes_control_plane(tokens[j:])
+            return False
+
+        # Handle `python[3] [flags...] -m loopx[.*]`.
+        if _PYTHON_BIN_RE.match(exe):
+            j = idx + 1
+            while j < n:
+                arg = tokens[j]
+                if arg == "-m":
+                    if j + 1 < n:
+                        mod = tokens[j + 1]
+                        return mod == "loopx" or mod.startswith("loopx.")
+                    return False
+                if arg in _PYTHON_VALUE_FLAGS:
+                    j += 2
+                    continue
+                if arg.startswith("-") and arg != "-":
+                    j += 1
+                    continue
+                break
+            return False
+
+        return False
+    return False
+
+
 def is_control_plane_tool_call(tool_name: str, command_text: str) -> bool:
     """Classify whether a tool call belongs to LoopX control-plane overhead."""
     normalized = tool_name.strip().lower()
     if normalized.startswith(("loopx", "mcp__loopx", "loopx_")):
         return True
     if normalized in _SHELL_TOOL_NAMES and command_text:
-        return bool(_CONTROL_PLANE_CMD_RE.search(command_text))
+        segments = _split_shell_command_segments(command_text)
+        if segments is None:
+            return bool(_CONTROL_PLANE_CMD_RE.search(command_text))
+        return any(_segment_invokes_control_plane(seg) for seg in segments)
     return False
 
 

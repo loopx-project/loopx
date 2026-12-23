@@ -605,3 +605,67 @@ def test_unmeasured_control_plane_tool_wall_keeps_wall_dimension_missing() -> No
     assert ovh_over["missing_dimensions"] == ["wall"]
     assert "tool" in ovh_over["exceeded_dimensions"]
     assert ovh_over["under_limit"] is False
+
+
+def test_quoted_loopx_command_is_detected_without_misclassifying_quoted_semicolons(
+    tmp_path: Path,
+) -> None:
+    # 1. Quoting the leading executable ("loopx" / 'loopx' / "/usr/local/bin/loopx")
+    # in the heavy_control_plane trajectory MUST still be attributed identically and exit 2.
+    records = _synthetic_rollout_records(heavy_control_plane=True)
+    quoted_records: list[dict[str, object]] = []
+    cp_rewritten = 0
+    for rec in records:
+        copied = json.loads(json.dumps(rec))
+        payload = copied.get("payload")
+        if (
+            copied.get("type") == "response_item"
+            and isinstance(payload, dict)
+            and payload.get("type") == "custom_tool_call"
+            and isinstance(payload.get("input"), str)
+            and payload["input"].startswith("loopx ")
+        ):
+            payload["input"] = '"loopx" ' + payload["input"][len("loopx ") :]
+            cp_rewritten += 1
+        quoted_records.append(copied)
+    assert cp_rewritten == 3
+
+    rollout_path = tmp_path / "quoted_heavy.jsonl"
+    rollout_path.write_text("\n".join(_jsonl(quoted_records)) + "\n", encoding="utf-8")
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(repo_root)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "benchmark.runtime.rollout_cost_overhead",
+            "--rollout",
+            str(rollout_path),
+            "--fail-on-overhead-exceeded",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc.returncode == 2
+    rep = json.loads(proc.stdout)
+    ovh = rep["control_plane_overhead"]
+    assert ovh["control_plane_tool_calls"] == 3
+    assert ovh["control_plane_tool_overhead_ratio"] > 0.05
+    assert ovh["control_plane_wall_overhead_ratio"] > 0.05
+    assert ovh["under_limit"] is False
+
+    # 2. Direct unit checks: quoted executables & wrappers match, while semicolons inside quotes DO NOT.
+    assert is_control_plane_tool_call("exec", '"loopx" status') is True
+    assert is_control_plane_tool_call("exec", "'/opt/bin/loopx-context' read") is True
+    assert is_control_plane_tool_call("exec", 'env FOO=1 "timeout" 10 "loopx" status') is True
+    assert is_control_plane_tool_call("exec", '"uv" run --extra test "loopx" status') is True
+    assert is_control_plane_tool_call("exec", '"python3" -m "loopx.cli" status') is True
+    assert is_control_plane_tool_call("exec", 'echo "ok"; "loopx" status') is True
+    assert is_control_plane_tool_call("exec", 'echo "foo; loopx status"') is False
+    assert is_control_plane_tool_call("exec", "python3 -c 'print(\"x; loopx status\")'") is False
+    assert is_control_plane_tool_call("exec", 'grep "; loopx" notes.txt') is False
+
