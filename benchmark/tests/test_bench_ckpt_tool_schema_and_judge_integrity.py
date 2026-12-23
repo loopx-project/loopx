@@ -308,9 +308,13 @@ def test_cli_pack_verify_qualify_roundtrip_with_new_flags(
     assert rc == 0
     packed = json.loads(capsys.readouterr().out)
     assert packed["paired_eligible"] is True
+    assert packed["score_polarity"] == "lower_is_better"
     assert packed["active_compute_seconds"] == pytest.approx(8500.0)
     assert packed["tool_schema_sha256"] is not None
     assert packed["frozen_judge_digest"] is not None
+
+    verified_cli = verify_bench_ckpt(ckpt_dir, expected_sha256=packed["checkpoint_sha256"])
+    assert verified_cli["score_polarity"] == "lower_is_better"
 
     rc_q = main(
         [
@@ -328,5 +332,22 @@ def test_cli_pack_verify_qualify_roundtrip_with_new_flags(
     assert rc_q == 0
     qual = json.loads(capsys.readouterr().out)
     assert qual["passed"] is True
+    assert qual["score_polarity"] == "lower_is_better"
     assert qual["tool_schema_verified"] is True
     assert qual["frozen_judge_verified"] is True
+
+    # Invalid score_polarity must fail closed at pack time (and verify_bench_ckpt guards it too).
+    with pytest.raises(ValueError, match="score_polarity must be one of"):
+        pack_bench_ckpt(
+            destination=tmp_path.resolve() / "bad-polarity",
+            task_id="vliw_cli_test",
+            stage="mid",
+            workspace=fx["workspace"],
+            external_state=fx["external_state"],
+            rollout_path=fx["rollout"],
+            turn_id="turn-2",
+            seq=2,
+            loopx_state=fx["loopx_state"],
+            scorer_argv=fx["scorer_argv"],
+            score_polarity="sideways",
+        )

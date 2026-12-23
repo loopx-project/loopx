@@ -846,6 +846,7 @@ def pack_bench_ckpt(
         "tool_names": tool_schema_fp["tool_names"],
         "frozen_judge_digest": frozen_judge_digest,
         "score": score_receipt["score"],
+        "score_polarity": paired_eligibility["score_polarity"],
         "paired_eligible": paired_eligibility["paired_eligible"],
         "paired_ineligible_reason": paired_eligibility["paired_ineligible_reason"],
         "active_compute_seconds": (
@@ -946,6 +947,10 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
     paired_ineligible_reason = (
         paired_elig.get("paired_ineligible_reason") if isinstance(paired_elig, dict) else None
     )
+    raw_polarity = paired_elig.get("score_polarity") if isinstance(paired_elig, dict) else None
+    if raw_polarity is not None and raw_polarity not in _SCORE_POLARITIES:
+        raise ValueError(f"Invalid paired_eligibility.score_polarity in manifest: {raw_polarity!r}")
+    score_polarity = str(raw_polarity) if raw_polarity is not None else None
 
     return {
         "ok": True,
@@ -963,6 +968,7 @@ def verify_bench_ckpt(root: Path, *, expected_sha256: str | None = None) -> dict
         else [],
         "frozen_judge_digest": sealed_judge_digest,
         "score": float(score_receipt["score"]),
+        "score_polarity": score_polarity,
         "paired_eligible": bool(paired_eligible),
         "paired_ineligible_reason": paired_ineligible_reason,
         "active_compute_seconds": metadata.get("active_compute_seconds"),
@@ -1141,6 +1147,7 @@ def restore_bench_ckpt(
         "tool_schema_sha256": verified["tool_schema_sha256"],
         "tool_schema_check": tool_schema_check,
         "frozen_judge_digest": restored_judge_digest,
+        "score_polarity": verified["score_polarity"],
         "paired_eligible": verified["paired_eligible"],
         "paired_ineligible_reason": verified["paired_ineligible_reason"],
         "expected_score": expected_score,
@@ -1245,6 +1252,7 @@ def qualify_local_bench_ckpt(
             verified["frozen_judge_digest"] is not None
             and restore_a["frozen_judge_digest"] == restore_b["frozen_judge_digest"] == verified["frozen_judge_digest"]
         ),
+        "score_polarity": verified["score_polarity"],
         "paired_eligible": verified["paired_eligible"],
         "paired_ineligible_reason": verified["paired_ineligible_reason"],
         "active_compute_seconds": verified["active_compute_seconds"],
