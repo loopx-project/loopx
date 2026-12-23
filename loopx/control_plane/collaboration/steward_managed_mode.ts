@@ -700,6 +700,10 @@ function repeatableFailure(prior: JsonObject, result: JsonObject): boolean {
     && repeatableTurnStart(result);
 }
 
+function preHostRefusalCode(code: unknown): boolean {
+  return code === "lock_acquire_timeout" || code === "quota_canonical_source_changed";
+}
+
 function refusedBeforeHost(result: JsonObject, effects: JsonObject, journal: unknown): boolean {
   const selection = jsonObject(result.agent_selection);
   const plannedLockTimeoutKey = result.error_code === "lock_acquire_timeout"
@@ -786,7 +790,7 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
         })) return false;
   }
   const changed = result?.error_code === "quota_canonical_source_changed";
-  const refused = changed || result?.error_code === "lock_acquire_timeout";
+  const refused = preHostRefusalCode(result?.error_code);
   if (!sameRequest && moved && !refused) return false;
   if (prior.status === "failed") {
     return codex && prior.error_code === "model_auth_unavailable" && prior.started_at === null && prior.first_event_at === null
@@ -890,19 +894,26 @@ function failedBeforeDispatch(turn: JsonObject): boolean {
     && ["resume_failed", "runtime_unavailable", "model_auth_unavailable", "server_restarted"].includes(turn.error_code);
 }
 
-/** Enter the existing backoff only after two matching automatic resume failures.
- * Chat supplies adjacent error records and checks both event streams and journals. */
-function repeatedResumeFailure(
-  request: JsonObject, slot: string, first: JsonObject | null, retry: JsonObject, stop: bigint,
+/** The short retry must follow a matching unstarted attempt in the same slot. */
+function resumeFailureAfterRefusal(
+  request: JsonObject, slot: string, basis: JsonObject, retry: JsonObject, stop: bigint,
 ): boolean {
+  const first = jsonObject(basis.preparation_source);
   if (!first || first.session_id !== retry.session_id || first.client_turn_id !== "managed." + slot
       || first.origin !== "native_loopx" || first.loopx_execution !== true || first.automatic_advancement !== true
-      || !failedBeforeDispatch(first) || first.started_at !== null || retry.started_at !== null
-      || first.error_code !== "resume_failed" || retry.error_code !== "resume_failed"
+      || retry.started_at !== null || retry.error_code !== "resume_failed"
       || !isDeepStrictEqual(first.loopx_request, {...request, turn_instance_id: "managed-session." + slot})) return false;
   const end = typeof first.completed_at === "string" ? parseTodoTimestampMicros(first.completed_at) : null;
   const next = typeof retry.created_at === "string" ? parseTodoTimestampMicros(retry.created_at) : null;
-  return end !== null && next !== null && end < next && next <= stop;
+  if (end === null || next === null || end >= next || next > stop) return false;
+  if (basis.obligation == null) {
+    return failedBeforeDispatch(first) && first.started_at === null && first.error_code === "resume_failed";
+  }
+  const result = jsonObject(jsonObject(first.response)?.native_loopx);
+  const effects = jsonObject(result?.effects);
+  return first.delta_count === 0 && first.upstream_turn_id === null && result !== null && effects !== null
+    && preHostRefusalCode(result.error_code)
+    && repeatableFailure(first, result) && refusedBeforeHost(result, effects, basis.journal);
 }
 
 /** One delayed retry sequence per slot, including automatic reviews. */
@@ -939,7 +950,7 @@ function quotaRecoveryAttempt(
   const ordinal = Number(numbered?.[2] ?? 0);
   const choices = request.advancement_choices !== undefined;
   if (review) {
-    if (choices || preliminary || request.material_review_page_ref !== undefined
+    if (choices || request.material_review_page_ref !== undefined
         || basis.pre_dispatch_recovery !== true || prior.started_at !== null
         || prior.error_code !== "resume_failed" || !matchesReplanAttempt(prior, request, slot, basis.obligation)) {
       return {retry_allowed: false};
@@ -968,7 +979,7 @@ function quotaRecoveryAttempt(
       return {retry_allowed: false};
     }
     if (preliminary && (preliminary[2] !== "precommit-retry"
-        || !repeatedResumeFailure(request, slot, jsonObject(basis.preparation_source), prior, completedMicros))) {
+        || !resumeFailureAfterRefusal(request, slot, basis, prior, completedMicros))) {
       return {retry_allowed: false};
     }
     const backoffSeconds = Math.min(3600, 60 * (2 ** Math.min(quotaAttempt - 1, 6)));

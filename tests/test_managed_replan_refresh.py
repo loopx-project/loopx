@@ -262,7 +262,7 @@ def _assert_replan_boundaries(runtime, actor, done, previous, current):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 @pytest.mark.parametrize("auth,contract,first_refusal", [
     (False, False, None), (True, False, None), (False, True, None), ("resume", False, None),
-    (False, True, "auth"), (False, False, "auth"), (False, True, "stale"),
+    (False, True, "auth"), (False, False, "auth"), (False, True, "stale"), (False, True, "lock-resume"),
 ])
 def test_automatic_review_refreshes_changed_evidence_once(
     steward, tmp_path, monkeypatch, provider, auth, contract, first_refusal,
@@ -348,23 +348,25 @@ def test_automatic_review_refreshes_changed_evidence_once(
     suffix = ""
     if first_refusal:
         # The first actual review runs on the one allowed startup retry.
-        if first_refusal == "stale":
+        if first_refusal in ("stale", "lock-resume"):
             from loopx.cli_commands import turn as turn_cli
             from loopx.control_plane.todos.quota_selection import StaleCanonicalQuotaSourceError
 
-            def stale(*args, print_payload, **kwargs):
+            code = "lock_acquire_timeout" if first_refusal == "lock-resume" else StaleCanonicalQuotaSourceError.code
+
+            def refuse_before_host(*args, print_payload, **kwargs):
                 print_payload({
                     "schema_version": "loopx_turn_execution_v0", "mode": "run_once", "ok": False,
-                    "error_code": StaleCanonicalQuotaSourceError.code, "effects_scope": "current_invocation",
+                    "error_code": code, "effects_scope": "current_invocation",
                     "effects": {"host_invoked": False, "state_written": False, "quota_spent": False,
                                 "scheduler_acknowledged": False},
                 })
                 return 1
 
             with monkeypatch.context() as patch:
-                patch.setattr(turn_cli, "handle_turn_command", stale)
+                patch.setattr(turn_cli, "handle_turn_command", refuse_before_host)
                 refused = finish(runtime, continuation.advance_idle_session(service, actor))
-            assert refused["response"]["native_loopx"]["error_code"] == StaleCanonicalQuotaSourceError.code
+            assert refused["response"]["native_loopx"]["error_code"] == code
             suffix = ".precommit-retry"
         else:
             refuse_auth()
@@ -372,6 +374,22 @@ def test_automatic_review_refreshes_changed_evidence_once(
         assert continuation.advance_idle_session(service, actor) is None
         assert not calls
         monkeypatch.setattr(managed_retry, "timestamp_age_at_least", lambda *a, **kw: True)
+    if first_refusal == "lock-resume":
+        refuse_auth("resume_failed")
+        failed = store.turn_for_client(sid, base + suffix)
+        due = int(parse_timestamp(failed["completed_at"]).timestamp() * 1000) + 60_000
+        snapshot = current()
+
+        def check(at):
+            return next_replan_attempt(service, actor, snapshot, previous["obligation_id"], now_ms=at)
+
+        suffix = ".quota-retry.1"
+        assert check(due - 1) == (None, due)
+        assert check(due) == (base.removeprefix("managed.") + suffix, None)
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "recovery_events", lambda *a, **kw: [])
+            assert check(due) == (None, None)
+        monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: due * 1_000_000))
     pending = continuation.advance_idle_session(service, actor)
     assert pending and pending["client_turn_id"] == base + suffix
     done = finish(runtime, pending)
