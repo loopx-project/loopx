@@ -25,6 +25,27 @@ function rejectedSettlement(failure: JsonObject, original: JsonObject): boolean 
       || failure.result_kind === "writeback_failed" && reachedWriteback(original) && effects.state_written === false);
 }
 
+function spendConflict(code: unknown): boolean {
+  return code === "index_digest_conflict" || code === "quota_canonical_source_changed";
+}
+
+/** Chat retains the first failure. Only the latest journal can prove that
+ * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
+function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
+  if (!spendConflict(failure.error_code) || failure.result_kind !== "quota_spend_failed" || facts.attempt !== null) return false;
+  const last = inspection.last_recovery, refusal = jsonObject(facts.spend_refusal);
+  if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
+    return true; // Original index conflicts predate journalled refusal details.
+  }
+  if (refusal?.kind !== "quota_spend_rejected" || refusal.step_kind !== "quota_spend"
+      || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
+  if (last === null) return refusal.error_code === failure.error_code;
+  const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
+  return planned?.action === "continue" && planned.retry_failed === true && planned.resume_from === "quota_spend"
+    && planned.reinvoke_host === false && actual?.status === "finished" && actual.journal_status === "failed"
+    && actual.host_invoked === false;
+}
+
 /** A later reply is a boundary unless its receipt proves another binding.
  * Candidate membership is not selection. A replan is bound to its obligation. */
 function independentReplies(later: unknown, prior: JsonObject, actor: JsonObject, request: JsonObject): boolean {
@@ -110,7 +131,7 @@ export function recoverableProgress(
     if (prior._automatic_continuation !== true || request.todo_id !== null || request.advancement_choices !== undefined
         || facts.later !== undefined || facts.obligation !== bound.replan_obligation_id
         || validation.validator_kind !== "callback" || journal.host_result_kind !== "replan_required"
-        || (failure.error_code !== "index_digest_conflict" && failure.error_code !== "quota_canonical_source_changed")
+        || !spendConflict(failure.error_code)
         || failure.result_kind !== "quota_spend_failed"
         || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
         || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
@@ -135,11 +156,11 @@ export function recoverableProgress(
   const rejected = observed && rejectedSettlement(failure, original);
   const retry = rejected && prior._automatic_continuation === true
     && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
-    && rejectedSettlement(failure, inspection) && inspection.last_recovery === null && inspection.replay_legal === true;
-  const indexRace = retry
-    && (failure.error_code === "index_digest_conflict" || failure.error_code === "quota_canonical_source_changed")
-    && failure.result_kind === "quota_spend_failed" && facts.attempt === null;
-  const staleWrite = retry && failure.error_code === "quota_canonical_source_changed"
+    && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
+  const spendRef = bound.effect_id + "#quota_spend";
+  const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
+  const staleWrite = retry && inspection.last_recovery === null
+    && failure.error_code === "quota_canonical_source_changed"
     && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
     && facts.pending_writeback === true && facts.later === undefined;
   // A repair is a validated request for further work, never a completed task.
@@ -152,8 +173,8 @@ export function recoverableProgress(
   // After a successful debit the failure receipt has been superseded.
   // Only the scheduler handoff can still be due on that original identity.
   const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
-  if (replan && !paidReview && !(indexRace && facts.original_receipt === true)) return null;
-  if (!indexRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
+  if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
+  if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
       || !(leaseFailure || contended || schedulerRead || spendInterrupted
         || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
@@ -167,7 +188,6 @@ export function recoverableProgress(
   }
 
   const run = jsonObject(facts.spend_run);
-  const spendRef = bound.effect_id + "#quota_spend";
   const paid = run?.classification === "quota_slot_spent" && run.effect_ref === spendRef
     && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id;
 
@@ -179,11 +199,11 @@ export function recoverableProgress(
       && journal.effect_attempts === undefined ? {} : null;
   }
   if (schedulerRead) return null; // Never move a paid turn back to a debit.
-  if (indexRace || preparedSpend(inspection)) {
+  if (debitRace || preparedSpend(inspection)) {
     const attempt = jsonObject(facts.attempt);
     if (facts.writeback_confirmed !== true) return null;
     const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
-    if (indexRace) {
+    if (debitRace) {
       // A native guard can settle the same replan before the managed wake.
       // Confirm its debit under the Turn lock without calling the provider.
       if (replan && facts.settled === true) return paid && facts.pending_spend === false ? {} : null;

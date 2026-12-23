@@ -14,7 +14,7 @@ from typing import Any
 from ...authority import validate_public_safe_text
 from ...file_lock import exclusive_file_lock
 from ..effect_runtime import EffectRuntimeConflict
-from ..quota.spend_commit import QuotaRunIndexConflict
+from ..quota.error_codes import QuotaRunIndexConflict, stale_spend_preview
 from ..todos.quota_selection import StaleCanonicalQuotaSourceError
 from ..effect_program import (
     SettlementStepKind,
@@ -1298,40 +1298,20 @@ def _typed_settlement_stage(
             return invoke_result_effect(completion_writeback, result, effect_ref)
         return invoke_result_effect(writeback, result, effect_ref)
 
-    spend_error_code: str | None = None
+    spend_refusal: dict[str, str] = {}
 
     def spend_effect(effect_ref: str) -> Mapping[str, Any]:
-        nonlocal spend_error_code
-        spend_error_code = None
+        spend_refusal.clear()
+        expected = transaction_plan["settlement_plan"]["identity"]
         try:
             reply = invoke_turn_effect(spend, effect_ref)
         except QuotaRunIndexConflict as exc:
-            # Preserve only a typed conflict bound to this invocation. The
-            # generic failure reason must never authorize a later retry.
             identity = exc.settlement_identity
-            if identity is not None and effect_ref == identity.effect_id + "#quota_spend":
-                spend_error_code = QuotaRunIndexConflict.reason_code
-            # A failed run-index precondition proves this spend did not commit.
-            # Project it as a settlement rejection; ambiguous provider errors
-            # must remain prepared for readback and recovery.
-            return {
-                "ok": False,
-                "appended": False,
-                "reason": str(exc),
-                "reason_code": exc.reason_code,
-            }
-        if (
-            isinstance(reply, Mapping)
-            and reply.get("ok") is False
-            and reply.get("appended") is False
-            and reply.get("mode") == "spend-slot"
-            and reply.get("dry_run") is False
-            and reply.get("error_code") == StaleCanonicalQuotaSourceError.code
-            and reply.get("effect_ref") == effect_ref
-        ):
-            identity = reply.get("settlement_identity")
-            if isinstance(identity, Mapping) and effect_ref == f"{identity.get('effect_id')}#quota_spend":
-                spend_error_code = StaleCanonicalQuotaSourceError.code
+            if identity is not None and identity.as_dict() == expected and effect_ref == identity.effect_id + "#quota_spend":
+                spend_refusal.update(error_code=exc.reason_code, effect_ref=effect_ref)
+            return {"ok": False, "appended": False, "reason": str(exc), "reason_code": exc.reason_code}
+        if stale_spend_preview(reply, expected, effect_ref):
+            spend_refusal.update(error_code=StaleCanonicalQuotaSourceError.code, effect_ref=effect_ref)
         return reply
 
     blocked = result.get("delivery_outcome") == "outcome_gap" and "quota_spend" not in completed_phases
@@ -1413,10 +1393,16 @@ def _typed_settlement_stage(
             reason=failure["reason"],
             receipt=failure["receipt"],
         )
+        # Every attempt replaces settlement_result. A budget refusal after
+        # a failed recovery must never inherit a previous writer's conflict.
+        if result_kind != LoopXTurnResultKind.QUOTA_SPEND_FAILED:
+            spend_refusal.clear()
+        if spend_refusal:
+            journal["settlement_result"]["failure"].update(spend_refusal)
         persist_journal(journal)
         execution = execution_payload(plan, journal, execute=True, replayed=False, effects=effects)
-        if spend_error_code is not None and result_kind == LoopXTurnResultKind.QUOTA_SPEND_FAILED:
-            execution["error_code"] = spend_error_code
+        if spend_refusal:
+            execution["error_code"] = spend_refusal["error_code"]
         return execution
 
     settlement_state = settlement_result.value
