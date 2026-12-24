@@ -233,6 +233,41 @@ def test_stale_foreign_or_dedicated_watch_does_not_start_a_managed_model_turn(mo
     service.submit.assert_not_called()
 
 
+def test_due_non_watch_only_continuous_monitor_records_admission_failed_instead_of_no_new_work(monkeypatch):
+    controller = type("Controller", (), {"_managed_continuation_checks": {}})()
+    service = Mock()
+    service.controller = controller
+    service.store.load_session.return_value = {"session_id": "original"}
+    service.store.turn_for_client.return_value = None
+    actor = {"session_id": "original", "goal_id": "goal", "agent_id": "worker"}
+    selected = {
+        "todo_id": "todo_non_watch_only",
+        "claimed_by": "worker",
+        "task_class": "continuous_monitor",
+        "target_key": "example",
+        "status": "open",
+        "next_due_at": "2024-01-01T00:00:00Z",
+    }
+    monkeypatch.setattr(
+        continuation,
+        "native_agent_todos",
+        lambda *_: [{**selected, "cadence": "30m", "watch_only": False}],
+    )
+    guard = {
+        "should_run": True,
+        "effective_action": "normal_run",
+        "selected_todo": selected,
+        "automation_cadence_readback": {"eligibility": {"state": "eligible", "eligible_now": True}},
+    }
+    monkeypatch.setattr(continuation, "_should_run_guard", lambda *a, **kw: guard)
+    assert continuation.advance_idle_session(service, actor) is None
+    service.submit.assert_not_called()
+    status = continuation.continuation_status(controller, {"session_id": "original"})
+    assert status["state"] == "admission_failed"
+    assert status["reason"] == "non_watch_only_continuous_monitor"
+    assert status["blocked_todo_id"] == "todo_non_watch_only"
+
+
 def test_private_steward_owns_even_a_custom_watch_without_a_reserved_target():
     assert managed_watch.watch_source({
         "status": "open", "task_class": "continuous_monitor", "claimed_by": "steward", "watch_only": True,

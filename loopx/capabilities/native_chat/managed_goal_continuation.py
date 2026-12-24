@@ -955,6 +955,26 @@ def advance_idle_session(service: ManagedSessionTurn, actor: dict[str, Any]) -> 
             return None
         source = watch_source(candidates[selected_todo_id], agent)
         if source is None or any(source[k] != selected.get(k) for k in ("target_key", "next_due_at")):
+            candidate_row = candidates[selected_todo_id]
+            from ...control_plane.scheduler.monitor_todo import monitor_todo_is_due
+            from ...control_plane.todos.contract import normalize_todo_watch_only
+
+            if (
+                source is None
+                and candidate_row.get("status") == "open"
+                and candidate_row.get("claimed_by") == agent
+                and candidate_row.get("resume_ready") is not False
+                and normalize_todo_watch_only(candidate_row.get("watch_only")) is not True
+                and monitor_todo_is_due(candidate_row)
+            ):
+                record_check(
+                    service.controller,
+                    session,
+                    "admission_failed",
+                    reason="non_watch_only_continuous_monitor",
+                    blocked_todo_id=selected_todo_id,
+                    **drift_facts,
+                )
             return None
         operation, due = observation_window(service, actor, source, guard)
         if not operation:
