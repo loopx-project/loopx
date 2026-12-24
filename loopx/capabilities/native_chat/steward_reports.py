@@ -166,6 +166,68 @@ class _StewardReportsBase:
             return False
         return True
 
+    @staticmethod
+    def _has_rejected_editorial_response_only(folder: Path) -> bool:
+        from ..periodic_report.pending_intent import _load_editorial_response
+        from ..periodic_report.private_generation import _read, _verify_source_facts
+
+        if folder.is_symlink() or not folder.is_dir():
+            return False
+        source_path = folder / "source.json"
+        request_path = folder / "editorial-request.json"
+        response_path = folder / "editorial-response.json"
+        if any(path.is_symlink() or not path.is_file() for path in (source_path, request_path, response_path)):
+            return False
+        for name in (
+            "generation-bundle.json", "report.md",
+            "publication-candidate.json", "private-generation.json", "private-delivery.json",
+        ):
+            try:
+                (folder / name).lstat()
+            except FileNotFoundError:
+                continue
+            return False
+        try:
+            source = _read(source_path)
+            request = _read(request_path)
+            _verify_source_facts(request, source)
+        except (OSError, ValueError, TypeError, KeyError):
+            return False
+        try:
+            _load_editorial_response(request=request, response_path=response_path)
+        except (ValueError, TypeError, KeyError):
+            return True
+        return False
+
+    @staticmethod
+    def _has_zero_write_host_failure_effects(result: Mapping[str, object]) -> bool:
+        effects = as_mapping(result.get("effects"))
+        if (
+            set(effects) != {"host_invoked", "state_written", "quota_spent", "scheduler_acknowledged"}
+            or effects.get("host_invoked") is not True
+            or effects.get("quota_spent") is not False
+            or effects.get("scheduler_acknowledged") is not False
+        ):
+            return False
+        if effects.get("state_written") is False:
+            return True
+        if effects.get("state_written") is not None:
+            return False
+        observation = as_mapping(result.get("journal_observation"))
+        recorded = as_mapping(observation.get("recorded_effects"))
+        eligibility = as_mapping(as_mapping(result.get("receipt")).get("commit_eligibility"))
+        return (
+            observation.get("journal_consistent") is True
+            and observation.get("journal_status") == "failed"
+            and observation.get("completed_phases") == []
+            and recorded.get("state_written") is False
+            and recorded.get("quota_spent") is False
+            and recorded.get("scheduler_acknowledged") is False
+            and eligibility.get("writeback") is False
+            and eligibility.get("quota_spend") is False
+            and eligibility.get("scheduler_ack") is False
+        )
+
     def _pre_dispatch_failed_report(
         self, actor: dict[str, object], window: dict[str, object], turn: dict[str, object] | None,
     ) -> dict[str, str] | None:
@@ -277,7 +339,7 @@ class _StewardReportsBase:
         if (
             turn.get("status") == "completed" and native.get("status") == "failed"
             and native.get("result_kind") == "host_failure" and failure.get("retryable") is False
-            and native.get("effects") == {"host_invoked": True, "state_written": False, "quota_spent": False, "scheduler_acknowledged": False}
+            and self._has_zero_write_host_failure_effects(native)
             and isinstance(todo_id, str) and bool(todo_id)
         ):
             return {"turn_id": str(turn["turn_id"]), "todo_id": todo_id}
@@ -330,8 +392,6 @@ class _StewardReportsBase:
                 ):
                     return False
                 return self._pre_dispatch_failed_report(actor, window, turn) is not None
-        if not self._has_attempt_source_only(attempt_directory(root, window)):
-            return False
         if not turn or turn.get("status") != "completed" or not turn.get("upstream_turn_id"):
             return False
         turn_id = str(turn["turn_id"])
@@ -345,6 +405,11 @@ class _StewardReportsBase:
                 or report_turn(store, actor, window) != turn
             ):
                 return False
+            folder = attempt_directory(root, window)
+            source_only = self._has_attempt_source_only(folder)
+            rejected_editorial = (not source_only) and self._has_rejected_editorial_response_only(folder)
+            if not source_only and not rejected_editorial:
+                return False
             parts = self._matched_report_parts(actor, window, turn)
             if not parts:
                 return False
@@ -357,7 +422,7 @@ class _StewardReportsBase:
                 operation = str(managed_req["turn_instance_id"])
             allowed_instances = (
                 {operation + ".quota-recovery", operation + ".timeout-recovery"}
-                if require_recovery_exhausted
+                if require_recovery_exhausted and not rejected_editorial
                 else {operation, operation + ".quota-recovery", operation + ".timeout-recovery"}
             )
             if (
@@ -367,10 +432,7 @@ class _StewardReportsBase:
                 or result.get("status") != "failed" or result.get("result_kind") != "host_failure"
                 or failure.get("retryable") is not False or receipt.get("ok") is not True
                 or receipt.get("failed_phase") != "host_execute" or receipt.get("completed_phases") != []
-                or result.get("effects") != {
-                    "host_invoked": True, "state_written": False,
-                    "quota_spent": False, "scheduler_acknowledged": False,
-                }
+                or not self._has_zero_write_host_failure_effects(result)
             ):
                 return False
             events = _read_jsonl(store._event_path(sid, turn_id), raise_on_error=True, strict=True)
@@ -392,10 +454,20 @@ class _StewardReportsBase:
                 if identity.get("todo_id") != request["todo_id"] or identity.get("turn_instance_id") != request["turn_instance_id"]:
                     return False
                 inspection = interpret_turn_journal_projection(journal, goal_id=goal_id, agent_id=agent_id, turn_key=key)
-                return bool(
+                recorded_effects = as_mapping(inspection.get("recorded_effects"))
+                journal_zero_write = (
                     inspection.get("journal_consistent") is True
                     and inspection.get("completed_phases") == []
-                    and StewardTurnHost(self.controller).report_window_failure_verified(turn, window, generation_locked=generation_locked)
+                    and recorded_effects.get("state_written") is False
+                    and recorded_effects.get("quota_spent") is False
+                    and recorded_effects.get("scheduler_acknowledged") is False
+                )
+                if not journal_zero_write:
+                    return False
+                if rejected_editorial:
+                    return True
+                return bool(
+                    StewardTurnHost(self.controller).report_window_failure_verified(turn, window, generation_locked=generation_locked)
                 )
 
     def _cancel_failed_window(
