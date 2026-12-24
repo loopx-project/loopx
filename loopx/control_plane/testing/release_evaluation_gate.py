@@ -1335,6 +1335,7 @@ def validate_release_evaluation_gate(
     evaluation_json: Path | None = None,
     repo_root: Path | None = None,
     verify_git_tags: bool = False,
+    patch_change_summary: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     """Run the deterministic a/b/c release evaluation gate for a candidate source."""
     candidate_version = _as_str(
@@ -1420,6 +1421,7 @@ def validate_release_evaluation_gate(
         else:
             extra_issues.append(f"missing_prior_stable_evaluation:v{prior_ver}")
 
+    patch_reevaluation: dict[str, object] | None = None
     if transition_kind == "patch":
         parent_version = str(inherited_tag or "").removeprefix("v")
         issues = _validate_evaluation_against_specs(
@@ -1435,6 +1437,32 @@ def validate_release_evaluation_gate(
             enforce_clean_gate=parse_semver_tuple(parent_version) >= (2, 3, 0),
             disk_archived_specs=disk_specs,
         )
+        if patch_change_summary is not None:
+            from .patch_reevaluation_policy import evaluate_patch_reevaluation_trigger
+
+            candidate_commit = str(candidate_source.get("git_commit") or "").strip() or None
+            eval_doc: Mapping[str, object] = evaluation
+            if evaluation_json is not None and evaluation_json.is_file():
+                eval_doc = _load_json_object(
+                    evaluation_json, label="candidate patch evaluation"
+                )
+            else:
+                current_path = evaluations_dir / "current.json"
+                if current_path.is_file():
+                    eval_doc = _load_json_object(
+                        current_path, label="current release evaluation"
+                    )
+            patch_reevaluation = evaluate_patch_reevaluation_trigger(
+                candidate_version=candidate_version,
+                candidate_commit=candidate_commit,
+                patch_change_summary=patch_change_summary,
+                evaluation_document=eval_doc,
+            )
+            patch_issues = patch_reevaluation.get("issues")
+            if isinstance(patch_issues, list):
+                extra_issues.extend(
+                    str(item) for item in patch_issues if isinstance(item, str)
+                )
     else:
         candidate_major = parse_semver_tuple(candidate_version)[0]
         if transition_kind == "major":
@@ -1476,6 +1504,11 @@ def validate_release_evaluation_gate(
         "a_scale_score": a_score,
         "b_scale_score": b_score,
         "issues": issues,
+        **(
+            {"patch_reevaluation": patch_reevaluation}
+            if patch_reevaluation is not None
+            else {}
+        ),
     }
 
 

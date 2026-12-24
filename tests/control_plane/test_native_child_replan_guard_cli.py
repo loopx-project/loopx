@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 import loopx
 
-from canonical_authority_fixture import initialize_canonical_authority, isolate_sqlite_runtime
+from canonical_authority_fixture import initialize_canonical_authority, managed_module_sqlite_runtime
 from test_replan_successor_durable_ack import history
 
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -25,9 +25,13 @@ TODO = "todo_source_validation"
 ROOT = Path(loopx.__file__).resolve().parents[1]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "native-child-rep-rt-"):
+        yield
+
+
 def _fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, todo_bound: bool):
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime = tmp_path / "project", tmp_path / "runtime"
     project.mkdir()
     state = project / "ACTIVE_GOAL_STATE.md"

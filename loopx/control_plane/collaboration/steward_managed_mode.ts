@@ -25,7 +25,7 @@ import {readDelegationReviewFrontierRevision} from "../work_items/replan_semanti
 import {repeatableTurnStart} from "../capability_hooks.ts";
 import {recoverableProgress} from "./managed_progress.ts";
 import {EffectiveAction} from "../quota/effective_action.generated.ts";
-import {quotaCooldownSeconds} from "../quota/run_decision.ts";
+import {isQuotaExhaustedHostFailure, quotaCooldownSeconds} from "../quota/run_decision.ts";
 import {turnPlanWorkSource} from "../quota/turn_envelope.ts";
 import {projectGoalCreationExecutionRequest} from "../goals/creation_execution.ts";
 import {
@@ -874,13 +874,6 @@ function retryBeforeStart(session: JsonObject, request: JsonObject, basis: JsonO
   return basis.obligation != null && zeroWriteHostFailure
     && typeof basis.idle_thread === "string" && !!basis.idle_thread && session.upstream_thread_id === basis.idle_thread
     && lineage?.replan_obligation_id === basis.obligation;
-}
-
-function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
-  const failureKind = jsonObject(result.host_failure)?.kind;
-  return result.status === "failed" && result.result_kind === "host_failure"
-    && (failureKind === "quota_exhausted"
-      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
 }
 
 /** A bound retry can move with the task only when the failed attempt

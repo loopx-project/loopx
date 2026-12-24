@@ -587,6 +587,16 @@ def check_review_result(
                 value=row,
                 fields=requirement.get("fields"),
             )
+            if (
+                key == "durable_smoke_value"
+                and applicability.get("repeat_offender_escalation_required") is True
+            ):
+                _require_fields(
+                    blockers,
+                    evidence_id=key,
+                    value=row,
+                    fields=requirement.get("smoke_only_fields"),
+                )
             fields_by_verdict = requirement.get("fields_by_verdict", {})
             verdict = row.get("verdict")
             if isinstance(verdict, str):

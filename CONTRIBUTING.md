@@ -176,6 +176,17 @@ Choose focused smokes and broader canaries by change risk; do not run every
 public smoke or a live model call for every patch. The quality guide explains
 the CI, local/manual, and release-only boundaries.
 
+Distinguish PR-scoped verification from permanent regression tests before adding
+new test files: one-off profiling, equivalence checks, and cold-import counts
+belong in PR evidence, and a well-evidenced PR does not require a new permanent
+unit test. When permanent coverage is warranted—especially for permissions,
+privacy, money/quota spend, persistence, concurrency, idempotency, irreversible
+operations, data corruption, or necessary cold-start isolation—extend an
+existing suite or shared harness rather than copy-pasting per-PR boilerplate.
+Multi-PR performance series must demonstrate real user/CLI entrypoint gains and
+marginal-value stop conditions; see
+[test retention and batch performance discipline](docs/development/testing-and-quality.md#test-retention--batch-performance-discipline--测试保留依据与批量性能优化纪律).
+
 ### What CI runs on a pull request
 
 Only two checks block a merge:

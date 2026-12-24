@@ -8,7 +8,7 @@ import {TODO_DOMAIN_ITEM_SCHEMA, TODO_DOMAIN_READ_RECORD_SCHEMA} from "../coordi
 import {planCoordinationTodoCreate} from "../coordination/todo_create.ts";
 import {projectTodoGateScopes} from "../todos/decision_scope.ts";
 import {planMonitorMetadata, TODO_MONITOR_METADATA_REQUEST_SCHEMA} from "../todos/monitor_metadata.ts";
-import {planMonitorSuccessor, selectMonitorTodo, MONITOR_SUCCESSOR_REQUEST_SCHEMA} from "./monitor_successor.ts";
+import {planMonitorSuccessor, requireCanonicalSuccessorRoute, selectMonitorTodo, MONITOR_SUCCESSOR_REQUEST_SCHEMA} from "./monitor_successor.ts";
 import {optionalNonEmptyString, requireBoolean, requireJsonObject} from "../runtime_decode.ts";
 import {planTodoAuthoringScope, TODO_AUTHORING_SCOPE_REQUEST_SCHEMA} from "../todos/authoring_scope.ts";
 import {parseTodoTimestampMicros} from "../runtime_timestamp.ts";
@@ -146,9 +146,10 @@ function planWriteback(input: MonitorBatchInput) {
       actor_agent_id: actor, registered_agents: input.registered_agents, dry_run: input.dry_run,
       now: new Date(Number(observedMicros / 1000n)), observed_at: observedAt, todo}, plannedTodos,
       input.read_model_schema ?? TODO_DOMAIN_READ_RECORD_SCHEMA,
-      role === "agent" && (intent.next_target_key || scopedEffectId) ? "role_target" : "role_text", "actor_owned");
+      role === "agent" ? "role_target" : "role_text", "actor_owned");
     if (created.status !== "planned" && created.status !== "no_change") throw new EffectRuntimeRequestError(String(created.reason));
     const record = canonicalAuthorityObject(created.todo, "successor Todo");
+    if (role === "agent") requireCanonicalSuccessorRoute(record, route, "agent successor");
     nextTodos.push({...record, todo: record.text, ok: true, dry_run: input.dry_run});
     if (created.status === "planned") mutations.push({kind: "todo_upsert", todo: record});
     plannedTodos.set(String(record.todo_id), record);

@@ -282,3 +282,42 @@ def test_check_cannot_activate_even_on_an_older_listener(monkeypatch):
         with pytest.raises(RuntimeError, match="not activated"):
             chat_rollout.request_roll("binding", 40, identity)
         assert roll.result() == {"pid": 40, "identity": identity}
+
+
+@pytest.mark.parametrize("draining", [False, True])
+def test_connection_reaches_a_live_worker_before_the_next_tick(tmp_path, monkeypatch, draining):
+    from unittest.mock import Mock
+
+    factory = Mock()
+    old, fresh = Mock(), Mock()
+    factory.side_effect = [old, fresh]
+    monkeypatch.setattr(chat_rollout, "_Generation", factory)
+    listener = chat_rollout._Listener(tmp_path, [], tmp_path / "pin", {"release_id": "active"})
+    old.process.poll.return_value = 1
+    fresh.process.poll.return_value = None
+    if draining:
+        listener.draining[Mock()] = {"unrelated"}
+
+    def connect():
+        client, server = socket.socketpair()
+        with client:
+            client.sendall(b"GET /api/chat/readiness HTTP/1.1\r\n\r\n")
+            listener.route(server)
+
+    # Several accepts may beat the supervisor's periodic liveness check.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(connect) for _ in range(4)]
+        for future in futures:
+            future.result()
+    old.dispatch.assert_not_called()
+    old.close.assert_called_once_with()
+    fresh.command.assert_called_once_with(b"F" if draining else b"I")
+    assert fresh.dispatch.call_count == 4
+    assert factory.call_count == 2
+
+    # Once descriptor transfer starts the worker may have accepted the request.
+    fresh.dispatch.side_effect = ConnectionError("acknowledgement lost")
+    with pytest.raises(ConnectionError):
+        connect()
+    assert fresh.dispatch.call_count == 5
+    assert factory.call_count == 2

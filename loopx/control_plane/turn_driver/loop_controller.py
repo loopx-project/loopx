@@ -350,19 +350,16 @@ class ScheduledTurnCheck(NamedTuple):
             result["journal_observation"] = self.execution["journal_observation"]
         if self.stop_observation:
             check["stop_observation"] = self.stop_observation
-        if self.watch_observation or self.review_observation:
-            result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
-            for optional_key in ("host_failure", "validation_stage", "validation", "admission"):
-                if optional_key in self.execution:
-                    result[optional_key] = self.execution[optional_key]
-        if "error_code" in self.execution:
-            result["error_code"] = self.execution.get("error_code")
-        if "quota_reset_seconds" in self.execution:
-            result["quota_reset_seconds"] = self.execution.get("quota_reset_seconds")
-        if self.execution.get("status") == "failed" and "host_failure" in self.execution:
+        failed_stop = self.stop_observation and self.execution.get("status") == "failed"
+        if self.watch_observation or self.review_observation or failed_stop:
+            result.update({k: self.execution[k] for k in (
+                "mode", "host", "resume_turn_key", "host_failure", "validation_stage", "validation", "admission",
+            ) if k in self.execution})
+        if failed_stop:
+            result.update(turn_start_hook_facts(self.execution, retry=True))
+        elif self.execution.get("status") == "failed" and "host_failure" in self.execution:
             result["host_failure"] = self.execution["host_failure"]
-            if self.stop_observation:
-                result.update({k: self.execution.get(k) for k in ("mode", "host", "resume_turn_key")})
+        result.update({k: self.execution[k] for k in ("error_code", "quota_reset_seconds") if k in self.execution})
         if self.watch_observation:
             check["watch_observation"] = self.watch_observation
         if self.review_observation:

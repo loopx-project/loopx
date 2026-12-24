@@ -282,10 +282,24 @@ test("same hash cannot author duplicate work; distinct later evidence advances g
   assert.equal((await executeCoordinationMonitorPoll(store, later)).status, "failed");
   assert.deepEqual(await store.loadAuthority(), before);
   const changed = await executeCoordinationMonitorPoll(store, {...later,
-    observation: {...later.observation, result_hash: "result-b"},
-    intent: {...request.intent, next_agent_todo: "Deliver a different change"}});
+    observation: {...later.observation, result_hash: "result-b"}});
   assert.equal(changed.status, "applied", JSON.stringify(changed));
   assert.equal((changed.writeback as JsonObject).material_change_generation, 2);
+
+  // The original result returns while both targets are active. Text cannot
+  // decide which earlier handoff to reuse or authorize a renamed duplicate.
+  const back = {...later, operation_id: "poll-c",
+    observation: {...later.observation, generated_at: "2026-09-01T02:00:00Z"}};
+  const prior = await store.loadAuthority();
+  const renamed = await executeCoordinationMonitorPoll(store, {...back,
+    intent: {...request.intent, next_agent_todo: "Rename the handoff"}});
+  assert.equal(renamed.status, "failed");
+  assert.ok(renamed.no_effect);
+  assert.deepEqual(await store.loadAuthority(), prior);
+  const returned = await executeCoordinationMonitorPoll(store, back);
+  assert.equal(returned.status, "applied", JSON.stringify(returned));
+  assert.deepEqual((returned.writeback as JsonObject).successor_receipts,
+    ((await executeCoordinationMonitorPoll(store, request)).writeback as JsonObject).successor_receipts);
 });
 
 test("retained lease and stale observation cannot mutate either half", async () => {

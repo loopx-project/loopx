@@ -3295,6 +3295,10 @@ html.list-open body {
   scrollbar-color: var(--border-strong) transparent;
 }
 
+.pop-scroll > .pop-item {
+  flex-shrink: 0;
+}
+
 .pop-item {
   display: flex;
   align-items: flex-start;

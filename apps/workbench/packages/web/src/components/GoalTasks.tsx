@@ -1,3 +1,4 @@
+import { TodoResumeCondition } from './TodoResumeCondition';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { formatDateTime, t } from '../i18n';
 import {
@@ -727,7 +728,11 @@ function TaskCard({
           </label>
         ) : null}
 
-        {editingHere.kind === 'defer' ? (
+        {editingHere.kind === 'defer' && task.role === 'user' ? (
+          <TodoResumeCondition key={task.id} value={editingHere.resumeWhen} disabled={isEditorBusy}
+            taskIds={knownTaskIds.filter(id => id !== task.id)}
+            onChange={resumeWhen => onUpdateMutation({ resumeWhen, error: null, gate: null })} />
+        ) : editingHere.kind === 'defer' ? (
           <label className="goal-task-field">
             <span>{t('loopx.tasks.field.resumeWhen')}</span>
             <input
@@ -896,12 +901,14 @@ const sumHidden = (g: TaskGroup, kind: 'open' | 'done') => (kind === 'open' ? g.
  * The Goal's Tasks surface: grouped list or dependency work map, reviewed todo creation,
  * per-card lifecycle mutations, on-demand canonical detail inspector and paginated completed history search.
  */
-export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
+export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly = false, editContext = null, allowMonitorRunNow = false, renderActions, onOpenReport, onOpenTaskSession, onChanged }: {
   token: string | undefined;
   goalId: string;
   focusTask?: { todoId: string; role: TaskRole };
   /** Bump to reload the rows after a write. */
   refreshKey?: number;
+  /** Existing writable binding for the explicit description/priority editor. */
+  editContext?: string | null;
   /** Read-only Goals hide all creation and mutation controls. */
   readOnly?: boolean;
   /** Allow explicit preview/confirm `Run now` on open continuous_monitor items even when readOnly (e.g. unbound Core Steward Goals). */
@@ -1495,6 +1502,7 @@ export function GoalTasks({ token, goalId, focusTask, refreshKey = 0, readOnly =
         goalId={goalId}
         todoId={inspected.todoId}
         role={inspected.role}
+        editContext={editContext}
         readOnly={readOnly}
         allowMonitorRunNow={allowMonitorRunNow}
         availableAgents={actorAgents}

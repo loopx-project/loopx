@@ -185,10 +185,13 @@ def register_pr_review_command(
     )
     parser.add_argument(
         "--anti-entropy-review",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Opt-in: attach the 4 anti-entropy semantic review checklist items to slow_lane "
-            "items as advisory risk_notes. Default off; fast_lane stays unchanged."
+            "Override persistent pull_request_review.anti_entropy_review for this run: "
+            "attach (--anti-entropy-review) or omit (--no-anti-entropy-review) the 4 "
+            "anti-entropy semantic review checklist items on slow_lane items as advisory "
+            "risk_notes. Default off when unconfigured; fast_lane stays unchanged."
         ),
     )
     parser.add_argument(
@@ -808,6 +811,12 @@ def handle_pr_review_command(
                 raise ValueError(
                     "observation state repository does not match the requested repository"
                 )
+        explicit_anti_entropy = getattr(args, "anti_entropy_review", None)
+        effective_anti_entropy_review = (
+            explicit_anti_entropy
+            if explicit_anti_entropy is not None
+            else review_configuration.get("anti_entropy_review") is True
+        )
         payload = build_pr_review_packet(
             pull_requests=pull_requests,
             repository=repository,
@@ -826,7 +835,7 @@ def handle_pr_review_command(
             readiness_observations=readiness_observations,
             reviewer_model_family=reviewer_model_family or getattr(args, "reviewer_model_family", None),
             risk_lane_filter=getattr(args, "risk_lane", None),
-            anti_entropy_review=bool(getattr(args, "anti_entropy_review", False)),
+            anti_entropy_review=effective_anti_entropy_review,
             repositories=active_repositories,
             private_verify_tree_mount=mount_status,
         )

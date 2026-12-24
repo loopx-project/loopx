@@ -354,6 +354,22 @@ def test_exact_spend_and_combined_replay_reject_disagreeing_billing_terms(tmp_pa
         log.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
         before = log.read_bytes()
         missing_artifact = not artifact.exists()
+        if field in ("slots", "source", "missing", None):
+            rc, wake = _run_cli(registry, runtime, "quota", "should-run", *binding[:4],
+                                "--dry-run", "--context-delivery", "off", cwd=project)
+            if field in ("slots", "source"):
+                assert rc != 0 and not wake["ok"] and not wake["should_run"], wake
+                assert f"original Turn admission and quota spend receipt disagree on {field}" in wake["reason"]
+                assert not wake.get("selected_todo") and not wake.get("execution_preparation")
+                assert not wake.get("normal_delivery_allowed")
+            elif missing_artifact:
+                # A legacy receipt may omit terms, but an unreadable ledger
+                # still prevents new work independently of receipt agreement.
+                assert rc == 0 and wake["ok"] and wake["effective_action"] == "blocked_health", wake
+                assert not wake["should_run"] and not wake["normal_delivery_allowed"]
+            else:
+                assert rc == 0 and wake["ok"] and wake["normal_delivery_allowed"], wake
+            assert log.read_bytes() == before and index.read_bytes() == initial_index
         # A caller cannot make a conflicting source valid by supplying that
         # same source on replay once only the index and receipt remain.
         commands = (combined, debit) if missing_artifact else (debit, combined)

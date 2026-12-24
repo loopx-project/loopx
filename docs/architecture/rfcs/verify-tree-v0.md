@@ -335,6 +335,23 @@ architecture (`planned_gap` until Stage-1 runtime and Workbench cutover lands):
      `MetricNode` declares its prerequisite `GateNode` set; if any prerequisite
      `GateNode` fails, the turn's quantitative reading automatically degrades to
      `diagnostic_only` and cannot advance the ratchet.
+- **Qualitative goals and composite measures.** Keep a broad objective in
+  natural language and start with evidence gates alone. Add metrics when a
+  reproducible rule exists. One primary metric guides optimization. It can
+  reference several independently measured children through `composition`.
+  For example, `{"kind":"weighted_mean","metric_ids":["quality","coverage"],"weights":[3,1]}`
+  assigns three quarters of the score to quality. For `sum` omit weights.
+  Both require matching units and directions. Request an arithmetic parent
+  reading without a value. For `external`, supply a bounded `rule` and the
+  verifier's value, e.g. the fraction of cases passing both checks. The
+  operator verifies the underlying case alignment. LoopX never executes rule
+  text or estimates an intersection from marginal rates.
+  Each parent needs exactly one reading per child in the same batch for the
+  same candidate and turn (or all indices omitted). A diagnostic child
+  makes its ancestors diagnostic. Keep non-negotiable requirements as gates.
+  Changing a measured composition follows the metric redefinition rules.
+  Existing trees without composition keep their digests. Read and write
+  composed trees only with clients that support this contract.
 - **Asymmetric autonomous evolution law (preventing exam self-relaxation):**
   When an agent evolves its Goal `AcceptanceTree` autonomously from a clean
   session:

@@ -165,10 +165,10 @@ token `APPROVE` or `REQUEST_CHANGES`, followed by the head, finding and validati
 Follow the packet's `problem_context` publication rule and body floors; verify the
 published body through the same check-result/readback loop above.
 
-For example, walkthrough or smoke-only PRs, execute the current plan's required
-`durable_smoke_value` evidence: its fields and rule own the shipped-value,
-existing-coverage, same-author batch, consolidation and repeat-offender judgment.
-Do not approve from a passing smoke or a public-safe artifact alone.
+For smoke/example-only PRs and mixed PRs adding or changing tests, execute the
+current plan's required `durable_smoke_value` evidence: its fields and rule own
+shipped-value, existing-coverage reuse, sibling-batch holding cost, consolidation,
+and smoke-only repeat-offender judgment; passing tests alone never justify approval.
 
 ## Autonomous Queue
 

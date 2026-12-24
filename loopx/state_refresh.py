@@ -129,10 +129,11 @@ from .registry import (
     resolve_state_file as resolve_state_file,
 )
 from .runtime import validate_goal_id_path_segment
-
-DEFAULT_REFRESH_CLASSIFICATION = "state_refreshed"
-GOAL_PROGRESS_SCOPE = "goal"
-PROGRESS_SCOPE_CHOICES = (GOAL_PROGRESS_SCOPE, AGENT_LANE_PROGRESS_SCOPE)
+from .control_plane.work_items.refresh_cli_constants import (
+    DEFAULT_REFRESH_CLASSIFICATION as DEFAULT_REFRESH_CLASSIFICATION,
+    GOAL_PROGRESS_SCOPE as GOAL_PROGRESS_SCOPE,
+    PROGRESS_SCOPE_CHOICES as PROGRESS_SCOPE_CHOICES,
+)
 
 
 def now_local() -> str:
@@ -692,7 +693,7 @@ def refresh_state_run(
         )
         # The journal owns the validated Host reply. Store only its locator on
         # the original work record, never on the spend or as a mutation input.
-        if isinstance(turn_journal_key, str) and todo_id:
+        if isinstance(turn_journal_key, str) and (todo_id or bool(record.get("work_lane_obligation_id"))):
             from .control_plane.turn_driver.journal_store import TURN_KEY_RE
 
             if TURN_KEY_RE.fullmatch(turn_journal_key):
