@@ -493,3 +493,48 @@ def test_preflight_auto_fold_rejects_non_boolean_tool_flags(capsys: pytest.Captu
     assert stripped_out["tool_schema_preserved"] is False
     assert stripped_out["tool_schema_stripped_keys"] == ["shell_tool"]
     assert stripped_out["ready_for_auto_fold_ablation"] is False
+
+
+def test_begin_and_transition_reject_invalid_detail_atomically_without_phantom_open_interval(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # 1. Invalid detail in begin() MUST leave no open interval so cleanup end() cannot credit phantom time.
+    ledger_path = tmp_path / "atomic_begin.jsonl"
+    ledger = ActiveClockLedger.open(ledger_path)
+    ledger.append_interval("active_compute", 0.0, 28_790.0)
+
+    with pytest.raises(ValueError, match="must be finite"):
+        ledger.begin("active_compute", at_s=28_790.0, detail={"case": float("nan")})
+    assert ledger.open_kind is None
+    with pytest.raises(ValueError, match="No open execution interval to end"):
+        ledger.end(at_s=28_800.0)
+
+    rc = main(["summarize", "--ledger", str(ledger_path), "--min-active-seconds", "28800"])
+    assert rc == 2
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["active_compute_seconds"] == pytest.approx(28_790.0)
+    assert summary["active_budget_met"] is False
+
+    # 2. Invalid next_detail in transition() MUST fail before closing/persisting the current open interval.
+    ledger.begin("active_compute", at_s=28_790.0, detail={"step": "open"})
+    with pytest.raises(ValueError, match="must be finite"):
+        ledger.transition(
+            "quota_wait",
+            at_s=28_795.0,
+            end_detail={"step": "end"},
+            next_detail={"bad": float("nan")},
+        )
+    assert ledger.open_kind == "active_compute"
+    assert len(ledger.records) == 1
+
+    # Valid transition afterwards closes the intact interval cleanly and opens quota_wait.
+    closed = ledger.transition(
+        "quota_wait",
+        at_s=28_795.0,
+        end_detail={"step": "closed_ok"},
+        next_detail={"wait": "pool"},
+    )
+    assert closed.kind == "active_compute"
+    assert (closed.end_s - closed.start_s) == pytest.approx(5.0)
+    assert ledger.open_kind == "quota_wait"
+    assert len(ledger.records) == 2

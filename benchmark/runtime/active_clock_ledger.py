@@ -347,9 +347,11 @@ class ActiveClockLedger:
         start_s = self._next_timestamp(at_s)
         if self._records and start_s < self.last_end_s - _TOLERANCE_SECONDS:
             raise ValueError(f"New interval start_s={start_s} overlaps prior end_s={self.last_end_s}")
+        validated_detail = _validate_public_safe_detail(detail)
+        clamped_start_s = max(start_s, self.last_end_s)
         self._open_kind = kind
-        self._open_start_s = max(start_s, self.last_end_s)
-        self._open_detail = _validate_public_safe_detail(detail)
+        self._open_start_s = clamped_start_s
+        self._open_detail = validated_detail
         self._open_mono_anchor = time.monotonic()
         return self._open_start_s
 
@@ -379,11 +381,11 @@ class ActiveClockLedger:
             detail=merged_detail,
             unsplit_retry_count=unsplit,
         )
+        self._persist_record(record)
         self._open_kind = None
         self._open_start_s = None
         self._open_detail = {}
         self._open_mono_anchor = None
-        self._persist_record(record)
         return record
 
     def transition(
@@ -396,11 +398,22 @@ class ActiveClockLedger:
         unsplit_retry_count: int = 0,
     ) -> IntervalRecord:
         """Close the active interval and immediately open ``next_kind`` at the exact boundary."""
+        if self._open_kind is None or self._open_start_s is None:
+            raise ValueError("No open execution interval to end")
         if next_kind not in EXECUTION_INTERVAL_KINDS:
             raise ValueError(f"Unknown interval kind: {next_kind!r}")
         boundary_s = self._next_timestamp(at_s)
-        closed = self.end(at_s=boundary_s, detail=end_detail, unsplit_retry_count=unsplit_retry_count)
-        self.begin(next_kind, at_s=closed.end_s, detail=next_detail)
+        if boundary_s < self._open_start_s - _TOLERANCE_SECONDS:
+            raise ValueError(f"Interval end_s={boundary_s} is earlier than start_s={self._open_start_s}")
+        validated_end_detail = _validate_public_safe_detail(end_detail) if end_detail is not None else None
+        validated_next_detail = _validate_public_safe_detail(next_detail)
+        validated_unsplit = _require_non_negative_int(unsplit_retry_count, "unsplit_retry_count")
+        closed = self.end(
+            at_s=boundary_s,
+            detail=validated_end_detail,
+            unsplit_retry_count=validated_unsplit,
+        )
+        self.begin(next_kind, at_s=closed.end_s, detail=validated_next_detail)
         return closed
 
     def append_interval(
