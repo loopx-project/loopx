@@ -51,6 +51,95 @@ def test_importing_presentation_public_safety_does_not_eagerly_compile_patterns(
     }
 
 
+def test_public_safety_wildcard_exports_and_explicit_bindings_in_fresh_process() -> None:
+    import json
+    import os
+    from pathlib import Path
+    import subprocess
+    import sys
+
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"LOOPX_RUNTIME_ROOT", "CODEX_HOME"}
+    }
+    env["PYTHONPATH"] = str(repo_root)
+    env["PYTHONSAFEPATH"] = "1"
+
+    wildcard_script = (
+        "import json\n"
+        "ns_cold = {}\n"
+        "exec('from loopx.presentation.public_safety import *', ns_cold)\n"
+        "import loopx.presentation.public_safety as ps\n"
+        "ps.scan_public_boundary_text('plain prose')\n"
+        "ns_warm = {}\n"
+        "exec('from loopx.presentation.public_safety import *', ns_warm)\n"
+        "cold_keys = sorted(k for k in ns_cold if k != '__builtins__')\n"
+        "warm_keys = sorted(k for k in ns_warm if k != '__builtins__')\n"
+        "print(json.dumps({'cold': cold_keys, 'warm': warm_keys}))\n"
+    )
+    wildcard_proc = subprocess.run(
+        [sys.executable, "-c", wildcard_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    wildcard_payload = json.loads(wildcard_proc.stdout)
+    expected_exports = sorted(public_safety.__all__)
+    assert wildcard_payload == {"cold": expected_exports, "warm": expected_exports}
+    assert "LOCAL_PATH_PATTERNS" in expected_exports
+    assert "PUBLIC_BOUNDARY_PATTERNS" in expected_exports
+
+    override_script = (
+        "import json\n"
+        "import loopx.presentation.public_safety as ps\n"
+        "ps.PUBLIC_BOUNDARY_PATTERNS = None\n"
+        "try:\n"
+        "    ps.scan_public_boundary_text('plain text')\n"
+        "    scan_none_error = None\n"
+        "except TypeError:\n"
+        "    scan_none_error = 'TypeError'\n"
+        "scan_none_preserved = ps.PUBLIC_BOUNDARY_PATTERNS is None\n"
+        "ps.PUBLIC_BOUNDARY_PATTERNS = ()\n"
+        "scan_empty = ps.scan_public_boundary_text('/Users/alice/secret.txt')\n"
+        "ps.LOCAL_PATH_PATTERNS = None\n"
+        "try:\n"
+        "    ps.redact_public_text('/Users/alice/secret.txt', limit=100)\n"
+        "    redact_none_error = None\n"
+        "except TypeError:\n"
+        "    redact_none_error = 'TypeError'\n"
+        "redact_none_preserved = ps.LOCAL_PATH_PATTERNS is None\n"
+        "ps.LOCAL_PATH_PATTERNS = ()\n"
+        "redact_empty = ps.redact_public_text('/Users/alice/secret.txt', limit=100)\n"
+        "print(json.dumps({\n"
+        "    'scan_none_error': scan_none_error,\n"
+        "    'scan_none_preserved': scan_none_preserved,\n"
+        "    'scan_empty': scan_empty,\n"
+        "    'redact_none_error': redact_none_error,\n"
+        "    'redact_none_preserved': redact_none_preserved,\n"
+        "    'redact_empty': redact_empty,\n"
+        "}))\n"
+    )
+    override_proc = subprocess.run(
+        [sys.executable, "-c", override_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    override_payload = json.loads(override_proc.stdout)
+    assert override_payload == {
+        "scan_none_error": "TypeError",
+        "scan_none_preserved": True,
+        "scan_empty": {"ok": True, "warnings": []},
+        "redact_none_error": "TypeError",
+        "redact_none_preserved": True,
+        "redact_empty": "/Users/alice/secret.txt",
+    }
+
+
 @pytest.mark.parametrize(
     "path",
     [

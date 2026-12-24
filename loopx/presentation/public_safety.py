@@ -4,10 +4,25 @@ import re
 from collections.abc import Mapping
 from typing import Any
 
+__all__ = [
+    "LOCAL_PATH_PATTERNS",
+    "PUBLIC_BOUNDARY_PATTERNS",
+    "PUBLIC_SAFE_BOUNDARY_FIELDS",
+    "public_safe_boundary",
+    "redact_public_text",
+    "scan_public_boundary_text",
+]
+
 _LAZY_PATTERN_EXPORTS = {
     "LOCAL_PATH_PATTERNS": "PRESENTATION_LOCAL_PATH_PATTERNS",
     "PUBLIC_BOUNDARY_PATTERNS": "PRESENTATION_PUBLIC_BOUNDARY_PATTERNS",
 }
+
+
+def _resolve_pattern_export(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return __getattr__(name)
 
 
 def __getattr__(name: str) -> Any:
@@ -47,9 +62,7 @@ def redact_public_text(
     text = str(value or "").strip()
     for source, target in (replacements or {}).items():
         text = text.replace(source, target)
-    local_path_patterns = globals().get("LOCAL_PATH_PATTERNS")
-    if local_path_patterns is None:
-        local_path_patterns = __getattr__("LOCAL_PATH_PATTERNS")
+    local_path_patterns = _resolve_pattern_export("LOCAL_PATH_PATTERNS")
     for pattern in local_path_patterns:
         text = pattern.sub("<local-path-redacted>", text)
     text = re.sub(r"\s+", " ", text)
@@ -66,9 +79,7 @@ def scan_public_boundary_text(text: str) -> dict[str, object]:
     the static-site exporter and the session dash generator share it.
     """
 
-    public_boundary_patterns = globals().get("PUBLIC_BOUNDARY_PATTERNS")
-    if public_boundary_patterns is None:
-        public_boundary_patterns = __getattr__("PUBLIC_BOUNDARY_PATTERNS")
+    public_boundary_patterns = _resolve_pattern_export("PUBLIC_BOUNDARY_PATTERNS")
     warnings = [
         label
         for label, pattern in public_boundary_patterns
