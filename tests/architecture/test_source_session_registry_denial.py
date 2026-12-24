@@ -118,10 +118,18 @@ def _calls_load_project_registry(node: ast.AST) -> bool:
         return True
     if (
         isinstance(func, ast.Name)
-        and func.id == "_resolve"
+        and func.id in {"_resolve", "_lazy"}
         and len(node.args) == 1
         and isinstance(node.args[0], ast.Constant)
         and node.args[0].value == "load_project_registry"
+    ):
+        return True
+    if (
+        isinstance(func, ast.Name)
+        and func.id == "getattr"
+        and len(node.args) >= 2
+        and isinstance(node.args[1], ast.Constant)
+        and node.args[1].value == "load_project_registry"
     ):
         return True
     return False
