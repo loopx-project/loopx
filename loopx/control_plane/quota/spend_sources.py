@@ -11,7 +11,9 @@ from ..scheduler.execution_context import (
     scheduler_runtime_profile_for_execution_context,
 )
 
-DEFAULT_SLOT_SPEND_SOURCE = "heartbeat"
+from ._spend_source_defaults import (
+    DEFAULT_SLOT_SPEND_SOURCE as DEFAULT_SLOT_SPEND_SOURCE,
+)
 VISIBLE_GOAL_SLOT_SPEND_SOURCE = "visible-goal"
 VALID_SLOT_SPEND_SOURCES = {
     "heartbeat",

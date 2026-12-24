@@ -4,16 +4,15 @@ import hashlib
 import importlib
 from collections.abc import Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from ..effect_program import SettlementIdentity
+from ..effect_program import SettlementIdentity
+from ._spend_source_defaults import DEFAULT_SLOT_SPEND_SOURCE
 
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "exclusive_cross_runtime_file_lock": ("...file_lock", "exclusive_cross_runtime_file_lock"),
     "runtime_artifact_lock_target": ("..coordination.shadow_management", "runtime_artifact_lock_target"),
     "shadow_maintenance_lock_target": ("..coordination.shadow_management", "shadow_maintenance_lock_target"),
-    "SettlementIdentity": ("..effect_program", "SettlementIdentity"),
     "EffectRuntimeConflict": ("..effect_runtime", "EffectRuntimeConflict"),
     "EffectRuntimeRejected": ("..effect_runtime", "EffectRuntimeRejected"),
     "effect_runtime_result": ("..effect_runtime", "effect_runtime_result"),
@@ -23,7 +22,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "compact_quota_decision": (".decision_summary", "compact_quota_decision"),
     "quota_decision_agent_id": (".decision_summary", "quota_decision_agent_id"),
     "QuotaRunIndexConflict": (".error_codes", "QuotaRunIndexConflict"),
-    "DEFAULT_SLOT_SPEND_SOURCE": (".spend_sources", "DEFAULT_SLOT_SPEND_SOURCE"),
 }
 
 
@@ -44,9 +42,6 @@ def __getattr__(name: str) -> Any:
 
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_LAZY_IMPORTS))
-
-_DEFAULT_SLOT_SPEND_SOURCE = "heartbeat"
-
 
 QUOTA_SPEND_COMMIT_REQUEST_SCHEMA = "loopx_quota_spend_commit_request_v0"
 QUOTA_SPEND_COMMIT_RESULT_SCHEMA = "loopx_quota_spend_commit_result_v0"
@@ -218,7 +213,7 @@ def build_quota_slot_spend_event(
     preview: dict[str, Any],
     *,
     self_repair_spend_actions: set[str] | frozenset[str] | None = None,
-    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = DEFAULT_SLOT_SPEND_SOURCE,
     generated_at: str | None = None,
 ) -> dict[str, Any]:
     # The argument remains source-compatible while the canonical action set is
@@ -244,7 +239,7 @@ def record_quota_slot_spend_from_preview(
     *,
     goal_id: str,
     execute: bool = False,
-    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = DEFAULT_SLOT_SPEND_SOURCE,
     registry_path: Path | None = None,
     settlement_identity: SettlementIdentity | None = None,
     goal_ref: Mapping[str, Any] | None = None,
@@ -350,7 +345,7 @@ def verify_committed_quota_spend_from_preview(
     status_payload: Mapping[str, Any],
     *,
     goal_id: str,
-    source: str = _DEFAULT_SLOT_SPEND_SOURCE,
+    source: str = DEFAULT_SLOT_SPEND_SOURCE,
     registry_path: Path | None = None,
     goal_ref: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
