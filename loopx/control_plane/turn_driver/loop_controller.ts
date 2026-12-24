@@ -1,13 +1,13 @@
 /** Receipt qualification and ordered next-work decisions. Journal recovery is
  * composed, not replaced: neither decision dispatches a host or settles a Turn. */
-import { turnStartHookMutation } from "../capability_hooks.ts";
+import { repeatableTurnStart, turnStartHookMutation } from "../capability_hooks.ts";
 import { isDeepStrictEqual } from "node:util";
 import { EffectRuntimeRequestError } from "../effect_runtime_errors.ts";
 import { settlementIdentityFromPlan } from "../effect_program.ts";
 import { jsonObject, type JsonObject } from "../runtime_decode.ts";
 import { COMPLETE_TURN_DECISION_VERSION, completePlanningFacts,
   turnEnvelopeRoute as typedTurnRoute } from "../quota/turn_envelope.ts";
-import { quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
+import { isQuotaExhaustedHostFailure, quotaCooldownSeconds, replanFollowup } from "../quota/run_decision.ts";
 import { requireAgentCadenceReadback } from "../quota/automation_cadence.ts";
 import { EffectiveAction } from "../quota/effective_action.generated.ts";
 import { stripPythonWhitespace } from "../coordination/todo_agents.ts";
@@ -528,7 +528,7 @@ function stoppedBeforeWriteback(result: JsonObject, evidence: unknown): boolean 
     && turnStartHookMutation(result) !== null;
 }
 
-function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false): number | null {
+function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObject, waiting = false, minSeconds = 0): number | null {
   if (typeof proof.stop !== "string" || !proof.stop.includes("T")) return null;
   const ended = Date.parse(proof.stop);
   if (!Number.isFinite(ended)) return null;
@@ -536,14 +536,14 @@ function nextTaskWindow(decision: JsonObject, actor: JsonObject, proof: JsonObje
     const cadence = requireAgentCadenceReadback(decision.automation_cadence_readback, actor);
     const state = object(cadence.eligibility).state;
     if (state === "eligible" && Number(cadence.min_interval_minutes) > 0) {
-      return ended + Number(cadence.min_interval_minutes) * 60_000;
+      return ended + Math.max(minSeconds, Number(cadence.min_interval_minutes) * 60) * 1000;
     }
     // Confirmed steering can replace only the host poll for a verified wait.
     // The original journal, fresh nomination and configured cadence still apply.
     const interval = proof.poll_interval_ms;
     if (state === "unconfigured" && cadence.min_interval_minutes === 0
         && typeof interval === "number" && Number.isSafeInteger(interval) && interval > 0) {
-      return waiting && proof.delivered_live_steer === true ? ended : ended + interval;
+      return ended + Math.max(minSeconds * 1000, waiting && proof.delivered_live_steer === true ? 0 : interval);
     }
   } catch (error) {
     if (!(error instanceof EffectRuntimeRequestError)) throw error;
@@ -663,27 +663,29 @@ function interruptedLaunch(result: JsonObject, proof: JsonObject): boolean {
     && unresolvedHostStart(inspection);
 }
 
-function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
-  const recovery = object(observed.recovery);
+function unspentQuotaFailure(result: JsonObject, observed: JsonObject): boolean {
   const receipt = object(result.receipt), eligibility = object(receipt.commit_eligibility);
-  const effects = object(result.effects), binding = unspentBinding(result, observed);
-  const failureKind = object(result.host_failure).kind;
-  const quotaFailure = failureKind === "quota_exhausted"
-    || (result.error_code === "quota_exhausted" && failureKind === "unknown");
-  const host = object(result.host).kind;
-  return quotaFailure && result.status === "failed" && result.result_kind === "host_failure"
+  const effects = object(result.effects);
+  return isQuotaExhaustedHostFailure(result)
     && result.mode === "run_once" && result.resume_turn_key === receipt.turn_key
-    && result.agent_selection == null && result.quota_slot_spend_count === 0
+    && result.quota_slot_spend_count === 0 && result.settlement_result == null
     && unspentStateWritten(result) && effects.quota_spent === false && effects.scheduler_acknowledged === false
     && eligibility.writeback === false && eligibility.quota_spend === false && eligibility.scheduler_ack === false
+    && failedBeforeTaskValidation(result, observed) && observed.attempt === 1
+    && object(result.scheduler).completed !== true;
+}
+
+function provenReplanQuotaExhaustion(result: JsonObject, observed: JsonObject, obligation: unknown): boolean {
+  const recovery = object(observed.recovery), binding = unspentBinding(result, observed);
+  const host = object(result.host).kind;
+  return unspentQuotaFailure(result, observed) && result.agent_selection == null
     && observed.automatic === true && object(observed.route).kind === "replan_required"
     && object(observed.route).selected_todo == null
     && binding?.binding_kind === "autonomous_replan" && binding.replan_obligation_id === obligation
-    && failedBeforeTaskValidation(result, observed) && observed.attempt === 1
     && typeof host === "string" && !!host.trim()
-    && object(result.scheduler).completed !== true && isDeepStrictEqual(result.admission, observed.admission)
+    && isDeepStrictEqual(result.admission, observed.admission)
     && !has(observed, "cited") && !has(observed, "cited_obligation") && !has(observed, "host_kind")
-    && !has(observed, "validation") && observed.settlement_matches === false && result.settlement_result == null
+    && !has(observed, "validation") && observed.settlement_matches === false
     && recovery.schema_version === "loopx_turn_recovery_decision_v0"
     && recovery.retry_failed === true && recovery.can_continue === true && recovery.action === "continue"
     && recovery.reinvoke_host === true && recovery.resume_from === "host_execute";
@@ -818,7 +820,7 @@ function directProgress(params: JsonObject): boolean {
     if (!originalScheduledExecution(next, actor) || qualifyExecution(next).status !== "committed"
         || object(object(next.receipt).lineage).todo_id !== params.todo_id) return false;
     const proof = object(params.stop_observation);
-    if (proof.automatic === true) {
+    if (proof.automatic === true && !isQuotaExhaustedHostFailure(previous)) {
       const todo = text(params.todo_id), selected = object(previous.agent_selection);
       const receipt = object(previous.receipt), later = object(next.receipt);
       return !!todo && selected.todo_id === todo && selected.host_invoked === true
@@ -840,7 +842,8 @@ function directProgress(params: JsonObject): boolean {
   // The host may have acted even when its failure is unclassified. Only the
   // later commit counts. Never retry or settle the old selection here.
   const failure = object(previous.host_failure), observed = object(params.stop_observation);
-  const exhausted = previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted";
+  const exhausted = (observed.automatic !== true && previous.error_code === "quota_exhausted" && failure.kind === "quota_exhausted")
+    || (observed.journal_host === params.source && selectedQuotaFailure(previous, observed));
   const unsettledHostFailure = (failure.kind === "executor_timeout" || failure.kind === "unknown")
     && previous.error_code == null
     && previous.mode === "run_once" && object(previous.host).kind === params.source
@@ -929,13 +932,27 @@ function closedBoundWindow(run: JsonObject, actor: JsonObject, proof: JsonObject
     && taskBinding(actor, proof, run, todo) === true;
 }
 
+// Only a fresh bound admission may follow a quota refusal after selection.
+// Neither the selection slot nor the failed host call is replayed.
+function selectedQuotaFailure(result: JsonObject, proof: JsonObject): boolean {
+  const host = object(result.host), failure = object(result.host_failure);
+  return proof.journal_host === host.kind && !!text(host.kind) && host.executable === "built-in"
+    && (result.error_code == null || result.error_code === "quota_exhausted")
+    && unspentQuotaFailure(result, proof) && stoppedBeforeWriteback(result, proof)
+    && isDeepStrictEqual(failure, hostFailureRecordRequest({kind: failure.kind, attempt_text: "1"}));
+}
+
 function retainedSelection(decision: JsonObject, actor: JsonObject, proof: JsonObject,
     result: JsonObject, todo: string): JsonObject {
   const held = {exclude_todo_id: todo};
-  const bound = taskBinding(actor, proof, result, todo);
+  const quota = result.status === "failed";
+  const bound = quota ? selectedQuotaFailure(result, proof) && proof.automatic === true && repeatableTurnStart(result)
+    && proof.source === proof.journal_host && (proof.source === proof.target || changedExecutor(proof))
+    : taskBinding(actor, proof, result, todo);
   if (bound === null) return {};
   if (!bound) return held;
-  const due = nextTaskWindow(decision, actor, proof), now = proof.observed_at_ms;
+  const due = nextTaskWindow(decision, actor, proof, false, quota ? quotaCooldownSeconds(result) : 0);
+  const now = proof.observed_at_ms;
   return due !== null && typeof now === "number" && Number.isSafeInteger(now) && now >= due ? {resume_todo_id: todo} : held;
 }
 
@@ -1049,7 +1066,8 @@ function scheduledReceipt(params: JsonObject, decision: JsonObject, fresh: JsonO
   const heldChoice = result.status === "stopped" && (result.result_kind === "wait"
     || result.result_kind === "user_action_required");
   // A committed repair retains its own obligation, never continuation credit.
-  if (isSelectedRepair(result)) return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
+  if (isSelectedRepair(result) || (failedChoice && isQuotaExhaustedHostFailure(result)))
+    return retainedSelection(decision, actor, proof, result, text(origin.todo_id));
   if (heldChoice || failedChoice || (params.exhausted === true && result.result_kind === "validated_progress"
       && qualifyExecution(result).status === "committed")) return {exclude_todo_id: origin.todo_id};
   return {};

@@ -162,6 +162,13 @@ export const QUOTA_EXHAUSTED_MIN_COOLDOWN_SECONDS = 600;
 export const QUOTA_EXHAUSTED_MAX_COOLDOWN_SECONDS = 18000;
 export const QUOTA_EXHAUSTED_FALLBACK_MAX_SECONDS = 3600;
 
+export function isQuotaExhaustedHostFailure(result: JsonObject): boolean {
+  const failureKind = jsonObject(result.host_failure)?.kind;
+  return result.status === "failed" && result.result_kind === "host_failure"
+    && (failureKind === "quota_exhausted"
+      || (result.error_code === "quota_exhausted" && failureKind === "unknown"));
+}
+
 /** Single authority for quota-exhausted retry cooldown and multi-wave backoff. */
 export function quotaCooldownSeconds(result: JsonObject | null | undefined, quotaAttempt = 1): number {
   const explicit = result?.quota_reset_seconds;

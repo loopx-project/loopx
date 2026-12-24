@@ -17,7 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "delayed", "delayed-choice",
+    "delayed", "delayed-choice", "selected-quota",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -171,6 +171,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         with adapter.session._launch_guard():
             dispatches.append((adapter.upstream_thread_id, policy["type"]))
         if policy["type"] == "workspaceWrite":
+            if mode == "selected-quota" and len(dispatches) == 2:
+                from loopx.hosts.errors import CodexChatAgentError
+
+                raise CodexChatAgentError("Individual quota reached. Resets in 2h0m0s.", gate=None, error_code="quota_exhausted")
             if (reselected and sum(scope == "workspaceWrite" for _, scope in dispatches) == 5
                     or mode == "single-after-gate") or (
                 mode == "choose-after-gate" and sum(scope == "workspaceWrite" for _, scope in dispatches) == 2
@@ -346,6 +350,43 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
         assert "rounding rule" in offers[0][choices[0]]
+    if mode == "selected-quota":
+        from datetime import datetime
+
+        from loopx.capabilities.native_chat import managed_goal_continuation, managed_retry
+        from loopx.capabilities.native_chat.managed_history import managed_history
+
+        failed = first_done["response"]["native_loopx"]
+        assert failed["error_code"] == "quota_exhausted" and failed["quota_slot_spend_count"] == 0
+        sibling, selected = ids["todo_ids"]
+        assert failed["receipt"]["lineage"]["todo_id"] == selected
+        complete_sibling(sibling, selected)
+        due = int(datetime.fromisoformat(first_done["completed_at"]).timestamp() * 1000) + 7_200_000
+        assert managed_retry.quota_cooldown_due_ms(first_done) == due
+        now = due - 1
+        clock = SimpleNamespace(time_ns=lambda: now * 1_000_000)
+        monkeypatch.setattr(managed_retry, "time", clock)
+        monkeypatch.setattr(managed_goal_continuation, "time", clock)
+        controller._steward_monitor_next_check.clear()
+        assert not pump_managed_session_monitors(controller)
+        now = due
+        controller._steward_monitor_next_check.clear()
+        fresh, = pump_managed_session_monitors(controller)
+        assert fresh["loopx_request"]["todo_id"] == selected
+        assert fresh["client_turn_id"] == "managed." + first["loopx_request"]["advancement_choices"][selected]
+        done = controller.wait_for_turn(session_id=sid, turn_id=fresh["turn_id"], timeout_sec=20)
+        result = done["response"]["native_loopx"]
+        assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+        assert result["receipt"]["turn_key"] != failed["receipt"]["turn_key"]
+        # Later progress consumes this recovery opportunity, not a permanent preference.
+        request_row = first["loopx_request"]
+        revision = request_row["advancement_choices"][selected]
+        history = managed_history(controller.store, sid, {selected: revision})
+        assert managed_retry._indexed_progress(
+            controller.store, request_row["actor"], selected, first_done, None, controller, history, revision=revision,
+        )
+        assert [scope for _, scope in dispatches] == ["readOnly", "workspaceWrite", "workspaceWrite"]
+        return
     if mode in ("single-after-wait", "single-after-gate"):
         from loopx.capabilities.native_chat.steward_commands import native_agent_todos
         from loopx.capabilities.native_chat.steward_monitor_turns import advancement_turn_id
