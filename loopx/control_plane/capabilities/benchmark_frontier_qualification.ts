@@ -118,26 +118,19 @@ const GEMINI_FLASH_SUB_FRONTIER_PATTERN =
 const REGRESSED_V4_PRO_PATTERN =
   /(?:^|\/)deepseek-v4-pro(?:$|[-_.])/i;
 
-const OPENAI_FRONTIER_SLUGS = new Set([
-  "gpt-6.3-astra",
-  "gpt-6.2-sol",
-  "gpt-6.2-astra",
-  "gpt-6.1-sol",
-  "gpt-6.1-terra",
-  "gpt-6-sol",
-  "gpt-6-astra",
-  "gpt-5.6-sol",
-  "o3",
-  "o3-pro",
-]);
-
 const FRONTIER_FAMILY_MATCHERS: ReadonlyArray<{
   readonly family: string;
   readonly matches: (bareSlug: string) => boolean;
 }> = [
   {
     family: "openai_frontier",
-    matches: (slug) => OPENAI_FRONTIER_SLUGS.has(slug),
+    // Qualify the family. Availability and the exact trial pin belong to the host and runner.
+    matches: (slug) =>
+      /^gpt-6(?:\.[1-9]\d*)?-(?:astra|sol)$/.test(slug) ||
+      slug === "gpt-6.1-terra" ||
+      slug === "gpt-5.6-sol" ||
+      slug === "o3" ||
+      slug === "o3-pro",
   },
   {
     family: "anthropic_frontier",

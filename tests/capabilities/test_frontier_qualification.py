@@ -107,6 +107,10 @@ class TestFrontierModelRoutingGuard:
             ("gemini-2.5-flash", "sub_frontier_tier_forbidden"),
             ("deepseek-v4-pro", "regressed_v4_pro_model_forbidden"),
             ("deepseek-official/deepseek-v4-pro", "regressed_v4_pro_model_forbidden"),
+            ("gpt-6.3-astra-mini", "sub_frontier_tier_forbidden"),
+            ("gpt-6.3-luna", "unrecognized_non_frontier_model"),
+            ("gpt-6.03-astra", "unrecognized_non_frontier_model"),
+            ("gpt-16.3-astra", "unrecognized_non_frontier_model"),
             ("gpt-6.3-astra-unlisted", "unrecognized_non_frontier_model"),
             ("unlisted-custom-model-v1", "unrecognized_non_frontier_model"),
         ],
@@ -168,6 +172,11 @@ class TestFrontierModelRoutingGuard:
         [
             ("gpt-6.3-astra", "high", "openai_frontier"),
             ("openai/gpt-6.3-astra", "high", "openai_frontier"),
+            # Synthetic versions exercise family matching without a live provider.
+            ("gpt-6.42-astra", "high", "openai_frontier"),
+            ("gpt-6.42-sol", "high", "openai_frontier"),
+            ("gpt-6-astra", "high", "openai_frontier"),
+            ("gpt-6-sol", "high", "openai_frontier"),
             ("gpt-6.2-sol", "xhigh", "openai_frontier"),
             ("gpt-6.1-sol", "high", "openai_frontier"),
             ("claude-opus-4-6", "high", "anthropic_frontier"),
