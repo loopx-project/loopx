@@ -232,8 +232,9 @@ function GoalOverviewRead({
     );
     return () => { active = false; controller.abort(); };
   }, [token, goalId, revision, refreshKey]);
+  const hasParentNativeTree = Boolean(parentContract?.acceptanceTree);
   useEffect(() => {
-    if (!token || !machineAvailable || parentContract !== null) return;
+    if (!token || !machineAvailable || hasParentNativeTree) return;
     let active = true;
     const controller = new AbortController();
     const targetGoalId = goalId;
@@ -251,7 +252,7 @@ function GoalOverviewRead({
       active = false;
       controller.abort();
     };
-  }, [token, machineAvailable, goalId, scope, parentContract]);
+  }, [token, machineAvailable, goalId, scope, hasParentNativeTree]);
   const overviewTree = reconcileOverviewAcceptanceTree(goalId, parentTree, parentNativeRevision, liveTree);
   const { detail = null, error } = read?.refreshKey === refreshKey ? read : {};
   const home = (detail || goal?.goalId === goalId) && <GoalHome token={token} goalId={goalId} detail={detail} refreshKey={refreshKey}
