@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Self
+from typing import TYPE_CHECKING, Any, ClassVar, Self
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "ActionConflictError": ("..control_plane.collaboration.action_store", "ActionConflictError"),
@@ -80,6 +80,10 @@ def __getattr__(name: str) -> Any:
 
 def _lazy(name: str) -> Any:
     return globals()[name] if name in globals() else __getattr__(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
 @dataclass(frozen=True, slots=True)
