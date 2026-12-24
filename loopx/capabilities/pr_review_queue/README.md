@@ -1498,15 +1498,23 @@ Without `--anti-entropy-review`, `classifyPrReviewRiskLane` output and the
 packet are unchanged for both `fast_lane` and `slow_lane`: no checklist field,
 request marker, or risk note is attached.
 
-Enable with the CLI flag, or pass `anti_entropy_review=True` to
-`build_pr_review_packet` / `anti_entropy_review: true` to the
-`capabilities.pr_review.risk_lane.classify` effect request:
+Enable persistently on one machine via `machine-config` (`pull_request_review.anti_entropy_review: true`),
+per Goal via `configure-goal --pr-review-anti-entropy-review`, or per invocation via
+`--anti-entropy-review` / `--no-anti-entropy-review` (CLI flag > Goal override > machine default > off).
+An omitted Goal toggle continues to inherit the live machine `anti_entropy_review` setting even when the
+Goal overrides `wait_for_ci`, `review_order`, or `agent_orders`. You can also pass `anti_entropy_review=True`
+to `build_pr_review_packet` / `anti_entropy_review: true` to `capabilities.pr_review.risk_lane.classify`:
 
 ```bash
 # OFF (baseline): unchanged packet
 loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json
-# ON (treatment): slow_lane rows get the 4-item checklist
+# ON (one-shot): slow_lane rows get the 4-item checklist
 loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --anti-entropy-review
+# ON (persistent machine default via preview + apply; unconfigured machines remain off)
+loopx --format json machine-config preview --namespace pull_request_review --config-json pull-request-review.json
+loopx --format json machine-config apply --namespace pull_request_review --config-json pull-request-review.json --expected-plan-revision <plan_revision> --execute
+# OFF (one-shot override when machine/Goal default is true)
+loopx --format json pr-review --fixture examples/fixtures/pr-review.public.json --no-anti-entropy-review
 ```
 
 When enabled, only `slow_lane` rows receive
