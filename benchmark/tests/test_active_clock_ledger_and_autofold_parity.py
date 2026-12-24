@@ -431,3 +431,65 @@ def test_crash_after_first_slice_fsync_preserves_unsplit_retry_failure(
     assert full_summary["retry_splitting_verified"] is False
     assert full_summary["active_budget_met"] is False
 
+
+def test_preflight_auto_fold_rejects_non_boolean_tool_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    # 1. String "false" in resume_tool_flags MUST NOT be coerced to True by bool("false").
+    with pytest.raises(ValueError, match="must be a boolean"):
+        verify_auto_fold_resume_readiness(
+            occupied_tokens=368_048,
+            context_window=475_000,
+            checkpoint_tool_flags={"shell_tool": True},
+            resume_tool_flags={"shell_tool": "false"},  # type: ignore[dict-item]
+        )
+
+    # 2. Non-boolean values in checkpoint_tool_flags (e.g. int 1 or string "true") or non-dict inputs fail closed.
+    with pytest.raises(ValueError, match="must be a boolean"):
+        verify_auto_fold_resume_readiness(
+            occupied_tokens=368_048,
+            context_window=475_000,
+            checkpoint_tool_flags={"shell_tool": 1},  # type: ignore[dict-item]
+            resume_tool_flags={"shell_tool": True},
+        )
+    with pytest.raises(ValueError, match="must be JSON objects"):
+        verify_auto_fold_resume_readiness(
+            occupied_tokens=368_048,
+            context_window=475_000,
+            checkpoint_tool_flags=["shell_tool"],  # type: ignore[arg-type]
+            resume_tool_flags={"shell_tool": True},
+        )
+
+    # 3. CLI preflight-auto-fold rejects string "false" instead of returning ready=True / exit 0.
+    with pytest.raises(ValueError, match="must be a boolean"):
+        main(
+            [
+                "preflight-auto-fold",
+                "--occupied-tokens",
+                "368048",
+                "--context-window",
+                "475000",
+                "--checkpoint-tools-json",
+                '{"shell_tool": true}',
+                "--resume-tools-json",
+                '{"shell_tool": "false"}',
+            ]
+        )
+
+    # 4. Real boolean False in resume_tool_flags blocks with stripped key; boolean True passes.
+    rc_stripped = main(
+        [
+            "preflight-auto-fold",
+            "--occupied-tokens",
+            "368048",
+            "--context-window",
+            "475000",
+            "--checkpoint-tools-json",
+            '{"shell_tool": true}',
+            "--resume-tools-json",
+            '{"shell_tool": false}',
+        ]
+    )
+    assert rc_stripped == 2
+    stripped_out = json.loads(capsys.readouterr().out)
+    assert stripped_out["tool_schema_preserved"] is False
+    assert stripped_out["tool_schema_stripped_keys"] == ["shell_tool"]
+    assert stripped_out["ready_for_auto_fold_ablation"] is False

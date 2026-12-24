@@ -669,10 +669,23 @@ def verify_auto_fold_resume_readiness(
     if checkpoint_tool_flags is not None or resume_tool_flags is not None:
         if checkpoint_tool_flags is None or resume_tool_flags is None:
             raise ValueError("checkpoint_tool_flags and resume_tool_flags must both be provided when checking tools")
+        if not isinstance(checkpoint_tool_flags, Mapping) or not isinstance(resume_tool_flags, Mapping):
+            raise ValueError(
+                "checkpoint_tool_flags and resume_tool_flags must be JSON objects mapping tool names to booleans"
+            )
+        for label, flags in (
+            ("checkpoint_tool_flags", checkpoint_tool_flags),
+            ("resume_tool_flags", resume_tool_flags),
+        ):
+            for key, val in sorted(flags.items()):
+                if not isinstance(key, str) or not key.strip():
+                    raise ValueError("tool flag keys must be non-empty strings")
+                if not isinstance(val, bool):
+                    raise ValueError(
+                        f"{label}[{key!r}] must be a boolean (got {type(val).__name__}: {val!r})"
+                    )
         for key, was_enabled in sorted(checkpoint_tool_flags.items()):
-            if not isinstance(key, str) or not key.strip():
-                raise ValueError("tool flag keys must be non-empty strings")
-            if bool(was_enabled) and not bool(resume_tool_flags.get(key, False)):
+            if was_enabled and not resume_tool_flags.get(key, False):
                 stripped_keys.append(key)
         tool_schema_preserved = len(stripped_keys) == 0
 
