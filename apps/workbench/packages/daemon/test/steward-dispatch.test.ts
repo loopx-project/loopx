@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -6,6 +6,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Store } from '../src/store.js';
+import { GoalProgressReader } from '../src/adapters/loopx/goal-progress.js';
 import { ThreadManager } from '../src/threads.js';
 import { AttachmentStore } from '../src/attachments.js';
 import { Workdirs } from '../src/workdirs.js';
@@ -301,6 +302,203 @@ async function createDispatchHarness(opts: {
 
   return { dir, gitRepo, plainDir, outsideDir, adapter, store, manager, ledger, cred, port, cleanup };
 }
+
+function restartHarness(t: TestContext) {
+  const cwd = mkdtempSync(join(tmpdir(), 'steward-restart-'));
+  const dataDir = join(cwd, 'data');
+  const adapter = new ControllableAdapter();
+  const adapters = new Map<string, AgentAdapter>([['codex', adapter]]);
+  function open() {
+    const store = new Store(dataDir);
+    const manager = new ThreadManager(store, adapters, new Workdirs([cwd]), new AttachmentStore(dataDir));
+    manager.recoverInterrupted();
+    const ledger = new StewardLedgerService({ store, manager, adapters, dataDir, supervision: { startTimer: false } });
+    return { store, manager, ledger };
+  }
+  let current = open();
+  async function close() {
+    current.ledger.dispose();
+    await current.manager.shutdown();
+    current.store.close();
+  }
+  t.after(async () => {
+    await close();
+    rmSync(cwd, { recursive: true, force: true });
+  });
+  return { ...current, cwd, adapter, async restart() {
+    await close();
+    current = open();
+    return current;
+  } };
+}
+
+for (const outcome of ['success', 'error', 'cancelled']) {
+  test(`dispatch restart recovers a worker's ${outcome} after the ledger unsubscribes`, async (t) => {
+    const h = restartHarness(t);
+    const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd });
+    const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+      returnRoute: { goalId: 'export', parentThreadId: parent.id },
+      tasks: [{ title: 'Check export', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+    });
+    const { threadId, lastTurnId } = task;
+    assert.ok(threadId && lastTurnId);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    const parentEvents = h.store.listEvents(parent.id);
+    h.ledger.dispose();
+    const worker = h.adapter.popTurn()!;
+    if (outcome === 'success') worker.finish('All totals match.');
+    if (outcome === 'error') worker.fail('Could not read the CSV.');
+    // The remaining prompt is cancelled by manager.shutdown(), after dispatch unsubscribes.
+    if (outcome !== 'cancelled') {
+      await waitFor(() => h.store.getThread(threadId)?.status !== 'running');
+      // A later, unrelated turn can reverse the thread status before the daemon stops.
+      await h.manager.startTurn(threadId, { text: 'Unrelated request' });
+      await waitFor(() => h.adapter.pendingCount() === 1);
+      const later = h.adapter.popTurn()!;
+      if (outcome === 'success') later.fail('Unrelated error');
+      else later.finish('Unrelated answer');
+      await waitFor(() => h.store.getThread(threadId)?.status !== 'running');
+    }
+    assert.equal(h.ledger.dispatch.getTask(task.id)?.status, 'running');
+    let first;
+    for (let i = 0; i < 2; i++) {
+      const { ledger, store } = await h.restart();
+      const receipt = ledger.dispatch.getTask(task.id)!;
+      assert.equal(receipt.lastTurnId, lastTurnId);
+      assert.equal(receipt.settledAt, store.turnEndEvent(threadId, lastTurnId)!.ts);
+      assert.equal(receipt.status, outcome === 'success' ? 'idle' : outcome === 'error' ? 'failed' : 'cancelled');
+      assert.equal(receipt.errorMessage, outcome === 'error' ? 'Could not read the CSV.' : null);
+      assert.equal(receipt.resultSummary, outcome === 'success' ? 'All totals match.' : receipt.errorMessage ?? undefined);
+      const progress = new GoalProgressReader(store).read('export', true).executionTasks!;
+      assert.equal(progress.awaitingReview, outcome === 'success' ? 1 : 0);
+      assert.equal(progress.items[0]?.id, task.id);
+      assert.deepEqual(ledger.supervision.listTaskReviews(task.id), []);
+      assert.deepEqual(store.listEvents(parent.id), parentEvents);
+      assert.equal(h.adapter.prompts.length, outcome === 'cancelled' ? 1 : 2);
+      if (first) assert.deepEqual(receipt, first);
+      first = receipt;
+    }
+  });
+}
+
+test('recovering a finished writer releases its workspace to the next writer exactly once', async (t) => {
+  const h = restartHarness(t);
+  const plan = (title: string) => h.ledger.dispatch.taskPlan({
+    tasks: [{ title, objective: title, doneWhen: ['Updated'], cwd: h.cwd }],
+  });
+  const { tasks: [first] } = await plan('First writer');
+  const { tasks: [second] } = await plan('Second writer');
+  assert.equal(second.status, 'queued_workspace');
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  h.ledger.dispose();
+  h.adapter.popTurn()!.finish('First update saved.');
+  await waitFor(() => h.store.getThread(first.threadId!)?.status === 'idle');
+  const { ledger } = await h.restart();
+  assert.equal(ledger.dispatch.getTask(first.id)?.resultSummary, 'First update saved.');
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  assert.equal(ledger.dispatch.getTask(second.id)?.status, 'running');
+  assert.equal(h.adapter.prompts.length, 2);
+  h.adapter.popTurn()!.finish('Second update saved.');
+  await waitFor(() => ledger.dispatch.getTask(second.id)?.status === 'idle');
+});
+
+test('live terminal settlement still uses the exact admitted turn', async (t) => {
+  const h = restartHarness(t);
+  const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+    tasks: [{ title: 'Live check', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+  });
+  assert.ok(task.threadId && task.lastTurnId);
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  h.adapter.popTurn()!.finish('Live totals match.');
+  await waitFor(() => h.ledger.dispatch.getTask(task.id)?.status === 'idle');
+  const receipt = h.ledger.dispatch.getTask(task.id)!;
+  assert.equal(receipt.resultSummary, 'Live totals match.');
+  assert.equal(receipt.settledAt, h.store.turnEndEvent(task.threadId, task.lastTurnId)!.ts);
+});
+
+test('restart reads an exact terminal even when the thread projection stayed running', async (t) => {
+  const h = restartHarness(t);
+  const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+    tasks: [{ title: 'Crash-window check', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+  });
+  const { threadId, lastTurnId } = task;
+  assert.ok(threadId && lastTurnId);
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  h.ledger.dispose();
+  h.adapter.popTurn()!.finish('Crash-window totals match.');
+  await waitFor(() => h.store.turnEndEvent(threadId, lastTurnId) !== null);
+  assert.equal(h.ledger.dispatch.getTask(task.id)?.status, 'running');
+  h.store.updateThread(threadId, { status: 'running' });
+  const restarted = await h.restart();
+  const receipt = restarted.ledger.dispatch.getTask(task.id)!;
+  assert.equal(receipt.status, 'idle');
+  assert.equal(receipt.resultSummary, 'Crash-window totals match.');
+});
+
+test('restart preserves the unstarted fallback and never borrows the latest turn', async (t) => {
+  const h = restartHarness(t);
+  const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+    tasks: [{ title: 'Unstarted check', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+  });
+  assert.ok(task.threadId);
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  h.ledger.dispose();
+  h.store.db.prepare(
+    `UPDATE steward_tasks SET status = 'running', last_turn_id = NULL, started_at = NULL WHERE id = ?`,
+  ).run(task.id);
+  h.store.updateThread(task.threadId, { status: 'idle' });
+  const restarted = await h.restart();
+  const receipt = restarted.ledger.dispatch.getTask(task.id)!;
+  assert.equal(receipt.status, 'failed');
+  assert.equal(receipt.errorMessage, 'Interrupted before queued turn started');
+  assert.equal(receipt.lastTurnId, null);
+  assert.equal(receipt.resultSummary ?? null, null);
+});
+
+for (const marker of ['imported', 'fromTerminal', 'control'] as const) {
+  test(`dispatch restart ignores ${marker} terminal evidence`, async (t) => {
+    const h = restartHarness(t);
+    const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd });
+    const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+      returnRoute: { goalId: 'export', parentThreadId: parent.id },
+      tasks: [{ title: 'Check export', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+    });
+    assert.ok(task.threadId && task.lastTurnId);
+    await waitFor(() => h.adapter.pendingCount() === 1);
+    h.ledger.dispose();
+    const syntheticTurn = `synthetic-${marker}`;
+    h.store.appendEvent(task.threadId, syntheticTurn, 'turn.started', { text: 'Imported result', [marker]: true });
+    h.store.appendEvent(task.threadId, syntheticTurn, 'message.delta', { text: 'Do not adopt this result.' });
+    h.store.appendEvent(task.threadId, syntheticTurn, 'turn.done', { stopReason: 'end_turn' });
+    h.store.db.prepare('UPDATE steward_tasks SET last_turn_id = ? WHERE id = ?').run(syntheticTurn, task.id);
+    h.store.updateThread(task.threadId, { status: 'idle' });
+    const restarted = await h.restart();
+    const receipt = restarted.ledger.dispatch.getTask(task.id)!;
+    assert.equal(receipt.status, 'idle');
+    assert.equal(receipt.resultSummary ?? null, null);
+    assert.equal(receipt.lastTurnId, syntheticTurn);
+  });
+}
+
+test('dispatch restart keeps a predecessor terminal event out of the current receipt', async (t) => {
+  const h = restartHarness(t);
+  const parent = await h.manager.createThread({ agent: 'codex', cwd: h.cwd });
+  const { tasks: [task] } = await h.ledger.dispatch.taskPlan({
+    returnRoute: { goalId: 'export', parentThreadId: parent.id },
+    tasks: [{ title: 'Check export', objective: 'Check the CSV', doneWhen: ['Totals match'], cwd: h.cwd, readonly: true }],
+  });
+  assert.ok(task.threadId && task.lastTurnId);
+  await waitFor(() => h.adapter.pendingCount() === 1);
+  h.ledger.dispose();
+  const predecessorTurn = 'predecessor-turn';
+  h.store.appendEvent(task.threadId, predecessorTurn, 'turn.done', { stopReason: 'end_turn' });
+  h.store.db.prepare('UPDATE steward_tasks SET last_turn_id = ? WHERE id = ?').run(predecessorTurn, task.id);
+  h.store.updateThread(task.threadId, { status: 'idle' });
+  const restarted = await h.restart();
+  const receipt = restarted.ledger.dispatch.getTask(task.id)!;
+  assert.equal(receipt.status, 'idle');
+  assert.equal(receipt.resultSummary ?? null, null);
+});
 
 test('task_plan auto-resolves repo & agent, creates isolated git worktree, injects done_when, and validates writable criteria', async () => {
   const h = await createDispatchHarness({ autoFinish: true });

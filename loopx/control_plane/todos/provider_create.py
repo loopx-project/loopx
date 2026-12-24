@@ -18,7 +18,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "LocalCoordinationAuthorityUnavailable",
     ),
     "raise_canonical_write_failure": ("..coordination.local_authority", "raise_canonical_write_failure"),
-    "read_canonical_todos_if_promoted": ("..coordination.local_authority", "read_canonical_todos_if_promoted"),
+    "read_canonical_todo": ("..coordination.local_authority", "read_canonical_todo"),
     "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS": (
         "..effect_runtime",
         "CANONICAL_AUTHORITY_WRITE_TIMEOUT_SECONDS",
@@ -242,9 +242,9 @@ def create_canonical_todo_if_promoted(
         # Never deliberately regress the compatibility alias after a revision.
         current_todo = canonical_todo
         if result.get("status") in {"recovered", "replayed"}:
-            current = _resolve("read_canonical_todos_if_promoted")(runtime_root=runtime_root, goal_id=goal_id)
-            current_todo = next((item for item in (current or {}).get("todos", [])
-                                 if item.get("todo_id") == canonical_todo_id), {})
+            current_todo = _resolve("read_canonical_todo")(
+                runtime_root=runtime_root, goal_id=goal_id, todo_id=canonical_todo_id,
+            ) or {}
         if current_todo.get("completion_validation_sha256") == expected_digest:
             _resolve("persist_completion_validation_declaration")(
                 runtime_root=runtime_root, goal_id=goal_id, todo_id=canonical_todo_id,

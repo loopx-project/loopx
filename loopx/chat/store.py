@@ -1457,9 +1457,10 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
         return next(self.previous_reply_turns(session_id, before_turn_id=before_turn_id), None)
 
     def previous_reply_turns(
-        self, session_id: str, *, before_turn_id: str | None = None,
+        self, session_id: str, *, before_turn_id: str | None = None, errors_only: bool = False,
     ) -> Iterator[dict[str, Any]]:
         """Read adjacent replies newest first. The bounded journal tail is only an index."""
+        terminal_role = "error" if errors_only else "agent"
         try:
             with (self._session_dir(session_id) / "messages.jsonl").open("rb") as stream:
                 offset = max(0, stream.seek(0, 2) - 512 * 1024)
@@ -1477,7 +1478,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                 end = next((i for i, row in enumerate(rows) if row.get("turn_id") == before_turn_id), 0)
                 if not end or rows[end].get("role") != "user":
                     return
-            while end and rows[end - 1].get("role") == "agent":
+            while end and rows[end - 1].get("role") == terminal_role:
                 turn_id = rows[end - 1].get("turn_id")
                 if not isinstance(turn_id, str) or not turn_id:
                     return
@@ -1486,7 +1487,7 @@ class ChatSessionStore(ChatEventStreamMixin, ChatIngressStore):
                     return
                 yield turn
                 end -= 1
-                while end and rows[end - 1].get("turn_id") == turn_id and rows[end - 1].get("role") == "agent":
+                while end and rows[end - 1].get("turn_id") == turn_id and rows[end - 1].get("role") == terminal_role:
                     end -= 1
                 if not end or rows[end - 1].get("turn_id") != turn_id or rows[end - 1].get("role") != "user":
                     return

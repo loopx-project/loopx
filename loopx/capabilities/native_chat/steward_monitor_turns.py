@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
+from itertools import count
 from pathlib import Path
 import time
 from typing import Literal, NoReturn, Protocol, overload
@@ -623,6 +624,17 @@ def is_advancement_attempt_suffix(suffix: str) -> bool:
     return ordinal.isascii() and ordinal.isdecimal() and not ordinal.startswith("0")
 
 
+def numbered_retry_operations(operation: str) -> Iterator[str]:
+    """Callers stop at the first missing attempt, never at a persisted ordinal."""
+    from ...turn_identity import MANAGED_OPERATION_ID_RE
+
+    for attempt in count(1):
+        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
+        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
+            return
+        yield token
+
+
 def latest_advancement_attempt(
     store: StewardSessionStoreProtocol,
     actor: Mapping[str, object],
@@ -630,21 +642,15 @@ def latest_advancement_attempt(
     cache: dict[str, Mapping[str, object] | None],
 ) -> tuple[str, Mapping[str, object]] | None:
     """Return the latest persisted attempt (including numbered .quota-retry.N) for one slot."""
-    from ...turn_identity import MANAGED_OPERATION_ID_RE
     from .steward_turn import native_steward_client_id
 
     latest_quota: tuple[str, Mapping[str, object]] | None = None
-    attempt = 1
-    while True:
-        token = f"{operation}{ADVANCEMENT_QUOTA_RETRY_PREFIX}{attempt}"
-        if not MANAGED_OPERATION_ID_RE.fullmatch(token):
-            break
+    for token in numbered_retry_operations(operation):
         expected_client = native_steward_client_id(actor, token)
         turn = _cached_turn_lookup(store, actor, token, cache, native_steward_client_id)
         if turn is None or turn.get("client_turn_id") != expected_client:
             break
         latest_quota = (token, turn)
-        attempt += 1
     if latest_quota is not None:
         return latest_quota
     for suffix in reversed(ADVANCEMENT_ATTEMPT_SUFFIXES):

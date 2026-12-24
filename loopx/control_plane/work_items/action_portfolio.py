@@ -58,6 +58,7 @@ def build_quota_planning_packet(
     source_status: Mapping[str, Any] | None = None,
     planning_horizon_goal: bool = DEFAULT_PLANNING_HORIZON_GOAL,
     advancement_choice: Mapping[str, Any] | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Project every requested planning lens through one TypeScript request."""
 
@@ -89,6 +90,7 @@ def build_quota_planning_packet(
                 "schema_version": QUOTA_PLANNING_PACKET_REQUEST_SCHEMA_VERSION,
                 "planning_inventory_request": inventory_request,
                 "projection_enabled": projection_enabled,
+                **({"automatic_todo_ids": list(automatic_todo_ids)} if automatic_todo_ids else {}),
                 **({"advancement_choice": advancement_choice} if advancement_choice else {}),
                 "include_detail": include_detail,
                 "acceptance_gaps": _frontier_acceptance_gaps(

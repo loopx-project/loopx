@@ -85,6 +85,46 @@ jobs:
             --find-links "$package_dir" --dest "$wheelhouse" "loopx==${RELEASE_TAG#v}" --requirement "$release_pins"
           python -m pip download --disable-pip-version-check --only-binary=:all: \
             --dest "$wheelhouse" "$wheelhouse"/*.whl
+      - name: Qualify installed Core and Standard journeys from the split candidate
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
+          journey_dir="$RUNNER_TEMP/split-core-journey-install"
+          version="${RELEASE_TAG#v}"
+          python -m pip install --disable-pip-version-check "pytest>=9.0.3,<10" "packaging>=25"
+          python -m venv "$journey_dir"
+          "$journey_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
+            --find-links "$wheelhouse" "loopx-core==$version"
+          "$journey_dir/bin/python" -m pip check
+          LOOPX_CORE_TEST_PYTHON="$journey_dir/bin/python" \
+            python -m pytest \
+              tests/test_core_distribution.py::test_installed_core_starts_one_checked_task_from_goal_text \
+              tests/test_core_distribution.py::test_installed_core_recovers_confirmed_result_after_process_loss \
+              tests/test_core_distribution.py::test_installed_core_executes_checks_and_replays_once \
+              tests/test_core_distribution.py::test_installed_core_reads_empty_status_without_node \
+              tests/test_core_distribution.py::test_installed_core_connect_reports_missing_node_before_writes \
+              tests/test_core_distribution.py::test_installed_core_identity_help_and_unavailable_workspace \
+              tests/test_core_distribution.py::test_installed_core_lists_benchmark_as_unavailable \
+              tests/test_core_distribution.py::test_installed_core_deep_doctor_verifies_distribution_ownership \
+              tests/test_core_distribution.py::test_installed_core_deep_doctor_rejects_missing_runtime_file \
+              tests/control_plane/test_installed_core_context.py -q
+          LOOPX_STANDARD_TEST_WHEELHOUSE="$wheelhouse" \
+            python -m pytest tests/test_core_standard_distribution.py -q
+      - name: Qualify installed Workspace distribution from the split candidate
+        shell: bash
+        env:
+          LOOPX_USAGE_PING: "0"
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          wheelhouse="$RUNNER_TEMP/split-release-wheelhouse"
+          version="${RELEASE_TAG#v}"
+          LOOPX_CORE_TEST_WHEEL="$wheelhouse/loopx_core-$version-py3-none-any.whl" \
+          LOOPX_WORKSPACE_TEST_WHEEL="$wheelhouse/loopx_workspace-$version-py3-none-any.whl" \
+          UV_FIND_LINKS="$wheelhouse" \
+            python -m pytest tests/test_core_workspace_distribution.py -q
       - name: Qualify an isolated installation from the verified metapackage
         shell: bash
         env:
@@ -98,52 +138,33 @@ jobs:
           python -m venv "$install_dir"
           "$install_dir/bin/python" -m pip install --disable-pip-version-check --no-index --only-binary=:all: \
             --find-links "$RUNNER_TEMP/split-release-wheelhouse" --report "$install_report" "loopx==$version"
-          "$install_dir/bin/python" - "$install_report" "$release_dir/SHA256SUMS" "$version" <<'PY'
-          import json
-          import re
-          import sys
-          from pathlib import Path
-
-          report_path, manifest_path = map(Path, sys.argv[1:3])
-          version = sys.argv[3]
-          report = json.loads(report_path.read_text(encoding="utf-8"))
-          if report.get("version") != "1":
-              raise SystemExit("Unsupported pip installation report version")
-          installed = report["install"]
-          requested = [
-              (entry["metadata"]["name"].lower(), entry["metadata"]["version"])
-              for entry in installed if entry["requested"]
-          ]
-          if requested != [("loopx", version)]:
-              raise SystemExit("Expected the verified loopx metapackage as the only requested distribution")
-
-          verified_wheels = {}
-          for line in manifest_path.read_text(encoding="ascii").splitlines():
-              digest, filename = line.split("  ", 1)
-              if filename.endswith(".whl"):
-                  name = filename.split("-", 1)[0].replace("_", "-")
-                  verified_wheels.setdefault(name, set()).add(digest)
-          if not verified_wheels:
-              raise SystemExit("The split candidate manifest does not list any wheels")
-          verified_installs = set()
-          for entry in installed:
-              metadata = entry["metadata"]
-              name = re.sub(r"[-_.]+", "-", metadata["name"]).lower()
-              if name not in verified_wheels:
-                  continue
-              digest = entry["download_info"].get("archive_info", {}).get("hashes", {}).get("sha256")
-              if metadata["version"] != version or digest not in verified_wheels[name] or name in verified_installs:
-                  raise SystemExit(f"The offline install did not use a verified wheel for {name}")
-              verified_installs.add(name)
-          missing = sorted(verified_wheels.keys() - verified_installs)
-          if missing:
-              raise SystemExit("The offline install omitted these verified distributions: " + ", ".join(missing))
-          PY
+          python scripts/release_artifacts.py verify-split-install --dist-dir "$release_dir/packages" \
+            --checksum-file "$release_dir/SHA256SUMS" --report "$install_report"
           "$install_dir/bin/python" -m pip check
           cd "$RUNNER_TEMP"
           "$install_dir/bin/loopx" --format json doctor --installation-only --deep
           "$install_dir/bin/loopx" --format json preset list > "$RUNNER_TEMP/split-presets.json"
           "$install_dir/bin/python" -c 'import json, sys; reply = json.load(open(sys.argv[1])); assert reply["ok"] is True and reply["schema_version"] == "loopx_beginner_preset_picker_v0" and reply["presets"]' "$RUNNER_TEMP/split-presets.json"
+          if "$install_dir/bin/loopx" --format json canary release-qualification \
+            --manifest-json "$RUNNER_TEMP/missing-release-qualification.json" \
+            > "$RUNNER_TEMP/release-qualification.json"; then
+            echo "Expected release qualification to reject a missing manifest" >&2
+            exit 1
+          else
+            status=$?
+          fi
+          "$install_dir/bin/python" - "$RUNNER_TEMP/release-qualification.json" "$status" <<'PY'
+          import json
+          import sys
+
+          payload = json.load(open(sys.argv[1], encoding="utf-8"))
+          if int(sys.argv[2]) != 1 or payload.get("error") != "manifest_unreadable":
+              raise SystemExit(f"Unexpected release qualification refusal: {payload}")
+          if payload.get("read_boundary", {}).get("release_mutation_invoked"):
+              raise SystemExit("Release qualification refusal mutated the release")
+          PY
+          "$install_dir/bin/loopx" --help > /dev/null
+          "$install_dir/bin/loopx" --version > /dev/null
       - name: Save the verified split candidate for review
         uses: actions/upload-artifact@v7
         with:

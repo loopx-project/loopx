@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "loopx-supermemory"
+version = "0.1.0"
+description = "Optional recall-only Supermemory adapter for the LoopX turn memory protocol (Issue #10850)"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = []
+
+[project.scripts]
+loopx-supermemory = "loopx_supermemory.provider:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.data-files]
+"share/loopx/extensions/loopx-supermemory" = ["extension.toml"]

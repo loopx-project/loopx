@@ -1,4 +1,4 @@
-"""Tier-0 (<15s deterministic Base vs Head differential) microbenchmark runner."""
+"""Tier-0 offline Base vs Head differential microbenchmark runner."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import inspect
 from pathlib import Path
 import runpy
 import subprocess
+import sys
 import tempfile
 import time
 from typing import Any
@@ -26,6 +27,8 @@ from .m4_session_retrieval import (
     normalize_m4_scenario_id,
     run_m4_tier0_gate,
 )
+from .m5_goal_frontier_vision import M5_IDS, run_m5_case
+from .m6_discovery import M6_IDS, run_m6_case
 from .metrics import (
     MICROBENCH_DIFF_SCHEMA_VERSION,
     BehaviorConstraintResult,
@@ -48,7 +51,7 @@ from .scenarios import (
     run_m3_deterministic_arm,
 )
 
-ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS)
+ALL_MICROBENCH_SCENARIO_IDS = (*MICROBENCH_SCENARIO_IDS, *M4_SCENARIO_IDS, *M5_IDS, *M6_IDS)
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DIFFERENTIAL_SMOKE_PATH = (
     REPO_ROOT / "examples" / "control_plane" / "cli-output-base-head-differential-smoke.py"
@@ -154,6 +157,18 @@ def _synthetic_probe_row(
     }
 
 
+def _pair_report(base: Mapping[str, Any], head: Mapping[str, Any]) -> dict[str, Any]:
+    """Compare the same observations we serialize, never the underlying private packets."""
+    def public_arm(arm: Mapping[str, Any]) -> dict[str, Any]:
+        return {k: arm[k].to_dict() for k in ("behavior_constraint", "efficiency")}
+
+    comparison = compare_base_vs_head_efficiency(
+        base["efficiency"], head["efficiency"],
+        base_behavior=base["behavior_constraint"], head_behavior=head["behavior_constraint"],
+    )
+    return {"base": public_arm(base), "head": public_arm(head), "comparison": comparison}
+
+
 def run_tier0_differential(
     *,
     scenarios: Sequence[str] | None = None,
@@ -212,20 +227,15 @@ def run_tier0_differential(
             m2_fix = prepare_m2_fixture(m2_root)
             m2_base = run_m2_deterministic_arm(m2_fix, arm="base")
             m2_head = run_m2_deterministic_arm(m2_fix, arm="head")
-            m2_cmp = compare_base_vs_head_efficiency(
-                m2_base["efficiency"],
-                m2_head["efficiency"],
-                base_behavior=m2_base["behavior_constraint"],
-                head_behavior=m2_head["behavior_constraint"],
-            )
+            pair = _pair_report(m2_base, m2_head)
             m2_arms_ok = bool(
                 m2_base["behavior_constraint"].passed and m2_head["behavior_constraint"].passed
             )
-            m2_deltas = m2_cmp["deltas"]
+            m2_deltas = pair["comparison"]["deltas"]
             tok_delta = m2_deltas.get("prompt_tokens") if isinstance(m2_deltas, Mapping) else None
             head_ok = bool(
                 m2_arms_ok
-                and m2_cmp["behavior_preserved"]
+                and pair["comparison"]["behavior_preserved"]
                 and isinstance(tok_delta, int)
                 and tok_delta < 0
             )
@@ -266,15 +276,7 @@ def run_tier0_differential(
                         )
                     ),
                 ),
-                "base": {
-                    "behavior_constraint": m2_base["behavior_constraint"].to_dict(),
-                    "efficiency": m2_base["efficiency"].to_dict(),
-                },
-                "head": {
-                    "behavior_constraint": m2_head["behavior_constraint"].to_dict(),
-                    "efficiency": m2_head["efficiency"].to_dict(),
-                },
-                "comparison": m2_cmp,
+                **pair,
             }
 
         def _run_m3_pair() -> dict[str, Any]:
@@ -295,19 +297,14 @@ def run_tier0_differential(
                 )
             else:
                 m3_base = m3_head
-            m3_cmp = compare_base_vs_head_efficiency(
-                m3_base["efficiency"],
-                m3_head["efficiency"],
-                base_behavior=m3_base["behavior_constraint"],
-                head_behavior=m3_head["behavior_constraint"],
-            )
+            pair = _pair_report(m3_base, m3_head)
             m3_cross = base_source_root is not None
             m3_arms_ok = bool(
                 m3_base["behavior_constraint"].passed and m3_head["behavior_constraint"].passed
             )
             return {
                 "scenario_id": "m3_claim_block_settle_invariants",
-                "passed": bool(m3_arms_ok and m3_cmp["behavior_preserved"]),
+                "passed": bool(m3_arms_ok and pair["comparison"]["behavior_preserved"]),
                 "source_attribution": build_scenario_source_attribution(
                     base_source="external_base_checkout" if m3_cross else "candidate_head",
                     head_source="candidate_head",
@@ -316,15 +313,7 @@ def run_tier0_differential(
                     ),
                     production_hot_path_covered=m3_arms_ok,
                 ),
-                "base": {
-                    "behavior_constraint": m3_base["behavior_constraint"].to_dict(),
-                    "efficiency": m3_base["efficiency"].to_dict(),
-                },
-                "head": {
-                    "behavior_constraint": m3_head["behavior_constraint"].to_dict(),
-                    "efficiency": m3_head["efficiency"].to_dict(),
-                },
-                "comparison": m3_cmp,
+                **pair,
             }
 
         with ThreadPoolExecutor(max_workers=5) as pool:
@@ -366,27 +355,22 @@ def run_tier0_differential(
             )
 
         if m1_base is not None and m1_head is not None:
-            m1_cmp = compare_base_vs_head_efficiency(
-                m1_base["efficiency"],
-                m1_head["efficiency"],
-                base_behavior=m1_base["behavior_constraint"],
-                head_behavior=m1_head["behavior_constraint"],
-            )
+            pair = _pair_report(m1_base, m1_head)
             m1_base_ok = bool(m1_base["behavior_constraint"].passed)
             m1_head_ok = bool(m1_head["behavior_constraint"].passed)
             m1_arms_ok = m1_base_ok and m1_head_ok
-            m1_deltas = m1_cmp["deltas"]
+            m1_deltas = pair["comparison"]["deltas"]
             wire_delta = m1_deltas.get("wire_bytes") if isinstance(m1_deltas, Mapping) else None
             if context_delivery == "auto":
                 # Head slim delivery (`on`) must shrink delivered wire/tokens vs `off` while keeping invariants.
                 head_ok = bool(
                     m1_arms_ok
-                    and m1_cmp["behavior_preserved"]
+                    and pair["comparison"]["behavior_preserved"]
                     and isinstance(wire_delta, int)
                     and wire_delta < 0
                 )
             else:
-                head_ok = bool(m1_arms_ok and m1_cmp["behavior_preserved"])
+                head_ok = bool(m1_arms_ok and pair["comparison"]["behavior_preserved"])
             m1_cross = base_source_root is not None
             m1_comparison_kind = (
                 ("cross_commit_differential" if m1_cross else "same_commit_arm_contrast")
@@ -409,15 +393,7 @@ def run_tier0_differential(
                             else "Excluded from production hot-path claims because one or both M1 arms failed behavior invariants."
                         ),
                     ),
-                    "base": {
-                        "behavior_constraint": m1_base["behavior_constraint"].to_dict(),
-                        "efficiency": m1_base["efficiency"].to_dict(),
-                    },
-                    "head": {
-                        "behavior_constraint": m1_head["behavior_constraint"].to_dict(),
-                        "efficiency": m1_head["efficiency"].to_dict(),
-                    },
-                    "comparison": m1_cmp,
+                    **pair,
                 }
             )
             probe_base_rows.append(
@@ -444,6 +420,13 @@ def run_tier0_differential(
             m4_rows = m4_gate_report.get("scenarios")
             if isinstance(m4_rows, list):
                 results.extend(m4_rows)
+
+        for sid in M6_IDS:
+            if sid in selected:
+                results.append(run_m6_case(temp_root / sid, sid))
+        for sid in M5_IDS:
+            if sid in selected:
+                results.append(run_m5_case(temp_root / sid, sid))
 
     cli_diff_summary: dict[str, Any] | None = None
     if probe_base_rows and probe_head_rows:
@@ -479,9 +462,11 @@ def run_tier0_differential(
     if include_cli_output_differential:
         completed = subprocess.run(
             [
-                "python3",
+                sys.executable,
                 str(DIFFERENTIAL_SMOKE_PATH),
                 *(["--base-ref", base_ref] if base_ref else []),
+                "--main-ref",
+                main_ref,
             ],
             cwd=REPO_ROOT,
             check=False,

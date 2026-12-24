@@ -106,32 +106,53 @@ def reconcile_draining_peer_inbox(
     session: Mapping[str, object],
     observations: dict[str, Any],
 ) -> None:
-    """Queue fresh @mentions for a non-steerable Session whose active Turn is draining on a retired peer.
+    """A successor can only enqueue. Never forward a mention as Web input."""
+    if session.get("continue_goal") is not True or session.get("status") == "closed":
+        return
+    sid, active = session.get("session_id"), session.get("active_turn_id")
+    if isinstance(sid, str) and sid and isinstance(active, str) and active:
+        _draining_inbox(controller, sid, active, observations, queue_only=True)
 
-    During a rolling worker handoff, the retiring generation stops its background
-    monitor pump while holding ``session_owner`` until its active Turn finishes.
-    Allowing the successor generation to persist queue-only mentions (without
-    claiming execution, recovering turns, or attempting cross-process steering)
-    eliminates the rollout mention blind spot and lets the draining Turn observe
-    queued operator messages on disk at tool boundaries.
-    """
-    if (
-        not session.get("managed_agent_id")
-        or session.get("status") == "closed"
-        or session.get("continue_goal") is not True
-    ):
-        return
-    session_id = str(session.get("session_id") or "")
-    active = session.get("active_turn_id")
-    if not session_id or not isinstance(active, str) or not active:
-        return
+
+def poll_retiring_inbox(
+    controller: Any, turns: tuple[tuple[str, str], ...], observations: dict[str, Any],
+) -> None:
+    """Keep the adapter and its authorized Inbox on the same side of the handoff."""
+    from ...chat.runtime import ChatTurnAcceptanceUnavailableError
+    from .turn_release import session_owner
+
+    for sid, tid in turns:
+        try:
+            with session_owner(controller, sid):
+                with controller.lock:
+                    done = controller.turn_done_events.get((sid, tid))
+                    if done is None or done.is_set():
+                        continue
+                _draining_inbox(controller, sid, tid, observations, queue_only=False)
+        except ChatTurnAcceptanceUnavailableError:
+            # Another generation owns this session now.
+            continue
+
+
+def _draining_inbox(
+    controller: Any, session_id: str, active: str, observations: dict[str, Any], *, queue_only: bool,
+) -> None:
+    from ...chat.ingress_common import session_live_steering_supported
     from ...extensions.managed_delivery import managed_inbox_delivery
     from .steward_managed_mode import ManagedSessionTurn
 
     try:
         enrolled = controller.store.load_session(session_id) or {}
-        if enrolled.get("continue_goal") is not True:
+        if (not enrolled.get("managed_agent_id") or enrolled.get("status") == "closed"
+                or enrolled.get("continue_goal") is not True or enrolled.get("active_turn_id") != active):
             return
+        # The peer already queues for session types without live steering.
+        if not queue_only:
+            thread = enrolled.get("upstream_thread_id")
+            adapter = controller.adapters.get(session_id)
+            if (not thread or getattr(adapter, "upstream_thread_id", None) != thread
+                    or not session_live_steering_supported(enrolled)):
+                return
         turn = controller.store.load_turn(session_id, active)
         if (
             turn is None
@@ -144,10 +165,10 @@ def reconcile_draining_peer_inbox(
             enrolled,
             turn,
             observations,
-            queue_only=True,
+            queue_only=queue_only,
         )
-    except (OSError, RuntimeError, ValueError) as exc:
-        logging.getLogger(__name__).debug("Draining peer Inbox queue deferred (%s)", type(exc).__name__)
+    except (KeyError, OSError, RuntimeError, ValueError) as exc:
+        logging.getLogger(__name__).debug("Draining Inbox deferred (%s)", type(exc).__name__)
 
 
 def idle_for_poll(

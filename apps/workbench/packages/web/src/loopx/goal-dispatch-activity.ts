@@ -7,7 +7,8 @@ import type { LoopxGoalDetail } from './goal-detail';
 import type { GoalTaskSession, Task } from './tasks';
 import type { ManagerDelegation } from './manager';
 import { redactRawPathsInText } from './scope-paths';
-import type { LoopxGoal } from './status';
+import { hasLinkedReceiver } from './launch';
+import type { HostTurnThread, LoopxGoal } from './status';
 
 export type DispatchedAgentSource = 'core_turn' | 'core_delegation' | 'core_subagent' | 'core_worker_observation' | 'core_task' | 'host_subagent';
 export type DispatchedAgentState = 'running' | 'dispatched' | 'delivered' | 'read' | 'adopted' | 'returning' | 'returned'
@@ -114,6 +115,47 @@ function activity(state: DispatchedAgentState) {
 function threadMatches(thread: Thread, goalId: string) {
   const bound = thread.loopx?.goalId ?? thread.loopxInfo?.goalId;
   return !thread.external && !thread.archivedAt && !thread.loopxInfo?.missing && (!bound || bound === goalId);
+}
+
+/** Core bindings name a host. Legacy Workbench launch/join sources do not. */
+function observedHost(thread: Thread) {
+  const binding = thread.loopx;
+  const basis = binding?.basis ?? thread.loopxInfo?.basis;
+  return binding?.nativeHistory || basis === 'core' ? binding?.source ?? thread.loopxInfo?.source : null;
+}
+
+function hostTurnMember(thread: Thread) {
+  const binding = thread.loopx;
+  const scanned = thread.loopxInfo?.basis === 'core' ? thread.loopxInfo.agentId : undefined;
+  return binding?.nativeHistory ? binding.attachedAgentId : binding?.managedAgentId ?? binding?.goalAgentId ?? scanned ?? thread.agent;
+}
+
+function matchesHostTurn(thread: Thread, agent: string, host: string | null) {
+  const binding = thread.loopx;
+  const source = observedHost(thread);
+  if (binding?.nativeHistory) return !binding.handoff && binding.attachedAgentId === agent && source === host;
+  const basis = binding?.basis ?? thread.loopxInfo?.basis;
+  const origin = binding?.source ?? thread.loopxInfo?.source;
+  if (basis === 'workbench' && origin === 'join' && thread.agentSessionId === null && !hasLinkedReceiver(binding)) return false;
+  return (!source || source === host) && hostTurnMember(thread) === agent;
+}
+
+function hostTurnThreadId(goalId: string, row: HostTurnThread, observations: readonly HostTurnThread[],
+  localThreads: readonly Thread[], tasks: readonly StewardTaskRecord[]): string | null {
+  const peers = observations.filter(peer => peer.agent === row.agent);
+  // The observation omits its session ID. An idle sibling on this host could own the local binding.
+  if (peers.filter(peer => peer.host === row.host || peer.state === 'turn_open').length !== 1) return null;
+  const members = localThreads.filter(th => threadMatches(th, goalId) && hostTurnMember(th) === row.agent);
+  const matches = members.filter(th => matchesHostTurn(th, row.agent, row.host));
+  if (matches.length === 1) {
+    const candidate = matches[0];
+    return observedHost(candidate) === row.host || (peers.length === 1 && members.length === 1) ? candidate.id : null;
+  }
+  // A task can fill a missing thread, not override contrary local or host evidence.
+  if (members.length || peers.length !== 1) return null;
+  const running = tasks.filter(task => task.status === 'running' && task.threadId && task.agent === row.agent);
+  const id = running.length === 1 ? running[0].threadId : null;
+  return id && !localThreads.some(th => th.id === id) ? id : null;
 }
 
 export function isDispatchEvent(ev: StoredEvent) {
@@ -359,24 +401,15 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
     entries.push({ ...entry('core_delegation', row.requestId, row.agentId, delegationState(row)),
       requestId: row.requestId, summary: safe(row.purpose), target: { kind: 'steward', goalId } });
   }
-  for (const [index, row] of (turns?.threads ?? []).entries()) {
+  const observedTurns = turns?.threads ?? [];
+  for (const [index, row] of observedTurns.entries()) {
     if (row.state !== 'turn_open') continue;
     const hostSurface = safe(row.host, 60);
     const updatedAt = row.lastEventAt ?? row.turnStartedAt ?? turns?.observedAt ?? null;
     // Host activity has no request identity. Only the original receipt can
     // advance a delegation, even if the recipient has just one open Turn.
-    const unique = turns?.threads.filter(th => th.agent === row.agent && th.state === 'turn_open').length === 1;
-    const matches = localThreads.filter(th => {
-      if (!threadMatches(th, goalId)) return false;
-      const binding = th.loopx;
-      if (binding?.nativeHistory) {
-        return !binding.handoff && binding.attachedAgentId === row.agent && binding.source === row.host;
-      }
-      return (binding?.managedAgentId ?? binding?.goalAgentId ?? th.agent) === row.agent;
-    });
-    const activeTasks = workbenchTasks.filter(t => t.status === 'running' && t.threadId && t.agent === row.agent);
-    const threadId = unique && (matches.length === 1 ? matches[0].id
-      : !matches.length && activeTasks.length === 1 ? activeTasks[0].threadId : null);
+    // An omitted observation may belong to the candidate session on the same host.
+    const threadId = (turns?.bindingsComplete ?? turns?.complete) ? hostTurnThreadId(goalId, row, observedTurns, localThreads, workbenchTasks) : null;
     entries.push({ ...entry('core_turn', [row.agent, row.host, index].join(':'), row.agent, 'running'), hostSurface, updatedAt,
       target: threadId ? { kind: 'thread', threadId } : overview });
   }
@@ -440,9 +473,12 @@ export function deriveGoalDispatchedAgents({ goalId, goal, detail, agents, deleg
 export function filterSidebarDispatchedEntries(summary: GoalDispatchedActivitySummary, localThreads: readonly Thread[]) {
   return summary.activeEntries.filter(entry => {
     if (entry.source === 'core_delegation' || entry.source === 'host_subagent') return true;
+    const target = entry.target;
     return !representedHostTurn(entry, localThreads) && !localThreads.some(th =>
-      threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting)
-      && (th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId));
+      threadMatches(th, entry.goalId) && (th.status === 'running' || th.waiting) &&
+      (entry.source === 'core_turn'
+        ? target.kind === 'thread' && target.threadId === th.id && matchesHostTurn(th, entry.agentId, entry.hostSurface)
+        : th.agent === entry.agentId || th.loopx?.goalAgentId === entry.agentId));
   });
 }
 
