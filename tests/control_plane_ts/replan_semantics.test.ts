@@ -1590,6 +1590,25 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
       stride_decision: reassess}}).accepted, true);
   }
   assert.equal(run().accepted, true);
+  const current = {...point.replan_context, context_id: "replan-context-" + "2".repeat(24)};
+  const changed = {obligation: {...point, replan_context: current},
+    observation_delta: {delta_kinds: ["new_surface"]}};
+  for (const review of [false, true]) {
+    const agent_vision = {...continuing, periodic_review: {...periodic_review, review},
+      ...(review ? {stride_decision: strideDecision()} : {})};
+    const refused = run({...changed, agent_vision});
+    assert.equal(refused.accepted, false);
+    assert.deepEqual(refused.satisfying_outcomes, []);
+    assert.equal(refused.periodic_review, undefined);
+    assert.equal(refused.reason_code, "stride_review_basis_mismatch");
+    const recovery = refused.context_recovery as JsonObject;
+    assert.equal(recovery.received_context_id, defaultContextId);
+    assert.deepEqual(recovery.replan_context, current);
+    assert.equal((recovery.stride_control as JsonObject).reference_context_id, current.context_id);
+  }
+  // A current stride cannot launder a choice made against a different basis.
+  assert.throws(() => run({agent_vision: {...continuing, stride_decision: strideDecision(),
+    periodic_review: {...periodic_review, review: true, reference_context_id: current.context_id}}}), /periodic_review/);
   assert.equal(run({agent_vision: {...continuing, periodic_review: undefined}}).accepted, false);
   assert.equal(run({agent_vision: {...continuing, periodic_review: {...periodic_review, review: true}}}).accepted, false);
   for (const change of [
@@ -1600,7 +1619,7 @@ test("a cadence choice belongs to one admitted work context, never to a stall or
     {obligation: {...point, triggers: [{kind: "workspace_guard_stall"}]}},
     {obligation: {...point, trigger_count: 2}},
     {obligation: {...point, omitted_trigger_kind_counts: {no_progress_streak: 1}}},
-    {obligation: {...point, replan_context: {context_id: "replan-context-" + "2".repeat(24)}}},
+    {obligation: {...point, replan_context: {}}},
     {obligation: {...point, obligation_id: "replan-2222222222222222"}},
   ]) assert.throws(() => run(change), /periodic_review/);
   for (const change of [
