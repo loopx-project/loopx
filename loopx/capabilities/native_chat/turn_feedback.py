@@ -129,7 +129,7 @@ def _wait_feedback(
     turn: Mapping[str, object], result: Mapping[str, object], controller: ChatRuntimeController,
 ) -> dict[str, object]:
     """Only display known diagnostics from this stopped attempt. Never echo host prose."""
-    from ...control_plane.turn_driver.transaction import LOOPX_TURN_RESULT_SCHEMA_VERSION
+    from ...control_plane.turn_driver.host_candidate import stopped_result_reason
     from .managed_progress import _original_journal
 
     receipt, effects = result.get("receipt"), result.get("effects")
@@ -151,12 +151,10 @@ def _wait_feedback(
             or any(lineage.get(k) != v for k, v in (
                 ("goal_id", identity.goal_id), ("agent_id", identity.agent_id), ("todo_id", identity.todo_id)))):
         return {}
-    host = journal.get("host_result")
-    if (not isinstance(host, Mapping) or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
-            or host.get("turn_key") != receipt["turn_key"] or host.get("result_kind") != "wait"):
+    reason = stopped_result_reason(journal, receipt)
+    if reason is None:
         return {}
-    reason = host.get("classification")
-    if not isinstance(reason, str) or reason not in _WAIT_REASONS:
+    if reason not in _WAIT_REASONS:
         return {"wait_reason": "wait", "text": "本轮已暂停。请查看任务中的待办条件。"}
     return {"wait_reason": reason, "text": _WAIT_REASONS[reason]}
 
