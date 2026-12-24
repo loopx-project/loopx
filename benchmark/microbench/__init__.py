@@ -1,11 +1,7 @@
-"""Dual-Model Behavior Constraint x Efficiency Microbenchmark Suite (M1/M2/M3).
+"""Offline context replay, bounded model usage and behavioral checks.
 
-Scope boundary: owns bounded Tier-0 (<15s deterministic differential) and
-Tier-1 (1-3m Base vs Head dual-model scenarios: Codex GPT + DeepSeek V4.1
-Flash ``deepseek-v4-1-flash-260910``) across M1 (#9498/#9504 envelope/recovery),
-M2 (#9503 epoch prefetch / semantic-unit fold gate), and M3 (basic
-claim/block/settle invariants). Long-horizon M4/M5 studies remain in
-``benchmark/edgebench/``.
+M1–M3 run by default. M4 retrieval and M5 Vision reentry are opt-in offline
+suites. Long-horizon experiments remain separate.
 """
 
 from __future__ import annotations

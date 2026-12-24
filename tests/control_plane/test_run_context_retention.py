@@ -462,3 +462,162 @@ def test_latest_runs_with_agent_context_handles_unattributed_prefix_before_lane(
     assert window[0] is unattributed[0]
     assert window[-1] is unattributed[AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK - 1]
     assert latest_runs_with_agent_context(unattributed, limit=2, agent_lane_id=AGENT_ID) == unattributed[:2]
+
+
+def test_large_history_uses_bounded_projection_snapshot_for_both_selectors(monkeypatch) -> None:
+    import json
+    import pytest
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.effect_runtime import EffectRuntimeRejected
+
+    padding = "汉" * 650
+    runs = [
+        _run(
+            f"2026-08-09T{idx // 3600:02d}:{(idx // 60) % 60:02d}:{idx % 60:02d}Z",
+            agent_id=AGENT_ID,
+            classification="progress",
+            todo_id=f"todo_{idx:04d}",
+            summary=padding,
+        )
+        for idx in reversed(range(4500))
+    ]
+    early_record = runs[-2]
+    early_record["agent_vision"] = {
+        "agent_id": AGENT_ID,
+        "state": "vision_replanned",
+        "vision_patch": {"acceptance_summary": "Preserve early vision across >8 MiB history."},
+    }
+    early_record["autonomous_replan_ack"] = {
+        "recorded": True,
+        "semantic_delta": {"accepted": True, "outcomes": ["fresh_vision_path_outcome"]},
+    }
+    assert len(json.dumps(runs, ensure_ascii=False).encode("utf-8")) > effect_runtime.MAX_REQUEST_BYTES
+
+    small_window = latest_runs_with_agent_context(runs[:2], limit=2, agent_lane_id=AGENT_ID)
+    assert len(small_window) == 2 and small_window[0] is runs[0] and small_window[1] is runs[1]
+
+    window = latest_runs_with_agent_context(runs, limit=3, agent_lane_id=AGENT_ID)
+    assert len(window) >= 3
+    assert window[:3] == runs[:3]
+    assert window[0] is runs[0]
+
+    semantic_history = goal_semantic_history_from_runs(runs)
+    context = _agent_context(semantic_history, AGENT_ID)
+    assert context["latest_agent_vision_run"] is early_record
+    assert context["latest_autonomous_replan_ack_run"] is early_record
+
+    # An oversized *consumed* input still uses the snapshot path in both selectors.
+    wide = [{**run, "classification": padding} for run in runs]
+    assert latest_runs_with_agent_context(wide, limit=3, agent_lane_id=AGENT_ID)[0] is wide[0]
+    assert _agent_context(goal_semantic_history_from_runs(wide), AGENT_ID)["latest_agent_vision_run"] is wide[-2]
+
+    monkeypatch.setattr(effect_runtime, "MAX_LOCAL_SNAPSHOT_BYTES", effect_runtime.MAX_REQUEST_BYTES + 1024)
+    # Unused display and evidence text must not be serialized just to select indexes.
+    assert latest_runs_with_agent_context(runs, limit=3, agent_lane_id=AGENT_ID)[0] is runs[0]
+    assert _agent_context(goal_semantic_history_from_runs(runs), AGENT_ID)["latest_agent_vision_run"] is early_record
+    for select in (goal_semantic_history_from_runs, lambda rows: latest_runs_with_agent_context(
+        rows, limit=3, agent_lane_id=AGENT_ID,
+    )):
+        with pytest.raises(EffectRuntimeRejected) as exc_info:
+            select(wide)
+        assert exc_info.value.diagnostic_code == "request_too_large"
+
+
+def test_selectors_leave_nested_material_on_original_rows(monkeypatch) -> None:
+    import json
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    calls = []
+    real = retention.effect_runtime_projection_result
+
+    def observe(method, params, **kwargs):
+        calls.append(params["operation"])
+        assert "local-only" not in json.dumps(params)
+        return real(method, params, **kwargs)
+
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe)
+    detail = {"note": "local-only"}
+    latest = _run("2026-08-09T00:10:00Z", agent_id=OTHER_AGENT_ID)
+    old = _run(
+        "2026-08-09T00:01:00Z", agent_id="",
+        agent_vision={"agent_id": AGENT_ID, "vision_patch": detail},
+        human_reward=detail, replan_ack_feedback=detail,
+        monitor_event={"monitor_target": {"agent_id": AGENT_ID, **detail}},
+    )
+    history = goal_semantic_history_from_runs([latest, old])
+    context = _agent_context(history, AGENT_ID)
+    assert history["latest_owner_correction_run"] is old
+    assert context["latest_replan_ack_feedback_run"] is old
+    assert context["latest_agent_vision_run"] is old
+    assert latest_runs_with_agent_context([latest, old], limit=1, agent_lane_id=AGENT_ID)[1] is old
+    assert calls == ["select_semantic_history", "select_latest_runs_window"]
+
+
+def test_semantic_slots_share_one_vision_projection_without_full_run_fanout(monkeypatch) -> None:
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    calls = []
+    real = retention.effect_runtime_projection_result
+
+    def observe(method, params, **kwargs):
+        calls.append(params["operation"])
+        assert "private-unrelated-field" not in str(params)
+        return real(method, params, **kwargs)
+
+    agents = []
+    expected = []
+    for i in range(20):
+        agent = f"worker-{i}"
+        run = _run(
+            "2026-08-09T00:10:00Z", agent_id=agent,
+            agent_vision={"agent_id": agent, "vision_patch": {"acceptance_summary": str(i)}, "extra": "unused"},
+            vision_checkpoint={"agent_id": agent, "satisfied": False, "delivery_boundary": "semantic_closeout"},
+            note="private-unrelated-field", run_id=str(i), todo_id="current",
+            recommended_action_resolution={"step_revision": "rev"} if i else {},
+            json_path="runs/step.json",
+            autonomous_replan_ack={"recorded": True, "semantic_delta": {"accepted": bool(i)}},
+            delivery_outcome="outcome_progress", progress_observation={"evidence_ids": [str(i)]},
+        )
+        slots = ("latest_lane_step_run", "latest_autonomous_replan_ack_run",
+                 "latest_agent_vision_run", "latest_outcome_vision_checkpoint_run",
+                 "latest_vision_checkpoint_run", "latest_material_milestone_run", "latest_evidence_delivery_run")
+        agents.append({"agent_id": agent, **dict.fromkeys(slots, run)})
+        full = compact_run(run)
+        expected.append({"agent_id": agent, **{
+            slot: {key: full[key] for key in retention.SEMANTIC_CONTEXT_RUN_PAYLOAD_FIELDS[slot] if key in full}
+            for slot in slots
+        }})
+
+    def unexpected(run):
+        raise AssertionError("A retained slot should not project an entire run")
+
+    monkeypatch.setattr(retention, "effect_runtime_projection_result", observe)
+    result = compact_goal_semantic_history({"agents": agents}, compact_run=unexpected)
+    assert result and result["agents"] == expected
+    assert calls == ["compact_semantic_visions"]
+    assert "json_path" not in result["agents"][0]["latest_lane_step_run"]
+    assert "autonomous_replan_ack" not in result["agents"][0]["latest_autonomous_replan_ack_run"]
+    assert result["agents"][1]["latest_lane_step_run"]["json_path"] == "runs/step.json"
+    first = result["agents"][0]
+    first["latest_agent_vision_run"]["agent_vision"].clear()
+    assert first["latest_outcome_vision_checkpoint_run"]["agent_vision"]["agent_id"] == "worker-0"
+
+
+def test_vision_batch_preserves_order_across_size_refusal_and_rejects_malformed_results(monkeypatch):
+    import pytest
+    from loopx.control_plane.runtime import run_context_retention as retention
+
+    original = retention._evaluate
+    packets = [{"agent_vision": {"agent_id": agent}} for agent in (AGENT_ID, OTHER_AGENT_ID)]
+
+    def limited(operation, payload):
+        if len(payload["runs"]) > 1:
+            raise retention.EffectRuntimeRejected("size", diagnostic_code="request_too_large")
+        return original(operation, payload)
+
+    monkeypatch.setattr(retention, "_evaluate", limited)
+    assert retention._project_visions(packets) == packets
+    for bad in ([], [None, {}], [{"vision_checkpoint": {}}, {}], [{"agent_vision": False}, {}]):
+        monkeypatch.setattr(retention, "_evaluate", lambda *args: {"runs": bad})
+        with pytest.raises(ValueError, match="Invalid retained vision"):
+            retention._project_visions(packets)

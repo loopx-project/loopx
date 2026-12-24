@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { test } from 'node:test';
+import { afterEach, test } from 'node:test';
 import { registerHooks } from 'node:module';
 import * as React from 'react';
 import { createElement } from 'react';
@@ -25,9 +25,11 @@ const {
   switchManagerAgent,
 } = await import('../src/loopx/manager.js');
 const { t } = await import('../src/i18n/index.js');
+const { clearExecutorModelCaches } = await import('../src/loopx/executor-model.js');
 const { openStewardPlus } = await import('./popover-test-utils');
 const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 const json = (value: unknown) => new Response(JSON.stringify(value));
+afterEach(() => clearExecutorModelCaches());
 
 for (const concurrent of [false, true]) for (const failed of [false, true]) {
   test(`an older history ${failed ? 'failure' : 'response'} cannot replace the next turn (concurrent=${concurrent})`, async () => {

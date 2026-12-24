@@ -15,7 +15,9 @@ import pytest
 
 from loopx.chat.manager_details import read_manager_goal_details
 from canonical_authority_fixture import (
-    initialize_canonical_authority, isolate_sqlite_runtime, promoted_create_fixture,
+    initialize_canonical_authority,
+    managed_module_sqlite_runtime,
+    promoted_create_fixture,
 )
 from loopx.control_plane.coordination.local_authority import read_canonical_todos_if_promoted
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
@@ -29,6 +31,12 @@ from loopx.control_plane.todos.todo_summary import normalize_todo_text, todo_pri
 from loopx.control_plane.todos.completion_validation_store import (
     persist_completion_validation_declaration,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "todo-projection-recovery-runtime"):
+        yield
 
 
 @pytest.fixture
@@ -119,7 +127,6 @@ def _run(registry: Path, revision: str, *options: str, via_subprocess: bool = Fa
 def test_long_committed_todo_rebuilds_from_the_fresh_head_without_a_second_create(
     tmp_path, monkeypatch, provider,
 ):
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     registry, runtime, state = promoted_create_fixture(tmp_path, provider=provider)
     title = "Independent evidence 审阅🙂 " * 50 + "retain the final obligation"
     text = "[P0] " + title
@@ -359,10 +366,7 @@ def test_unpromoted_missing_document_is_not_regenerated(canonical_display):
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_production_scale_rebuild_retains_order_and_requires_private_declaration(tmp_path, monkeypatch, provider):
     # Reuse the shared RFC envelope, not a second large fixture or live data.
-    from canonical_authority_fixture import isolate_sqlite_runtime
     from loopx.control_plane.todos.active_state_todo_parser import parse_todo_source
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     script = (
         "import {productionScaleCoordinationFixture, PRODUCTION_SCALE_VALIDATION_DECLARATION} "
         "from './tests/control_plane_ts/production_scale_coordination_fixture.ts';"

@@ -2,26 +2,20 @@
 
 from __future__ import annotations
 
-import contextlib
-import io
 import json
+import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
 
-from loopx.cli import main as cli_main
 from loopx.cli_commands import turn_run_once as turn_run_once_command
 from loopx.control_plane.goals.acceptance import (
     inspect_goal_acceptance,
     public_goal_acceptance,
     refine_goal_outcome,
-)
-from loopx.control_plane.turn_driver.codex_cli import (
-    normalize_codex_result,
-    prepare_codex_cli_input,
 )
 from loopx.control_plane.turn_driver.journal_store import turn_journal_path
 from loopx.control_plane.turn_driver.recovery import host_result_contract_retry_remediation
@@ -30,28 +24,16 @@ from loopx.control_plane.turn_driver.replan_successor_publication import (
 )
 from loopx.control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
 from test_loopx_turn_driver import _write_live_fixture
+from test_loopx_turn_replan_successor import (
+    _cli_json,
+    _execute_successor_and_replay,
+    _patch_codex_cli_host,
+    _staged_successor_responder,
+)
+from tests.control_plane.turn_interruption_oracle import spend_records
 
 
 _INITIAL_TURN_ID = "seed-outcome-fixture"
-
-
-def _cli_json(argv: list[str]) -> tuple[int, dict[str, Any]]:
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        rc = cli_main(argv)
-    return rc, json.loads(buf.getvalue())
-
-
-def _patch_codex_cli_host(
-    monkeypatch: pytest.MonkeyPatch,
-    responder: Callable[[Mapping[str, Any], str, dict[str, Any]], dict[str, Any]],
-) -> None:
-    def fake_codex(request: Mapping[str, Any], **_kwargs: Any) -> dict[str, Any]:
-        prompt, schema = prepare_codex_cli_input(request)
-        raw = responder(request, prompt, schema)
-        return normalize_codex_result(request, raw)
-
-    monkeypatch.setattr(turn_run_once_command, "run_codex_cli_host", fake_codex)
 
 
 def _setup_hard_lease_outcome_fixture(
@@ -339,40 +321,17 @@ def test_writeback_abort_and_before_publish_crash_under_hard_lease(
         return cast(dict[str, Any], real_refresh(**kwargs))
 
     monkeypatch.setattr(turn_run_once_command, "refresh_state_run", reject_on_commit)
-    _patch_codex_cli_host(
-        monkeypatch,
-        lambda req, _p, _s: {
-            "schema_version": "loopx_turn_result_v0",
-            "turn_key": req["turn_key"],
-            "result_kind": "replan_required",
-            "completed_phases": ["host_execute", "typed_result"],
-            "classification": "replan_successor",
-            "recommended_action": "Execute follow-up.",
-            "next_action": "Execute follow-up.",
-            "delivery_batch_scale": "implementation",
-            "delivery_outcome": "outcome_progress",
-            "path_delta_mode": "unchanged",
-            "vision_unchanged_reason": "Same path.",
-            "agent_vision_json": "",
-            "progress_observation_json": "",
-            "replan_successor_json": json.dumps({
-                "schema_version": "turn_replan_successor_v0",
-                "mode": "create_successor",
-                "text": "Follow-up under hard lease",
-                "priority": "P1",
-                "action_kind": "implement",
-                "target_key": "hard-lease-followup",
-            }),
-            "summary": "Stage successor.",
-            "work_evidence": ["artifact:plan"],
-            "validation_evidence": ["check:plan"],
-        },
-    )
+    turn_id = f"hard-lease-abort-{provider}"
+
+    def propose(req: Mapping[str, Any], prompt: str, schema: dict[str, Any]) -> dict[str, Any]:
+        return {**_staged_successor_responder(req, prompt, schema), "delivery_batch_scale": "implementation"}
+
+    _patch_codex_cli_host(monkeypatch, propose)
     rc_fail, out_fail = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
         "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
         "--agent-id", "codex-fixture", "--project", str(host_project),
-        "--turn-instance-id", f"hard-lease-abort-{provider}",
+        "--turn-instance-id", turn_id,
         "--no-global-sync", "--execute",
     ])
     assert rc_fail == 1, out_fail
@@ -394,27 +353,34 @@ def test_writeback_abort_and_before_publish_crash_under_hard_lease(
 
     # Resume commits, crash before publish still projects normal_run in read-only plan, then reconciles.
     monkeypatch.setattr(turn_run_once_command, "refresh_state_run", real_refresh)
-    real_publish = getattr(turn_run_once_command, "publish_settled_replan_successor")
-    monkeypatch.setattr(
-        turn_run_once_command,
-        "publish_settled_replan_successor",
-        lambda **_kw: (_ for _ in ()).throw(SystemExit(73)),
-    )
-    with pytest.raises(SystemExit) as exc_info:
-        _cli_json([
+    # Exit without unwinding the executor. Retrying writeback must reuse the saved host result.
+    retry = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import os, sys\n"
+            "from loopx.cli import main\n"
+            "from loopx.cli_commands import turn_run_once as turn\n"
+            "turn.run_codex_cli_host = lambda *a, **kw: os._exit(74)\n"
+            "turn.publish_settled_replan_successor = lambda **kw: os._exit(73)\n"
+            "sys.exit(main(sys.argv[1:]))",
             "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
             "turn", "run-once", "--host", "codex-cli", "--goal-id", "loopx-turn-fixture",
             "--agent-id", "codex-fixture", "--project", str(host_project),
             "--resume-turn-key", out_fail["resume_turn_key"], "--retry-failed-turn",
             "--no-global-sync", "--execute",
-        ])
-    assert exc_info.value.code == 73
-    monkeypatch.setattr(turn_run_once_command, "publish_settled_replan_successor", real_publish)
+        ],
+        capture_output=True, text=True, timeout=60,
+    )
+    assert retry.returncode == 73, (retry.stdout, retry.stderr)
 
     journal = json.loads(
         turn_journal_path(runtime, goal_id="loopx-turn-fixture", turn_key=out_fail["resume_turn_key"]).read_text(encoding="utf-8")
     )
     assert journal["status"] == "committed"
+    _, debit = spend_records(runtime, "loopx-turn-fixture")
+    identity = journal["plan"]["transaction"]["settlement_plan"]["identity"]
+    assert identity["turn_instance_id"] == turn_id
+    assert debit["effect_ref"] == identity["effect_id"] + "#quota_spend"
 
     rc_plan, plan_ro = _cli_json([
         "--registry", str(registry), "--runtime-root", str(runtime), "--format", "json",
@@ -442,6 +408,9 @@ def test_writeback_abort_and_before_publish_crash_under_hard_lease(
     reqs = final_acc["goal_acceptance_contract"]["outcome_requirements"]
     assert staged_id in reqs["outcomes"][0]["todo_ids"]
     assert reqs["acceptance_gaps"] == []
+    _execute_successor_and_replay(
+        monkeypatch, registry, runtime, host_project, staged_id, out_fail["resume_turn_key"], provider,
+    )
 
 
 def test_remediation_clarifies_vision_unchanged_reason_exclusivity() -> None:

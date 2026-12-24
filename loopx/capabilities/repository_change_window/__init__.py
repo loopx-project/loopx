@@ -14,19 +14,19 @@ if TYPE_CHECKING:
     from .interaction_hook import (
         repository_delivery_interaction_hook as repository_delivery_interaction_hook,
     )
-    from .policy import (
-        BlockedWindow as BlockedWindow,
-        ChangeWindowPolicy as ChangeWindowPolicy,
-        Weekday as Weekday,
-        build_policy as build_policy,
-        evaluate_policy as evaluate_policy,
-    )
     from .ledger import (
         list_pending_changes as list_pending_changes,
         reconcile_pending_changes as reconcile_pending_changes,
         record_pending_change as record_pending_change,
         resolve_pending_change as resolve_pending_change,
         verify_pending_change as verify_pending_change,
+    )
+    from .policy import (
+        BlockedWindow as BlockedWindow,
+        ChangeWindowPolicy as ChangeWindowPolicy,
+        Weekday as Weekday,
+        build_policy as build_policy,
+        evaluate_policy as evaluate_policy,
     )
 
 # The repository delivery projection can inspect the provider without its ledger.
@@ -37,7 +37,8 @@ _LEDGER_EXPORTS = (
     "resolve_pending_change",
     "verify_pending_change",
 )
-_EXPORTS: dict[str, str] = {
+_EXPORT_MODULES = {
+    **dict.fromkeys(_LEDGER_EXPORTS, ".ledger"),
     "BlockedWindow": ".policy",
     "ChangeWindowPolicy": ".policy",
     "Weekday": ".policy",
@@ -51,15 +52,14 @@ _EXPORTS: dict[str, str] = {
     "uninstall_git_hook_provider": ".git_hook",
     "verify_git_hook_provider": ".git_hook",
     "repository_delivery_interaction_hook": ".interaction_hook",
-    **{name: ".ledger" for name in _LEDGER_EXPORTS},
 }
 
 
 def __getattr__(name: str) -> Any:
-    module_name = _EXPORTS.get(name)
-    if module_name is None:
+    module = _EXPORT_MODULES.get(name)
+    if module is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(module_name, __name__), name)
+    value = getattr(import_module(module, __name__), name)
     globals()[name] = value
     return value
 

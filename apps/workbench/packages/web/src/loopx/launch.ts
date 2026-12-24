@@ -28,6 +28,7 @@ export interface HandoffCadence {
 }
 
 export interface AgentHandoffPreview {
+  resumeRead?: string;
   destinations?: HandoffDestination[];
   subscriptionSlots?: string[];
   cadence: HandoffCadence;
@@ -316,7 +317,7 @@ export async function previewHandoffNote(token: string, source: ManagedSource, t
   return { summary: data.work_summary, failures, outputs, save };
 }
 
-export const applyAgentHandoff = (token: string, threadId: string, input: { destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
+export const applyAgentHandoff = (token: string, threadId: string, input: { resumeRead?: string; destination?: TransferSelection; revision: string; model: string; effort: string; subscriptionSlot?: string; autoContinue: boolean }) =>
   call<{ handoff: AgentHandoff }>(token, handoffPath(threadId) + (input.destination ? '/managed-handoff' : ''), input);
 
 export const loopDefaultsChanged = 'loopx:loop-defaults-changed';
@@ -658,6 +659,16 @@ export function submitControllerText(
 ) {
   const query = new URLSearchParams({ goalId, agentId, turnKey });
   return call<{ operationId: string; workerSequence: number; queued: true }>(token, `${controllerTurnPath(threadId)}?${query}`, input);
+}
+
+export function confirmedFullAccessDefault(cap: GoalAgentCapability | undefined): boolean {
+  return Boolean(
+    cap?.available
+    && !getLoopxHostId()
+    && cap.loopDefault === 'full_access'
+    && cap.managedDefaultOnly === false
+    && cap.permissions.some(p => p.id === 'full_access' && p.available),
+  );
 }
 
 /** Which permission a new Goal conversation starts under for this agent: the agent's own default, else the first available. */

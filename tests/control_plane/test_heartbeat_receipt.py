@@ -2028,3 +2028,25 @@ def test_cli_rotated_stop_condition_utf16_boundary_matches_ts_owner(
             assert failed_cli["state"] == "blocked_health"
             assert log_path.read_bytes() == before
             assert len(load_rollout_events(log_path)) == 2
+
+
+def test_progress_locator_is_idempotent_and_cannot_narrow_a_full_dispatch(tmp_path: Path) -> None:
+    from loopx.control_plane.quota.effect_program import SettlementIdentity
+    from loopx.control_plane.quota.heartbeat_receipt import ensure_turn_heartbeat_settlement_receipt
+
+    identity = SettlementIdentity(GOAL_ID, AGENT_ID, TODO_ID, TURN_ID)
+
+    def bind(scoped: bool, key: str = "a"):
+        return ensure_turn_heartbeat_settlement_receipt(
+            tmp_path, identity, semantic_replan_guard_scoped=True, semantic_replan_obligation_id=None,
+            host_dispatch_turn_key="sha256:" + key * 64, progress_writeback_only=scoped,
+        )
+
+    first = bind(True)
+    assert first["details"]["progress_writeback_only"] is True
+    assert bind(True)["event_id"] == first["event_id"]
+    with pytest.raises(HeartbeatReceiptIdentityConflictError):
+        bind(False, "b")
+    full = bind(False)
+    assert not full["details"]["progress_writeback_only"]
+    assert bind(True)["event_id"] == full["event_id"]
