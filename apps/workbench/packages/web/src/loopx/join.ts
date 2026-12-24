@@ -8,6 +8,7 @@ import { randomUuid } from '../random-id';
 import type { JoinCoreBindingResult } from '../../../daemon/src/adapters/loopx/core';
 import type { Api, Thread } from '../api';
 import { t } from '../i18n';
+import type { GoalPermission } from './launch';
 import { goalConversation } from './goal-navigation';
 import { loopxApiPath } from './host-url';
 
@@ -19,6 +20,9 @@ export interface JoinGoalInput {
   text?: string;
   /** If supplied, must match the Goal's registered workspace. */
   cwd?: string;
+  model?: string;
+  effort?: string;
+  permission?: GoalPermission;
 }
 
 export interface JoinGoalResult {
@@ -53,6 +57,7 @@ export async function joinGoalConversation(token: string | undefined, input: Joi
     headers: { Authorization: `Bearer ${token ?? ''}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({
       goalId: input.goalId, agent: input.agent, clientRequestId: input.clientRequestId,
+      model: input.model, effort: input.effort, permission: input.permission,
       ...(input.text ? { text: input.text } : {}), ...(input.cwd ? { cwd: input.cwd } : {}),
     }),
   });
@@ -83,8 +88,9 @@ export function useGoalJoin(api: JoinReader | undefined, token: string | undefin
   useLayoutEffect(() => () => { if (opening.current) opening.current.navigate = false; }, [api, paused]);
 
   async function open(
-    input: { agent: string; text?: string; pickDirectory?: () => Promise<string | null> },
+    input: Omit<JoinGoalInput, 'goalId' | 'clientRequestId'> & { pickDirectory?: () => Promise<string | null> },
     onReady: (thread: Thread, receipt: JoinGoalResult) => void,
+    beforeOpen?: (thread: Thread, current: () => boolean) => Promise<void>,
   ) {
     if (!api || !goalId || paused || opening.current || (!current?.receipt && !input.agent)) return;
     const operation = { navigate: true };
@@ -96,12 +102,13 @@ export function useGoalJoin(api: JoinReader | undefined, token: string | undefin
     setState({ scope, busy: true, request, receipt });
     try {
       if (!receipt) {
-        const cwd = input.pickDirectory ? await input.pickDirectory() : undefined;
+        const cwd = input.pickDirectory ? await input.pickDirectory() : input.cwd;
         if (cwd === null || !live()) return;
-        const { agent } = input;
+        const { agent, model, effort, permission } = input;
         const text = input.text?.trim() || undefined;
-        if (!request || request.agent !== agent || request.cwd !== cwd || request.text !== text) {
-          request = { goalId, agent, cwd, text, clientRequestId: randomUuid().replaceAll('-', '') };
+        if (!request || request.agent !== agent || request.cwd !== cwd || request.text !== text
+            || request.model !== model || request.effort !== effort || request.permission !== permission) {
+          request = { goalId, agent, cwd, text, model, effort, permission, clientRequestId: randomUuid().replaceAll('-', '') };
         }
         signal = AbortSignal.timeout(60_000);
         receipt = await joinGoalConversation(token, request, signal, host);
@@ -110,11 +117,14 @@ export function useGoalJoin(api: JoinReader | undefined, token: string | undefin
       }
       signal = AbortSignal.timeout(20_000);
       const thread = await readJoinedThread(api, goalId, receipt, signal);
+      signal = undefined;
+      if (live() && beforeOpen) await beforeOpen(thread, live);
       if (live()) {
         onReady(thread, receipt);
         // After navigation a mounted overview must follow its current bound conversation.
         receipt = undefined;
         request = undefined;
+        return true;
       }
     } catch (cause) {
       if (!live()) return;

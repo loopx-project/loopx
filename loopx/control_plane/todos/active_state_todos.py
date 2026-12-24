@@ -16,7 +16,7 @@ from .resume_condition import TodoResumeRolloutEvents
 from ...agent_registry import registered_agent_ids_for_goal
 from ...materials import extract_review_materials
 from ..work_items.recommendation_source_io import (
-    load_recommendation_source_goal, recommendation_source_context,
+    RecommendationHistory, load_recommendation_source_goal, recommendation_source_context,
     project_agent_next_actions, recommendation_runs,
 )
 
@@ -64,6 +64,7 @@ def active_state_todo_fields(
     runtime_root: Path | None = None,
     registry_path: Path | None = None,
     todo_snapshot: CanonicalTodoSnapshot | None = None,
+    recommendation_history: RecommendationHistory | None = None,
     include_agent_next_actions: bool = False,
     rollout_events: Sequence[Mapping[str, Any]] | None = None,
     resolve_goal_local_path: Callable[..., Path | None],
@@ -164,7 +165,7 @@ def active_state_todo_fields(
         # journal scan per peer. Detail and sole-agent readback request routes.
         if include_agent_next_actions or sole_agent:
             # Binding uses full task facts, never a bounded display page.
-            runs = recommendation_runs(runtime_root, goal_id) if runtime_root else []
+            runs = recommendation_runs(runtime_root, goal_id, retained=recommendation_history)
             routes = project_agent_next_actions(goal, fields, source=source, runs=runs)
             if sole_agent and routes:
                 fields["next_action_basis"] = routes[0]["next_action_basis"]

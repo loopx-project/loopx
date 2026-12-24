@@ -141,17 +141,106 @@ export function executableCliArgs(value: unknown): string[] {
   return result;
 }
 
+function canonicalValueView(value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    let copy: unknown[] | null = null;
+    for (let index = 0; index < value.length; index += 1) {
+      if (!(index in value)) continue;
+      const item = value[index];
+      const next = canonicalValueView(item);
+      if (copy !== null) {
+        copy[index] = next;
+      } else if (next !== item) {
+        copy = value.slice();
+        copy[index] = next;
+      }
+    }
+    return copy ?? value;
+  }
+  const source = value as JsonObject;
+  if (typeof source.toJSON === "function") return canonicalValue(source);
+  const keys = Object.keys(source);
+  const len = keys.length;
+  const isPlain = Object.getPrototypeOf(source) === Object.prototype;
+  if (len === 0) return isPlain ? source : {};
+  let sorted = true;
+  for (let index = 1; index < len; index += 1) {
+    if (authorityUnicodeCompare(keys[index - 1]!, keys[index]!) > 0) {
+      sorted = false;
+      break;
+    }
+  }
+  if (!sorted) keys.sort(authorityUnicodeCompare);
+  if (!sorted || !isPlain) {
+    const out: JsonObject = {};
+    for (let index = 0; index < len; index += 1) {
+      const key = keys[index]!;
+      const child = canonicalValueView(source[key]);
+      if (key === "__proto__") {
+        Object.defineProperty(out, key, { value: child, writable: true, enumerable: true, configurable: true });
+      } else {
+        out[key] = child;
+      }
+    }
+    return out;
+  }
+  let copy: JsonObject | null = null;
+  for (let index = 0; index < len; index += 1) {
+    const key = keys[index]!;
+    const orig = source[key];
+    const next = canonicalValueView(orig);
+    if (copy !== null) {
+      if (key === "__proto__") {
+        Object.defineProperty(copy, key, { value: next, writable: true, enumerable: true, configurable: true });
+      } else {
+        copy[key] = next;
+      }
+    } else if (next !== orig) {
+      copy = {};
+      for (let prev = 0; prev < index; prev += 1) {
+        const prevKey = keys[prev]!;
+        if (prevKey === "__proto__") {
+          Object.defineProperty(copy, prevKey, { value: source[prevKey], writable: true, enumerable: true, configurable: true });
+        } else {
+          copy[prevKey] = source[prevKey];
+        }
+      }
+      if (key === "__proto__") {
+        Object.defineProperty(copy, key, { value: next, writable: true, enumerable: true, configurable: true });
+      } else {
+        copy[key] = next;
+      }
+    }
+  }
+  return copy ?? source;
+}
+
 export function canonicalValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalValue);
   if (typeof value !== "object" || value === null) return value;
   const source = value as JsonObject;
-  return Object.fromEntries(
-    Object.keys(source).sort(authorityUnicodeCompare).map((key) => [key, canonicalValue(source[key])]),
-  );
+  const keys = Object.keys(source);
+  if (keys.length > 1) keys.sort(authorityUnicodeCompare);
+  const out: JsonObject = {};
+  for (let index = 0; index < keys.length; index += 1) {
+    const key = keys[index]!;
+    const child = canonicalValue(source[key]);
+    if (key === "__proto__") {
+      Object.defineProperty(out, key, { value: child, writable: true, enumerable: true, configurable: true });
+    } else {
+      out[key] = child;
+    }
+  }
+  return out;
+}
+
+export function canonicalJsonString(value: unknown): string {
+  return JSON.stringify(canonicalValueView(value));
 }
 
 export function canonicalHash(value: unknown): string {
-  return `sha256:${createHash("sha256").update(JSON.stringify(canonicalValue(value)), "utf8").digest("hex")}`;
+  return `sha256:${createHash("sha256").update(canonicalJsonString(value), "utf8").digest("hex")}`;
 }
 
 export function completeSourceHash(value: JsonObject, identity = contextSourceIdentity(value, [])): string {

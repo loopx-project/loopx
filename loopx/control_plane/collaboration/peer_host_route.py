@@ -7,7 +7,7 @@ and receiver adoption remain separate effects with their own receipts.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -32,12 +32,18 @@ from ...registry import find_registry_goal
 from ...thread_agent_binding import (
     ANTIGRAVITY_THREAD_HOST_SURFACES,
     CODEX_THREAD_HOST_SURFACES,
+    MANAGED_RUNTIME_THREAD_HOST_SURFACES,
     host_thread_deep_link_locator,
     resolve_registry_thread_agent_binding,
     summarize_agent_binding_routes,
 )
 from ..effect_runtime import effect_runtime_result
 from ..projects.registry_codec import decode_registry_snapshot
+from .managed_peer_sessions import (
+    MANAGED_RUNTIME_HOST_SURFACE,
+    managed_runtime_thread_observers,
+    observe_managed_peer_sessions,
+)
 
 
 PEER_HOST_ROUTE_SCHEMA_VERSION = "loopx_peer_host_route_v0"
@@ -124,6 +130,104 @@ def _observe_bindings(
     return facts, activity
 
 
+def _resolve_thread_link_filter(
+    thread_link: str | None,
+) -> tuple[str | None, frozenset[str]]:
+    if thread_link is None:
+        return None, CODEX_THREAD_HOST_SURFACES
+    locator = host_thread_deep_link_locator(thread_link)
+    host_family = locator["host_family"]
+    link_surfaces = (
+        ANTIGRAVITY_THREAD_HOST_SURFACES
+        if host_family == "antigravity"
+        else MANAGED_RUNTIME_THREAD_HOST_SURFACES
+        if host_family == "managed_runtime"
+        else CODEX_THREAD_HOST_SURFACES
+    )
+    return locator["thread_id"], link_surfaces
+
+
+def _archived_managed_link_match(
+    archived_bindings: Sequence[dict[str, str]],
+    *,
+    goal_id: str,
+    agent_id: str,
+    thread_id: str | None,
+    host_surface: str | None,
+    link_surfaces: frozenset[str],
+) -> dict[str, str] | None:
+    if (
+        thread_id is None
+        or link_surfaces != MANAGED_RUNTIME_THREAD_HOST_SURFACES
+        or (host_surface is not None and host_surface != MANAGED_RUNTIME_HOST_SURFACE)
+    ):
+        return None
+    return next(
+        (
+            {"thread_id": row["thread_id"], "host_surface": row["host_surface"]}
+            for row in archived_bindings
+            if row["goal_id"] == goal_id
+            and row["agent_id"] == agent_id
+            and row["thread_id"] == thread_id
+        ),
+        None,
+    )
+
+
+def _confirm_selected_route_identity(
+    registry_path: Path,
+    *,
+    goal_id: str,
+    agent_id: str,
+    selected: dict[str, str],
+    matching: list[dict[str, str]],
+    thread_id: str | None,
+    host_surface: str | None,
+    link_surfaces: frozenset[str],
+    runtime_root: Path | str | None,
+    chat_runtime_roots: Sequence[Path | str] | None,
+) -> tuple[str | None, str | None, Mapping[str, dict[str, Any]]]:
+    latest_registry = _read_route_registry(registry_path)
+    latest_goal = find_registry_goal(latest_registry, goal_id)
+    if latest_goal is None or agent_id not in registered_agent_ids_for_goal(latest_goal):
+        return "not_authorized", "peer_not_registered", {}
+    latest_managed = observe_managed_peer_sessions(
+        goals=[latest_goal],
+        registry_path=registry_path,
+        registry_snapshot=latest_registry,
+        runtime_root=runtime_root,
+        chat_runtime_roots=chat_runtime_roots,
+    )
+    latest = _matching_bindings(
+        summarize_agent_binding_routes(
+            [latest_goal],
+            agent_id=agent_id,
+            managed_bindings=latest_managed.active_bindings,
+        )["candidates"],
+        thread_id=thread_id,
+        host_surface=host_surface,
+        link_surfaces=link_surfaces,
+    )
+    if {(item["host_surface"], item["thread_id"]) for item in latest} != {
+        (item["host_surface"], item["thread_id"]) for item in matching
+    }:
+        return "ambiguous", "binding_identity_conflict", {}
+    exact = resolve_registry_thread_agent_binding(
+        registry_path=registry_path,
+        registry_snapshot=latest_registry,
+        host_surface=selected["host_surface"],
+        thread_id=selected["thread_id"],
+        runtime_root=runtime_root,
+        chat_runtime_roots=chat_runtime_roots,
+    )
+    if exact["status"] != "bound" or (exact["goal_id"], exact["agent_id"]) != (
+        goal_id,
+        agent_id,
+    ):
+        return "ambiguous", "binding_identity_conflict", {}
+    return None, None, latest_managed.runtime_details
+
+
 def resolve_peer_host_route(
     registry_path: Path,
     *,
@@ -132,12 +236,14 @@ def resolve_peer_host_route(
     thread_link: str | None = None,
     host_surface: str | None = None,
     observers: Mapping[str, HostThreadObserver] | None = None,
+    runtime_root: Path | str | None = None,
+    chat_runtime_roots: Sequence[Path | str] | None = None,
 ) -> dict[str, Any]:
     """Preview an exact same-Goal peer route, failing closed on ambiguity.
 
-    A `resolved` route means registry identity and a local host record agree.
-    It does not attest that the host accepted a new message, that the receiver
-    read it, or that this caller has permission to submit to that host.
+    A `resolved` route means registry/managed-runtime identity and a local host
+    record agree. It does not attest that the host accepted a new message, that
+    the receiver read it, or that this caller has permission to submit to that host.
     """
 
     result: dict[str, Any] = {
@@ -162,8 +268,18 @@ def resolve_peer_host_route(
         result.update(status="not_authorized", reason="peer_not_registered")
         return result
 
-    summary = summarize_agent_binding_routes([goal], agent_id=agent_id)
-    candidates = summary["candidates"]
+    managed_snapshot = observe_managed_peer_sessions(
+        goals=[goal],
+        registry_path=registry_path,
+        registry_snapshot=registry,
+        runtime_root=runtime_root,
+        chat_runtime_roots=chat_runtime_roots,
+    )
+    candidates = summarize_agent_binding_routes(
+        [goal],
+        agent_id=agent_id,
+        managed_bindings=managed_snapshot.active_bindings,
+    )["candidates"]
     visible: list[dict[str, str]] = []
     withheld = 0
     for candidate in candidates:
@@ -178,17 +294,11 @@ def resolve_peer_host_route(
     if withheld:
         result["withheld_candidate_count"] = withheld
 
-    thread_id = None
-    link_surfaces = CODEX_THREAD_HOST_SURFACES
-    if thread_link is not None:
-        try:
-            locator = host_thread_deep_link_locator(thread_link)
-            thread_id = locator["thread_id"]
-            if locator["host_family"] == "antigravity":
-                link_surfaces = ANTIGRAVITY_THREAD_HOST_SURFACES
-        except ValueError:
-            result["reason"] = "invalid_thread_link"
-            return result
+    try:
+        thread_id, link_surfaces = _resolve_thread_link_filter(thread_link)
+    except ValueError:
+        result["reason"] = "invalid_thread_link"
+        return result
     matching = _matching_bindings(
         candidates,
         thread_id=thread_id,
@@ -196,8 +306,24 @@ def resolve_peer_host_route(
         link_surfaces=link_surfaces,
     )
     if thread_link is not None and not matching:
-        result.update(status="not_authorized", reason="thread_not_bound_to_peer")
-        return result
+        archived_match = _archived_managed_link_match(
+            managed_snapshot.archived_bindings,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            thread_id=thread_id,
+            host_surface=host_surface,
+            link_surfaces=link_surfaces,
+        )
+        if archived_match is None:
+            result.update(status="not_authorized", reason="thread_not_bound_to_peer")
+            return result
+        matching = [archived_match]
+        try:
+            validate_public_safe_value(archived_match, path="peer_host_route.candidate")
+        except ValueError:
+            pass
+        else:
+            visible = [*visible, archived_match]
 
     if not matching:
         return result
@@ -207,10 +333,11 @@ def resolve_peer_host_route(
     if len(matching) == 1 and matching[0] not in visible:
         result["reason"] = "route_candidate_withheld"
         return result
+    managed_observers = managed_runtime_thread_observers(managed_snapshot)
     available_observers = (
-        {**antigravity_thread_observers(), **codex_thread_observers()}
+        {**antigravity_thread_observers(), **codex_thread_observers(), **managed_observers}
         if observers is None
-        else observers
+        else {**managed_observers, **observers}
     )
     facts, activity = _observe_bindings(matching, visible, available_observers)
     if len(activity) == 1 and activity[0] is not None:
@@ -231,37 +358,23 @@ def resolve_peer_host_route(
             execution_identity = observe_antigravity_thread_execution_identity(
                 selected["thread_id"], activity=activity[index]
             )
-    # Host I/O must not hide a newly bound alternative or a revoked registration.
     try:
-        latest_registry = _read_route_registry(registry_path)
+        err_status, err_reason, runtime_details = _confirm_selected_route_identity(
+            registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            selected=selected,
+            matching=matching,
+            thread_id=thread_id,
+            host_surface=host_surface,
+            link_surfaces=link_surfaces,
+            runtime_root=runtime_root,
+            chat_runtime_roots=chat_runtime_roots,
+        )
     except (OSError, ValueError, TypeError):
         return _unavailable_registry(result)
-    latest_goal = find_registry_goal(latest_registry, goal_id)
-    if latest_goal is None or agent_id not in registered_agent_ids_for_goal(latest_goal):
-        result.update(status="not_authorized", reason="peer_not_registered")
-        return result
-    latest = _matching_bindings(
-        summarize_agent_binding_routes([latest_goal], agent_id=agent_id)["candidates"],
-        thread_id=thread_id,
-        host_surface=host_surface,
-        link_surfaces=link_surfaces,
-    )
-    if {(item["host_surface"], item["thread_id"]) for item in latest} != {
-        (item["host_surface"], item["thread_id"]) for item in matching
-    }:
-        result.update(status="ambiguous", reason="binding_identity_conflict")
-        return result
-    exact = resolve_registry_thread_agent_binding(
-        registry_path=registry_path,
-        registry_snapshot=latest_registry,
-        host_surface=selected["host_surface"],
-        thread_id=selected["thread_id"],
-    )
-    if exact["status"] != "bound" or (exact["goal_id"], exact["agent_id"]) != (
-        goal_id,
-        agent_id,
-    ):
-        result.update(status="ambiguous", reason="binding_identity_conflict")
+    if err_status is not None:
+        result.update(status=err_status, reason=err_reason)
         return result
 
     selected_activity = activity[index]
@@ -269,5 +382,9 @@ def resolve_peer_host_route(
     result["host_observation"] = selected_activity.to_payload()
     if execution_identity is not None:
         result["execution_identity"] = execution_identity
+    if selected["host_surface"] == MANAGED_RUNTIME_HOST_SURFACE:
+        detail = runtime_details.get(selected["thread_id"])
+        if detail is not None:
+            result["managed_runtime"] = dict(detail)
     result.update(status="resolved", reason=None, selected_route=selected)
     return result

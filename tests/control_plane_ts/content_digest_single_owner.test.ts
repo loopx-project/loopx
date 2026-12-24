@@ -82,7 +82,7 @@ const DECLARED_UNFOLDABLE: Record<string, { count: number; reason: string }> = {
     count: 2,
     reason: "legacy patterns are carried by the contract record, not by this module",
   },
-  "control_plane/todos/quota_selection.ts": {
+  "control_plane/todos/profile_ranking.ts": {
     count: 1,
     reason: "anchored wildcard matcher from a validated quota action pattern, not a digest matcher",
   },
@@ -121,6 +121,7 @@ const CANONICAL_CONSUMERS = [
   "control_plane/capabilities/trajectory_tool_context.ts",
   "control_plane/capabilities/turn_memory.ts",
   "control_plane/collaboration/chat_mode.ts",
+  "control_plane/collaboration/checked_output.ts",
   "control_plane/collaboration/conversation_binding.ts",
   "control_plane/collaboration/delegation.ts",
   "control_plane/collaboration/delegation_result_use.ts",

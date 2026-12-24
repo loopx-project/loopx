@@ -1,4 +1,4 @@
-import {configuredGoalChecks} from "../goals/acceptance_contract.ts";
+import {configuredGoalChecks, hasGoalAcceptanceBasis} from "../goals/acceptance_contract.ts";
 /** Canonical Todo reads and projection confirmation share one provider snapshot. */
 import type {JsonObject} from "../effect_program.ts";
 import {requireJsonObject} from "../runtime_decode.ts";
@@ -26,9 +26,10 @@ export function canonicalTodoCollection(head: JsonObject, goalId: string, includ
   const read = new CoordinationProjectionRead(head, goalId);
   const acceptanceRead = new GoalAcceptanceRead(head, goalId, read);
   const acceptance = acceptanceRead.contract();
+  const todoReadModel = acceptanceRead.validateTodoReadModel();
   return {
     projection: read.todoIndex,
-    todoReadModel: acceptanceRead.validateTodoReadModel(),
+    todoReadModel,
     leaseIndex: includeLeases ? read.coordinationIndex : null,
     acceptance,
     oracleObservationBasis: acceptance.outcome_requirements
@@ -192,10 +193,8 @@ export async function readLocalCoordinationTodoSource(
       provider_revision: revision, cursor, store_identity: identity.store_identity,
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids, todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {
-        goal_acceptance_contract: acceptance,
-        goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids),
-      }),
+      ...(hasGoalAcceptanceBasis(acceptance) ? {goal_acceptance_contract: acceptance} : {}),
+      ...(configuredGoalChecks(acceptance) ? {goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)} : {}),
       source_authority: sourceAuthority, decision_read_from_provider: true,
       legacy_fallback_used: false,
     };
@@ -333,8 +332,8 @@ export async function listLocalCoordinationTodos(
       todos: projection.todo_ids.map((todoId) => projection.todos.get(todoId)!),
       todo_ids: projection.todo_ids,
       todo_read_model: todoReadModel,
-      ...(!configuredGoalChecks(acceptance) && !acceptance.outcome_requirements && !acceptance.goal_objective ? {} : {goal_acceptance_contract: acceptance,
-        goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)}),
+      ...(hasGoalAcceptanceBasis(acceptance) ? {goal_acceptance_contract: acceptance} : {}),
+      ...(configuredGoalChecks(acceptance) ? {goal_acceptance_work_guards: projectWorkGuards(projection.todo_ids)} : {}),
       ...(oracleObservationBasis === null ? {} : {goal_acceptance_oracle_observation_basis: oracleObservationBasis}),
       ...(leaseIndex === null ? {} : {
         leases: leaseIndex.lease_todo_ids.map((id) => leaseIndex.leases.get(id)!),

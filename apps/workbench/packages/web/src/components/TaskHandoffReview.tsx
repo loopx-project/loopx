@@ -1,7 +1,7 @@
 import { useContext, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { formatDateTime, t } from '../i18n';
 import { getLoopxHostId } from '../loopx/host-url';
-import { previewTaskHandoff, taskHandoffBasis } from '../loopx/launch';
+import { previewHandoffNote, previewTaskHandoff, taskHandoffBasis } from '../loopx/launch';
 import {
   formatManagedOriginalLabel, managedHandoffSource, originalConversations, type OriginalConversation,
 } from '../loopx/original-conversations';
@@ -11,14 +11,15 @@ import { handoffHistory, ManagedHandoffOwner } from './ManagedExecutorHandoff';
 
 interface Review {
   token: string;
+  original: string | null;
   todoId: string;
   basis: NonNullable<ReturnType<typeof taskHandoffBasis>>;
   onRefresh: () => void;
-  onTransfer: (busy: boolean, target?: string) => void;
+  onTransfer: (busy: boolean, target?: string, preparedBy?: string) => void;
 }
 
 export function TaskHandoffReview({ token, detail, agents, onRefresh, onTransfer }: {
-  token: string; detail: TodoDetail; agents: string[]; onRefresh: () => void; onTransfer: (busy: boolean, target?: string) => void;
+  token: string; detail: TodoDetail; agents: string[]; onRefresh: () => void; onTransfer: (busy: boolean, target?: string, preparedBy?: string) => void;
 }) {
   const local = useContext(ManagedHandoffOwner) && !getLoopxHostId();
   const { goalId, todoId, owner } = detail;
@@ -28,7 +29,7 @@ export function TaskHandoffReview({ token, detail, agents, onRefresh, onTransfer
   const recipients = agents.filter(id => id !== owner);
   if (!recipients.length) return null;
   return <ReviewChoice key={JSON.stringify([goalId, todoId, owner, basis, recipients])}
-    goalId={goalId} owner={owner} recipients={recipients} token={token} todoId={todoId} basis={basis} onRefresh={onRefresh} onTransfer={onTransfer} />;
+    original={detail.note} goalId={goalId} owner={owner} recipients={recipients} token={token} todoId={todoId} basis={basis} onRefresh={onRefresh} onTransfer={onTransfer} />;
 }
 
 function ReviewChoice({ goalId, owner, recipients, ...review }: Review & {
@@ -96,10 +97,13 @@ function SessionChoice({ goalId, owner, recipients, busy, setBusy, ...review }: 
   </>;
 }
 
-function SelectedTask({ token, todoId, basis, onRefresh, source, target, busy, setBusy, onTransfer }: Review & {
+type Selection = Review & {
   busy: boolean; setBusy: (value: boolean) => void;
   source: OriginalConversation; target: string;
-}) {
+};
+
+function SelectedTask(props: Selection) {
+  const { token, todoId, basis, onRefresh, source, target, busy, setBusy, onTransfer } = props;
   const sending = useRef(false);
   const [uncertain, setUncertain] = useState(false);
   const [result, setResult] = useState<Awaited<ReturnType<typeof previewTaskHandoff>> | null>();
@@ -113,6 +117,7 @@ function SelectedTask({ token, todoId, basis, onRefresh, source, target, busy, s
   }, [token, source, todoId, target, basis]);
   if (result === null) return <ReadError onRefresh={onRefresh} />;
   if (!result) return <p role="status">{t('loopx.handoff.readingTasks')}</p>;
+  if (result.note === 'missing') return <HandoffNote {...props} />;
   if (!result.transfer) return <p role="status">
     {handoffHistory(result)} · {result.otherSession && t('loopx.handoff.differentSession')}{' '}
     {t(result.outputs?.ready === false ? 'loopx.handoff.restoreFiles'
@@ -142,5 +147,87 @@ function SelectedTask({ token, todoId, basis, onRefresh, source, target, busy, s
     <button type="button" className="goal-task-btn is-primary" disabled={busy} onClick={send}>
       {busy ? t('common.loading') : t(uncertain ? 'loopx.handoff.retryTransfer' : 'loopx.handoff.transferTask', target)}
     </button>
+  </>;
+}
+
+function HandoffNote({ token, todoId, basis, original, source, busy, setBusy, onTransfer, onRefresh }: Selection) {
+  const [entered, setFields] = useState({ summary: '', next: '', file: '', attempt: '', reason: '' });
+  const fields = { summary: entered.summary, next: entered.next.trim(), file: entered.file.trim(),
+    attempt: entered.attempt.trim(), reason: entered.reason.trim() };
+  const [draft, setDraft] = useState<Awaited<ReturnType<typeof previewHandoffNote>>>();
+  const [failed, setFailed] = useState(false);
+  const pending = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
+  const submit = async () => {
+    if (pending.current) return;
+    const controller = pending.current = new AbortController();
+    setBusy(true);
+    setFailed(false);
+    try {
+      if (draft) {
+        onTransfer(true);
+        await draft.save();
+        onTransfer(false, undefined, source.agentId);
+      } else {
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]);
+        const value = await previewHandoffNote(token, source, todoId, basis, { ...fields, original }, signal);
+        if (!controller.signal.aborted) setDraft(value);
+      }
+    } catch {
+      if (draft) onTransfer(false);
+      setFailed(true);
+    } finally {
+      pending.current = null;
+      setBusy(false);
+    }
+  };
+  const field = (key: keyof typeof fields, label: string, maxLength = 300) => (
+    <label className="goal-task-field">{label}
+      <input value={entered[key]} disabled={busy} maxLength={maxLength} autoComplete="off"
+        onChange={e => { setFailed(false); setFields({ ...entered, [key]: e.target.value }); }} />
+    </label>
+  );
+  const unpaired = Boolean(fields.attempt) !== Boolean(fields.reason);
+  const incomplete = unpaired || (!original && !fields.summary.trim());
+  return <>
+    {original && <details>
+      <summary>{t('loopx.handoff.keepOriginal')}</summary>
+      <p className="goal-todo-inspector-text">{original}</p>
+    </details>}
+    {draft ? <>
+      {!original && <p className="goal-todo-inspector-text">{draft.summary}</p>}
+      {fields.next && <p className="goal-todo-inspector-text">{t('loopx.handoff.reviewStep')} · {fields.next}</p>}
+      {fields.attempt && <p className="goal-todo-inspector-text">{fields.attempt} · {fields.reason}</p>}
+      {fields.file && <p className="goal-todo-inspector-text">{fields.file}</p>}
+      <p role="status">{handoffHistory({ failures: draft.failures })} · {t('loopx.handoff.checkedFiles', draft.outputs.count)}</p>
+      <p>{t('loopx.handoff.saveEffect', source.agentId)}</p>
+    </> : <>
+      {!original &&
+        <label className="goal-task-field">{t('loopx.handoff.workSummary')}
+          <textarea rows={2} maxLength={2000} disabled={busy} autoComplete="off" value={fields.summary}
+            onChange={e => { setFailed(false); setFields({ ...entered, summary: e.target.value }); }} />
+        </label>}
+      {field('next', t('loopx.handoff.nextStep'))}
+      <details>
+        <summary>{t('loopx.handoff.moreContext')}</summary>
+        {field('file', t('loopx.handoff.editedFile'), 240)}
+        <div className="goal-task-create-grid">
+          {field('attempt', t('loopx.handoff.attempt'))}
+          {field('reason', t('loopx.handoff.failureReason'))}
+        </div>
+      </details>
+      {unpaired && <p role="status">{t('loopx.handoff.bothNeeded')}</p>}
+    </>}
+    {failed && <p role="alert">{t(draft ? 'loopx.handoff.saveUnknown' : 'loopx.handoff.checkDraft')}{' '}
+      <button type="button" className="text-btn" onClick={onRefresh}>{t('loopx.handoff.refreshTask')}</button>
+    </p>}
+    <div className="goal-task-action-row">
+      <button key={draft ? "save" : "preview"} type="button" className="goal-task-btn is-primary" disabled={busy || incomplete} onClick={submit}>
+        {busy ? t('common.loading') : t(!draft ? 'loopx.handoff.previewNote' : failed ? 'common.retry' : 'loopx.handoff.saveNote')}
+      </button>
+      {draft && !failed && <button type="button" className="text-btn" disabled={busy} onClick={() => setDraft(undefined)}>
+        {t('loopx.handoff.editNote')}
+      </button>}
+    </div>
   </>;
 }

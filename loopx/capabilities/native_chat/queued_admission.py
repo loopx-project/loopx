@@ -273,6 +273,11 @@ def deliver_native_mention(
         return {"action": "unresolved"}
 
 
+def steering_message_id(ingress_id: str) -> str:
+    """Transcript identity for a direct insertion, shared by the event and HTTP receipt."""
+    return "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
+
+
 def record_steering_delivery(
     store, *, session_id: str, turn_id: str, ingress_id: str,
     message: str, queued_turn_id: str | None, origin: str | None,
@@ -288,9 +293,8 @@ def record_steering_delivery(
     if delivery_mode is not None:
         payload["delivery_mode"] = delivery_mode
     if queued_turn_id is None:
-        message_id = "steer-" + hashlib.sha256(ingress_id.encode()).hexdigest()
-        if attachments:
-            payload["message_id"] = message_id
+        message_id = steering_message_id(ingress_id)
+        payload["message_id"] = message_id
         store.append_message(session_id, role="user", text=message, turn_id=turn_id, origin=origin,
                              message_id=message_id, attachments=attachments)
     else:

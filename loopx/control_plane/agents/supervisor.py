@@ -63,7 +63,7 @@ def _slice_supervisor_attention_queue(raw: object) -> object:
     if not isinstance(raw, Mapping):
         return raw
     raw_items = raw.get("items")
-    if not isinstance(raw_items, list):
+    if not isinstance(raw_items, (list, tuple)):
         return dict(raw)
     projected_items: list[object] = []
     for item in raw_items:

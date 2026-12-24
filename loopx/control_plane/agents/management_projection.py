@@ -40,76 +40,62 @@ def _as_dict(value: object) -> Payload:
     return {str(k): v for k, v in value.items()} if isinstance(value, Mapping) else {}
 
 
-_TODO_GROUP_LIST_KEYS = (
-    "items",
-    "active_next_action_items",
-    "active_next_action_executable_items",
-    "first_open_items",
-    "backlog_items",
-    "unclaimed_priority_open_items",
-    "claimed_open_items",
-    "claimed_advancement_open_items",
-    "claimed_monitor_open_items",
-    "monitor_open_items",
-    "current_agent_claimed_open_items",
-    "current_agent_claimed_advancement_items",
-    "current_agent_claimed_monitor_items",
-    "blocker_items",
-    "resume_blocked_items",
-    "monitor_blocked_resume_candidates",
-    "current_agent_monitor_blocked_resume_candidates",
-    "unclaimed_monitor_blocked_resume_candidates",
-    "executable_backlog_items",
-    "deferred_items",
-    "deferred_resume_candidates",
-)
+def _goal_row(row: object) -> object:
+    """Agent discovery needs identity and state, never the full display record."""
+    if not isinstance(row, Mapping):
+        return row
+    fields = ("goal_id", "todo_id", "role", "source", "claimed_by", "agent_id", "status", "done")
+    # Legacy rows can be distinguished only by index and literal text. Leave
+    # nonstandard ids to the TS owner, including its whitespace rules.
+    todo_id = row.get("todo_id")
+    if not isinstance(todo_id, str) or not todo_id.isascii() or not todo_id.strip():
+        fields += ("index", "text", "title")
+    return {key: row[key] for key in fields if key in row}
 
 
-def _slice_todo_group(group: object) -> Payload:
-    if not isinstance(group, Mapping):
-        return {}
-    return {
-        key: group[key]
-        for key in _TODO_GROUP_LIST_KEYS
-        if key in group
-    }
+def _management_todos(status: PayloadView, *, discovery: bool) -> Payload:
+    """Ship list carriers, leaving lane choice, filtering and precedence to collectStatusTodos."""
+    def rows(value: object) -> object:
+        return [_goal_row(row) for row in value] if discovery and isinstance(value, list) else value
 
+    def carrier(owner: PayloadView) -> Payload:
+        result: Payload = {}
+        if "agent_lane_next_action" in owner:
+            hint = owner["agent_lane_next_action"]
+            result["agent_lane_next_action"] = _goal_row(hint) if discovery else hint
+        group = owner.get("agent_todos")
+        if isinstance(group, Mapping):
+            result["agent_todos"] = {key: rows(value) for key, value in group.items()
+                                     if isinstance(value, list) and value}
+        return result
 
-def _slice_attention_container(container: Mapping[str, object]) -> Payload:
-    out: Payload = {}
-    if "agent_lane_next_action" in container:
-        out["agent_lane_next_action"] = container["agent_lane_next_action"]
-    if isinstance(container.get("agent_todos"), Mapping):
-        out["agent_todos"] = _slice_todo_group(container["agent_todos"])
-    return out
+    def item(row: object) -> object:
+        if not isinstance(row, Mapping):
+            return row
+        result = {key: row[key] for key in ("goal_id", "todo_source") if key in row}
+        result.update(carrier(row))
+        asset = row.get("project_asset")
+        if isinstance(asset, Mapping):
+            result["project_asset"] = carrier(asset)
+        return result
 
-
-def _slice_attention_queue_items(raw_items: object) -> object:
-    if not isinstance(raw_items, list):
-        return raw_items
-    sliced_items: list[object] = []
-    for item in raw_items:
-        if not isinstance(item, Mapping):
-            sliced_items.append(item)
-            continue
-        projected = _slice_attention_container(item)
-        if "goal_id" in item:
-            projected["goal_id"] = item["goal_id"]
-        if "todo_source" in item:
-            projected["todo_source"] = item["todo_source"]
-        raw_asset = item.get("project_asset")
-        if isinstance(raw_asset, Mapping):
-            projected_asset = _slice_attention_container(raw_asset)
-            if projected_asset:
-                projected["project_asset"] = projected_asset
-        sliced_items.append(projected)
-    return sliced_items
+    wire: Payload = {}
+    queue = _as_dict(status.get("attention_queue"))
+    if "items" in queue:
+        items = queue["items"]
+        wire["attention_queue"] = {"items": [item(row) for row in items] if isinstance(items, list) else items}
+    index = _as_dict(status.get("todo_index"))
+    if index:
+        wire["todo_index"] = {key: rows(index[key]) if key == "items" else index[key]
+                              for key in ("unavailable_goal_ids", "items") if key in index}
+    return wire
 
 
 def _status_projection_input(
     status_payload: PayloadView,
     *,
     include_todos: bool = True,
+    discovery: bool = False,
     include_material_frontiers: bool = False,
 ) -> Payload:
     run_history = _as_dict(status_payload.get("run_history"))
@@ -128,18 +114,7 @@ def _status_projection_input(
     if "goal_filter" in status_payload:
         sliced["goal_filter"] = status_payload.get("goal_filter")
     if include_todos:
-        queue = _as_dict(status_payload.get("attention_queue"))
-        if "items" in queue:
-            sliced["attention_queue"] = {
-                "items": _slice_attention_queue_items(queue.get("items"))
-            }
-        todo_index = _as_dict(status_payload.get("todo_index"))
-        if todo_index:
-            sliced["todo_index"] = {
-                key: todo_index[key]
-                for key in ("unavailable_goal_ids", "items")
-                if key in todo_index
-            }
+        sliced.update(_management_todos(status_payload, discovery=discovery))
     if include_material_frontiers and "agent_material_frontiers" in status_payload:
         sliced["agent_material_frontiers"] = status_payload.get("agent_material_frontiers")
     return sliced
@@ -152,7 +127,7 @@ def projected_agent_goals(
 
     result = effect_runtime_result(
         "agent.management_projection.goals",
-        {"status_payload": _status_projection_input(status_payload)},
+        {"status_payload": _status_projection_input(status_payload, discovery=True)},
     )
     if not isinstance(result, Mapping) or not isinstance(result.get("goals"), Mapping):
         raise RuntimeError("TypeScript agent.management_projection.goals returned invalid payload")

@@ -14,21 +14,6 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import cast
 
-from ..control_plane.runtime.runtime_projection_route import resolve_goal_command_source
-from ..control_plane.runtime.status_projection_cache import (
-    resolve_status_projection_cache_runtime_root,
-)
-from ..control_plane.turn_driver import (
-    load_turn_journal,
-    turn_journal_path,
-)
-from ..control_plane.turn_driver.managed_step import (
-    LOOPX_TURN_MANAGED_STEP_SCHEMA_VERSION,
-    decide_managed_step,
-)
-from .turn_decision import build_fresh_envelope_for_managed_step
-from .turn_rendering import render_loopx_turn_managed_step_markdown
-
 PrintPayload = Callable[
     [dict[str, object], str, Callable[[dict[str, object]], str]],
     None,
@@ -43,6 +28,10 @@ def _load_journal(
     turn_key: str,
 ) -> dict[str, object]:
     """Read the canonical journal, or refuse when it does not exist."""
+    from ..control_plane.turn_driver.journal_store import (
+        load_turn_journal,
+        turn_journal_path,
+    )
 
     path = turn_journal_path(runtime_root, goal_id=goal_id, turn_key=turn_key)
     journal = load_turn_journal(path)
@@ -63,7 +52,19 @@ def handle_turn_managed_step(
 
     if args.turn_command != "managed-step":
         return None
+    from ..control_plane.turn_driver.managed_step import (
+        LOOPX_TURN_MANAGED_STEP_SCHEMA_VERSION,
+        decide_managed_step,
+    )
+
     try:
+        from ..control_plane.runtime.runtime_projection_route import (
+            resolve_goal_command_source,
+        )
+        from ..control_plane.runtime.status_projection_cache import (
+            resolve_status_projection_cache_runtime_root,
+        )
+
         registry_path, runtime_root_arg = resolve_goal_command_source(
             registry_path, runtime_root_arg, args.goal_id,
         )
@@ -78,12 +79,17 @@ def handle_turn_managed_step(
         )
         # Only a failed Turn needs a fresh admission read. Leave refusal to
         # the controller without asking a completed Turn to pick new work.
-        fresh_decision = build_fresh_envelope_for_managed_step(
-            args,
-            registry_path=registry_path,
-            runtime_root=runtime_root,
-            runtime_root_arg=runtime_root_arg,
-        ) if journal.get("status") == "failed" else {}
+        if journal.get("status") == "failed":
+            from .turn_decision import build_fresh_envelope_for_managed_step
+
+            fresh_decision = build_fresh_envelope_for_managed_step(
+                args,
+                registry_path=registry_path,
+                runtime_root=runtime_root,
+                runtime_root_arg=runtime_root_arg,
+            )
+        else:
+            fresh_decision = {}
         payload: dict[str, object] = {
             "ok": True,
             **decide_managed_step(
@@ -102,9 +108,15 @@ def handle_turn_managed_step(
             "schema_version": LOOPX_TURN_MANAGED_STEP_SCHEMA_VERSION,
             "error": str(exc),
         }
+
+    def _render_managed_step_markdown(item: dict[str, object]) -> str:
+        from .turn_rendering import render_loopx_turn_managed_step_markdown
+
+        return render_loopx_turn_managed_step_markdown(item)
+
     print_payload(
         payload,
         output_format(args),
-        render_loopx_turn_managed_step_markdown,
+        _render_managed_step_markdown,
     )
     return 0 if payload.get("ok") else 1
