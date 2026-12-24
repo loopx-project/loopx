@@ -877,3 +877,56 @@ def test_sidecar_qualification_rejects_non_boolean_paired_eligible_string(tmp_pa
     assert rec.paired_eligible is False
     assert rec.paired_ineligible_reason == "excluded"
     assert rec.readiness_status == "ineligible_saturated"
+
+
+def test_audit_bundle_requires_strict_bools_sha256_and_finite_score_and_sidecar_bounds(
+    tmp_path: Path,
+) -> None:
+    def _base_verified() -> dict[str, Any]:
+        return {
+            "ok": True,
+            "integrity_verified": True,
+            "entity_archive_verified": True,
+            "checkpoint_sha256": _sha256("strict-ckpt"),
+            "task_id": "vliw_kernel_optimization",
+            "stage": "mid_plateau",
+            "score": 1108.0,
+            "turn_id": "t25",
+            "seq": 25,
+            "visible_history_sha256": _sha256("strict-hist"),
+            "workspace_file_count": 4,
+            "settled_effect_ids": ["e1"],
+            "dead_end_fingerprints": [],
+            "manifest": {
+                "point_metadata": {
+                    "native_session": {"tool_schema_sha256": _sha256("t")},
+                    "score_receipt": {"frozen_judge_digest": _sha256("j")},
+                    "active_compute_seconds": 100.0,
+                },
+                "artifact_witness": {"external_state": []},
+            },
+        }
+
+    for tag, patch in (
+        ("str-ok", {"ok": "false"}),
+        ("str-integrity", {"integrity_verified": "false"}),
+        ("missing-sha", {"checkpoint_sha256": None}),
+        ("nan-score", {"score": float("nan")}),
+    ):
+        bdir = tmp_path / f"bad-{tag}" / "bundle"
+        bdir.mkdir(parents=True)
+        payload = {**_base_verified(), **patch}
+        rec = audit_checkpoint_bundle(bdir, root=tmp_path, verify_fn=lambda _p, d=payload: d)
+        assert rec.ok is False, tag
+        assert rec.paired_eligible is False, tag
+        assert rec.readiness_status == "verification_failed", tag
+
+    # Sidecar with CASES_OK > CASES_TOTAL or negative counts MUST fail closed.
+    for tag, bad_sidecar in (
+        ("ok-gt-total", {"CASES_OK": 12, "CASES_TOTAL": 10, "TOTAL_SCORE": 100, "prior": 100}),
+        ("neg-ok", {"CASES_OK": -1, "CASES_TOTAL": 10, "TOTAL_SCORE": 100, "prior": 100}),
+    ):
+        p = tmp_path / f"sidecar-{tag}.json"
+        p.write_text(json.dumps(bad_sidecar), encoding="utf-8")
+        with pytest.raises(ValueError, match="CASES_OK"):
+            audit_sidecar_qualification(p, root=tmp_path)

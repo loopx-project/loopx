@@ -489,9 +489,8 @@ def audit_checkpoint_bundle(
             score_polarity=None,
         )
 
-    integrity_verified = bool(verified.get("integrity_verified"))
-    entity_archive_verified = bool(verified.get("entity_archive_verified"))
-    ok = bool(verified.get("ok")) and integrity_verified and entity_archive_verified
+    integrity_verified = verified.get("integrity_verified") is True
+    entity_archive_verified = verified.get("entity_archive_verified") is True
     task_id = _as_optional_str(verified.get("task_id"))
     stage = _as_optional_str(verified.get("stage"))
     stage_bucket = classify_stage_bucket(stage)
@@ -500,6 +499,13 @@ def audit_checkpoint_bundle(
     seq = _as_optional_int(verified.get("seq"))
     checkpoint_sha256 = _as_optional_hex64(verified.get("checkpoint_sha256"))
     visible_history_sha256 = _as_optional_hex64(verified.get("visible_history_sha256"))
+    ok = (
+        verified.get("ok") is True
+        and integrity_verified
+        and entity_archive_verified
+        and checkpoint_sha256 is not None
+        and score is not None
+    )
     workspace_file_count = _as_optional_int(verified.get("workspace_file_count")) or 0
     settled_effects = verified.get("settled_effect_ids")
     settled_effect_count = len(settled_effects) if isinstance(settled_effects, list) else 0
@@ -596,6 +602,10 @@ def audit_sidecar_qualification(
         if payload.get("CASES_TOTAL") is not None
         else payload.get("cases_total")
     )
+    if (cases_ok is not None and cases_ok < 0.0) or (cases_total is not None and cases_total < 0.0):
+        raise ValueError("Sidecar qualification CASES_OK and CASES_TOTAL must be non-negative")
+    if cases_ok is not None and cases_total is not None and cases_ok > cases_total:
+        raise ValueError("Sidecar qualification CASES_OK cannot exceed CASES_TOTAL")
     total_score = _as_optional_float(
         payload.get("TOTAL_SCORE")
         if payload.get("TOTAL_SCORE") is not None
