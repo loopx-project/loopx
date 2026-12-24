@@ -98,6 +98,81 @@ def read_captured_codex_session_usage(
     return usage
 
 
+def read_codex_rollout_context_telemetry(
+    rollout_path: Path,
+    *,
+    expected_session_id: str,
+    capture: bytes | None = None,
+) -> dict[str, Any] | None:
+    """Stream-read bounded context-window telemetry from one session-bound Codex rollout.
+
+    Scans only aggregate ``token_count`` and native compaction markers in O(line) memory so
+    multi-hour rollouts larger than the bounded capture digest cap stay observable without
+    loading the full transcript or altering cumulative billing semantics.
+    """
+    path = Path(rollout_path).expanduser()
+    session_id = ""
+    total_input: int | None = None
+    total_cached: int | None = None
+    last_input: int | None = None
+    last_cached: int | None = None
+    compaction_count = 0
+
+    for item in _rollout_records(path, capture=capture):
+        kind = str(item.get("type") or "")
+        raw_payload = item.get("payload")
+        payload = raw_payload if isinstance(raw_payload, dict) else {}
+        if not session_id and kind != "session_meta":
+            raise CodexSessionUsageError(f"captured rollout must start with session_meta: {path}")
+        if kind == "session_meta":
+            metadata_session_id = str(
+                payload.get("session_id") or payload.get("id") or ""
+            ).strip()
+            if not metadata_session_id:
+                raise CodexSessionUsageError(f"codex session rollout has no session_meta id: {path}")
+            if metadata_session_id != expected_session_id:
+                raise CodexSessionUsageError(f"captured rollout belongs to a different session: {path}")
+            if session_id and metadata_session_id != session_id:
+                raise CodexSessionUsageError(f"codex session rollout has conflicting session_meta ids: {path}")
+            session_id = metadata_session_id
+        elif kind == "compacted" or (
+            kind == "event_msg" and str(payload.get("type") or "") in {"context_compacted", "compacted"}
+        ):
+            compaction_count += 1
+        elif kind == "event_msg" and str(payload.get("type") or "") == "token_count":
+            raw_info = payload.get("info")
+            info = raw_info if isinstance(raw_info, dict) else {}
+            totals = info.get("total_token_usage")
+            if isinstance(totals, Mapping):
+                inp = totals.get("input_tokens")
+                cached = totals.get("cached_input_tokens")
+                if type(inp) is int and 0 <= inp <= 2**53 - 1:
+                    total_input = inp
+                if type(cached) is int and 0 <= cached <= 2**53 - 1:
+                    total_cached = cached
+            last_usage = info.get("last_token_usage")
+            if isinstance(last_usage, Mapping):
+                l_inp = last_usage.get("input_tokens")
+                l_cached = last_usage.get("cached_input_tokens")
+                # Ignore transient 0-token reset markers emitted right after native compaction.
+                if type(l_inp) is int and 0 < l_inp <= 2**53 - 1:
+                    last_input = l_inp
+                    if type(l_cached) is int and 0 <= l_cached <= l_inp:
+                        last_cached = l_cached
+
+    if not session_id:
+        raise CodexSessionUsageError(f"codex session rollout has no session_meta id: {path}")
+    if total_input is None and last_input is None and compaction_count == 0:
+        return None
+    return {
+        "provider_input_tokens": total_input,
+        "provider_cached_input_tokens": total_cached,
+        "last_context_input_tokens": last_input,
+        "last_context_cached_input_tokens": last_cached,
+        "native_compaction_count": compaction_count,
+    }
+
+
 def _captured_counters_are_consistent(
     totals: Mapping[str, Any], previous: Mapping[str, Any] | None,
 ) -> bool:

@@ -29,6 +29,7 @@ from ...control_plane.capability_hooks import TurnContextHookRegistration
 from ...control_plane.quota.codex_session_usage import (
     CodexSessionUsageError,
     read_captured_codex_session_usage,
+    read_codex_rollout_context_telemetry,
 )
 from ...control_plane.quota.turn_envelope import (
     adjudicate_context_strategy_adoption,
@@ -265,9 +266,29 @@ def _find_codex_rollout_metrics(
         return None
     if next(matches, None) is not None or not rollout_path.resolve(strict=True).is_relative_to(sessions_dir):
         raise CodexSessionUsageError("Native rollout source is ambiguous or outside its session store")
+    rollout_size = rollout_path.stat().st_size
+    if rollout_size > _MAX_ROLLOUT_INSPECT_BYTES:
+        telemetry = read_codex_rollout_context_telemetry(
+            rollout_path, expected_session_id=session_id,
+        ) or {}
+        return {
+            "rollout_path": str(rollout_path),
+            "rollout_sha256": None,
+            "rollout_bytes": rollout_size,
+            "rollout_tokens": None,
+            "rollout_oversized": True,
+            "provider_input_tokens": telemetry.get("provider_input_tokens"),
+            "provider_cached_input_tokens": telemetry.get("provider_cached_input_tokens"),
+            "last_context_input_tokens": telemetry.get("last_context_input_tokens"),
+            "last_context_cached_input_tokens": telemetry.get("last_context_cached_input_tokens"),
+            "native_compaction_count": telemetry.get("native_compaction_count", 0),
+        }
     raw_bytes = read_native_trace_file(rollout_path)
     usage = read_captured_codex_session_usage(
         rollout_path, raw_bytes, expected_session_id=session_id,
+    ) or {}
+    telemetry = read_codex_rollout_context_telemetry(
+        rollout_path, expected_session_id=session_id, capture=raw_bytes,
     ) or {}
     counted = count_verifiable_tokens(
         raw_bytes.decode("utf-8"), encoding_name=DEFAULT_TOKENIZER_ENCODING,
@@ -277,8 +298,12 @@ def _find_codex_rollout_metrics(
         "rollout_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "rollout_bytes": len(raw_bytes),
         "rollout_tokens": counted[0] if counted is not None else None,
-        "provider_input_tokens": usage.get("input_tokens"),
-        "provider_cached_input_tokens": usage.get("cache_tokens"),
+        "rollout_oversized": False,
+        "provider_input_tokens": usage.get("input_tokens") if usage.get("input_tokens") is not None else telemetry.get("provider_input_tokens"),
+        "provider_cached_input_tokens": usage.get("cache_tokens") if usage.get("cache_tokens") is not None else telemetry.get("provider_cached_input_tokens"),
+        "last_context_input_tokens": telemetry.get("last_context_input_tokens"),
+        "last_context_cached_input_tokens": telemetry.get("last_context_cached_input_tokens"),
+        "native_compaction_count": telemetry.get("native_compaction_count", 0),
     }
 
 
@@ -414,7 +439,8 @@ def verify_staged_handoff_provenance(
             except (OSError, ValueError, RuntimeError):
                 return False, "native_rollout_changed"
             if prov.get("native_rollout_present") is False and live_rollout is not None:
-                return False, "unexpected_native_rollout_appeared"
+                if not (live_rollout.get("rollout_oversized") is True and prov.get("native_rollout_oversized") is True):
+                    return False, "unexpected_native_rollout_appeared"
             if prov.get("native_rollout_present") is True:
                 if (
                     live_rollout is None
@@ -786,6 +812,7 @@ def context_strategy_turn_registration(
                         pending = None
 
         public_handoff = _public_safe_handoff_view(pending)
+        latest_telemetry = _as_dict(state.get("latest_context_telemetry")) or None
         contract = {
             "schema_version": CONTEXT_STRATEGY_CONTRACT_SCHEMA,
             "mode": "auto",
@@ -794,6 +821,7 @@ def context_strategy_turn_registration(
             "host_supported_capabilities": list(supported_caps),
             "active_epoch": state.get("active_epoch") or f"epoch:{goal_id}:0",
             "handoff_receipt": public_handoff,
+            **({"observed_context_telemetry": latest_telemetry} if latest_telemetry is not None else {}),
         }
         readback = {
             "context_strategy_state": {
@@ -983,6 +1011,7 @@ def evaluate_and_commit_turn_context_strategy(
                     "settled_by_turn_key": turn_key,
                     "settled_at": _now_iso(),
                 }
+                state.pop("latest_context_telemetry", None)
             else:
                 state["last_invalidated_epoch_reset"] = {
                     **pending_prior,
@@ -1123,7 +1152,10 @@ def evaluate_and_commit_turn_context_strategy(
             "had_native_session": active_session_id is not None,
             "native_session_id": active_session_id,
             **({"native_binding_sha256": native_binding_sha256} if has_native_binding_slot else {}),
-            "native_rollout_present": rollout_meta is not None,
+            "native_rollout_present": (
+                rollout_meta is not None and isinstance(rollout_meta.get("rollout_sha256"), str)
+            ),
+            **({"native_rollout_oversized": True} if rollout_meta is not None and rollout_meta.get("rollout_oversized") is True else {}),
             "native_rollout_ref": (
                 {
                     "path": str(rollout_meta["rollout_path"]),
@@ -1149,6 +1181,19 @@ def evaluate_and_commit_turn_context_strategy(
                 **handoff_receipt,
                 "status": "adopted_span_fold",
                 "staged_provenance": staged_provenance,
+            }
+
+        rollout_telemetry = _as_dict(io_telemetry.get("codex_rollout"))
+        if rollout_telemetry and (
+            rollout_telemetry.get("last_context_input_tokens") is not None
+            or rollout_telemetry.get("provider_input_tokens") is not None
+        ):
+            state["latest_context_telemetry"] = {
+                "last_context_input_tokens": rollout_telemetry.get("last_context_input_tokens"),
+                "last_context_cached_input_tokens": rollout_telemetry.get("last_context_cached_input_tokens"),
+                "native_compaction_count": int(rollout_telemetry.get("native_compaction_count") or 0),
+                "rollout_bytes": rollout_telemetry.get("rollout_bytes"),
+                "rollout_oversized": bool(rollout_telemetry.get("rollout_oversized")),
             }
 
         public_receipt = {
@@ -1181,10 +1226,13 @@ def evaluate_and_commit_turn_context_strategy(
             "source_telemetry": {
                 "ledger_bytes": io_telemetry["ledger_bytes"],
                 "ledger_tokens": io_telemetry["ledger_tokens"],
-                "provider_input_tokens": _as_dict(io_telemetry.get("codex_rollout")).get("provider_input_tokens"),
-                "provider_cached_input_tokens": _as_dict(io_telemetry.get("codex_rollout")).get(
-                    "provider_cached_input_tokens"
-                ),
+                "rollout_bytes": rollout_telemetry.get("rollout_bytes"),
+                "rollout_oversized": bool(rollout_telemetry.get("rollout_oversized")) if rollout_telemetry else False,
+                "provider_input_tokens": rollout_telemetry.get("provider_input_tokens"),
+                "provider_cached_input_tokens": rollout_telemetry.get("provider_cached_input_tokens"),
+                "last_context_input_tokens": rollout_telemetry.get("last_context_input_tokens"),
+                "last_context_cached_input_tokens": rollout_telemetry.get("last_context_cached_input_tokens"),
+                "native_compaction_count": rollout_telemetry.get("native_compaction_count"),
             },
         }
         history.append({"turn_key": turn_key, "recorded_at": _now_iso(), "receipt": public_receipt})

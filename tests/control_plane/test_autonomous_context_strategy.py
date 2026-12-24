@@ -1576,3 +1576,140 @@ def test_real_dsh_epoch_reset_adopts_only_the_independently_validated_session(
         rc, next_turn = run("dsh-epoch-next", "off", 0)
         assert rc == 0 and next_turn["status"] == "committed", next_turn
         assert opens[-1]["resume"] == expected
+
+
+def test_oversized_rollout_streams_context_telemetry_and_surfaces_in_contract(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Long-horizon rollouts > _MAX_ROLLOUT_INSPECT_BYTES must still expose live context tokens."""
+    from loopx.capabilities.context_strategy import turn_hooks
+    from loopx.control_plane.quota.codex_session_usage import (
+        CodexSessionUsageError,
+        read_codex_rollout_context_telemetry,
+    )
+
+    codex_home = tmp_path / "codex_home"
+    sessions_dir = codex_home / "sessions"
+    sessions_dir.mkdir(parents=True)
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    # Lower the bounded digest cap above the ~5 KiB epoch ledger but below the ~20 KiB rollout.
+    monkeypatch.setattr(turn_hooks, "_MAX_ROLLOUT_INSPECT_BYTES", 12 * 1024)
+
+    runtime_root = tmp_path / "runtime"
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    goal_id = "goal-oversized-rollout"
+    agent_id = "agent-longrun"
+    session_id = "sess-long-31mb"
+    _store_codex_cli_session(
+        runtime_root,
+        lineage={"goal_id": goal_id, "agent_id": agent_id, "todo_id": "todo_1"},
+        session_id=session_id,
+        session_scope="agent",
+        session_profile_digest="prof-1",
+        goal_ref={"goal_id": goal_id},
+    )
+
+    rollout_path = sessions_dir / f"rollout-2026-12-24-{session_id}.jsonl"
+    padding_line = json.dumps({"type": "event_msg", "payload": {"type": "agent_trace", "text": "x" * 16_000}})
+    lines = [
+        json.dumps({"type": "session_meta", "payload": {"id": session_id}}),
+        json.dumps({"type": "turn_context", "payload": {"model": "deepseek-flash"}}),
+        padding_line,
+        json.dumps({"type": "compacted", "payload": {"summary": "native compact 1"}}),
+        json.dumps({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 46_445_940, "cached_input_tokens": 45_600_000},
+                    "last_token_usage": {"input_tokens": 244_476, "cached_input_tokens": 240_128},
+                },
+            },
+        }),
+        # Transient 0-token marker right after compaction must not clobber the real 244,476 reading.
+        json.dumps({
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 46_445_940, "cached_input_tokens": 45_600_000},
+                    "last_token_usage": {"input_tokens": 0, "cached_input_tokens": 0},
+                },
+            },
+        }),
+    ]
+    rollout_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert rollout_path.stat().st_size > 12 * 1024
+
+    # Negative provenance check: mismatched session_id must fail closed.
+    with pytest.raises(CodexSessionUsageError, match="different session"):
+        read_codex_rollout_context_telemetry(rollout_path, expected_session_id="other-session")
+    empty_rollout = sessions_dir / "rollout-empty.jsonl"
+    empty_rollout.write_text(json.dumps({"type": "session_meta", "payload": {"id": "sess-empty"}}) + "\n", encoding="utf-8")
+    assert read_codex_rollout_context_telemetry(empty_rollout, expected_session_id="sess-empty") is None
+
+    plan = {
+        "host": {"kind": "codex-cli"},
+        "session": {"action": "resume", "context_policy": {"mode": "resume", "binding_scope": "agent"}},
+        "transaction": {"turn_key": "sha256:" + "a" * 64},
+        "route": {"selected_todo": {"todo_id": "todo_1"}},
+    }
+    result = {
+        "turn_key": "sha256:" + "a" * 64,
+        "result_kind": "validated_progress",
+        "summary": "Continued long-horizon run past 8 MiB rollout.",
+        "work_evidence": ["measured kernel"],
+        "validation_evidence": ["runner passed"],
+        "context_strategy_proposal_json": _proposal_json(
+            operator="EpochReset",
+            boundary="replan_checkpoint",
+            failure_facts=["branch A plateaued at 1092"],
+            open_obligations=["try vector packing"],
+        ),
+    }
+    receipt = evaluate_and_commit_turn_context_strategy(
+        plan=plan,
+        result=result,
+        evidence={"task_validation": {"ok": True}, "writeback": {"ok": True}},
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        project=workspace,
+        strategy_config={
+            "mode": "auto",
+            "enabled": True,
+            "exploratory_history_text": ("trace_step: plateau exploration log. " * 140),
+        },
+    )
+    st = receipt["source_telemetry"]
+    assert st["rollout_oversized"] is True, receipt
+    assert st["provider_input_tokens"] == 46_445_940
+    assert st["provider_cached_input_tokens"] == 45_600_000
+    assert st["last_context_input_tokens"] == 244_476
+    assert st["last_context_cached_input_tokens"] == 240_128
+    assert st["native_compaction_count"] == 1
+    assert receipt["core_adoption"]["adopted_operator"] == "EpochReset", receipt
+
+    # Next turn's context_strategy_contract exposes the observed public-safe context telemetry
+    # AND validates the ledger-backed EpochReset handoff even though the rollout is oversized.
+    turn_reg = context_strategy_turn_registration(
+        {
+            "host": {"kind": "codex-cli"},
+            "session": {"action": "resume", "context_policy": {"mode": "fresh", "binding_scope": "agent"}},
+            "transaction": {"turn_key": "sha256:" + "b" * 64},
+            "route": {"selected_todo": {"todo_id": "todo_1"}},
+        },
+        runtime_root=runtime_root,
+        goal_id=goal_id,
+        agent_id=agent_id,
+        strategy_config={"mode": "auto", "enabled": True},
+    )
+    produced = turn_reg.producer()
+    contract = produced["context_fields"]["context_strategy_contract"]
+    assert contract["observed_context_telemetry"]["last_context_input_tokens"] == 244_476
+    assert contract["observed_context_telemetry"]["native_compaction_count"] == 1
+    assert contract["observed_context_telemetry"]["rollout_oversized"] is True
+    assert contract["handoff_receipt"] is not None
+    assert contract["handoff_receipt"]["adopted_operator"] == "EpochReset"
