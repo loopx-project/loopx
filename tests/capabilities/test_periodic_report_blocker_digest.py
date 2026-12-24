@@ -21,8 +21,14 @@ from loopx.control_plane.coordination.runtime_shadow import (
 from loopx.control_plane.todos.mutation_api import add_goal_todo, update_goal_todo
 from tests.control_plane.canonical_authority_fixture import (
     initialize_canonical_authority,
-    isolate_sqlite_runtime,
+    managed_module_sqlite_runtime,
 )
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "blocker-digest-rt-"):
+        yield
 
 
 def _setup_goal(
@@ -32,7 +38,6 @@ def _setup_goal(
     goal_id: str = "demo-goal",
     provider: str = "sqlite",
 ) -> tuple[Path, Path]:
-    isolate_sqlite_runtime(tmp_path, monkeypatch)
     runtime_root = tmp_path / "runtime"
     state_file = tmp_path / "ACTIVE_GOAL_STATE.md"
     state_file.write_text(
