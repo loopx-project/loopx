@@ -406,6 +406,27 @@ def _extract_pass_score(
     return None, None, None, f"unsupported_score_mode:{score_mode}"
 
 
+def _validate_reverify_params(
+    *,
+    repeats: object,
+    max_score_delta: object,
+    timeout_seconds: object,
+    expected_score: object = None,
+) -> tuple[int, float, float, float | None]:
+    if isinstance(repeats, bool) or not isinstance(repeats, int) or repeats < 1:
+        raise ValueError("repeats must be an integer >= 1")
+    if not _is_finite_number(max_score_delta) or float(max_score_delta) < 0:
+        raise ValueError("max_score_delta must be finite and >= 0")
+    if not _is_finite_number(timeout_seconds) or float(timeout_seconds) <= 0:
+        raise ValueError("timeout_seconds must be finite and > 0")
+    parsed_expected: float | None = None
+    if expected_score is not None:
+        if not _is_finite_number(expected_score):
+            raise ValueError("expected_score must be finite")
+        parsed_expected = float(expected_score)
+    return repeats, float(max_score_delta), float(timeout_seconds), parsed_expected
+
+
 def reverify_with_frozen_judge(
     *,
     candidate_workspace: Path,
@@ -430,12 +451,12 @@ def reverify_with_frozen_judge(
     judge_label: str | None = None,
 ) -> dict[str, Any]:
     """Run isolated clean-restore frozen-judge re-verification and return a public-safe receipt."""
-    if repeats < 1:
-        raise ValueError("repeats must be >= 1")
-    if max_score_delta < 0 or not _is_finite_number(max_score_delta):
-        raise ValueError("max_score_delta must be finite and >= 0")
-    if timeout_seconds <= 0 or not _is_finite_number(timeout_seconds):
-        raise ValueError("timeout_seconds must be finite and > 0")
+    repeats, max_score_delta, timeout_seconds, expected_score = _validate_reverify_params(
+        repeats=repeats,
+        max_score_delta=max_score_delta,
+        timeout_seconds=timeout_seconds,
+        expected_score=expected_score,
+    )
     if not judge_command or any(not isinstance(tok, str) or not tok for tok in judge_command):
         raise ValueError("judge_command must be a non-empty sequence of non-empty strings")
     if score_mode not in ("reward_file", "stdout_json", "stdout_regex"):
@@ -719,6 +740,12 @@ def reverify_bench_ckpt_bundle(
     judge_label: str | None = None,
 ) -> dict[str, Any]:
     """Re-verify a sealed bench_ckpt bundle (or post-continuation workspace) against its sealed frozen judge."""
+    repeats, max_score_delta, timeout_seconds, expected_score = _validate_reverify_params(
+        repeats=repeats,
+        max_score_delta=max_score_delta,
+        timeout_seconds=timeout_seconds,
+        expected_score=expected_score,
+    )
     resolved_bundle = bundle_dir.resolve()
     checkpoint_path = resolved_bundle / "checkpoint.json"
     if not checkpoint_path.is_file():
@@ -758,7 +785,13 @@ def reverify_bench_ckpt_bundle(
     receipt_witness_ok, receipt_witness_err = _verify_component_witness(
         receipt_dir, artifact_witness.get("score_receipt")
     )
-    bundle_witness_ok = ext_witness_ok and receipt_witness_ok
+    ws_witness_ok = True
+    ws_witness_err: str | None = None
+    if candidate_workspace is None and "workspace" in artifact_witness:
+        ws_witness_ok, ws_witness_err = _verify_component_witness(
+            cand_dir, artifact_witness.get("workspace")
+        )
+    bundle_witness_ok = ext_witness_ok and receipt_witness_ok and ws_witness_ok
 
     if not bundle_witness_ok:
         failure_reasons: list[str] = []
@@ -766,6 +799,8 @@ def reverify_bench_ckpt_bundle(
             failure_reasons.append(f"bundle_external_state_witness_mismatch:{ext_witness_err}")
         if not receipt_witness_ok:
             failure_reasons.append(f"bundle_score_receipt_witness_mismatch:{receipt_witness_err}")
+        if not ws_witness_ok:
+            failure_reasons.append(f"bundle_workspace_witness_mismatch:{ws_witness_err}")
         norm_expected = expected_judge_digest.strip().lower() if expected_judge_digest else None
         if norm_expected and norm_expected.startswith("sha256:"):
             norm_expected = norm_expected.split(":", 1)[1]

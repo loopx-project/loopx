@@ -819,3 +819,86 @@ def test_single_repeat_marks_score_parity_unverified_and_blocks_gate(
     assert rep_two["reverification"]["scores"] == [42.0, 42.0]
     assert rep_two["reverification"]["score_spread"] == 0.0
     assert rep_two["reverification"]["score_parity_ok"] is True
+
+
+def test_parameter_validation_and_bundle_workspace_witness_fail_closed(
+    tmp_path: Path,
+) -> None:
+    cand_dir, judge_dir = _setup_deterministic_pair(tmp_path)
+
+    # Boolean / fractional repeats and non-numeric / non-finite thresholds MUST raise ValueError (never TypeError).
+    for bad_repeats in (True, False, 0, -2, 1.5, "2"):
+        with pytest.raises(ValueError, match="repeats"):
+            reverify_with_frozen_judge(
+                candidate_workspace=cand_dir,
+                judge_root=judge_dir,
+                judge_command=[sys.executable, "judge.py"],
+                repeats=bad_repeats,  # type: ignore[arg-type]
+            )
+    for bad_delta in (True, -0.1, float("nan"), float("inf"), "0.0"):
+        with pytest.raises(ValueError, match="max_score_delta"):
+            reverify_with_frozen_judge(
+                candidate_workspace=cand_dir,
+                judge_root=judge_dir,
+                judge_command=[sys.executable, "judge.py"],
+                max_score_delta=bad_delta,  # type: ignore[arg-type]
+            )
+    for bad_timeout in (True, 0.0, -5.0, float("nan"), float("inf"), "10"):
+        with pytest.raises(ValueError, match="timeout_seconds"):
+            reverify_with_frozen_judge(
+                candidate_workspace=cand_dir,
+                judge_root=judge_dir,
+                judge_command=[sys.executable, "judge.py"],
+                timeout_seconds=bad_timeout,  # type: ignore[arg-type]
+            )
+    for bad_expected in (True, float("nan"), float("inf"), "1098"):
+        with pytest.raises(ValueError, match="expected_score"):
+            reverify_with_frozen_judge(
+                candidate_workspace=cand_dir,
+                judge_root=judge_dir,
+                judge_command=[sys.executable, "judge.py"],
+                expected_score=bad_expected,  # type: ignore[arg-type]
+            )
+
+    # Sealed bundle with a workspace witness MUST validate parameter bounds even when witness fails,
+    # and MUST fail closed on workspace tampering before executing any judge pass.
+    bundle = _make_sealed_bench_ckpt_bundle(tmp_path / "ws_witness_bundle")
+    ckpt_path = bundle / "checkpoint.json"
+    ckpt = json.loads(ckpt_path.read_text(encoding="utf-8"))
+    sol_bytes = (bundle / "components" / "workspace" / "solution.py").read_bytes()
+    ckpt["artifact_witness"]["workspace"] = [
+        {"path": "", "kind": "directory", "mode": 448},
+        {
+            "path": "solution.py",
+            "kind": "file",
+            "mode": 420,
+            "size": len(sol_bytes),
+            "sha256": hashlib.sha256(sol_bytes).hexdigest(),
+        },
+    ]
+    ckpt_path.write_text(json.dumps(ckpt, indent=2), encoding="utf-8")
+
+    # Clean workspace witness passes self-verification.
+    clean_rep = reverify_bench_ckpt_bundle(bundle_dir=bundle, repeats=2)
+    assert clean_rep["passed"] is True
+    assert clean_rep["judge_integrity"]["bundle_witness_ok"] is True
+
+    # Tampered workspace fails closed BEFORE judge execution.
+    (bundle / "components" / "workspace" / "solution.py").write_text("SCORE = 1098\n# tampered\n", encoding="utf-8")
+    tampered_ws = reverify_bench_ckpt_bundle(bundle_dir=bundle, repeats=2)
+    assert tampered_ws["passed"] is False
+    assert tampered_ws["judge_integrity"]["bundle_witness_ok"] is False
+    assert tampered_ws["reverification"]["repeats_executed"] == 0
+    assert any(r.startswith("bundle_workspace_witness_mismatch:") for r in tampered_ws["failure_reasons"])
+
+    # Invalid expected_score on a tampered bundle MUST still raise ValueError rather than emit NaN JSON.
+    with pytest.raises(ValueError, match="expected_score"):
+        reverify_bench_ckpt_bundle(bundle_dir=bundle, repeats=2, expected_score=float("nan"))
+
+    # Post-continuation candidate_workspace override still bypasses the sealed workspace witness as designed.
+    post_ws = tmp_path / "post_ws_ok"
+    post_ws.mkdir()
+    (post_ws / "solution.py").write_text("SCORE = 1050\n", encoding="utf-8")
+    override_rep = reverify_bench_ckpt_bundle(bundle_dir=bundle, candidate_workspace=post_ws, repeats=2)
+    assert override_rep["passed"] is True
+    assert override_rep["reverification"]["scores"] == [1050.0, 1050.0]
