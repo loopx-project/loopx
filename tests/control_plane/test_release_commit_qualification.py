@@ -1572,3 +1572,57 @@ def test_qualify_release_commit_prefers_short_posix_tmp_base_over_long_default(
             )
             == "/tmp"
         )
+
+
+def test_command_with_default_sigint_restores_child_signal_only_under_posix_sig_ign(
+    tmp_path: Path,
+) -> None:
+    import signal
+    from scripts import qualify_release_commit as runner
+
+    base_cmd = [sys.executable, "-m", "pytest", "-q"]
+    assert runner._command_with_default_sigint(
+        base_cmd, sigint_handler=signal.SIG_DFL, os_name="posix"
+    ) == base_cmd
+    assert runner._command_with_default_sigint(
+        base_cmd, sigint_handler=signal.SIG_IGN, os_name="nt"
+    ) == base_cmd
+    wrapped = runner._command_with_default_sigint(
+        base_cmd, sigint_handler=signal.SIG_IGN, os_name="posix"
+    )
+    assert wrapped[:2] == [sys.executable, "-c"]
+    assert "SIG_DFL" in wrapped[2]
+    assert wrapped[3:] == ["-m", "pytest", "-q"]
+
+    if os.name != "posix":
+        return
+
+    # Real POSIX proof: a parent process running with SIGINT=SIG_IGN (as in a
+    # non-interactive background shell) still delivers SIGINT cleanly to nested
+    # children launched through _command_with_default_sigint.
+    child_probe = tmp_path / "sigint_child_probe.py"
+    child_probe.write_text(
+        "import os, signal, sys\n"
+        "assert signal.getsignal(signal.SIGINT) is not signal.SIG_IGN, 'inherited SIG_IGN'\n"
+        "os.kill(os.getpid(), signal.SIGINT)\n"
+        "sys.exit(0)\n",
+        encoding="utf-8",
+    )
+    parent_script = (
+        "import json, signal, subprocess, sys\n"
+        "from scripts import qualify_release_commit as runner\n"
+        "signal.signal(signal.SIGINT, signal.SIG_IGN)\n"
+        f"raw = subprocess.run([sys.executable, {str(child_probe)!r}], capture_output=True, text=True)\n"
+        f"fixed = subprocess.run(runner._command_with_default_sigint([sys.executable, {str(child_probe)!r}]), capture_output=True, text=True)\n"
+        "print(json.dumps({'raw_rc': raw.returncode, 'fixed_rc': fixed.returncode}))\n"
+    )
+    completed = subprocess.run(
+        [sys.executable, "-c", parent_script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    observed = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert observed["raw_rc"] != -signal.SIGINT
+    assert observed["fixed_rc"] == -signal.SIGINT
