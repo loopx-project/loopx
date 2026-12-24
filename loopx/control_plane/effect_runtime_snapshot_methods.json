@@ -50,6 +50,8 @@
   "explore.checkpoint_ratchet.evaluate",
   "work_item.external_progress_review.evaluate",
   "goals.goal_channel_projection.policy",
+  "goal.acceptance_observation.project",
+  "goal.artifact_lifecycle.project",
   "goal.lifecycle_board.project",
   "goal.vision_packet.compact",
   "handoff.fragments.evaluate",
