@@ -1,6 +1,6 @@
 /** How threads are arranged in the sidebar. Pure, so it can be tested directly. */
 import type { Attention } from '@calli/extension-api';
-import type { AgentInfo, ExternalSession, Section, Thread } from './api';
+import { ApiError, type AgentInfo, type ExternalSession, type Section, type Thread } from './api';
 import { folderName } from './paths';
 import { goalDisplayTitle } from './loopx/goal-summary';
 import { goalOf } from './loopx/launch';
@@ -1083,4 +1083,27 @@ export function buildMerged(sources: HostSource[], search: string, now: Date, se
     // A remembered list being refreshed reads as it is; one that cannot be refreshed says so.
     notes: sources.filter((s) => s.state === 'loading' || s.state === 'failed' || s.state === 'offline'),
   };
+}
+
+/** Map a failed external-session import to a concise sidebar alert and optional retry action. */
+export function externalImportError(
+  title: string,
+  error: unknown,
+  retry: () => void,
+): { message: string; retry?: () => void } {
+  if (error instanceof ApiError) {
+    if (error.status === 409) {
+      return { message: t('sidebar.externalAlreadyImported', title) };
+    }
+    const reason = error.message.trim();
+    if (error.status === 403) {
+      return {
+        message: reason ? t('sidebar.externalFailedReason', title, reason) : t('sidebar.externalFailed', title),
+      };
+    }
+    if (reason) {
+      return { message: t('sidebar.externalFailedReason', title, reason), retry };
+    }
+  }
+  return { message: t('sidebar.externalFailed', title), retry };
 }

@@ -2250,6 +2250,8 @@ export const en: Messages = {
   'sidebar.externalHint': 'A conversation this machine already has; click to bring it in and continue',
   'sidebar.externalImporting': 'Bringing in…',
   'sidebar.externalFailed': (title: string) => `Could not bring in “${title}”`,
+  'sidebar.externalFailedReason': (title: string, reason: string) => `Could not bring in “${title}”: ${reason}`,
+  'sidebar.externalAlreadyImported': (title: string) => `“${title}” is already in your conversations`,
   'sidebar.moreExternal': 'Show more local conversations',
   'sidebar.worktree': (branch: string) => `Worktree ${branch}`,
   'sidebar.inWorktree': (branch: string) => `In a worktree, branch ${branch}`,

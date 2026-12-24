@@ -199,7 +199,7 @@ import { machineSummaries, threadMachine, parseThreadLink } from './extensions/p
 import { createThreadFeed } from './extensions/thread-feed';
 import { cachedAgentMarks, cachedThreads, rememberAgentMarks, rememberThreads } from './thread-cache';
 import { cachedAgents, cachedDraft, cachedLoopAgent, cachedModels, rememberAgents, rememberDraft, rememberLoopAgent, rememberModels } from './host-cache';
-import { clampSidebarWidth, defaultSidebarWidth, forkGroupsByRoot, initialDraftMain, isLoopxRow, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
+import { clampSidebarWidth, defaultSidebarWidth, externalImportError, forkGroupsByRoot, initialDraftMain, isLoopxRow, ownRows, savedKindFilter, savedSidebarWidth, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, type HostSource } from './sidebar';
 import { enabledViews, extensionHash, looksLikeExtensionRoute, resolveExtensionRoute } from './extensions/routes';
 import { AgentPicker, type DiscoveredAccount, type DiscoveredAgent, MemberModel, imagesBlocked, imagesNote, modelName, offeredAgent, offeredAgents, fitDraftModelPreference, ModelPicker, PermissionPicker, UsageMeter, WorkspacePicker } from './components/Pickers';
 import { Sidebar, SIDEBAR_SHORTCUT } from './components/Sidebar';
@@ -639,7 +639,7 @@ function Hub({ token, onToken, connect, hostId = null, onHost, start, update, sh
         setImportingExternal(null);
         // A bad token ends the session; anything else is said beside the rows, where the click was.
         if (e instanceof AuthError) handleError(e);
-        else setExternalError({ message: t('sidebar.externalFailed', session.title || session.cwd), retry: () => importExternal(session) });
+        else setExternalError(externalImportError(session.title || session.cwd, e, () => importExternal(session)));
       });
   };
   // Folders last chosen for members on each machine, offered first next time.

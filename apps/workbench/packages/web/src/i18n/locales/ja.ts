@@ -2246,6 +2246,8 @@ export const ja: Messages = {
   'sidebar.externalHint': 'このマシンにある会話。クリックで取り込んで続けます',
   'sidebar.externalImporting': '取り込み中…',
   'sidebar.externalFailed': (title: string) => `「${title}」を取り込めませんでした`,
+  'sidebar.externalFailedReason': (title: string, reason: string) => `「${title}」を取り込めませんでした：${reason}`,
+  'sidebar.externalAlreadyImported': (title: string) => `「${title}」はすでに会話一覧にあります`,
   'sidebar.moreExternal': 'ローカルの会話をさらに表示',
   'sidebar.worktree': (branch: string) => `worktree ${branch}`,
   'sidebar.inWorktree': (branch: string) => `worktree 内、ブランチ ${branch}`,
