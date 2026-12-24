@@ -2246,3 +2246,309 @@ def test_unmeasurable_and_unsupported_hosts_fail_closed_to_keep_raw(tmp_path: Pa
     assert "rendered_prompt_delivered_tokens" not in run_res["epoch_prefetch"]
     assert len(seen_host_requests) == 1
     assert seen_host_requests[0]["epoch_prefetch"]["operator"] == "KeepRaw"
+
+
+@pytest.mark.parametrize("session_source", ["compact", "clear"])
+def test_codex_context_hook_direct_session_start_binds_rotated_epoch_and_avoids_stale_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_source: str,
+) -> None:
+    """Direct SessionStart(compact|clear) without prior PreCompact must bind EpochReset to the rotated epoch."""
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    raw_history = [{"turn": idx, "log": f"verbose exploratory tool output row {idx} " * 4} for idx in range(60)]
+
+    capture_file_1 = tmp_path / "capture-1.json"
+    capture_sha_1 = write_decision_capture(
+        capture_file_1,
+        {"ok": True, "summary": {"next_probe": "epoch-2 fresh summary"}, "exploratory_history": raw_history},
+    )
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-1",
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+            "candidate": {"capture_bytes_verified": True},
+            "recovery": {"path": str(capture_file_1), "sha256": capture_sha_1, "command": f"read {capture_file_1}"},
+        },
+    )
+
+    def build_event(capture_file: Path, capture_sha: str) -> dict:
+        return {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "hook_event_name": "SessionStart",
+            "source": session_source,
+            "epoch_prefetch": {
+                "enabled": True,
+                "initiator": "turn_driver",
+                "timeout_ms": 10000,
+                "max_output_bytes": 4096,
+                "prefetch_command": [
+                    sys.executable,
+                    "-m",
+                    "loopx.cli",
+                    "--format",
+                    "json",
+                    "quota",
+                    "context-read",
+                    "--capture-file",
+                    str(capture_file),
+                    "--capture-sha256",
+                    capture_sha,
+                    "--select",
+                    "/summary",
+                ],
+                "reclaimed_turns": 25,
+                "dropped_failures": 1,
+                "failure_facts": ["fact-1"],
+                "open_obligations": ["ob-1"],
+            },
+        }
+
+    event1 = build_event(capture_file_1, capture_sha_1)
+
+    # 1. Direct SessionStart rotates epoch-1 -> epoch_2 and runs prefetch under epoch_2.
+    res1 = codex_context.codex_context_hook(str(ctx_dir), event1)
+    disk1 = codex_context._state(ctx_dir)
+    epoch_2 = disk1["context_epoch"]
+    ep1 = res1["hookSpecificOutput"]["epochPrefetch"]
+    assert epoch_2 != "epoch-1"
+    assert ep1["context_epoch"] == epoch_2
+    assert ep1["operator"] == "EpochReset"
+    assert ep1["executed"] is True
+    assert ep1["replayed"] is False
+    assert "epoch-2 fresh summary" in res1["hookSpecificOutput"]["additionalContext"]
+    assert disk1["epoch_prefetch"]["context_epoch"] == epoch_2
+    assert disk1["epoch_prefetch"]["receipt_sha256"] == ep1["receipt_sha256"]
+
+    # 2. Exact replay of SessionStart(compact|clear) MUST replay epoch_2 without re-executing.
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+    orig_run = ep_mod.run_bounded_prefetch_subprocess
+
+    def fail_if_executed(*args, **kwargs):
+        raise AssertionError("prefetch_command must never re-execute on same-epoch replay")
+
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", fail_if_executed)
+    res2 = codex_context.codex_context_hook(str(ctx_dir), event1)
+    ep2 = res2["hookSpecificOutput"]["epochPrefetch"]
+    assert ep2["context_epoch"] == epoch_2
+    assert ep2["executed"] is False
+    assert ep2["replayed"] is True
+    assert ep2["receipt_sha256"] == ep1["receipt_sha256"]
+    assert "epoch-2 fresh summary" in res2["hookSpecificOutput"]["additionalContext"]
+
+    # 3. After re-establishing candidate in epoch_2 with a newer capture, a second direct
+    #    SessionStart rotates epoch_2 -> epoch_3 and MUST execute fresh prefetch instead of
+    #    replaying stale epoch_2 output.
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", orig_run)
+    capture_file_2 = tmp_path / "capture-2.json"
+    capture_sha_2 = write_decision_capture(
+        capture_file_2,
+        {"ok": True, "summary": {"next_probe": "epoch-3 brand new summary"}, "exploratory_history": raw_history},
+    )
+    disk2 = codex_context._state(ctx_dir)
+    disk2["candidate"] = {"capture_bytes_verified": True}
+    disk2["recovery"] = {"path": str(capture_file_2), "sha256": capture_sha_2, "command": f"read {capture_file_2}"}
+    codex_context._save(ctx_dir, disk2)
+
+    res3 = codex_context.codex_context_hook(str(ctx_dir), build_event(capture_file_2, capture_sha_2))
+    disk3 = codex_context._state(ctx_dir)
+    epoch_3 = disk3["context_epoch"]
+    ep3 = res3["hookSpecificOutput"]["epochPrefetch"]
+    assert epoch_3 not in {"epoch-1", epoch_2}
+    assert ep3["context_epoch"] == epoch_3
+    assert ep3["operator"] == "EpochReset"
+    assert ep3["executed"] is True
+    assert ep3["replayed"] is False
+    assert ep3["receipt_sha256"] != ep1["receipt_sha256"]
+    assert "epoch-3 brand new summary" in res3["hookSpecificOutput"]["additionalContext"]
+    assert "epoch-2 fresh summary" not in res3["hookSpecificOutput"]["additionalContext"]
+
+
+def test_codex_context_hook_lifecycle_failure_skips_epoch_prefetch_and_keeps_journal_discarded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When lifecycle update fails and discards session.json, hook must fall back to raw recovery."""
+    from loopx.control_plane import effect_runtime
+    from loopx.control_plane.quota import turn_envelope
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    capture_file = tmp_path / "capture.json"
+    capture_sha = write_decision_capture(capture_file, {"big_payload": "data " * 500})
+    summary_file = tmp_path / "summary.txt"
+    summary_file.write_text("must not run", encoding="utf-8")
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-1",
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+            "candidate": {"capture_bytes_verified": True},
+            "recovery": {"path": str(capture_file), "sha256": capture_sha, "command": f"read {capture_file}"},
+        },
+    )
+
+    def fail_lifecycle(*args, **kwargs):
+        raise effect_runtime.EffectRuntimeRemoteError("simulated lifecycle failure")
+
+    def fail_if_prefetch_runs(*args, **kwargs):
+        raise AssertionError("epoch_prefetch must not execute after lifecycle failure")
+
+    monkeypatch.setattr(turn_envelope, "update_native_context_lifecycle", fail_lifecycle)
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", fail_if_prefetch_runs)
+
+    res = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "hook_event_name": "SessionStart",
+            "source": "compact",
+            "epoch_prefetch": {
+                "enabled": True,
+                "initiator": "turn_driver",
+                "timeout_ms": 2000,
+                "max_output_bytes": 256,
+                "prefetch_command": ["cat", str(summary_file)],
+                "baseline_bytes": 5000,
+            },
+        },
+    )
+    hook_out = res["hookSpecificOutput"]
+    assert "epochPrefetch" not in hook_out
+    assert f"read {capture_file}" in hook_out["additionalContext"]
+    assert not (ctx_dir / "session.json").exists()
+
+
+def test_resolve_codex_context_epoch_prefetch_hook_uses_locked_state_and_rejects_session_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Locked on-disk state is authoritative for context_epoch and blocks cross-session clobbering."""
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    capture_file = tmp_path / "capture.json"
+    capture_sha = write_decision_capture(capture_file, {"big_payload": "data " * 500})
+    summary_file = tmp_path / "summary.txt"
+    summary_file.write_text("locked epoch summary", encoding="utf-8")
+    recovery = {"path": str(capture_file), "sha256": capture_sha, "command": f"read {capture_file}"}
+    cfg = {
+        "enabled": True,
+        "initiator": "turn_driver",
+        "timeout_ms": 2000,
+        "max_output_bytes": 256,
+        "prefetch_command": ["cat", str(summary_file)],
+        "baseline_bytes": 5000,
+    }
+
+    # Case 1: On-disk journal already moved to epoch-locked while caller snapshot holds stale epoch-old.
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s1",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-locked",
+            "goal_id": "goal-a",
+            "agent_id": "agent-a",
+        },
+    )
+    out = ep_mod.resolve_codex_context_epoch_prefetch_hook(
+        directory=str(ctx_dir),
+        hook_name="SessionStart",
+        state={"session_id": "s1", "cwd": str(tmp_path), "context_epoch": "epoch-old", "goal_id": "goal-a", "agent_id": "agent-a"},
+        event={"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "compact", "epoch_prefetch": cfg},
+        recovery=recovery,
+        lock_ctx=codex_context._locked,
+        read_state_fn=codex_context._state,
+        save_state_fn=codex_context._save,
+        continuation_text=f"read {capture_file}",
+        raw_recovery_text=f"raw {capture_file}",
+    )
+    assert out is not None
+    assert out["hookSpecificOutput"]["epochPrefetch"]["context_epoch"] == "epoch-locked"
+    assert codex_context._state(ctx_dir)["epoch_prefetch"]["context_epoch"] == "epoch-locked"
+
+    # Case 2: Concurrent session s2 replaced session.json; s1 prefetch must fail closed without touching s2.
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s2",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-s2",
+            "goal_id": "goal-b",
+            "agent_id": "agent-b",
+        },
+    )
+
+    def fail_if_executed(*args, **kwargs):
+        raise AssertionError("prefetch_command must not run after concurrent session replacement")
+
+    monkeypatch.setattr(ep_mod, "run_bounded_prefetch_subprocess", fail_if_executed)
+    mismatched = ep_mod.resolve_codex_context_epoch_prefetch_hook(
+        directory=str(ctx_dir),
+        hook_name="SessionStart",
+        state={"session_id": "s1", "cwd": str(tmp_path), "context_epoch": "epoch-locked", "goal_id": "goal-a", "agent_id": "agent-a"},
+        event={"session_id": "s1", "cwd": str(tmp_path), "hook_event_name": "SessionStart", "source": "compact", "epoch_prefetch": cfg},
+        recovery=recovery,
+        lock_ctx=codex_context._locked,
+        read_state_fn=codex_context._state,
+        save_state_fn=codex_context._save,
+        continuation_text=f"read {capture_file}",
+        raw_recovery_text=f"raw {capture_file}",
+    )
+    assert mismatched is None
+    s2_disk = codex_context._state(ctx_dir)
+    assert s2_disk["session_id"] == "s2"
+    assert "epoch_prefetch" not in s2_disk
+
+
+def test_codex_context_hook_session_switch_passes_post_transition_state_to_quiet_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Switching to a new session on SessionStart must not leak prior session metadata to quiet_turn."""
+    from loopx.control_plane.turn_driver import epoch_prefetch as ep_mod
+
+    ctx_dir = tmp_path / "codex-ctx"
+    ctx_dir.mkdir(mode=0o700)
+    codex_context._save(
+        ctx_dir,
+        {
+            "session_id": "s-old",
+            "cwd": str(tmp_path),
+            "context_epoch": "epoch-old",
+            "goal_id": "goal-old",
+            "agent_id": "agent-old",
+        },
+    )
+    seen_states: list[dict] = []
+
+    def spy_quiet_turn(*, state, **kwargs):
+        seen_states.append(dict(state))
+        return None
+
+    monkeypatch.setattr(ep_mod, "resolve_codex_context_quiet_turn_hook", spy_quiet_turn)
+    res = codex_context.codex_context_hook(
+        str(ctx_dir),
+        {
+            "session_id": "s-new",
+            "cwd": str(tmp_path),
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "quiet_turn": True,
+        },
+    )
+    assert res == {}
+    assert len(seen_states) == 1
+    assert seen_states[0]["session_id"] == "s-new"
+    assert "goal_id" not in seen_states[0]
+    assert "agent_id" not in seen_states[0]
+    assert seen_states[0]["context_epoch"] != "epoch-old"
