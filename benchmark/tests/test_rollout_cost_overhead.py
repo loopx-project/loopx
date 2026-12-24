@@ -8,6 +8,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from benchmark.runtime.rollout_cost_overhead import (
     SCHEMA_VERSION,
     analyze_rollout_file,
@@ -727,3 +729,78 @@ def test_shell_comment_preserves_newline_boundary_for_following_loopx_command(
     assert is_control_plane_tool_call("exec", "echo ready # loopx status\npython3 solve.py") is False
     assert is_control_plane_tool_call("exec", 'echo "ready # note\nloopx status"') is False
     assert is_control_plane_tool_call("exec", "echo 'ready # note\nloopx status'") is False
+
+
+def test_non_finite_and_boolean_parameters_and_floats_fail_closed() -> None:
+    sample_lines = _jsonl(_synthetic_rollout_records(heavy_control_plane=False))
+
+    # Non-finite or boolean gap threshold / overhead limit / min active seconds MUST raise ValueError.
+    for bad_gap in (float("nan"), float("inf"), float("-inf"), True, False, 0.0, -1.0):
+        with pytest.raises(ValueError, match="active_gap_threshold_seconds"):
+            analyze_rollout_lines(sample_lines, active_gap_threshold_seconds=bad_gap)  # type: ignore[arg-type]
+
+    for bad_ratio in (float("nan"), float("inf"), True, False, 0.0, -0.05, 1.5):
+        with pytest.raises(ValueError, match="max_control_plane_overhead_ratio"):
+            analyze_rollout_lines(sample_lines, max_control_plane_overhead_ratio=bad_ratio)  # type: ignore[arg-type]
+
+    for bad_min in (float("nan"), float("inf"), True, False, 0.0, -10.0):
+        with pytest.raises(ValueError, match="min_active_compute_seconds"):
+            analyze_rollout_lines(sample_lines, min_active_compute_seconds=bad_min)  # type: ignore[arg-type]
+
+    # Overflowing wall time text in tool output MUST NOT inject Infinity into wall overhead stats.
+    overflow_records = [
+        {
+            "timestamp": "2026-12-22T00:00:00Z",
+            "type": "event_msg",
+            "payload": {"type": "task_started"},
+        },
+        {
+            "timestamp": "2026-12-22T00:00:05Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call",
+                "name": "exec",
+                "call_id": "c_over",
+                "input": "loopx status",
+            },
+        },
+        {
+            "timestamp": "2026-12-22T00:00:10Z",
+            "type": "response_item",
+            "payload": {
+                "type": "custom_tool_call_output",
+                "call_id": "c_over",
+                "output": f"Wall time {'9' * 400}.0 seconds\nok",
+            },
+        },
+        {
+            "timestamp": "2026-12-22T00:00:20Z",
+            "type": "event_msg",
+            "payload": {"type": "task_complete", "duration_ms": 20000},
+        },
+    ]
+    rep = analyze_rollout_lines(_jsonl(overflow_records))
+    # Must serialize as strict RFC 8259 JSON (allow_nan=False) and fall back to timestamp delta (5.0s).
+    encoded = json.dumps(rep, allow_nan=False)
+    assert "Infinity" not in encoded and "NaN" not in encoded
+    assert rep["control_plane_overhead"]["control_plane_tool_wall_seconds"] == pytest.approx(5.0)
+
+    # Non-finite ratios in synthetic report mappings MUST be ignored by to_experiment_board_effort.
+    board_effort = to_experiment_board_effort(
+        {
+            "active_clock": {
+                "active_compute_ms": 1000,
+                "excluded_non_active_ms": 200,
+                "raw_wall_span_seconds": float("inf"),
+            },
+            "control_plane_overhead": {
+                "control_plane_wall_overhead_ratio": float("inf"),
+                "control_plane_context_overhead_ratio": 0.02,
+                "control_plane_tool_overhead_ratio": float("nan"),
+            },
+        }
+    )
+    assert board_effort["duration_ms"] == 1200
+    assert "control_plane_wall_overhead_ratio" not in board_effort
+    assert "control_plane_tool_overhead_ratio" not in board_effort
+    assert board_effort["control_plane_context_overhead_ratio"] == pytest.approx(0.02)

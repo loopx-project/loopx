@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import re
 import shlex
 import sys
@@ -85,7 +86,7 @@ def _as_non_neg_int(value: object) -> int | None:
 def _as_non_neg_float(value: object) -> float | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)) and value >= 0:
+    if isinstance(value, (int, float)) and math.isfinite(value) and value >= 0:
         return float(value)
     return None
 
@@ -103,7 +104,11 @@ def _parse_iso_timestamp_seconds(value: object) -> float | None:
 
 
 def _safe_ratio(numerator: float, denominator: float) -> float | None:
-    if denominator <= 0:
+    if (
+        not math.isfinite(numerator)
+        or not math.isfinite(denominator)
+        or denominator <= 0
+    ):
         return None
     return round(numerator / denominator, 6)
 
@@ -139,12 +144,20 @@ def _extract_command_text(tool_name: str, payload: Mapping[str, Any]) -> tuple[s
     return "", 0
 
 
+def _parse_wall_time_seconds(text: str) -> float | None:
+    match = _WALL_TIME_TEXT_RE.search(text[:512])
+    if not match:
+        return None
+    parsed = float(match.group(1))
+    if not math.isfinite(parsed) or parsed < 0.0:
+        return None
+    return parsed
+
+
 def _extract_output_stats(output: object) -> tuple[int, float | None]:
     """Return total output character length and optional embedded wall-time seconds."""
     if isinstance(output, str):
-        match = _WALL_TIME_TEXT_RE.search(output[:512])
-        str_wall = float(match.group(1)) if match else None
-        return len(output), str_wall
+        return len(output), _parse_wall_time_seconds(output)
     if isinstance(output, list):
         total_chars = 0
         list_wall: float | None = None
@@ -154,15 +167,11 @@ def _extract_output_stats(output: object) -> tuple[int, float | None]:
                 if isinstance(text, str):
                     total_chars += len(text)
                     if idx == 0 and list_wall is None:
-                        match = _WALL_TIME_TEXT_RE.search(text[:512])
-                        if match:
-                            list_wall = float(match.group(1))
+                        list_wall = _parse_wall_time_seconds(text)
             elif isinstance(item, str):
                 total_chars += len(item)
                 if idx == 0 and list_wall is None:
-                    match = _WALL_TIME_TEXT_RE.search(item[:512])
-                    if match:
-                        list_wall = float(match.group(1))
+                    list_wall = _parse_wall_time_seconds(item)
         return total_chars, list_wall
     if isinstance(output, Mapping):
         encoded = json.dumps(output, sort_keys=True, ensure_ascii=False)
@@ -474,12 +483,27 @@ def analyze_rollout_lines(
     min_active_compute_seconds: float = DEFAULT_MIN_ACTIVE_COMPUTE_SECONDS,
 ) -> dict[str, Any]:
     """Stream-parse Codex rollout JSONL lines into a public-safe cost & overhead report."""
-    if active_gap_threshold_seconds <= 0:
-        raise ValueError("active_gap_threshold_seconds must be > 0")
-    if not (0.0 < max_control_plane_overhead_ratio <= 1.0):
-        raise ValueError("max_control_plane_overhead_ratio must be in (0, 1]")
-    if min_active_compute_seconds <= 0:
-        raise ValueError("min_active_compute_seconds must be > 0")
+    if (
+        isinstance(active_gap_threshold_seconds, bool)
+        or not isinstance(active_gap_threshold_seconds, (int, float))
+        or not math.isfinite(active_gap_threshold_seconds)
+        or active_gap_threshold_seconds <= 0
+    ):
+        raise ValueError("active_gap_threshold_seconds must be finite and > 0")
+    if (
+        isinstance(max_control_plane_overhead_ratio, bool)
+        or not isinstance(max_control_plane_overhead_ratio, (int, float))
+        or not math.isfinite(max_control_plane_overhead_ratio)
+        or not (0.0 < max_control_plane_overhead_ratio <= 1.0)
+    ):
+        raise ValueError("max_control_plane_overhead_ratio must be finite and in (0, 1]")
+    if (
+        isinstance(min_active_compute_seconds, bool)
+        or not isinstance(min_active_compute_seconds, (int, float))
+        or not math.isfinite(min_active_compute_seconds)
+        or min_active_compute_seconds <= 0
+    ):
+        raise ValueError("min_active_compute_seconds must be finite and > 0")
 
     safe_label = _sanitize_label(rollout_label, "rollout.jsonl")
     hasher = hashlib.sha256() if rollout_sha256 is None else None
