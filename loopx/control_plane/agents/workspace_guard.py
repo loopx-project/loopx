@@ -178,6 +178,7 @@ def capture_delivery_workspace(
     local_goal_id: str | None = None,
     local_project_root: Path | None = None,
     repository_source: str | None = None,
+    _layout_out: dict[Path, _GitWorktree] | None = None,
 ) -> dict[str, Any] | None:
     """Capture a compact, credential-free delivery workspace identity.
 
@@ -199,6 +200,8 @@ def capture_delivery_workspace(
     facts = _git_worktree_facts(path, include_head=True)
     if facts is None:
         return None
+    if _layout_out is not None:
+        _layout_out[path] = facts
     task_repository, origin_absent = _git_origin(path)
     if (
         origin_absent
@@ -434,8 +437,6 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     """Identify possible repository work. Only a current workspace guard authorizes repair."""
     if str(candidate.get("task_class") or "").strip().lower() == "continuous_monitor":
         return False
-    if isinstance(candidate.get("task_repository"), str) and candidate["task_repository"].strip():
-        return True
     if candidate.get("required_write_scopes"):
         return True
     action_kind = str(candidate.get("action_kind") or "").strip().lower()
@@ -443,8 +444,9 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
         tuple(f"{prefix}_" for prefix in PEER_WRITE_ACTION_KINDS)
     ):
         return True
+    repository = candidate.get("task_repository")
     if candidate.get("task_class") != "advancement_task" or not candidate.get("todo_id"):
-        return False
+        return bool(isinstance(repository, str) and repository.strip())
     # Missing write declarations do not exempt accountable progress from
     # settlement. Use the same typed exceptions as refresh, including checks.
     from ..quota.settlement_workspace_causality import (
@@ -453,10 +455,12 @@ def peer_candidate_requires_worktree(candidate: Mapping[str, Any]) -> bool:
     )
 
     contract = build_delivery_workspace_causality(candidate)
-    if not contract or contract["requirement"] == "not_required":
+    if not contract:
+        return bool(repository)
+    if contract["requirement"] == "not_required":
         return False
     return not uses_registered_verification_workspace(
-        contract, task_repository=None, explicit_peer_worktree_requirement=None,
+        contract, task_repository=repository, explicit_peer_worktree_requirement=None,
     )
 
 
@@ -466,6 +470,7 @@ def observe_goal_local_workspace(
     allowed_write_scopes: list[str] | None = None,
     *,
     captured_out: dict[str, Any] | None = None,
+    _layout_out: dict[Path, _GitWorktree] | None = None,
 ) -> dict[str, Any]:
     """Reuse the registered workspace identity and project its existing grants."""
     empty: dict[str, Any] = {}
@@ -479,7 +484,7 @@ def observe_goal_local_workspace(
     if not root.is_absolute():
         return empty
     snapshot = capture_delivery_workspace(
-        root, local_goal_id=str(goal_id), local_project_root=root
+        root, local_goal_id=str(goal_id), local_project_root=root, _layout_out=_layout_out,
     )
     if captured_out is not None:
         captured_out.clear()
@@ -514,6 +519,16 @@ def workspace_guard_missing_task_repository(
     )
 
 
+def repository_execution_holds(
+    goal: dict[str, Any], agent_id: str, candidates: list[dict[str, Any]], workspace: Path,
+) -> set[str]:
+    """Narrow a fresh offer without changing ownership, history or settlement recovery."""
+    identity = {"agent_id": agent_id, "registered_agents": registered_agent_ids_for_goal(goal)}
+    return {row["todo_id"] for row in candidates if build_agent_workspace_guard(
+        goal, identity, selected_todo=row, current_path=workspace,
+    )}
+
+
 def build_agent_workspace_guard(
     goal: dict[str, Any],
     agent_identity: dict[str, Any] | None,
@@ -522,9 +537,18 @@ def build_agent_workspace_guard(
     selected_todo: dict[str, Any] | None = None,
     current_path: Path | None = None,
     local_workspace: dict[str, Any] | None = None,
+    captured_out: dict[str, Any] | None = None,
+    allowed_write_scopes: list[str] | None = None,
     project_asset: Mapping[str, Any] | None = None,
     raw_agent_todo_summary: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    # Only this admission may use the layout observed for its registered target.
+    # Keep raw Git facts out of the packet and recheck on the next call.
+    layouts: dict[Path, _GitWorktree] = {}
+    if captured_out is not None:
+        local_workspace = observe_goal_local_workspace(
+            goal, selected_todo, allowed_write_scopes, captured_out=captured_out, _layout_out=layouts,
+        )
     if not isinstance(agent_identity, dict):
         return None
     workspace_guard_policy = (
@@ -554,7 +578,7 @@ def build_agent_workspace_guard(
     local = (
         local_workspace
         if local_workspace is not None
-        else observe_goal_local_workspace(goal, candidate)
+        else observe_goal_local_workspace(goal, candidate, _layout_out=layouts)
     )
     # Local declarations are relative to the registered Goal target, not the
     # caller cwd. Causal accounting still names the actual delivery workspace.
@@ -582,14 +606,16 @@ def build_agent_workspace_guard(
         repo_path = Path(str(repo_value)).expanduser()
         if not repo_path.is_absolute():
             return None
-        current = _git_worktree_facts(current_path)
+        current = layouts.get(current_path) or _git_worktree_facts(current_path)
         if current is None:
             current_workspace = (
                 "canonical_checkout" if _is_same_or_child_path(current_path, repo_path)
                 else "not_git_worktree"
             )
         else:
-            canonical = current if current_path == repo_path else _git_worktree_facts(repo_path)
+            canonical = current if current_path == repo_path else (
+                layouts.get(repo_path) or _git_worktree_facts(repo_path)
+            )
             # An independent linked worktree can live below the Goal checkout.
             if canonical and current.root == canonical.root:
                 current_workspace = "canonical_checkout"

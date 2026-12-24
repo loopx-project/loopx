@@ -34,7 +34,7 @@ steward = steward_fixture
 
 
 def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validator=True,
-                    validation_argv=None, legacy_command=None, candidate=None):
+                    validation_argv=None, legacy_command=None, candidate=None, read_only=False):
     sid, managed = original(steward)
     storage(steward[1], provider)
     binding = steward[4]
@@ -61,6 +61,8 @@ def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validato
         *(["--validation-command", legacy_command] if legacy_command else
           ["--validation-command-json", json.dumps(declaration)] if validator else []), "--execute")
     fake = Path(runtime.codex_bin)
+    if callable(candidate):
+        candidate = candidate(added["todo_id"])
     candidate = candidate or {"result_kind": "validated_completion", "classification": "implementation",
         "summary": "The synthetic readiness source is ready.", "next_action": "Continue the original authorized work.",
         "delivery_batch_scale": "implementation", "delivery_outcome": "outcome_progress",
@@ -70,6 +72,12 @@ def managed_fixture(steward, tmp_path, monkeypatch, provider="file", *, validato
     source = fake.read_text().replace('"message": "Runtime response."', '"message": ' + repr(json.dumps(candidate)))
     fake.write_text(source)
     runtime.adapters.pop(session["session_id"]).close_session()
+    if read_only:
+        sid = session["session_id"]
+        store.handoff_managed_session(
+            store.load_session(sid), {"managed_permission_mode": "read_only"}, before_publish=lambda: None,
+        )
+        assert store.load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
     return ManagedSessionTurn(runtime), session, actor, added["todo_id"], observation, capture
 
 
@@ -172,7 +180,7 @@ def test_managed_task_without_declared_checks_can_investigate_in_original_sessio
     candidate = {"result_kind": "wait", "summary": summary, "classification": "observation",
                  "next_action": "Check the remaining source."}
     service, session, actor, todo_id, _, capture = managed_fixture(
-        steward, tmp_path, monkeypatch, validator=False, candidate=candidate if observation else None)
+        steward, tmp_path, monkeypatch, validator=False, read_only=True, candidate=candidate if observation else None)
     store, runtime, *_ = steward
     sid = session["session_id"]
     start = capture.stat().st_size
@@ -265,13 +273,41 @@ def test_managed_turn_reopens_on_owner_change_without_replaying(steward, tmp_pat
         assert steward[0].load_session(sid)["upstream_thread_id"] == session["upstream_thread_id"]
 
 
+@pytest.fixture
+def context_reads(monkeypatch):
+    from loopx.capabilities import manager_context
+    from loopx.capabilities.manager_context import execution, inspection
+    from loopx.chat import manager_context as chat
+
+    reads = []
+
+    def observe(owner, name):
+        original = getattr(owner, name)
+
+        def measured(*args, **kwargs):
+            if name == "build_goal_portfolio":
+                reads.append("status" if kwargs.get("read_status", True) else "directory")
+            else:
+                reads.append(name)
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(owner, name, measured)
+
+    observe(chat, "build_goal_portfolio")
+    observe(manager_context, "authority")
+    observe(execution, "catalog")
+    observe(inspection, "manager_index")
+    return reads
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch, provider):
+def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monkeypatch, provider, context_reads):
     service, session, actor, todo, _, capture = managed_fixture(
         steward, tmp_path, monkeypatch, provider=provider, validator=False,
         candidate={"result_kind": "wait", "classification": "observation",
                    "summary": "Recorded one observation.", "next_action": "Continue observing."})
     offset = capture.stat().st_size
+    context_reads.clear()
     for operation in ("first-sample", "second-sample"):
         submitted, created = service.submit(session["session_id"], agent_id=actor["agent_id"],
             operation_id=operation, todo_id=todo)
@@ -280,6 +316,24 @@ def test_managed_model_input_reaches_resumed_native_turn(steward, tmp_path, monk
     calls = [json.loads(line) for line in capture.read_bytes()[offset:].splitlines()]
     prompts = [row["params"]["input"][0]["text"] for row in calls if row["method"] == "turn/start"]
     assert len(prompts) == 2
+    assert context_reads == []
+    store, controller = steward[:2]
+    sid = session["session_id"]
+    history = store.events_after(sid, submitted["turn_id"], None)
+    assert "manager.context" not in [e["kind"] for e in history]
+    assert history[1]["payload"] == {"phase": "native_loopx_preparation"}
+    reader = controller.adapters[sid].session.read_tool_handler
+    # Verify the per-Turn reader still consults live scope before doing any work.
+    original = store.load_session
+    with monkeypatch.context() as revoked:
+        revoked.setattr(store, "load_session", lambda sid: {**original(sid), "status": "closed"})
+        assert reader("loopx_context_read", {"view": "sources"})["error"] == "authorization_changed"
+    assert context_reads == []
+    assert reader("loopx_context_read", {"view": "sources"})["rows"][0]["source_id"] == "local"
+    assert not reader("loopx_context_read", {"view": "todos", "goal_id": "outside"})["ok"]
+    assert not reader("loopx_context_read", {"view": "agents", "source_id": "ssh:other"})["ok"]
+    assert reader("loopx_context_read", {"view": "todos", "goal_id": actor["goal_id"]})["ok"]
+    assert context_reads.count("directory") == 1
     assert "Turn request:" in prompts[0]
     assert '"continuity_basis":"captured_file"' in prompts[1]
     assert '"goal_boundary":' in prompts[1]
@@ -687,13 +741,8 @@ def test_managed_native_replans_without_a_todo_validator(steward, tmp_path, monk
     assert cli(runtime, "todo", "list", "--goal-id", actor["goal_id"], "--todo-id", next_todo)["todo"]["status"] == "open"
 
 
-@pytest.mark.parametrize("provider", ["file", "sqlite"])
-def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch, provider):
-    """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
-    from types import SimpleNamespace
-    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+def _review_due(steward, tmp_path, monkeypatch, provider):
     from loopx.configure_goal import configure_goal
-    from loopx.control_plane.runtime.time import parse_timestamp
 
     service, row, owner, task, _, capture = managed_fixture(steward, tmp_path, monkeypatch, provider)
     store, runtime, *_ = steward
@@ -707,6 +756,60 @@ def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward,
         "--claimed-by", owner["agent_id"], "--execute")
     service.configure_continuation(sid, agent_id=owner["agent_id"], continue_goal=True)
     actor = service._request(sid, owner["agent_id"], "preview")["actor"]
+    return service, owner, capture, actor
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_replan_starts_a_fresh_review_after_authority_loss(steward, tmp_path, monkeypatch, provider):
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.capabilities.native_chat.codex_adapter import CodexAppServerAdapter
+    from loopx.control_plane.goals.first_party_host_admission import FirstPartyHostRuntimeRejected
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    store, runtime, *_ = steward
+    service, _, capture, actor = _review_due(steward, tmp_path, monkeypatch, provider)
+    launch = CodexAppServerAdapter.start_native_task_turn
+
+    def interrupt(adapter, prompt, sink, policy, **kwargs):
+        assert policy["type"] == "readOnly"
+        launch(adapter, prompt, sink, policy, **kwargs)
+        raise FirstPartyHostRuntimeRejected("goal_authority_unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CodexAppServerAdapter, "start_native_task_turn", interrupt)
+        pending = continuation.advance_idle_session(service, actor)
+        done = finish(runtime, pending)
+    original = done["response"]["native_loopx"]
+    assert original["error_code"] == "goal_authority_unavailable"
+    assert original["journal_observation"]["recovery_decision"]["reason"] == "host_outcome_unknown"
+    count = capture.stat().st_size
+    end_ms = int(parse_timestamp(done["completed_at"]).timestamp() * 1000)
+    now_ms = end_ms + 59_999
+    monkeypatch.setattr(continuation, "time", SimpleNamespace(time_ns=lambda: now_ms * 1_000_000))
+    assert continuation.advance_idle_session(service, actor) is None
+    assert capture.stat().st_size == count
+    now_ms += 1
+    fresh = continuation.advance_idle_session(service, actor)
+    assert fresh and fresh["client_turn_id"] == pending["client_turn_id"] + ".review.1"
+    assert fresh["loopx_request"]["todo_id"] is None
+    current = finish(runtime, fresh)["response"]["native_loopx"]
+    assert current["result_kind"] == "wait" and current["quota_slot_spend_count"] == 0
+    assert current["receipt"]["turn_key"] != original["resume_turn_key"]
+    assert store.load_turn(actor["session_id"], done["turn_id"])["response"]["native_loopx"] == original
+    assert continuation.advance_idle_session(service, actor) is None
+
+
+@pytest.mark.parametrize("provider", ["file", "sqlite"])
+def test_managed_replan_rechecks_the_same_obligation_after_a_quiet_wait(steward, tmp_path, monkeypatch, provider):
+    """Use the real Quota, Chat and settlement. The synthetic host returns an inadmissible delivery."""
+    from types import SimpleNamespace
+    from loopx.capabilities.native_chat import managed_goal_continuation as continuation
+    from loopx.control_plane.runtime.time import parse_timestamp
+
+    service, owner, capture, actor = _review_due(steward, tmp_path, monkeypatch, provider)
+    store, runtime, *_ = steward
+    sid = actor["session_id"]
     pending = continuation.advance_idle_session(service, actor)
     assert pending and pending["client_turn_id"].startswith("managed.replan.")
     done = finish(runtime, pending)

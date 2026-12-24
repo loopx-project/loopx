@@ -715,6 +715,19 @@ def test_native_hook_returns_readable_ready_source_and_original_claim(
         input=json.dumps(hook_event), env=hook_env, cwd=tmp_path, capture_output=True, text=True, timeout=30)
     assert disabled.returncode == 0 and json.loads(disabled.stdout) == {}
     assert log.read_bytes() == unchanged
+
+    # A benchmark hook can read this capture. It must leave the App's
+    # first claim available and never advertise an unstarted attempt.
+    benchmark = ["generic_cli" if item == scenario else item for item in hook]
+    benchmark_env = dict(hook_env, LOOPX_EXECUTION_MODE="heartbeat", LOOPX_CONTEXT_DELIVERY="on")
+    for name in ("PostToolUse", "PostToolUse", "SessionStart"):
+        result = subprocess.run(benchmark, input=json.dumps({**event, "hook_event_name": name}),
+            env=benchmark_env, cwd=tmp_path, capture_output=True, text=True, timeout=30, check=True)
+        assert "host_execution_preparation" not in json.loads((native / "session.json").read_text())
+        context = json.loads(result.stdout).get("hookSpecificOutput", {}).get("additionalContext", "")
+        assert "host_execution_preparation_readback_required" not in context
+    assert log.read_bytes() == unchanged
+
     completed = subprocess.run(hook, input=json.dumps(hook_event), env=hook_env, cwd=tmp_path,
         capture_output=True, text=True, timeout=30)
     assert completed.returncode == 0, completed.stderr
@@ -1926,6 +1939,7 @@ def _writeback_guard_fixture(
             "semantic_replan_guard": None,
             "heartbeat_receipt": None,
             "supersede_event": None,
+            "successor_supersede_writeback": False,
             "identity": SimpleNamespace(
                 value=SimpleNamespace(turn_instance_id="turn-1"),
             ),

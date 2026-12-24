@@ -119,13 +119,13 @@ def test_published_policy_wrapper_upgrade_retains_inputs_from_preinstall_snapsho
         assert lifecycle.reconcile(before=before, registry=registry, home=home)["results"][0]["status"] == "current"
 
 
-def fixture(tmp_path: Path, backing_kind="heartbeat"):
+def fixture(tmp_path: Path, backing_kind="heartbeat", *, status="ACTIVE"):
     home = tmp_path / "host"
     path = home / "automations/watch/automation.toml"
     path.parent.mkdir(parents=True)
     prompt = "Advance `fixture-goal` from registry. --agent-id agent-a"
     path.write_text('version = 1\nid = "watch"\nname = "Fixture watch"\nkind = "heartbeat"\n'
-                    'status = "PAUSED"\ntarget_thread_id = "thread-a"\n'
+                    f'status = "{status}"\ntarget_thread_id = "thread-a"\n'
                     'rrule = "FREQ=HOURLY"\nnotification_policy = "failed_runs_only"\n'
                     '# retain custom metadata\n[unused]\nvalue = 1\n', encoding="utf-8")
     path.write_text('prompt = ' + json.dumps(prompt) + '\n' + path.read_text(), encoding="utf-8")
@@ -134,7 +134,7 @@ def fixture(tmp_path: Path, backing_kind="heartbeat"):
     with sqlite3.connect(database) as connection:
         connection.execute("CREATE TABLE automations (id TEXT PRIMARY KEY, kind TEXT, prompt TEXT, status TEXT, target_thread_id TEXT, rrule TEXT, model TEXT, updated_at INTEGER, next_run_at INTEGER)")
         connection.execute("INSERT INTO automations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            ("watch", backing_kind, prompt, "PAUSED", "thread-a", "FREQ=HOURLY", "fixture-model", 123, 456))
+            ("watch", backing_kind, prompt, status, "thread-a", "FREQ=HOURLY", "fixture-model", 123, 456))
         connection.execute("CREATE TABLE sessions (id TEXT)")
         connection.execute("INSERT INTO sessions VALUES ('do-not-touch')")
     registry = tmp_path / "registry.json"
@@ -146,7 +146,7 @@ def fixture(tmp_path: Path, backing_kind="heartbeat"):
 
 
 def test_real_sqlite_upgrade_preserves_schedule_binding_model_and_history(tmp_path):
-    home, path, database, registry, prompt = fixture(tmp_path)
+    home, path, database, registry, prompt = fixture(tmp_path, status="PAUSED")
     original = path.read_text()
     plan = upgrade.build_plan(registry=registry, home=home)
     item = plan["entries"][0]
@@ -275,7 +275,7 @@ def test_divergence_never_mutates_host(tmp_path, reason):
         elif reason == "wrong_kind":
             connection.execute("UPDATE automations SET kind='unknown'")
         elif reason == "metadata":
-            connection.execute("UPDATE automations SET status='ACTIVE'")
+            connection.execute("UPDATE automations SET status='PAUSED'")
         else:
             connection.execute("UPDATE automations SET prompt='custom edit'")
     original = path.read_bytes()
@@ -313,10 +313,11 @@ def _set_fixture_prompt(path, database, prompt):
 
 @pytest.mark.parametrize("driver", ["python_pip", "python_pipx"])
 @pytest.mark.parametrize("managed_v1", [False, True])
-def test_runtime_update_invokes_new_cli_and_migrates_only_managed_prompts(tmp_path, monkeypatch, driver, managed_v1):
+@pytest.mark.parametrize("paused", [False, True])
+def test_runtime_update_invokes_new_cli_and_migrates_only_managed_prompts(tmp_path, monkeypatch, driver, managed_v1, paused):
     from loopx.control_plane.heartbeat import installed_prompt_update as lifecycle
     from loopx.self_update import render_update_plan_markdown
-    home, path, database, registry, _ = fixture(tmp_path)
+    home, path, database, registry, _ = fixture(tmp_path, status="PAUSED" if paused else "ACTIVE")
     desired = upgrade.bootstrap_prompt(registry=registry, goal_id="fixture-goal", agent_id="agent-a")
     if managed_v1:
         if sys.platform != "darwin":
@@ -351,20 +352,26 @@ def test_runtime_update_invokes_new_cli_and_migrates_only_managed_prompts(tmp_pa
         runtime_update=lambda payload, **_: {**payload, "ok": True, "changes_applied": True})
     assert len(invoked) == 1 and result["ok"]
     report = result["automation_prompt_upgrade"]
-    assert result["upgrade_complete"] is managed_v1
-    assert report["status"] == ("current" if managed_v1 else "attention_required")
-    assert report["results"] == [{"automation_id": "watch", "status": "updated" if managed_v1 else "review_required"}]
-    if managed_v1:
+    complete = paused or managed_v1
+    assert result["upgrade_complete"] is complete
+    assert report["status"] == ("current" if complete else "attention_required")
+    expected = "paused" if paused else ("updated" if managed_v1 else "review_required")
+    assert report["results"] == [{"automation_id": "watch", "status": expected}]
+    if paused:
+        assert report["api_updates"] == [] and not result.get("next_action")
+        assert not (home / "loopx-automation-backups").exists()
+        assert upgrade.build_plan(registry=registry, home=home)["entries"][0]["status"] == "adoption_required"
+    if complete:
         assert "snapshot_file" not in report
     else:
         assert Path(report["snapshot_file"]).exists()
         assert result["next_action"]["requires_explicit_approval"] is True
     after_manifest = tomllib.loads(path.read_text())
-    assert after_manifest == {**manifest, "prompt": desired if managed_v1 else manifest["prompt"]}
+    assert after_manifest == {**manifest, "prompt": desired if expected == "updated" else manifest["prompt"]}
     with sqlite3.connect(database) as connection:
         after = connection.execute("SELECT * FROM automations").fetchone()
         assert after[:2] + after[3:] == original[:2] + original[3:]
-        assert after[2] == (desired if managed_v1 else original[2])
+        assert after[2] == (desired if expected == "updated" else original[2])
         assert connection.execute("SELECT * FROM sessions").fetchall() == [("do-not-touch",)]
     assert "Automation Prompts" in render_update_plan_markdown(result)
 
@@ -468,7 +475,7 @@ def test_update_does_not_overwrite_custom_changed_or_foreign_hosts(tmp_path, mon
         if scenario == "unsupported_host":
             request = result["api_updates"][0]["arguments"]
             assert request["name"] == "Fixture watch"
-            assert request["targetThreadId"] == "thread-a" and request["status"] == "PAUSED"
+            assert request["targetThreadId"] == "thread-a" and request["status"] == "ACTIVE"
     assert path.read_bytes() == original
     assert not (home / "loopx-automation-backups").exists()
 
@@ -538,7 +545,7 @@ def test_running_app_defers_to_native_api_without_touching_cached_scheduler(tmp_
     assert probes and all(command[:2] == ["/usr/bin/pgrep", "-x"] for command in probes)
     request = result["api_updates"][0]["arguments"]
     assert request["id"] == "watch" and request["targetThreadId"] == "thread-a"
-    assert request["status"] == "PAUSED"
+    assert request["status"] == "ACTIVE"
     assert not (home / "loopx-automation-backups").exists()
     if saved_alias is None:
         assert request["prompt"] == prompt

@@ -193,6 +193,41 @@ def test_selected_peer_admission_tracks_delivery_isolation(workspaces):
     assert guard({**todo, "action_kind": "verify", "required_capabilities": ["filesystem_read"]})["blocks_delivery"]
 
 
+def test_quota_reads_registered_layout_once_and_rechecks_replaced_checkout(workspaces, monkeypatch):
+    from loopx.control_plane.quota.should_run import build_quota_should_run
+    from loopx.control_plane.testing.quota_fixtures import quota_status_payload, quota_todo_item
+
+    canonical, peer, _ = workspaces
+    todo = quota_todo_item(
+        todo_id="todo_workspace001", index=1, priority="P1", title="Implement the change.",
+        claimed_by="peer", required_write_scopes=["src/**"],
+    )
+    status = quota_status_payload(
+        goal_id="project", status="active", agent_todo_items=[todo], recommended_action=todo["text"],
+        coordination={"agent_model": "peer_v1", "registered_agents": ["lead", "peer"], "write_scope": ["src/**"]},
+        claim_scope_agent_id="peer", goal_extra={"repo": str(canonical)},
+    )
+    calls = observe_git_processes(monkeypatch)
+
+    def decide():
+        return build_quota_should_run(status, goal_id="project", agent_id="peer", workspace_path=peer)
+
+    packet = decide()
+    assert packet["normal_delivery_allowed"] is True
+    assert packet["delivery_workspace_isolation"]["identity_kind"] == "git_repository"
+    assert len([argv for argv in calls if argv[1:4] == ["-C", str(canonical), "rev-parse"]]) == 1
+
+    # The registered checkout can change even with the same path and origin.
+    moved = canonical.rename(canonical.with_name("previous"))
+    git(canonical.parent, "init", "-q", str(canonical))
+    git(canonical, "remote", "add", "origin", "https://github.com/example/workspace.git")
+    git(moved, "worktree", "repair", str(peer))
+    assert git(peer, "rev-parse", "--show-toplevel") == str(peer)
+    changed = decide()
+    assert changed["normal_delivery_allowed"] is False
+    assert changed["workspace_guard"]["current_workspace"] == "foreign_git_worktree"
+
+
 def test_goal_repository_fallback_resolves_each_worktree_once(workspaces, monkeypatch):
     canonical, _, nested = workspaces
     calls = observe_git_processes(monkeypatch)

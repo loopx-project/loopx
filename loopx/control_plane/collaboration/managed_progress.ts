@@ -7,7 +7,7 @@ import type {JsonObject} from "../runtime_decode.ts";
 import {jsonObject} from "../runtime_decode.ts";
 import {parseIsoTimestamp} from "../runtime_timestamp.ts";
 import {
-  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend,
+  awaitingScheduler, interruptedSchedulerRead, matchesOriginalTask, preparedSpend, preparedWriteback, reachedSpend, reachedWriteback,
 } from "../turn_driver/turn_journal_effect_readback.ts";
 import {BARE_SHA256_PATTERN, ENVELOPED_SHA256_PATTERN} from "../content_digest.ts";
 
@@ -15,12 +15,35 @@ function observedTime(value: unknown): Date | null {
   return typeof value === "string" ? parseIsoTimestamp(value) : null;
 }
 
-function rejectedSpend(failure: JsonObject, original: JsonObject): boolean {
+function rejectedSettlement(failure: JsonObject, original: JsonObject): boolean {
   const decision = jsonObject(original.recovery_decision);
-  return failure.status === "failed" && failure.result_kind === "quota_spend_failed"
-    && original.journal_status === "failed" && reachedSpend(original)
+  const effects = jsonObject(original.recorded_effects);
+  return failure.status === "failed" && original.journal_status === "failed"
     && decision?.action === "return_existing" && decision.can_continue === false
-    && decision.reason === "failed_retry_not_requested" && jsonObject(original.recorded_effects)?.quota_spent === false;
+    && decision.reason === "failed_retry_not_requested" && effects?.quota_spent === false
+    && (failure.result_kind === "quota_spend_failed" && reachedSpend(original)
+      || failure.result_kind === "writeback_failed" && reachedWriteback(original) && effects.state_written === false);
+}
+
+function spendConflict(code: unknown): boolean {
+  return code === "index_digest_conflict" || code === "quota_canonical_source_changed";
+}
+
+/** Chat retains the first failure. Only the latest journal can prove that
+ * recovery itself hit a pre-write refusal, rather than a budget or IO failure. */
+function retryableDebit(facts: JsonObject, failure: JsonObject, inspection: JsonObject, ref: string): boolean {
+  if (!spendConflict(failure.error_code) || failure.result_kind !== "quota_spend_failed" || facts.attempt !== null) return false;
+  const last = inspection.last_recovery, refusal = jsonObject(facts.spend_refusal);
+  if (last === null && failure.error_code === "index_digest_conflict" && refusal?.error_code === undefined) {
+    return true; // Original index conflicts predate journalled refusal details.
+  }
+  if (refusal?.kind !== "quota_spend_rejected" || refusal.step_kind !== "quota_spend"
+      || refusal.effect_ref !== ref || !spendConflict(refusal.error_code)) return false;
+  if (last === null) return refusal.error_code === failure.error_code;
+  const planned = jsonObject(jsonObject(last)?.planned), actual = jsonObject(jsonObject(last)?.actual);
+  return planned?.action === "continue" && planned.retry_failed === true && planned.resume_from === "quota_spend"
+    && planned.reinvoke_host === false && actual?.status === "finished" && actual.journal_status === "failed"
+    && actual.host_invoked === false;
 }
 
 /** A later reply is a boundary unless its receipt proves another binding.
@@ -92,28 +115,68 @@ export function recoverableProgress(
       || journal?.schema_version !== "loopx_turn_journal_v0" || journal.turn_key !== key
       || journal.goal_id !== actor.goal_id || journal.host_attempt_count !== 1
       || host?.kind !== request.host || host?.executable !== "built-in"
-      || journal.result_kind !== "validated_progress" || journal.validation_stage !== "task_postcondition"
+      || journal.validation_stage !== "task_postcondition"
       || validation?.ok !== true || validation.status !== "passed"
       || inspection?.schema_version !== "loopx_turn_journal_inspection_v1" || inspection.ok !== true
       || inspection.goal_matches !== true || inspection.owner_matches !== true || inspection.turn_key_matches !== true
       || inspection.journal_consistent !== true || inspection.journal_status !== journal.status
       || recovery?.reinvoke_host !== false || recorded?.host_invoked !== true
       || identity?.goal_id !== actor.goal_id || identity?.agent_id !== actor.agent_id
-      || identity?.turn_instance_id !== request.turn_instance_id || typeof identity?.todo_id !== "string"
+      || identity?.turn_instance_id !== request.turn_instance_id) return null;
+  const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
+  const replan = bound?.binding_kind === "autonomous_replan";
+  if (replan) {
+    const effects = jsonObject(failure.effects), receipt = jsonObject(facts.receipt);
+    const source = jsonObject(receipt?.lineage);
+    if (prior._automatic_continuation !== true || request.todo_id !== null || request.advancement_choices !== undefined
+        || facts.later !== undefined || facts.obligation !== bound.replan_obligation_id
+        || validation.validator_kind !== "callback" || journal.host_result_kind !== "replan_required"
+        || !spendConflict(failure.error_code)
+        || failure.result_kind !== "quota_spend_failed"
+        || failure.replayed !== false || failure.quota_slot_spend_count !== 0 || effects?.host_invoked !== true
+        || effects.state_written !== true || effects.quota_spent !== false || effects.scheduler_acknowledged !== false
+        || receipt?.turn_key !== key || receipt.failed_phase !== "quota_spend"
+        || receipt.settlement_effect_id !== bound.effect_id || source?.replan_obligation_id !== bound.replan_obligation_id
+        || source.todo_id !== "" || source.goal_id !== actor.goal_id || source.agent_id !== actor.agent_id) return null;
+  } else if (bound?.binding_kind !== "todo" || typeof identity.todo_id !== "string"
       || !matchesOriginalTask(identity.todo_id, request, failure, prior._automatic_continuation)
       || selected?.todo_id !== identity.todo_id || selected.agent_id !== actor.agent_id) return null;
 
   const leaseFailure = failure.error_code === "refresh_task_lease_unavailable";
   const original = jsonObject(failure.journal_observation);
   const observed = original?.scope === "original_turn" && original.status === "observed";
-  const lockTimeout = failure.error_code === "lock_acquire_timeout" && failure.status === undefined
-    && failure.result_kind === undefined && observed;
-  const contended = lockTimeout && preparedWriteback(original);
+  const interrupted = observed && failure.status === undefined && failure.result_kind === undefined;
+  const lockTimeout = interrupted && failure.error_code === "lock_acquire_timeout";
+  const interruptedWrite = interrupted && preparedWriteback(original);
+  const contended = lockTimeout && interruptedWrite;
+  const spendInterrupted = observed && preparedSpend(original);
   const schedulerRead = interruptedSchedulerRead(failure);
-  // A definitive rejection is never authority to retry a debit here. An
-  // explicit repair can leave a committed journal behind the original reply.
-  if (!leaseFailure && !contended && !schedulerRead && !(observed
-      && (preparedSpend(original) || (journal.status === "committed" && rejectedSpend(failure, original))))) return null;
+  // The host succeeded. Match the failed phase in both observations before
+  // rechecking its receipt and, for a write, the original lease generation.
+  const rejected = observed && rejectedSettlement(failure, original);
+  const retry = rejected && prior._automatic_continuation === true
+    && journal.result_kind === failure.result_kind && (replan || journal.host_result_kind === "validated_progress")
+    && rejectedSettlement(failure, inspection) && inspection.replay_legal === true;
+  const spendRef = bound.effect_id + "#quota_spend";
+  const debitRace = retry && retryableDebit(facts, failure, inspection, spendRef);
+  const staleWrite = retry && inspection.last_recovery === null
+    && failure.error_code === "quota_canonical_source_changed"
+    && failure.result_kind === "writeback_failed" && facts.writeback_attempt === null
+    && facts.pending_writeback === true && facts.later === undefined;
+  // A repair is a validated request for further work, never a completed task.
+  // Expiry alone says nothing about delivery. Require the same original prepared
+  // effect as a lock timeout, but retain the expired-generation lease check below.
+  const repair = interruptedWrite && (lockTimeout || leaseFailure)
+    && journal.host_result_kind === "repair_required" && journal.result_kind === "repair_required"
+    && prior._automatic_continuation === true && facts.later === undefined
+    && (awaitingScheduler(inspection) || (preparedWriteback(inspection) && facts.pending_writeback === true));
+  // After a successful debit the failure receipt has been superseded.
+  // Only the scheduler handoff can still be due on that original identity.
+  const paidReview = replan && rejected && journal.result_kind === "replan_required" && awaitingScheduler(inspection);
+  if (replan && !paidReview && !(debitRace && facts.original_receipt === true)) return null;
+  if (!debitRace && !staleWrite && !repair && !paidReview && (journal.result_kind !== "validated_progress"
+      || !(leaseFailure || contended || schedulerRead || spendInterrupted
+        || journal.status === "committed" && rejected && failure.result_kind === "quota_spend_failed"))) return null;
 
   const displaced = facts.later !== undefined;
   if (displaced && !independentReplies(facts.later, prior, actor, request)) return null;
@@ -123,42 +186,47 @@ export function recoverableProgress(
     return recovery.action === "return_existing" && inspection.replay_legal === true
       && recorded.state_written === true && recorded.quota_spent === true ? {} : null;
   }
-  if (schedulerRead || awaitingScheduler(inspection)) {
-    // A fresh scheduler read may never move the journal backwards to a debit.
-    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-    const run = jsonObject(facts.spend_run);
-    return schedulerRead && awaitingScheduler(inspection) && facts.settled === true && bound?.binding_kind === "todo"
-      && journal.scheduler === undefined && journal.effect_attempts === undefined
-      && run?.classification === "quota_slot_spent" && run.effect_ref === bound.effect_id + "#quota_spend"
-      && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id ? {} : null;
+
+  const run = jsonObject(facts.spend_run);
+  const paid = run?.classification === "quota_slot_spent" && run.effect_ref === spendRef
+    && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id;
+
+  // Recovery can itself stop after the debit. The original observation
+  // identifies the interruption, the current journal owns the remaining work.
+  if (awaitingScheduler(inspection)) {
+    return (schedulerRead || lockTimeout || repair || paidReview)
+      && facts.settled === true && paid && journal.scheduler === undefined
+      && journal.effect_attempts === undefined ? {} : null;
   }
-  if (preparedSpend(inspection)) {
-    // A lost reply can also interrupt the spend after lease recovery.
-    const attempt = jsonObject(facts.attempt), run = jsonObject(facts.spend_run);
-    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-    if (facts.writeback_confirmed !== true || bound?.binding_kind !== "todo"
-        || attempt?.status !== "prepared" || attempt.effect_ref !== bound.effect_id + "#quota_spend") return null;
-    if (run?.classification === "quota_slot_spent" && run.effect_ref === attempt.effect_ref
-        && run.goal_id === actor.goal_id && run.agent_id === actor.agent_id) return {};
+  if (schedulerRead) return null; // Never move a paid turn back to a debit.
+  if (debitRace || preparedSpend(inspection)) {
+    const attempt = jsonObject(facts.attempt);
+    if (facts.writeback_confirmed !== true) return null;
+    const pending = !displaced && isDeepStrictEqual(run, {}) && facts.pending_spend === true;
+    if (debitRace) {
+      // A native guard can settle the same replan before the managed wake.
+      // Confirm its debit under the Turn lock without calling the provider.
+      if (replan && facts.settled === true) return paid && facts.pending_spend === false ? {} : null;
+      return pending ? {retry_spend: true} : null;
+    }
+    if (attempt?.status !== "prepared" || attempt.effect_ref !== spendRef) return null;
+    if (paid) return {};
     // A lock timeout before the original debit differs from an ambiguous
     // provider reply. Only the journal may resolve the prepared effect again.
-    return lockTimeout && preparedSpend(original) && !displaced && isDeepStrictEqual(run, {})
-      && isDeepStrictEqual(facts.spend_observation, {failure: "receipt_missing", recorded: false})
-      ? {retry_spend: true} : null;
+    return lockTimeout && spendInterrupted && pending ? {retry_spend: true} : null;
   }
-  if (contended || displaced) {
-    // A timeout says nothing about delivery. A later attempt needs both
+  if (contended || repair || staleWrite || displaced) {
+    // An interrupted write needs both
     // the original prepared effect and an explicit absence from Quota.
     const attempt = jsonObject(facts.writeback_attempt);
-    const bound = settlementIdentityFromPlan({settlement_plan: {identity}}).value;
-    if (bound?.binding_kind !== "todo" || attempt?.status !== "prepared"
-        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"
+    if ((!staleWrite && (attempt?.status !== "prepared"
+        || attempt.effect_ref !== bound.effect_id + "#durable_writeback"))
         || !isDeepStrictEqual(facts.observed_effects, {
           writeback: "writeback_missing", spend: "receipt_missing", recorded: false,
         })) return null;
   }
-  if (!(leaseFailure || contended) || !preparedWriteback(inspection)
-      || todo?.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
+  if (!(staleWrite || (leaseFailure || contended) && preparedWriteback(inspection))
+      || !todo || todo.todo_id !== identity.todo_id || todo.status !== "open" || todo.claimed_by !== actor.agent_id
       || todo.role !== "agent" || todo.task_class !== "advancement_task"
       || typeof todo.content_revision !== "string" || !ENVELOPED_SHA256_PATTERN.test(todo.content_revision)
       || admitted?.content_revision !== todo.content_revision || admitted.todo_id !== todo.todo_id
@@ -189,7 +257,7 @@ export function recoverableProgress(
     const expired = observedTime(lease.expires_at), completed = observedTime(prior.completed_at);
     const released = observedTime(lease.released_at);
     if (lease.idempotency_key !== proof.idempotency_key || facts.lease_active || !completed || !expired) return null;
-    if (contended) {
+    if (contended || staleWrite) {
       const started = observedTime(prior.created_at), acquired = observedTime(lease.acquired_at);
       if (lease.status !== "released" || !started || !acquired || !released
           || acquired < started || released < acquired || released > completed) return null;

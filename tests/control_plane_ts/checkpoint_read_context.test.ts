@@ -158,6 +158,46 @@ test("obligations cover the full frontier and a completed checkpoint cannot acqu
   const current = structuredClone(facts);
   current.todos[3].status = "done";
   assert.equal(check(receipt, {identity: scope, facts: current}).error_code, "checkpoint_read_context_stale");
+  const failed = {...facts, failed_checks: [{todo_id: "unrelated", criterion_ids: ["check"]}]};
+  assert.deepEqual(check(receipt, {identity: scope, facts: failed}).changed_components, ["goal"]);
   assert.equal(read({prior: {vision_checkpoint: {decision: "patched", satisfied: true}}}).error_code,
     "checkpoint_context_not_missing");
+});
+
+test("only admitted work and its upstream failure evidence invalidate the read", () => {
+  const receipt = read().receipt;
+  const failed = (todo_id: string) => ({todo_id, criterion_ids: ["result"]});
+  const peer = failed("unrelated");
+  const next = (id: string) => ({...facts, failed_checks: [peer, failed(id)]});
+  assert.equal(check(receipt, {facts: {...facts, failed_checks: [peer]}}).ok, true);
+  for (const id of ["task", "ancestor"]) {
+    const current = next(id);
+    assert.deepEqual(check(receipt, {facts: current}).changed_components, ["goal"]);
+    const reread = read({facts: current});
+    const goal = (reread.basis as JsonObject).goal as JsonObject;
+    assert.deepEqual((goal.acceptance as JsonObject).failed_checks, [failed(id)]);
+    assert.equal(check(reread.receipt, {facts: {...facts, failed_checks: [failed(id)]}}).ok, true);
+    assert.deepEqual(check(reread.receipt).changed_components, ["goal"]);
+  }
+});
+
+test("reusing the same Vision excludes successful authoring limits and retains evidence changes", () => {
+  const vision = {agent_id: identity.agent_id, generated_at: "2026-01-01T00:00:00Z",
+    path_delta: {outcome: "continue", evidence_refs: ["result:original"]}};
+  const budget = {schema_version: "goal_vision_budget_v0", status: "ok",
+    field_limits: {vision_summary: 420}, field_usage: {vision_summary: 20}};
+  const current = {...facts, agent_vision: {...vision, vision_budget: budget}};
+  const result = read({facts: current});
+  const basis = (result.basis as JsonObject).agent_vision as JsonObject;
+  assert.deepEqual(basis.path_delta, vision.path_delta);
+  assert.deepEqual(basis.vision_budget, {schema_version: budget.schema_version, status: "ok", field_usage: budget.field_usage});
+  const update = (delta: JsonObject) => ({facts: {...facts, agent_vision: {...current.agent_vision, ...delta}}});
+  assert.equal(check(result.receipt, update({vision_budget: {...budget, field_limits: {vision_summary: 430}}})).ok, true);
+  assert.deepEqual(check(result.receipt, update({path_delta: {...vision.path_delta, evidence_refs: ["result:new"]}}))
+    .changed_components, ["agent_vision"]);
+  for (const status of ["rejected", "unknown"]) {
+    const diagnostic = {...budget, status};
+    const next = read(update({vision_budget: diagnostic}));
+    assert.deepEqual(((next.basis as JsonObject).agent_vision as JsonObject).vision_budget, diagnostic);
+  }
 });

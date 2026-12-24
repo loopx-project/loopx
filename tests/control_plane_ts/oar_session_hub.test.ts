@@ -12,6 +12,7 @@ import { scriptedRuntime } from "@botiverse/oar/testing";
 import { resolveTestPython } from "../../scripts/test-python.mjs";
 
 import { SqliteAuthorityStore } from "../../loopx/control_plane/coordination/sqlite_authority_store.ts";
+import { effectRuntimeErrorPayload } from "../../loopx/control_plane/effect_runtime_errors.ts";
 import {
   buildStdioMcpServerSpec,
   createLoopbackCallbackTool,
@@ -294,6 +295,38 @@ test("error_mapping converts typed OAR errors and FailureClass outcomes into Loo
   const cwdMismatch = Object.assign(new Error("cwd"), { name: "ResumeCwdError" });
   assert.equal(normalizeOarError(cwdMismatch).code, "oar_resume_cwd_mismatch");
 
+  // @botiverse/oar keeps the UnsupportedOptionError name and exposes the
+  // discriminator only through option/reason. Preserve it over the RPC payload.
+  for (const reason of ["not_listed", "other_cwd", "cwd_unreported", "listing_unavailable"]) {
+    const typed = Object.assign(new Error(`cwd ${reason}`), {
+      name: "UnsupportedOptionError", option: "cwd", reason,
+    });
+    const normalized = normalizeOarError(typed);
+    const expectedCode = reason === "not_listed"
+      ? "oar_resume_cwd_unlisted"
+      : reason === "listing_unavailable" || reason === "cwd_unreported"
+        ? "oar_resume_cwd_unverified"
+        : "oar_resume_cwd_mismatch";
+    assert.equal(normalized.code, expectedCode);
+    assert.equal(normalized.reason, reason);
+    assert.equal(effectRuntimeErrorPayload(normalized).reason, reason);
+  }
+  const nestedReason = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", details: { reason: "not_listed" },
+  }));
+  assert.equal(nestedReason.reason, "not_listed");
+  const conflicting = normalizeOarError(Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd", reason: "not_listed", details: { reason: "other_cwd" },
+  }));
+  assert.equal(conflicting.code, "oar_resume_cwd_unverified");
+  assert.notEqual(normalizeOarError(Object.assign(new Error("cwd"), {
+    option: "cwd", reason: "not_listed",
+  })).code, "oar_resume_cwd_unlisted");
+  const genericCwdOption = Object.assign(new Error("cwd"), {
+    name: "UnsupportedOptionError", option: "cwd",
+  });
+  assert.equal(normalizeOarError(genericCwdOption).code, "oar_unsupported_session_option");
+
   const unsupported = Object.assign(new Error("nope"), { name: "UnsupportedOptionError", option: "fork" });
   assert.equal(normalizeOarError(unsupported).code, "oar_unsupported_session_option");
 
@@ -475,6 +508,76 @@ test("LoopxControlPlaneMcpBridge serves SQLite authority tools, loopback callbac
     await bridge.close();
     await new Promise<void>((resolve) => callbackServer.close(() => resolve()));
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Antigravity resume can confirm a pin without the model menu", { skip: process.platform === "win32" }, async t => {
+  const cwd = await tempDir(t);
+  const executablePath = path.join(cwd, "agy.mjs");
+  const resume = "00000000-0000-4000-8000-000000000001";
+  const requestLog = path.join(cwd, "requests");
+  const hub = new OarSessionHub();
+  t.after(() => hub.disposeAll());
+  await writeFile(executablePath, `#!${process.execPath}
+import { createInterface } from "node:readline";
+import { appendFileSync, readFileSync } from "node:fs";
+if (!process.argv.includes("acp")) {
+  console.log(process.argv.includes("--help") ? "Usage of antigravity-cli" : "1.9.0");
+  process.exit(0);
+}
+const sessionId = ${JSON.stringify(resume)}, log = ${JSON.stringify(requestLog)};
+const { first, next, last } = JSON.parse(readFileSync("scenario", "utf8"));
+const attempts = readFileSync(log, "utf8").split("session/resume").length - 1;
+const configOptions = [first, next, last][attempts];
+for await (const line of createInterface({input: process.stdin})) {
+  const {id, method, params} = JSON.parse(line);
+  if (id == null) continue;
+  appendFileSync(log, method + "\\n");
+  let result;
+  if (method === "initialize") result = {protocolVersion:1, agentCapabilities:{sessionCapabilities:{resume:{},list:{}}}};
+  else if (method === "session/list") result = {sessions:[{sessionId, cwd:process.cwd()}]};
+  else if (params.sessionId !== sessionId) process.exit(2);
+  else if (method === "session/resume") result = {sessionId, configOptions};
+  else if (method === "session/prompt") result = {stopReason:"end_turn"};
+  else process.exit(3);
+  console.log(JSON.stringify({jsonrpc:"2.0", id, result}));
+}
+`, { mode: 0o700 });
+  const option = (id: string, currentValue: string, options: object[] = []) =>
+    ({ id, name: id, type: "select", category: id, currentValue, options });
+  const model = option("model", "carbon"), effort = option("thought_level", "high");
+  const live = [model, effort];
+  const other = option("model", "other");
+  const request = decodeOpenSessionParams({
+    runtimeId: "antigravity", cwd, executablePath, resume, permissionMode: "unrestricted_explicit",
+    model: "carbon", effort: "high", sessionKey: "pin",
+  });
+  for (const { first, next, last = live, attempts, allowed } of [
+    { first: [], next: live, attempts: 2, allowed: true },
+    { first: [], next: [], attempts: 3, allowed: true },
+    { first: [], next: [], last: [], attempts: 3, allowed: false },
+    { first: [], next: [], last: [other, effort], attempts: 3, allowed: false },
+    { first: [], next: [model], attempts: 2, allowed: false },
+    { first: [], next: [other, effort], attempts: 2, allowed: false },
+    { first: [], next: [model, option("thought_level", "low")], attempts: 2, allowed: false },
+    { first: [other], next: live, attempts: 1, allowed: false },
+    { first: [option("model", "carbon", [{ value: "other", name: "other" }])], next: live, attempts: 1, allowed: false },
+    { first: live, next: live, attempts: 2, allowed: true },
+  ]) {
+    await writeFile(requestLog, "");
+    await writeFile(path.join(cwd, "scenario"), JSON.stringify({ first, next, last }));
+    if (allowed) {
+      const opened = await hub.openSession(request);
+      assert.equal(opened.native_session_id, resume);
+      assert.equal(opened.model, "carbon");
+      assert.equal(opened.effort, "high");
+      await hub.sendPrompt({ sessionKey: "pin", input: "work", expectedModel: "carbon", expectedEffort: "high" });
+      await hub.closeSession("pin");
+    } else {
+      await assert.rejects(hub.openSession(request), { code: "oar_model_confirmation_failed" });
+    }
+    const calls = (await readFile(requestLog, "utf8")).trim().split("\n").filter(m => m !== "initialize" && m !== "session/list");
+    assert.deepEqual(calls, [...Array(attempts).fill("session/resume"), ...(allowed ? ["session/prompt"] : [])]);
   }
 });
 

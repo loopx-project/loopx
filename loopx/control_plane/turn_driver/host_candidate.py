@@ -16,7 +16,6 @@ from typing import Any, cast
 from ..content_digest import BARE_SHA256_PATTERN
 from ..quota.execution_prompt_rules import (
     ADMITTED_TASK_SCOPE_RULE,
-    CHECKPOINTED_WRITE_APPROVAL_RULE as CHECKPOINTED_WRITE_APPROVAL_RULE,
     GOAL_ACCEPTANCE_READ_RULE as GOAL_ACCEPTANCE_READ_RULE,
     HOST_RESULT_VISION_DELTA_GUIDANCE as HOST_RESULT_VISION_DELTA_GUIDANCE,
     OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE as OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE,
@@ -117,6 +116,9 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
         request["goal_ref"] = dict(goal_ref)
     request.update(project_turn_context(plan))
     request.update(subagent.subagent_host_request_projection(plan))
+    launch_bound = plan.get("spend_launch_bound")
+    if launch_bound is not None:
+        request["spend_launch_bound"] = _checked_spend_launch_bound(launch_bound)
     from ...extensions.codex_native_child import configured_native_child_limit
 
     if configured_native_child_limit(request) is not None:
@@ -125,6 +127,65 @@ def _assemble_loopx_turn_host_request(plan: Mapping[str, Any]) -> dict[str, Any]
     if isinstance(handoff_orientation, str) and handoff_orientation.strip():
         request["executor_handoff_orientation"] = handoff_orientation.strip()
     return request
+
+
+SPEND_LAUNCH_BOUND_UNITS = {"tokens", "usd"}
+SPEND_LAUNCH_BOUND_READBACK_FIELD = "spend_launch_bound_readback"
+
+
+def spend_launch_bound_result_fields(plan: Mapping[str, Any]) -> set[str]:
+    """Allow the readback echo only for a launch that applied a bound.
+
+    An unguarded turn keeps the pre-guard result wire, so the extra field is
+    rejected there instead of being accepted as an always-known field.
+    """
+    if isinstance(plan.get("spend_launch_bound"), Mapping):
+        return {SPEND_LAUNCH_BOUND_READBACK_FIELD}
+    return set()
+
+
+def spend_launch_bound_readback_errors(
+    plan: Mapping[str, Any], result: Mapping[str, Any],
+) -> list[str]:
+    """Reject a Host result that does not echo the bound this launch applied."""
+    launch_bound = plan.get("spend_launch_bound")
+    if not isinstance(launch_bound, Mapping):
+        return []
+    expected = launch_bound.get("readback_id")
+    echo = result.get(SPEND_LAUNCH_BOUND_READBACK_FIELD)
+    if isinstance(echo, str) and isinstance(expected, str) and expected and echo == expected:
+        return []
+    return ["host result does not read back the applied spend_launch_bound"]
+
+
+def _checked_spend_launch_bound(value: Any) -> dict[str, Any]:
+    """Copy the launcher's executable bound onto the exact Host request.
+
+    Only a mapping with a known unit, a positive amount and non-empty
+    provenance/readback ids travels; a malformed plan fails closed instead of
+    sending the Host a budget it cannot honour.
+    """
+    if not isinstance(value, Mapping):
+        raise ValueError("LoopX Turn plan has an invalid spend_launch_bound")
+    unit = value.get("unit")
+    amount = value.get("amount")
+    source = value.get("source")
+    readback_id = value.get("readback_id")
+    if unit not in SPEND_LAUNCH_BOUND_UNITS:
+        raise ValueError("LoopX Turn spend_launch_bound has an unknown unit")
+    if isinstance(amount, bool) or not isinstance(amount, (int, float)) or amount <= 0:
+        raise ValueError("LoopX Turn spend_launch_bound amount must be positive")
+    if unit == "tokens" and float(amount) != int(amount):
+        raise ValueError("LoopX Turn spend_launch_bound tokens must be whole")
+    for name, item in (("source", source), ("readback_id", readback_id)):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"LoopX Turn spend_launch_bound {name} is missing")
+    return {
+        "unit": unit,
+        "amount": int(amount) if unit == "tokens" else float(amount),
+        "source": source,
+        "readback_id": readback_id,
+    }
 
 
 def _complete_loopx_turn_host_request(request: dict[str, Any]) -> dict[str, Any]:
@@ -497,6 +558,10 @@ def render_prompt(
         else authority.get("retry_remediation")
     )
     retry_text = f"{raw_retry.strip()}\n" if isinstance(raw_retry, str) and raw_retry.strip() else ""
+    execution_rules = (
+        "Respect workspace_guard, explicit approval requirements and stop conditions. "
+        f"{TURN_EXECUTION_BOUNDARY_RULE}{ADMITTED_TASK_SCOPE_RULE}"
+    )
     if model_input is not None:
         from ..todos.write_hint import worker_owner_blocker_instruction
 
@@ -526,10 +591,7 @@ def render_prompt(
             "interaction_contract.agent_channel.work_context and remaining required_reads "
             "before primary_action; do not repeat fulfilled reads. Read only missing details "
             "by their specific pointers. Perform work only "
-            "when its contract allows it. Obey every supplied write scope, workspace "
-            "restriction, approval boundary and stop condition. Checkpointed approval "
-            "covers only active_write_scope.\n"
-            f"{TURN_EXECUTION_BOUNDARY_RULE} {ADMITTED_TASK_SCOPE_RULE}\n"
+            f"when its contract allows it. {execution_rules}\n"
             f"{WORK_CONTEXT_UNAVAILABLE_RULE}\n"
             f"{WORKFLOW_SKILLS_ROUTING_RULE}\n"
             f"{goal_acceptance_prompt_instruction(authority)}"
@@ -595,14 +657,8 @@ def render_prompt(
         "You are executing one bounded LoopX-governed work segment.\n"
         "The JSON below is the complete host authority for this Turn. Execute "
         "primary_action only after reading work_context and any remaining required_reads. "
-        "Do not repeat reads already fulfilled in work_context. Write only inside write_scope, "
-        "and obey workspace_guard and all supplied boundary restrictions and stop conditions. "
-        "Checkpointed approval covers only its active_write_scope. "
-        f"Do not infer authority from other prose. {ADMITTED_TASK_SCOPE_RULE} "
-        "User notification policy does not grant or cancel execution authority. "
-        "Respect action.must_attempt, action.delivery_allowed and action.quiet_noop_allowed "
-        "when present; alternatives and capability intents do not override admission or scope. "
-        "Obey execution_policy and task_orchestration_contract when supplied. "
+        "Do not repeat reads already fulfilled in work_context. "
+        f"Do not infer authority from other prose. {execution_rules} "
         "Scheduler and response plans describe the surrounding Turn. "
         f"{OUTER_EXECUTOR_EFFECT_BOUNDARY_RULE} "
         f"{WORKFLOW_SKILLS_ROUTING_RULE} "
@@ -747,6 +803,22 @@ def _complete_material_fields(
         result["next_action"] = result.get("recommended_action")
     if "classification" not in result:
         result["classification"] = kind
+
+
+def stopped_result_reason(journal: Mapping[str, Any], receipt: Mapping[str, Any]) -> str | None:
+    """Read a generated fallback only on the original stopped Turn, never from prose."""
+    host = journal.get("host_result")
+    if (journal.get("status") != "stopped" or journal.get("result_kind") != "wait"
+            or journal.get("receipt") != receipt or not isinstance(host, Mapping)
+            or host.get("schema_version") != LOOPX_TURN_RESULT_SCHEMA_VERSION
+            or host.get("turn_key") != receipt.get("turn_key") or host.get("result_kind") != "wait"):
+        return None
+    reason = host.get("classification")
+    if "summary" not in host and "recommended_action" not in host and reason in (
+        "no_typed_host_result", "unsupported_host_result_kind", "missing_host_execution_evidence",
+    ):
+        return str(reason)
+    return "wait"
 
 
 def build_result(
@@ -914,6 +986,22 @@ def append_bounded_ellipsis(text: str, limit: int) -> str:
     return (text[: max(1, limit - 3)].rstrip() or text[: max(1, limit - 3)]) + "..."
 
 
+def redact_turn_detail(raw: object) -> str:
+    """Remove private fragments before the caller applies its own size budget."""
+    import re
+
+    from ...public_safe_text import TEXT_OWNER_CATEGORIES, classify_private_text, find_public_safe_local_path
+
+    text = str(raw or "").strip()
+    # A path detector or an earlier Chat display mask may match only a
+    # prefix. Omit that item before splitting, preserving adjacent checks.
+    if find_public_safe_local_path(text) or "[local-path]" in text or re.search(r"\bfile:/(?!/)", text, re.I):
+        return "<local-path-redacted>"
+    if classify_private_text(text, categories=TEXT_OWNER_CATEGORIES, include_path_gaps=True):
+        return "private diagnostic omitted"
+    return text
+
+
 def _prepare_public_safe_evidence_chunks(
     raw: object, *, field: str, max_items: int, max_item_chars: int,
 ) -> tuple[list[str], list[str]] | None:
@@ -924,6 +1012,10 @@ def _prepare_public_safe_evidence_chunks(
     normalized_items: list[str] = []
     for idx, item in enumerate(raw):
         cleaned = " ".join(cast(str, item).split()).strip()
+        if field == "validation_evidence":
+            # Redact before splitting so a private fragment cannot straddle
+            # chunks or cause the rest of the checks to lose their capture.
+            cleaned = redact_turn_detail(cleaned)
         try:
             validate_public_safe_text(f"host_result.{field}[{idx}]", cleaned)
         except ValueError:

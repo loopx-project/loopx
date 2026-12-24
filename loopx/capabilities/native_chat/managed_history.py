@@ -1,7 +1,7 @@
 """Find selected managed revisions independently of the message pagination window."""
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +23,17 @@ from .steward_monitor_turns import (
 
 
 def _reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
+    ref = _attempt_reference(path, turn)
+    if turn.get("_managed_wake_id"):
+        # A button press is an alias of the scheduled attempt, never another attempt.
+        if not ref:
+            ref = {"id": path.stem, "client": turn["client_turn_id"], "unselected": True,
+                   "start": parse_timestamp(turn["created_at"])}
+        ref["wake"] = turn["_managed_wake_id"]
+    return ref
+
+
+def _attempt_reference(path: Path, turn: Mapping[str, Any]) -> dict[str, Any]:
     # Keep identifiers and timestamps only. Latest receipts and live
     # decisions always come from their original owners.
     client = turn.get("client_turn_id")
@@ -94,6 +105,16 @@ def _references(store: Any, session: str) -> Iterable[dict[str, Any]]:
         ) if item)
 
 
+def wake_turn(store: Any, session: str, operation: str) -> dict[str, Any] | None:
+    for ref in _references(store, session):
+        if ref.get("wake") == operation:
+            turn = store.load_turn(session, ref["id"])
+            if not turn or turn.get("_managed_wake_id") != operation:
+                raise ValueError("accepted managed Turn is unavailable")
+            return turn
+    return None
+
+
 @dataclass
 class ManagedHistory:
     """Index automatic requests by the revision that was actually selected."""
@@ -105,6 +126,7 @@ class ManagedHistory:
     first: dict[tuple[str, str], datetime] = field(default_factory=dict)
     last: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     last_choice: dict[tuple[str, str], str] = field(default_factory=dict)
+    bound_progress: dict[tuple[str, str], list[tuple[datetime, str]]] = field(default_factory=dict)
     explicit: dict[str, list[tuple[datetime, str]]] = field(default_factory=dict)
     replans: list[dict[str, Any]] = field(default_factory=list)
 
@@ -173,10 +195,17 @@ class ManagedHistory:
 
     def explicit_before(self, todo: str, following: Mapping[str, Any] | None) -> str | None:
         """Latest same-task observation in this interval. Never cross the next admitted slot."""
+        return self._before(self.explicit.get(todo, ()), following)
+
+    def bound_before(self, todo: str, revision: str, following: Mapping[str, Any] | None) -> str | None:
+        return self._before(self.bound_progress.get((todo, revision), ()), following)
+
+    @staticmethod
+    def _before(rows: Sequence[tuple[datetime, str]], following: Mapping[str, Any] | None) -> str | None:
         end = parse_timestamp(following.get("created_at")) if following is not None else None
         if following is not None and end is None:
             return None
-        for started, key in reversed(self.explicit.get(todo, ())):
+        for started, key in reversed(rows):
             if end is None or started < end:
                 return key
         return None
@@ -219,6 +248,8 @@ def managed_history(
             pair = (item["todo"], item["revision"])
             if item["choice"]:
                 index.last_choice[pair] = item["id"]
+            elif item.get("progress"):
+                index.bound_progress.setdefault(pair, []).append((item["start"], item["id"]))
             if not item.get("retained_only"):
                 index.first.setdefault(pair, item["start"])
                 index.last[pair] = item

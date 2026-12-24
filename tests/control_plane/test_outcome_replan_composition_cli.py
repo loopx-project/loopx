@@ -6,11 +6,12 @@ needed to prove stale-context refusal, recovery and once-only settlement.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from canonical_authority_fixture import isolate_sqlite_runtime
+from canonical_authority_fixture import managed_module_sqlite_runtime
 from tests.control_plane.test_quota_settlement_cli import (
     AGENT_ID, GOAL_ID, TODO_ID, TURN_ID, _bind_selected_replan_guard,
     _initialize_fixture_authority, _projected_cli_args, _run_cli,
@@ -18,12 +19,16 @@ from tests.control_plane.test_quota_settlement_cli import (
 )
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _module_sqlite_runtime(tmp_path_factory: pytest.TempPathFactory):
+    with managed_module_sqlite_runtime(tmp_path_factory, "outcome-replan-composition"):
+        yield
+
+
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
 def test_invalid_complete_vision_leaves_fixture_untouched_before_history_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     _initialize_fixture_authority(project, runtime, provider=provider)
     vision = project / "invalid-vision.json"
@@ -96,11 +101,10 @@ def _review_packet(control: dict | None) -> dict:
 
 
 @pytest.mark.parametrize("provider", ["file", "sqlite"])
+@pytest.mark.parametrize("periodic", [False, True])
 def test_batched_review_previews_post_refinement_basis_and_recovers_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provider: str, periodic: bool,
 ) -> None:
-    if provider == "sqlite":
-        isolate_sqlite_runtime(tmp_path, monkeypatch)
     project, runtime, registry = _write_fixture(tmp_path)
     registered = json.loads(registry.read_text())
     registered["goals"][0].update(status="active")
@@ -140,7 +144,18 @@ def test_batched_review_previews_post_refinement_basis_and_recovers_once(
     assert "periodic_review_due" in {row["kind"] for row in due["autonomous_replan_obligation"]["triggers"]}
     bound = _bind_selected_replan_guard(registry, runtime, project, TURN_ID, todo_id=TODO_ID)
     control = bound["replan_action_packet"]["stride_control"]
-    packet = _review_packet(control)
+
+    def proposal(basis: dict) -> dict:
+        packet = _review_packet(basis)
+        if periodic:
+            packet["periodic_review"] = {
+                "reference_context_id": basis["reference_context_id"],
+                "reference_obligation_id": basis["reference_obligation_id"],
+                "review": True,
+            }
+        return packet
+
+    packet = proposal(control)
     decision = tmp_path / "decision.json"
     decision.write_text(json.dumps(packet))
     command = bound["interaction_contract"]["cli_channel"]["next_cli_actions"][0].replace(
@@ -171,20 +186,36 @@ def test_batched_review_previews_post_refinement_basis_and_recovers_once(
     assert actual["appended"] is False
     assert actual["replan_transition"]["reason_code"] == "stride_review_basis_mismatch"
     assert index.read_bytes() == original_index
-    fresh = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
-        "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID)
-    assert fresh["heartbeat_receipt"]["settlement_identity"] == bound["heartbeat_receipt"]["settlement_identity"]
-    current = fresh["replan_action_packet"]["stride_control"]
+    transition = actual["replan_transition"]
+    assert transition["host_action"] == "read_current_replan_context"
+    assert not transition["next_cli_actions"]
+    recovery = transition["context_recovery"]
+    if os.name == "posix":
+        from loopx.control_plane.turn_driver.decision_capture import read_context_capture_file
+
+        _, _, recovery = read_context_capture_file(recovery["path"], recovery["sha256"], private=True)
+    assert recovery["received_context_id"] == control["reference_context_id"]
+    current = recovery["stride_control"]
+    assert current["reference_obligation_id"] == control["reference_obligation_id"]
     assert current["reference_context_id"] != control["reference_context_id"]
     # Read the current facts before authoring against this new basis. Merely
     # replaying the stale packet still cannot settle the review.
-    context = fresh["interaction_contract"]["agent_channel"]["work_context"]
-    acceptance = next(row["content"] for row in context["sources"] if row.get("source") == "goal_acceptance")
-    assert acceptance["goal_acceptance_contract"] == after["goal_acceptance_contract"]
+    context = recovery["replan_context"]
+    assert context["context_id"] == current["reference_context_id"]
+    assert context["core_goal"]["acceptance_contract"]["outcome_requirements"]["revision"] == 2
+    if not periodic:
+        # Older callers can still recover by reopening this same Turn.
+        fresh = call("quota", "should-run", "--codex-app", "--goal-id", GOAL_ID,
+            "--agent-id", AGENT_ID, "--todo-id", TODO_ID, "--turn-instance-id", TURN_ID)
+        assert fresh["heartbeat_receipt"]["settlement_identity"] == bound["heartbeat_receipt"]["settlement_identity"]
+        assert fresh["replan_action_packet"]["stride_control"] == current
+        sources = fresh["interaction_contract"]["agent_channel"]["work_context"]["sources"]
+        acceptance = next(row["content"] for row in sources if row.get("source") == "goal_acceptance")
+        assert acceptance["goal_acceptance_contract"] == after["goal_acceptance_contract"]
     replay = call(*batch, expected_code=1)
     assert replay["goal_outcome_update"]["status"] == "replayed"
     assert inspect() == after and index.read_bytes() == original_index
-    decision.write_text(json.dumps(_review_packet(current)))
+    decision.write_text(json.dumps(proposal(current)))
     actual = call(*refresh)
     assert "goal_outcome_update" not in actual
     assert actual["autonomous_replan_ack"]["semantic_delta"]["accepted"] is True

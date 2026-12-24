@@ -58,7 +58,10 @@ def register_registry_thread_resolution_command(
     )
     reference.add_argument(
         "--thread-link",
-        help="Canonical Codex task deep link copied from the task menu.",
+        help=(
+            "Canonical Codex (codex://threads/<id>), Antigravity (conversation://<id>), "
+            "or LoopX managed-runtime (loopx://sessions/<id>) deep link."
+        ),
     )
     parser.add_argument(
         "--host-surface",
@@ -74,10 +77,15 @@ def register_registry_thread_resolution_command(
     peer.add_argument("--goal-id", required=True)
     peer.add_argument("--agent-id", required=True)
     peer.add_argument(
-        "--thread-link", help="Explicit Codex task link when several bindings exist."
+        "--thread-link",
+        help=(
+            "Explicit Codex, Antigravity, or LoopX managed-runtime deep link "
+            "when several bindings exist."
+        ),
     )
     peer.add_argument(
-        "--host-surface", help="Narrow an explicit link to one host surface."
+        "--host-surface",
+        help="Narrow route resolution to one host surface (e.g. managed_runtime, codex-app, agy).",
     )
 
 
@@ -94,6 +102,10 @@ def _render_peer_route_markdown(payload: dict[str, object]) -> str:
     if isinstance(selected, dict):
         lines.append(f"- selected_host_surface: `{selected.get('host_surface')}`")
         lines.append(f"- selected_thread_id: `{selected.get('thread_id')}`")
+    managed = payload.get("managed_runtime")
+    if isinstance(managed, dict):
+        lines.append(f"- managed_session_status: `{managed.get('session_status')}`")
+        lines.append(f"- managed_continue_goal: `{managed.get('continue_goal')}`")
     return "\n".join(lines)
 
 
@@ -117,6 +129,7 @@ def handle_registry_thread_resolution_command(
                 agent_id=args.agent_id,
                 thread_link=args.thread_link,
                 host_surface=args.host_surface,
+                runtime_root=getattr(args, "runtime_root", None),
             )
         except (OSError, ValueError):
             payload = {
@@ -135,6 +148,7 @@ def handle_registry_thread_resolution_command(
             host_surface=host_surface,
             thread_id=args.thread_id,
             thread_link=args.thread_link,
+            runtime_root=getattr(args, "runtime_root", None),
         )
     except Exception as exc:
         invalid_request = isinstance(exc, ThreadBindingRequestError)

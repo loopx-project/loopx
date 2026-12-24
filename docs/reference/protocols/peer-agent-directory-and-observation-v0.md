@@ -471,7 +471,13 @@ Choose the change that addresses the issue.
 - **Current ownership** — Agree on the result, evidence, return path and
   independent checks. Follow [handoff inspection, transfer and adoption](../../architecture/rfcs/cross-session-memory-substrate-v0.md#leased-execution-continuation)
   with current proof. Retain responsibility until the receiver accepts and
-  ownership is verified.
+  ownership is verified. For leased work, supply your own current proof to
+  `handoff inspect`. Read `execution_authority`, `note_state`, `availability`
+  and `can_adopt` together. An ordinary Todo note can exist without a prepared
+  handoff. Preserve any needed content before an authorized `handoff prepare`
+  replaces it. The current claimant may already be the receiver. Only a
+  different session can adopt the note. A successful inspection alone
+  neither transfers ownership nor confirms adoption.
 - **Acceptance or shared purpose** — Preserve cumulative requirements when
   refining a correction. For a direct user change to shared purpose or lasting
   duties, use `goal-acceptance prepare-objective`. Only the owner can apply

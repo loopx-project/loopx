@@ -1,25 +1,59 @@
 from __future__ import annotations
 
+from importlib import import_module
 from pathlib import Path
 from typing import Any
 
-from .capabilities.issue_fix.pr_gate_reconcile import (
-    reconcile_acknowledged_issue_fix_pr_reviews,
-)
-from .capabilities.turn_start import extend_turn_start_dispatch
-from .control_plane.capability_hooks import (
-    capability_hook_request_scope,
-    load_scoped_registry,
-)
-from .control_plane.effect_runtime import (
-    EffectRuntimeRemoteError,
-    EffectRuntimeStartupError,
-    effect_runtime_request_scope,
-    effect_runtime_result,
-)
-from .control_plane.todos.list_readback import list_goal_todos
-from .control_plane.projects.registry_codec import load_registry
-from .paths import resolve_runtime_root
+_LAZY_IMPORTS: dict[str, tuple[str, str]] = {
+    "reconcile_acknowledged_issue_fix_pr_reviews": (
+        ".capabilities.issue_fix.pr_gate_reconcile",
+        "reconcile_acknowledged_issue_fix_pr_reviews",
+    ),
+    "extend_turn_start_dispatch": (
+        ".capabilities.turn_start",
+        "extend_turn_start_dispatch",
+    ),
+    "capability_hook_request_scope": (
+        ".control_plane.capability_hooks",
+        "capability_hook_request_scope",
+    ),
+    "load_scoped_registry": (
+        ".control_plane.capability_hooks",
+        "load_scoped_registry",
+    ),
+    "EffectRuntimeRemoteError": (
+        ".control_plane.effect_runtime",
+        "EffectRuntimeRemoteError",
+    ),
+    "EffectRuntimeStartupError": (
+        ".control_plane.effect_runtime",
+        "EffectRuntimeStartupError",
+    ),
+    "effect_runtime_request_scope": (
+        ".control_plane.effect_runtime",
+        "effect_runtime_request_scope",
+    ),
+    "effect_runtime_result": (
+        ".control_plane.effect_runtime",
+        "effect_runtime_result",
+    ),
+    "list_goal_todos": (".control_plane.todos.list_readback", "list_goal_todos"),
+    "load_registry": (".control_plane.projects.registry_codec", "load_registry"),
+    "resolve_runtime_root": (".paths", "resolve_runtime_root"),
+}
+
+
+def _resolve(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    module_name, attr_name = _LAZY_IMPORTS[name]
+    return getattr(import_module(module_name, __package__), attr_name)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _LAZY_IMPORTS:
+        return _resolve(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 HEARTBEAT_PRE_QUOTA_SCHEMA_VERSION = "heartbeat_pre_quota_v0"
@@ -59,7 +93,7 @@ def _canonical_witness_is_fresh(
     expected_witness: dict[str, str],
 ) -> bool:
     try:
-        result = effect_runtime_result(
+        result = _resolve("effect_runtime_result")(
             "todo.authority_head.verify",
             {
                 "schema_version": "todo_authority_head_verify_v0",
@@ -69,8 +103,8 @@ def _canonical_witness_is_fresh(
             },
         )
     except (
-        EffectRuntimeRemoteError,
-        EffectRuntimeStartupError,
+        _resolve("EffectRuntimeRemoteError"),
+        _resolve("EffectRuntimeStartupError"),
         OSError,
         RuntimeError,
         ValueError,
@@ -87,9 +121,14 @@ def run_heartbeat_pre_quota(
     agent_id: str,
     fetch_timeout_seconds: int = 10,
 ) -> dict[str, Any]:
-    with effect_runtime_request_scope(), capability_hook_request_scope():
-        runtime = resolve_runtime_root(
-            load_scoped_registry(registry_path, loader=load_registry),
+    with (
+        _resolve("effect_runtime_request_scope")(),
+        _resolve("capability_hook_request_scope")(),
+    ):
+        runtime = _resolve("resolve_runtime_root")(
+            _resolve("load_scoped_registry")(
+                registry_path, loader=_resolve("load_registry")
+            ),
             runtime_root_arg,
             registry_path=registry_path,
         )
@@ -102,7 +141,7 @@ def run_heartbeat_pre_quota(
         def load_shared_todos() -> list[dict[str, Any]]:
             cached = shared_todo_cache["todos"]
             if cached is None or shared_todo_cache["dirty"]:
-                result = list_goal_todos(
+                result = _resolve("list_goal_todos")(
                     registry_path=registry_path,
                     runtime_root_arg=str(runtime),
                     goal_id=goal_id,
@@ -144,7 +183,9 @@ def run_heartbeat_pre_quota(
             ]
 
         try:
-            review_reconciliation = reconcile_acknowledged_issue_fix_pr_reviews(
+            review_reconciliation = _resolve(
+                "reconcile_acknowledged_issue_fix_pr_reviews"
+            )(
                 registry_path=registry_path,
                 runtime_root_arg=str(runtime),
                 goal_id=goal_id,
@@ -170,7 +211,7 @@ def run_heartbeat_pre_quota(
                 "write_count": 0,
             }
 
-        dispatch = extend_turn_start_dispatch(
+        dispatch = _resolve("extend_turn_start_dispatch")(
             {},
             registry_path=registry_path,
             runtime_root=runtime,

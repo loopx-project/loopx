@@ -146,6 +146,33 @@ def test_challenge_isolates_rubric_and_changes_one_observation(tmp_path: Path) -
         make_challenge("queue_drain", out)
 
 
+def test_matched_handoffs_resist_a_later_hit_and_detect_inverted_labels() -> None:
+    # These two short histories have room for another match in the top five.
+    # A longer ranking stress case may legitimately lose its clue to a new hit.
+    cases = Path(m4.__file__).with_name("m4_cases")
+    examples = {"public_gallery_layout", "public_tide_board"}
+    noisy = []
+    for task in m4.load_handoff_pairs(cases):
+        if task.task_family not in examples:
+            continue
+        extra = replace(
+            task.prior_tools[-1],
+            tool_id="later_report",
+            output=f"A copy of the {task.search_query} report was filed.",
+            exit_code=0,
+        )
+        noisy.append(replace(task, prior_tools=(*task.prior_tools, extra)))
+
+    assert len(noisy) == 4
+    rows = run_workbench_retrieval_batch(noisy)["task_results"]
+    assert all(row["hit_count"] > 0 and row["clue_recovered"] for row in rows)
+
+    # Keep the solver input identical. Only the checker sees this inversion.
+    inverted = [replace(t, has_relevant_clue=not t.has_relevant_clue) for t in noisy]
+    rows = run_workbench_retrieval_batch(inverted)["task_results"]
+    assert all(row["hit_count"] > 0 and not row["clue_recovered"] for row in rows)
+
+
 def test_public_pair_tests_evidence_instead_of_query_hits(tmp_path: Path) -> None:
     path = tmp_path / "sample.json"
     src = Path(m4.__file__).with_name("m4_cases") / "queue_drain.json"
