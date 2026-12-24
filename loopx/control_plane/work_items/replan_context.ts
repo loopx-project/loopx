@@ -70,6 +70,10 @@ function isRecordedTodoSettlement(identity: JsonObject): boolean {
     (identity.schema_version === SCOPED_SETTLEMENT_IDENTITY_SCHEMA_VERSION && identity.binding_kind === "todo");
 }
 
+function isRecordedWorkLaneSettlement(identity: JsonObject): boolean {
+  return identity.schema_version === SCOPED_SETTLEMENT_IDENTITY_SCHEMA_VERSION && identity.binding_kind === "work_lane";
+}
+
 /** Keep the recorded fields used by existing history references. */
 function recordedTodoIdentity(row: JsonObject, todo: unknown = row.todo_id): string[] | null {
   const source = objectOrNull(row._source_facts);
@@ -80,6 +84,21 @@ function recordedTodoIdentity(row: JsonObject, todo: unknown = row.todo_id): str
   const outerTodo = row.todo_id ?? null;
   if (["goal_id", "agent_id"].some(key => identity[key] !== source[key] || identity[key] !== row[key]) ||
       (source.todo_id ?? null) !== outerTodo || (outerTodo !== null && outerTodo !== todo) || identity.todo_id !== todo ||
+      (source.turn_instance_id != null && identity.turn_instance_id !== source.turn_instance_id)) return null;
+  return keys.map(key => String(identity[key]));
+}
+
+function recordedWorkLaneIdentity(row: JsonObject): string[] | null {
+  const source = objectOrNull(row._source_facts);
+  const identity = objectOrNull(source?.settlement_identity);
+  if (!source || !identity || !isRecordedWorkLaneSettlement(identity)) return null;
+  const keys = ["goal_id", "agent_id", "work_lane_obligation_id", "turn_instance_id", "effect_id"];
+  if (keys.some(key => typeof identity[key] !== "string" || !identity[key])) return null;
+  const outerLane = row.work_lane_obligation_id ?? null;
+  if (["goal_id", "agent_id"].some(key => identity[key] !== source[key] || identity[key] !== row[key]) ||
+      row.todo_id != null || source.todo_id != null || identity.todo_id != null ||
+      typeof outerLane !== "string" || (source.work_lane_obligation_id ?? null) !== outerLane ||
+      identity.work_lane_obligation_id !== outerLane || identity.binding_id !== outerLane ||
       (source.turn_instance_id != null && identity.turn_instance_id !== source.turn_instance_id)) return null;
   return keys.map(key => String(identity[key]));
 }
@@ -98,6 +117,21 @@ function hasConflictingTodoSettlement(row: JsonObject, attributedTodo: string | 
   const decoded = settlementIdentityFromPlan({settlement_plan: {identity}});
   return !!decoded.failure || decoded.value.binding_kind !== "todo" ||
     decoded.value.todo_id !== identity.todo_id || decoded.value.effect_id !== identity.effect_id;
+}
+
+function hasConflictingWorkLaneSettlement(row: JsonObject): boolean {
+  const source = objectOrNull(row._source_facts);
+  const declared = source?.settlement_identity;
+  if (declared == null) return false;
+  const identity = objectOrNull(declared);
+  if (!identity || !isRecordedWorkLaneSettlement(identity)) {
+    return Boolean(row.work_lane_obligation_id || source?.work_lane_obligation_id || identity?.work_lane_obligation_id);
+  }
+  if (!recordedWorkLaneIdentity(row)) return true;
+  const decoded = settlementIdentityFromPlan({settlement_plan: {identity}});
+  return !!decoded.failure || decoded.value.binding_kind !== "work_lane" ||
+    decoded.value.work_lane_obligation_id !== identity.work_lane_obligation_id ||
+    decoded.value.effect_id !== identity.effect_id;
 }
 
 function accountingMatchKey(row: JsonObject): string | null {
@@ -156,9 +190,17 @@ function settledTodoEvidenceRef(row: JsonObject): string | null {
   return "replan-evidence-" + digest([readableEvidenceRow(row), identity, goalRef?.goal_instance_id ?? null]);
 }
 
+function settledWorkLaneEvidenceRef(row: JsonObject): string | null {
+  const source = objectOrNull(row._source_facts);
+  const identity = recordedWorkLaneIdentity(row);
+  if (!identity) return null;
+  const goalRef = objectOrNull(source?.goal_ref);
+  return "replan-evidence-" + digest([readableEvidenceRow(row), identity, goalRef?.goal_instance_id ?? null]);
+}
+
 function workEvidenceRef(row: JsonObject): string {
   if (row.progress_observation !== null || isAccountingRow(row)) return historicalEvidenceRef(row);
-  return settledTodoEvidenceRef(row) ?? historicalEvidenceRef(row);
+  return settledTodoEvidenceRef(row) ?? settledWorkLaneEvidenceRef(row) ?? historicalEvidenceRef(row);
 }
 
 function evidenceFactsKey(row: JsonObject): string {
@@ -990,13 +1032,26 @@ function isProgressWork(row: JsonObject): boolean {
     recordedTodoIdentity(row) !== null;
 }
 
+function isWorkLaneProgressWork(row: JsonObject): boolean {
+  return typeof row.work_lane_obligation_id === "string" && row.todo_id == null &&
+    !isAccountingRow(row) && !acceptedDecisionSource(row) &&
+    (row.delivery_outcome === "outcome_progress" || row.delivery_outcome === "primary_goal_outcome") &&
+    (row.progress_observation === null || objectOrNull(row.progress_observation)?.result_class === "advanced") &&
+    recordedWorkLaneIdentity(row) !== null && !hasConflictingWorkLaneSettlement(row);
+}
+
+function isComparableWork(row: JsonObject): boolean {
+  return isProgressWork(row) || isWorkLaneProgressWork(row);
+}
+
 /** Resolve only the selected work, never scan the journal directory. Host
  * observations remain separate from validation receipts and review credit. */
 function workReport(request: JsonObject, row: JsonObject, compact: boolean): JsonObject {
   const source = objectOrNull(row._source_facts);
   const goalRef = objectOrNull(objectOrNull(request.goal_facts)?.goal_ref);
   if (!source || typeof source.turn_journal_key !== "string" || typeof request.settlement_runtime_root !== "string" ||
-      !inGoalScope(goalRef, source.goal_ref) || !isProgressWork(row) || hasConflictingTodoSettlement(row)) return {};
+      !inGoalScope(goalRef, source.goal_ref) || !isComparableWork(row) ||
+      hasConflictingTodoSettlement(row) || hasConflictingWorkLaneSettlement(row)) return {};
   const binding = settlementIdentityFromPlan({settlement_plan: {identity: source.settlement_identity}});
   if (binding.failure) return {};
   const result = readCommittedHostResult(request.settlement_runtime_root, source.turn_journal_key, binding.value, goalRef ?? undefined);
@@ -1035,6 +1090,8 @@ function selectRecentWorkLeads(
   const seen = new Set<string>();
   const recent: JsonObject[] = [];
   const prior: JsonObject[] = [];
+  const laneRecent: JsonObject[] = [];
+  const lanePrior: JsonObject[] = [];
   let latest: JsonObject | undefined;
   let inWindowOther: JsonObject | undefined, inWindowEarlier: JsonObject | undefined;
   let priorOther: JsonObject | undefined, priorEarlier: JsonObject | undefined;
@@ -1042,46 +1099,60 @@ function selectRecentWorkLeads(
     const row = sources.get(String(evidence_ref))!;
     const source = objectOrNull(row._source_facts);
     if (!source || !inGoalScope(goalRef, source.goal_ref) || row.classification === "quota_monitor_poll" ||
-        !isProgressWork(row)) continue;
+        !isComparableWork(row)) continue;
     const time = parseTodoTimestampMicros(String(row.generated_at));
     const turn = objectOrNull(source.settlement_identity)?.turn_instance_id;
     if (time === null || time > end || typeof turn !== "string" || seen.has(turn)) continue;
     seen.add(turn);
-    const item = {todo_id: row.todo_id, evidence_ref};
     const inWindow = time >= start;
-    if (source.turn_journal_key) {
-      if (inWindow) recent.push(item);
-      else if (prior.length < MAX_WORK_REPORTS) prior.push(item);
-    }
-    if (!latest) {
-      if (!inWindow) return [];
-      latest = item;
-    } else if (item.todo_id === latest.todo_id) {
-      // A recent unrelated task should not hide a series of patches on one Todo.
-      if (inWindow) inWindowEarlier = item;
-      else priorEarlier = item;
+    if (isProgressWork(row)) {
+      const item = {todo_id: row.todo_id, evidence_ref};
+      if (source.turn_journal_key) {
+        if (inWindow) recent.push(item);
+        else if (prior.length < MAX_WORK_REPORTS) prior.push(item);
+      }
+      if (!latest) {
+        if (inWindow) latest = item;
+        else priorOther ??= item;
+      } else if (item.todo_id === latest.todo_id) {
+        // A recent unrelated task should not hide a series of patches on one Todo.
+        if (inWindow) inWindowEarlier = item;
+        else priorEarlier = item;
+      } else {
+        if (inWindow) inWindowOther ??= item;
+        else priorOther ??= item;
+      }
     } else {
-      if (inWindow) inWindowOther ??= item;
-      else priorOther ??= item;
+      if (typeof source.turn_journal_key !== "string" || !source.turn_journal_key) continue;
+      const item = {work_lane_obligation_id: row.work_lane_obligation_id, evidence_ref};
+      if (inWindow && laneRecent.length < MAX_WORK_REPORTS) laneRecent.push(item);
+      else if (!inWindow && lanePrior.length < MAX_WORK_REPORTS) lanePrior.push(item);
     }
     const hasPair = Boolean(inWindowOther || inWindowEarlier || priorOther || priorEarlier);
-    if (recent.length === MAX_WORK_REPORTS || (prior.length >= MAX_WORK_REPORTS && hasPair)) break;
+    if (recent.length === MAX_WORK_REPORTS ||
+        (prior.length >= MAX_WORK_REPORTS && hasPair && laneRecent.length + lanePrior.length >= MAX_WORK_REPORTS)) break;
   }
-  if (!latest || (!inWindowOther && !inWindowEarlier && !priorOther && !priorEarlier)) return [];
+  if (!latest && !laneRecent.length) return [];
   // Fill a short window with cross-Todo and older leads. Endpoints alone can hide
   // every substantive repair between two routine follow-ups, while pre-window
-  // leads may only fill unused slots and never displace in-window repairs.
+  // and work-lane leads fill unused slots without displacing in-window Todo repairs.
   const windowLeads = [...new Set([latest, inWindowOther, inWindowEarlier, ...recent]
     .filter((item): item is JsonObject => !!item))].slice(0, MAX_WORK_REPORTS);
   const windowSet = new Set(windowLeads);
   const preWindowLeads = [...new Set([priorOther, priorEarlier, ...prior]
     .filter((item): item is JsonObject => !!item && !windowSet.has(item)))];
-  const backfill = preWindowLeads.slice(0, Math.max(0, MAX_WORK_REPORTS - windowLeads.length));
-  if (!inWindowOther && priorOther && backfill[0] === priorOther) {
-    return [latest, priorOther, ...windowLeads.slice(1), ...backfill.slice(1)].slice(0, MAX_WORK_REPORTS);
-  }
-  return [...windowLeads, ...backfill]
-    .slice(0, MAX_WORK_REPORTS);
+  const prioritizedTodos = latest && !inWindowOther && priorOther && preWindowLeads[0] === priorOther
+    ? [latest, priorOther, ...windowLeads.slice(1)]
+    : windowLeads;
+  const prioritizedSet = new Set(prioritizedTodos);
+  const remainingPreTodos = preWindowLeads.filter(item => !prioritizedSet.has(item));
+  const combined = [
+    ...prioritizedTodos,
+    ...laneRecent,
+    ...remainingPreTodos,
+    ...lanePrior,
+  ].slice(0, MAX_WORK_REPORTS);
+  return combined.length >= 2 ? combined : [];
 }
 
 function compareRecentWork(
@@ -1542,7 +1613,8 @@ export function projectReplanContext(
     const ref = identifier(request.evidence_ref, "evidence_ref");
     const source = unique.get(ref) ?? rows.find(row => historicalEvidenceRef(row) === ref)
       ?? rows.find(row => !isAccountingRow(row) && !hasConflictingTodoSettlement(row) && settledTodoEvidenceRef(row) === ref);
-    const match = source ? {...readableEvidenceRow(source), evidence_ref: ref, ...workReport(request, source, false)}
+    const resolvedSource = source ?? rows.find(row => !isAccountingRow(row) && !hasConflictingWorkLaneSettlement(row) && settledWorkLaneEvidenceRef(row) === ref);
+    const match = resolvedSource ? {...readableEvidenceRow(resolvedSource), evidence_ref: ref, ...workReport(request, resolvedSource, false)}
       : rows.map(recordedDecision).find(decision => decision?.evidence_ref === ref);
     if (!match) throw new EffectRuntimeRequestError(
       "evidence reference is unavailable in this Goal and Agent history window; refresh replan_context",
@@ -1589,7 +1661,7 @@ export function projectReplanContext(
   for (const row of evidence) {
     // Identical next steps can follow distinct repairs in different Turns.
     const source = unique.get(String(row.evidence_ref))!;
-    const key = workWindow && objectOrNull(source._source_facts)?.turn_journal_key && isProgressWork(source)
+    const key = workWindow && objectOrNull(source._source_facts)?.turn_journal_key && isComparableWork(source)
       ? String(row.evidence_ref) : evidenceFactsKey(row);
     const group = groups.get(key);
     if (group) { group.count++; group.first = row.generated_at; }

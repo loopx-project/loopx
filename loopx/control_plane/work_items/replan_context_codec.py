@@ -38,7 +38,8 @@ def _blocked_review_ack_rows(
 # Inputs to replan_evidence_rows only. Never retain whole runs or other lanes.
 _REPLAN_RUN_FIELDS = (
     *_BLOCKED_REVIEW_ACK_FIELDS, "progress_observation", "classification", "delivery_outcome",
-    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path", "turn_journal_key",
+    "health_check", "recommended_action", "quota_spend_commit", "agent_vision", "json_path",
+    "turn_journal_key", "work_lane_obligation_id",
 )
 
 
@@ -187,7 +188,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
             "observed_at": timestamp.timestamp(),
             "progress_observation": progress,
         }
-        for key in ("classification", "delivery_outcome", "health_check", "recommended_action", "todo_id"):
+        for key in ("classification", "delivery_outcome", "health_check", "recommended_action", "todo_id", "work_lane_obligation_id"):
             text = _source_text(run.get(key))
             if text:
                 row[key] = text
@@ -201,6 +202,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
                 "agent_id": run_agent,
                 "todo_id": run.get("todo_id"),
                 "turn_instance_id": run.get("turn_instance_id"),
+                "work_lane_obligation_id": run.get("work_lane_obligation_id"),
             }
             # Facts only: the typed replan owner qualifies the prior decision
             # and orders subsequent observations. Do not classify research
@@ -224,7 +226,7 @@ def replan_evidence_rows(runs: Iterable[Mapping[str, Any]] | ScopedReplanIndex, 
                 source["replan_obligation_id"] = run.get("replan_obligation_id")
             for key, fields in (("settlement_identity", (
                 "schema_version", "goal_id", "agent_id", "todo_id", "turn_instance_id", "effect_id",
-                "binding_kind", "binding_id", "replan_obligation_id", "request_subject")),
+                "binding_kind", "binding_id", "replan_obligation_id", "request_subject", "work_lane_obligation_id")),
                 ("quota_spend_commit", ("schema_version", "effect_id"))):
                 value = run.get(key)
                 if isinstance(value, Mapping):

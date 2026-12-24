@@ -1206,3 +1206,208 @@ test("pre-window cross-Todo and same-Todo leads never displace five in-window jo
     assert.equal(covered.size, 5, "all five in-window journaled repairs must remain covered");
   }
 });
+
+test("journaled work-lane progress turns join periodic comparison without displacing in-window Todo repairs", () => {
+  const makeJournaledTodo = (minute: number, todo: string, keyHex: string): SourcedRow => {
+    const base = pair(minute, todo)[0];
+    return {
+      ...base,
+      delivery_outcome: "outcome_progress",
+      progress_observation: null,
+      health_check: `Todo repair ${minute}`,
+      _source_facts: {...base._source_facts, turn_journal_key: "sha256:" + keyHex.repeat(64)},
+    };
+  };
+  const makeWorkLane = (minute: number, laneHex: string, keyHex: string | null): SourcedRow => {
+    const laneId = `work_lane-${laneHex.repeat(16)}`;
+    const turnId = `turn-lane-${minute}`;
+    const effectId = `goal-a:agent-a:work_lane:${laneId}:${turnId}`;
+    const generatedAt = `2026-08-18T00:${String(minute).padStart(2, "0")}:00Z`;
+    return {
+      goal_id: "goal-a",
+      agent_id: "agent-a",
+      generated_at: generatedAt,
+      observed_at: minute,
+      classification: "triage_settled",
+      delivery_outcome: "outcome_progress",
+      health_check: `Lane review ${minute}`,
+      recommended_action: "Continue queue.",
+      work_lane_obligation_id: laneId,
+      progress_observation: null,
+      _source_facts: {
+        goal_id: "goal-a",
+        agent_id: "agent-a",
+        todo_id: null,
+        work_lane_obligation_id: laneId,
+        turn_instance_id: turnId,
+        ...(keyHex ? {turn_journal_key: "sha256:" + keyHex.repeat(64)} : {}),
+        settlement_identity: {
+          schema_version: "quota_settlement_identity_v1",
+          goal_id: "goal-a",
+          agent_id: "agent-a",
+          turn_instance_id: turnId,
+          binding_kind: "work_lane",
+          binding_id: laneId,
+          work_lane_obligation_id: laneId,
+          effect_id: effectId,
+        },
+      },
+    };
+  };
+
+  const preOtherTodo = makeJournaledTodo(10, "todo_other", "1");
+  const inWindowTodo = makeJournaledTodo(20, "todo_primary", "2");
+  const laneA = makeWorkLane(21, "a", "3");
+  const laneB = makeWorkLane(22, "b", "4");
+  const trigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: inWindowTodo.generated_at,
+    latest_generated_at: laneB.generated_at,
+  };
+  const mixedRows = [preOtherTodo, inWindowTodo, laneA, laneB];
+  const mixed = projectReplanContext({
+    ...request,
+    rows: mixedRows,
+    obligation: {...request.obligation, triggers: [trigger]},
+  });
+  const mixedExamples = ((mixed.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.equal(mixedExamples.length, 4);
+  assert.equal(mixedExamples[0]?.todo_id, "todo_primary");
+  assert.equal(mixedExamples[1]?.todo_id, "todo_other");
+  assert.equal(mixedExamples[2]?.work_lane_obligation_id, "work_lane-bbbbbbbbbbbbbbbb");
+  assert.equal(mixedExamples[3]?.work_lane_obligation_id, "work_lane-aaaaaaaaaaaaaaaa");
+  const mixedShown = new Set(evidenceRows(mixed).map(entry => String(entry.evidence_ref)));
+  for (const item of mixedExamples) {
+    assert.ok(mixedShown.has(String(item.evidence_ref)));
+    const resolved = resolvedEvidence(projectReplanContext({
+      ...request,
+      operation: "resolve",
+      rows: mixedRows,
+      evidence_ref: item.evidence_ref,
+    }));
+    assert.equal(resolved._source_facts, undefined);
+    if (item.work_lane_obligation_id) {
+      assert.equal(resolved.work_lane_obligation_id, item.work_lane_obligation_id);
+    }
+  }
+
+  // Six in-window journaled Todo repairs must never be displaced by work-lane turns.
+  const sixTodos = [30, 31, 32, 33, 34, 35].map((minute, idx) =>
+    makeJournaledTodo(minute, `todo_in_${idx}`, String(idx + 1)),
+  );
+  const crowded = projectReplanContext({
+    ...request,
+    rows: [...sixTodos, makeWorkLane(36, "c", "9"), makeWorkLane(37, "d", "a")],
+    obligation: {...request.obligation, triggers: [{
+      kind: "periodic_review_due",
+      agent_id: request.agent_id,
+      oldest_counted_generated_at: sixTodos[0]!.generated_at,
+      latest_generated_at: "2026-08-18T00:37:00Z",
+    }]},
+  });
+  const crowdedExamples = ((crowded.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.equal(crowdedExamples.length, 6);
+  assert.ok(crowdedExamples.every(item => typeof item.todo_id === "string"));
+});
+
+test("work-lane-only periodic review triggers comparison for journaled lanes and rejects conflicting or unjournaled rows", () => {
+  const makeWorkLane = (minute: number, laneHex: string, keyHex: string | null): SourcedRow => {
+    const laneId = `work_lane-${laneHex.repeat(16)}`;
+    const turnId = `turn-lane-only-${minute}`;
+    const effectId = `goal-a:agent-a:work_lane:${laneId}:${turnId}`;
+    return {
+      goal_id: "goal-a",
+      agent_id: "agent-a",
+      generated_at: `2026-08-18T00:${String(minute).padStart(2, "0")}:00Z`,
+      observed_at: minute,
+      classification: "triage_settled",
+      delivery_outcome: "outcome_progress",
+      health_check: "Triage settled.",
+      recommended_action: "Continue queue.",
+      work_lane_obligation_id: laneId,
+      progress_observation: null,
+      _source_facts: {
+        goal_id: "goal-a",
+        agent_id: "agent-a",
+        todo_id: null,
+        work_lane_obligation_id: laneId,
+        turn_instance_id: turnId,
+        ...(keyHex ? {turn_journal_key: "sha256:" + keyHex.repeat(64)} : {}),
+        settlement_identity: {
+          schema_version: "quota_settlement_identity_v1",
+          goal_id: "goal-a",
+          agent_id: "agent-a",
+          turn_instance_id: turnId,
+          binding_kind: "work_lane",
+          binding_id: laneId,
+          work_lane_obligation_id: laneId,
+          effect_id: effectId,
+        },
+      },
+    };
+  };
+  const first = makeWorkLane(10, "a", "1");
+  const second = makeWorkLane(11, "b", "2");
+  const trigger = {
+    kind: "periodic_review_due",
+    agent_id: request.agent_id,
+    oldest_counted_generated_at: first.generated_at,
+    latest_generated_at: second.generated_at,
+  };
+  const valid = projectReplanContext({
+    ...request,
+    rows: [first, second],
+    obligation: {...request.obligation, triggers: [trigger]},
+  });
+  const validExamples = ((valid.work_comparison as JsonObject | undefined)?.examples ?? []) as JsonObject[];
+  assert.deepEqual(
+    validExamples.map(item => item.work_lane_obligation_id),
+    ["work_lane-bbbbbbbbbbbbbbbb", "work_lane-aaaaaaaaaaaaaaaa"],
+  );
+  // Two identical triage summaries must keep distinct evidence_refs via settledWorkLaneEvidenceRef.
+  assert.notEqual(validExamples[0]?.evidence_ref, validExamples[1]?.evidence_ref);
+
+  // Pre-window only, unjournaled, non-progress, wrong-scope, and forged identities fail closed.
+  const badPeers: SourcedRow[] = [
+    makeWorkLane(11, "c", null),
+    {...second, delivery_outcome: "outcome_gap"},
+    {...second, agent_id: "peer"},
+    {...second, todo_id: "todo_mixed"},
+    {
+      ...second,
+      _source_facts: {
+        ...second._source_facts,
+        settlement_identity: {
+          ...(second._source_facts.settlement_identity as JsonObject),
+          binding_id: "work_lane-cccccccccccccccc",
+        },
+      },
+    },
+    {
+      ...second,
+      _source_facts: {
+        ...second._source_facts,
+        goal_ref: {goal_id: "goal-a", goal_instance_id: "retired"},
+      },
+    },
+  ];
+  for (const bad of badPeers) {
+    const ctx = projectReplanContext({
+      ...request,
+      rows: [first, bad],
+      obligation: {...request.obligation, triggers: [trigger]},
+    });
+    assert.equal(ctx.work_comparison, undefined);
+  }
+  const preWindowOnly = projectReplanContext({
+    ...request,
+    rows: [first, second],
+    obligation: {...request.obligation, triggers: [{
+      ...trigger,
+      oldest_counted_generated_at: "2026-08-18T00:15:00Z",
+      latest_generated_at: "2026-08-18T00:20:00Z",
+    }]},
+  });
+  assert.equal(preWindowOnly.work_comparison, undefined);
+});
