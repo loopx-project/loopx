@@ -679,23 +679,47 @@ def test_package_data_includes_agent_scope_policy_ts() -> None:
     assert any(fnmatch(ts_policy.name, pattern) for pattern in core_patterns), core_pkg_data
 
 
-def test_oversized_8mib_input_succeeds_via_local_snapshot_transport() -> None:
+def test_oversized_8mib_input_succeeds_via_local_snapshot_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from loopx.control_plane import effect_runtime
+
     padding = "oversized-agent-scope-payload-" * 35000  # ~1.05 MiB per diagnostic entry
-    oversized_summary: dict[str, object] = {
+    # 1. Retained field exceeding 8 MiB must actually exercise the local snapshot transport.
+    retained_oversized_summary: dict[str, object] = {
         "current_agent_claimed_advancement_count": 0,
         "unclaimed_priority_open_items": [],
         "claimed_advancement_open_items": [
             _todo("todo_peer_big", "[P0] Peer item", index=1, claimed_by="peer-b"),
         ],
+        "deferred_items": [
+            {
+                "todo_id": f"todo_done_pad_{idx}",
+                "status": "done",
+                "text": f"{padding}{idx}",
+            }
+            for idx in range(9)
+        ],
         "claim_scope": {"other_agent_claimed_open_count": 1},
-        "diagnostic_blobs": [f"{padding}{idx}" for idx in range(9)],
     }
-    raw_bytes = len(json.dumps(oversized_summary, separators=(",", ":")).encode("utf-8"))
-    assert raw_bytes > MAX_REQUEST_BYTES
+    retained_bytes = len(
+        json.dumps(retained_oversized_summary, separators=(",", ":")).encode("utf-8")
+    )
+    assert retained_bytes > MAX_REQUEST_BYTES
+
+    snapshot_sizes: list[int] = []
+    orig_prepare = effect_runtime._prepare_private_snapshot_file
+
+    def tracked_prepare(path: Path, data: bytes | None = None) -> None:
+        if data is not None:
+            snapshot_sizes.append(len(data))
+        orig_prepare(path, data)
+
+    monkeypatch.setattr(effect_runtime, "_prepare_private_snapshot_file", tracked_prepare)
 
     frontier = head_mod._agent_scope_no_candidate_frontier(
         agent_identity={"agent_id": "peer-a", "agent_model": "peer_v1"},
-        agent_todo_summary=oversized_summary,
+        agent_todo_summary=retained_oversized_summary,
         agent_lane_next_action=None,
         work_lane_contract={
             "lane": "advancement_task",
@@ -708,3 +732,51 @@ def test_oversized_8mib_input_succeeds_via_local_snapshot_transport() -> None:
     assert frontier["schema_version"] == "agent_scope_frontier_v1"
     assert frontier["action"] == "reassignment_required"
     assert frontier["other_claimants"] == ["peer-b"]
+    assert len(snapshot_sizes) == 1
+    assert snapshot_sizes[0] > MAX_REQUEST_BYTES
+
+    # 2. Control: oversized unreferenced fields are trimmed before transport (0 snapshots).
+    snapshot_sizes.clear()
+    trimmed_summary: dict[str, object] = {
+        "current_agent_claimed_advancement_count": 0,
+        "unclaimed_priority_open_items": [],
+        "claimed_advancement_open_items": [
+            _todo("todo_peer_big", "[P0] Peer item", index=1, claimed_by="peer-b"),
+        ],
+        "claim_scope": {"other_agent_claimed_open_count": 1},
+        "diagnostic_blobs": [f"{padding}{idx}" for idx in range(9)],
+    }
+    assert len(json.dumps(trimmed_summary, separators=(",", ":")).encode("utf-8")) > MAX_REQUEST_BYTES
+    trimmed_frontier = head_mod._agent_scope_no_candidate_frontier(
+        agent_identity={"agent_id": "peer-a", "agent_model": "peer_v1"},
+        agent_todo_summary=trimmed_summary,
+        agent_lane_next_action=None,
+        work_lane_contract={
+            "lane": "advancement_task",
+            "must_attempt_work": True,
+            "obligation": "open_agent_todo",
+        },
+        candidate_should_run=True,
+    )
+    assert trimmed_frontier == frontier
+    assert snapshot_sizes == []
+
+    # 3. Disabling snapshot transport must fail on truly oversized retained input.
+    def failing_prepare(path: Path, data: bytes | None = None) -> None:
+        raise OSError("snapshot transport disabled")
+
+    monkeypatch.setattr(effect_runtime, "_prepare_private_snapshot_file", failing_prepare)
+    with pytest.raises(effect_runtime.EffectRuntimeStartupError) as exc_info:
+        head_mod._agent_scope_no_candidate_frontier(
+            agent_identity={"agent_id": "peer-a", "agent_model": "peer_v1"},
+            agent_todo_summary=retained_oversized_summary,
+            agent_lane_next_action=None,
+            work_lane_contract={
+                "lane": "advancement_task",
+                "must_attempt_work": True,
+                "obligation": "open_agent_todo",
+            },
+            candidate_should_run=True,
+        )
+    assert isinstance(exc_info.value.__cause__, OSError)
+    assert "snapshot transport disabled" in str(exc_info.value.__cause__)
