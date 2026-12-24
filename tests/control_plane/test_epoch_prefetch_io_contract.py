@@ -262,3 +262,148 @@ def test_file_and_sqlite_mirror_persistence_healing_and_conflict(
     )
     assert conflict.conflict is True
     assert conflict.record is None
+
+
+def test_lookup_or_heal_epoch_prefetch_fails_closed_on_corruption_tampering_and_symlinks(
+    tmp_path: Path,
+) -> None:
+    """Corrupt/tampered/symlinked File or SQLite mirrors fail closed with conflict=True instead of overwriting or crashing."""
+    scope_key = "turn_prefetch:goal-corrupt:agent-a"
+    context_epoch = "epoch-corrupt-1"
+    command_sha256 = "a" * 64
+    source_sha256 = "b" * 64
+    file_path = tmp_path / "prefetch" / "record.json"
+    sqlite_path = tmp_path / "prefetch.sqlite"
+    record = {
+        "schema_version": "loopx_epoch_prefetch_receipt_v0",
+        "operator": "EpochReset",
+        "context_epoch": context_epoch,
+        "command_sha256": command_sha256,
+        "source_ref": {"path": str(tmp_path / "src.json"), "sha256": source_sha256},
+        "receipt_sha256": "c" * 64,
+    }
+    persist_epoch_prefetch_record(
+        file_path=file_path,
+        sqlite_path=sqlite_path,
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        command_sha256=command_sha256,
+        source_sha256=source_sha256,
+        record=record,
+    )
+
+    def lookup():
+        return lookup_or_heal_epoch_prefetch_record(
+            file_path=file_path,
+            sqlite_path=sqlite_path,
+            scope_key=scope_key,
+            context_epoch=context_epoch,
+            command_sha256=command_sha256,
+            source_sha256=source_sha256,
+        )
+
+    # 1. Corrupt JSON in File mirror must fail closed (never silently healed over by SQLite).
+    file_path.write_text("{truncated", encoding="utf-8")
+    res = lookup()
+    assert res.conflict is True and res.record is None and res.healed_file is False
+    assert file_path.read_text(encoding="utf-8") == "{truncated"
+
+    # 2. Tampered identity / wrong schema in File mirror must fail closed.
+    file_path.write_text(json.dumps({"schema_version": "wrong", "record": record}), encoding="utf-8")
+    res = lookup()
+    assert res.conflict is True and res.record is None
+
+    # 3. Symlinked File mirror must fail closed (never overwrite target).
+    real_target = tmp_path / "real_record.json"
+    real_target.write_text("do-not-overwrite", encoding="utf-8")
+    file_path.unlink()
+    file_path.symlink_to(real_target)
+    res = lookup()
+    assert res.conflict is True and res.record is None
+    assert real_target.read_text(encoding="utf-8") == "do-not-overwrite"
+    file_path.unlink()
+
+    # Restore clean pair for SQLite checks.
+    persist_epoch_prefetch_record(
+        file_path=file_path,
+        sqlite_path=sqlite_path,
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        command_sha256=command_sha256,
+        source_sha256=source_sha256,
+        record=record,
+    )
+
+    # 4. Tampered SQLite record_json (mismatched receipt_sha256) must fail closed.
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.execute(
+            "UPDATE epoch_prefetch_records SET record_json = ? WHERE scope_key = ?",
+            (json.dumps({**record, "receipt_sha256": "e" * 64}), scope_key),
+        )
+        conn.commit()
+    res = lookup()
+    assert res.conflict is True and res.record is None
+
+    # 5. Corrupt JSON in SQLite record_json must fail closed without raising.
+    with sqlite3.connect(sqlite_path) as conn:
+        conn.execute(
+            "UPDATE epoch_prefetch_records SET record_json = ? WHERE scope_key = ?",
+            ("{bad-json", scope_key),
+        )
+        conn.commit()
+    res = lookup()
+    assert res.conflict is True and res.record is None
+
+    # 6. Corrupt SQLite DB file must fail closed without raising.
+    sqlite_path.write_bytes(b"not a sqlite database")
+    res = lookup()
+    assert res.conflict is True and res.record is None
+
+    # 7. Symlinked SQLite DB must fail closed.
+    real_db = tmp_path / "real_prefetch.sqlite"
+    sqlite_path.unlink()
+    persist_epoch_prefetch_record(
+        file_path=tmp_path / "other.json",
+        sqlite_path=real_db,
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        command_sha256=command_sha256,
+        source_sha256=source_sha256,
+        record=record,
+    )
+    sqlite_path.symlink_to(real_db)
+    res = lookup()
+    assert res.conflict is True and res.record is None
+
+    # 8. End-to-end: resolve_or_execute_epoch_prefetch fails closed to KeepRaw without running command.
+    called = {"count": 0}
+
+    def fail_if_executed(*args, **kwargs):
+        called["count"] += 1
+        raise AssertionError("prefetch_command must not execute when mirror is corrupt/symlinked")
+
+    resolved = epoch_prefetch.resolve_or_execute_epoch_prefetch(
+        epoch_prefetch={
+            "enabled": True,
+            "initiator": "turn_driver",
+            "prefetch_command": ["echo", "hi"],
+            "timeout_ms": 2000,
+            "max_output_bytes": 256,
+        },
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        file_store_dir=tmp_path / "e2e_store",
+        sqlite_path=sqlite_path,
+        failure_facts=["preserve failure fact"],
+        open_obligations=["preserve obligation"],
+        source_ref={"path": str(tmp_path / "src.json"), "sha256": source_sha256},
+        baseline_bytes=5000,
+        runner=fail_if_executed,
+    )
+    assert resolved is not None
+    assert resolved["operator"] == "KeepRaw"
+    assert resolved["fallback_reason"] == "state_conflict"
+    assert resolved["executed"] is False
+    assert called["count"] == 0
+    assert resolved["preserved_failure_facts"] == ["preserve failure fact"]
+    assert resolved["preserved_open_obligations"] == ["preserve obligation"]

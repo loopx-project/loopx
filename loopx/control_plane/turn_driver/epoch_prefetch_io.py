@@ -247,6 +247,48 @@ def _record_identity_key(
     return _sha256_text(payload)
 
 
+def _inspect_sqlite_record(
+    sqlite_path: Path,
+    *,
+    scope_key: str,
+    context_epoch: str,
+    command_sha256: str,
+    source_sha256: str,
+) -> tuple[dict[str, object] | None, bool]:
+    if not (sqlite_path.exists() or sqlite_path.is_symlink()):
+        return None, False
+    if sqlite_path.is_symlink() or not sqlite_path.is_file():
+        return None, True
+    try:
+        with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
+            has_table = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='epoch_prefetch_records'"
+            ).fetchone()
+            if has_table is None:
+                return None, False
+            row = connection.execute(
+                """
+                SELECT record_json, receipt_sha256
+                FROM epoch_prefetch_records
+                WHERE scope_key = ? AND context_epoch = ? AND command_sha256 = ? AND source_sha256 = ?
+                """,
+                (scope_key, context_epoch, command_sha256, source_sha256),
+            ).fetchone()
+    except (sqlite3.Error, OSError):
+        return None, True
+    if row is None:
+        return None, False
+    if not isinstance(row[0], str) or not isinstance(row[1], str) or not row[1]:
+        return None, True
+    try:
+        record = _normalize_json_object(json.loads(row[0]))
+    except (ValueError, RecursionError):
+        return None, True
+    if record is None or record.get("receipt_sha256") != row[1]:
+        return None, True
+    return record, False
+
+
 def _read_sqlite_record(
     sqlite_path: Path,
     *,
@@ -255,23 +297,13 @@ def _read_sqlite_record(
     command_sha256: str,
     source_sha256: str,
 ) -> dict[str, object] | None:
-    if not sqlite_path.exists():
-        return None
-    with closing(sqlite3.connect(sqlite_path, timeout=5.0)) as connection:
-        _init_sqlite_db(connection)
-        row = connection.execute(
-            """
-            SELECT record_json, receipt_sha256
-            FROM epoch_prefetch_records
-            WHERE scope_key = ? AND context_epoch = ? AND command_sha256 = ? AND source_sha256 = ?
-            """,
-            (scope_key, context_epoch, command_sha256, source_sha256),
-        ).fetchone()
-    if row is None or not isinstance(row[0], str):
-        return None
-    record = _normalize_json_object(json.loads(row[0]))
-    if record is None or record.get("receipt_sha256") != row[1]:
-        return None
+    record, _corrupt = _inspect_sqlite_record(
+        sqlite_path,
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        command_sha256=command_sha256,
+        source_sha256=source_sha256,
+    )
     return record
 
 
@@ -328,6 +360,41 @@ def _write_sqlite_record(
             raise
 
 
+def _inspect_file_record(
+    file_path: Path,
+    *,
+    scope_key: str,
+    context_epoch: str,
+    command_sha256: str,
+    source_sha256: str,
+) -> tuple[dict[str, object] | None, bool]:
+    if not (file_path.exists() or file_path.is_symlink()):
+        return None, False
+    if file_path.is_symlink() or not file_path.is_file():
+        return None, True
+    try:
+        envelope = _normalize_json_object(json.loads(file_path.read_text(encoding="utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return None, True
+    if envelope is None or envelope.get("schema_version") != EPOCH_PREFETCH_SCHEMA_VERSION:
+        return None, True
+    identity = _normalize_json_object(envelope.get("identity"))
+    record = _normalize_json_object(envelope.get("record"))
+    receipt_sha = record.get("receipt_sha256") if record is not None else None
+    if (
+        identity is None
+        or identity.get("scope_key") != scope_key
+        or identity.get("context_epoch") != context_epoch
+        or identity.get("command_sha256") != command_sha256
+        or identity.get("source_sha256") != source_sha256
+        or record is None
+        or not isinstance(receipt_sha, str)
+        or not receipt_sha
+    ):
+        return None, True
+    return record, False
+
+
 def _read_file_record(
     file_path: Path,
     *,
@@ -336,25 +403,13 @@ def _read_file_record(
     command_sha256: str,
     source_sha256: str,
 ) -> dict[str, object] | None:
-    if not file_path.is_file():
-        return None
-    try:
-        envelope = _normalize_json_object(json.loads(file_path.read_text(encoding="utf-8")))
-    except (OSError, ValueError):
-        return None
-    if envelope is None or envelope.get("schema_version") != EPOCH_PREFETCH_SCHEMA_VERSION:
-        return None
-    identity = _normalize_json_object(envelope.get("identity"))
-    record = _normalize_json_object(envelope.get("record"))
-    if (
-        identity is None
-        or identity.get("scope_key") != scope_key
-        or identity.get("context_epoch") != context_epoch
-        or identity.get("command_sha256") != command_sha256
-        or identity.get("source_sha256") != source_sha256
-        or record is None
-    ):
-        return None
+    record, _corrupt = _inspect_file_record(
+        file_path,
+        scope_key=scope_key,
+        context_epoch=context_epoch,
+        command_sha256=command_sha256,
+        source_sha256=source_sha256,
+    )
     return record
 
 
@@ -416,27 +471,34 @@ def lookup_or_heal_epoch_prefetch_record(
     source_sha256: str,
     existing_inline_record: object = None,
 ) -> EpochPrefetchLookupResult:
-    """Read inline, File, and SQLite mirrors, detecting conflicts or healing a missing mirror."""
+    """Read inline, File, and SQLite mirrors, detecting corruption/conflicts or healing a missing mirror."""
     inline_record = _matching_inline_record(
         existing_inline_record,
         context_epoch=context_epoch,
         command_sha256=command_sha256,
         source_sha256=source_sha256,
     )
-    file_record = _read_file_record(
+    file_record, file_corrupt = _inspect_file_record(
         file_path,
         scope_key=scope_key,
         context_epoch=context_epoch,
         command_sha256=command_sha256,
         source_sha256=source_sha256,
     )
-    sqlite_record = _read_sqlite_record(
+    sqlite_record, sqlite_corrupt = _inspect_sqlite_record(
         sqlite_path,
         scope_key=scope_key,
         context_epoch=context_epoch,
         command_sha256=command_sha256,
         source_sha256=source_sha256,
     )
+    if file_corrupt or sqlite_corrupt:
+        return EpochPrefetchLookupResult(
+            record=None,
+            conflict=True,
+            healed_file=False,
+            healed_sqlite=False,
+        )
     observed = [rec for rec in (inline_record, file_record, sqlite_record) if rec is not None]
     if not observed:
         return EpochPrefetchLookupResult(
@@ -454,23 +516,31 @@ def lookup_or_heal_epoch_prefetch_record(
             healed_sqlite=False,
         )
     reused = dict(observed[0])
-    if file_record is None:
-        _write_file_record(
-            file_path,
-            scope_key=scope_key,
-            context_epoch=context_epoch,
-            command_sha256=command_sha256,
-            source_sha256=source_sha256,
-            record=reused,
-        )
-    if sqlite_record is None:
-        _write_sqlite_record(
-            sqlite_path,
-            scope_key=scope_key,
-            context_epoch=context_epoch,
-            command_sha256=command_sha256,
-            source_sha256=source_sha256,
-            record=reused,
+    try:
+        if file_record is None:
+            _write_file_record(
+                file_path,
+                scope_key=scope_key,
+                context_epoch=context_epoch,
+                command_sha256=command_sha256,
+                source_sha256=source_sha256,
+                record=reused,
+            )
+        if sqlite_record is None:
+            _write_sqlite_record(
+                sqlite_path,
+                scope_key=scope_key,
+                context_epoch=context_epoch,
+                command_sha256=command_sha256,
+                source_sha256=source_sha256,
+                record=reused,
+            )
+    except (OSError, sqlite3.Error, ValueError):
+        return EpochPrefetchLookupResult(
+            record=None,
+            conflict=True,
+            healed_file=False,
+            healed_sqlite=False,
         )
     return EpochPrefetchLookupResult(
         record=reused,
