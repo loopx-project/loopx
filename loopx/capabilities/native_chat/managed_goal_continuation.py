@@ -28,8 +28,10 @@ from .managed_material_review_recovery import (
     MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE as MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE,
     MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS as MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS,
     MaterialReviewRecoveryExhaustedError,
+    _is_journal_verified_zero_write_host_failure as _is_journal_verified_zero_write_host_failure,
     _is_non_retryable_material_review_failure as _is_non_retryable_material_review_failure,
     _is_zero_write_material_review_failure as _is_zero_write_material_review_failure,
+    _material_review_page_has_zero_side_effects,
     _material_review_recovery_notice_id as _material_review_recovery_notice_id,
     _past_material_review_recovery_cooldown,
     _record_material_review_recovery_exhausted_notice as _record_material_review_recovery_notice_impl,
@@ -89,9 +91,11 @@ _IDLE_MATERIAL_REVIEW_ACTIONS = frozenset({"terminal_no_followup", "monitor_quie
 
 def _resolve_material_review_operation_id(
     store: Any, session: str, page_ref: str, *, now: float | None = None,
+    zero_inbox_effects_fn: Callable[[], bool] | None = None,
 ) -> str | None:
     return _resolve_material_review_operation_id_impl(
         store, session, page_ref, now=now, cooldown_fn=_past_material_review_recovery_cooldown,
+        zero_inbox_effects_fn=zero_inbox_effects_fn,
     )
 
 
@@ -179,7 +183,18 @@ def _submit_idle_replan(
     if not page_ref:
         return None
     try:
-        operation = _resolve_material_review_operation_id(service.store, session, page_ref)
+        operation = _resolve_material_review_operation_id(
+            service.store,
+            session,
+            page_ref,
+            zero_inbox_effects_fn=lambda: _material_review_page_has_zero_side_effects(
+                service,
+                actor,
+                page_ref=page_ref,
+                drain_limit=drain_limit,
+                goal_source_fn=native_goal_source,
+            ),
+        )
     except MaterialReviewRecoveryExhaustedError as exc:
         notice_id = _record_material_review_recovery_exhausted_notice(
             service,

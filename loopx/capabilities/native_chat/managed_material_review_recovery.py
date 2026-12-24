@@ -51,6 +51,78 @@ def _is_zero_write_material_review_failure(turn: Any) -> bool:
     )
 
 
+def _is_journal_verified_zero_write_host_failure(turn: Any) -> bool:
+    """True when host_execute failed with top-level state_written=None but journal proves zero writes."""
+    if not isinstance(turn, dict) or turn.get("status") != "completed":
+        return False
+    response = turn.get("response")
+    if not isinstance(response, dict):
+        return False
+    native = response.get("native_loopx")
+    if not isinstance(native, dict) or native.get("status") != "failed":
+        return False
+    if native.get("result_kind") != "host_failure":
+        return False
+    effects = native.get("effects")
+    if (
+        not isinstance(effects, Mapping)
+        or effects.get("state_written") is not None
+        or effects.get("quota_spent") is not False
+    ):
+        return False
+    observation = native.get("journal_observation")
+    if (
+        not isinstance(observation, Mapping)
+        or observation.get("journal_consistent") is not True
+        or observation.get("journal_status") != "failed"
+        or observation.get("completed_phases") != []
+    ):
+        return False
+    recorded = observation.get("recorded_effects")
+    return (
+        isinstance(recorded, Mapping)
+        and recorded.get("state_written") is False
+        and recorded.get("quota_spent") is False
+    )
+
+
+def _material_review_page_has_zero_side_effects(
+    service: Any,
+    actor: Mapping[str, Any],
+    *,
+    page_ref: str,
+    drain_limit: int = 20,
+    goal_source_fn: Callable[[Any, str], tuple[Any, Any]] = native_goal_source,
+) -> bool:
+    """Fail-closed check that the bound material-review page is unchanged with zero unacked receipts."""
+    goal_id = str(actor.get("goal_id") or "").strip()
+    agent_id = str(actor.get("agent_id") or "").strip()
+    controller = getattr(service, "controller", None)
+    if controller is None or getattr(controller, "registry_path", None) is None or not goal_id:
+        return False
+    bounded_limit = max(1, min(int(drain_limit), 100))
+    try:
+        from ...cli_commands.lark_inbox import capture_material_review_work_lane
+
+        registry_path, _ = goal_source_fn(controller, goal_id)
+        captured = capture_material_review_work_lane(
+            registry_path=registry_path,
+            goal_id=goal_id,
+            agent_id=agent_id,
+            page_ref=page_ref,
+            limit=bounded_limit,
+        )
+    except (OSError, ValueError):
+        return False
+    if not isinstance(captured, dict) or "error" in captured:
+        return False
+    page = captured.get("page")
+    if not isinstance(page, dict) or page.get("material_review_page_ref") != page_ref:
+        return False
+    unacked = captured.get("unacked")
+    return isinstance(unacked, list) and len(unacked) == 0
+
+
 def _is_non_retryable_material_review_failure(turn: Any) -> bool:
     if not isinstance(turn, dict) or _is_zero_write_material_review_failure(turn):
         return False
@@ -95,16 +167,29 @@ def _resolve_material_review_operation_id(
     *,
     now: float | None = None,
     cooldown_fn: Callable[..., bool] = _past_material_review_recovery_cooldown,
+    zero_inbox_effects_fn: Callable[[], bool] | None = None,
 ) -> str | None:
     base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
     first = store.turn_for_client(session, "managed." + base_op)
     if first is None:
         return base_op
+    inbox_clean: bool | None = None
+
+    def _is_recoverable(turn: Any) -> bool:
+        nonlocal inbox_clean
+        if _is_zero_write_material_review_failure(turn):
+            return True
+        if not _is_journal_verified_zero_write_host_failure(turn) or zero_inbox_effects_fn is None:
+            return False
+        if inbox_clean is None:
+            inbox_clean = bool(zero_inbox_effects_fn())
+        return inbox_clean
+
     latest = first
     for attempt in range(1, MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1):
-        if _is_non_retryable_material_review_failure(latest):
-            _raise_unknown_effects_blocked(page_ref)
-        if not _is_zero_write_material_review_failure(latest):
+        if not _is_recoverable(latest):
+            if _is_non_retryable_material_review_failure(latest):
+                _raise_unknown_effects_blocked(page_ref)
             return None
         recovery_op = f"{base_op}.recovery" if attempt == 1 else f"{base_op}.recovery.{attempt}"
         recorded = store.turn_for_client(session, "managed." + recovery_op)
@@ -113,9 +198,9 @@ def _resolve_material_review_operation_id(
                 return None
             return recovery_op
         latest = recorded
-    if _is_non_retryable_material_review_failure(latest):
-        _raise_unknown_effects_blocked(page_ref)
-    if not _is_zero_write_material_review_failure(latest):
+    if not _is_recoverable(latest):
+        if _is_non_retryable_material_review_failure(latest):
+            _raise_unknown_effects_blocked(page_ref)
         return None
     if not cooldown_fn(
         latest, attempt=MAX_MATERIAL_REVIEW_RECOVERY_ATTEMPTS + 1, now=now

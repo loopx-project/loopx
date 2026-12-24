@@ -640,6 +640,96 @@ def test_material_review_bounded_recovery_escalates_after_exhaustion():
         continuation._resolve_material_review_operation_id(store, "s1", page_ref)
     assert exc_info.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
     assert exc_info.value.page_ref == page_ref
+
+
+def test_material_review_recovers_journal_verified_zero_write_host_failure_when_inbox_clean():
+    import pytest
+
+    page_ref = "sha256:" + "d" * 64
+    base_op = "material-review." + hashlib.sha256(page_ref.encode()).hexdigest()[:40]
+    host_failed_turn = {
+        "status": "completed",
+        "completed_at": "2020-01-01T00:00:00Z",
+        "response": {
+            "native_loopx": {
+                "status": "failed",
+                "result_kind": "host_failure",
+                "effects": {"host_invoked": True, "state_written": None, "quota_spent": False},
+                "journal_observation": {
+                    "journal_consistent": True,
+                    "journal_status": "failed",
+                    "completed_phases": [],
+                    "recorded_effects": {
+                        "host_invoked": None,
+                        "state_written": False,
+                        "quota_spent": False,
+                        "scheduler_acknowledged": False,
+                    },
+                },
+            }
+        },
+    }
+    turns: dict[str, dict[str, object]] = {"managed." + base_op: host_failed_turn}
+
+    class _Store:
+        def turn_for_client(self, _sid, cid):
+            return turns.get(cid)
+
+    store = _Store()
+    assert continuation._is_journal_verified_zero_write_host_failure(host_failed_turn) is True
+    # Without inbox readback proof, still fails closed as unknown_effects_blocked.
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as no_proof:
+        continuation._resolve_material_review_operation_id(store, "s1", page_ref)
+    assert no_proof.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # When inbox readback reports unacked side effects, fails closed with zero retries.
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as dirty:
+        continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, zero_inbox_effects_fn=lambda: False,
+        )
+    assert dirty.value.error_code == continuation.MATERIAL_REVIEW_UNKNOWN_EFFECTS_ERROR_CODE
+
+    # With both journal zero-write proof and clean inbox readback, retries up to bounded cap.
+    probe_calls = 0
+
+    def clean_inbox() -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        return True
+
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+    ) == f"{base_op}.recovery"
+    assert probe_calls == 1
+    turns[f"managed.{base_op}.recovery"] = host_failed_turn
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+    ) == f"{base_op}.recovery.2"
+    turns[f"managed.{base_op}.recovery.2"] = host_failed_turn
+    assert continuation._resolve_material_review_operation_id(
+        store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+    ) == f"{base_op}.recovery.3"
+    turns[f"managed.{base_op}.recovery.3"] = host_failed_turn
+    with pytest.raises(continuation.MaterialReviewRecoveryExhaustedError) as exhausted:
+        continuation._resolve_material_review_operation_id(
+            store, "s1", page_ref, zero_inbox_effects_fn=clean_inbox,
+        )
+    assert exhausted.value.error_code == continuation.MATERIAL_REVIEW_RECOVERY_EXHAUSTED_ERROR_CODE
+
+    # Inconsistent journal or completed phase still fails closed even if inbox readback is clean.
+    bad_journal = {
+        **host_failed_turn,
+        "response": {
+            "native_loopx": {
+                **host_failed_turn["response"]["native_loopx"],
+                "journal_observation": {
+                    **host_failed_turn["response"]["native_loopx"]["journal_observation"],
+                    "completed_phases": ["host_execute"],
+                },
+            }
+        },
+    }
+    assert continuation._is_journal_verified_zero_write_host_failure(bad_journal) is False
 def test_acquire_steward_task_lease_renews_same_agent_active_lease_and_rejects_peer(monkeypatch, tmp_path):
     import pytest
 
