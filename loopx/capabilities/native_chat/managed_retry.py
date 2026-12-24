@@ -406,12 +406,14 @@ def _retry_observation(
     return observed
 
 
-def _retry_result(native: Mapping[str, Any]) -> dict[str, Any]:
+def _retry_result(native: Mapping[str, Any], *, quota_worker: bool = False) -> dict[str, Any]:
     projected = {k: native[k] for k in (
         "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
         "error_code", "agent_selection", "receipt", "resume_turn_key", "quota_slot_spend_count",
         "selection_required", "turn_instance_id",
     ) if k in native}
+    if quota_worker and "host_failure" in native:
+        projected["host_failure"] = native["host_failure"]
     projected.update(turn_start_hook_facts(native, retry=True))
     return projected
 
@@ -619,14 +621,27 @@ def recovery_probe(
         if selection_only and operation.endswith(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX):
             source_operation = operation.removesuffix(ADVANCEMENT_PRECOMMIT_RETRY_SUFFIX)
             first = service.store.turn_for_client(sid, "managed." + source_operation)
-            if not first or not _unbound_choice(source_operation, first):
+            if not first:
                 return False
-            source = {k: first.get(k) for k in (
-                "session_id", "client_turn_id", "origin", "loopx_request", "completed_at")}
-            selection_quota_recovery = (
-                _quota_exhausted_unbound_choice(source_operation, first)
-                and _quota_exhausted_unbound_choice(operation, prior)
-            )
+            if _unbound_choice(source_operation, first):
+                source = {k: first.get(k) for k in (
+                    "session_id", "client_turn_id", "origin", "loopx_request", "completed_at")}
+                selection_quota_recovery = (
+                    _quota_exhausted_unbound_choice(source_operation, first)
+                    and _quota_exhausted_unbound_choice(operation, prior)
+                )
+            else:
+                # The original selection reached a worker. Supply its own
+                # journal, never the empty journal of the later selector.
+                failed = _owned_execution(actor, first, source_operation, choices)
+                key = failed.get("resume_turn_key")
+                if not isinstance(key, str) or not key:
+                    return False
+                source = _retry_observation(first, _retry_result(failed, quota_worker=True))
+                source["journal"] = _selection_journal(root, first["loopx_request"], first, key)
+                source["inspection"] = inspect_loopx_turn_journal(
+                    root, goal_id=actor["goal_id"], agent_id=actor["agent_id"], turn_key=key, retry_failed=True,
+                )
         result = service.admit(request, continuation_retry={"prior": observed, "cooled": True,
             **({"selection_source": source} if source else {}),
             **({"selection_quota_recovery": True} if selection_quota_recovery else {}),
@@ -698,16 +713,7 @@ def quota_recovery_probe(
             )
         elif journal != "absent":
             return None
-        projected_keys = (
-            "ok", "schema_version", "mode", "effects", "effects_scope", "agent_selection",
-            "error_code", "selection_required", "turn_instance_id", "replayed",
-        ) if selection_only else (
-            "ok", "schema_version", "mode", "status", "result_kind", "replayed", "effects", "effects_scope",
-            "error_code", "host_failure", "agent_selection", "receipt",
-            "resume_turn_key", "quota_slot_spend_count", "selection_required", "turn_instance_id",
-        )
-        projected = {k: native[k] for k in projected_keys if k in native}
-        projected.update(turn_start_hook_facts(native, retry=True))
+        projected = _retry_result(native, quota_worker=not selection_only)
         reset = _quota_reset_seconds(native)
         if reset is not None:
             projected["quota_reset_seconds"] = reset

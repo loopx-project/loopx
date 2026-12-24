@@ -17,7 +17,7 @@ from test_original_task_entry import (
 
 @pytest.mark.parametrize("storage_provider", ["file", "sqlite"])
 @pytest.mark.parametrize("mode", [
-    "delayed", "delayed-choice", "observed-quota", "selected-quota", "selected-contract",
+    "delayed", "delayed-choice", "observed-quota", "selected-quota", "selected-contract", "rejected-retry",
     "single", "repaired", "alternate", "ambiguous", "stale", "retained", "independent", "new-wait", "manual", "resume-choice", "resume-one",
     "choose-after-wait", "choose-after-limit", "recovered-limit", "choose-after-gate", "all-waits", "single-after-wait", "single-after-gate",
     "selection-gap", "selection-gap-intervening", "legacy-choice-gate", "resume-changed", "resume-reselected", "resume-agent",
@@ -167,13 +167,13 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
             goal_id="cart-repair", todo_id=sibling, agent_id="codex", evidence="The subtotal passed separately.",
         )
 
-    if mode == "observed-quota":
+    if mode in ("observed-quota", "rejected-retry"):
         from loopx.capabilities import turn_start
 
         attach = turn_start.attach_turn_start_effects
 
         def observe(payload, dispatch):
-            if payload.get("error_code") == "quota_exhausted":
+            if payload.get("error_code") == ("quota_exhausted" if single else "action_selection_required"):
                 row = {"schema_version": "loopx_turn_start_capability_hook_result_v0", "phase": "turn_start",
                        "status": "observed", "local_private_state_mutated": True, "external_writes_performed": False,
                        "readback": {"ok": True, "state_written": True, "todo_write_performed": False}}
@@ -194,7 +194,7 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
                 invalid.pop("agent_vision_json")
                 invalid["vision_unchanged_reason"] = "x" * 241
                 return {"message": json.dumps(invalid)}
-            if (mode == "selected-quota" and len(dispatches) == 2) or (mode == "observed-quota" and len(dispatches) == 1):
+            if (mode in ("selected-quota", "rejected-retry") and len(dispatches) == 2) or (mode == "observed-quota" and len(dispatches) == 1):
                 from loopx.hosts.errors import CodexChatAgentError
 
                 raise CodexChatAgentError("Individual quota reached. Resets in 2h0m0s.", gate=None, error_code="quota_exhausted")
@@ -223,6 +223,8 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         index = sum(scope == "readOnly" for _, scope in dispatches) - 1
         # The explicit Turn selects the same Todo as the failed first admission.
         chosen = choices[max(0, index - 1) if selection_gap or agent_chosen else index]
+        if mode == "rejected-retry" and index == 1:
+            return {"message": "{}"}
         if mode == "ambiguous":
             return {"message": '{"todo_id":"%s","todo_id":"%s"}' % tuple(choices)}
         if mode == "stale":
@@ -378,6 +380,10 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         # A retained third attempt must leave space for the fourth sibling.
         assert set(offers[0]) == set(ids["todo_ids"]) - {retained_id}, offers
         assert "rounding rule" in offers[0][choices[0]]
+    if mode == "rejected-retry":
+        choices.append(choices[0])
+        _check_rejected_retry(controller, first_done, dispatches, monkeypatch)
+        return
     if mode in ("observed-quota", "selected-quota", "selected-contract"):
         from datetime import datetime
 
@@ -420,6 +426,20 @@ def test_real_idle_advance_chains_validated_progress_across_file_and_sqlite(
         assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
         assert result["receipt"]["turn_key"] != failed["receipt"]["turn_key"]
         if single:
+            assert len(dispatches) == 2
+            # A selector must see the same committed retry as the idle pump,
+            # even though a read-only recheck cannot initiate a retry.
+            actor = first["loopx_request"]["actor"]
+            session = controller.store.load_session(sid)
+            decision = managed_goal_continuation._bound_continuation_decision(
+                controller, actor=actor, session=session, todo_id=selected,
+                turn_instance_id="managed-session.selection",
+                allowed_reply_routes=managed_goal_continuation.authorized_continuation_reply_routes(session),
+            )
+            revision = first["client_turn_id"].removeprefix("managed.")
+            assert managed_goal_continuation.current_advancement_choice(
+                controller.store, controller, actor, {selected: revision}, selected, decision,
+            )
             assert len(dispatches) == 2
             return
         # Later progress consumes this recovery opportunity, not a permanent preference.
@@ -962,3 +982,47 @@ def _check_agent_advance(controller, stopped, direct, task, monkeypatch):
                 {"receipt": {**progress["receipt"], "settlement_effect_id": "other"}},
                 {"replayed": True}):
         assert not qualifies([cutover], {**direct, "response": {"native_loopx": {**progress, **bad}}})
+
+def _check_rejected_retry(controller, first, dispatches, monkeypatch):
+    """A refused worker followed by an unbound selector has one admission left."""
+    from loopx.capabilities.native_chat import managed_goal_continuation as mc, managed_retry as retry, steward_monitor_turns
+    from loopx.capabilities.native_chat.steward_managed_mode import ManagedSessionTurn
+
+    sid, request = first["session_id"], first["loopx_request"]
+    actor, revisions = request["actor"], request["advancement_choices"]
+    service = ManagedSessionTurn(controller)
+    assert first["response"]["native_loopx"]["error_code"] == "quota_exhausted"
+    operation = retry.choice_operation(revisions)
+    monkeypatch.setattr(retry, "time", SimpleNamespace(time_ns=lambda: retry.quota_cooldown_due_ms(first) * 1_000_000))
+    monkeypatch.setattr(steward_monitor_turns, "time", SimpleNamespace(time=lambda: retry.quota_cooldown_due_ms(first) / 1000))
+    monkeypatch.setattr(retry, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+    monkeypatch.setattr(steward_monitor_turns, "ADVANCEMENT_PRECOMMIT_RETRY_COOLDOWN_SECONDS", 0)
+
+    def submit(op):
+        turn, created = service.submit(
+            sid, agent_id=actor["agent_id"], operation_id=op, _automatic=True, _advancement_choices=revisions,
+            _observed_activity_at=controller.store.load_session(sid)["last_activity_at"],
+        )
+        assert created
+        return controller.wait_for_turn(session_id=sid, turn_id=turn["turn_id"], timeout_sec=20)
+
+    def resolve():
+        return mc._next_advancement(
+            controller.store, actor, base=operation, todo_ids=set(revisions), choices=revisions,
+            recover=retry.recovery_probe(service, actor, choices=revisions),
+            controller=controller, decision_for=lambda *_: None,
+        )
+
+    assert resolve() == operation + ".precommit-retry"
+    rejected = submit(resolve())["response"]["native_loopx"]
+    assert rejected["error_code"] == "action_selection_required" and rejected["agent_selection"]["todo_id"] is None
+    assert rejected["effects"]["state_written"] and not rejected["effects"]["quota_spent"]
+    with monkeypatch.context() as patch:
+        patch.setattr(retry, "_selection_journal", lambda *_: "unknown")
+        assert resolve() is None
+    recovered = operation + ".precommit-retry.admission-retry"
+    assert resolve() == recovered == resolve()
+    result = submit(recovered)["response"]["native_loopx"]
+    assert result["status"] == "committed" and result["quota_slot_spend_count"] == 1
+    assert resolve() is None
+    assert [scope for _, scope in dispatches].count("workspaceWrite") == 2
