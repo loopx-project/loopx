@@ -52,7 +52,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
 }
 
 
-def _lazy(name: str) -> Any:
+def _lazy(name: str) -> object:
     if name in globals():
         return globals()[name]
     target = _LAZY_EXPORTS.get(name)
@@ -63,19 +63,19 @@ def _lazy(name: str) -> Any:
     return getattr(module, attr_name)
 
 
-def __getattr__(name: str) -> Any:
+def __getattr__(name: str) -> object:
     if name in _LAZY_EXPORTS:
         return _lazy(name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
-def shell_arg_for_host(*args: Any, **kwargs: Any) -> Any:
+def shell_arg_for_host(*args: object, **kwargs: object) -> str:
     from .project_prompt import shell_arg_for_host as _shell_arg_for_host
 
     return _shell_arg_for_host(*args, **kwargs)
 
 
-def render_cli_command_prefix(*args: Any, **kwargs: Any) -> Any:
+def render_cli_command_prefix(*args: object, **kwargs: object) -> str:
     from .project_prompt import render_cli_command_prefix as _render_cli_command_prefix
 
     return _render_cli_command_prefix(*args, **kwargs)
