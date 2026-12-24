@@ -12,6 +12,7 @@ from ..runtime.public_safety import (
     public_safe_compact_text as _runtime_public_safe_compact_text,
 )
 from .autonomous_replan_obligation import run_history_agent_id
+from .replan_history_codec import replan_history_batch_scope
 from .project_asset_todo_summary import (
     PROJECT_ASSET_TODO_DISPLAY_FIELDS as PROJECT_ASSET_TODO_DISPLAY_FIELDS,
     PROJECT_ASSET_TODO_PROJECTION_GAP_SCHEMA_VERSION as PROJECT_ASSET_TODO_PROJECTION_GAP_SCHEMA_VERSION,
@@ -319,7 +320,7 @@ def attach_active_state_project_asset_fields(
     replan_obligation: dict[str, object] | None = raw_replan if isinstance(raw_replan, dict) else None
     if replan_obligation is None and autonomous_replan_obligation_from_runs is not None:
         shared_todos = item.get("agent_todos")
-        history_todos = {
+        history_todos: dict[str, object] = {
             key: shared_todos.get(key, []) if isinstance(shared_todos, dict) else []
             for key in ("monitor_open_items", "backlog_items", "resume_blocked_items")
         }
@@ -338,28 +339,35 @@ def attach_active_state_project_asset_fields(
                 }
             )
         )
-        obligations_by_agent = {
-            agent_id: obligation
-            for agent_id in agent_ids
-            if (
-                obligation := autonomous_replan_obligation_from_runs(
-                    latest_runs or [],
-                    # History checks current schedules against this lane's
-                    # poll identity. Guidance still needs lane-owned work.
-                    agent_todos=history_todos,
-                    agent_id=agent_id,
+        run_rows = latest_runs or []
+        shared_todo_map = shared_todos if isinstance(shared_todos, dict) else None
+        batch_queries: list[tuple[str | None, object]] = [
+            *((agent_id, history_todos) for agent_id in agent_ids),
+            (agent_lane_id, shared_todo_map),
+        ]
+        with replan_history_batch_scope(run_rows, queries=batch_queries):
+            obligations_by_agent = {
+                agent_id: obligation
+                for agent_id in agent_ids
+                if (
+                    obligation := autonomous_replan_obligation_from_runs(
+                        run_rows,
+                        # History checks current schedules against this lane's
+                        # poll identity. Guidance still needs lane-owned work.
+                        agent_todos=history_todos,
+                        agent_id=agent_id,
+                    )
                 )
+            }
+            if obligations_by_agent:
+                item["autonomous_replan_obligations_by_agent"] = obligations_by_agent
+                project_asset["autonomous_replan_obligations_by_agent"] = obligations_by_agent
+                attached["autonomous_replan_obligations_by_agent"] = obligations_by_agent
+            replan_obligation = autonomous_replan_obligation_from_runs(
+                run_rows,
+                agent_todos=shared_todo_map,
+                agent_id=agent_lane_id,
             )
-        }
-        if obligations_by_agent:
-            item["autonomous_replan_obligations_by_agent"] = obligations_by_agent
-            project_asset["autonomous_replan_obligations_by_agent"] = obligations_by_agent
-            attached["autonomous_replan_obligations_by_agent"] = obligations_by_agent
-        replan_obligation = autonomous_replan_obligation_from_runs(
-            latest_runs or [],
-            agent_todos=shared_todos if isinstance(shared_todos, dict) else None,
-            agent_id=agent_lane_id,
-        )
         if replan_obligation:
             item["autonomous_replan_obligation"] = replan_obligation
     if replan_obligation:

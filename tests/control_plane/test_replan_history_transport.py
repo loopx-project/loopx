@@ -205,3 +205,79 @@ def test_replan_history_build_run_facts_matches_single_run_fact():
         assert none_agent_fact["agent_id"] is None
         assert none_agent_fact["monitor_agent_id"] is None
         assert none_agent_fact["public_agent_id"] is None
+
+
+def test_replan_history_batch_scope_collapses_ipc_and_preserves_parity_and_isolation(
+    monkeypatch,
+) -> None:
+    from loopx.control_plane.work_items import replan_history_codec as codec
+
+    runs = [
+        {
+            "agent_id": "agent-a",
+            "classification": "validated_progress",
+            "generated_at": f"2026-11-28T00:{idx:02d}:00Z",
+            "turn_instance_id": f"turn-a-{idx}",
+            "todo_id": "todo_alpha",
+            "delivery_outcome": "outcome_progress",
+        }
+        for idx in range(7, 1, -1)
+    ] + [
+        {
+            "agent_id": "agent-b",
+            "classification": "validated_progress",
+            "generated_at": "2026-11-28T00:01:00Z",
+            "turn_instance_id": "turn-b-1",
+            "todo_id": "todo_beta",
+            "delivery_outcome": "outcome_progress",
+        }
+    ]
+    history_todos = {"monitor_open_items": [], "backlog_items": [], "resume_blocked_items": []}
+    shared_todos = {
+        "monitor_open_items": [],
+        "backlog_items": [],
+        "resume_blocked_items": [],
+        "executable_backlog_items": [
+            {"status": "open", "task_class": "advancement", "claimed_by": "agent-a"}
+        ],
+    }
+    queries = [
+        ("agent-a", history_todos),
+        ("agent-b", history_todos),
+        ("agent-a", shared_todos),
+        (None, shared_todos),
+    ]
+    expected = [
+        codec.project_replan_history(runs, agent_todos=todos, agent_id=agent, periodic_threshold=3)
+        for agent, todos in queries
+    ]
+
+    calls: list[dict[str, object]] = []
+    real_project = codec.project_replan_request
+
+    def spy_project(params, **kwargs):
+        calls.append(params)
+        return real_project(params, **kwargs)
+
+    monkeypatch.setattr(codec, "project_replan_request", spy_project)
+    with codec.replan_history_batch_scope(runs, queries=queries):
+        first_pass = [
+            codec.project_replan_history(runs, agent_todos=todos, agent_id=agent, periodic_threshold=3)
+            for agent, todos in queries
+        ]
+        assert first_pass[0] is not None
+        first_pass[0]["kind"] = "mutated_locally"
+        re_read = codec.project_replan_history(
+            runs, agent_todos=history_todos, agent_id="agent-a", periodic_threshold=3
+        )
+
+    assert len(calls) == 1
+    assert calls[0]["operation"] == "batch"
+    assert len(calls[0]["items"]) == 4
+    assert first_pass[1:] == expected[1:]
+    assert re_read == expected[0]
+
+    calls.clear()
+    with codec.replan_history_batch_scope(runs, queries=queries):
+        pass
+    assert calls == []

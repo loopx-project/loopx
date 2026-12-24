@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from collections.abc import Callable, Iterable, Mapping
 from typing import Any, Literal
 
 from ..effect_runtime import MAX_REQUEST_BYTES, EffectRuntimeRejected, effect_runtime_result
+from ..runtime.json_clone import clone_json_value
 from ..runtime.time import now_utc, parse_timestamp
 from ..goals.goal_vision_policy import (
     DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD,
@@ -32,6 +35,54 @@ REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS = {
     # writeback values for history projection, retained ACK windows and lane selection.
     "replan_noop", "repair_noop", "side_effect_free_turn_archived",
 }
+_MAX_REPLAN_HISTORY_BATCH_ITEMS = 64
+
+
+class _ReplanHistoryBatchScope:
+    def __init__(
+        self,
+        runs: Sequence[Any],
+        queries: Sequence[tuple[str | None, Any]],
+    ) -> None:
+        self.runs = runs
+        self.runs_id = id(runs)
+        deduped: list[tuple[str | None, Any]] = []
+        seen: set[tuple[str | None, int]] = set()
+        for raw_agent_id, raw_todos in queries:
+            norm_agent_id = str(raw_agent_id or "").strip() or None
+            key = (norm_agent_id, id(raw_todos))
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append((norm_agent_id, raw_todos))
+        self.queries = deduped
+        self.query_keys = seen
+        self.config_key: tuple[Any, ...] | None = None
+        self.prefetched: dict[tuple[str | None, int], dict[str, Any] | None] | None = None
+
+
+_ACTIVE_REPLAN_HISTORY_BATCH_SCOPE: ContextVar[_ReplanHistoryBatchScope | None] = ContextVar(
+    "loopx_replan_history_batch_scope",
+    default=None,
+)
+
+
+@contextmanager
+def replan_history_batch_scope(
+    runs: Sequence[Any],
+    *,
+    queries: Sequence[tuple[str | None, Any]],
+) -> Iterator[None]:
+    """Lazily batch multiple replan-history queries over one shared runs list and snapshot."""
+    scope = _ReplanHistoryBatchScope(runs, queries)
+    if len(scope.queries) <= 1 or len(scope.queries) > _MAX_REPLAN_HISTORY_BATCH_ITEMS:
+        yield
+        return
+    token = _ACTIVE_REPLAN_HISTORY_BATCH_SCOPE.set(scope)
+    try:
+        yield
+    finally:
+        _ACTIVE_REPLAN_HISTORY_BATCH_SCOPE.reset(token)
 
 
 def effective_turn_cadence_context(
@@ -304,6 +355,106 @@ def project_replan_history(
     if ack_recorded is None:
         from .autonomous_replan_ack import autonomous_replan_ack_recorded
         ack_recorded = autonomous_replan_ack_recorded
+    norm_agent_id = str(agent_id or "").strip() or None
+    neutral_list = sorted(
+        REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
+        if neutral_classifications is None
+        else neutral_classifications
+    )
+    norm_stall = max(2, int(stall_threshold))
+    active_scope = _ACTIVE_REPLAN_HISTORY_BATCH_SCOPE.get()
+    if (
+        active_scope is not None
+        and id(runs) == active_scope.runs_id
+        and operation in {"all", "periodic"}
+    ):
+        query_key = (norm_agent_id, id(agent_todos))
+        if query_key in active_scope.query_keys:
+            config_key = (
+                operation,
+                id(ack_recorded),
+                tuple(neutral_list),
+                norm_stall,
+                periodic_threshold,
+                monitor_threshold,
+                streak_threshold,
+                monitor_schema,
+                id(effective_turn_cadence),
+            )
+            if active_scope.prefetched is None:
+                facts = _build_run_facts(
+                    runs,
+                    ack_recorded,
+                    include_binding=effective_turn_cadence is None,
+                )
+                needs_resume = operation == "all" and any(
+                    row["monitor"] is not None
+                    and row["monitor"]["mode"]
+                    == "blocked_successor_wait_without_material_transition"
+                    for row in facts
+                )
+                batch_params: dict[str, Any] = {
+                    "schema_version": "replan_history_request_v0",
+                    "operation": "batch",
+                    "runs": facts,
+                    "neutral_classifications": neutral_list,
+                    "stall_threshold": norm_stall,
+                    "periodic_threshold": periodic_threshold,
+                    "monitor_threshold": monitor_threshold,
+                    "streak_threshold": streak_threshold,
+                    "monitor_schema": monitor_schema,
+                    "retry_observed_at": now_utc().isoformat(),
+                    "items": [
+                        {
+                            "operation": operation,
+                            "agent_id": q_agent_id,
+                            "monitor_agent_id": normalize_todo_claimed_by(q_agent_id),
+                            "todos": _todo_facts(
+                                q_todos,
+                                include_resume=needs_resume,
+                                frontier=False,
+                            ),
+                        }
+                        for q_agent_id, q_todos in active_scope.queries
+                    ],
+                }
+                if effective_turn_cadence is not None:
+                    batch_params["settlement_source"] = effective_turn_cadence["settlement_source"]
+                try:
+                    if effective_turn_cadence is None:
+                        batch_result = project_replan_request(batch_params)
+                    else:
+                        batch_result = _project_admitted_replan_request(
+                            batch_params, effective_turn_cadence
+                        )
+                except EffectRuntimeRejected as exc:
+                    raise ValueError(str(exc)) from None
+                if (
+                    not isinstance(batch_result, dict)
+                    or batch_result.get("schema_version") != "replan_history_batch_result_v0"
+                ):
+                    raise RuntimeError("TypeScript replan history batch shape mismatch")
+                raw_results = batch_result.get("results")
+                if not isinstance(raw_results, list) or len(raw_results) != len(active_scope.queries):
+                    raise RuntimeError("TypeScript replan history batch result length mismatch")
+                prefetched: dict[tuple[str | None, int], dict[str, Any] | None] = {}
+                for (q_agent_id, q_todos), item_result in zip(
+                    active_scope.queries, raw_results, strict=True
+                ):
+                    if (
+                        not isinstance(item_result, dict)
+                        or item_result.get("schema_version") != "replan_history_result_v0"
+                    ):
+                        raise RuntimeError("TypeScript replan history shape mismatch")
+                    trigger = item_result.get("trigger")
+                    if trigger is not None and not isinstance(trigger, dict):
+                        raise RuntimeError("TypeScript replan history trigger mismatch")
+                    prefetched[(q_agent_id, id(q_todos))] = trigger
+                active_scope.config_key = config_key
+                active_scope.prefetched = prefetched
+            if active_scope.config_key == config_key and active_scope.prefetched is not None:
+                cached_trigger = active_scope.prefetched[query_key]
+                return None if cached_trigger is None else clone_json_value(cached_trigger)
     facts = _build_run_facts(
         runs, ack_recorded, include_binding=effective_turn_cadence is None and operation in {"all", "periodic"},
     )
@@ -314,11 +465,10 @@ def project_replan_history(
     params: dict[str, Any] = {
         "schema_version": "replan_history_request_v0", "operation": operation,
         "runs": facts,
-        "agent_id": str(agent_id or "").strip() or None,
+        "agent_id": norm_agent_id,
         "monitor_agent_id": normalize_todo_claimed_by(agent_id),
-        "neutral_classifications": sorted(REPLAN_HISTORY_NEUTRAL_CLASSIFICATIONS
-            if neutral_classifications is None else neutral_classifications),
-        "stall_threshold": max(2, int(stall_threshold)),
+        "neutral_classifications": neutral_list,
+        "stall_threshold": norm_stall,
         "periodic_threshold": periodic_threshold, "monitor_threshold": monitor_threshold,
         "streak_threshold": streak_threshold, "monitor_schema": monitor_schema,
         "todos": _todo_facts(agent_todos, include_resume=needs_resume,

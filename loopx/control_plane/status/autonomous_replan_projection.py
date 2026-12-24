@@ -127,7 +127,10 @@ def derive_open_replan_obligation_inventory(
     from ..goals.goal_vision_policy import DEFAULT_EFFECTIVE_TURN_REPLAN_THRESHOLD
     from ..runtime.time import chronology_key
     from ..work_items.autonomous_replan_obligation import run_history_agent_id
-    from ..work_items.replan_history_codec import effective_turn_cadence_context
+    from ..work_items.replan_history_codec import (
+        effective_turn_cadence_context,
+        replan_history_batch_scope,
+    )
 
     resolved_runtime_root = Path(runtime_root) if runtime_root is not None else None
     goal_payload = dict(goal) if isinstance(goal, Mapping) else {}
@@ -180,26 +183,31 @@ def derive_open_replan_obligation_inventory(
             if (agent_id := run_history_agent_id(run)) is not None
         }
     )
-    obligations_by_agent = {
-        agent_id: obligation
-        for agent_id in agent_ids
-        if (
-            obligation := autonomous_replan_obligation_from_runs(
-                newest_first_runs,
-                agent_todos=None,
-                agent_id=agent_id,
-                effective_turn_cadence=effective_turn_cadence,
+    batch_queries: list[tuple[str | None, Any]] = [
+        *((agent_id, None) for agent_id in agent_ids),
+        (None, None),
+    ]
+    with replan_history_batch_scope(newest_first_runs, queries=batch_queries):
+        obligations_by_agent = {
+            agent_id: obligation
+            for agent_id in agent_ids
+            if (
+                obligation := autonomous_replan_obligation_from_runs(
+                    newest_first_runs,
+                    agent_todos=None,
+                    agent_id=agent_id,
+                    effective_turn_cadence=effective_turn_cadence,
+                )
             )
+        }
+        derived: dict[str, Any] = {}
+        if obligations_by_agent:
+            derived["autonomous_replan_obligations_by_agent"] = obligations_by_agent
+        goal_level = autonomous_replan_obligation_from_runs(
+            newest_first_runs,
+            agent_todos=None,
+            effective_turn_cadence=effective_turn_cadence,
         )
-    }
-    derived: dict[str, Any] = {}
-    if obligations_by_agent:
-        derived["autonomous_replan_obligations_by_agent"] = obligations_by_agent
-    goal_level = autonomous_replan_obligation_from_runs(
-        newest_first_runs,
-        agent_todos=None,
-        effective_turn_cadence=effective_turn_cadence,
-    )
     if goal_level:
         derived["autonomous_replan_obligation"] = goal_level
     return derived

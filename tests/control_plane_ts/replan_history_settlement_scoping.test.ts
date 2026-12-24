@@ -750,3 +750,89 @@ test("legacy managed progress hints cannot shorten Quota replan cadence", async 
     await rm(root, {recursive: true, force: true});
   }
 });
+
+test("batch operation matches separate single-item calls in strict, tolerant, and pure modes and fails closed", async () => {
+  const root = await createSettledTurnFixture(["turn-a-0", "turn-a-1", "turn-a-2"]);
+  try {
+    const runs = [
+      makeRunRow("turn-a-2", 4, {agent: AGENT_ID}),
+      makeRunRow("turn-b-1", 3, {agent: "peer-agent"}),
+      makeRunRow("turn-a-1", 2, {agent: AGENT_ID}),
+      makeRunRow("turn-a-0", 1, {agent: AGENT_ID}),
+    ];
+
+    const queries = [
+      {operation: "all", agent_id: AGENT_ID, monitor_agent_id: AGENT_ID, todos: {monitors: [], advancements: [], resume: null}},
+      {operation: "all", agent_id: "peer-agent", monitor_agent_id: "peer-agent", todos: {monitors: [], advancements: [], resume: null}},
+      {operation: "all", agent_id: null, monitor_agent_id: null, todos: {monitors: [], advancements: [], resume: null}},
+    ];
+
+    for (const tolerate of [false, true]) {
+      const base = makeRequest(root, runs, {tolerate, periodicThreshold: 2});
+      const expected = [];
+      for (const query of queries) {
+        expected.push(await projectSettledReplanHistory({...base, ...query}));
+      }
+      const batched = await projectSettledReplanHistory({
+        ...base,
+        operation: "batch",
+        items: queries,
+      });
+      assert.equal(batched.schema_version, "replan_history_batch_result_v0");
+      assert.deepEqual(batched.results, expected);
+    }
+
+    const pureBase = {...makeRequest(root, runs, {periodicThreshold: 2}), settlement_source: undefined};
+    const pureExpected = [];
+    for (const query of queries) {
+      pureExpected.push(await projectSettledReplanHistory({...pureBase, ...query}));
+    }
+    const pureBatched = await projectSettledReplanHistory({
+      ...pureBase,
+      operation: "batch",
+      items: queries,
+    });
+    assert.equal(pureBatched.schema_version, "replan_history_batch_result_v0");
+    assert.deepEqual(pureBatched.results, pureExpected);
+
+    const strictBase = makeRequest(root, runs, {tolerate: false, periodicThreshold: 2});
+    await assert.rejects(
+      () => projectSettledReplanHistory({...strictBase, operation: "batch", items: []}),
+      /non-empty array/,
+    );
+    await assert.rejects(
+      () => projectSettledReplanHistory({
+        ...strictBase,
+        operation: "batch",
+        items: Array.from({length: 65}, () => queries[0]),
+      }),
+      /at most 64/,
+    );
+    await assert.rejects(
+      () => projectSettledReplanHistory({
+        ...strictBase,
+        operation: "batch",
+        items: [{operation: "batch"}],
+      }),
+      /cannot nest batch/,
+    );
+    await assert.rejects(
+      () => projectSettledReplanHistory({
+        ...strictBase,
+        operation: "batch",
+        items: [{...queries[0], settlement_source: strictBase.settlement_source}],
+      }),
+      /must not override settlement_source/,
+    );
+    await assert.rejects(
+      () => projectSettledReplanHistory({
+        ...strictBase,
+        operation: "batch",
+        items: [null],
+      }),
+      /must be an object/,
+    );
+  } finally {
+    await rm(root, {recursive: true, force: true});
+  }
+});
